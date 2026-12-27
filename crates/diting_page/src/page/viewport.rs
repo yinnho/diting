@@ -464,6 +464,14 @@ impl Page {
         }
     }
 
+    /// Run a closure with read access to the live JS realm's
+    /// [`diting_js::ops::JsState`] (used by the UI compositor's async media
+    /// loader to inspect DOM `<img>` sources and inject pre-decoded bitmaps).
+    #[cfg(feature = "screenshot")]
+    pub fn with_js_state<R>(&self, f: impl FnOnce(&diting_js::ops::JsState) -> R) -> Option<R> {
+        self.js.as_ref().map(|js| js.with_state(f))
+    }
+
     /// Fetch the img bodies band paint is missing, through the page's own
     /// identity: the stealth stack when armed (its TLS/UA fingerprint and
     /// cookie jar are what fingerprint-gated image CDNs — the bilibili-412

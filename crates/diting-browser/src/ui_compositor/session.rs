@@ -12,298 +12,29 @@
 //! - Enforces offline sandbox + canonical `file://` root jail, strict V8 heap
 //!   cap (`oom`), and strict load/interaction watchdogs (`js_timeout`).
 
-use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use diting::diting_browser::{BrowserContext, Page as InnerPage};
 use diting::diting_js::{NativeInputOp, NativeMouseKind};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::host_bridge::{HostBridge, HostBridgeMessage};
-use super::ime::{ImeRect, ImeTracker, ImeTransition};
+use super::ime::{ImeTracker, ImeTransition};
 use super::input_map::{build_key_events, build_mouse_event, build_touch_op};
+pub(crate) use super::media_loader::resolve_entry_and_root;
+use super::media_loader::{
+    DEFAULT_MEDIA_LRU_BYTES, MediaLoader, canonicalize_media_roots, is_managed_media_url,
+};
 #[cfg(unix)]
 use super::shm::ShmSurface;
-use super::shm::{ChannelFrameSink, DirtyRect, FramePatch, FrameSink};
+use super::shm::{ChannelFrameSink, FramePatch, FrameSink};
+pub use super::{ClientCommand, CompositorEvent, DmaBufWireInfo, OpenParams, SessionCmd};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
-const DEFAULT_LOAD_TIMEOUT_MS: u64 = 500;
-const DEFAULT_INTERACT_TIMEOUT_MS: u64 = 50;
-const DEFAULT_HEAP_CAP_MB: usize = 48;
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_load_timeout_ms() -> u64 {
-    DEFAULT_LOAD_TIMEOUT_MS
-}
-
-fn default_interact_timeout_ms() -> u64 {
-    DEFAULT_INTERACT_TIMEOUT_MS
-}
-
-fn default_heap_cap_mb() -> usize {
-    DEFAULT_HEAP_CAP_MB
-}
-
-fn default_key_phase() -> String {
-    "press".to_string()
-}
-
-/// Parameters carried by the `open` NDJSON command.
-#[derive(Clone, Debug, Deserialize)]
-pub struct OpenParams {
-    #[serde(default)]
-    pub session: String,
-    pub entry: String,
-    pub width: u32,
-    pub height: u32,
-    #[serde(default = "default_true")]
-    pub sandbox: bool,
-    #[serde(default)]
-    pub app_root: Option<String>,
-    #[serde(default)]
-    pub state_path: Option<String>,
-    #[serde(default)]
-    pub theme: Option<Value>,
-    #[serde(default)]
-    pub preload_js: Option<String>,
-    #[serde(default)]
-    pub double_buffer: bool,
-    /// Opt-in zero-copy Linux DRM PRIME DMA-BUF export (`SCM_RIGHTS` fd pass
-    /// paired with `opened`). Falls back seamlessly to POSIX SHM when the host
-    /// lacks `/dev/dri` or is non-Linux.
-    #[serde(default)]
-    pub dmabuf: bool,
-    #[serde(default = "default_load_timeout_ms")]
-    pub load_timeout_ms: u64,
-    #[serde(default = "default_interact_timeout_ms")]
-    pub interact_timeout_ms: u64,
-    #[serde(default = "default_heap_cap_mb")]
-    pub heap_cap_mb: usize,
-}
-
-/// Inbound NDJSON command sent by a host compositor client.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum ClientCommand {
-    Open(OpenParams),
-    Touch {
-        #[serde(default)]
-        session: String,
-        phase: String,
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        #[allow(dead_code)]
-        ts_ms: Option<u64>,
-    },
-    Key {
-        #[serde(default)]
-        session: String,
-        #[serde(default = "default_key_phase")]
-        phase: String,
-        key: String,
-        #[serde(default)]
-        code: Option<String>,
-        #[serde(default)]
-        text: Option<String>,
-        #[serde(default)]
-        modifiers: i64,
-    },
-    Mouse {
-        #[serde(default)]
-        session: String,
-        phase: String,
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        button: Option<String>,
-        #[serde(default)]
-        buttons: Option<u64>,
-        #[serde(default)]
-        click_count: Option<u64>,
-        #[serde(default)]
-        modifiers: u64,
-    },
-    Wheel {
-        #[serde(default)]
-        session: String,
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        dx: f64,
-        #[serde(default)]
-        dy: f64,
-        #[serde(default)]
-        #[allow(dead_code)]
-        modifiers: u64,
-    },
-    ThemeUpdate {
-        #[serde(default)]
-        session: String,
-        theme: Value,
-    },
-    Reload {
-        #[serde(default)]
-        session: String,
-    },
-    TextInput {
-        #[serde(default)]
-        session: String,
-        #[serde(default)]
-        text: String,
-        #[serde(default)]
-        submit: bool,
-    },
-    HostReply {
-        #[serde(default)]
-        session: String,
-        id: u64,
-        #[serde(default = "default_true")]
-        ok: bool,
-        #[serde(default)]
-        result: Value,
-        #[serde(default)]
-        error: Option<String>,
-    },
-    HostEvent {
-        #[serde(default)]
-        session: String,
-        #[serde(rename = "type")]
-        event_type: String,
-        #[serde(default)]
-        payload: Value,
-    },
-    Close {
-        #[serde(default)]
-        session: String,
-    },
-}
-
-/// Commands routed to an already-open [`SurfaceSession`] worker thread.
-#[derive(Clone, Debug)]
-pub enum SessionCmd {
-    Touch {
-        phase: String,
-        x: f64,
-        y: f64,
-    },
-    Key {
-        phase: String,
-        key: String,
-        code: Option<String>,
-        text: Option<String>,
-        modifiers: i64,
-    },
-    Mouse {
-        phase: String,
-        x: f64,
-        y: f64,
-        button: Option<String>,
-        buttons: Option<u64>,
-        click_count: Option<u64>,
-        modifiers: u64,
-    },
-    Wheel {
-        x: f64,
-        y: f64,
-        dx: f64,
-        dy: f64,
-    },
-    ThemeUpdate {
-        theme: Value,
-    },
-    Reload,
-    TextInput {
-        text: String,
-        submit: bool,
-    },
-    HostReply {
-        id: u64,
-        ok: bool,
-        result: Value,
-        error: Option<String>,
-    },
-    HostEvent {
-        event_type: String,
-        payload: Value,
-    },
-    Close,
-}
-
-/// Wire-visible DMA-BUF metadata included in `opened` when zero-copy Linux DRM
-/// PRIME export succeeds (paired with `SCM_RIGHTS` file descriptors on the UDS).
-#[derive(Clone, Debug, Serialize)]
-pub struct DmaBufWireInfo {
-    pub fourcc: &'static str,
-    pub modifier: u64,
-    pub stride: u32,
-    pub slots: u8,
-}
-
-/// Outbound NDJSON event emitted by the UI compositor face to its host client.
-#[derive(Clone, Debug, Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum CompositorEvent {
-    Opened {
-        session: String,
-        #[serde(skip_serializing_if = "String::is_empty")]
-        shm_path: String,
-        width: u32,
-        height: u32,
-        stride: u32,
-        format: &'static str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        slots: Option<u8>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        dmabuf: Option<DmaBufWireInfo>,
-        #[cfg(unix)]
-        #[serde(skip)]
-        dmabuf_fds: Option<Arc<Vec<std::os::fd::OwnedFd>>>,
-    },
-    FrameReady {
-        session: String,
-        seq: u64,
-        dirty: DirtyRect,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        dirty_rects: Vec<DirtyRect>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        slot: Option<u8>,
-        render_ms: u64,
-    },
-    Toast {
-        session: String,
-        message: String,
-    },
-    CloseRequest {
-        session: String,
-    },
-    ImeFocus {
-        session: String,
-        rect: ImeRect,
-        input_type: String,
-        value: String,
-    },
-    ImeBlur {
-        session: String,
-    },
-    HostCall {
-        session: String,
-        id: u64,
-        method: String,
-        params: Value,
-    },
-    Error {
-        session: String,
-        code: &'static str,
-        message: String,
-    },
-}
+const DEFAULT_WATCHDOG_LOAD_MS: u64 = 200;
+const DEFAULT_WATCHDOG_INTERACT_MS: u64 = 100;
+const DEFAULT_WATCHDOG_MAX_CONSECUTIVE: u32 = 3;
 
 /// Handle to a running UI surface worker thread owned by one UDS connection.
 pub struct SurfaceHandle {
@@ -354,6 +85,7 @@ impl SurfaceHandle {
             .spawn(move || {
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
+                    .max_blocking_threads(8)
                     .build()
                 {
                     Ok(rt) => rt,
@@ -420,8 +152,16 @@ struct SurfaceConfig {
     width: u32,
     height: u32,
     interact_timeout_ms: u64,
+    watchdog_max_consecutive: u32,
     heap_cap_mb: usize,
     heap_cap_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HealthOutcome {
+    Healthy,
+    SoftTimeout,
+    Fatal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,12 +183,15 @@ struct SurfaceSession {
     band_diff: diting::diting_js::ops::BandDiffState,
     bridge: HostBridge,
     ime: ImeTracker,
+    media_loader: MediaLoader,
     event_tx: mpsc::UnboundedSender<CompositorEvent>,
     frame_seq: u64,
     last_painted_sig: Option<FrameSig>,
     last_frame_at: Instant,
     pending_frame_flush: bool,
     mouse_buttons_mask: u64,
+    consecutive_js_timeouts: u32,
+    gesture_had_timeout: bool,
 }
 
 impl SurfaceSession {
@@ -498,25 +241,60 @@ impl SurfaceSession {
         None
     }
 
-    /// Enforce heap cap and watchdog timeout after any JS turn. Returns `false`
-    /// when a fatal `oom` or `js_timeout` error was emitted and the session
-    /// must tear down.
-    fn check_health(&mut self, op_err: Option<&str>) -> bool {
+    /// Enforce heap cap and watchdog soft isolation after any JS turn.
+    ///
+    /// A single watchdog timeout terminates only the runaway JS turn (V8
+    /// `cancel_terminate_execution` runs inside `disarm_watchdog`) and emits a
+    /// non-fatal `js_warning` while keeping the session, DOM, SHM, and UDS
+    /// connection alive. Once `consecutive_js_timeouts` reaches
+    /// `watchdog_max_consecutive`, a fatal `error` is emitted instead.
+    fn check_health(
+        &mut self,
+        task: &str,
+        op_err: Option<&str>,
+        reset_on_success: bool,
+    ) -> HealthOutcome {
         if let Some(oom_msg) = self.check_oom() {
             self.emit_error("oom", oom_msg);
-            return false;
+            return HealthOutcome::Fatal;
         }
-        if let Some(timeout_msg) = self.page.inner.take_script_timeout_error() {
-            self.emit_error("js_timeout", timeout_msg);
-            return false;
+        let timeout_msg = self.page.inner.take_script_timeout_error().or_else(|| {
+            op_err
+                .filter(|err| is_timeout_error(err))
+                .map(str::to_string)
+        });
+        if let Some(msg) = timeout_msg {
+            self.consecutive_js_timeouts = self.consecutive_js_timeouts.saturating_add(1);
+            if self.consecutive_js_timeouts < self.cfg.watchdog_max_consecutive {
+                self.emit(CompositorEvent::JsWarning {
+                    session: self.cfg.session.clone(),
+                    code: "js_timeout",
+                    task: task.to_string(),
+                    message: msg,
+                    consecutive: self.consecutive_js_timeouts,
+                    max_consecutive: self.cfg.watchdog_max_consecutive,
+                });
+                return HealthOutcome::SoftTimeout;
+            }
+            self.emit_error("js_timeout", msg);
+            return HealthOutcome::Fatal;
         }
-        if let Some(err) = op_err
-            && is_timeout_error(err)
-        {
-            self.emit_error("js_timeout", err.to_string());
-            return false;
+        if reset_on_success {
+            self.consecutive_js_timeouts = 0;
         }
-        true
+        HealthOutcome::Healthy
+    }
+
+    fn sync_media_images(&mut self) {
+        let _ = self
+            .media_loader
+            .sync_dom_images(&self.page, self.cfg.width as f32);
+        #[cfg(test)]
+        super::media_loader::record_test_session_stats(
+            &self.cfg.session,
+            self.media_loader
+                .test_stats(self.page.inner.watchdog_fired_total()),
+        );
     }
 
     fn drain_host_bridge(&mut self) {
@@ -598,8 +376,12 @@ impl SurfaceSession {
         else {
             return Ok(false);
         };
-        if !missing.is_empty() {
-            self.page.inner.fetch_band_images(missing).await;
+        let remote_missing: Vec<String> = missing
+            .into_iter()
+            .filter(|url| !is_managed_media_url(url))
+            .collect();
+        if !remote_missing.is_empty() {
+            self.page.inner.fetch_band_images(remote_missing).await;
             self.band_diff.reset();
             if let Some((refetched, _)) =
                 self.page
@@ -676,14 +458,25 @@ impl SurfaceSession {
         Ok(())
     }
 
-    fn dispatch_checked(&mut self, op: &NativeInputOp, budget: Duration) -> bool {
+    fn dispatch_checked(
+        &mut self,
+        task: &str,
+        op: &NativeInputOp,
+        budget: Duration,
+        reset_on_success: bool,
+    ) -> HealthOutcome {
         let res = self.page.inner.dispatch_native_input(op, budget);
-        self.check_health(res.as_ref().err().map(String::as_str))
+        self.check_health(
+            task,
+            res.as_ref().err().map(String::as_str),
+            reset_on_success,
+        )
     }
 
     async fn finish_turn(&mut self, throttled: bool, force_raster: bool) -> bool {
         self.drain_host_bridge();
         self.sync_ime();
+        self.sync_media_images();
         let res = if throttled {
             self.render_throttled(force_raster).await
         } else {
@@ -708,8 +501,23 @@ impl SurfaceSession {
                     tracing::debug!("ui_compositor: ignoring unknown touch phase {phase:?}");
                     return true;
                 };
-                if !self.dispatch_checked(&op, budget) {
-                    return false;
+                let is_down_or_move = phase == "down" || phase == "move";
+                if phase == "down" {
+                    self.gesture_had_timeout = false;
+                }
+                let reset = !is_down_or_move && !self.gesture_had_timeout;
+                match self.dispatch_checked("touch", &op, budget, reset) {
+                    HealthOutcome::Fatal => return false,
+                    HealthOutcome::SoftTimeout => {
+                        if is_down_or_move {
+                            self.gesture_had_timeout = true;
+                        }
+                    }
+                    HealthOutcome::Healthy => {
+                        if !is_down_or_move {
+                            self.gesture_had_timeout = false;
+                        }
+                    }
                 }
                 return self.finish_turn(is_move, false).await;
             }
@@ -726,9 +534,14 @@ impl SurfaceSession {
                     tracing::debug!("ui_compositor: ignoring unknown key phase {phase:?}");
                     return true;
                 };
-                for ev in events {
-                    if !self.dispatch_checked(&NativeInputOp::Key(ev), budget) {
-                        return false;
+                let is_down_only = phase.eq_ignore_ascii_case("down");
+                let total = events.len();
+                for (idx, ev) in events.into_iter().enumerate() {
+                    let reset = !is_down_only && idx + 1 == total;
+                    match self.dispatch_checked("key", &NativeInputOp::Key(ev), budget, reset) {
+                        HealthOutcome::Fatal => return false,
+                        HealthOutcome::SoftTimeout => break,
+                        HealthOutcome::Healthy => {}
                     }
                 }
                 return self.finish_turn(false, false).await;
@@ -756,20 +569,44 @@ impl SurfaceSession {
                     return true;
                 };
                 let is_move = matches!(ev.kind, NativeMouseKind::Move);
-                if !self.dispatch_checked(&NativeInputOp::Mouse(ev), budget) {
-                    return false;
+                let is_down_or_move =
+                    matches!(ev.kind, NativeMouseKind::Down | NativeMouseKind::Move);
+                if matches!(ev.kind, NativeMouseKind::Down) {
+                    self.gesture_had_timeout = false;
+                }
+                let reset = !is_down_or_move && !self.gesture_had_timeout;
+                match self.dispatch_checked("mouse", &NativeInputOp::Mouse(ev), budget, reset) {
+                    HealthOutcome::Fatal => return false,
+                    HealthOutcome::SoftTimeout => {
+                        if is_down_or_move {
+                            self.gesture_had_timeout = true;
+                        }
+                    }
+                    HealthOutcome::Healthy => {
+                        if !is_down_or_move {
+                            self.gesture_had_timeout = false;
+                        }
+                    }
                 }
                 return self.finish_turn(is_move, false).await;
             }
             SessionCmd::Wheel { x, y, dx, dy } => {
-                if !self.dispatch_checked(&NativeInputOp::Wheel { x, y, dx, dy }, budget) {
+                if self.dispatch_checked(
+                    "wheel",
+                    &NativeInputOp::Wheel { x, y, dx, dy },
+                    budget,
+                    true,
+                ) == HealthOutcome::Fatal
+                {
                     return false;
                 }
                 return self.finish_turn(false, false).await;
             }
             SessionCmd::ThemeUpdate { theme } => {
                 let expr = self.bridge.build_theme_update_eval(&theme);
-                if !self.run_privileged_bridge_eval(&expr).await {
+                if self.run_privileged_bridge_eval("theme_update", &expr).await
+                    == HealthOutcome::Fatal
+                {
                     return false;
                 }
                 return self.finish_turn(false, true).await;
@@ -780,14 +617,19 @@ impl SurfaceSession {
                         session: self.cfg.session.clone(),
                     });
                 }
+                self.media_loader.reset_dom_bindings();
+                self.gesture_had_timeout = false;
                 // Re-install the privileged preload with the latest theme so
                 // reloaded page scripts observe up-to-date `:root` vars immediately.
                 self.bridge.install_preload(&mut self.page);
                 let nav_res = self.page.goto(&self.cfg.entry_url).await;
-                if !self.check_health(None) {
+                let reload_health = self.check_health("reload", None, true);
+                if reload_health == HealthOutcome::Fatal {
                     return false;
                 }
-                if let Err(err) = nav_res {
+                if let Err(err) = nav_res
+                    && reload_health != HealthOutcome::SoftTimeout
+                {
                     let violations = self.page.inner.take_sandbox_violations();
                     let code = if !violations.is_empty() {
                         "sandbox"
@@ -801,6 +643,7 @@ impl SurfaceSession {
                 self.band_diff.reset();
                 self.pending_frame_flush = false;
                 self.mouse_buttons_mask = 0;
+                self.sync_media_images();
                 if let Err(err) = self.render_and_publish(true, true).await {
                     self.emit_error("load_error", err);
                     return false;
@@ -809,15 +652,35 @@ impl SurfaceSession {
                 self.sync_ime();
             }
             SessionCmd::TextInput { text, submit } => {
-                if !text.is_empty()
-                    && !self.dispatch_checked(&NativeInputOp::InsertText { text }, budget)
-                {
-                    return false;
+                let mut timed_out = false;
+                if !text.is_empty() {
+                    match self.dispatch_checked(
+                        "text_input",
+                        &NativeInputOp::InsertText { text },
+                        budget,
+                        !submit,
+                    ) {
+                        HealthOutcome::Fatal => return false,
+                        HealthOutcome::SoftTimeout => timed_out = true,
+                        HealthOutcome::Healthy => {}
+                    }
                 }
-                if submit && let Some(events) = build_key_events("press", "Enter", None, None, 0) {
-                    for ev in events {
-                        if !self.dispatch_checked(&NativeInputOp::Key(ev), budget) {
-                            return false;
+                if !timed_out
+                    && submit
+                    && let Some(events) = build_key_events("press", "Enter", None, None, 0)
+                {
+                    let total = events.len();
+                    for (idx, ev) in events.into_iter().enumerate() {
+                        let reset = idx + 1 == total;
+                        match self.dispatch_checked(
+                            "text_input",
+                            &NativeInputOp::Key(ev),
+                            budget,
+                            reset,
+                        ) {
+                            HealthOutcome::Fatal => return false,
+                            HealthOutcome::SoftTimeout => break,
+                            HealthOutcome::Healthy => {}
                         }
                     }
                 }
@@ -832,7 +695,9 @@ impl SurfaceSession {
                 let expr = self
                     .bridge
                     .build_host_reply_eval(id, ok, &result, error.as_deref());
-                if !self.run_privileged_bridge_eval(&expr).await {
+                if self.run_privileged_bridge_eval("host_reply", &expr).await
+                    == HealthOutcome::Fatal
+                {
                     return false;
                 }
                 return self.finish_turn(false, false).await;
@@ -842,7 +707,9 @@ impl SurfaceSession {
                 payload,
             } => {
                 let expr = self.bridge.build_host_event_eval(&event_type, &payload);
-                if !self.run_privileged_bridge_eval(&expr).await {
+                if self.run_privileged_bridge_eval("host_event", &expr).await
+                    == HealthOutcome::Fatal
+                {
                     return false;
                 }
                 return self.finish_turn(false, false).await;
@@ -851,7 +718,7 @@ impl SurfaceSession {
         true
     }
 
-    async fn run_privileged_bridge_eval(&mut self, expr: &str) -> bool {
+    async fn run_privileged_bridge_eval(&mut self, task: &str, expr: &str) -> HealthOutcome {
         let budget_ms = self.cfg.interact_timeout_ms;
         let outcome = self
             .page
@@ -859,15 +726,17 @@ impl SurfaceSession {
             .evaluate_remote_outcome_privileged_strict(expr, true, false, budget_ms, None)
             .await;
         let exc_desc = outcome.exception.as_ref().map(|e| e.description.as_str());
-        if !self.check_health(exc_desc) {
-            return false;
+        match self.check_health(task, exc_desc, false) {
+            HealthOutcome::Fatal => return HealthOutcome::Fatal,
+            HealthOutcome::SoftTimeout => return HealthOutcome::SoftTimeout,
+            HealthOutcome::Healthy => {}
         }
         let pump_res = self
             .page
             .inner
             .pump_due_event_loop_once(Duration::from_millis(budget_ms))
             .await;
-        self.check_health(pump_res.as_ref().err().map(String::as_str))
+        self.check_health(task, pump_res.as_ref().err().map(String::as_str), true)
     }
 
     fn next_wake_deadline(&self) -> Option<Instant> {
@@ -892,7 +761,7 @@ impl SurfaceSession {
         wake
     }
 
-    async fn run_loop(mut self, mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>) {
+    async fn run_loop(&mut self, mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>) {
         let mut buffered_cmd: Option<SessionCmd> = None;
         loop {
             if let Some(cmd) = buffered_cmd.take() {
@@ -904,6 +773,7 @@ impl SurfaceSession {
 
             let next_wake = self.next_wake_deadline();
             let has_async = self.page.inner.has_pending_async_ops();
+            let has_media_inflight = self.media_loader.has_inflight();
 
             tokio::select! {
                 biased;
@@ -938,6 +808,26 @@ impl SurfaceSession {
                     }
                 }
 
+                maybe_media = self.media_loader.recv_ready(), if has_media_inflight => {
+                    if let Some(batch) = maybe_media {
+                        let updated = self.media_loader.apply_ready_batch(
+                            &self.page,
+                            self.cfg.width as f32,
+                            batch,
+                        );
+                        #[cfg(test)]
+                        super::media_loader::record_test_session_stats(
+                            &self.cfg.session,
+                            self.media_loader
+                                .test_stats(self.page.inner.watchdog_fired_total()),
+                        );
+                        if updated && let Err(err) = self.render_throttled(false).await {
+                            self.emit_error("load_error", err);
+                            break;
+                        }
+                    }
+                }
+
                 _ = async {
                     match next_wake {
                         Some(deadline) => {
@@ -955,14 +845,21 @@ impl SurfaceSession {
                     if self.page.inner.next_timer_delay_ms().is_some_and(|d| d <= 2) {
                         let budget = Duration::from_millis(self.cfg.interact_timeout_ms);
                         let pump_res = self.page.inner.pump_due_event_loop_once(budget).await;
-                        if !self.check_health(pump_res.as_ref().err().map(String::as_str)) {
+                        let ran_js = matches!(pump_res, Ok(true));
+                        if self.check_health(
+                            "timer",
+                            pump_res.as_ref().err().map(String::as_str),
+                            ran_js,
+                        ) == HealthOutcome::Fatal
+                        {
                             break;
                         }
-                    } else if !self.check_health(None) {
+                    } else if self.check_health("animation", None, false) == HealthOutcome::Fatal {
                         break;
                     }
                     self.drain_host_bridge();
                     self.sync_ime();
+                    self.sync_media_images();
                     if self.pending_frame_flush
                         || force_raster
                         || self.last_frame_at.elapsed() >= FRAME_INTERVAL
@@ -989,11 +886,18 @@ impl SurfaceSession {
                 } => {
                     let budget = Duration::from_millis(self.cfg.interact_timeout_ms);
                     let pump_res = self.page.inner.pump_due_event_loop_once(budget).await;
-                    if !self.check_health(pump_res.as_ref().err().map(String::as_str)) {
+                    let ran_js = matches!(pump_res, Ok(true));
+                    if self.check_health(
+                        "async_op",
+                        pump_res.as_ref().err().map(String::as_str),
+                        ran_js,
+                    ) == HealthOutcome::Fatal
+                    {
                         break;
                     }
                     self.drain_host_bridge();
                     self.sync_ime();
+                    self.sync_media_images();
                     if let Err(err) = self.render_throttled(false).await {
                         self.emit_error("load_error", err);
                         break;
@@ -1030,10 +934,23 @@ async fn run_surface_worker(
 
     let width = params.width.clamp(1, 8192);
     let height = params.height.clamp(1, 8192);
-    let load_timeout_ms = params.load_timeout_ms.clamp(10, 30_000);
-    let interact_timeout_ms = params.interact_timeout_ms.clamp(10, 10_000);
+    let load_timeout_ms = params
+        .watchdog_load_ms
+        .map(|ms| ms.clamp(10, 5_000))
+        .or_else(|| params.load_timeout_ms.map(|ms| ms.clamp(10, 30_000)))
+        .unwrap_or(DEFAULT_WATCHDOG_LOAD_MS);
+    let interact_timeout_ms = params
+        .watchdog_interact_ms
+        .map(|ms| ms.clamp(10, 5_000))
+        .or_else(|| params.interact_timeout_ms.map(|ms| ms.clamp(10, 10_000)))
+        .unwrap_or(DEFAULT_WATCHDOG_INTERACT_MS);
+    let watchdog_max_consecutive = params
+        .watchdog_max_consecutive
+        .unwrap_or(DEFAULT_WATCHDOG_MAX_CONSECUTIVE)
+        .clamp(1, 20);
     let heap_cap_mb = params.heap_cap_mb.clamp(4, 2048);
     let heap_cap_bytes = heap_cap_mb.saturating_mul(1024 * 1024);
+    let allowed_media_roots = canonicalize_media_roots(&params.media_roots, canon_root.as_deref());
 
     let cfg = SurfaceConfig {
         session: params.session.clone(),
@@ -1041,6 +958,7 @@ async fn run_surface_worker(
         width,
         height,
         interact_timeout_ms,
+        watchdog_max_consecutive,
         heap_cap_mb,
         heap_cap_bytes,
     };
@@ -1134,11 +1052,19 @@ async fn run_surface_worker(
         );
         return;
     }
+    let mut initial_load_warning: Option<String> = None;
+    let mut initial_consecutive_timeouts: u32 = 0;
     if let Some(timeout_msg) = page.inner.take_script_timeout_error() {
-        emit_err("js_timeout", timeout_msg);
-        return;
+        if cfg.watchdog_max_consecutive <= 1 {
+            emit_err("js_timeout", timeout_msg);
+            return;
+        }
+        initial_load_warning = Some(timeout_msg);
+        initial_consecutive_timeouts = 1;
     }
-    if let Err(err) = nav_res {
+    if let Err(err) = nav_res
+        && initial_load_warning.is_none()
+    {
         let violations = page.inner.take_sandbox_violations();
         let code = if !violations.is_empty() {
             "sandbox"
@@ -1241,6 +1167,16 @@ async fn run_surface_worker(
         dmabuf_fds,
     };
     let _ = event_tx.send(opened);
+    if let Some(msg) = initial_load_warning {
+        let _ = event_tx.send(CompositorEvent::JsWarning {
+            session: cfg.session.clone(),
+            code: "js_timeout",
+            task: "load".to_string(),
+            message: msg,
+            consecutive: initial_consecutive_timeouts,
+            max_consecutive: cfg.watchdog_max_consecutive,
+        });
+    }
 
     let mut session = SurfaceSession {
         cfg,
@@ -1249,14 +1185,18 @@ async fn run_surface_worker(
         band_diff: diting::diting_js::ops::BandDiffState::default(),
         bridge,
         ime: ImeTracker::new(),
+        media_loader: MediaLoader::new(allowed_media_roots, DEFAULT_MEDIA_LRU_BYTES),
         event_tx,
         frame_seq: 0,
         last_painted_sig: None,
         last_frame_at: Instant::now() - FRAME_INTERVAL,
         pending_frame_flush: false,
         mouse_buttons_mask: 0,
+        consecutive_js_timeouts: initial_consecutive_timeouts,
+        gesture_had_timeout: false,
     };
 
+    session.sync_media_images();
     if let Err(err) = session.render_and_publish(true, true).await {
         session.emit_error("load_error", err);
         return;
@@ -1265,178 +1205,13 @@ async fn run_surface_worker(
     session.sync_ime();
 
     session.run_loop(cmd_rx).await;
-}
-
-/// Resolve an `open.entry` value and optional `app_root` into `(url_string,
-/// optional_canonical_app_root)`, enforcing strict path-jail containment when
-/// `sandbox == true` or when an explicit `app_root` is provided.
-pub(crate) fn resolve_entry_and_root(
-    entry: &str,
-    app_root: Option<&str>,
-    sandbox: bool,
-) -> Result<(String, Option<PathBuf>), (&'static str, String)> {
-    let trimmed = entry.trim();
-    if trimmed.is_empty() {
-        return Err(("load_error", "open.entry must not be empty".to_string()));
-    }
-
-    if trimmed.starts_with("data:") {
-        let parsed = url::Url::parse(trimmed)
-            .map_err(|e| ("load_error", format!("invalid data: URL: {e}")))?;
-        let canon_root = if let Some(root_str) = app_root.map(str::trim).filter(|s| !s.is_empty()) {
-            let canon = std::fs::canonicalize(root_str)
-                .map_err(|e| ("load_error", format!("invalid app_root '{root_str}': {e}")))?;
-            if !canon.is_dir() {
-                return Err((
-                    "load_error",
-                    format!("app_root is not a directory: {}", canon.display()),
-                ));
-            }
-            Some(canon)
-        } else {
-            None
-        };
-        return Ok((parsed.to_string(), canon_root));
-    }
-
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        if sandbox {
-            return Err((
-                "sandbox",
-                format!("network entry URL blocked in sandbox mode: {trimmed}"),
-            ));
-        }
-        let parsed = url::Url::parse(trimmed)
-            .map_err(|e| ("load_error", format!("invalid entry URL: {e}")))?;
-        return Ok((parsed.to_string(), None));
-    }
-
-    let entry_path = if trimmed.starts_with("file://") {
-        let parsed = url::Url::parse(trimmed)
-            .map_err(|e| ("load_error", format!("invalid file:// entry URL: {e}")))?;
-        parsed.to_file_path().map_err(|_| {
-            (
-                "load_error",
-                format!("unresolvable file:// entry: {trimmed}"),
-            )
-        })?
-    } else {
-        PathBuf::from(trimmed)
-    };
-
-    let raw_root = match app_root.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => PathBuf::from(r),
-        None => entry_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .ok_or_else(|| {
-                (
-                    "load_error",
-                    format!(
-                        "entry path has no parent directory: {}",
-                        entry_path.display()
-                    ),
-                )
-            })?,
-    };
-
-    let canon_root = std::fs::canonicalize(&raw_root).map_err(|e| {
-        (
-            "load_error",
-            format!("app_root '{}' cannot be resolved: {e}", raw_root.display()),
-        )
-    })?;
-    if !canon_root.is_dir() {
-        return Err((
-            "load_error",
-            format!("app_root is not a directory: {}", canon_root.display()),
-        ));
-    }
-
-    let canon_entry = match std::fs::canonicalize(&entry_path) {
-        Ok(p) => p,
-        Err(err) => {
-            if lexical_escapes_root(&entry_path, &canon_root) {
-                return Err((
-                    "sandbox",
-                    format!(
-                        "entry '{}' escapes app_root '{}'",
-                        entry_path.display(),
-                        canon_root.display()
-                    ),
-                ));
-            }
-            return Err((
-                "load_error",
-                format!("entry '{}' cannot be opened: {err}", entry_path.display()),
-            ));
-        }
-    };
-
-    if (sandbox || app_root.is_some()) && !canon_entry.starts_with(&canon_root) {
-        return Err((
-            "sandbox",
-            format!(
-                "entry '{}' escapes app_root '{}'",
-                canon_entry.display(),
-                canon_root.display()
-            ),
-        ));
-    }
-
-    if !canon_entry.is_file() {
-        return Err((
-            "load_error",
-            format!("entry is not a regular file: {}", canon_entry.display()),
-        ));
-    }
-
-    let url = url::Url::from_file_path(&canon_entry).map_err(|_| {
-        (
-            "load_error",
-            format!(
-                "failed to build file:// URL for '{}'",
-                canon_entry.display()
-            ),
-        )
-    })?;
-    Ok((url.to_string(), Some(canon_root)))
-}
-
-fn lexical_escapes_root(entry: &Path, canon_root: &Path) -> bool {
-    let mut stack: Vec<std::ffi::OsString> = Vec::new();
-    let has_parent_dir = entry
-        .components()
-        .any(|c| matches!(c, Component::ParentDir));
-    if !has_parent_dir {
-        return false;
-    }
-    let abs = if entry.is_absolute() {
-        entry.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(entry)
-    } else {
-        return true;
-    };
-    for comp in abs.components() {
-        match comp {
-            Component::Prefix(p) => stack.push(p.as_os_str().to_os_string()),
-            Component::RootDir => stack.push(std::ffi::OsString::from("/")),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if stack.len() > 1 {
-                    stack.pop();
-                }
-            }
-            Component::Normal(seg) => stack.push(seg.to_os_string()),
-        }
-    }
-    let mut normalized = PathBuf::new();
-    for seg in stack {
-        normalized.push(seg);
-    }
-    !normalized.starts_with(canon_root)
+    #[cfg(test)]
+    super::media_loader::record_test_session_stats(
+        &session.cfg.session,
+        session
+            .media_loader
+            .test_stats(session.page.inner.watchdog_fired_total()),
+    );
 }
 
 fn is_touch_move(cmd: &SessionCmd) -> bool {

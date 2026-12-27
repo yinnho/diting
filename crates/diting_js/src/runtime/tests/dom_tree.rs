@@ -1335,6 +1335,99 @@ fn test_dataset_in_and_object_keys() {
 }
 
 #[test]
+fn test_dataset_baize_sudoku_and_hardening_edge_cases() {
+    let mut rt = setup_runtime(
+        r#"<div id="board"></div><div id="pad"></div><div id="parsed" data-idx="3" data-user-role="admin"><span>hit</span></div><form id="f"><input name="setAttribute"><input name="getAttribute"><input name="removeAttribute"></form>"#,
+    );
+    let result = rt
+        .evaluate(
+            r#"
+            // 1. Baize P0-3a acceptance: camelCase <-> kebab-case round-trip.
+            const div = document.createElement('div');
+            div.dataset.appId = 'foo';
+            const attrBack = div.getAttribute('data-app-id');
+            const dsBack = div.dataset.appId;
+            div.setAttribute('data-multi-word-key', 'bar');
+            const camelBack = div.dataset.multiWordKey;
+
+            // 2. Baize Sudoku pattern: created div/button + HTML-parsed + innerHTML + closest.
+            const board = document.getElementById('board');
+            const cell = document.createElement('div');
+            cell.className = 'cell';
+            cell.dataset.idx = '42';
+            cell.dataset.fixed = '0';
+            board.appendChild(cell);
+
+            const pad = document.getElementById('pad');
+            const btn = document.createElement('button');
+            btn.className = 'pad-btn';
+            btn.dataset.num = '7';
+            pad.appendChild(btn);
+
+            const parsedSpan = document.querySelector('#parsed span');
+            const closestParsed = parsedSpan.closest('[data-idx]');
+            board.insertAdjacentHTML('beforeend', '<div class="dyn" data-idx="99"></div>');
+            const dynCell = board.querySelector('.dyn');
+
+            // 3. SVGElement.dataset.
+            const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            svg.dataset.iconName = 'camera';
+
+            // 4. Object.defineProperty on dataset + Object.freeze(el) private cache identity.
+            Object.defineProperty(div.dataset, 'xVal', { value: '9' });
+            const frozen = document.createElement('div');
+            Object.freeze(frozen);
+            const frozenSame = frozen.dataset === frozen.dataset;
+            frozen.dataset.tagId = 'ok';
+
+            // 5. <form> with shadowed control names still works via native attr ops.
+            const form = document.getElementById('f');
+            form.dataset.formKey = 'safe';
+            const formGot = form.dataset.formKey;
+            const formHas = 'formKey' in form.dataset;
+            delete form.dataset.formKey;
+            const formAfterDel = form.dataset.formKey === undefined;
+
+            // 6. Resilient to deleted/tampered global `_domStringMapKey` & `DOMStringMap`.
+            delete window._domStringMapKey;
+            window.DOMStringMap = null;
+            const fresh = document.createElement('span');
+            fresh.dataset.resilientKey = 'yes';
+
+            return [
+                attrBack,
+                dsBack,
+                camelBack,
+                cell.dataset.idx,
+                cell.dataset.fixed,
+                btn.dataset.num,
+                closestParsed.dataset.idx,
+                closestParsed.dataset.userRole,
+                dynCell.dataset.idx,
+                svg.getAttribute('data-icon-name'),
+                svg.dataset.iconName,
+                div.getAttribute('data-x-val'),
+                frozenSame,
+                frozen.dataset.tagId,
+                formGot,
+                formHas,
+                formAfterDel,
+                fresh.getAttribute('data-resilient-key'),
+                fresh.dataset.resilientKey,
+            ];
+        "#,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!([
+            "foo", "foo", "bar", "42", "0", "7", "3", "admin", "99", "camera", "camera", "9", true,
+            "ok", "safe", true, true, "yes", "yes",
+        ])
+    );
+}
+
+#[test]
 fn test_cloned_script_does_not_rerun() {
     // cloneNode of a subtree whose script already ran must not run the
     // clone's script (started state propagates to the clone).

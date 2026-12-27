@@ -219,6 +219,7 @@ pub fn compile_svg_with_fonts(
             .and_then(|s| s.font_weight)
             .is_some_and(|w| w >= 600),
         opacity: 1.0,
+        color: geom::resolve_svg_ancestor_color(tree, styles, root),
     };
     let mut budget = WalkBudget::new();
     walk(
@@ -261,6 +262,8 @@ struct Ctx {
     /// approximation — identical whenever one factor covers the subtree,
     /// which is how authored artifacts and dimming viewers use it.
     opacity: f32,
+    /// Inherited CSS/SVG `color` for `currentColor` resolution.
+    color: Color,
 }
 
 const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -305,7 +308,7 @@ fn num(v: &str) -> Option<f32> {
 }
 
 /// Attr paint: `none` = transparent, `currentColor` symbolic, else a color.
-fn attr_paint(v: &str) -> Option<SvgPaint> {
+pub(super) fn attr_paint(v: &str) -> Option<SvgPaint> {
     let v = v.trim();
     if v.eq_ignore_ascii_case("none") {
         return Some(SvgPaint::Color(Color(0, 0, 0, 0)));
@@ -316,7 +319,7 @@ fn attr_paint(v: &str) -> Option<SvgPaint> {
     diting_css::parse_color(v).map(SvgPaint::Color)
 }
 
-fn rgba(p: SvgPaint, cs_color: Option<Color>) -> [u8; 4] {
+pub(super) fn rgba(p: SvgPaint, cs_color: Option<Color>) -> [u8; 4] {
     let c = match p {
         SvgPaint::Color(c) => c,
         SvgPaint::CurrentColor => cs_color.unwrap_or(Color(0, 0, 0, 255)),
@@ -500,6 +503,7 @@ fn walk(
     let fill_op = clamp01(attr_f(tree, id, "fill-opacity"));
     let stroke_op = clamp01(attr_f(tree, id, "stroke-opacity"));
 
+    let cur_color = geom::resolve_elem_color(tree, styles, id, ctx.color);
     let next = Ctx {
         m,
         fill: fill.or(ctx.fill),
@@ -511,6 +515,7 @@ fn walk(
         font_size,
         bold,
         opacity: ctx.opacity * group_op,
+        color: cur_color,
     };
 
     // Resolve paints for THIS element's shapes. Draw-time defaults are the
@@ -524,13 +529,15 @@ fn walk(
         c[3] = (c[3] as f32 * next.opacity * stroke_op).round() as u8;
         c
     };
-    let cs_color = cs.and_then(|s| s.color);
     let fill_rgba = Some(dim_fill(
         next.fill
-            .map(|p| rgba(p, cs_color))
+            .map(|p| rgba(p, Some(cur_color)))
             .unwrap_or([0, 0, 0, 255]),
     ));
-    let stroke_rgba = next.stroke.map(|p| rgba(p, cs_color)).map(dim_stroke);
+    let stroke_rgba = next
+        .stroke
+        .map(|p| rgba(p, Some(cur_color)))
+        .map(dim_stroke);
     let sw = stroke_w.unwrap_or(1.0);
 
     let map_all = |pts: &[(f32, f32)]| pts.iter().map(|&p| apply(&m, p)).collect::<Vec<_>>();
@@ -652,7 +659,7 @@ fn walk(
             stroke_paths.insert(id, (vec![mapped.clone()], sw));
             let (d, dof) = norm_dash(&mapped, false);
             emit_stroke_if_any(mapped.clone(), false, stroke_rgba, sw, d.as_ref(), dof, ops);
-            emit_markers(tree, id, markers, &[mapped], sw, ops);
+            emit_markers(tree, id, markers, &[mapped], sw, cur_color, ops);
             bb
         }
         "polyline" | "polygon" => {
@@ -688,7 +695,7 @@ fn walk(
                 }
                 emit_stroke_if_any(mapped.clone(), false, stroke_rgba, sw, d.as_ref(), dof, ops);
             }
-            emit_markers(tree, id, markers, &[mapped], sw, ops);
+            emit_markers(tree, id, markers, &[mapped], sw, cur_color, ops);
             bb
         }
         "path" => {
@@ -727,7 +734,7 @@ fn walk(
                     ops,
                 );
             }
-            emit_markers(tree, id, markers, &all, sw, ops);
+            emit_markers(tree, id, markers, &all, sw, cur_color, ops);
             bb
         }
         "image" => geom::rect_box_mapped(tree, id, &m, view_box_extent, ctx.doc_vp, cur_fs).map(
@@ -788,7 +795,20 @@ fn walk(
         "text" => {
             let user_fs = attr_fs.or(unzoomed_cs_fs).unwrap_or(ctx.font_size);
             geom::layout_svg_text(
-                tree, styles, fonts, id, &m, user_fs, bold, fill_rgba, ops, node_boxes, node_local,
+                tree,
+                styles,
+                fonts,
+                id,
+                &m,
+                user_fs,
+                bold,
+                fill_rgba,
+                next.fill,
+                cur_color,
+                next.opacity,
+                ops,
+                node_boxes,
+                node_local,
             )
         }
         // g, nested svg, unknown containers: recurse and union child bboxes.
@@ -940,7 +960,8 @@ struct MarkerDef {
     points: Vec<(f32, f32)>,
     /// The marker-space point that anchors to the path endpoint.
     ref_pt: (f32, f32),
-    fill: [u8; 4],
+    fill: SvgPaint,
+    own_color: Option<Color>,
 }
 
 fn collect_markers(
@@ -984,16 +1005,24 @@ fn collect_markers(
                 // Fill color: the shape's own CSS class (.m-* in archify)
                 // or attr, else wrong-but-visible black — archify always
                 // classes it.
-                let cs = styles.get(&child).cloned().unwrap_or_default();
+                let cs = styles.get(&child);
                 let fill = cs
-                    .svg_fill
+                    .and_then(|s| s.svg_fill)
                     .or_else(|| {
                         tree.with_node(child, |n| n.get_attribute("fill").map(str::to_string))
                             .flatten()
                             .and_then(|v| attr_paint(&v))
                     })
-                    .map(|p| rgba(p, cs.color))
-                    .unwrap_or([0, 0, 0, 255]);
+                    .unwrap_or(SvgPaint::Color(Color(0, 0, 0, 255)));
+                let parent_css = tree
+                    .with_node(child, |n| n.parent)
+                    .flatten()
+                    .and_then(|p| styles.get(&p))
+                    .and_then(|s| s.color);
+                let own_color = cs
+                    .and_then(|s| s.color)
+                    .filter(|c| Some(*c) != parent_css)
+                    .or_else(|| geom::elem_attr_color(tree, child));
                 let ref_pt = (
                     attr_f(tree, id, "refX").unwrap_or(0.0),
                     attr_f(tree, id, "refY").unwrap_or(0.0),
@@ -1004,6 +1033,7 @@ fn collect_markers(
                         points,
                         ref_pt,
                         fill,
+                        own_color,
                     },
                 );
                 break;
@@ -1024,6 +1054,7 @@ fn emit_markers(
     markers: &HashMap<String, MarkerDef>,
     subpaths: &[Vec<(f32, f32)>],
     sw: f32,
+    host_color: Color,
     ops: &mut Vec<SvgOp>,
 ) {
     let url = |name: &str| {
@@ -1047,6 +1078,7 @@ fn emit_markers(
             subpaths.last().and_then(|s| s.last().copied()),
             dir,
             k,
+            host_color,
         ));
     }
     if let Some(def) = url("marker-start").and_then(|mid| markers.get(&mid))
@@ -1055,11 +1087,17 @@ fn emit_markers(
             end_direction(subpaths, true),
         )
     {
-        ops.push(marker_op(def, Some(first), dir, k));
+        ops.push(marker_op(def, Some(first), dir, k, host_color));
     }
 }
 
-fn marker_op(def: &MarkerDef, at: Option<(f32, f32)>, dir: (f32, f32), k: f32) -> SvgOp {
+fn marker_op(
+    def: &MarkerDef,
+    at: Option<(f32, f32)>,
+    dir: (f32, f32),
+    k: f32,
+    host_color: Color,
+) -> SvgOp {
     let (ex, ey) = at.unwrap_or_default();
     let len = dir.0.hypot(dir.1);
     let (ux, uy) = if len > f32::EPSILON {
@@ -1080,7 +1118,7 @@ fn marker_op(def: &MarkerDef, at: Option<(f32, f32)>, dir: (f32, f32), k: f32) -
         .collect();
     SvgOp::Fill {
         polys: vec![pts],
-        color: def.fill,
+        color: rgba(def.fill, Some(def.own_color.unwrap_or(host_color))),
     }
 }
 
@@ -2213,5 +2251,95 @@ mod tests {
         deep.push_str("</svg>");
         let img = crate::image::decode_svg_bytes(deep.as_bytes());
         assert!(img.is_some());
+    }
+
+    #[test]
+    fn inline_svg_current_color_inherits_from_ancestor_html_and_rasterizes_blue() {
+        // Baize P0-3b acceptance case: ancestor HTML `<div style="color:#007aff">`
+        // drives `<path stroke="currentColor">` all the way through rasterization.
+        let html = r##"<!doctype html><html><body style="margin:0;background:#ffffff">
+            <div style="color:#007aff">
+                <svg width="24" height="24" viewBox="0 0 24 24">
+                    <path stroke="currentColor" stroke-width="2" fill="none" d="M2 12h20"/>
+                </svg>
+            </div>
+        </body></html>"##;
+        let tree = parse_html(html);
+        let styles = super::super::compute_styles(&tree, &[], (100.0, 100.0));
+        let fonts = crate::diting_fonts::font_book();
+        let (_, items, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &tree, &styles, &fonts, 100.0, 100.0, None, None,
+        );
+        let mut canvas = Canvas::new_filled(24, 24, [255, 255, 255, 255]);
+        crate::paint::execute_band(&items, &fonts, &mut canvas, 0.0, 0.0);
+        let center = (12 * 24 + 12) * 4;
+        assert_eq!(
+            &canvas.data[center..center + 4],
+            &[0, 122, 255, 255],
+            "horizontal stroke at (12, 12) must render #007aff blue"
+        );
+
+        // Lucide icon shape (`stroke="currentColor"` on `<svg>` inherited by `<path>`),
+        // plus partial-styles fallback when `<svg>`/`<path>` entries are absent from `styles`.
+        let lucide = r##"<div id="host" style="color:#007aff"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h20"/></svg></div>"##;
+        let ltree = parse_html(lucide);
+        let svg_id = ltree.query_selector("svg").unwrap().unwrap();
+        let path_id = ltree.query_selector("path").unwrap().unwrap();
+        let mut partial_styles = super::super::compute_styles(&ltree, &[], (100.0, 100.0));
+        partial_styles.remove(&svg_id);
+        partial_styles.remove(&path_id);
+        let compiled = compile_svg(&ltree, &partial_styles, svg_id);
+        match compiled.ops.as_slice() {
+            [SvgOp::Stroke { color, .. }] => assert_eq!(
+                *color,
+                [0, 122, 255, 255],
+                "currentColor must walk up to ancestor HTML color even with partial styles"
+            ),
+            other => panic!("expected one blue stroke op: {other:?}"),
+        }
+
+        // Closer overrides: CSS `<g style="color:#34c759">`, SVG attr `<g color="#ff3b30">`,
+        // child CSS override `<path style="color:#5856d6">`, `<use>` host color over `<defs>`,
+        // and `<marker>` resolving `currentColor` against its host path.
+        let overrides = r##"<div style="color:#007aff"><svg viewBox="0 0 40 40">
+            <defs>
+                <g id="ic"><path stroke="currentColor" fill="none" d="M0 0L10 0"/></g>
+                <marker id="arr" refX="0" refY="0" markerWidth="4" markerHeight="4">
+                    <path d="M0 0L4 2L0 4Z" fill="currentColor"/>
+                </marker>
+            </defs>
+            <g style="color:#34c759">
+                <path stroke="currentColor" fill="none" d="M0 5L10 5"/>
+            </g>
+            <g color="#ff3b30">
+                <path stroke="currentColor" fill="none" d="M0 10L10 10"/>
+                <path style="color:#5856d6" stroke="currentColor" fill="none" d="M0 15L10 15"/>
+            </g>
+            <g style="color:#ff9500">
+                <use href="#ic"/>
+                <line x1="0" y1="20" x2="10" y2="20" stroke="currentColor" marker-end="url(#arr)"/>
+            </g>
+        </svg></div>"##;
+        let r = compile_of(overrides);
+        let colors: Vec<[u8; 4]> = r
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                SvgOp::Stroke { color, .. } | SvgOp::Fill { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            colors,
+            vec![
+                [52, 199, 89, 255], // <g style="color:#34c759">
+                [255, 59, 48, 255], // <g color="#ff3b30">
+                [88, 86, 214, 255], // <path style="color:#5856d6">
+                [255, 149, 0, 255], // <use href="#ic"> inherits host #ff9500
+                [255, 149, 0, 255], // <line> stroke
+                [255, 149, 0, 255], // <marker> fill="currentColor" resolves against host #ff9500
+            ],
+            "all SVG currentColor inheritance/override cases must resolve accurately"
+        );
     }
 }

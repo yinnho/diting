@@ -415,7 +415,9 @@ pub(super) fn element_box(
         .flatten()
         .unwrap_or(false);
     if replaced {
-        paint_replaced(cx, out, dom_id, alpha, bg_rect, child_xf, prebake, rect);
+        paint_replaced(
+            cx, out, dom_id, alpha, bg_rect, child_xf, prebake, rect, radii,
+        );
     }
     // A clipping element constrains its DESCENDANTS' paint (its own
     // bg/border above are not clipped) to the padding box — the

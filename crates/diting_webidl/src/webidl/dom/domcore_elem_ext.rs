@@ -4,14 +4,19 @@
 use crate::webidl::core::v8_helpers::rv_opt;
 use v8::Local;
 
+use super::domcore_elem_attr::{
+    get_element_attr_native, has_element_attr_native, remove_element_attr_native,
+    set_element_attr_native,
+};
 use super::domcore_elem_box::install_element_box_and_mutators;
 use super::domcore_elem_query::install_element_aria_and_shadow;
 use super::domcore_node::nid_i32;
 use crate::webidl::core::v8_util::{
-    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, priv_get, priv_get_val_obj, priv_set,
-    prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
+    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, priv_get, priv_get_fn, priv_get_obj,
+    priv_get_val_obj, priv_set, prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
 };
 use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
+use crate::webidl::cssom::css_dom::{PRIV_DSM_CTOR, PRIV_DSM_KEY};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
     RawCb, alloc_patch_slot, make_native_fn, read_patch_slot,
@@ -21,11 +26,14 @@ use crate::webidl::svg::svg_lists::reflect_get;
 use crate::webidl::svg::svg_values::{set_num, svg_dacc, svg_dmth, svg_throw_dom};
 
 const PRIV_DATASET_ELEM: &[u8] = b"diting#dataset_elem";
+const PRIV_DATASET_CACHE: &[u8] = b"diting#dataset_cache";
+const PRIV_DATASET_HANDLER: &[u8] = b"diting#g:dataset_handler";
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_el_click, cb_el_focus, cb_el_blur, cb_popover_get, cb_popover_set, cb_show_popover,
     cb_hide_popover, cb_toggle_popover, cb_popover_timer, cb_attach_internals, cb_dataset_get,
     cb_ds_px_get, cb_ds_px_set, cb_ds_px_has, cb_ds_px_del, cb_ds_px_keys, cb_ds_px_gopd,
+    cb_ds_px_def,
 );
 
 // ---------- click / focus / blur --------------------------------------------
@@ -653,6 +661,8 @@ webidl_cb!(fn cb_attach_internals(scope, args, mut rv) {
     }
 });
 
+/// HTML §3.2.6.6: only ASCII uppercase `A..=Z` converts to `'-' + lower`;
+/// non-ASCII code points pass through unchanged.
 fn camel_to_data_attr(k: &str) -> String {
     let mut out = String::with_capacity(5 + k.len() + 4);
     out.push_str("data-");
@@ -661,9 +671,7 @@ fn camel_to_data_attr(k: &str) -> String {
             out.push('-');
             out.push(c.to_ascii_lowercase());
         } else {
-            for lc in c.to_lowercase() {
-                out.push(lc);
-            }
+            out.push(c);
         }
     }
     out
@@ -693,6 +701,30 @@ fn has_hyphen_ascii_lower(s: &str) -> bool {
         .any(|i| bytes[i] == b'-' && bytes[i + 1].is_ascii_lowercase())
 }
 
+fn validate_dataset_key(scope: &mut v8::PinScope<'_, '_>, key_str: &str) -> Option<String> {
+    if has_hyphen_ascii_lower(key_str) {
+        svg_throw_dom(
+            scope,
+            "Failed to set a named property on 'DOMStringMap': property name cannot contain a hyphen followed by a lowercase ASCII letter.",
+            "SyntaxError",
+        );
+        return None;
+    }
+    let an = camel_to_data_attr(key_str);
+    if an
+        .bytes()
+        .any(|b| b <= 0x20 || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'=' | b'<' | b'&' | 0x7f))
+    {
+        svg_throw_dom(
+            scope,
+            "Failed to set a named property on 'DOMStringMap': not a valid XML Name.",
+            "InvalidCharacterError",
+        );
+        return None;
+    }
+    Some(an)
+}
+
 fn ds_elem<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     target: Local<'_, v8::Value>,
@@ -700,25 +732,89 @@ fn ds_elem<'s>(
     priv_get_val_obj(scope, target, PRIV_DATASET_ELEM)
 }
 
+fn ds_get_attr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    attr: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    if nid_i32(scope, el).is_some() {
+        get_element_attr_native(scope, global, el, attr)
+    } else {
+        call_method(scope, el, "getAttribute", &[attr])
+    }
+}
+
+fn ds_has_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    attr: Local<'_, v8::Value>,
+) -> bool {
+    if nid_i32(scope, el).is_some() {
+        has_element_attr_native(scope, global, el, attr)
+    } else {
+        call_method(scope, el, "getAttribute", &[attr]).is_some_and(|x| !x.is_null())
+    }
+}
+
+fn ds_set_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    attr: Local<'_, v8::Value>,
+    val: Local<'_, v8::Value>,
+) -> bool {
+    if nid_i32(scope, el).is_some() {
+        v8::tc_scope!(let tc, scope);
+        set_element_attr_native(tc, global, el, attr, val);
+        if tc.has_caught() {
+            tc.rethrow();
+            return false;
+        }
+        true
+    } else {
+        call_method(scope, el, "setAttribute", &[attr, val]).is_some()
+    }
+}
+
+fn ds_rm_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    attr: Local<'_, v8::Value>,
+) -> bool {
+    if nid_i32(scope, el).is_some() {
+        v8::tc_scope!(let tc, scope);
+        remove_element_attr_native(tc, global, el, attr);
+        if tc.has_caught() {
+            tc.rethrow();
+            return false;
+        }
+        true
+    } else {
+        call_method(scope, el, "removeAttribute", &[attr]).is_some()
+    }
+}
+
 webidl_cb!(fn cb_ds_px_get(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
     let receiver = args.get(2);
+    let global = scope.get_current_context().global(scope);
     if k.is_string()
-        && let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
-            let key_str = ks.to_rust_string_lossy(scope);
-            if !has_hyphen_ascii_lower(&key_str) {
-                let an = camel_to_data_attr(&key_str);
-                let attr = v8_str(scope, &an);
-                if let Some(v) =
-                    call_method(scope, el, "getAttribute", &[attr.into()]).filter(|x| !x.is_null())
-                {
-                    rv.set(v);
-                    return;
-                }
+        && let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope))
+    {
+        let key_str = ks.to_rust_string_lossy(scope);
+        if !has_hyphen_ascii_lower(&key_str) {
+            let an = camel_to_data_attr(&key_str);
+            let attr = v8_str(scope, &an);
+            if let Some(v) = ds_get_attr(scope, global, el, attr.into()).filter(|x| !x.is_null()) {
+                rv.set(v);
+                return;
             }
         }
-    let global = scope.get_current_context().global(scope);
+    }
     if let Some(to) = as_obj(target) {
         rv_opt(&mut rv, reflect_get(scope, global, to, k, receiver));
     }
@@ -728,8 +824,8 @@ webidl_cb!(fn cb_ds_px_set(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
     let v = args.get(2);
+    let global = scope.get_current_context().global(scope);
     if !k.is_string() {
-        let global = scope.get_current_context().global(scope);
         if let Some(refl) = prop_obj(scope, global, "Reflect") {
             rv_opt(&mut rv, call_method(scope, refl, "set", &[target, k, v, args.get(3)]));
         }
@@ -741,54 +837,76 @@ webidl_cb!(fn cb_ds_px_set(scope, args, mut rv) {
         v.to_string(scope),
     ) {
         let key_str = ks.to_rust_string_lossy(scope);
-        let bytes = key_str.as_bytes();
-        for i in 0..bytes.len().saturating_sub(1) {
-            if bytes[i] == b'-' && bytes[i + 1].is_ascii_lowercase() {
-                svg_throw_dom(
-                    scope,
-                    "Failed to set a named property on 'DOMStringMap': property name cannot contain a hyphen followed by a lowercase ASCII letter.",
-                    "SyntaxError",
-                );
-                return;
-            }
-        }
-        let an = camel_to_data_attr(&key_str);
-        if an.bytes().any(|b| {
-            b <= 0x20 || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'=' | b'<' | b'&' | 0x7f)
-        }) {
-            svg_throw_dom(
-                scope,
-                "Failed to set a named property on 'DOMStringMap': not a valid XML Name.",
-                "InvalidCharacterError",
-            );
+        let Some(an) = validate_dataset_key(scope, &key_str) else {
             return;
-        }
+        };
         let attr = v8_str(scope, &an);
-        if call_method(scope, el, "setAttribute", &[attr.into(), vs.into()]).is_none() {
+        if !ds_set_attr(scope, global, el, attr.into(), vs.into()) {
             return;
         }
         rv.set_bool(true);
     }
 });
 
+webidl_cb!(fn cb_ds_px_def(scope, args, mut rv) {
+    let target = args.get(0);
+    let k = args.get(1);
+    let desc_v = args.get(2);
+    let global = scope.get_current_context().global(scope);
+    if !k.is_string() {
+        if let Some(refl) = prop_obj(scope, global, "Reflect") {
+            rv_opt(
+                &mut rv,
+                call_method(scope, refl, "defineProperty", &[target, k, desc_v]),
+            );
+        }
+        return;
+    }
+    let (Some(el), Some(desc)) = (ds_elem(scope, target), as_obj(desc_v)) else {
+        rv.set_bool(false);
+        return;
+    };
+    let has_get = get_prop(scope, desc, "get").is_some_and(|v| !v.is_undefined());
+    let has_set = get_prop(scope, desc, "set").is_some_and(|v| !v.is_undefined());
+    if has_get || has_set {
+        rv.set_bool(false);
+        return;
+    }
+    let Some(ks) = k.to_string(scope) else {
+        return;
+    };
+    let key_str = ks.to_rust_string_lossy(scope);
+    let Some(an) = validate_dataset_key(scope, &key_str) else {
+        return;
+    };
+    let val = get_prop(scope, desc, "value").unwrap_or_else(|| v8::undefined(scope).into());
+    let Some(vs) = val.to_string(scope) else {
+        return;
+    };
+    let attr = v8_str(scope, &an);
+    if !ds_set_attr(scope, global, el, attr.into(), vs.into()) {
+        return;
+    }
+    rv.set_bool(true);
+});
+
 webidl_cb!(fn cb_ds_px_has(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
+    let global = scope.get_current_context().global(scope);
     if k.is_string()
-        && let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
-            let key_str = ks.to_rust_string_lossy(scope);
-            if !has_hyphen_ascii_lower(&key_str) {
-                let an = camel_to_data_attr(&key_str);
-                let attr = v8_str(scope, &an);
-                if call_method(scope, el, "getAttribute", &[attr.into()])
-                    .is_some_and(|x| !x.is_null())
-                {
-                    rv.set_bool(true);
-                    return;
-                }
+        && let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope))
+    {
+        let key_str = ks.to_rust_string_lossy(scope);
+        if !has_hyphen_ascii_lower(&key_str) {
+            let an = camel_to_data_attr(&key_str);
+            let attr = v8_str(scope, &an);
+            if ds_has_attr(scope, global, el, attr.into()) {
+                rv.set_bool(true);
+                return;
             }
         }
-    let global = scope.get_current_context().global(scope);
+    }
     let ok = prop_obj(scope, global, "Reflect")
         .and_then(|r| call_method(scope, r, "has", &[target, k]))
         .is_some_and(|x| x.boolean_value(scope));
@@ -798,8 +916,8 @@ webidl_cb!(fn cb_ds_px_has(scope, args, mut rv) {
 webidl_cb!(fn cb_ds_px_del(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
+    let global = scope.get_current_context().global(scope);
     if !k.is_string() {
-        let global = scope.get_current_context().global(scope);
         if let Some(refl) = prop_obj(scope, global, "Reflect") {
             rv_opt(&mut rv, call_method(scope, refl, "deleteProperty", &[target, k]));
         }
@@ -813,7 +931,7 @@ webidl_cb!(fn cb_ds_px_del(scope, args, mut rv) {
         }
         let an = camel_to_data_attr(&key_str);
         let attr = v8_str(scope, &an);
-        if call_method(scope, el, "removeAttribute", &[attr.into()]).is_none() {
+        if !ds_rm_attr(scope, global, el, attr.into()) {
             return;
         }
         rv.set_bool(true);
@@ -823,43 +941,46 @@ webidl_cb!(fn cb_ds_px_del(scope, args, mut rv) {
 webidl_cb!(fn cb_ds_px_keys(scope, args, mut rv) {
     let out = v8::Array::new(scope, 0);
     if let Some(el) = ds_elem(scope, args.get(0))
-        && let Some(nid_i) = nid_i32(scope, el) {
-            let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
-            let mut oi = 0u32;
-            for s in names {
-                if s.starts_with("data-") {
-                    let cv = v8_str(scope, &data_attr_to_camel(&s));
-                    out.set_index(scope, oi, cv.into());
-                    oi += 1;
-                }
+        && let Some(nid_i) = nid_i32(scope, el)
+    {
+        let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i))
+            .unwrap_or_default();
+        let mut oi = 0u32;
+        for s in names {
+            if let Some(rest) = s.strip_prefix("data-")
+                && !rest.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                let cv = v8_str(scope, &data_attr_to_camel(&s));
+                out.set_index(scope, oi, cv.into());
+                oi += 1;
             }
         }
+    }
     rv.set(out.into());
 });
 
 webidl_cb!(fn cb_ds_px_gopd(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
+    let global = scope.get_current_context().global(scope);
     if k.is_string()
-        && let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
-            let key_str = ks.to_rust_string_lossy(scope);
-            if !has_hyphen_ascii_lower(&key_str) {
-                let an = camel_to_data_attr(&key_str);
-                let attr = v8_str(scope, &an);
-                if let Some(v) =
-                    call_method(scope, el, "getAttribute", &[attr.into()]).filter(|x| !x.is_null())
-                {
-                    let d = v8::Object::new(scope);
-                    set_prop(scope, d, "value", v);
-                    set_bool(scope, d, "writable", true);
-                    set_bool(scope, d, "enumerable", true);
-                    set_bool(scope, d, "configurable", true);
-                    rv.set(d.into());
-                    return;
-                }
+        && let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope))
+    {
+        let key_str = ks.to_rust_string_lossy(scope);
+        if !has_hyphen_ascii_lower(&key_str) {
+            let an = camel_to_data_attr(&key_str);
+            let attr = v8_str(scope, &an);
+            if let Some(v) = ds_get_attr(scope, global, el, attr.into()).filter(|x| !x.is_null()) {
+                let d = v8::Object::new(scope);
+                set_prop(scope, d, "value", v);
+                set_bool(scope, d, "writable", true);
+                set_bool(scope, d, "enumerable", true);
+                set_bool(scope, d, "configurable", true);
+                rv.set(d.into());
+                return;
             }
         }
-    let global = scope.get_current_context().global(scope);
+    }
     if let Some(refl) = prop_obj(scope, global, "Reflect") {
         rv_opt(&mut rv, call_method(scope, refl, "getOwnPropertyDescriptor", &[target, k]));
     }
@@ -868,19 +989,27 @@ webidl_cb!(fn cb_ds_px_gopd(scope, args, mut rv) {
 // data slot: `shared_handler_obj`
 webidl_cb!(fn cb_dataset_get(scope, args, mut rv) -> Option<()> {
     let this = args.this();
-    if let Some(ds) = get_prop(scope, this, "_dataset").filter(|v| v.boolean_value(scope)) {
+    if let Some(ds) = priv_get(scope, this, PRIV_DATASET_CACHE).filter(|v| !v.is_null_or_undefined())
+    {
         rv.set(ds);
         return None;
     }
-    let handler = read_patch_slot(scope, args.data()).and_then(as_obj)?;
-    let global = scope.get_current_context().global(scope);
-    let dsm_ctor = prop_fn(scope, global, "DOMStringMap")?;
-    let key =
-        get_prop(scope, global, "_domStringMapKey").unwrap_or_else(|| v8::undefined(scope).into());
+    let elem_global = if let Some(c) = this.get_creation_context(scope) {
+        c.global(scope)
+    } else {
+        scope.get_current_context().global(scope)
+    };
+    let handler = priv_get_obj(scope, elem_global, PRIV_DATASET_HANDLER)
+        .or_else(|| read_patch_slot(scope, args.data()).and_then(as_obj))?;
+    let dsm_ctor = priv_get_fn(scope, elem_global, PRIV_DSM_CTOR)
+        .or_else(|| prop_fn(scope, elem_global, "DOMStringMap"))?;
+    let key = priv_get(scope, elem_global, PRIV_DSM_KEY)
+        .or_else(|| get_prop(scope, elem_global, "_domStringMapKey"))
+        .unwrap_or_else(|| v8::undefined(scope).into());
     let target = dsm_ctor.new_instance(scope, &[key])?;
     priv_set(scope, target, PRIV_DATASET_ELEM, this.into());
     if let Some(px) = crate::webidl::core::dispatch::new_platform_proxy(scope, target, handler) {
-        def_own_hidden(scope, this, "_dataset", px.into());
+        priv_set(scope, this, PRIV_DATASET_CACHE, px.into());
         rv.set(px.into());
     }
 });
@@ -911,6 +1040,7 @@ pub(crate) fn install_element_ext(
     for (tn, arity, cb) in [
         ("get", 3, cb_ds_px_get as RawCb),
         ("set", 4, cb_ds_px_set as RawCb),
+        ("defineProperty", 3, cb_ds_px_def as RawCb),
         ("has", 2, cb_ds_px_has as RawCb),
         ("deleteProperty", 2, cb_ds_px_del as RawCb),
         ("ownKeys", 1, cb_ds_px_keys as RawCb),
@@ -920,6 +1050,7 @@ pub(crate) fn install_element_ext(
             set_prop(scope, h, tn, f.into());
         }
     }
+    priv_set(scope, global, PRIV_DATASET_HANDLER, h.into());
     let h_slot = alloc_patch_slot(scope, global, h.into());
     svg_dacc(scope, ep, "dataset", cb_dataset_get, None, Some(h_slot));
 

@@ -22,7 +22,7 @@ use crate::types::{
 use geom::{
     ClipEntry, active_clip_bbox, build_box_quad, build_shadow_quad, build_textured_uniform,
     color_norm, current_clip_params, estimate_text_tile_bounds, hash_text_or_replaced_tile,
-    hash_u64, intersect_rect, mat_mul, pack_radii,
+    hash_u64, intersect_rect, mapped_screen_rect, mat_mul, pack_radii,
 };
 pub(crate) use heuristic::is_gpu_worthwhile;
 
@@ -482,15 +482,38 @@ pub(super) fn compile_band_into(
                 {
                     continue;
                 }
-                let extra_clip = if cur_xf.is_none() {
+                let extra_clip = if let Some(m) = cur_xf {
+                    // Under axis-aligned transforms (translate/scale), map the
+                    // replaced element box `rect` into screen space so
+                    // `object-fit: cover` / `object-position` still clip
+                    // strictly to the element box on GPU. For rotated/skewed
+                    // transforms where `paint_rect` exceeds `rect`, bail to
+                    // CPU so the rotated clip rect stays exact.
+                    if m[1].abs() < 1e-6 && m[2].abs() < 1e-6 {
+                        mapped_screen_rect(
+                            m,
+                            f64::from(rect.x),
+                            f64::from(rect.y),
+                            f64::from(rect.width),
+                            f64::from(rect.height),
+                        )
+                    } else {
+                        let overflows = paint_rect.x < rect.x - 0.5
+                            || paint_rect.y < rect.y - 0.5
+                            || paint_rect.x + paint_rect.width > rect.x + rect.width + 0.5
+                            || paint_rect.y + paint_rect.height > rect.y + rect.height + 0.5;
+                        if overflows {
+                            return None;
+                        }
+                        None
+                    }
+                } else {
                     Some([
                         (rect.x - dx).round(),
                         (rect.y - dy).round(),
                         (rect.x + rect.width - dx).round(),
                         (rect.y + rect.height - dy).round(),
                     ])
-                } else {
-                    None
                 };
                 if let Some(gpu_cid) = image.gpu_canvas_id() {
                     // Zero-copy VRAM canvas binding: verify texture exists before queuing draw.

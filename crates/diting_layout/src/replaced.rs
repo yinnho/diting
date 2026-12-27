@@ -3,19 +3,26 @@
 //! The public entry points stay re-exported from the crate root. This
 //! module names the style, image, and text helpers it calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use diting_css::{
-    ComputedStyle, Display as CssDisplay, ObjectFit, ObjectPositionPart, PositionMode,
+    AlignMode, ComputedStyle, Display as CssDisplay, FlexDirection as CssFlexDirection,
+    FlexWrapMode, GridTrack, JustifyMode, Length, ObjectFit, ObjectPositionPart, PositionMode,
+    TrackSize,
 };
 use diting_dom::tree::{DomTree, NodeId};
-use diting_taffy::prelude::{Dimension, LengthPercentage, Position, Size, Style};
+use diting_taffy::prelude::{
+    AvailableSpace, Dimension, LengthPercentage, LengthPercentageAuto, Position, Size, Style,
+};
+use diting_taffy::style::{AlignSelf, GridPlacement};
 
 use crate::Rect;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::{self, DecodedImage};
-use crate::style_map::side_px;
+use crate::solve_fixup::{SolveAborted, re_solve_taffy};
+use crate::style_map::{grid_line, side_px};
 use crate::svg;
+use crate::text::FontBook;
 use crate::text_run::{TextLeaf, selected_option_label};
 
 /// Tags whose layout box is a replaced leaf: intrinsic size + aspect ratio,
@@ -237,13 +244,170 @@ pub fn object_paint_rect(
     }
 }
 
-/// CSS 2.1 §10.5: a percentage height resolves only when the containing
-/// block's height is specified EXPLICITLY; against a content-sized
-/// (indefinite) ancestor the percentage behaves as `auto`. Walk the DOM
-/// ancestors of `id`: Px (or a viewport unit already folded to px at
-/// cascade) is definite; Percent/Calc defers the question one level up;
-/// auto/keywords/nothing stops the walk as indefinite. The document root
-/// counts as definite — its percentage resolves against the viewport.
+fn is_fixed_px_track(t: &GridTrack) -> bool {
+    match t {
+        GridTrack::Px(_) => true,
+        GridTrack::MinMax {
+            min: TrackSize::Px(a),
+            max: TrackSize::Px(b),
+        } => (a - b).abs() < f32::EPSILON,
+        _ => false,
+    }
+}
+
+fn is_definite_or_fr_track(t: &GridTrack) -> bool {
+    match t {
+        GridTrack::Px(_)
+        | GridTrack::Percent(_)
+        | GridTrack::Fr(_)
+        | GridTrack::Calc { .. }
+        | GridTrack::Math { .. } => true,
+        GridTrack::MinMax { max, .. } => matches!(
+            max,
+            TrackSize::Px(_)
+                | TrackSize::Percent(_)
+                | TrackSize::Fr(_)
+                | TrackSize::Calc { .. }
+                | TrackSize::Math { .. }
+        ),
+        _ => false,
+    }
+}
+
+fn auto_rows_has_fixed_px(spec: Option<&str>) -> bool {
+    let Some(s) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    s.split_whitespace().all(|tok| {
+        tok.strip_suffix("px")
+            .and_then(|n| n.trim().parse::<f32>().ok())
+            .is_some_and(|v| v.is_finite() && v > 0.0)
+    })
+}
+
+/// Whether `id`'s containing block has a definite inline width (not
+/// shrink-to-fit): document root, explicit `px`, normal-flow block chain,
+/// stretched/flexed flex item, or explicit-column grid item.
+pub(super) fn cb_width_definite(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    id: NodeId,
+) -> bool {
+    let mut cur = tree.with_node(id, |n| n.parent).flatten();
+    while let Some(nid) = cur {
+        let parent = tree.with_node(nid, |n| n.parent).flatten();
+        if parent.is_none() {
+            return true;
+        }
+        let Some(s) = styles.get(&nid) else {
+            return false;
+        };
+        match s.width {
+            Some(Length::Px(_)) => return true,
+            Some(Length::Percent(_)) | Some(Length::Calc { .. }) => {
+                if matches!(
+                    s.position,
+                    Some(PositionMode::Absolute | PositionMode::Fixed)
+                ) {
+                    return true;
+                }
+                cur = parent;
+                continue;
+            }
+            _ => {}
+        }
+        if matches!(
+            s.position,
+            Some(PositionMode::Absolute | PositionMode::Fixed)
+        ) {
+            return s.left.is_some_and(|l| !matches!(l, Length::Auto))
+                && s.right.is_some_and(|l| !matches!(l, Length::Auto));
+        }
+        if s.float_side.is_some()
+            || matches!(
+                s.display,
+                Some(
+                    CssDisplay::Inline
+                        | CssDisplay::InlineBlock
+                        | CssDisplay::Table
+                        | CssDisplay::TableCell
+                )
+            )
+        {
+            return false;
+        }
+        if let Some(pid) = parent
+            && let Some(ps) = styles.get(&pid)
+        {
+            match ps.display {
+                Some(CssDisplay::Flex) => {
+                    let col = matches!(
+                        ps.flex_direction,
+                        Some(CssFlexDirection::Column | CssFlexDirection::ColumnReverse)
+                    );
+                    if col {
+                        let stretches = matches!(s.align_self, Some(AlignMode::Stretch))
+                            || (s.align_self.is_none()
+                                && matches!(ps.align_items, None | Some(AlignMode::Stretch)));
+                        let no_auto_hmargin = !matches!(s.margin.left, Some(Length::Auto))
+                            && !matches!(s.margin.right, Some(Length::Auto));
+                        if stretches && no_auto_hmargin {
+                            cur = Some(pid);
+                            continue;
+                        }
+                        return false;
+                    }
+                    let grow = s.flex_grow.unwrap_or(0.0);
+                    let shrink = s.flex_shrink.unwrap_or(1.0);
+                    if matches!(s.flex_basis, Some(Length::Px(_))) && grow == 0.0 && shrink == 0.0 {
+                        return true;
+                    }
+                    if grow > 0.0
+                        || matches!(
+                            s.flex_basis,
+                            Some(Length::Px(_) | Length::Percent(_) | Length::Calc { .. })
+                        )
+                    {
+                        cur = Some(pid);
+                        continue;
+                    }
+                    return false;
+                }
+                Some(CssDisplay::Grid) => {
+                    if let Some(cols) = ps.grid_template_columns.as_deref()
+                        && !cols.is_empty()
+                    {
+                        if cols.iter().all(is_fixed_px_track) {
+                            return true;
+                        }
+                        cur = Some(pid);
+                        continue;
+                    }
+                    if ps
+                        .grid_cols_specified
+                        .as_deref()
+                        .is_some_and(|g| !g.trim().is_empty())
+                    {
+                        cur = Some(pid);
+                        continue;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// CSS 2.1 §10.5, CSS Sizing 4 §5.2, CSS Flexbox §9.8 & CSS Grid §11: a
+/// percentage height resolves when the containing block has a definite block
+/// size — explicit `px`, percentage chain reaching a definite ancestor,
+/// `aspect-ratio` + definite width, abspos with both `top` & `bottom`, a
+/// flexed/stretched flex item inside a definite-height flex container, or a
+/// stretched grid item in definite/fr row tracks. The document root counts as
+/// definite (resolving against the viewport).
 pub(super) fn cb_height_definite(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -251,26 +415,108 @@ pub(super) fn cb_height_definite(
 ) -> bool {
     let mut cur = tree.with_node(id, |n| n.parent).flatten();
     while let Some(nid) = cur {
-        if tree.with_node(nid, |n| n.parent).flatten().is_none() {
+        let parent = tree.with_node(nid, |n| n.parent).flatten();
+        if parent.is_none() {
             return true;
         }
-        match styles.get(&nid).and_then(|s| s.height) {
-            Some(diting_css::Length::Px(_)) => return true,
-            Some(diting_css::Length::Percent(_)) | Some(diting_css::Length::Calc { .. }) => {
-                cur = tree.with_node(nid, |n| n.parent).flatten();
-            }
-            _ => {
-                // CSS Sizing 4 §5.2: a definite width paired with a positive
-                // aspect-ratio makes the box's block size definite.
-                if styles.get(&nid).is_some_and(|s| {
-                    s.aspect_ratio.is_some_and(|ar| ar.is_finite() && ar > 0.0)
-                        && matches!(s.width, Some(diting_css::Length::Px(_)))
-                }) {
+        let Some(s) = styles.get(&nid) else {
+            return false;
+        };
+        let abspos = matches!(
+            s.position,
+            Some(PositionMode::Absolute | PositionMode::Fixed)
+        );
+        match s.height {
+            Some(Length::Px(_)) => return true,
+            Some(Length::Percent(_)) | Some(Length::Calc { .. }) => {
+                if abspos {
                     return true;
                 }
-                return false;
+                cur = parent;
+                continue;
+            }
+            _ => {}
+        }
+        if abspos
+            && s.top.is_some_and(|l| !matches!(l, Length::Auto))
+            && s.bottom.is_some_and(|l| !matches!(l, Length::Auto))
+        {
+            return true;
+        }
+        // CSS Sizing 4 §5.2: a definite width paired with a positive
+        // aspect-ratio makes the box's block size definite.
+        if s.aspect_ratio.is_some_and(|ar| ar.is_finite() && ar > 0.0)
+            && (matches!(s.width, Some(Length::Px(_)))
+                || (matches!(s.width, Some(Length::Percent(_) | Length::Calc { .. }))
+                    && cb_width_definite(tree, styles, nid)))
+        {
+            return true;
+        }
+        if !abspos
+            && let Some(pid) = parent
+            && let Some(ps) = styles.get(&pid)
+        {
+            match ps.display {
+                Some(CssDisplay::Flex) => {
+                    let col = matches!(
+                        ps.flex_direction,
+                        Some(CssFlexDirection::Column | CssFlexDirection::ColumnReverse)
+                    );
+                    if col {
+                        let grow = s.flex_grow.unwrap_or(0.0);
+                        let shrink = s.flex_shrink.unwrap_or(1.0);
+                        if matches!(s.flex_basis, Some(Length::Px(_)))
+                            && grow == 0.0
+                            && shrink == 0.0
+                        {
+                            return true;
+                        }
+                        if grow > 0.0
+                            || matches!(
+                                s.flex_basis,
+                                Some(Length::Px(_) | Length::Percent(_) | Length::Calc { .. })
+                            )
+                        {
+                            cur = Some(pid);
+                            continue;
+                        }
+                    } else {
+                        let single_line = ps.flex_wrap != Some(FlexWrapMode::Wrap);
+                        let stretches = matches!(s.align_self, Some(AlignMode::Stretch))
+                            || (s.align_self.is_none()
+                                && matches!(ps.align_items, None | Some(AlignMode::Stretch)));
+                        let no_auto_vmargin = !matches!(s.margin.top, Some(Length::Auto))
+                            && !matches!(s.margin.bottom, Some(Length::Auto));
+                        if single_line && stretches && no_auto_vmargin {
+                            cur = Some(pid);
+                            continue;
+                        }
+                    }
+                }
+                Some(CssDisplay::Grid) => {
+                    let stretches = matches!(s.align_self, Some(AlignMode::Stretch))
+                        || (s.align_self.is_none()
+                            && matches!(ps.align_items, None | Some(AlignMode::Stretch)));
+                    if stretches {
+                        if let Some(rows) = ps.grid_template_rows.as_deref()
+                            && !rows.is_empty()
+                        {
+                            if rows.iter().all(is_fixed_px_track) {
+                                return true;
+                            }
+                            if rows.iter().any(is_definite_or_fr_track) {
+                                cur = Some(pid);
+                                continue;
+                            }
+                        } else if auto_rows_has_fixed_px(ps.grid_auto_rows_specified.as_deref()) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        return false;
     }
     false
 }
@@ -631,6 +877,62 @@ pub(crate) fn build_replaced_leaf(
         position,
         ..Default::default()
     };
+    // Flex/Grid item properties apply to replaced elements directly (e.g.
+    // `<img style="flex:1; min-height:0">` or `<img style="align-self:center">`).
+    if let Some(fg) = style.flex_grow {
+        s.flex_grow = fg;
+    }
+    if let Some(fs) = style.flex_shrink {
+        s.flex_shrink = fs;
+    }
+    if let Some(fb) = style.flex_basis {
+        s.flex_basis = match fb {
+            Length::Px(px) => Dimension::length(px),
+            Length::Percent(p) => Dimension::percent(p / 100.0),
+            Length::Calc { percent, .. } => Dimension::percent(percent / 100.0),
+            Length::Auto | Length::MinContent | Length::MaxContent | Length::FitContent => {
+                Dimension::auto()
+            }
+        };
+    }
+    if let Some(a) = style.align_self {
+        s.align_self = Some(match a {
+            AlignMode::Stretch => AlignSelf::STRETCH,
+            AlignMode::FlexStart | AlignMode::Start => AlignSelf::FLEX_START,
+            AlignMode::Center => AlignSelf::CENTER,
+            AlignMode::FlexEnd | AlignMode::End => AlignSelf::FLEX_END,
+        });
+    }
+    if let Some(j) = style.justify_self {
+        s.justify_self = Some(match j {
+            JustifyMode::Stretch => AlignSelf::STRETCH,
+            JustifyMode::Center => AlignSelf::CENTER,
+            JustifyMode::FlexEnd | JustifyMode::End => AlignSelf::FLEX_END,
+            _ => AlignSelf::FLEX_START,
+        });
+    }
+    if let Some(name) = &style.grid_area {
+        let start = GridPlacement::NamedLine(format!("{name}-start"), 1);
+        let end = GridPlacement::NamedLine(format!("{name}-end"), 1);
+        s.grid_row = diting_taffy::geometry::Line {
+            start: start.clone(),
+            end: end.clone(),
+        };
+        s.grid_column = diting_taffy::geometry::Line { start, end };
+    } else if style.grid_row_start.is_some()
+        || style.grid_row_end.is_some()
+        || style.grid_column_start.is_some()
+        || style.grid_column_end.is_some()
+    {
+        s.grid_row = diting_taffy::geometry::Line {
+            start: grid_line(&style.grid_row_start),
+            end: grid_line(&style.grid_row_end),
+        };
+        s.grid_column = diting_taffy::geometry::Line {
+            start: grid_line(&style.grid_column_start),
+            end: grid_line(&style.grid_column_end),
+        };
+    }
     if style.margin.top.is_some()
         || style.margin.right.is_some()
         || style.margin.bottom.is_some()
@@ -665,19 +967,6 @@ pub(crate) fn build_replaced_leaf(
         bottom: bw(bb),
         left: bw(bl),
     };
-    // The strut descent bakes into the leaf's DEFINITE height (line-box
-    // bookkeeping; collect subtracts it back from the rect). taffy's ratio
-    // transfer off that height — the cyclic-percent case, where a percent
-    // width against a content-sized ancestor can't resolve and the width
-    // derives from the height — must land on nat_w, not nat_w + strut×ratio
-    // (the +9px hero width). Fold the strut into the denominator instead.
-    // Both-definite leaves never transfer (the ratio is inert there) and the
-    // width→height direction can't fire for inline atoms — their height arm
-    // is always the baked definite length — so the compensated ratio only
-    // ever feeds the height→width transfer. Block-level callers pass strut
-    // 0 and keep the raw natural ratio.
-    s.aspect_ratio =
-        (ratio_transfer && nat_w > 0.0 && nat_h > 0.0).then_some(nat_w / (nat_h + strut_descent));
     // min-width / max-width / min-height / max-height clamp replaced boxes
     // just like normal boxes (e.g. `<svg width="-80" style="min-width:80px">`).
     let (pt, pr, pb, pl) = (
@@ -705,63 +994,459 @@ pub(crate) fn build_replaced_leaf(
         width: crate::style_map::lpa_clamp(style.max_width, bx_extra),
         height: crate::style_map::lpa_clamp(style.max_height, by_extra),
     };
+
+    let parent_style = tree
+        .with_node(id, |n| n.parent)
+        .flatten()
+        .and_then(|p| styles.get(&p));
+    let abspos = matches!(
+        style.position,
+        Some(PositionMode::Absolute | PositionMode::Fixed)
+    );
+    let in_flex = !abspos && parent_style.is_some_and(|p| p.display == Some(CssDisplay::Flex));
+    let parent_is_flex_col = in_flex
+        && parent_style.is_some_and(|p| {
+            matches!(
+                p.flex_direction,
+                Some(CssFlexDirection::Column | CssFlexDirection::ColumnReverse)
+            )
+        });
+    let parent_is_flex_row = in_flex && !parent_is_flex_col;
+    let flexed_main = style.flex_grow.is_some_and(|g| g > 0.0)
+        || matches!(
+            style.flex_basis,
+            Some(Length::Px(_) | Length::Percent(_) | Length::Calc { .. })
+        );
+    let pct_h_ok = pct_height_resolves(tree, styles, id);
+    let css_w_definite = matches!(style.width, Some(Length::Px(_)))
+        || (matches!(style.width, Some(Length::Percent(_) | Length::Calc { .. }))
+            && (abspos || cb_width_definite(tree, styles, id)))
+        || (parent_is_flex_row && flexed_main);
+    let css_h_definite = matches!(style.height, Some(Length::Px(_)))
+        || pct_h_ok
+        || (parent_is_flex_col && flexed_main);
+    let both_definite = (css_w_definite && (css_h_definite || attr_dh))
+        || (css_h_definite && (css_w_definite || attr_dw));
+
+    // When a definite `%`/`calc` width leaves height `auto` (and no height
+    // attr blocks ratio transfer), let Taffy derive height from the resolved
+    // width via `aspect_ratio` instead of pinning to `nat_h` (and vice versa).
+    let auto_h_from_pct_w = !both_definite
+        && css_w_definite
+        && matches!(style.width, Some(Length::Percent(_) | Length::Calc { .. }))
+        && !attr_dh
+        && ratio.is_some()
+        && !matches!(style.height, Some(Length::Px(_)))
+        && !pct_h_ok;
+    let auto_w_from_pct_h = !both_definite
+        && pct_h_ok
+        && !attr_dw
+        && ratio.is_some()
+        && !matches!(
+            style.width,
+            Some(Length::Px(_) | Length::Percent(_) | Length::Calc { .. })
+        );
+
+    let flex_auto_w = parent_is_flex_row
+        && flexed_main
+        && !matches!(
+            style.width,
+            Some(Length::Px(_) | Length::Percent(_) | Length::Calc { .. })
+        );
+    let flex_auto_h = parent_is_flex_col
+        && flexed_main
+        && !matches!(style.height, Some(Length::Px(_)))
+        && !pct_h_ok;
+
     // The strut descent (inline atoms only — block-level callers pass 0)
     // extends the LEAF below the element box so the line box spans the
-    // strut's full extent; collect subtracts it back from the recorded
-    // rect, so percent/calc arms (CB-resolved approximations) skip the pad
-    // rather than grow an axis the rect shrink could not undo exactly.
+    // strut's full extent; collect subtracts `baked_strut` back from the
+    // recorded rect, so arms that do NOT add `strut_descent` (percent/calc
+    // or auto height) must record `0.0` on `TextLeaf::Replaced`.
+    let mut baked_strut = 0.0f32;
     s.size = Size {
         width: match style.width {
-            Some(diting_css::Length::Px(w)) => {
+            Some(Length::Px(w)) => {
                 Dimension::length(if border_box { w } else { w + bw_x + pl + pr })
             }
-            Some(diting_css::Length::Percent(p)) => Dimension::percent(p / 100.0),
+            Some(Length::Percent(p)) => Dimension::percent(p / 100.0),
             // Percent-only placeholder (same convention as to_taffy_style).
-            Some(diting_css::Length::Calc { percent, .. }) => Dimension::percent(percent / 100.0),
-            // Sizing keywords on replaced boxes: intrinsic = natural size
-            // (css-sizing-3), same fallback as auto.
-            Some(
-                diting_css::Length::Auto
-                | diting_css::Length::MinContent
-                | diting_css::Length::MaxContent
-                | diting_css::Length::FitContent,
-            )
-            | None => Dimension::length(derived_w.unwrap_or(nat_w) + bw_x + pl + pr),
+            Some(Length::Calc { percent, .. }) => Dimension::percent(percent / 100.0),
+            Some(Length::Auto | Length::MinContent | Length::MaxContent | Length::FitContent)
+            | None => {
+                if auto_w_from_pct_h || flex_auto_w {
+                    Dimension::auto()
+                } else {
+                    Dimension::length(derived_w.unwrap_or(nat_w) + bw_x + pl + pr)
+                }
+            }
         },
         height: match style.height {
-            Some(diting_css::Length::Px(h)) => {
+            Some(Length::Px(h)) => {
+                baked_strut = strut_descent;
                 Dimension::length((if border_box { h } else { h + bw_y + pt + pb }) + strut_descent)
             }
-            Some(diting_css::Length::Percent(p)) if pct_height_resolves(tree, styles, id) => {
-                Dimension::percent(p / 100.0)
-            }
-            Some(diting_css::Length::Calc { percent, .. })
-                if pct_height_resolves(tree, styles, id) =>
-            {
-                Dimension::percent(percent / 100.0)
-            }
+            Some(Length::Percent(p)) if pct_h_ok => Dimension::percent(p / 100.0),
+            Some(Length::Calc { percent, .. }) if pct_h_ok => Dimension::percent(percent / 100.0),
             // Percent (or calc with a percent part) against a content-sized
             // ancestor behaves as `auto` (§10.5) — for a replaced box its
             // natural height. Taffy would resolve the percent against an
             // indefinite CB to 0, collapsing `height:100%` iframes inside
             // auto-height wrappers (the webtop .window-body case) to zero.
             Some(
-                diting_css::Length::Auto
-                | diting_css::Length::MinContent
-                | diting_css::Length::MaxContent
-                | diting_css::Length::FitContent
-                | diting_css::Length::Percent(_)
-                | diting_css::Length::Calc { .. },
+                Length::Auto
+                | Length::MinContent
+                | Length::MaxContent
+                | Length::FitContent
+                | Length::Percent(_)
+                | Length::Calc { .. },
             )
             | None => {
-                Dimension::length(derived_h.unwrap_or(nat_h) + bw_y + pt + pb + strut_descent)
+                if auto_h_from_pct_w || flex_auto_h {
+                    Dimension::auto()
+                } else {
+                    baked_strut = strut_descent;
+                    Dimension::length(derived_h.unwrap_or(nat_h) + bw_y + pt + pb + strut_descent)
+                }
             }
         },
     };
+    // When both axes are explicitly constrained, clear `aspect_ratio`: Taffy's
+    // `compute_leaf_layout` (`PerformLayout`) enforces
+    // `height = max(clamped.height, clamped.width / aspect_ratio)` even when
+    // both sizes are definite, which would inflate portrait `<img>` boxes past
+    // their explicit `height: 100%` / `height: 358px` box and break
+    // `object-fit: cover` / `contain`. Otherwise fold `baked_strut` into the
+    // denominator so cyclic-percent height→width transfer lands on `nat_w`.
+    s.aspect_ratio = if both_definite {
+        None
+    } else {
+        (ratio_transfer && nat_w > 0.0 && nat_h > 0.0).then_some(nat_w / (nat_h + baked_strut))
+    };
 
     let node = taffy_tree
-        .new_leaf_with_context(s, TextLeaf::Replaced { strut_descent })
+        .new_leaf_with_context(
+            s,
+            TextLeaf::Replaced {
+                strut_descent: baked_strut,
+            },
+        )
         .ok()?;
     node_map.insert(node, id);
     Some(node)
+}
+
+/// Natural `(width, height)` in CSS px for ratio-bearing replaced elements
+/// (`img`, `canvas`, `svg`), scaled by `zoom_accum`, for CSS 2.1 §10.4
+/// proportional min/max clamping.
+fn replaced_intrinsic_ratio_size(
+    tree: &DomTree,
+    id: NodeId,
+    st: &ComputedStyle,
+    images: &HashMap<NodeId, DecodedImage>,
+) -> Option<(f32, f32)> {
+    let tag = tree
+        .with_node(id, |n| n.as_element().map(|e| e.local.to_string()))
+        .flatten()?;
+    let attr = |name: &str| {
+        tree.with_node(id, |n| n.get_attribute(name).map(|v| v.to_string()))
+            .flatten()
+            .and_then(|v| v.parse::<f32>().ok())
+    };
+    let (aw, ah) = (attr("width"), attr("height"));
+    let (nat_w, nat_h) = match tag.as_str() {
+        "img" => {
+            let img_ratio = images.get(&id).map(|i| i.width as f32 / i.height as f32);
+            match (aw, ah) {
+                (Some(w), Some(h)) if h > 0.0 => (w, h),
+                (Some(w), None) => (w, w / img_ratio.unwrap_or(2.0)),
+                (None, Some(h)) => (h * img_ratio.unwrap_or(2.0), h),
+                (None, None) => images.get(&id).map(|i| (i.width as f32, i.height as f32))?,
+                _ => return None,
+            }
+        }
+        "canvas" => (aw.unwrap_or(300.0), ah.unwrap_or(150.0)),
+        "svg" => {
+            let vb = tree
+                .with_node(id, |n| n.get_attribute("viewBox").map(|v| v.to_string()))
+                .flatten()
+                .and_then(|v| svg::parse_view_box(&v))?;
+            let (_, _, vw, vh) = vb;
+            let r = vw / vh;
+            let fs = st.font_size.unwrap_or(16.0);
+            let svg_attr = |name: &str| {
+                tree.with_node(id, |n| n.get_attribute(name).map(|v| v.to_string()))
+                    .flatten()
+                    .map(|v| svg::parse_svg_attr_len(&v, fs))
+                    .unwrap_or(svg::SvgAttrLen::Missing)
+            };
+            match (svg_attr("width"), svg_attr("height")) {
+                (svg::SvgAttrLen::Valid(w), svg::SvgAttrLen::Valid(h)) => (w, h),
+                (svg::SvgAttrLen::Valid(w), _) => (w, w / r),
+                (_, svg::SvgAttrLen::Valid(h)) => (h * r, h),
+                (svg::SvgAttrLen::Missing, svg::SvgAttrLen::Missing) => (vw, vh),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let (w, h) = (nat_w * st.zoom_accum, nat_h * st.zoom_accum);
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+/// CSS 2.1 §10.4 constraint resolution table for a replaced element with an
+/// intrinsic aspect ratio and `width: auto; height: auto`. Returns `Some((w, h))`
+/// when at least one min/max constraint is active, `None` when the natural size
+/// already satisfies every bound.
+fn resolve_replaced_min_max(
+    w: f32,
+    h: f32,
+    min_w: Option<f32>,
+    max_w: Option<f32>,
+    min_h: Option<f32>,
+    max_h: Option<f32>,
+) -> Option<(f32, f32)> {
+    let min_w = min_w.unwrap_or(0.0).max(0.0);
+    let min_h = min_h.unwrap_or(0.0).max(0.0);
+    let max_w = max_w.unwrap_or(f32::INFINITY).max(min_w);
+    let max_h = max_h.unwrap_or(f32::INFINITY).max(min_h);
+    let over_w = w > max_w;
+    let over_h = h > max_h;
+    let under_w = w < min_w;
+    let under_h = h < min_h;
+    if !over_w && !over_h && !under_w && !under_h {
+        return None;
+    }
+    let out = match (over_w, over_h, under_w, under_h) {
+        (true, true, _, _) => {
+            if max_w / w <= max_h / h {
+                (max_w, (max_w * h / w).max(min_h))
+            } else {
+                ((max_h * w / h).max(min_w), max_h)
+            }
+        }
+        (true, false, false, true) => (max_w, min_h),
+        (false, true, true, false) => (min_w, max_h),
+        (false, false, true, true) => {
+            if min_w / w <= min_h / h {
+                ((min_h * w / h).min(max_w), min_h)
+            } else {
+                (min_w, (min_w * h / w).min(max_h))
+            }
+        }
+        (true, _, _, _) => (max_w, (max_w * h / w).max(min_h)),
+        (_, true, _, _) => ((max_h * w / h).max(min_w), max_h),
+        (_, _, true, _) => (min_w, (min_w * h / w).min(max_h)),
+        (_, _, _, true) => ((min_h * w / h).min(max_w), min_h),
+        _ => (w, h),
+    };
+    Some(out)
+}
+
+/// Post-solve repair for replaced leaves:
+/// 1. Inline-level replaced elements (`<img>`, `<svg>`, `<canvas>`, `<iframe>`)
+///    sit inside an anonymous `run_wrapper` whose Taffy height is `auto`, which
+///    prevents `%`/`calc()` `height` / `min-height` / `max-height` from seeing
+///    the true containing block's definite height (`.tile { height: 358px }` or
+///    Flex item `flex: 1; min-height: 0`). Once the containing block has
+///    settled, resolve those height percentages against its content height.
+/// 2. For `width: auto; height: auto` replaced elements clamped by `min-*` /
+///    `max-*` (`max-width: 100%; max-height: 100%`), apply CSS 2.1 §10.4
+///    proportional clamping and clear `aspect_ratio` so Taffy's leaf pass never
+///    re-inflates height past `max-height`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn repair_replaced_sizes(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    images: &HashMap<NodeId, DecodedImage>,
+    fonts: &FontBook,
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    run_wrappers: &HashSet<diting_taffy::tree::NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
+    available: Size<AvailableSpace>,
+) -> Result<bool, SolveAborted> {
+    let mut candidates: Vec<(diting_taffy::tree::NodeId, NodeId)> = node_map
+        .iter()
+        .filter(|(t, _)| {
+            matches!(
+                taffy_tree.get_node_context(**t),
+                Some(TextLeaf::Replaced { .. })
+            )
+        })
+        .map(|(t, d)| (*t, *d))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    candidates.sort_by_key(|(t, _)| taffy_depth(taffy_tree, *t, icb_node));
+    let mut any_changed = false;
+    let mut float_fixups = false;
+
+    for (tnid, dom_id) in candidates {
+        let Some(st) = styles.get(&dom_id) else {
+            continue;
+        };
+        let parent = taffy_tree.parent(tnid);
+        let in_run_wrapper = parent.is_some_and(|p| run_wrappers.contains(&p));
+        let mut cb_opt = parent;
+        while let Some(p) = cb_opt
+            && run_wrappers.contains(&p)
+        {
+            cb_opt = taffy_tree.parent(p);
+        }
+        let Some(cb_tnid) = cb_opt else {
+            continue;
+        };
+        let Ok(cb_layout) = taffy_tree.layout(cb_tnid) else {
+            continue;
+        };
+        let cb_w = (cb_layout.size.width
+            - cb_layout.padding.left
+            - cb_layout.padding.right
+            - cb_layout.border.left
+            - cb_layout.border.right)
+            .max(0.0);
+        let cb_h = (cb_layout.size.height
+            - cb_layout.padding.top
+            - cb_layout.padding.bottom
+            - cb_layout.border.top
+            - cb_layout.border.bottom)
+            .max(0.0);
+
+        let bline = st.border_style.is_some();
+        let pb_x = side_px(st.padding.left)
+            + side_px(st.padding.right)
+            + if bline {
+                side_px(st.border_width.left) + side_px(st.border_width.right)
+            } else {
+                0.0
+            };
+        let pb_y = side_px(st.padding.top)
+            + side_px(st.padding.bottom)
+            + if bline {
+                side_px(st.border_width.top) + side_px(st.border_width.bottom)
+            } else {
+                0.0
+            };
+        let border_box = matches!(st.box_sizing, Some(diting_css::BoxSizing::BorderBox));
+        let by_extra = if border_box { 0.0 } else { pb_y };
+
+        let h_def = cb_height_definite(tree, styles, dom_id);
+        let pct_h_ok = pct_height_resolves(tree, styles, dom_id);
+        let Some(mut ts) = taffy_tree.style(tnid).ok().cloned() else {
+            continue;
+        };
+        let mut changed = false;
+
+        if (in_run_wrapper && pct_h_ok)
+            || (pct_h_ok && matches!(st.height, Some(Length::Calc { px, .. }) if px != 0.0))
+        {
+            match st.height {
+                Some(Length::Percent(p)) => {
+                    ts.size.height = Dimension::length((cb_h * p / 100.0).max(0.0) + by_extra);
+                    changed = true;
+                }
+                Some(Length::Calc { percent, px }) => {
+                    ts.size.height =
+                        Dimension::length((cb_h * percent / 100.0 + px).max(0.0) + by_extra);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if in_run_wrapper && h_def {
+            match st.min_height {
+                Some(Length::Percent(p)) => {
+                    ts.min_size.height =
+                        LengthPercentageAuto::length((cb_h * p / 100.0).max(0.0) + by_extra);
+                    changed = true;
+                }
+                Some(Length::Calc { percent, px }) => {
+                    ts.min_size.height = LengthPercentageAuto::length(
+                        (cb_h * percent / 100.0 + px).max(0.0) + by_extra,
+                    );
+                    changed = true;
+                }
+                _ => {}
+            }
+            match st.max_height {
+                Some(Length::Percent(p)) => {
+                    ts.max_size.height =
+                        LengthPercentageAuto::length((cb_h * p / 100.0).max(0.0) + by_extra);
+                    changed = true;
+                }
+                Some(Length::Calc { percent, px }) => {
+                    ts.max_size.height = LengthPercentageAuto::length(
+                        (cb_h * percent / 100.0 + px).max(0.0) + by_extra,
+                    );
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+
+        let both_auto = matches!(st.width, None | Some(Length::Auto))
+            && matches!(st.height, None | Some(Length::Auto));
+        let has_clamp = st.min_width.is_some()
+            || st.max_width.is_some()
+            || st.min_height.is_some()
+            || st.max_height.is_some();
+        let flexed = st.flex_grow.is_some_and(|g| g > 0.0)
+            || matches!(
+                st.flex_basis,
+                Some(Length::Px(_) | Length::Percent(_) | Length::Calc { .. })
+            );
+        if both_auto
+            && has_clamp
+            && !flexed
+            && let Some((nat_w, nat_h)) = replaced_intrinsic_ratio_size(tree, dom_id, st, images)
+        {
+            let resolve_clamp =
+                |l: Option<Length>, cb: f32, pct_ok: bool, pb: f32| -> Option<f32> {
+                    let raw = match l? {
+                        Length::Px(v) => v,
+                        Length::Percent(p) if pct_ok => cb * p / 100.0,
+                        Length::Calc { percent, px } if pct_ok => cb * percent / 100.0 + px,
+                        _ => return None,
+                    };
+                    let content = if border_box { raw - pb } else { raw };
+                    Some(content.max(0.0))
+                };
+            let w_def = matches!(
+                st.position,
+                Some(PositionMode::Absolute | PositionMode::Fixed)
+            ) || cb_width_definite(tree, styles, dom_id);
+            let min_w = resolve_clamp(st.min_width, cb_w, w_def, pb_x);
+            let max_w = resolve_clamp(st.max_width, cb_w, w_def, pb_x);
+            let min_h = resolve_clamp(st.min_height, cb_h, h_def, pb_y);
+            let max_h = resolve_clamp(st.max_height, cb_h, h_def, pb_y);
+            if let Some((rw, rh)) =
+                resolve_replaced_min_max(nat_w, nat_h, min_w, max_w, min_h, max_h)
+            {
+                let baked_strut = match taffy_tree.get_node_context(tnid) {
+                    Some(TextLeaf::Replaced { strut_descent }) => *strut_descent,
+                    _ => 0.0,
+                };
+                ts.size.width = Dimension::length(rw + pb_x);
+                ts.size.height = Dimension::length(rh + pb_y + baked_strut);
+                ts.aspect_ratio = None;
+                changed = true;
+            }
+        }
+
+        if changed {
+            float_fixups |= st.float_side.is_some();
+            let _ = taffy_tree.set_style(tnid, ts);
+            any_changed = true;
+        }
+    }
+
+    if any_changed {
+        if float_fixups {
+            bust_subtree_cache(icb_node, taffy_tree);
+        }
+        re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
+    }
+    Ok(any_changed)
 }

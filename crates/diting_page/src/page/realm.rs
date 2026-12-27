@@ -230,6 +230,11 @@ impl Page {
         self.js.as_ref().map_or(0, JsRuntime::heap_guard_strikes)
     }
 
+    /// Cumulative V8 watchdog terminations observed in this realm.
+    pub fn watchdog_fired_total(&self) -> u64 {
+        self.js.as_ref().map_or(0, JsRuntime::watchdog_fired_total)
+    }
+
     /// Pin the hardware persona seed (screen/dpr/GPU/canvas all draw from
     /// it). Must run before the first navigation — init_js bakes the seed
     /// into the JS runtime on every navigation, so a pre-goto pin holds for

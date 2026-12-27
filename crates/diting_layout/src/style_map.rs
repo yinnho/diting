@@ -891,7 +891,7 @@ fn auto_repeat(css: Option<&str>) -> bool {
     css.is_some_and(|s| s.contains("auto-fill") || s.contains("auto-fit"))
 }
 
-fn grid_line(v: &Option<String>) -> GridPlacement<String> {
+pub(crate) fn grid_line(v: &Option<String>) -> GridPlacement<String> {
     const MAX_GRID_LINE: i32 = 10_000;
     let Some(v) = v else {
         return GridPlacement::Auto;

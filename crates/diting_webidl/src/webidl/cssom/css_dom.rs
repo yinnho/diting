@@ -6,7 +6,9 @@
 
 use crate::webidl::core::convert::throw_type_error as fail;
 use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
-use crate::webidl::core::v8_util::{as_arr, as_fn, as_obj, as_set, istr, priv_set, webidl_cb};
+use crate::webidl::core::v8_util::{
+    as_arr, as_fn, as_obj, as_set, istr, priv_get, priv_set, webidl_cb,
+};
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
@@ -400,7 +402,13 @@ pub(crate) fn css_decl_accepted_rust(name: &str, value: &str) -> bool {
 
 webidl_cb!(fn cb_dom_string_map_ctor(scope, global, args) {
     let key_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let ok = read_patch_slot(scope, global, key_slot)
+    let ctor_global = if let Some(c) = args.this().get_creation_context(scope) {
+        c.global(scope)
+    } else {
+        global
+    };
+    let ok = priv_get(scope, ctor_global, PRIV_DSM_KEY)
+        .or_else(|| read_patch_slot(scope, ctor_global, key_slot))
         .map(|k| args.get(0).strict_equals(k))
         .unwrap_or(false);
     if !ok {
@@ -866,6 +874,9 @@ pub(crate) fn wrap_style_proxy_direct<'s>(
     crate::webidl::core::dispatch::new_platform_proxy(scope, decl, handler).map(Into::into)
 }
 
+pub(crate) const PRIV_DSM_CTOR: &[u8] = b"diting#g:dsmCtor";
+pub(crate) const PRIV_DSM_KEY: &[u8] = b"diting#g:dsmKey";
+
 pub fn install_dataset_style(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let key_obj = v8::Object::new(scope);
     let key_slot = alloc_patch_slot(scope, global, key_obj.into());
@@ -893,8 +904,10 @@ pub fn install_dataset_style(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             }
         }
         set_istr(scope, global, b"DOMStringMap", ctor.into());
+        priv_set(scope, global, PRIV_DSM_CTOR, ctor.into());
     }
     install_hidden_val(scope, global, "_domStringMapKey", key_obj.into());
+    priv_set(scope, global, PRIV_DSM_KEY, key_obj.into());
 
     let handler = v8::Object::new(scope);
     for (name, cb, len) in [

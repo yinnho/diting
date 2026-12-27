@@ -21,6 +21,8 @@ mod host_bridge;
 mod ime;
 #[cfg(feature = "screenshot")]
 pub(crate) mod input_map;
+#[cfg(feature = "screenshot")]
+pub(crate) mod media_loader;
 mod preview;
 #[cfg(feature = "screenshot")]
 pub(crate) mod session;
@@ -71,6 +73,310 @@ pub fn parse_cli_flag(args: &[String]) -> Option<PathBuf> {
     }
     None
 }
+
+#[cfg(feature = "screenshot")]
+mod wire {
+    #[cfg(unix)]
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+
+    use super::ime::ImeRect;
+    use super::shm::DirtyRect;
+
+    const DEFAULT_HEAP_CAP_MB: usize = 48;
+
+    fn default_true() -> bool {
+        true
+    }
+
+    fn default_heap_cap_mb() -> usize {
+        DEFAULT_HEAP_CAP_MB
+    }
+
+    fn default_key_phase() -> String {
+        "press".to_string()
+    }
+
+    /// Parameters carried by the `open` NDJSON command.
+    #[derive(Clone, Debug, Deserialize)]
+    pub struct OpenParams {
+        #[serde(default)]
+        pub session: String,
+        pub entry: String,
+        pub width: u32,
+        pub height: u32,
+        #[serde(default = "default_true")]
+        pub sandbox: bool,
+        #[serde(default)]
+        pub app_root: Option<String>,
+        /// Optional read-only local directories permitted for `baize-media://`,
+        /// `diting-media://`, and jailed `file://` image reads.
+        #[serde(default)]
+        pub media_roots: Vec<String>,
+        #[serde(default)]
+        pub state_path: Option<String>,
+        #[serde(default)]
+        pub theme: Option<Value>,
+        #[serde(default)]
+        pub preload_js: Option<String>,
+        #[serde(default)]
+        pub double_buffer: bool,
+        /// Opt-in zero-copy Linux DRM PRIME DMA-BUF export (`SCM_RIGHTS` fd pass
+        /// paired with `opened`). Falls back seamlessly to POSIX SHM when the host
+        /// lacks `/dev/dri` or is non-Linux.
+        #[serde(default)]
+        pub dmabuf: bool,
+        /// Legacy alias for `watchdog_load_ms`.
+        #[serde(default)]
+        pub load_timeout_ms: Option<u64>,
+        /// Legacy alias for `watchdog_interact_ms`.
+        #[serde(default)]
+        pub interact_timeout_ms: Option<u64>,
+        /// Initial page load V8 watchdog threshold in ms (default 200, clamped 10..=5000).
+        #[serde(default)]
+        pub watchdog_load_ms: Option<u64>,
+        /// Per-interaction/timer/host-callback V8 watchdog threshold in ms (default 100, clamped 10..=5000).
+        #[serde(default)]
+        pub watchdog_interact_ms: Option<u64>,
+        /// Consecutive V8 watchdog timeouts allowed before emitting fatal `error`
+        /// and closing the session (default 3, clamped 1..=20).
+        #[serde(default)]
+        pub watchdog_max_consecutive: Option<u32>,
+        #[serde(default = "default_heap_cap_mb")]
+        pub heap_cap_mb: usize,
+    }
+
+    /// Inbound NDJSON command sent by a host compositor client.
+    #[derive(Clone, Debug, Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    pub enum ClientCommand {
+        Open(OpenParams),
+        Touch {
+            #[serde(default)]
+            session: String,
+            phase: String,
+            x: f64,
+            y: f64,
+            #[serde(default)]
+            #[allow(dead_code)]
+            ts_ms: Option<u64>,
+        },
+        Key {
+            #[serde(default)]
+            session: String,
+            #[serde(default = "default_key_phase")]
+            phase: String,
+            key: String,
+            #[serde(default)]
+            code: Option<String>,
+            #[serde(default)]
+            text: Option<String>,
+            #[serde(default)]
+            modifiers: i64,
+        },
+        Mouse {
+            #[serde(default)]
+            session: String,
+            phase: String,
+            x: f64,
+            y: f64,
+            #[serde(default)]
+            button: Option<String>,
+            #[serde(default)]
+            buttons: Option<u64>,
+            #[serde(default)]
+            click_count: Option<u64>,
+            #[serde(default)]
+            modifiers: u64,
+        },
+        Wheel {
+            #[serde(default)]
+            session: String,
+            x: f64,
+            y: f64,
+            #[serde(default)]
+            dx: f64,
+            #[serde(default)]
+            dy: f64,
+            #[serde(default)]
+            #[allow(dead_code)]
+            modifiers: u64,
+        },
+        ThemeUpdate {
+            #[serde(default)]
+            session: String,
+            theme: Value,
+        },
+        Reload {
+            #[serde(default)]
+            session: String,
+        },
+        TextInput {
+            #[serde(default)]
+            session: String,
+            #[serde(default)]
+            text: String,
+            #[serde(default)]
+            submit: bool,
+        },
+        HostReply {
+            #[serde(default)]
+            session: String,
+            id: u64,
+            #[serde(default = "default_true")]
+            ok: bool,
+            #[serde(default)]
+            result: Value,
+            #[serde(default)]
+            error: Option<String>,
+        },
+        HostEvent {
+            #[serde(default)]
+            session: String,
+            #[serde(rename = "type")]
+            event_type: String,
+            #[serde(default)]
+            payload: Value,
+        },
+        Close {
+            #[serde(default)]
+            session: String,
+        },
+    }
+
+    /// Commands routed to an already-open [`super::session::SurfaceHandle`] worker thread.
+    #[derive(Clone, Debug)]
+    pub enum SessionCmd {
+        Touch {
+            phase: String,
+            x: f64,
+            y: f64,
+        },
+        Key {
+            phase: String,
+            key: String,
+            code: Option<String>,
+            text: Option<String>,
+            modifiers: i64,
+        },
+        Mouse {
+            phase: String,
+            x: f64,
+            y: f64,
+            button: Option<String>,
+            buttons: Option<u64>,
+            click_count: Option<u64>,
+            modifiers: u64,
+        },
+        Wheel {
+            x: f64,
+            y: f64,
+            dx: f64,
+            dy: f64,
+        },
+        ThemeUpdate {
+            theme: Value,
+        },
+        Reload,
+        TextInput {
+            text: String,
+            submit: bool,
+        },
+        HostReply {
+            id: u64,
+            ok: bool,
+            result: Value,
+            error: Option<String>,
+        },
+        HostEvent {
+            event_type: String,
+            payload: Value,
+        },
+        Close,
+    }
+
+    /// Wire-visible DMA-BUF metadata included in `opened` when zero-copy Linux DRM
+    /// PRIME export succeeds (paired with `SCM_RIGHTS` file descriptors on the UDS).
+    #[derive(Clone, Debug, Serialize)]
+    pub struct DmaBufWireInfo {
+        pub fourcc: &'static str,
+        pub modifier: u64,
+        pub stride: u32,
+        pub slots: u8,
+    }
+
+    /// Outbound NDJSON event emitted by the UI compositor face to its host client.
+    #[derive(Clone, Debug, Serialize)]
+    #[serde(tag = "event", rename_all = "snake_case")]
+    pub enum CompositorEvent {
+        Opened {
+            session: String,
+            #[serde(skip_serializing_if = "String::is_empty")]
+            shm_path: String,
+            width: u32,
+            height: u32,
+            stride: u32,
+            format: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            slots: Option<u8>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            dmabuf: Option<DmaBufWireInfo>,
+            #[cfg(unix)]
+            #[serde(skip)]
+            dmabuf_fds: Option<Arc<Vec<std::os::fd::OwnedFd>>>,
+        },
+        FrameReady {
+            session: String,
+            seq: u64,
+            dirty: DirtyRect,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            dirty_rects: Vec<DirtyRect>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            slot: Option<u8>,
+            render_ms: u64,
+        },
+        Toast {
+            session: String,
+            message: String,
+        },
+        CloseRequest {
+            session: String,
+        },
+        ImeFocus {
+            session: String,
+            rect: ImeRect,
+            input_type: String,
+            value: String,
+        },
+        ImeBlur {
+            session: String,
+        },
+        HostCall {
+            session: String,
+            id: u64,
+            method: String,
+            params: Value,
+        },
+        JsWarning {
+            session: String,
+            code: &'static str,
+            task: String,
+            message: String,
+            consecutive: u32,
+            max_consecutive: u32,
+        },
+        Error {
+            session: String,
+            code: &'static str,
+            message: String,
+        },
+    }
+}
+
+#[cfg(feature = "screenshot")]
+pub use wire::{ClientCommand, CompositorEvent, DmaBufWireInfo, OpenParams, SessionCmd};
 
 #[cfg(all(feature = "screenshot", unix))]
 mod unix_server {

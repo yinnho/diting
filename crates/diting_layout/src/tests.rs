@@ -4160,3 +4160,411 @@ mod css_cascade_via_layout_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod object_fit_and_flex_img_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use crate::paint::{Canvas, execute_band};
+    use crate::{
+        PaintItem, Rect, compute_styles, diting_fonts, layout_dom_with_paint_order_and_images,
+        object_paint_rect,
+    };
+    use diting_css::{ObjectFit, ObjectPositionPart};
+    use diting_dom::tree_sink::parse_html;
+
+    /// Encode a synthetic 3-band portrait/landscape PNG (`top_frac` red, middle
+    /// green, bottom `top_frac` blue) into PNG bytes for layout + raster tests.
+    fn striped_png(w: u32, h: u32, band_rows: u32) -> Arc<Vec<u8>> {
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            let color: [u8; 4] = if y < band_rows {
+                [255, 0, 0, 255]
+            } else if y >= h - band_rows {
+                [0, 0, 255, 255]
+            } else {
+                [0, 200, 0, 255]
+            };
+            let row_start = (y as usize) * (w as usize) * 4;
+            for x in 0..w as usize {
+                rgba[row_start + x * 4..row_start + x * 4 + 4].copy_from_slice(&color);
+            }
+        }
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = diting_png::Encoder::new(&mut png_bytes, w, h);
+            enc.set_color(diting_png::ColorType::Rgba);
+            enc.set_depth(diting_png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("png header");
+            writer.write_image_data(&rgba).expect("png data");
+        }
+        Arc::new(png_bytes)
+    }
+
+    fn first_image_item(items: &[PaintItem]) -> (Rect, Rect) {
+        items
+            .iter()
+            .find_map(|it| match it {
+                PaintItem::Image {
+                    rect, paint_rect, ..
+                } => Some((*rect, *paint_rect)),
+                _ => None,
+            })
+            .expect("expected a PaintItem::Image")
+    }
+
+    #[test]
+    fn baize_gallery_tile_358_cover_center_crops_and_clips_strictly() {
+        // 1136x1514 (3:4 portrait) with 10% top red / 80% middle green / 10%
+        // bottom blue. Under `object-fit: cover` inside a 358x358 tile, the
+        // painted height is ~477.12px, cropping ~12.5% from top and bottom so
+        // both red & blue bands are strictly cropped out and no pixels leak
+        // outside [0..358, 0..358].
+        let mut net = HashMap::new();
+        net.insert(
+            "http://example.test/portrait.png".to_string(),
+            striped_png(1136, 1514, 150),
+        );
+        let html = r#"<!doctype html><html><body style="margin:0;background:#141414">
+            <div style="display:grid;grid-template-columns:repeat(3, 1fr);gap:3px;width:1080px">
+                <div class="tile" style="height:358px">
+                    <img id="im" src="http://example.test/portrait.png"
+                         style="width:100%;height:100%;object-fit:cover">
+                </div>
+            </div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let styles = compute_styles(&tree, &[], (1080.0, 2340.0));
+        let fonts = diting_fonts::font_book();
+        let (rects, items, _, _, _, _) = layout_dom_with_paint_order_and_images(
+            &tree,
+            &styles,
+            &fonts,
+            1080.0,
+            2340.0,
+            Some(&net),
+            Some("http://example.test/"),
+        );
+        let img_id = tree.query_selector("#im").unwrap().unwrap();
+        let r = rects[&img_id];
+        assert!(
+            (r.width - 358.0).abs() <= 1.0 && (r.height - 358.0).abs() <= 1.0,
+            "tile img box must be 358x358 (not inflated to 358x477): {r:?}"
+        );
+        let (clip_rect, paint_rect) = first_image_item(&items);
+        let expected_h = 358.0 * (1514.0 / 1136.0);
+        let expected_y = clip_rect.y - (expected_h - 358.0) * 0.5;
+        assert!(
+            (clip_rect.width - 358.0).abs() <= 1.0 && (clip_rect.height - 358.0).abs() <= 1.0,
+            "clip rect must match 358x358 tile: {clip_rect:?}"
+        );
+        assert!(
+            (paint_rect.width - 358.0).abs() <= 1.0
+                && (paint_rect.height - expected_h).abs() <= 1.5
+                && (paint_rect.y - expected_y).abs() <= 1.5,
+            "cover paint_rect must center-crop 3:4 portrait without squishing: {paint_rect:?}"
+        );
+
+        let mut canvas = Canvas::new_filled(420, 420, [20, 20, 20, 255]);
+        execute_band(&items, &fonts, &mut canvas, 0.0, 0.0);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 420 + x) * 4;
+            [
+                canvas.data[i],
+                canvas.data[i + 1],
+                canvas.data[i + 2],
+                canvas.data[i + 3],
+            ]
+        };
+        assert_eq!(
+            px(179, 179),
+            [0, 200, 0, 255],
+            "tile center shows green band"
+        );
+        assert_eq!(
+            px(179, 4),
+            [0, 200, 0, 255],
+            "top 10% red band must be center-cropped out"
+        );
+        assert_eq!(
+            px(179, 353),
+            [0, 200, 0, 255],
+            "bottom 10% blue band must be center-cropped out"
+        );
+        assert_eq!(
+            px(179, 370),
+            [20, 20, 20, 255],
+            "cover overflow must not leak below the 358px tile"
+        );
+        assert_eq!(
+            px(370, 179),
+            [20, 20, 20, 255],
+            "cover overflow must not leak right of the 358px tile"
+        );
+    }
+
+    #[test]
+    fn baize_flex_column_viewfinder_img_resolves_definite_height_cover_and_contain() {
+        let mut net = HashMap::new();
+        net.insert(
+            "http://example.test/cam.png".to_string(),
+            striped_png(720, 960, 40),
+        );
+        net.insert(
+            "http://example.test/photo.png".to_string(),
+            striped_png(1136, 1514, 60),
+        );
+        let fonts = diting_fonts::font_book();
+
+        // 1. Camera viewfinder: flex column 1080x2340 -> 100px header +
+        //    `flex:1; min-height:0` (1880px) + 360px footer with 720x960 cover.
+        let cover_html = r#"<!doctype html><html><body style="margin:0">
+            <div style="display:flex;flex-direction:column;width:1080px;height:2340px">
+                <div style="height:100px"></div>
+                <div id="vf" style="flex:1;min-height:0">
+                    <img id="im" src="http://example.test/cam.png"
+                         style="width:100%;height:100%;object-fit:cover">
+                </div>
+                <div style="height:360px"></div>
+            </div>
+        </body></html>"#;
+        let tree = parse_html(cover_html);
+        let styles = compute_styles(&tree, &[], (1080.0, 2340.0));
+        let (rects, items, _, _, _, _) = layout_dom_with_paint_order_and_images(
+            &tree,
+            &styles,
+            &fonts,
+            1080.0,
+            2340.0,
+            Some(&net),
+            Some("http://example.test/"),
+        );
+        let vf_id = tree.query_selector("#vf").unwrap().unwrap();
+        let im_id = tree.query_selector("#im").unwrap().unwrap();
+        assert!(
+            (rects[&vf_id].width - 1080.0).abs() <= 1.0
+                && (rects[&vf_id].height - 1880.0).abs() <= 1.0,
+            "viewfinder flex:1 box must be 1080x1880: {:?}",
+            rects[&vf_id]
+        );
+        assert!(
+            (rects[&im_id].width - 1080.0).abs() <= 1.0
+                && (rects[&im_id].height - 1880.0).abs() <= 1.0,
+            "img height:100% inside flex:1 must resolve to 1080x1880 (not 1080x960): {:?}",
+            rects[&im_id]
+        );
+        let (clip_rect, paint_rect) = first_image_item(&items);
+        let expected_w = 1880.0 * (720.0 / 960.0); // 1410.0
+        assert!(
+            (clip_rect.height - 1880.0).abs() <= 1.0
+                && (paint_rect.width - expected_w).abs() <= 1.5
+                && (paint_rect.height - 1880.0).abs() <= 1.5
+                && (paint_rect.x - (-(expected_w - 1080.0) * 0.5)).abs() <= 1.5,
+            "cover on 720x960 in 1080x1880 must center-crop horizontally to 1410x1880: clip={clip_rect:?} paint={paint_rect:?}"
+        );
+
+        // 2. Photo viewer: same 1080x1880 flex item with 1136x1514 `object-fit: contain`.
+        let contain_html = r#"<!doctype html><html><body style="margin:0">
+            <div style="display:flex;flex-direction:column;width:1080px;height:2340px">
+                <div style="height:100px"></div>
+                <div id="vf" style="flex:1;min-height:0;display:flex;align-items:center;justify-content:center">
+                    <img id="im" src="http://example.test/photo.png"
+                         style="width:100%;height:100%;object-fit:contain">
+                </div>
+                <div style="height:360px"></div>
+            </div>
+        </body></html>"#;
+        let ctree = parse_html(contain_html);
+        let cstyles = compute_styles(&ctree, &[], (1080.0, 2340.0));
+        let (crects, citems, _, _, _, _) = layout_dom_with_paint_order_and_images(
+            &ctree,
+            &cstyles,
+            &fonts,
+            1080.0,
+            2340.0,
+            Some(&net),
+            Some("http://example.test/"),
+        );
+        let cim_id = ctree.query_selector("#im").unwrap().unwrap();
+        assert!(
+            (crects[&cim_id].width - 1080.0).abs() <= 1.0
+                && (crects[&cim_id].height - 1880.0).abs() <= 1.0,
+            "contain img box must remain 1080x1880: {:?}",
+            crects[&cim_id]
+        );
+        let (c_clip, c_paint) = first_image_item(&citems);
+        let expected_ch = 1080.0 * (1514.0 / 1136.0); // 1439.37
+        let expected_cy = c_clip.y + (1880.0 - expected_ch) * 0.5;
+        assert!(
+            (c_paint.width - 1080.0).abs() <= 1.0
+                && (c_paint.height - expected_ch).abs() <= 1.5
+                && (c_paint.y - expected_cy).abs() <= 1.5,
+            "contain on 1136x1514 in 1080x1880 must paint 1080x1439 centered: {c_paint:?}"
+        );
+    }
+
+    #[test]
+    fn max_width_max_height_contain_clamps_proportionally_and_modes_and_radius_work() {
+        let mut net = HashMap::new();
+        net.insert(
+            "http://example.test/big.png".to_string(),
+            striped_png(1136, 1514, 60),
+        );
+        net.insert(
+            "http://example.test/med.png".to_string(),
+            striped_png(710, 946, 40),
+        );
+        let fonts = diting_fonts::font_book();
+
+        // 1. 1136x1514 with `max-width:100%; max-height:100%` inside 358x358
+        //    shrinks proportionally to ~268.6x358 (never inflated to 477).
+        let clamped_html = r#"<!doctype html><html><body style="margin:0">
+            <div style="width:358px;height:358px;display:flex;align-items:center;justify-content:center">
+                <img id="im" src="http://example.test/big.png"
+                     style="max-width:100%;max-height:100%;object-fit:contain">
+            </div>
+        </body></html>"#;
+        let tree = parse_html(clamped_html);
+        let styles = compute_styles(&tree, &[], (800.0, 600.0));
+        let (rects, _, _, _, _, _) = layout_dom_with_paint_order_and_images(
+            &tree,
+            &styles,
+            &fonts,
+            800.0,
+            600.0,
+            Some(&net),
+            Some("http://example.test/"),
+        );
+        let im_id = tree.query_selector("#im").unwrap().unwrap();
+        let expected_w = 358.0 * (1136.0 / 1514.0);
+        assert!(
+            (rects[&im_id].width - expected_w).abs() <= 1.5
+                && (rects[&im_id].height - 358.0).abs() <= 1.0,
+            "max-width/max-height must preserve ratio at ~268.6x358: {:?}",
+            rects[&im_id]
+        );
+
+        // 2. 710x946 inside 1080x1880 with `max-width:100%; max-height:100%`
+        //    stays at natural 710x946 (no upscale).
+        let natural_html = r#"<!doctype html><html><body style="margin:0">
+            <div style="display:flex;flex-direction:column;width:1080px;height:1880px">
+                <div style="flex:1;min-height:0;display:flex;align-items:center;justify-content:center">
+                    <img id="im" src="http://example.test/med.png"
+                         style="max-width:100%;max-height:100%;object-fit:contain">
+                </div>
+            </div>
+        </body></html>"#;
+        let ntree = parse_html(natural_html);
+        let nstyles = compute_styles(&ntree, &[], (1080.0, 1880.0));
+        let (nrects, _, _, _, _, _) = layout_dom_with_paint_order_and_images(
+            &ntree,
+            &nstyles,
+            &fonts,
+            1080.0,
+            1880.0,
+            Some(&net),
+            Some("http://example.test/"),
+        );
+        let nim_id = ntree.query_selector("#im").unwrap().unwrap();
+        assert!(
+            (nrects[&nim_id].width - 710.0).abs() <= 1.0
+                && (nrects[&nim_id].height - 946.0).abs() <= 1.0,
+            "max-width/max-height must not upscale 710x946: {:?}",
+            nrects[&nim_id]
+        );
+
+        // 3. `border-radius` directly on `<img>` emits ClipRounded + Image + PopClip
+        //    so rounded corners clip the image pixels.
+        let rounded_html = r#"<!doctype html><html><body style="margin:0;background:#0a0a0a">
+            <img id="im" src="http://example.test/med.png"
+                 style="display:block;width:100px;height:100px;object-fit:cover;border-radius:30px">
+        </body></html>"#;
+        let rtree = parse_html(rounded_html);
+        let rstyles = compute_styles(&rtree, &[], (200.0, 200.0));
+        let (_, ritems, _, _, _, _) = layout_dom_with_paint_order_and_images(
+            &rtree,
+            &rstyles,
+            &fonts,
+            200.0,
+            200.0,
+            Some(&net),
+            Some("http://example.test/"),
+        );
+        assert!(
+            ritems
+                .iter()
+                .any(|it| matches!(it, PaintItem::ClipRounded { .. })),
+            "rounded <img> must emit ClipRounded"
+        );
+        let mut rc = Canvas::new_filled(120, 120, [10, 10, 10, 255]);
+        execute_band(&ritems, &fonts, &mut rc, 0.0, 0.0);
+        // Outer corner (2, 2) is clipped by radius 30px; center (50, 50) shows green band.
+        assert_eq!(
+            &rc.data[(2 * 120 + 2) * 4..(2 * 120 + 2) * 4 + 4],
+            &[10, 10, 10, 255]
+        );
+        assert_eq!(
+            &rc.data[(50 * 120 + 50) * 4..(50 * 120 + 50) * 4 + 4],
+            &[0, 200, 0, 255]
+        );
+
+        // 4. Direct unit check of all 5 object-fit modes + object-position.
+        let b = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let center = (
+            ObjectPositionPart::Percent(50.0),
+            ObjectPositionPart::Percent(50.0),
+        );
+        assert_eq!(object_paint_rect(b, 50.0, 25.0, ObjectFit::Fill, center), b);
+        assert_eq!(
+            object_paint_rect(b, 50.0, 25.0, ObjectFit::None, center),
+            Rect {
+                x: 35.0,
+                y: 57.5,
+                width: 50.0,
+                height: 25.0,
+            }
+        );
+        assert_eq!(
+            object_paint_rect(b, 50.0, 25.0, ObjectFit::ScaleDown, center),
+            Rect {
+                x: 35.0,
+                y: 57.5,
+                width: 50.0,
+                height: 25.0,
+            }
+        );
+        assert_eq!(
+            object_paint_rect(b, 200.0, 100.0, ObjectFit::ScaleDown, center),
+            Rect {
+                x: 10.0,
+                y: 45.0,
+                width: 100.0,
+                height: 50.0,
+            }
+        );
+        assert_eq!(
+            object_paint_rect(
+                b,
+                200.0,
+                100.0,
+                ObjectFit::Cover,
+                (
+                    ObjectPositionPart::Percent(0.0),
+                    ObjectPositionPart::Percent(100.0)
+                )
+            ),
+            Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 200.0,
+                height: 100.0,
+            }
+        );
+    }
+}

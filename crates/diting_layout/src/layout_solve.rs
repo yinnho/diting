@@ -18,7 +18,7 @@ use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::{DecodedImage, PersistentImageCache};
 use crate::layout_collect::layout_collect;
 use crate::paint_items::PaintItem;
-use crate::replaced::resolve_img_source;
+use crate::replaced::{repair_replaced_sizes, resolve_img_source};
 use crate::solve_fixup::{
     continue_floats, harvest_static_positions, pre_resolve_icb_calc_widths, repair_box_sizes,
     repair_calc_widths, repair_wrap_host_intrinsics, reparent_out_of_flow,
@@ -1329,6 +1329,19 @@ fn solve_pass(
     ) else {
         return (SolvedGeometry::aborted(), false);
     };
+    let Ok(replaced_repaired) = repair_replaced_sizes(
+        tree,
+        styles,
+        &images,
+        fonts,
+        &mut taffy_tree,
+        &node_map,
+        &run_wrappers,
+        icb_node,
+        available,
+    ) else {
+        return (SolvedGeometry::aborted(), false);
+    };
     let Ok(wrap_repaired) = repair_wrap_host_intrinsics(
         tree,
         styles,
@@ -1352,6 +1365,7 @@ fn solve_pass(
         && !has_floats
         && !calc_repaired
         && !box_repaired
+        && !replaced_repaired
         && !wrap_repaired
         && !has_table_spans;
     let t_fixup = t_s0.map(|t| t.elapsed()).unwrap_or_default();

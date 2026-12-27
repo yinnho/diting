@@ -11,7 +11,7 @@ use crate::paint_items::{FormRun, FormWidget, PaintItem, TextGradient};
 use crate::replaced::object_paint_rect;
 use crate::style_map::side_px;
 use crate::svg;
-use crate::text_run::{color_context, font_context, form_control_run};
+use crate::text_run::{clamp_corner_radii, color_context, font_context, form_control_run};
 
 /// Shared surface paint for both element boxes and pseudo-element boxes:
 /// backdrop-filter, outer box-shadows, background-color, linear-gradient
@@ -235,6 +235,7 @@ pub(super) fn paint_replaced(
     child_xf: Xf,
     prebake: bool,
     rect: Rect,
+    radii: [(f32, f32); 4],
 ) {
     let Ctx {
         tree,
@@ -398,22 +399,94 @@ pub(super) fn paint_replaced(
                 ObjectPositionPart::Percent(50.0),
                 ObjectPositionPart::Percent(50.0),
             ));
-        // The blit destination per object-fit/position (batch
-        // 5c); `rect` stays the element box for callers that
-        // want it — mapped through the same affine as mrect on
-        // the prebaked path, raw under a bracket.
-        let op_rect = object_paint_rect(rect, img.width as f32, img.height as f32, fit, pos);
-        let paint_rect = if prebake {
-            child_xf.map_rect(op_rect)
-        } else {
-            op_rect
+        let len_px = |l: &Option<diting_css::Length>, base: f32| match l {
+            Some(diting_css::Length::Px(v)) if v.is_finite() => *v,
+            Some(diting_css::Length::Percent(p)) if p.is_finite() => p * base / 100.0,
+            _ => 0.0,
         };
-        out.items.push(PaintItem::Image {
-            rect: bg_rect,
-            paint_rect,
-            image: img.clone(),
-            alpha,
-        });
+        let has_b = st.is_some_and(|s| s.border_style.is_some());
+        let (bl, br, bt, bb) = if has_b {
+            (
+                st.map_or(0.0, |s| len_px(&s.border_width.left, rect.width)),
+                st.map_or(0.0, |s| len_px(&s.border_width.right, rect.width)),
+                st.map_or(0.0, |s| len_px(&s.border_width.top, rect.height)),
+                st.map_or(0.0, |s| len_px(&s.border_width.bottom, rect.height)),
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        let pl = st.map_or(0.0, |s| len_px(&s.padding.left, rect.width));
+        let pr = st.map_or(0.0, |s| len_px(&s.padding.right, rect.width));
+        let pt = st.map_or(0.0, |s| len_px(&s.padding.top, rect.height));
+        let pb = st.map_or(0.0, |s| len_px(&s.padding.bottom, rect.height));
+        let content_local = Rect {
+            x: rect.x + bl + pl,
+            y: rect.y + bt + pt,
+            width: (rect.width - bl - br - pl - pr).max(0.0),
+            height: (rect.height - bt - bb - pt - pb).max(0.0),
+        };
+        // The blit destination per object-fit/position (batch 5c); `clip_rect`
+        // is the content box (equals `bg_rect` when border & padding are 0) so
+        // replaced content never paints over its border/padding and `cover`
+        // clips strictly to the content box.
+        let op_rect =
+            object_paint_rect(content_local, img.width as f32, img.height as f32, fit, pos);
+        let (clip_rect, paint_rect) = if prebake {
+            (child_xf.map_rect(content_local), child_xf.map_rect(op_rect))
+        } else {
+            (content_local, op_rect)
+        };
+        let has_radius = radii.iter().any(|&(rx, ry)| rx > 0.0 && ry > 0.0);
+        if has_radius {
+            let (sx, sy) = if prebake {
+                (child_xf.a.abs(), child_xf.d.abs())
+            } else {
+                (1.0, 1.0)
+            };
+            let (il, ir, it, ib) = (
+                (bl + pl) * sx,
+                (br + pr) * sx,
+                (bt + pt) * sy,
+                (bb + pb) * sy,
+            );
+            let inner = clamp_corner_radii(
+                [
+                    ((radii[0].0 - il).max(0.0), (radii[0].1 - it).max(0.0)),
+                    ((radii[1].0 - ir).max(0.0), (radii[1].1 - it).max(0.0)),
+                    ((radii[2].0 - ir).max(0.0), (radii[2].1 - ib).max(0.0)),
+                    ((radii[3].0 - il).max(0.0), (radii[3].1 - ib).max(0.0)),
+                ],
+                clip_rect.width,
+                clip_rect.height,
+            );
+            if inner.iter().any(|&(rx, ry)| rx > 0.0 && ry > 0.0) {
+                out.items.push(PaintItem::ClipRounded {
+                    rect: clip_rect,
+                    radii: inner,
+                });
+                out.items.push(PaintItem::Image {
+                    rect: clip_rect,
+                    paint_rect,
+                    image: img.clone(),
+                    alpha,
+                });
+                out.items.push(PaintItem::PopClip);
+            } else {
+                out.items.push(PaintItem::Image {
+                    rect: clip_rect,
+                    paint_rect,
+                    image: img.clone(),
+                    alpha,
+                });
+            }
+        } else {
+            out.items.push(PaintItem::Image {
+                rect: clip_rect,
+                paint_rect,
+                image: img.clone(),
+                alpha,
+            });
+        }
     } else {
         // Alt text is an <img> concept only (batch 7a): video/
         // iframe/canvas placeholders are the bare box. Form

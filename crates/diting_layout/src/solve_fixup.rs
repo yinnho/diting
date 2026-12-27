@@ -646,7 +646,7 @@ pub(crate) fn continue_floats(
     Ok(changed)
 }
 
-fn re_solve_taffy(
+pub(crate) fn re_solve_taffy(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     fonts: &FontBook,
     icb_node: diting_taffy::tree::NodeId,

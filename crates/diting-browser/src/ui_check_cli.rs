@@ -42,11 +42,13 @@ USAGE:
 OPTIONS:
     --width <PX>              viewport width in CSS px (default: 1080, range 1..=8192)
     --height <PX>             viewport height in CSS px (default: 2252, range 1..=8192)
+    --json                    emit JSON report on stdout (always enabled; accepted for CI/scripts)
     --sandbox                 enable offline sandbox + app-root path jail (default: on)
     --no-sandbox              disable offline network blocking (keeps local file path jail)
     --app-root <DIR>          path jail root directory (default: parent dir of entry file)
     --tap <X,Y>               simulate a touch tap at (x, y) (repeatable; also accepts --tap=X,Y)
-    --out <PNG_PATH>          write final rendered RGBA frame as PNG to path
+    --screenshot <PNG_PATH>   write final rendered RGBA frame as PNG (also accepts --screenshot=PATH)
+    --out <PNG_PATH>          alias for --screenshot; write final rendered RGBA frame as PNG
     --font-dir <DIR>          extra font fallback directory or path list (same as DITING_FONT_DIR)
     --theme <JSON>            JSON object of CSS variables to inject on :root
     --load-timeout-ms <MS>    load script watchdog limit in ms (default: 500)
@@ -59,10 +61,12 @@ pub(crate) struct UiCheckOpts {
     pub entry: PathBuf,
     pub width: u32,
     pub height: u32,
+    pub json: bool,
     pub sandbox: bool,
     pub app_root: Option<PathBuf>,
     pub taps: Vec<(u32, u32)>,
     pub out: Option<PathBuf>,
+    pub screenshot: Option<PathBuf>,
     pub font_dir: Option<String>,
     pub theme: Option<Map<String, Value>>,
     pub load_timeout_ms: u64,
@@ -73,7 +77,7 @@ pub(crate) struct UiCheckOpts {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ParseOutcome {
     Help,
-    Run(UiCheckOpts),
+    Run(Box<UiCheckOpts>),
 }
 
 #[cfg(feature = "screenshot")]
@@ -96,7 +100,11 @@ pub(crate) struct UiCheckReport {
     pub blank_frame: bool,
     pub distinct_colors: usize,
     pub tap_results: Vec<TapResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taps_executed: Option<usize>,
     pub png_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<String>,
 }
 
 #[cfg(not(feature = "screenshot"))]
@@ -198,10 +206,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut entry: Option<PathBuf> = None;
     let mut width = DEFAULT_WIDTH;
     let mut height = DEFAULT_HEIGHT;
+    let mut json = false;
     let mut sandbox = true;
     let mut app_root: Option<PathBuf> = None;
     let mut taps: Vec<(u32, u32)> = Vec::new();
     let mut out: Option<PathBuf> = None;
+    let mut screenshot: Option<PathBuf> = None;
     let mut font_dir: Option<String> = None;
     let mut theme: Option<Map<String, Value>> = None;
     let mut load_timeout_ms = DEFAULT_LOAD_TIMEOUT_MS;
@@ -226,6 +236,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 None => (arg, None),
             };
             match flag {
+                "--json" if inline_val.is_none() => json = true,
                 "--sandbox" if inline_val.is_none() => sandbox = true,
                 "--no-sandbox" if inline_val.is_none() => sandbox = false,
                 "--width" => {
@@ -247,6 +258,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 "--out" => {
                     let v = take_opt_value(args, &mut i, inline_val, "--out")?;
                     out = Some(PathBuf::from(v));
+                }
+                "--screenshot" => {
+                    let v = take_opt_value(args, &mut i, inline_val, "--screenshot")?;
+                    screenshot = Some(PathBuf::from(v));
                 }
                 "--font-dir" => {
                     let v = take_opt_value(args, &mut i, inline_val, "--font-dir")?;
@@ -294,20 +309,22 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         );
     };
 
-    Ok(ParseOutcome::Run(UiCheckOpts {
+    Ok(ParseOutcome::Run(Box::new(UiCheckOpts {
         entry,
         width,
         height,
+        json,
         sandbox,
         app_root,
         taps,
         out,
+        screenshot,
         font_dir,
         theme,
         load_timeout_ms,
         tap_timeout_ms,
         heap_cap_mb,
-    }))
+    })))
 }
 
 #[cfg(feature = "screenshot")]
@@ -618,7 +635,9 @@ fn failed_report(render_ms: u64, js_errors: Vec<String>) -> (UiCheckReport, i32)
             blank_frame: true,
             distinct_colors: 0,
             tap_results: Vec::new(),
+            taps_executed: None,
             png_path: None,
+            screenshot: None,
         },
         1,
     )
@@ -750,7 +769,9 @@ pub(crate) async fn run_check(opts: &UiCheckOpts) -> (UiCheckReport, i32) {
                 blank_frame: true,
                 distinct_colors: 0,
                 tap_results: Vec::new(),
+                taps_executed: (!opts.taps.is_empty()).then_some(0),
                 png_path: None,
+                screenshot: None,
             },
             1,
         );
@@ -865,10 +886,46 @@ pub(crate) async fn run_check(opts: &UiCheckOpts) -> (UiCheckReport, i32) {
     }
 
     let mut png_path = None;
-    if let (Some(out_path), Some(frame)) = (opts.out.as_deref(), last_frame.as_ref()) {
-        match write_png_file(out_path, frame) {
-            Ok(()) => png_path = Some(out_path.display().to_string()),
-            Err(e) => sink.push_js_error(e),
+    let mut screenshot = None;
+    if opts.out.is_some() || opts.screenshot.is_some() {
+        match last_frame.as_ref() {
+            Some(frame) => {
+                if let Some(out_path) = opts.out.as_deref() {
+                    match write_png_file(out_path, frame) {
+                        Ok(()) => png_path = Some(out_path.display().to_string()),
+                        Err(e) => sink.push_js_error(e),
+                    }
+                }
+                if let Some(shot_path) = opts.screenshot.as_deref() {
+                    if opts.out.as_deref() == Some(shot_path) {
+                        if png_path.is_some() {
+                            screenshot = Some(shot_path.display().to_string());
+                        }
+                    } else {
+                        match write_png_file(shot_path, frame) {
+                            Ok(()) => {
+                                let display = shot_path.display().to_string();
+                                if opts.out.is_none() {
+                                    png_path = Some(display.clone());
+                                }
+                                screenshot = Some(display);
+                            }
+                            Err(e) => sink.push_js_error(e),
+                        }
+                    }
+                }
+            }
+            None => {
+                let target = opts
+                    .screenshot
+                    .as_deref()
+                    .or(opts.out.as_deref())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                sink.push_js_error(format!(
+                    "failed to write {target}: no rendered viewport frame available"
+                ));
+            }
         }
     }
 
@@ -876,6 +933,7 @@ pub(crate) async fn run_check(opts: &UiCheckOpts) -> (UiCheckReport, i32) {
         && !blank_frame
         && tap_results.iter().all(|t| t.hit_selector.is_some());
     let exit_code = if ok { 0 } else { 1 };
+    let taps_executed = (!opts.taps.is_empty()).then_some(tap_results.len());
     let report = UiCheckReport {
         ok,
         render_ms,
@@ -884,7 +942,9 @@ pub(crate) async fn run_check(opts: &UiCheckOpts) -> (UiCheckReport, i32) {
         blank_frame,
         distinct_colors,
         tap_results,
+        taps_executed,
         png_path,
+        screenshot,
     };
     (report, exit_code)
 }
@@ -917,6 +977,9 @@ pub async fn run(args: &[String]) -> i32 {
 
     #[cfg(feature = "screenshot")]
     {
+        // Output is always pure JSON on stdout; `--json` is accepted explicitly
+        // for CI/host script compatibility.
+        let _ = opts.json;
         let (report, exit_code) = run_check(&opts).await;
         match serde_json::to_string(&report) {
             Ok(json) => println!("{json}"),
@@ -958,10 +1021,12 @@ mod tests {
         assert_eq!(defaults.entry, PathBuf::from("app/index.html"));
         assert_eq!(defaults.width, 1080);
         assert_eq!(defaults.height, 2252);
+        assert!(!defaults.json);
         assert!(defaults.sandbox);
         assert_eq!(defaults.app_root, None);
         assert!(defaults.taps.is_empty());
         assert_eq!(defaults.out, None);
+        assert_eq!(defaults.screenshot, None);
         assert_eq!(defaults.font_dir, None);
         assert_eq!(defaults.theme, None);
         assert_eq!(defaults.load_timeout_ms, 500);
@@ -1045,10 +1110,12 @@ mod tests {
             entry,
             width: 320,
             height: 480,
+            json: false,
             sandbox: true,
             app_root: None,
             taps: Vec::new(),
             out: None,
+            screenshot: None,
             font_dir: None,
             theme: None,
             load_timeout_ms: 500,
@@ -1381,6 +1448,282 @@ mod tests {
         assert!(
             report.js_errors.is_empty(),
             "js_errors={:?}",
+            report.js_errors
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parse_args_supports_json_screenshot_tap_and_help_docs() {
+        assert!(UI_CHECK_HELP.contains("--json"));
+        assert!(UI_CHECK_HELP.contains("--tap"));
+        assert!(UI_CHECK_HELP.contains("--screenshot"));
+
+        let ParseOutcome::Run(opts) = parse_args(&s(&[
+            "--json",
+            "app/index.html",
+            "--tap",
+            "540,1200",
+            "--tap=300,800",
+            "--tap",
+            " 0 , 0 ",
+            "--screenshot",
+            "/tmp/shot.png",
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(opts.entry, PathBuf::from("app/index.html"));
+        assert!(opts.json);
+        assert_eq!(opts.taps, vec![(540, 1200), (300, 800), (0, 0)]);
+        assert_eq!(opts.screenshot, Some(PathBuf::from("/tmp/shot.png")));
+        assert_eq!(opts.out, None);
+
+        let ParseOutcome::Run(inline) = parse_args(&s(&[
+            "app/index.html",
+            "--json",
+            "--screenshot=/tmp/inline.png",
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(inline.json);
+        assert_eq!(inline.screenshot, Some(PathBuf::from("/tmp/inline.png")));
+
+        let invalid_cases: &[&[&str]] = &[
+            &["a.html", "--json=true"],
+            &["a.html", "--screenshot"],
+            &["a.html", "--screenshot="],
+            &["a.html", "--tap"],
+            &["a.html", "--tap="],
+            &["a.html", "--tap", "10,-5"],
+            &["a.html", "--tap=NaN,10"],
+            &["a.html", "--tap=inf,10"],
+            &["a.html", "--tap=10,Infinity"],
+            &["a.html", "--tap=1.5,2"],
+            &["a.html", "--tap=,10"],
+            &["a.html", "--tap=10,"],
+        ];
+        for case in invalid_cases {
+            assert!(
+                parse_args(&s(case)).is_err(),
+                "expected parse error for {case:?}"
+            );
+            assert_eq!(run(&s(case)).await, 2, "expected exit code 2 for {case:?}");
+        }
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ui_check_e2e_json_tap_and_screenshot_mutates_dom_and_writes_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("index.html");
+        let before_png = dir.path().join("nested").join("before.png");
+        let after_png = dir.path().join("nested").join("after.png");
+        std::fs::write(
+            &entry,
+            r#"<!doctype html>
+<html>
+<head>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0f172a; }
+  #btn {
+    position: fixed;
+    left: 20px;
+    top: 20px;
+    width: 100px;
+    height: 80px;
+    border: 0;
+    background: #2563eb;
+    color: #ffffff;
+  }
+  #btn2 {
+    position: fixed;
+    left: 140px;
+    top: 20px;
+    width: 80px;
+    height: 80px;
+    border: 0;
+    background: #10b981;
+    color: #020617;
+  }
+</style>
+</head>
+<body>
+  <button id="btn">Go</button>
+  <button id="btn2">Two</button>
+  <script>
+    const btn = document.getElementById('btn');
+    const btn2 = document.getElementById('btn2');
+    btn.addEventListener('click', () => {
+      btn.style.background = '#ef4444';
+      const swatch = document.createElement('div');
+      swatch.id = 'sw1';
+      swatch.style.cssText = 'position:fixed;left:20px;top:120px;width:80px;height:80px;background:#eab308';
+      document.body.appendChild(swatch);
+    });
+    btn2.addEventListener('click', () => {
+      btn2.style.background = '#a855f7';
+    });
+  </script>
+</body>
+</html>"#,
+        )
+        .unwrap();
+
+        let entry_s = entry.to_string_lossy().to_string();
+        let before_s = before_png.to_string_lossy().to_string();
+        let after_s = after_png.to_string_lossy().to_string();
+
+        // Baseline run without --tap: `taps_executed` is omitted, `screenshot` is present.
+        let ParseOutcome::Run(base_cli) = parse_args(&s(&[
+            &entry_s,
+            "--width",
+            "240",
+            "--height",
+            "240",
+            "--json",
+            "--screenshot",
+            &before_s,
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        let (base_report, base_code) = run_check(&base_cli).await;
+        assert_eq!(base_code, 0, "base_report={base_report:?}");
+        assert!(base_report.ok);
+        assert_eq!(base_report.taps_executed, None);
+        assert_eq!(base_report.screenshot.as_deref(), Some(before_s.as_str()));
+        assert_eq!(base_report.png_path.as_deref(), Some(before_s.as_str()));
+        let base_json: Value = serde_json::to_value(&base_report).unwrap();
+        assert!(base_json.get("taps_executed").is_none());
+        assert_eq!(base_json["screenshot"], Value::String(before_s.clone()));
+        let before_bytes = std::fs::read(&before_png).expect("before PNG must exist");
+        assert!(before_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Interactive run with --json --tap 60,60 --screenshot <after.png>.
+        let ParseOutcome::Run(tap_cli) = parse_args(&s(&[
+            &entry_s,
+            "--width=240",
+            "--height=240",
+            "--json",
+            "--tap",
+            "60,60",
+            "--screenshot",
+            &after_s,
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(tap_cli.json);
+        let (report, code) = run_check(&tap_cli).await;
+        assert_eq!(code, 0, "report={report:?}");
+        assert!(report.ok, "report={report:?}");
+        assert!(report.js_errors.is_empty());
+        assert!(report.console_errors.is_empty());
+        assert!(!report.blank_frame);
+        assert_eq!(report.taps_executed, Some(1));
+        assert_eq!(report.tap_results.len(), 1);
+        assert_eq!(report.tap_results[0].x, 60);
+        assert_eq!(report.tap_results[0].y, 60);
+        assert!(report.tap_results[0].hit_selector.is_some());
+        assert!(report.tap_results[0].dom_mutated);
+        assert_eq!(report.screenshot.as_deref(), Some(after_s.as_str()));
+        assert_eq!(report.png_path.as_deref(), Some(after_s.as_str()));
+
+        let after_bytes = std::fs::read(&after_png).expect("after PNG must exist");
+        assert!(after_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(after_bytes.len() > 100);
+        assert_ne!(
+            before_bytes, after_bytes,
+            "tap mutation must visibly change rendered PNG"
+        );
+
+        let json: Value = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["ok"], Value::Bool(true));
+        assert_eq!(json["taps_executed"], Value::from(1));
+        assert_eq!(json["screenshot"], Value::String(after_s));
+        assert_eq!(json["tap_results"][0]["dom_mutated"], Value::Bool(true));
+
+        // Multi-tap sequence executes each tap in order and reports taps_executed = 2.
+        let ParseOutcome::Run(multi_cli) = parse_args(&s(&[
+            &entry_s,
+            "--width",
+            "240",
+            "--height",
+            "240",
+            "--json",
+            "--tap",
+            "60,60",
+            "--tap=180,60",
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        let (multi_report, multi_code) = run_check(&multi_cli).await;
+        assert_eq!(multi_code, 0, "multi_report={multi_report:?}");
+        assert_eq!(multi_report.taps_executed, Some(2));
+        assert_eq!(multi_report.tap_results.len(), 2);
+        assert!(multi_report.tap_results[0].dom_mutated);
+        assert!(multi_report.tap_results[1].dom_mutated);
+        let multi_json: Value = serde_json::to_value(&multi_report).unwrap();
+        assert!(multi_json.get("screenshot").is_none());
+        assert_eq!(multi_json["taps_executed"], Value::from(2));
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ui_check_reports_tap_js_errors_and_screenshot_write_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("err_tap.html");
+        std::fs::write(
+            &entry,
+            r#"<!doctype html>
+<html>
+<body style="margin:0;background:#111827">
+  <button id="boom" style="position:fixed;left:20px;top:20px;width:100px;height:80px;background:#ef4444">Err</button>
+  <div style="position:fixed;left:20px;top:120px;width:100px;height:40px;background:#22c55e"></div>
+  <script>
+    document.getElementById('boom').addEventListener('click', () => {
+      console.error('tap-console-fail');
+      throw new Error('tap-boom');
+    });
+  </script>
+</body>
+</html>"#,
+        )
+        .unwrap();
+
+        let mut opts = base_opts(entry);
+        opts.width = 240;
+        opts.height = 240;
+        opts.taps = vec![(60, 60)];
+        // Pointing --screenshot at an existing directory must produce a clear write error.
+        opts.screenshot = Some(dir.path().to_path_buf());
+
+        let (report, code) = run_check(&opts).await;
+        assert_eq!(code, 1, "report={report:?}");
+        assert!(!report.ok);
+        assert_eq!(report.taps_executed, Some(1));
+        assert_eq!(report.screenshot, None);
+        assert!(
+            report.js_errors.iter().any(|e| e.contains("tap-boom")),
+            "expected tap JS exception in js_errors, got {:?}",
+            report.js_errors
+        );
+        assert!(
+            report
+                .console_errors
+                .iter()
+                .any(|e| e.contains("tap-console-fail")),
+            "expected console error from tap, got {:?}",
+            report.console_errors
+        );
+        assert!(
+            report
+                .js_errors
+                .iter()
+                .any(|e| e.contains("failed to write")),
+            "expected clear PNG write error in js_errors, got {:?}",
             report.js_errors
         );
     }

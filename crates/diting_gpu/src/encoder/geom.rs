@@ -93,7 +93,7 @@ fn mat_inv(m: [f64; 6]) -> Option<[f64; 6]> {
     inv.iter().all(|v| v.is_finite()).then_some(inv)
 }
 
-fn mapped_screen_rect(m: [f64; 6], x: f64, y: f64, w: f64, h: f64) -> Option<[f32; 4]> {
+pub(super) fn mapped_screen_rect(m: [f64; 6], x: f64, y: f64, w: f64, h: f64) -> Option<[f32; 4]> {
     let pts = [
         mat_apply(m, x, y),
         mat_apply(m, x + w, y),

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use diting_css::{ComputedStyle, FontStyle, Length};
+use diting_css::{Color, ComputedStyle, FontStyle, Length, SvgPaint};
 use diting_dom::tree::{DomTree, NodeId};
 
 use super::{
@@ -432,6 +432,73 @@ fn measure_svg_run(
     }
 }
 
+/// Parse an SVG `color` presentation attribute, ignoring `inherit` /
+/// `currentColor` (which defer to the inherited context color).
+pub(super) fn elem_attr_color(tree: &DomTree, id: NodeId) -> Option<Color> {
+    let raw = tree
+        .with_node(id, |n| n.get_attribute("color").map(str::to_string))
+        .flatten()?;
+    let v = raw.trim();
+    if v.eq_ignore_ascii_case("currentColor") || v.eq_ignore_ascii_case("inherit") {
+        return None;
+    }
+    diting_css::parse_color(v)
+}
+
+/// Walk `start` and its DOM ancestors to resolve the inherited CSS/SVG `color`
+/// for inline `<svg>` `currentColor` resolution (CSS `color` > SVG `color`
+/// attribute > opaque black default).
+pub(super) fn resolve_svg_ancestor_color(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    start: NodeId,
+) -> Color {
+    let mut cur = Some(start);
+    while let Some(nid) = cur {
+        if let Some(c) = styles.get(&nid).and_then(|s| s.color) {
+            return c;
+        }
+        if let Some(c) = elem_attr_color(tree, nid) {
+            return c;
+        }
+        cur = tree.with_node(nid, |n| n.parent).flatten();
+    }
+    Color(0, 0, 0, 255)
+}
+
+/// Resolve an SVG element's effective `color` for `currentColor`:
+/// own CSS `color` declaration > own `color` presentation attribute >
+/// inherited `Ctx.color` (handles ancestor HTML `style="color:..."`,
+/// `<g color="...">`, `<g style="color:...">`, `<use>` clones, and partial
+/// style maps).
+pub(super) fn resolve_elem_color(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    id: NodeId,
+    inherited: Color,
+) -> Color {
+    let own_css = styles.get(&id).and_then(|s| s.color);
+    let parent_css = tree
+        .with_node(id, |n| n.parent)
+        .flatten()
+        .and_then(|p| styles.get(&p))
+        .and_then(|s| s.color);
+    if let Some(c) = own_css
+        && Some(c) != parent_css
+    {
+        return c;
+    }
+    if let Some(c) = elem_attr_color(tree, id) {
+        return c;
+    }
+    if parent_css.is_none()
+        && let Some(c) = own_css
+    {
+        return c;
+    }
+    inherited
+}
+
 /// Layout and emit ops/boxes for an SVG `<text>` element including direct text
 /// runs, `<tspan>`, and `<textPath>` descendants.
 #[allow(clippy::too_many_arguments)] // SVG text layout takes DOM, styles, font book, transform, and paint sink
@@ -444,6 +511,9 @@ pub(super) fn layout_svg_text(
     user_fs: f32,
     bold: bool,
     fill_rgba: Option<[u8; 4]>,
+    inherited_fill: Option<SvgPaint>,
+    cur_color: Color,
+    group_opacity: f32,
     ops: &mut Vec<SvgOp>,
     node_boxes: &mut Vec<(NodeId, [f32; 4])>,
     node_local: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
@@ -559,7 +629,34 @@ pub(super) fn layout_svg_text(
                 }
                 acc_mapped = Some(union_bbox(acc_mapped, mapped));
                 acc_local = Some(union_bbox(acc_local, local));
-                if let Some(c) = fill_rgba.filter(|c| c[3] > 0) {
+                let c_color = resolve_elem_color(tree, styles, child, cur_color);
+                let c_fill_paint = c_cs
+                    .and_then(|s| s.svg_fill)
+                    .or_else(|| {
+                        tree.with_node(child, |n| n.get_attribute("fill").map(str::to_string))
+                            .flatten()
+                            .and_then(|v| super::attr_paint(&v))
+                    })
+                    .or(inherited_fill);
+                let tspan_rgba = if c_cs.and_then(|s| s.svg_fill).is_some()
+                    || tree
+                        .with_node(child, |n| n.get_attribute("fill").is_some())
+                        .unwrap_or(false)
+                    || c_color != cur_color
+                {
+                    let mut c = c_fill_paint
+                        .map(|p| super::rgba(p, Some(c_color)))
+                        .unwrap_or([0, 0, 0, 255]);
+                    let fill_op = attr_f(tree, child, "fill-opacity")
+                        .filter(|o| o.is_finite())
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 1.0);
+                    c[3] = (c[3] as f32 * group_opacity * fill_op).round() as u8;
+                    Some(c)
+                } else {
+                    fill_rgba
+                };
+                if let Some(c) = tspan_rgba.filter(|c| c[3] > 0) {
                     let (tx, ty) = apply(&cm, (cur_x, cur_y));
                     ops.push(SvgOp::Text {
                         content,

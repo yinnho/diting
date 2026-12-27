@@ -756,3 +756,87 @@ fn dmabuf_scm_rights_passes_real_fd_over_unix_socketpair() {
         std::env::temp_dir().join(format!("diting-scm-test-{}.bin", std::process::id())),
     );
 }
+
+#[test]
+fn gpu_clips_object_fit_cover_image_to_element_box_with_and_without_xf() {
+    // 30x40 portrait texture: top 4 rows red, middle 32 rows green, bottom 4
+    // rows blue. Mapped with `paint_rect` 20px taller than `rect` (cover
+    // center-crop), both untransformed and under an axis-aligned translate Xf.
+    let (sw, sh) = (30u32, 40u32);
+    let mut rgba = vec![0u8; (sw * sh * 4) as usize];
+    for y in 0..sh {
+        let color: [u8; 4] = if y < 4 {
+            [255, 0, 0, 255]
+        } else if y >= sh - 4 {
+            [0, 0, 255, 255]
+        } else {
+            [0, 200, 0, 255]
+        };
+        for x in 0..sw {
+            let i = ((y * sw + x) * 4) as usize;
+            rgba[i..i + 4].copy_from_slice(&color);
+        }
+    }
+    let img = DecodedImage::new(sw, sh, rgba);
+    let box_rect = Rect {
+        x: 20.0,
+        y: 20.0,
+        width: 60.0,
+        height: 60.0,
+    };
+    let cover_paint = Rect {
+        x: 20.0,
+        y: 10.0,
+        width: 60.0,
+        height: 80.0,
+    };
+    let items = vec![
+        PaintItem::Image {
+            rect: box_rect,
+            paint_rect: cover_paint,
+            image: img.clone(),
+            alpha: 1.0,
+        },
+        PaintItem::SetXf {
+            xf: [1.0, 0.0, 0.0, 1.0, 100.0, 0.0],
+        },
+        PaintItem::Image {
+            rect: box_rect,
+            paint_rect: cover_paint,
+            image: img,
+            alpha: 1.0,
+        },
+        PaintItem::ClearXf,
+    ];
+
+    let bg = [15, 23, 42, 255];
+    let Some((cpu, gpu)) = render_pair(&items, 200, 100, bg) else {
+        return; // Headless CI without GPU adapter.
+    };
+    let at = |c: &Canvas, x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 200 + x) * 4;
+        [c.data[i], c.data[i + 1], c.data[i + 2], c.data[i + 3]]
+    };
+    for cx in [50usize, 150usize] {
+        assert_eq!(
+            at(&gpu, cx, 50),
+            [0, 200, 0, 255],
+            "tile center x={cx} must render green middle band on GPU"
+        );
+        assert_eq!(
+            at(&gpu, cx, 14),
+            bg,
+            "cover overflow above tile x={cx} must be clipped on GPU"
+        );
+        assert_eq!(
+            at(&gpu, cx, 85),
+            bg,
+            "cover overflow below tile x={cx} must be clipped on GPU"
+        );
+    }
+    let (max_d, diff_px) = max_channel_diff(&cpu.data, &gpu.data);
+    assert_eq!(
+        diff_px, 0,
+        "GPU cover clip must match CPU pixel-for-pixel: max_d={max_d}, diff_px={diff_px}"
+    );
+}

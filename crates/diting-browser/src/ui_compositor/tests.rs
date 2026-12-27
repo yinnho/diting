@@ -498,7 +498,8 @@ async fn ui_compositor_sandbox_blocks_network_and_path_escape_and_cuts_infinite_
             "width": 240,
             "height": 240,
             "sandbox": true,
-            "interact_timeout_ms": 50
+            "interact_timeout_ms": 50,
+            "watchdog_max_consecutive": 1
         }))
         .await;
     let opened = client.next_event(Duration::from_secs(10)).await;
@@ -2017,6 +2018,684 @@ async fn uds_frame_ready_emits_disjoint_dirty_rects_for_top_hud_and_bottom_sprit
         .send(&json!({"op": "close", "session": "multi"}))
         .await;
     wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+    drop(client);
+    handle.shutdown().await;
+}
+
+#[test]
+fn media_loader_lru_cache_evicts_lru_and_enforces_sandbox_and_resize() {
+    use super::media_loader::{
+        MAX_MEDIA_FILE_BYTES, MediaCacheKey, MediaFit, MediaLruCache, canonicalize_media_roots,
+        parse_local_media_url, resize_and_crop_rgba, resolve_sandboxed_media_path,
+    };
+    use diting::diting_layout::DecodedImage;
+
+    // 1. Bounded LRU cache: 3 entries fit in 120 bytes (40 bytes each), touching k1 promotes it
+    //    so inserting k4 evicts k2 (true LRU, not FIFO).
+    let mut cache = MediaLruCache::new(120);
+    assert!(cache.is_empty());
+    let mk_key = |tag: u8| MediaCacheKey::DataUrl { sha256: [tag; 32] };
+    let mk_img = |v: u8| DecodedImage::new(5, 2, vec![v; 40]);
+
+    assert!(cache.get(&mk_key(1)).is_none());
+    assert_eq!(cache.misses(), 1);
+    cache.insert(mk_key(1), mk_img(10));
+    cache.insert(mk_key(2), mk_img(20));
+    cache.insert(mk_key(3), mk_img(30));
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.total_bytes(), 120);
+    assert!(!cache.is_empty());
+
+    // Promote k1 -> k2 is now least recently used.
+    let hit = cache.get(&mk_key(1)).expect("k1 cache hit");
+    assert_eq!(hit.rgba[0], 10);
+    assert_eq!(cache.hits(), 1);
+
+    cache.insert(mk_key(4), mk_img(40));
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.total_bytes(), 120);
+    assert!(
+        cache.get(&mk_key(2)).is_none(),
+        "k2 should have been evicted"
+    );
+    assert!(cache.get(&mk_key(1)).is_some(), "promoted k1 must remain");
+    assert!(cache.get(&mk_key(3)).is_some());
+    assert!(cache.get(&mk_key(4)).is_some());
+
+    // 2. Resize & center-crop (`cover`, `contain`, `scale-down`).
+    let mut wide_rgba = vec![0u8; 200 * 100 * 4];
+    for y in 0..100usize {
+        for x in 0..200usize {
+            let off = (y * 200 + x) * 4;
+            if (50..150).contains(&x) {
+                wide_rgba[off] = 240;
+                wide_rgba[off + 1] = 20;
+                wide_rgba[off + 2] = 30;
+                wide_rgba[off + 3] = 255;
+            } else {
+                wide_rgba[off] = 10;
+                wide_rgba[off + 1] = 30;
+                wide_rgba[off + 2] = 220;
+                wide_rgba[off + 3] = 255;
+            }
+        }
+    }
+    let src_img = DecodedImage::new(200, 100, wide_rgba);
+    let cover_sq = resize_and_crop_rgba(src_img.clone(), Some(60), None, MediaFit::Cover);
+    assert_eq!((cover_sq.width, cover_sq.height), (60, 60));
+    let corner_off = (5 * 60 + 5) * 4;
+    assert!(
+        cover_sq.rgba[corner_off] > 200 && cover_sq.rgba[corner_off + 2] < 60,
+        "cover square crop should sample central red band, got {:?}",
+        &cover_sq.rgba[corner_off..corner_off + 4]
+    );
+
+    let contain_img =
+        resize_and_crop_rgba(src_img.clone(), Some(100), Some(100), MediaFit::Contain);
+    assert_eq!((contain_img.width, contain_img.height), (100, 50));
+
+    let scale_down_img = resize_and_crop_rgba(src_img, Some(400), Some(400), MediaFit::ScaleDown);
+    assert_eq!((scale_down_img.width, scale_down_img.height), (200, 100));
+
+    // 3. Path sandbox checks: allow inside media_roots, reject traversal, sibling prefix,
+    //    directories, oversized files (>32 MiB), remote hosts, and symlink escapes.
+    let tmp = tempfile::tempdir().unwrap();
+    let media_dir = tmp.path().join("media");
+    let sibling_dir = tmp.path().join("media_evil");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+
+    let ok_file = media_dir.join("ok.png");
+    let evil_file = sibling_dir.join("secret.png");
+    let huge_file = media_dir.join("huge.bin");
+    std::fs::write(&ok_file, b"png-stub").unwrap();
+    std::fs::write(&evil_file, b"secret").unwrap();
+    {
+        let f = std::fs::File::create(&huge_file).unwrap();
+        f.set_len(MAX_MEDIA_FILE_BYTES + 1).unwrap();
+    }
+    let roots = canonicalize_media_roots(&[media_dir.to_string_lossy().into_owned()], None);
+    assert_eq!(roots.len(), 1);
+
+    let ok_url = format!("baize-media://{}?w=120&fit=cover", ok_file.display());
+    let ok_spec = parse_local_media_url(&ok_url).expect("valid baize-media URL");
+    assert_eq!(ok_spec.width, Some(120));
+    assert_eq!(ok_spec.height, None);
+    assert_eq!(ok_spec.fit, MediaFit::Cover);
+    assert!(resolve_sandboxed_media_path(&ok_spec, &roots).is_ok());
+
+    let alias_url = format!("diting-media://{}?w=80&h=60&fit=contain", ok_file.display());
+    let alias_spec = parse_local_media_url(&alias_url).expect("valid diting-media alias");
+    assert_eq!(alias_spec.width, Some(80));
+    assert_eq!(alias_spec.height, Some(60));
+    assert_eq!(alias_spec.fit, MediaFit::Contain);
+    assert!(resolve_sandboxed_media_path(&alias_spec, &roots).is_ok());
+
+    // Traversal (`..` and percent-encoded `%2e%2e`) and remote host rejected at parse.
+    assert!(
+        parse_local_media_url(&format!(
+            "baize-media://{}/../media_evil/secret.png",
+            media_dir.display()
+        ))
+        .is_none()
+    );
+    assert!(
+        parse_local_media_url(&format!(
+            "baize-media://{}/%2e%2e/media_evil/secret.png",
+            media_dir.display()
+        ))
+        .is_none()
+    );
+    assert!(parse_local_media_url("baize-media://evil.example/etc/passwd").is_none());
+
+    // Sibling prefix dir, directory target, and >32 MiB file rejected by sandbox resolver.
+    let evil_spec =
+        parse_local_media_url(&format!("baize-media://{}", evil_file.display())).unwrap();
+    assert!(resolve_sandboxed_media_path(&evil_spec, &roots).is_err());
+
+    let dir_spec =
+        parse_local_media_url(&format!("baize-media://{}", media_dir.display())).unwrap();
+    assert!(resolve_sandboxed_media_path(&dir_spec, &roots).is_err());
+
+    let huge_spec =
+        parse_local_media_url(&format!("baize-media://{}", huge_file.display())).unwrap();
+    assert!(resolve_sandboxed_media_path(&huge_spec, &roots).is_err());
+
+    #[cfg(unix)]
+    {
+        let sym_escape = media_dir.join("escape.png");
+        std::os::unix::fs::symlink(&evil_file, &sym_escape).unwrap();
+        let sym_spec =
+            parse_local_media_url(&format!("baize-media://{}", sym_escape.display())).unwrap();
+        assert!(
+            resolve_sandboxed_media_path(&sym_spec, &roots).is_err(),
+            "symlink escaping media_roots must be rejected"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_compositor_media_roots_renders_baize_media_and_blocks_escapes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("app");
+    let media_dir = tmp.path().join("photos");
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Real 240x180 JPEG photo: deep blue border (#102030) and bright red center (#ee3344).
+    let mut rgb = vec![0u8; 240 * 180 * 3];
+    for y in 0..180usize {
+        for x in 0..240usize {
+            let off = (y * 240 + x) * 3;
+            if (30..210).contains(&x) && (15..165).contains(&y) {
+                rgb[off] = 0xee;
+                rgb[off + 1] = 0x33;
+                rgb[off + 2] = 0x44;
+            } else {
+                rgb[off] = 0x10;
+                rgb[off + 1] = 0x20;
+                rgb[off + 2] = 0x30;
+            }
+        }
+    }
+    let mut jpeg_bytes = Vec::new();
+    diting::diting_layout::image::encode_jpeg_rgb(&mut jpeg_bytes, &rgb, 240, 180, 92)
+        .expect("encode test JPEG");
+    let photo_path = media_dir.join("cam_1.jpg");
+    std::fs::write(&photo_path, &jpeg_bytes).unwrap();
+
+    // Secret bright green PNG outside media_roots + symlink inside media_roots pointing to it.
+    let secret_rgba = [0x00, 0xff, 0x00, 0xff].repeat(64 * 64);
+    let secret_png =
+        diting::diting_layout::image::encode_png_rgba(64, 64, &secret_rgba).expect("encode PNG");
+    let secret_path = outside_dir.join("secret.png");
+    std::fs::write(&secret_path, &secret_png).unwrap();
+    let symlink_path = media_dir.join("symlink_secret.png");
+    std::os::unix::fs::symlink(&secret_path, &symlink_path).unwrap();
+
+    let entry = app_dir.join("index.html");
+    let html = format!(
+        r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body {{ margin: 0; padding: 0; width: 320px; height: 260px; background: #080808; overflow: hidden; }}
+  img {{ position: fixed; display: block; }}
+  #ok {{ left: 10px; top: 10px; width: 120px; height: 120px; }}
+  #alias {{ left: 150px; top: 10px; width: 80px; height: 80px; }}
+  #sym {{ left: 10px; top: 150px; width: 80px; height: 80px; background: #141414; }}
+  #trav {{ left: 110px; top: 150px; width: 80px; height: 80px; background: #141414; }}
+</style>
+</head>
+<body>
+  <img id="ok" src="baize-media://{}?w=120&fit=cover">
+  <img id="alias" src="diting-media://{}?w=80&h=80&fit=contain">
+  <img id="sym" src="baize-media://{}">
+  <img id="trav" src="baize-media://{}/../outside/secret.png">
+</body>
+</html>"##,
+        photo_path.display(),
+        photo_path.display(),
+        symlink_path.display(),
+        media_dir.display(),
+    );
+    std::fs::write(&entry, html).unwrap();
+
+    let sock = tmp.path().join("media-roots.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "media-roots-sess",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "media_roots": [media_dir.to_string_lossy()],
+            "width": 320,
+            "height": 260,
+            "sandbox": true
+        }))
+        .await;
+
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+
+    let is_reddish = |px: u32| {
+        let r = (px >> 16) & 0xff;
+        let g = (px >> 8) & 0xff;
+        let b = px & 0xff;
+        r > 180 && g < 95 && b < 110
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rendered_valid = false;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let ev = client.next_event(rem).await;
+        assert_ne!(
+            ev["event"], "error",
+            "unexpected fatal error during media load: {ev}"
+        );
+        assert_ne!(
+            ev["event"], "js_warning",
+            "unexpected js_warning during media load: {ev}"
+        );
+        if ev["event"] == "frame_ready" {
+            let ok_px = read_xrgb_pixel(&shm_path, 320, 260, 320 * 4, 0, 70, 70);
+            let alias_px = read_xrgb_pixel(&shm_path, 320, 260, 320 * 4, 0, 190, 50);
+            if is_reddish(ok_px) && is_reddish(alias_px) {
+                rendered_valid = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        rendered_valid,
+        "valid baize-media:// and diting-media:// images must decode and emit frame_ready with photo pixels"
+    );
+
+    // Symlink escape and `..` traversal must never render the secret bright-green PNG.
+    let sym_px = read_xrgb_pixel(&shm_path, 320, 260, 320 * 4, 0, 50, 190);
+    let trav_px = read_xrgb_pixel(&shm_path, 320, 260, 320 * 4, 0, 150, 190);
+    assert_ne!(
+        sym_px, 0x0000_ff00,
+        "symlink escaping media_roots must never render"
+    );
+    assert_ne!(
+        trav_px, 0x0000_ff00,
+        "path traversal escaping media_roots must never render"
+    );
+
+    client
+        .send(&json!({"op": "close", "session": "media-roots-sess"}))
+        .await;
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+    drop(client);
+    handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_compositor_ten_large_data_urls_in_touch_handler_zero_watchdog_and_lru_hits() {
+    use base64::Engine as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("gallery");
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    // 10 distinct large 128x128 noisy PNG data URLs (~50-65 KB encoded each).
+    let palette: [(u8, u8, u8); 10] = [
+        (220, 40, 40),
+        (40, 200, 60),
+        (40, 90, 220),
+        (220, 190, 40),
+        (190, 50, 210),
+        (40, 200, 200),
+        (220, 120, 40),
+        (140, 200, 50),
+        (110, 70, 210),
+        (210, 80, 140),
+    ];
+    let mut data_urls: Vec<String> = Vec::with_capacity(10);
+    for (idx, &(br, bg, bb)) in palette.iter().enumerate() {
+        let mut rgba = vec![0u8; 128 * 128 * 4];
+        for y in 0..128usize {
+            for x in 0..128usize {
+                let hash = ((x as u32)
+                    .wrapping_mul(1_103_515_245)
+                    .wrapping_add((y as u32).wrapping_mul(12_345))
+                    .wrapping_add((idx as u32).wrapping_mul(2_654_435_761))
+                    >> 16)
+                    % 13;
+                let delta = hash as i32 - 6;
+                let off = (y * 128 + x) * 4;
+                rgba[off] = (i32::from(br) + delta).clamp(0, 255) as u8;
+                rgba[off + 1] = (i32::from(bg) + delta).clamp(0, 255) as u8;
+                rgba[off + 2] = (i32::from(bb) + delta).clamp(0, 255) as u8;
+                rgba[off + 3] = 255;
+            }
+        }
+        let png = diting::diting_layout::image::encode_png_rgba(128, 128, &rgba)
+            .expect("encode large PNG");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        data_urls.push(format!("data:image/png;base64,{b64}"));
+    }
+
+    let urls_json = serde_json::to_string(&data_urls).unwrap();
+    let mut img_tags = String::new();
+    for i in 0..10usize {
+        let col = i % 5;
+        let row = i / 5;
+        let left = 10 + col * 60;
+        let top = 60 + row * 60;
+        img_tags.push_str(&format!(
+            r#"<img id="im{i}" style="position:fixed;left:{left}px;top:{top}px;width:50px;height:50px;">"#
+        ));
+    }
+    let entry = app_dir.join("index.html");
+    let html = format!(
+        r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body {{ margin: 0; padding: 0; width: 320px; height: 220px; background: #101010; overflow: hidden; }}
+  #load {{ position: fixed; left: 10px; top: 10px; width: 120px; height: 36px; background: #2255aa; border: 0; }}
+  #clear {{ position: fixed; left: 150px; top: 10px; width: 120px; height: 36px; background: #aa5522; border: 0; }}
+</style>
+</head>
+<body>
+  <button id="load"></button>
+  <button id="clear"></button>
+  {img_tags}
+  <script>
+    const URLS = {urls_json};
+    document.getElementById('load').addEventListener('click', () => {{
+      for (let i = 0; i < URLS.length; i++) {{
+        document.getElementById('im' + i).src = URLS[i];
+      }}
+    }});
+    document.getElementById('clear').addEventListener('click', () => {{
+      for (let i = 0; i < URLS.length; i++) {{
+        document.getElementById('im' + i).removeAttribute('src');
+      }}
+    }});
+  </script>
+</body>
+</html>"##
+    );
+    std::fs::write(&entry, html).unwrap();
+
+    let sock = tmp.path().join("data-url-10.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+
+    let sid = "data-url-batch-10";
+    client
+        .send(&json!({
+            "op": "open",
+            "session": sid,
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 320,
+            "height": 220,
+            "sandbox": true,
+            "watchdog_interact_ms": 100,
+            "watchdog_max_consecutive": 3
+        }))
+        .await;
+
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+    let _frame1 = client.next_event(Duration::from_secs(10)).await;
+
+    let all_tiles_match = |shm: &Path| -> bool {
+        for (i, &(er, eg, eb)) in palette.iter().enumerate() {
+            let col = i % 5;
+            let row = i / 5;
+            let px = read_xrgb_pixel(shm, 320, 220, 320 * 4, 0, 35 + col * 60, 85 + row * 60);
+            let r = ((px >> 16) & 0xff) as i32;
+            let g = ((px >> 8) & 0xff) as i32;
+            let b = (px & 0xff) as i32;
+            if (r - i32::from(er)).abs() > 16
+                || (g - i32::from(eg)).abs() > 16
+                || (b - i32::from(eb)).abs() > 16
+            {
+                return false;
+            }
+        }
+        true
+    };
+
+    // 1. Tap #load: assign all 10 large PNG data URLs inside one touch handler.
+    client
+        .send(&json!({"op": "touch", "session": sid, "phase": "down", "x": 60, "y": 25}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": sid, "phase": "up", "x": 60, "y": 25}))
+        .await;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut painted = false;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let ev = client.next_event(rem).await;
+        assert_ne!(ev["event"], "js_warning", "watchdog must not fire: {ev}");
+        assert_ne!(ev["event"], "error", "unexpected error: {ev}");
+        if ev["event"] == "frame_ready" && all_tiles_match(&shm_path) {
+            painted = true;
+            break;
+        }
+    }
+    assert!(painted, "all 10 large data:image/png tiles must paint");
+
+    // Wait for all 10 background worker decodes to finish populating the LRU cache.
+    let cache_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < cache_deadline {
+        if let Some(st) = super::media_loader::read_test_session_stats(sid)
+            && st.cached_entries >= 10
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 2. Clear and re-assign the exact same 10 data URLs -> must hit LRU cache 10/10 times.
+    client
+        .send(&json!({"op": "touch", "session": sid, "phase": "down", "x": 200, "y": 25}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": sid, "phase": "up", "x": 200, "y": 25}))
+        .await;
+    let clear_deadline = Instant::now() + Duration::from_secs(5);
+    let mut cleared = false;
+    while Instant::now() < clear_deadline {
+        let rem = clear_deadline.saturating_duration_since(Instant::now());
+        let ev = client.next_event(rem).await;
+        assert_ne!(
+            ev["event"], "js_warning",
+            "unexpected warning during clear: {ev}"
+        );
+        assert_ne!(ev["event"], "error", "unexpected error during clear: {ev}");
+        if ev["event"] == "frame_ready" && !all_tiles_match(&shm_path) {
+            cleared = true;
+            break;
+        }
+    }
+    assert!(cleared, "clearing img src attributes must clear tiles");
+
+    client
+        .send(&json!({"op": "touch", "session": sid, "phase": "down", "x": 60, "y": 25}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": sid, "phase": "up", "x": 60, "y": 25}))
+        .await;
+
+    let repeat_deadline = Instant::now() + Duration::from_secs(10);
+    let mut repainted = false;
+    while Instant::now() < repeat_deadline {
+        let rem = repeat_deadline.saturating_duration_since(Instant::now());
+        let ev = client.next_event(rem).await;
+        assert_ne!(
+            ev["event"], "js_warning",
+            "watchdog must not fire on repeat: {ev}"
+        );
+        assert_ne!(ev["event"], "error", "unexpected error on repeat: {ev}");
+        if ev["event"] == "frame_ready" && all_tiles_match(&shm_path) {
+            repainted = true;
+            break;
+        }
+    }
+    assert!(repainted, "repeat load must repaint all 10 tiles from LRU");
+
+    client.send(&json!({"op": "close", "session": sid})).await;
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+
+    let stats = super::media_loader::read_test_session_stats(sid)
+        .expect("media loader test stats must be recorded");
+    assert_eq!(
+        stats.watchdog_fired_total, 0,
+        "V8 watchdog must fire 0 times across 10 large data URLs + repeat: {stats:?}"
+    );
+    assert_eq!(
+        stats.cache_misses, 10,
+        "initial 10 distinct data URLs should incur 10 background misses: {stats:?}"
+    );
+    assert_eq!(
+        stats.cache_hits, 10,
+        "repeat assignment of the same 10 data URLs must hit LRU cache 10/10 times: {stats:?}"
+    );
+    assert_eq!(stats.cached_entries, 10);
+    assert!(
+        stats.cached_bytes > 0
+            && stats.cached_bytes <= super::media_loader::DEFAULT_MEDIA_LRU_BYTES
+    );
+
+    drop(client);
+    handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_compositor_watchdog_soft_isolation_recovers_after_single_overrun() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("soft-wd");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("index.html");
+    std::fs::write(
+        &entry,
+        r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; width: 240px; height: 240px; background: #141414; }
+  #spin { position: fixed; left: 10px; top: 10px; width: 100px; height: 80px; background: #cc2222; border: 0; }
+  #ok { position: fixed; left: 130px; top: 10px; width: 100px; height: 80px; background: #2255cc; border: 0; }
+  #box { position: fixed; left: 10px; top: 120px; width: 220px; height: 100px; background: #aa2211; }
+</style>
+</head>
+<body>
+  <button id="spin"></button>
+  <button id="ok"></button>
+  <div id="box"></div>
+  <script>
+    document.getElementById('spin').addEventListener('click', () => {
+      while (true) {}
+    });
+    document.getElementById('ok').addEventListener('click', () => {
+      document.getElementById('box').style.background = '#22cc55';
+    });
+  </script>
+</body>
+</html>"##,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("soft-wd.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "soft-iso",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 240,
+            "height": 240,
+            "sandbox": true,
+            "watchdog_load_ms": 200,
+            "watchdog_interact_ms": 50,
+            "watchdog_max_consecutive": 3
+        }))
+        .await;
+
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+    let _frame1 = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 240, 240, 240 * 4, 0, 60, 170),
+        0x00aa_2211
+    );
+
+    // 1. Single overrun -> non-fatal js_warning, session & SHM remain alive.
+    client
+        .send(&json!({"op": "touch", "session": "soft-iso", "phase": "down", "x": 50, "y": 50}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": "soft-iso", "phase": "up", "x": 50, "y": 50}))
+        .await;
+    let (warn1, before1) = client
+        .recv_until("js_warning", Duration::from_secs(2))
+        .await;
+    assert!(
+        !before1.iter().any(|e| e["event"] == "error"),
+        "single overrun must not emit fatal error: {before1:?}"
+    );
+    assert_eq!(warn1["session"], "soft-iso");
+    assert_eq!(warn1["code"], "js_timeout");
+    assert_eq!(warn1["task"], "touch");
+    assert_eq!(warn1["consecutive"], 1);
+    assert_eq!(warn1["max_consecutive"], 3);
+    assert!(shm_path.is_file(), "SHM must stay alive after js_warning");
+
+    // 2. Subsequent tap on #ok works normally and resets consecutive timeout count to 0.
+    client
+        .send(&json!({"op": "touch", "session": "soft-iso", "phase": "down", "x": 180, "y": 50}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": "soft-iso", "phase": "up", "x": 180, "y": 50}))
+        .await;
+    let (_ok_frame, before_ok) = client
+        .recv_until("frame_ready", Duration::from_secs(5))
+        .await;
+    assert!(
+        !before_ok
+            .iter()
+            .any(|e| e["event"] == "error" || e["event"] == "js_warning"),
+        "healthy tap after recovery must not emit errors/warnings: {before_ok:?}"
+    );
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 240, 240, 240 * 4, 0, 60, 170),
+        0x0022_cc55
+    );
+
+    // 3. Three consecutive overruns -> two js_warnings (1/3, 2/3) followed by fatal error + unlink.
+    for expected in 1..=2u64 {
+        client
+            .send(&json!({"op": "touch", "session": "soft-iso", "phase": "down", "x": 50, "y": 50}))
+            .await;
+        client
+            .send(&json!({"op": "touch", "session": "soft-iso", "phase": "up", "x": 50, "y": 50}))
+            .await;
+        let (w, seen) = client
+            .recv_until("js_warning", Duration::from_secs(2))
+            .await;
+        assert!(!seen.iter().any(|e| e["event"] == "error"));
+        assert_eq!(w["code"], "js_timeout");
+        assert_eq!(w["consecutive"], expected);
+        assert_eq!(w["max_consecutive"], 3);
+    }
+
+    client
+        .send(&json!({"op": "touch", "session": "soft-iso", "phase": "down", "x": 50, "y": 50}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": "soft-iso", "phase": "up", "x": 50, "y": 50}))
+        .await;
+    let (fatal, _) = client.recv_until("error", Duration::from_secs(2)).await;
+    assert_eq!(fatal["session"], "soft-iso");
+    assert_eq!(fatal["code"], "js_timeout");
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+
     drop(client);
     handle.shutdown().await;
 }
