@@ -618,22 +618,23 @@ fn trim_css_ascii_whitespace(s: &str) -> &str {
     s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
 }
 
+/// True when `tag` is a bare ASCII type selector token with NO surrounding whitespace.
+#[inline]
+fn is_simple_ascii_tag(tag: &str) -> bool {
+    let Some(first) = tag.as_bytes().first().copied() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// True when `selector` is a single bare ASCII type selector (e.g. `div`,
 /// `store-button`, `h1`) with no combinators, namespaces, escapes, or pseudos.
 fn simple_tag_selector(selector: &str) -> Option<&str> {
     let tag = trim_css_ascii_whitespace(selector);
-    let first = tag.as_bytes().first().copied()?;
-    if !first.is_ascii_alphabetic() {
-        return None;
-    }
-    if tag
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        Some(tag)
-    } else {
-        None
-    }
+    is_simple_ascii_tag(tag).then_some(tag)
 }
 
 fn is_simple_ascii_ident(s: &str) -> bool {
@@ -687,18 +688,18 @@ fn classify_simple_query(selector: &str) -> Option<SimpleQuery<'_>> {
         return is_simple_ascii_ident(attr).then_some(SimpleQuery::AttrPresent(attr));
     }
     if let Some((tag, cls)) = s.split_once('.') {
-        return (simple_tag_selector(tag).is_some() && is_simple_ascii_ident(cls))
+        return (is_simple_ascii_tag(tag) && is_simple_ascii_ident(cls))
             .then_some(SimpleQuery::TagClass(tag, cls));
     }
     if let Some((tag, id)) = s.split_once('#') {
-        return (simple_tag_selector(tag).is_some() && is_simple_ascii_ident(id))
+        return (is_simple_ascii_tag(tag) && is_simple_ascii_ident(id))
             .then_some(SimpleQuery::TagId(tag, id));
     }
     if let Some((tag, rest)) = s.split_once('[')
         && let Some(inner) = rest.strip_suffix(']')
     {
         let attr = trim_css_ascii_whitespace(inner);
-        return (simple_tag_selector(tag).is_some() && is_simple_ascii_ident(attr))
+        return (is_simple_ascii_tag(tag) && is_simple_ascii_ident(attr))
             .then_some(SimpleQuery::TagAttrPresent(tag, attr));
     }
     simple_tag_selector(s).map(SimpleQuery::Tag)
@@ -1562,5 +1563,33 @@ mod tests {
         assert_eq!(q_got, q_expected);
         assert_eq!(q_got, vec![0, 1, 2, 3]);
         clear_thread_selector_cache();
+    }
+
+    #[test]
+    fn descendant_combinator_not_misclassified_as_simple_compound() {
+        assert!(classify_simple_query("body #descendant-div1").is_none());
+        assert!(classify_simple_query("div .child").is_none());
+        assert!(classify_simple_query("body [nonce]").is_none());
+        assert!(classify_simple_query("div#descendant-div1").is_some());
+        assert!(classify_simple_query("div.child").is_some());
+        assert!(classify_simple_query("script[nonce]").is_some());
+
+        let dom = crate::parse_html(
+            "<!doctype html><body><div id='wrap'><div id='descendant-div1' class='child'></div><script nonce='abc' id='s1'></script></div></body>",
+        );
+        let d1 = dom.query_selector("body #descendant-div1").unwrap();
+        assert!(d1.is_some());
+        assert_eq!(dom.query_selector("div #descendant-div1").unwrap(), d1);
+        assert!(
+            dom.matches_selector(d1.unwrap(), "body #descendant-div1")
+                .unwrap()
+        );
+        assert!(
+            dom.matches_selector(d1.unwrap(), "div #descendant-div1")
+                .unwrap()
+        );
+        assert_eq!(dom.query_selector("div .child").unwrap(), d1);
+        let s1 = dom.query_selector("body [nonce]").unwrap();
+        assert_eq!(s1, dom.query_selector("#s1").unwrap());
     }
 }
