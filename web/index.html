@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Diting v0.20.0 — Self-Hosted Firecrawl &amp; Playwright Alternative in One Rust 1.101 + V8 15.8 Binary (Zero Chromium)</title>
-<meta name="description" content="Diting v0.20.0 is an open-source information engine built for AI agents on Rust 1.101.0 (Edition 2024) + V8 15.8 (Chrome 158): 93.86% upstream WPT Tier-A (9,601/10,229, 93.07% non-encoding, 10 suites 100%, 36 &gt;=90%, 43 &gt;=80%, 9m29s -34.8%), native W3C WebDriver BiDi 88.2% wdspec (4,916+/5,573 across 9 domains), Stage B2 Metal/Vulkan GPU 14.56x, JetStream 2.2 350.117 (64/64 at -45.8% RAM vs Chrome), WebStone Headless L2 100% &amp; Playwright 100%, 7.1–7.3 MB cold physical footprint, Firecrawl v1/v2 API, 16-tool built-in MCP stdio, W3C WebMCP, and 21-engine search — one binary, zero Chromium.">
+<title>Diting v0.21.0 — Self-Hosted Firecrawl, Playwright &amp; WebDriver BiDi Engine in One Rust 1.101 + V8 15.8 Binary (Zero Chromium)</title>
+<meta name="description" content="Diting v0.21.0 is an open-source information engine built for AI agents on Rust 1.101.0 (Edition 2024) + V8 15.8 (Chrome 158): 94.54% upstream WPT Tier-A (9,670/10,229, 99.58% subtests, 93.83% non-encoding, 9 suites 100% unadjusted, 36 &gt;=90%, 43 &gt;=80%, 9m48s), native W3C WebDriver BiDi 93.0% wdspec (5,278/5,674 across 74/74 shards, 0 errors, 0 timeouts), WebMainBench 75.28 self-run (545/545 OK) alongside #1 independent WebStone v0.18.2 (67.53), Speedometer 3.1 2.49 (+70.5%) at 747.8 MB Peak RSS (-60.0%), -30 Cargo.lock crates (0 runtime duplicates), Stage B2 Metal/Vulkan GPU 14.56x, Firecrawl v1/v2 API, 16-tool built-in MCP stdio, W3C WebMCP, and 21-engine search — one binary, zero Chromium.">
 <meta name="keywords" content="firecrawl alternative, playwright alternative, webdriver bidi, information engine for AI agents, agent browser, headless web engine, HTTP API, CDP, WebMCP, MCP server, html to markdown, web scraping, screenshot without Chromium, stealth TLS fingerprint, Rust 1.101, V8 15.8, WPT">
-<meta property="og:title" content="Diting v0.20.0 — Self-Hosted Firecrawl, Playwright &amp; WebDriver BiDi Engine for AI Agents">
-<meta property="og:description" content="One Rust 1.101 + V8 15.8 (Chrome 158) binary, zero Chromium. 93.86% across 47 upstream WPT Tier-A suites in 9m29s (-34.8%), native W3C WebDriver BiDi 88.2% wdspec, Stage B2 Metal/Vulkan GPU 14.56x, JetStream 2.2 350.117 (-45.8% RAM vs Chrome), 7.1–7.3 MB cold footprint, Firecrawl v1/v2 API, 16-tool built-in MCP stdio, and native WebMCP.">
+<meta property="og:title" content="Diting v0.21.0 — Self-Hosted Firecrawl, Playwright &amp; WebDriver BiDi Engine for AI Agents">
+<meta property="og:description" content="One Rust 1.101 + V8 15.8 (Chrome 158) binary, zero Chromium. 94.54% across 47 upstream WPT Tier-A suites (99.58% subtests), native W3C WebDriver BiDi 93.0% wdspec (74/74 shards, 0 errors), WebMainBench 75.28 self-run (#1 WebStone v0.18.2 67.53), Speedometer 3.1 2.49 (+70.5%) at 747.8 MB Peak RSS (-60.0%), -30 Cargo.lock crates, Firecrawl v1/v2 API, 16-tool built-in MCP stdio, and native WebMCP.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://diting.aginx.net/en.html">
 <link rel="canonical" href="https://diting.aginx.net/en.html">
@@ -25,10 +25,10 @@
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "Diting",
-  "softwareVersion": "0.20.0",
+  "softwareVersion": "0.21.0",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "macOS, Linux, Windows",
-  "description": "Open-source information engine built for AI agents on Rust 1.101.0 (Edition 2024) + V8 15.8 (Chrome 158): 93.86% upstream WPT Tier-A (9,601/10,229 in 9m29s), native W3C WebDriver BiDi 88.2% wdspec (9 domains), Stage B2 Metal/Vulkan GPU 14.56x, JetStream 2.2 350.117 (64/64 at -45.8% RAM vs Chrome), 7.1–7.3 MB cold physical footprint, 1-Isolate-to-N-Contexts V8 pooling, live page extraction, multi-Isolate preemptible Workers, 21-engine meta-search, 0-token flows, Firecrawl v1/v2 API, 16-tool built-in MCP stdio, W3C WebMCP, and HTTP + CDP + BiDi protocol faces in one Rust binary with zero Chromium.",
+  "description": "Open-source information engine built for AI agents on Rust 1.101.0 (Edition 2024) + V8 15.8 (Chrome 158): 94.54% upstream WPT Tier-A (9,670/10,229, 99.58% subtests, 9m48s), native W3C WebDriver BiDi 93.0% wdspec (5,278/5,674 across 74/74 shards, 0 errors, 0 timeouts), WebMainBench 75.28 self-run (545/545 OK; independent WebStone v0.18.2 67.53 #1), Speedometer 3.1 2.49 (+70.5%) at 747.8 MB Peak RSS (-60.0%), -30 Cargo.lock crates (0 runtime duplicates), Stage B2 Metal/Vulkan GPU 14.56x, 7.1–7.3 MB cold physical footprint, 1-Isolate-to-N-Contexts V8 pooling, live page extraction, multi-Isolate preemptible Workers, 21-engine meta-search, 0-token flows, Firecrawl v1/v2 API, 16-tool built-in MCP stdio, W3C WebMCP, and HTTP + CDP + BiDi protocol faces in one Rust binary with zero Chromium.",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "url": "https://diting.aginx.net/"
@@ -237,9 +237,9 @@ footer a { color: var(--accent); }
 
 <header class="hero">
   <div class="container">
-    <span class="badge">v0.20.0 Released · 93.86% WPT Tier-A (9m29s) · 88.2% WebDriver BiDi · Stage B2 GPU 14.56× · JetStream 2.2 350.1</span>
+    <span class="badge">v0.21.0 Released · 94.54% WPT Tier-A (99.58% subtests) · 93.0% WebDriver BiDi (74/74 shards) · Speedometer 3.1 +70.5% (-60% RAM)</span>
     <h1>The Information Engine for Agents.<br><span class="accent">See, read, find, act, remember.</span></h1>
-    <p class="sub">One local Rust + V8 binary with native W3C WebDriver BiDi (88.2% wdspec), optional Metal/Vulkan GPU acceleration (14.56×), 7.1–7.3 MB cold physical footprint, drop-in Firecrawl v1/v2 API, 16-tool built-in <code>diting mcp</code>, W3C WebMCP, 21-engine meta-search, and CDP/Playwright — zero Chromium, zero Docker.</p>
+    <p class="sub">One local Rust + V8 binary with native W3C WebDriver BiDi (93.0% wdspec, 0 errors), optional Metal/Vulkan GPU acceleration (14.56×), 7.1–7.3 MB cold physical footprint, -30 trimmed crates (0 runtime duplicates, 100% <code>deno_*</code>-free), drop-in Firecrawl v1/v2 API, 16-tool built-in <code>diting mcp</code>, W3C WebMCP, 21-engine meta-search, and CDP/Playwright — zero Chromium, zero Docker.</p>
     <p class="tagline">Engine-first, local/self-hosted, Apache-2.0 open source.</p>
 
     <div class="install-box">
@@ -248,14 +248,14 @@ footer a { color: var(--accent); }
         <code id="install-cmd">brew install yinnho/tap/diting &amp;&amp; DITING_BIND=127.0.0.1:8089 diting</code>
         <button class="copy-btn" onclick="copyInstall()" id="copy-btn">Copy</button>
       </div>
-      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (5 platforms, incl. static x86_64/arm64 musl) · <code>diting setup claude-code</code> (16 MCP tools, 7 clients) · <a href="https://github.com/yinnho/diting/releases/tag/v0.20.0">v0.20.0 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a></div>
+      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (5 platforms, incl. static x86_64/arm64 musl) · <code>diting setup claude-code</code> (16 MCP tools, 7 clients) · <a href="https://github.com/yinnho/diting/releases/tag/v0.21.0">v0.21.0 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a></div>
     </div>
 
     <div class="stats">
-      <div><b>#1 WebStone</b> WebMainBench 67.53 official · 100% Headless scored</div>
-      <div><b>93.86%</b> 47-suite upstream WPT (9,601/10,229 · 9m29s, -34.8%)</div>
-      <div><b>88.2% BiDi</b> W3C WebDriver BiDi (4,916+/5,573 · 9 domains)</div>
-      <div><b>350.1</b> JetStream 2.2 (64/64 · -45.8% RAM vs Chrome)</div>
+      <div><b>94.54%</b> 47-suite upstream WPT (9,670/10,229 · 99.58% subtests)</div>
+      <div><b>93.0% BiDi</b> W3C WebDriver BiDi (5,278/5,674 · 74/74 shards, 0 errors)</div>
+      <div><b>75.28 / #1</b> WebMainBench v0.21.0 self-run · 67.53 #1 WebStone official</div>
+      <div><b>2.49 SP3.1</b> +70.5% score · 747.8 MB Peak RSS (-60.0% vs v0.20.0)</div>
     </div>
   </div>
 </header>
@@ -267,24 +267,24 @@ footer a { color: var(--accent); }
 
     <div class="bench-grid">
       <div class="bench-card">
-        <div class="k">Independent Third-Party WebStone (<code>v0.18.2</code>)</div>
-        <div class="v green">#1 of 6 Browsers</div>
-        <p><strong>WebMainBench 67.53</strong> (+12.00 over Moli 55.53, +17.67 over Chromium 156 49.86; Formulas 86.70, <strong>103 ms p50</strong> = 4.4× faster than Moli / 14.2× than Chromium) &amp; <strong>#1 local on LexBench Web Fetch</strong> (<strong>69.2% Full / 83.3% Main</strong> across 532 tasks — <a href="https://webstone.lexmount.io/?track=webfetch">live board</a>).</p>
+        <div class="k">WebMainBench: WebStone #1 (<code>v0.18.2</code>) + <code>v0.21.0</code> Self-Run</div>
+        <div class="v green">75.28 Self-Run · 67.53 #1</div>
+        <p><strong>Independent WebStone (<code>v0.18.2</code>)</strong>: <strong>#1 of 6 browsers at 67.53</strong> (p50 103 ms) &amp; <strong>#1 local Web Fetch</strong> (69.2% Full / 83.3% Main — <a href="https://webstone.lexmount.io/?track=webfetch">live board</a>). <strong><code>v0.21.0</code> live-browser self-run</strong> (official scorer): <strong>545/545 (100% OK), 75.28 overall</strong> (+7.75 vs. v0.18.2; <code>text_edit 71.85</code>, <code>code_edit 91.94</code>, <code>table_edit 70.70</code>, <code>table_TEDS 54.11</code>, <code>formula_edit 87.82</code>, p50 <strong>103.5 ms</strong>).</p>
       </div>
       <div class="bench-card">
-        <div class="k">Upstream WPT Tier-A (47 Suites · <code>v0.20.0</code>)</div>
-        <div class="v">9,601 / 10,229</div>
-        <p><strong>93.86%</strong> cases (+207 vs. v0.19.0 · +5,139 vs. baseline), <strong>93.07%</strong> non-encoding, &amp; <strong>99.46%</strong> subtests (1,463,940 / 1,471,933) in <strong>9m29s (-34.8% faster)</strong> on unmodified WPT <code>@ 632168c802</code>. <strong>10 suites at 100%</strong>, <strong>36 ≥90%</strong>, <strong>43 ≥80%</strong>; <code>websockets</code> surged <strong>+154 to 97.5%</strong>.</p>
+        <div class="k">Upstream WPT Tier-A (47 Suites · <code>v0.21.0</code>)</div>
+        <div class="v">9,670 / 10,229</div>
+        <p><strong>94.54%</strong> cases (<strong>+69</strong> vs. v0.20.0 · +276 vs. v0.19.0 · +5,208 vs. baseline), <strong>93.83%</strong> non-encoding (<strong>98.13%</strong> subtests), &amp; <strong>99.58%</strong> subtests (1,465,714 / 1,471,904) in <strong>9m48s</strong> on unmodified WPT <code>@ 632168c802</code>. <strong>9 suites 100%</strong>* unadjusted, <strong>36 ≥90%</strong>, <strong>43 ≥80%</strong> (<code>html/dom +15</code>, <code>domparsing +14</code>, <code>dom +11</code>, <code>forms +10</code>).</p>
       </div>
       <div class="bench-card">
-        <div class="k">W3C WebDriver BiDi &amp; Stage B2 GPU (<code>v0.20.0</code>)</div>
-        <div class="v green">88.2% BiDi · 14.56× GPU</div>
-        <p>Native W3C WebDriver BiDi on <code>:8089</code> passes <strong>4,916+ / 5,573 (88.2%)</strong> upstream WPT <code>wdspec</code> across 9 domains (8 domains at 87–100%). Optional Metal/Vulkan/GLES GPU raster reaches <strong>14.56×</strong> over CPU. WebStone Headless <code>v0.20.0</code>: L2 <strong>181/181</strong>, L1 <strong>100% scored</strong>, Playwright <strong>133/133</strong>.</p>
+        <div class="k">W3C WebDriver BiDi 9 Domains (<code>v0.21.0</code>)</div>
+        <div class="v green">5,278 / 5,674 (93.0%)</div>
+        <p><strong>74/74 shards, 0 errors, 0 timeouts, 194.9s</strong> (<strong>+4.8 pp</strong> vs. v0.20.0's 88.2%): <code>errors 100%</code>, <code>input 99.9%</code> (<code>perform_actions 659/659</code>), <code>browser 99.4%</code> (<code>set_download_behavior 41/41</code>), <code>storage 99.1%</code>, <code>log 95.7%</code>, <code>network 94.0%</code>, <code>script 93.9%</code>, <code>session 90.2%</code>, <code>browsing_context 84.0%</code> (screencast, downloads, <code>locate_nodes 205/206</code>).</p>
       </div>
       <div class="bench-card">
-        <div class="k">JetStream 2.2, W3C WebMCP &amp; 16-Tool MCP</div>
-        <div class="v">350.1 · -45.8% RAM</div>
-        <p><strong>JetStream 2.2: 350.117</strong> (<strong>64/64 PASS</strong>, 87.7% of Chrome at <strong>1,294 MB</strong> vs. 2,388 MB peak RSS). <strong>10/10 Agent E2E</strong> (-92.0% tokens), <code>diting setup</code> for 16-tool built-in <code>diting mcp</code> stdio, Firecrawl <code>/v1/*</code> &amp; <code>/v2/*</code>, &amp; W3C WebMCP (<code>ToolExecutionError</code> + <code>ToolSource.ready</code>).</p>
+        <div class="k">Speedometer 3.1 &amp; Engine Hygiene (<code>v0.21.0</code>)</div>
+        <div class="v">2.49 (+70.5%) · 747.8 MB</div>
+        <p><strong>Speedometer 3.1 (3 iters): 2.49</strong> (<code>48.09s</code>, <code>Editor-CodeMirror 10.05×</code>, <code>Perf-Dashboard 4.57×</code>) at <strong>747.8 MB Peak RSS (-60.0%</strong> vs. v0.20.0's 1,868.9 MB; &lt;50% of Chrome's 1,548.3 MB). <strong>-30 Cargo.lock crates</strong> (488→458), <strong>0 runtime duplicates</strong>, <code>axum 0.8</code>, 100% <code>deno_*</code>-free, macOS <code>__DATA_CONST -78.2%</code>.</p>
       </div>
     </div>
 
@@ -364,19 +364,19 @@ footer a { color: var(--accent); }
         </div>
       </div>
       <div class="chart-frame" style="background:#faf8f3;">
-        <img src="/charts/fig4-wpt-tier-a-evolution-en.png?v=0.20.0" alt="Diting v0.20.0 official upstream WPT Tier-A 47-suite progress from 43.97% to 93.86% (9,601 / 10,229 cases, 99.46% subtests, 10 suites at 100%, 36 suites >=90%, 43 >=80%, non-encoding 46 suites 93.07%, 9m29s)">
+        <img src="/charts/fig4-wpt-tier-a-evolution-en.png?v=0.21.0" alt="Diting v0.21.0 official upstream WPT Tier-A 47-suite progress from 43.97% to 94.54% (9,670 / 10,229 cases, 99.58% subtests, 9 suites at 100% unadjusted, 36 suites >=90%, 43 >=80%, non-encoding 46 suites 93.83%, 9m48s)">
       </div>
       <div class="chart-frame" style="background:#f7f5ee;">
-        <img src="/charts/fig14-wpt-v0200-gains-en.png?v=0.20.0" alt="Zero Chromium: +207 more WPT tests passed & 34.8% faster (9m29s) in Diting v0.20.0 — top 12 suite breakthroughs from v0.19.0 (92.40%) to v0.20.0 (93.86%) led by websockets +154">
+        <img src="/charts/fig14-wpt-v0210-gains-en.png?v=0.21.0" alt="Zero Chromium: +69 more WPT tests passed in Diting v0.21.0 (93.86% to 94.54%) — all 9 suite breakthroughs from v0.20.0 to v0.21.0 led by html/dom +15, domparsing +14, dom +11, forms +10, interactive-elements +7, CSP +4, fetch/api +4, and resource-timing +4">
       </div>
     </div>
 
     <div class="cta-row">
       <a class="cta-btn" href="/wpt.html">Explore Full 47-Suite WPT Scorecard →</a>
-      <a class="cta-btn secondary" href="https://github.com/yinnho/diting/releases/tag/v0.20.0">Read v0.20.0 Release Notes</a>
+      <a class="cta-btn secondary" href="https://github.com/yinnho/diting/releases/tag/v0.21.0">Read v0.21.0 Release Notes</a>
     </div>
 
-    <p class="perf-note">Methodology note: The 47 Tier-A suites (10,229 executable testharness cases) are a curated core web-platform subset, not the full multi-ten-thousand-file upstream WPT repo. Speed vs. headless Chrome (5.4x on slow network to 7.6x on good network), JetStream 2.2 (350.117, 64/64 PASS), and Lexbench 0.4.2 (1,926 / 1,928 = 99.90%, single run k=1 vs. official k=3 table) are self-tests, not third-party rankings.</p>
+    <p class="perf-note">Methodology note: The 47 Tier-A suites (10,229 executable testharness cases; downloadable <a href="/wpt/wptreport-v0.21.0-tier-a-47-suites.json.gz"><code>wptreport-v0.21.0-tier-a-47-suites.json.gz</code></a>) are a curated core web-platform subset, not the full upstream WPT repo; *in this unadjusted single run, <code>compression</code> hit 1 transient <code>wptserve</code> timeout (37/38) and passes 38/38 on isolated recheck. WebMainBench <code>v0.21.0</code> (75.28, 545/545 OK), Speedometer 3.1 (2.49, 747.8 MB RSS), JetStream 2.2 (350.117, 64/64), speed vs. headless Chrome, and Lexbench 0.4.2 (1,926/1,928 k=1) are local self-runs, clearly separated from independent maintainer WebStone <code>v0.18.2</code> runs (WebMainBench 67.53 #1, LexBench Web Fetch 69.2%/83.3% #1).</p>
   </div>
 </section>
 
@@ -476,8 +476,8 @@ footer a { color: var(--accent); }
         <p>Run <code>diting setup &lt;client&gt;</code> or <code>diting mcp</code> for a zero-Node.js JSON-RPC 2.0 MCP server (16 tools incl. <code>diting_download</code>, <code>diting_map</code>, <code>diting_fetch</code>, <code>diting_search</code>), plus native <code>document.modelContext</code>, zero-JS HTML <code>&lt;form toolname=...&gt;</code>, and CDP <code>WebMCP</code> domain (<strong>98.8% upstream WPT</strong>).</p>
       </div>
       <div class="wb-card">
-        <h3>🔐 93.86% WPT Tier-A (9m29s) &amp; 88.2% W3C WebDriver BiDi</h3>
-        <p><strong>10 suites at 100%</strong> incl. pure-Rust WebCryptoAPI (<strong>338/338</strong>), URL (<strong>79/79</strong>) &amp; CORS (<strong>25/25</strong>), <strong>36 ≥ 90%</strong>, <strong>43 ≥ 80%</strong> (<code>websockets</code> 97.5% +154, <code>workers</code> 240/241), native W3C WebDriver BiDi (<strong>4,916+/5,573 wdspec</strong>), and optional Stage B2 Metal/Vulkan GPU raster (<strong>14.56×</strong>).</p>
+        <h3>🔐 94.54% WPT Tier-A &amp; 93.0% W3C WebDriver BiDi</h3>
+        <p><strong>9,670 / 10,229 cases (99.58% subtests)</strong>, <strong>36 ≥ 90%</strong>, <strong>43 ≥ 80%</strong> (<code>CSP 97.7%</code>, <code>websockets 97.5%</code>, <code>fetch/api 96.7%</code>, <code>dom 89.2%</code>), native W3C WebDriver BiDi (<strong>5,278/5,674 across 74/74 shards, 0 errors</strong>), optional Stage B2 Metal/Vulkan GPU raster (<strong>14.56×</strong>), and <strong>0 runtime duplicate crates</strong> (<code>-30</code> Cargo.lock packages).</p>
       </div>
     </div>
     <div class="perf-row">
@@ -560,7 +560,7 @@ console.log(await page.title());</pre>
   <div class="container">
     <div class="brand"><span class="dot"></span>Diting</div>
     <p>Local-first, single-binary information engine for AI agents.</p>
-    <p style="margin-top:14px;"><a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="/wpt.html">WPT Scorecard</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.20.0">v0.20.0 Release</a> · <a href="https://x.com/aginxbrowser">X</a> · <a href="/blog/en.html">Blog</a> · <a href="/">中文首页</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">SKILL.md</a></p>
+    <p style="margin-top:14px;"><a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="/wpt.html">WPT Scorecard</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.21.0">v0.21.0 Release</a> · <a href="https://x.com/aginxbrowser">X</a> · <a href="/blog/en.html">Blog</a> · <a href="/">中文首页</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">SKILL.md</a></p>
     <p style="margin-top:18px; font-size:13px; color:#5b6f85;">© 2026 OpenCarrier · Apache-2.0 Open Source</p>
   </div>
 </footer>
@@ -587,16 +587,19 @@ function copyInstall() {
   const tools = [
     {
       name: 'get_diting_summary',
-      description: 'Return Diting v0.20.0 verified benchmarks (93.86% WPT Tier-A / 9,601 of 10,229 in 9m29s [-34.8%], native W3C WebDriver BiDi 88.2% wdspec across 9 domains, Stage B2 Metal/Vulkan GPU 14.56x, JetStream 2.2 350.117 64/64 at -45.8% RAM vs Chrome, WebStone Headless L2 181/181 & L1 100% scored & Playwright 133/133, W3C WebMCP ToolExecutionError + ToolSource.ready, 7.1–7.3 MB cold PhysFP, Firecrawl v1/v2, 16-tool MCP stdio, -92.0% agent context tokens) and links.',
+      description: 'Return Diting v0.21.0 verified benchmarks (94.54% WPT Tier-A / 9,670 of 10,229 / 99.58% subtests in 9m48s, native W3C WebDriver BiDi 93.0% wdspec [5,278/5,674 across 74/74 shards, 0 errors, 0 timeouts], WebMainBench 75.28 self-run [545/545 OK] alongside independent WebStone v0.18.2 67.53 #1, Speedometer 3.1 2.49 [+70.5%] at 747.8 MB Peak RSS [-60.0%], -30 Cargo.lock crates / 0 runtime duplicates, Stage B2 Metal/Vulkan GPU 14.56x, 7.1–7.3 MB cold PhysFP, Firecrawl v1/v2, 16-tool MCP stdio) and links.',
       inputSchema: { type: 'object', properties: {} },
       execute: async () => ({
-        version: 'v0.20.0',
+        version: 'v0.21.0',
         toolchain: 'Rust 1.101.0 · Edition 2024 · V8 15.8.62.23 (Chrome 158)',
         license: 'Apache-2.0',
         repo: 'https://github.com/yinnho/diting',
         scorecard: 'https://diting.aginx.net/wpt.html',
-        wpt_tier_a_47: '9601/10229 (93.86%), subtests 1463940/1471933 (99.46%), non-encoding 93.07%, 10 suites 100%, 36 >=90%, 43 >=80%, websockets 732/751 (97.5%, +154), 9m29s (-34.8%) [v0.20.0]',
-        webdriver_bidi: '4916+/5573 (88.2%) upstream WPT wdspec across 9 domains (browser 100%, storage 99.6%, session 99.3%, emulation 96.4%, network 93.4%, log 92.6%, script 87.3%, browsing_context 87.2%, input 77.5%)',
+        wpt_tier_a_47: '9670/10229 (94.54%, +69 vs v0.20.0), subtests 1465714/1471904 (99.58%), non-encoding 93.83% (subtests 98.13%), 9 suites 100% unadjusted (compression 38/38 isolated), 36 >=90%, 43 >=80%, 9m48s [v0.21.0]',
+        webdriver_bidi: '5278/5674 (93.0%, +4.8pp vs v0.20.0) upstream WPT wdspec across 9 domains (74/74 shards, 0 errors, 0 shard timeouts, 194.9s: errors 100%, input 99.9%, browser 99.4%, storage 99.1%, log 95.7%, network 94.0%, script 93.9%, session 90.2%, browsing_context 84.0%)',
+        webmainbench_v0210_selfrun: '545/545 (100% OK), 75.28 overall (+7.75 vs independent WebStone v0.18.2 67.53 #1; text_edit 71.85, code_edit 91.94, table_edit 70.70, table_TEDS 54.11, formula_edit 87.82, p50 103.5ms / mean 337.7ms)',
+        speedometer31_v0210: '2.49 (+70.5% vs v0.20.0 1.46), 48.09s, 747.8 MB Peak RSS (-60.0% vs v0.20.0 1868.9 MB; <50% of Chrome 1548.3 MB), Editor-CodeMirror 10.05x, Perf-Dashboard 4.57x',
+        engine_hygiene_v0210: '-30 Cargo.lock crates (488->458), 0 runtime multi-version duplicates, axum 0.8 + native RFC 6455 WS on tokio-tungstenite 0.30, 100% deno_*-free, macOS __DATA_CONST -78.2% (11.33->2.47 MiB)',
         gpu_stage_b2: 'Optional Metal/Vulkan/GLES GPU raster (14.56x vs CPU, zero impact on default CPU build)',
         jetstream2_v0200: '350.117 (64/64 PASS, 0 errors, 70.37s, 1294.3 MB peak RSS = -45.8% vs Chrome 2387.9 MB)',
         webstone_official_v0182: 'Independent third-party WebStone: #1 of 6 browsers on WebMainBench 545 pages (67.53 overall vs Moli 55.53 / Chromium 49.86 / Lightpanda 47.27, p50 103ms) and #1 of 6 local configs on LexBench Web Fetch 532 tasks (69.2% Full / 83.3% Main)',
@@ -616,7 +619,7 @@ function copyInstall() {
     },
     {
       name: 'get_diting_install_command',
-      description: 'Return verified Diting v0.20.0 installation commands and GitHub Release binary URLs for macOS, Linux (gnu or static musl), or Windows.',
+      description: 'Return verified Diting v0.21.0 installation commands and GitHub Release binary URLs for macOS, Linux (gnu or static musl), or Windows.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -634,14 +637,14 @@ function copyInstall() {
         };
         const t = targets[plat] || targets['macos-arm64'];
         return {
-          version: 'v0.20.0',
+          version: 'v0.21.0',
           platform: plat,
           homebrew: plat.startsWith('windows') ? null : 'brew install yinnho/tap/diting',
           installer: 'curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh',
           mcp_setup: 'diting setup claude-code',
           start: 'DITING_BIND=127.0.0.1:8089 diting',
           mcp_stdio: 'diting mcp',
-          archive_url: `https://github.com/yinnho/diting/releases/download/v0.20.0/diting-0.20.0-${t}.tar.gz`,
+          archive_url: `https://github.com/yinnho/diting/releases/download/v0.21.0/diting-0.21.0-${t}.tar.gz`,
         };
       },
     },
