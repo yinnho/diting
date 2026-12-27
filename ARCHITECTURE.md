@@ -31,7 +31,8 @@ The product thesis remains:
 - **Foundation** — the engine: network, DOM, CSS, layout, paint, fonts, JS
   runtime, page orchestration.
 - **Doors** — the protocol faces: HTTP REST (including Firecrawl v1/v2 and
-  interactive preview `/ui`), the CDP websocket bridge, WebDriver Classic, MCP
+  interactive preview `/ui`), the CDP websocket bridge, WebDriver Classic and
+  WebDriver BiDi, MCP
   stdio, the UI compositor (`--ui-compositor`), interactive preview
   (`diting preview`), headless UI quality gate (`diting ui-check`), and the
   CLI/diagnostic entrypoints (`diting setup`, `diting doctor`).
@@ -175,6 +176,7 @@ The protocol faces are:
 - `crates/diting-browser/src/firecrawl_compat.rs`
 - `crates/diting-browser/src/firecrawl_routes.rs`
 - `crates/diting-browser/src/webdriver.rs` and `crates/diting-browser/src/webdriver/`
+- `crates/diting-browser/src/bidi/` — native W3C WebDriver BiDi WebSocket protocol face
 - `crates/diting-browser/src/mcp.rs`
 - `crates/diting-browser/src/doctor_cli.rs`
 - `crates/diting-browser/src/setup_cli.rs`

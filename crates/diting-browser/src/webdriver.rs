@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -45,6 +45,7 @@ struct WdHubState {
     sessions: HashMap<String, WdSession>,
     in_flight_sessions: Arc<AtomicUsize>,
     in_flight_windows: Arc<AtomicUsize>,
+    bidi: Option<crate::bidi::BidiHub>,
 }
 
 /// RAII quota reservation for concurrent WebDriver session / window creations.
@@ -92,9 +93,11 @@ fn total_wd_windows(hub: &WdHubState) -> usize {
 /// Reap abandoned (idle > `WD_SESSION_IDLE_TTL`) or dead (backing engine tab
 /// evicted from `SESSIONS`) WebDriver sessions and close any orphan tabs.
 async fn reap_stale_wd_sessions(hub: &WdHub) {
-    let (stale_engines, disposed_ctxs): (
+    let (stale_engines, disposed_ctxs, dead_sids, bidi_hub): (
         Vec<String>,
         Vec<crate::context_registry::IsolatedContext>,
+        Vec<String>,
+        Option<crate::bidi::BidiHub>,
     ) = {
         let mgr = SESSIONS.lock().await;
         let mut guard = hub.lock().await;
@@ -129,16 +132,22 @@ async fn reap_stale_wd_sessions(hub: &WdHub) {
             }
         }
         let mut removed_ctxs = Vec::new();
-        for sid in dead_sids {
-            if let Some(sess) = guard.sessions.remove(&sid) {
+        for sid in &dead_sids {
+            if let Some(sess) = guard.sessions.remove(sid) {
                 to_close.extend(sess.windows.into_values());
             }
-            if let Some(ctx) = guard.contexts.remove_non_default(&sid) {
+            if let Some(ctx) = guard.contexts.remove_non_default(sid) {
                 removed_ctxs.push(ctx);
             }
         }
-        (to_close, removed_ctxs)
+        let bidi_hub = guard.bidi.clone();
+        (to_close, removed_ctxs, dead_sids, bidi_hub)
     };
+    if let Some(ref bidi) = bidi_hub {
+        for sid in &dead_sids {
+            crate::bidi::hub::detach_classic_session(bidi, sid).await;
+        }
+    }
     for eng in stale_engines {
         close_session_and_wait(&eng).await;
     }
@@ -151,11 +160,21 @@ fn wd_nav_url_allowed(raw: &str) -> bool {
     crate::server::validate_nav_url(raw, false).is_ok()
 }
 
+#[cfg(test)]
 pub(crate) fn routes() -> Router {
-    let hub: WdHub = Arc::new(Mutex::new(WdHubState::default()));
-    Router::new()
-        .route("/session", post(new_session))
-        .route("/session/:sid", delete(delete_session))
+    routes_inner(None)
+}
+
+pub(crate) fn routes_with_bidi(bidi: crate::bidi::BidiHub) -> Router {
+    routes_inner(Some(bidi))
+}
+
+fn routes_inner(bidi: Option<crate::bidi::BidiHub>) -> Router {
+    let hub: WdHub = Arc::new(Mutex::new(WdHubState {
+        bidi: bidi.clone(),
+        ..Default::default()
+    }));
+    let base = Router::new()
         .route(
             "/session/:sid/timeouts",
             get(get_timeouts).post(set_timeouts),
@@ -208,8 +227,23 @@ pub(crate) fn routes() -> Router {
             "/session/:sid/cookie",
             get(get_cookies).post(add_cookie).delete(delete_all_cookies),
         )
-        .route("/session/:sid/cookie/:name", delete(delete_cookie))
+        .route("/session/:sid/cookie/:name", delete(delete_cookie));
+    if let Some(bidi_hub) = bidi {
+        base.route(
+            "/session",
+            post(new_session).get(crate::bidi::ws_standalone),
+        )
+        .route(
+            "/session/:sid",
+            delete(delete_session).get(crate::bidi::ws_session),
+        )
         .with_state(hub)
+        .layer(axum::Extension(bidi_hub))
+    } else {
+        base.route("/session", post(new_session))
+            .route("/session/:sid", delete(delete_session))
+            .with_state(hub)
+    }
 }
 
 fn wd_ok(value: Value) -> Response {
@@ -378,8 +412,24 @@ async fn eval_val(engine: &str, script: String) -> Result<Value, Response> {
     eval_val_with_timeout_mode(engine, script, None, false).await
 }
 
-async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Response {
+async fn active_handle_and_bidi(
+    hub: &WdHub,
+    sid: &str,
+) -> (Option<String>, Option<crate::bidi::BidiHub>) {
+    let guard = hub.lock().await;
+    let handle = guard.sessions.get(sid).map(|s| s.active.clone());
+    (handle, guard.bidi.clone())
+}
+
+async fn new_session(
+    State(hub): State<WdHub>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     reap_stale_wd_sessions(&hub).await;
+    let ws_requested = crate::bidi::hub::parse_web_socket_url_requested(&body);
+    let accept_insecure = crate::bidi::hub::parse_accept_insecure_certs(&body);
+    let unhandled_prompt = crate::bidi::hub::parse_unhandled_prompt_behavior(&body);
     let sid = uuid::Uuid::new_v4().simple().to_string();
     let _quota_guard = {
         let guard = hub.lock().await;
@@ -433,7 +483,7 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
     };
     let mut engine_guard = WdEngineCancelGuard(Some(engine));
     let handle = uuid::Uuid::new_v4().simple().to_string();
-    {
+    let (bidi_attach, committed_engine_for_bidi, ctx_for_bidi) = {
         let mut guard = hub.lock().await;
         if guard.sessions.len() >= MAX_WD_SESSIONS
             || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS
@@ -450,6 +500,9 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
             );
         }
         let committed_engine = engine_guard.disarm().expect("engine present");
+        let eng_clone = committed_engine.clone();
+        let ctx_clone = ws_requested.then(|| pending_ctx.clone());
+        let bidi_hub = guard.bidi.clone();
         let mut windows = HashMap::new();
         windows.insert(handle.clone(), committed_engine);
         guard.contexts.insert(pending_ctx);
@@ -458,10 +511,28 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
             WdSession {
                 windows,
                 order: vec![handle.clone()],
-                active: handle,
+                active: handle.clone(),
                 timeouts: (30_000, 300_000, 0),
             },
         );
+        (bidi_hub, eng_clone, ctx_clone)
+    };
+    let mut ws_url: Option<String> = None;
+    if ws_requested && let (Some(bidi_hub), Some(iso_ctx)) = (bidi_attach, ctx_for_bidi) {
+        crate::bidi::hub::attach_classic_session(
+            &bidi_hub,
+            sid.clone(),
+            handle,
+            committed_engine_for_bidi,
+            iso_ctx,
+            accept_insecure,
+            unhandled_prompt.clone(),
+        )
+        .await;
+        ws_url = Some(format!(
+            "ws://{}/session/{sid}",
+            crate::bidi::hub::host_of(&headers)
+        ));
     }
     // Match `/json/version["Browser"]` (`cdp::product()`) while keeping
     // `browserName: "diting"`, as required by native WebDriver identity checks.
@@ -473,28 +544,36 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
     } else {
         "linux"
     };
+    let mut caps = json!({
+        "browserName": "diting",
+        "browserVersion": version,
+        "platformName": platform,
+        "acceptInsecureCerts": accept_insecure,
+        "pageLoadStrategy": "normal",
+        "timeouts": { "script": 30000, "pageLoad": 300000, "implicit": 0 },
+        "unhandledPromptBehavior": unhandled_prompt
+    });
+    if let Some(url) = ws_url {
+        caps["webSocketUrl"] = json!(url);
+    }
     wd_ok(json!({
         "sessionId": sid,
-        "capabilities": {
-            "browserName": "diting",
-            "browserVersion": version,
-            "platformName": platform,
-            "acceptInsecureCerts": false,
-            "pageLoadStrategy": "normal",
-            "timeouts": { "script": 30000, "pageLoad": 300000, "implicit": 0 },
-            "unhandledPromptBehavior": "dismiss and notify"
-        }
+        "capabilities": caps
     }))
 }
 
 async fn delete_session(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
-    let (removed, disposed_ctx) = {
+    let (removed, disposed_ctx, bidi_hub) = {
         let mut guard = hub.lock().await;
         (
             guard.sessions.remove(&sid),
             guard.contexts.remove_non_default(&sid),
+            guard.bidi.clone(),
         )
     };
+    if let Some(ref bidi) = bidi_hub {
+        crate::bidi::hub::detach_classic_session(bidi, &sid).await;
+    }
     if let Some(sess) = removed {
         for (_, engine) in sess.windows {
             close_session_and_wait(&engine).await;
@@ -580,7 +659,17 @@ async fn set_url(
         reply,
     });
     match tokio::time::timeout(Duration::from_millis(page_load_ms), nav_fut).await {
-        Ok(Ok(_)) => wd_ok(Value::Null),
+        Ok(Ok(nav)) => {
+            if let (Some(handle), Some(bidi)) = active_handle_and_bidi(&hub, &sid).await {
+                let landed = if nav.url.is_empty() {
+                    url
+                } else {
+                    nav.url.as_str()
+                };
+                crate::bidi::hub::emit_classic_nav_event(&bidi, &sid, &handle, landed).await;
+            }
+            wd_ok(Value::Null)
+        }
         Ok(Err(e)) => wd_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unknown error",
@@ -631,13 +720,23 @@ async fn refresh(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response 
         Err(r) => return r,
     };
     let res = send_command(&engine, |reply| SessionCommand::Navigate {
-        url: cur,
+        url: cur.clone(),
         wait_until: None,
         reply,
     })
     .await;
     match res {
-        Ok(_) => wd_ok(Value::Null),
+        Ok(nav) => {
+            if let (Some(handle), Some(bidi)) = active_handle_and_bidi(&hub, &sid).await {
+                let landed = if nav.url.is_empty() {
+                    cur.as_str()
+                } else {
+                    nav.url.as_str()
+                };
+                crate::bidi::hub::emit_classic_nav_event(&bidi, &sid, &handle, landed).await;
+            }
+            wd_ok(Value::Null)
+        }
         Err(e) => wd_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unknown error",
@@ -792,39 +891,46 @@ async fn new_window(
         };
     let mut engine_guard = WdEngineCancelGuard(Some(engine));
     let handle = uuid::Uuid::new_v4().simple().to_string();
-    let mut guard = hub.lock().await;
-    let global_full = total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS;
-    let Some(s) = guard.sessions.get_mut(&sid) else {
-        drop(guard);
-        if let Some(eng) = engine_guard.disarm() {
-            close_session_and_wait(&eng).await;
+    let (committed_engine, bidi_hub) = {
+        let mut guard = hub.lock().await;
+        let global_full = total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS;
+        let Some(s) = guard.sessions.get_mut(&sid) else {
+            drop(guard);
+            if let Some(eng) = engine_guard.disarm() {
+                close_session_and_wait(&eng).await;
+            }
+            return wd_err(
+                StatusCode::NOT_FOUND,
+                "invalid session id",
+                "session not found",
+            );
+        };
+        if s.windows.len() >= MAX_WD_WINDOWS || global_full {
+            drop(guard);
+            if let Some(eng) = engine_guard.disarm() {
+                close_session_and_wait(&eng).await;
+            }
+            return wd_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unknown error",
+                "maximum WebDriver windows reached",
+            );
         }
-        return wd_err(
-            StatusCode::NOT_FOUND,
-            "invalid session id",
-            "session not found",
-        );
+        let committed_engine = engine_guard.disarm().expect("engine present");
+        let eng_clone = committed_engine.clone();
+        s.windows.insert(handle.clone(), committed_engine);
+        s.order.push(handle.clone());
+        guard.contexts.touch(&sid);
+        (eng_clone, guard.bidi.clone())
     };
-    if s.windows.len() >= MAX_WD_WINDOWS || global_full {
-        drop(guard);
-        if let Some(eng) = engine_guard.disarm() {
-            close_session_and_wait(&eng).await;
-        }
-        return wd_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unknown error",
-            "maximum WebDriver windows reached",
-        );
+    if let Some(ref bidi) = bidi_hub {
+        crate::bidi::hub::attach_classic_window(bidi, &sid, handle.clone(), committed_engine).await;
     }
-    let committed_engine = engine_guard.disarm().expect("engine present");
-    s.windows.insert(handle.clone(), committed_engine);
-    s.order.push(handle.clone());
-    guard.contexts.touch(&sid);
     wd_ok(json!({ "handle": handle, "type": kind }))
 }
 
 async fn close_window(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
-    let (engine, remaining, disposed_ctx) = {
+    let (active, engine, remaining, disposed_ctx, bidi_hub) = {
         let mut guard = hub.lock().await;
         let Some(s) = guard.sessions.get_mut(&sid) else {
             return wd_err(
@@ -850,8 +956,15 @@ async fn close_window(State(hub): State<WdHub>, Path(sid): Path<String>) -> Resp
         } else {
             None
         };
-        (engine, remaining, disposed_ctx)
+        (active, engine, remaining, disposed_ctx, guard.bidi.clone())
     };
+    if let Some(ref bidi) = bidi_hub {
+        if remaining.is_empty() {
+            crate::bidi::hub::detach_classic_session(bidi, &sid).await;
+        } else {
+            crate::bidi::hub::detach_classic_window(bidi, &sid, &active).await;
+        }
+    }
     if let Some(e) = engine {
         close_session_and_wait(&e).await;
     }
@@ -1053,7 +1166,7 @@ async fn execute_wd_script(hub: &WdHub, sid: &str, body: &Value, is_async: bool)
     if let Some(ref aoid) = args_oid {
         release_wd_oid(&engine, aoid).await;
     }
-    let (outcome, _, _, _) = match run_res {
+    let (outcome, _, console_calls, _) = match run_res {
         Ok(o) => o,
         Err(e) => {
             return wd_err(
@@ -1063,6 +1176,11 @@ async fn execute_wd_script(hub: &WdHub, sid: &str, body: &Value, is_async: bool)
             );
         }
     };
+    if !console_calls.is_empty()
+        && let (Some(handle), Some(bidi)) = active_handle_and_bidi(hub, sid).await
+    {
+        crate::bidi::hub::emit_classic_console_calls(&bidi, sid, &handle, console_calls).await;
+    }
     if let Some(ex) = outcome.exception {
         return wd_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1127,352 +1245,14 @@ async fn execute_async(
     execute_wd_script(&hub, &sid, &body, true).await
 }
 
-async fn find_impl(
-    hub: &WdHub,
-    sid: &str,
-    root_eid: Option<&str>,
-    body: &Value,
-    all: bool,
-) -> Response {
-    let (engine, timeouts) = match active_engine_and_timeouts(hub, sid).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let implicit_ms = timeouts.2.min(60_000);
-    let using = body
-        .get("using")
-        .and_then(Value::as_str)
-        .unwrap_or("css selector");
-    if !matches!(
-        using,
-        "css selector" | "tag name" | "xpath" | "link text" | "partial link text"
-    ) {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid argument",
-            &format!("unsupported locator strategy: {using}"),
-        );
-    }
-    let Some(value) = body.get("value").and_then(Value::as_str) else {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid argument",
-            "missing locator value",
-        );
-    };
-    let using_lit = serde_json::to_string(using).unwrap_or_else(|_| "\"css selector\"".into());
-    let val_lit = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
-    let root_js = match root_eid {
-        Some(eid) => {
-            let eid_lit = serde_json::to_string(eid).unwrap_or_else(|_| "\"\"".into());
-            format!("var __root = __wdGet({eid_lit}); if (!__root) return {{ __err: 'stale' }};")
-        }
-        None => "var __root = document;".to_string(),
-    };
-    let js = format!(
-        "(function(){{\
-            {WD_REGISTRY_JS}\
-            {root_js}\
-            var __using = {using_lit}, __val = {val_lit}, __list = [];\
-            if (__using === 'css selector') {{\
-                __list = Array.prototype.slice.call(__root.querySelectorAll(__val));\
-            }} else if (__using === 'tag name') {{\
-                __list = Array.prototype.slice.call(__root.getElementsByTagName(__val));\
-            }} else if (__using === 'xpath') {{\
-                var __res = document.evaluate(__val, __root, null, 7, null);\
-                for (var i = 0; i < __res.snapshotLength; i++) {{\
-                    var n = __res.snapshotItem(i);\
-                    if (n && n.nodeType === 1) __list.push(n);\
-                }}\
-            }} else if (__using === 'link text' || __using === 'partial link text') {{\
-                var __as = __root.querySelectorAll('a');\
-                for (var i = 0; i < __as.length; i++) {{\
-                    var t = (__as[i].textContent || '').trim();\
-                    if (__using === 'link text' ? t === __val : t.indexOf(__val) >= 0) __list.push(__as[i]);\
-                }}\
-            }}\
-            if ({all}) return __list.map(__wdReg);\
-            if (!__list.length) return {{ __err: 'no_such_element' }};\
-            return __wdReg(__list[0]);\
-        }})()",
-        all = if all { "true" } else { "false" }
-    );
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(implicit_ms);
-    loop {
-        match eval_val_priv_with_timeout(&engine, js.clone(), Some(WD_INTERACTION_TIMEOUT_MS)).await
-        {
-            Ok(v) => {
-                if let Some(err) = v.get("__err").and_then(Value::as_str) {
-                    if err == "stale" {
-                        return wd_err(
-                            StatusCode::NOT_FOUND,
-                            "stale element reference",
-                            "stale element",
-                        );
-                    }
-                    if tokio::time::Instant::now() < deadline {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                    return wd_err(
-                        StatusCode::NOT_FOUND,
-                        "no such element",
-                        &format!("no element matches {value}"),
-                    );
-                }
-                if all
-                    && v.as_array().is_some_and(Vec::is_empty)
-                    && tokio::time::Instant::now() < deadline
-                {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-                return wd_ok(v);
-            }
-            Err(r) => return r,
-        }
-    }
-}
-
-async fn find_element(
-    State(hub): State<WdHub>,
-    Path(sid): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    find_impl(&hub, &sid, None, &body, false).await
-}
-
-async fn find_elements(
-    State(hub): State<WdHub>,
-    Path(sid): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    find_impl(&hub, &sid, None, &body, true).await
-}
-
-async fn find_element_from(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-    Json(body): Json<Value>,
-) -> Response {
-    find_impl(&hub, &sid, Some(&eid), &body, false).await
-}
-
-async fn find_elements_from(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-    Json(body): Json<Value>,
-) -> Response {
-    find_impl(&hub, &sid, Some(&eid), &body, true).await
-}
-
-async fn eval_on_el(hub: &WdHub, sid: &str, eid: &str, body_js: &str) -> Response {
-    let engine = match active_engine(hub, sid).await {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
-    let eid_lit = serde_json::to_string(eid).unwrap_or_else(|_| "\"\"".into());
-    let js = format!(
-        "(function(){{ {WD_REGISTRY_JS} var el = __wdGet({eid_lit}); if (!el) return {{ __wd_stale: true }}; {body_js} }})()"
-    );
-    match eval_val_priv_with_timeout(&engine, js, Some(WD_INTERACTION_TIMEOUT_MS)).await {
-        Ok(v) => {
-            if v.get("__wd_stale").and_then(Value::as_bool) == Some(true) {
-                return wd_err(
-                    StatusCode::NOT_FOUND,
-                    "stale element reference",
-                    "stale element",
-                );
-            }
-            wd_ok(v)
-        }
-        Err(r) => r,
-    }
-}
-
-async fn dispatch_wd_input(
-    hub: &WdHub,
-    sid: &str,
-    op: diting::diting_js::NativeInputOp,
-) -> Response {
-    let engine = match active_engine(hub, sid).await {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
-    match send_command(&engine, |reply| SessionCommand::DispatchInput {
-        op: Box::new(op),
-        timeout_ms: Some(WD_INTERACTION_TIMEOUT_MS),
-        reply,
-    })
-    .await
-    {
-        Ok((v, _, _)) => {
-            if v.get("__wd_stale").and_then(Value::as_bool) == Some(true) {
-                return wd_err(
-                    StatusCode::NOT_FOUND,
-                    "stale element reference",
-                    "stale element",
-                );
-            }
-            wd_ok(v)
-        }
-        Err(e) => wd_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "javascript error",
-            &format!("{e:?}"),
-        ),
-    }
-}
-
-async fn element_click(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-) -> Response {
-    dispatch_wd_input(
-        &hub,
-        &sid,
-        diting::diting_js::NativeInputOp::WdClick { eid },
-    )
-    .await
-}
-
-async fn element_clear(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-) -> Response {
-    dispatch_wd_input(
-        &hub,
-        &sid,
-        diting::diting_js::NativeInputOp::WdClear { eid },
-    )
-    .await
-}
-
-async fn element_value(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-    Json(body): Json<Value>,
-) -> Response {
-    let text = body
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            body.get("value")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect::<String>())
-        })
-        .unwrap_or_default();
-    if text.len() > MAX_WD_SEND_KEYS_BYTES || text.chars().count() > MAX_WD_SEND_KEYS_CHARS {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid argument",
-            "sendKeys payload exceeds maximum allowed length",
-        );
-    }
-    dispatch_wd_input(
-        &hub,
-        &sid,
-        diting::diting_js::NativeInputOp::WdSendKeys { eid, text },
-    )
-    .await
-}
-
-async fn element_text(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-) -> Response {
-    eval_on_el(
-        &hub,
-        &sid,
-        &eid,
-        "return (el.innerText != null ? el.innerText : (el.textContent || '')).trim();",
-    )
-    .await
-}
-
-async fn element_name(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-) -> Response {
-    eval_on_el(&hub, &sid, &eid, "return (el.tagName || '').toLowerCase();").await
-}
-
-async fn element_attribute(
-    State(hub): State<WdHub>,
-    Path((sid, eid, name)): Path<(String, String, String)>,
-) -> Response {
-    let name_lit = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into());
-    let script = format!(
-        "var __n = {name_lit};\
-        if (__n === 'value' && 'value' in el) return String(el.value);\
-        if ((__n === 'checked' || __n === 'selected' || __n === 'disabled' || __n === 'multiple') && __n in el) return el[__n] ? 'true' : null;\
-        return el.hasAttribute(__n) ? el.getAttribute(__n) : null;"
-    );
-    eval_on_el(&hub, &sid, &eid, &script).await
-}
-
-async fn element_property(
-    State(hub): State<WdHub>,
-    Path((sid, eid, name)): Path<(String, String, String)>,
-) -> Response {
-    let name_lit = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into());
-    let script = format!("return __wdWrap(el[{name_lit}]);");
-    eval_on_el(&hub, &sid, &eid, &script).await
-}
-
-async fn element_selected(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-) -> Response {
-    eval_on_el(
-        &hub,
-        &sid,
-        &eid,
-        "return Boolean(el.checked || el.selected);",
-    )
-    .await
-}
-
-async fn element_enabled(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-) -> Response {
-    eval_on_el(&hub, &sid, &eid, "return !el.disabled;").await
-}
-
-async fn element_displayed(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-) -> Response {
-    eval_on_el(
-        &hub,
-        &sid,
-        &eid,
-        "var s = window.getComputedStyle(el);\
-        if (!s || s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;\
-        if (el.hidden) return false;\
-        return true;",
-    )
-    .await
-}
-
-async fn element_rect(
-    State(hub): State<WdHub>,
-    Path((sid, eid)): Path<(String, String)>,
-) -> Response {
-    eval_on_el(
-        &hub,
-        &sid,
-        &eid,
-        "var r = el.getBoundingClientRect();\
-        return { x: r.left, y: r.top, width: r.width, height: r.height };",
-    )
-    .await
-}
-
 mod cookies;
+mod elements;
 use cookies::{add_cookie, delete_all_cookies, delete_cookie, get_cookies};
+use elements::{
+    element_attribute, element_clear, element_click, element_displayed, element_enabled,
+    element_name, element_property, element_rect, element_selected, element_text, element_value,
+    find_element, find_element_from, find_elements, find_elements_from,
+};
 
 #[cfg(test)]
 mod tests {

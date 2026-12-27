@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 mod account;
 mod auth;
+mod bidi;
 // Authoring 线（出片/出文档，ARCHITECTURE.md §4/D4）：独立 crate
 // crates/diting_authoring，经 `authoring` feature 挂载（默认开）；别名保住
 // 产品侧 `crate::authoring::…` 的既有路径。
@@ -965,10 +966,10 @@ pub(crate) fn build_core_router() -> Router {
             post(pdf_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
         );
 
-    // Interactive `/ui` sandbox preview, CDP (Playwright `connectOverCDP`), and native W3C WebDriver Classic (Selenium): same port.
+    // Interactive `/ui` sandbox preview, CDP (Playwright `connectOverCDP`), and native W3C WebDriver Classic + BiDi: same port.
     app.merge(ui_compositor::preview_routes())
         .merge(cdp::routes_with_initial_page())
-        .merge(webdriver::routes())
+        .merge(bidi::routes_with_webdriver())
 }
 
 /// #88: upgrades must not cost live sessions. On SIGTERM/SIGINT the live

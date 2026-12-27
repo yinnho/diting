@@ -79,6 +79,7 @@ FACE_MODULES = (
     "ui_compositor",
     "cdp",
     "webdriver",
+    "bidi",
     "mcp",
 )
 FACE_PATHS = (
@@ -93,6 +94,7 @@ FACE_PATHS = (
     PRODUCT / "cdp",
     PRODUCT / "webdriver.rs",
     PRODUCT / "webdriver",
+    PRODUCT / "bidi",
     PRODUCT / "mcp.rs",
     PRODUCT / "main.rs",
 )

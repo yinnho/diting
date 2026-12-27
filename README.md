@@ -34,7 +34,7 @@ diting search "rust browser engine" --limit 5                       # → 21-eng
 
 # Daemon, MCP & Generative UI
 diting setup claude-code                     # → 1-command MCP setup (also: cursor, opencode, codex, windsurf, vscode)
-DITING_BIND=127.0.0.1:8089 diting serve      # → HTTP, CDP, WebDriver Classic, Firecrawl v1/v2 & native WebMCP on :8089
+DITING_BIND=127.0.0.1:8089 diting serve      # → HTTP, CDP, WebDriver Classic & BiDi (GET/POST /session), Firecrawl v1/v2 & native WebMCP on :8089
 diting mcp                                   # → built-in MCP JSON-RPC 2.0 stdio server (16 tools, zero Node.js)
 diting ui-check examples/agent-ui/2048.html  # → sandboxed Generative UI self-check gate (JSON verdict, 50ms watchdog)
 diting preview examples/agent-ui/snake.html  # → instant clickable/playable Agent-HTML preview in any browser
@@ -57,7 +57,7 @@ Existing "browser automation" was built for humans or one-shot scraping. Agents 
 - **#1 on independent third-party [WebStone](https://webstone.lexmount.io/?track=webfetch) benchmarks (measured by maintainers on `v0.18.2`)**: **#1 of 6 browsers on WebMainBench (545 frozen pages)** at **67.53 overall** (`+12.00` over Moli `55.53`, `+17.67` over Chromium 156 `49.86`, `+20.26` over Lightpanda `47.27`; Formulas `86.70`, Text `60.33`, Code `91.13`, p50 **`103 ms`** = **4.4×** faster than Moli & **14.2×** faster than Chromium, [`webstone-site#56`](https://github.com/lexmount/webstone-site/pull/56#issuecomment-7979093738)), and **#1 of all 6 local configurations on LexBench Web Fetch (532 live tasks)** at **69.2% Full content** / **83.3% Main content** ([`webstone#515`](https://github.com/lexmount/webstone/pull/515))
 - **7.1 MB cold RAM, 56.2 MB for 10 concurrent V8 sessions** (`-96%` vs. Headless Chrome's `~1.8+ GB`), closing back down to `14.9–15.3 MB`
 - **5.4× – 7.6× faster** to clean Markdown/citations than headless Chrome, using **92.0% fewer model context tokens** (`1,517` vs `18,907` tokens across 10 multi-step agent tasks)
-- **One command, every protocol**: `diting setup <client>` wires **16 built-in MCP tools** (zero Node.js) into Claude Code, Cursor, OpenCode, Codex, Windsurf, VS Code, or Claude Desktop — while `:8089` serves **Firecrawl v1/v2**, **Playwright CDP** (`99.90%` Lexbench 0.4.2 parity), **21-engine meta-search**, and **native WebMCP**
+- **One command, every protocol**: `diting setup <client>` wires **16 built-in MCP tools** (zero Node.js) into Claude Code, Cursor, OpenCode, Codex, Windsurf, VS Code, or Claude Desktop — while `:8089` serves **Firecrawl v1/v2**, **Playwright CDP** (`99.90%` Lexbench 0.4.2 parity), **W3C WebDriver Classic & BiDi** (`GET /session` & `POST /session` with `webSocketUrl: true`), **21-engine meta-search**, and **native WebMCP**
 - **Engine-first standards & security**: **92.40%** (`9,394 / 10,167`, **91.36%** non-encoding, **11 suites 100%** incl. `workers` & `cors`, **36 ≥ 90%**, `-21.9%` faster at `14m33s`) across 47 curated official upstream WPT Tier-A suites with downloadable `wpt.fyi` [**`wptreport.json.gz`**](https://diting.aginx.net/wpt/wptreport-v0.19.0-tier-a-47-suites.json.gz) (10,167 tests), 4-realm isolated-world parity, WebStone Headless L2 **181/181 (100%)** & Playwright **133/133 (100%)**, and **50/50** Round-3 security/UB audit findings cleared
 - **Modern Rust 1.101.0 · Edition 2024 · V8 15.8 (Chrome 158) foundation**: all 15 house crates run on **Rust 1.101.0** (`rust-toolchain.toml` + `rust-version = "1.101"`), **Edition 2024**, Cargo `resolver = "3"`, and **`rusty_v8 158.1.0`** (**V8 `15.8.62.23`**) — delivering **5.25×** faster Tailwind 4K (`108.7 ms`), **10.0×** faster `dispatchEvent` (`19.25 ms`), **-37.7%** Reflow (`67.5 ms`), reproducible `trim-paths = "object"` release builds (0 leaked host paths), and `#[optimize(size)]` cold-path tuning
 
@@ -326,6 +326,8 @@ await browser.close();
 ```
 
 This slice is that path, plus `locator.click()`, `locator.fill()`, and `page.setContent()`. An off-screen target is scrolled into view. Several CDP clients can connect at once. Closing a connection closes the pages that connection opened.
+
+The same `:8089` port also serves **W3C WebDriver Classic** and native **W3C WebDriver BiDi** — connect standalone over WebSocket at `ws://127.0.0.1:8089/session` or upgrade a Classic session via `POST /session` with `{"capabilities":{"alwaysMatch":{"webSocketUrl":true}}}` across all 8 core BiDi domains (`session`, `browser`, `browsingContext`, `script`, `log`, `network`, `storage`, `input`).
 
 ## Where it sits
 

@@ -1,0 +1,652 @@
+//! WebDriver BiDi browsing-context & session lifecycle helpers: creation,
+//! teardown, resolution (`resolve_context`, `resolve_target`,
+//! `resolve_user_context_jar`), init-script installation, and console draining.
+//!
+//! Lock discipline: `BidiHub` is NEVER held across `.await`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use serde_json::{Value, json};
+use tokio::sync::{Notify, watch};
+
+use crate::session::{PageOp, SESSIONS, SessionCommand, close_session_and_wait, send_command};
+
+use super::envelope::BidiError;
+use super::hub::{
+    BidiContextRef, BidiContextSlot, BidiEngineCancelGuard, BidiHub, BidiPendingDialog,
+    BidiPendingFetch, BidiQuotaGuard, BidiTargetRef, MAX_BIDI_TOTAL_CONTEXTS, context_info_json,
+    emit_event_locked, new_context_id, new_realm_id, now_millis, realm_info_json,
+};
+use super::remote_value::{BIDI_BOOTSTRAP_JS, BIDI_CHANNEL_PREFIX};
+
+/// Snapshot a browsing context's lock-free handle (`BidiContextRef`).
+#[allow(dead_code)] // Consumed by Wave 2 domain commands.
+pub(crate) async fn resolve_context(
+    hub: &BidiHub,
+    sid: &str,
+    context_id: &str,
+) -> Result<BidiContextRef, BidiError> {
+    let guard = hub.lock().await;
+    let session = guard
+        .sessions
+        .get(sid)
+        .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
+    let slot = session.contexts.get(context_id).ok_or_else(|| {
+        BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
+    })?;
+    Ok(BidiContextRef {
+        context_id: slot.context_id.clone(),
+        engine_session: slot.engine_session.clone(),
+        user_context: slot.user_context.clone(),
+        url: slot.url.clone(),
+        title: slot.title.clone(),
+        realm_id: slot.realm_id.clone(),
+        nav_commit_in_flight: Arc::clone(&slot.nav_commit_in_flight),
+        nav_barrier: Arc::clone(&slot.nav_barrier),
+        pending_fetches: Arc::clone(&slot.pending_fetches),
+        pending_dialog: Arc::clone(&slot.pending_dialog),
+    })
+}
+
+/// Resolve a W3C BiDi `script.Target` (`{ realm }` or `{ context, sandbox? }`).
+#[allow(dead_code)] // Consumed by Wave 2 `script.rs`.
+pub(crate) async fn resolve_target(
+    hub: &BidiHub,
+    sid: &str,
+    target: &Value,
+) -> Result<BidiTargetRef, BidiError> {
+    let Some(obj) = target.as_object() else {
+        return Err(BidiError::invalid_argument("target must be an object"));
+    };
+    let mut guard = hub.lock().await;
+    let session = guard
+        .sessions
+        .get_mut(sid)
+        .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
+    if let Some(realm) = obj.get("realm").and_then(Value::as_str) {
+        for slot in session.contexts.values() {
+            if slot.realm_id == realm {
+                return Ok(BidiTargetRef {
+                    context_id: slot.context_id.clone(),
+                    engine_session: slot.engine_session.clone(),
+                    user_context: slot.user_context.clone(),
+                    realm_id: slot.realm_id.clone(),
+                    sandbox: None,
+                });
+            }
+            for (sb, rid) in &slot.sandbox_realms {
+                if rid == realm {
+                    return Ok(BidiTargetRef {
+                        context_id: slot.context_id.clone(),
+                        engine_session: slot.engine_session.clone(),
+                        user_context: slot.user_context.clone(),
+                        realm_id: rid.clone(),
+                        sandbox: Some(sb.clone()),
+                    });
+                }
+            }
+        }
+        return Err(BidiError::no_such_frame(format!("unknown realm: {realm}")));
+    }
+    let Some(context_id) = obj.get("context").and_then(Value::as_str) else {
+        return Err(BidiError::invalid_argument(
+            "target must specify 'context' or 'realm'",
+        ));
+    };
+    let sandbox = match obj.get("sandbox") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| BidiError::invalid_argument("sandbox must be a string"))?
+                .to_string(),
+        ),
+    };
+    let slot = session.contexts.get_mut(context_id).ok_or_else(|| {
+        BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
+    })?;
+    let realm_id = match sandbox.as_deref() {
+        Some(sb) if !sb.is_empty() => slot
+            .sandbox_realms
+            .entry(sb.to_string())
+            .or_insert_with(new_realm_id)
+            .clone(),
+        _ => slot.realm_id.clone(),
+    };
+    Ok(BidiTargetRef {
+        context_id: slot.context_id.clone(),
+        engine_session: slot.engine_session.clone(),
+        user_context: slot.user_context.clone(),
+        realm_id,
+        sandbox: sandbox.filter(|s| !s.is_empty()),
+    })
+}
+
+/// Resolve `(user_context_id, CookieJar, optional_engine_session)` for `storage.*`.
+#[allow(dead_code)] // Consumed by Wave 2 `storage.rs`.
+pub(crate) async fn resolve_user_context_jar(
+    hub: &BidiHub,
+    sid: &str,
+    user_context: Option<&str>,
+    context_id: Option<&str>,
+) -> Result<(String, Arc<diting::diting_net::CookieJar>, Option<String>), BidiError> {
+    let guard = hub.lock().await;
+    let session = guard
+        .sessions
+        .get(sid)
+        .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
+    let (uc_id, engine_opt) = if let Some(cid) = context_id {
+        let slot = session
+            .contexts
+            .get(cid)
+            .ok_or_else(|| BidiError::no_such_frame(format!("unknown browsing context: {cid}")))?;
+        (slot.user_context.clone(), Some(slot.engine_session.clone()))
+    } else {
+        let uc = user_context.unwrap_or(&session.default_user_context);
+        if !session.user_contexts.contains_key(uc) {
+            return Err(BidiError::no_such_user_context(format!(
+                "unknown user context: {uc}"
+            )));
+        }
+        let eng = session
+            .contexts
+            .values()
+            .find(|c| c.user_context == uc)
+            .map(|c| c.engine_session.clone());
+        (uc.to_string(), eng)
+    };
+    let reg_key = session
+        .user_contexts
+        .get(&uc_id)
+        .ok_or_else(|| BidiError::no_such_user_context(format!("unknown user context: {uc_id}")))?;
+    let jar = guard
+        .contexts_reg
+        .jar(reg_key)
+        .ok_or_else(|| BidiError::no_such_user_context(format!("missing jar for {uc_id}")))?;
+    Ok((uc_id, jar, engine_opt))
+}
+
+/// Install one BiDi preload script on a live engine tab via `PageOp::AddInitScript`.
+pub(crate) async fn install_bidi_init_script_on_context(
+    engine_session: &str,
+    engine_script_id: String,
+    source: String,
+) -> Result<(), BidiError> {
+    send_command(engine_session, |reply| SessionCommand::Page {
+        op: PageOp::AddInitScript {
+            identifier: engine_script_id,
+            source,
+            run_immediately: false,
+        },
+        reply,
+    })
+    .await
+    .map_err(BidiError::from_session_err)
+}
+
+/// Immediately release any paused dialog or fetch requests on a context so
+/// `close_session_and_wait` never blocks on an engine thread waiting for resolution.
+pub(crate) fn unblock_context_pauses(
+    pending_fetches: &Arc<StdMutex<HashMap<String, BidiPendingFetch>>>,
+    pending_dialog: &Arc<StdMutex<Option<BidiPendingDialog>>>,
+) {
+    if let Ok(mut dlg) = pending_dialog.lock()
+        && let Some(p) = dlg.take()
+    {
+        let _ = p.resolver.send((false, None));
+    }
+    if let Ok(mut map) = pending_fetches.lock() {
+        for (_, pf) in map.drain() {
+            let _ = pf
+                .request
+                .resolver
+                .send(diting::diting_net::InterceptResolution::Fail {
+                    reason: "Aborted".to_string(),
+                });
+        }
+    }
+}
+
+/// Tear down a removed context slot outside `BidiHub` lock.
+pub(crate) async fn teardown_context_slot(slot: BidiContextSlot, close_engine: bool) {
+    unblock_context_pauses(&slot.pending_fetches, &slot.pending_dialog);
+    if let Some(h) = slot.push_task {
+        h.abort();
+    }
+    if let Some(h) = slot.dialog_task {
+        h.abort();
+    }
+    if let Some(h) = slot.fetch_task {
+        h.abort();
+    }
+    if close_engine {
+        close_session_and_wait(&slot.engine_session).await;
+    }
+}
+
+/// Install BiDi bootstrap script, dialog listener, optional fetch listener, and
+/// push listener on a freshly attached engine session. Must be called without
+/// holding `BidiHub`.
+#[allow(clippy::too_many_arguments)]
+async fn arm_context_hooks(
+    hub: &BidiHub,
+    sid: &str,
+    context_id: &str,
+    engine_session: &str,
+    nav_tx: &Arc<watch::Sender<bool>>,
+    pending_dialog: &Arc<StdMutex<Option<BidiPendingDialog>>>,
+    pending_fetches: &Arc<StdMutex<HashMap<String, BidiPendingFetch>>>,
+    arm_fetch: bool,
+) -> (
+    Option<tokio::task::JoinHandle<()>>,
+    Option<tokio::task::JoinHandle<()>>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    let _ = send_command(engine_session, |reply| SessionCommand::Page {
+        op: PageOp::AddInitScript {
+            identifier: "__diting_bidi_bootstrap".to_string(),
+            source: BIDI_BOOTSTRAP_JS.to_string(),
+            run_immediately: true,
+        },
+        reply,
+    })
+    .await;
+
+    let dialog_task = super::push::arm_dialog_on_context(
+        hub.clone(),
+        sid.to_string(),
+        context_id.to_string(),
+        engine_session,
+        Arc::clone(pending_dialog),
+    )
+    .await;
+
+    let fetch_task = if arm_fetch {
+        super::push::arm_fetch_on_context(
+            hub.clone(),
+            sid.to_string(),
+            context_id.to_string(),
+            engine_session,
+            Arc::clone(pending_fetches),
+        )
+        .await
+    } else {
+        None
+    };
+
+    let push_task = super::push::spawn_context_push(
+        hub.clone(),
+        sid.to_string(),
+        context_id.to_string(),
+        engine_session,
+        nav_tx.subscribe(),
+    )
+    .await;
+
+    (push_task, dialog_task, fetch_task)
+}
+
+/// Arm bootstrap, dialog, optional fetch, and push listeners on an engine tab
+/// and assemble its [`BidiContextSlot`]. Must be called outside `BidiHub` lock.
+pub(crate) async fn build_armed_context_slot(
+    hub: &BidiHub,
+    sid: &str,
+    context_id: String,
+    engine_session: String,
+    user_context: &str,
+    arm_fetch: bool,
+) -> BidiContextSlot {
+    let realm_id = new_realm_id();
+    let (nav_tx, _) = watch::channel(false);
+    let nav_tx = Arc::new(nav_tx);
+    let nav_barrier = Arc::new(Notify::new());
+    let pending_dialog = Arc::new(StdMutex::new(None));
+    let pending_fetches = Arc::new(StdMutex::new(HashMap::new()));
+
+    let (push_task, dialog_task, fetch_task) = arm_context_hooks(
+        hub,
+        sid,
+        &context_id,
+        &engine_session,
+        &nav_tx,
+        &pending_dialog,
+        &pending_fetches,
+        arm_fetch,
+    )
+    .await;
+
+    BidiContextSlot {
+        context_id,
+        engine_session,
+        user_context: user_context.to_string(),
+        url: "about:blank".to_string(),
+        title: String::new(),
+        realm_id,
+        sandbox_realms: HashMap::new(),
+        nav_commit_in_flight: nav_tx,
+        nav_barrier,
+        pending_fetches,
+        pending_dialog,
+        fetch_armed: fetch_task.is_some(),
+        pressed_keys: Vec::new(),
+        pressed_buttons: Vec::new(),
+        push_task,
+        dialog_task,
+        fetch_task,
+    }
+}
+
+/// Create a new top-level browsing context inside `sid` under `user_context`.
+/// Installs BiDi bootstrap, dialog/fetch/push hooks, and matching session-level
+/// `bidi_init_scripts`, then emits `browsingContext.contextCreated` and
+/// `script.realmCreated`.
+pub(crate) async fn create_bidi_context(
+    hub: &BidiHub,
+    sid: &str,
+    user_context: &str,
+    _background: bool,
+) -> Result<(String, String), BidiError> {
+    struct CreatePrep {
+        _quota: BidiQuotaGuard,
+        cookie_jar: Arc<diting::diting_net::CookieJar>,
+        http_cache: Arc<diting::diting_net::HttpCache>,
+        origin_ctx: diting::SharedOriginContext,
+        storage_partition: String,
+        proxy: Option<String>,
+        proxy_bypass: Option<String>,
+        accept_insecure_certs: bool,
+        cache_bypass: bool,
+        has_intercepts: bool,
+        init_scripts: Vec<(String, String)>,
+    }
+
+    let prep = {
+        let guard = hub.lock().await;
+        let session = guard
+            .sessions
+            .get(sid)
+            .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
+        let reg_key = session.user_contexts.get(user_context).ok_or_else(|| {
+            BidiError::no_such_user_context(format!("unknown user context: {user_context}"))
+        })?;
+        let iso = guard.contexts_reg.get(reg_key).ok_or_else(|| {
+            BidiError::no_such_user_context(format!(
+                "missing context registry entry: {user_context}"
+            ))
+        })?;
+        let quota = BidiQuotaGuard::reserve_context(&guard)?;
+        let init_scripts: Vec<(String, String)> = session
+            .bidi_init_scripts
+            .values()
+            .filter(|sc| {
+                sc.contexts.is_none()
+                    && sc
+                        .user_contexts
+                        .as_ref()
+                        .is_none_or(|ucs| ucs.iter().any(|u| u == user_context))
+            })
+            .map(|sc| (sc.id.clone(), sc.compiled_source.clone()))
+            .collect();
+        CreatePrep {
+            _quota: quota,
+            cookie_jar: iso.cookie_jar.clone(),
+            http_cache: iso.http_cache.clone(),
+            origin_ctx: iso.origin_ctx.clone(),
+            storage_partition: iso.storage_partition.clone(),
+            proxy: iso.proxy.clone(),
+            proxy_bypass: iso.proxy_bypass_list.clone(),
+            accept_insecure_certs: session.accept_insecure_certs,
+            cache_bypass: session.cache_behavior_global == "bypass",
+            has_intercepts: !session.intercepts.is_empty(),
+            init_scripts,
+        }
+    };
+
+    let engine = {
+        let mut mgr = SESSIONS.lock().await;
+        mgr.evict_expired();
+        mgr.create_with_context(
+            Some("about:blank"),
+            Some(prep.cookie_jar),
+            Some(prep.http_cache),
+            Some(prep.origin_ctx),
+            Some(prep.storage_partition),
+            prep.proxy,
+            prep.proxy_bypass,
+        )
+    };
+    let mut engine_guard = BidiEngineCancelGuard::new(engine.clone());
+
+    if let Err(err) =
+        send_command(&engine, |reply| SessionCommand::InitialNavigation { reply }).await
+    {
+        return Err(BidiError::from_session_err(err));
+    }
+    if prep.accept_insecure_certs {
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: PageOp::IgnoreCertErrors { ignore: true },
+            reply,
+        })
+        .await;
+    }
+    if prep.cache_bypass {
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: PageOp::CacheDisabled { disabled: true },
+            reply,
+        })
+        .await;
+    }
+
+    let context_id = new_context_id();
+    let mut installed_scripts = Vec::new();
+    for (script_id, src) in prep.init_scripts {
+        let eng_script_id = format!("bidi:{script_id}:{context_id}");
+        if install_bidi_init_script_on_context(&engine, eng_script_id.clone(), src)
+            .await
+            .is_ok()
+        {
+            installed_scripts.push((script_id, eng_script_id));
+        }
+    }
+
+    let slot = build_armed_context_slot(
+        hub,
+        sid,
+        context_id.clone(),
+        engine,
+        user_context,
+        prep.has_intercepts,
+    )
+    .await;
+
+    let commit_err = {
+        let mut guard = hub.lock().await;
+        if guard.total_contexts() >= MAX_BIDI_TOTAL_CONTEXTS {
+            Some((
+                slot,
+                BidiError::unknown_error("maximum WebDriver BiDi browsing contexts reached"),
+            ))
+        } else if let Some(session) = guard.sessions.get_mut(sid) {
+            let _ = engine_guard.disarm();
+            let info = context_info_json(&slot);
+            let r_info = realm_info_json(&slot, None);
+            let uc = slot.user_context.clone();
+            session.contexts.insert(context_id.clone(), slot);
+            session.context_order.push(context_id.clone());
+            for (sc_id, eng_sc_id) in installed_scripts {
+                if let Some(sc) = session.bidi_init_scripts.get_mut(&sc_id) {
+                    sc.engine_script_ids.insert(context_id.clone(), eng_sc_id);
+                }
+            }
+            emit_event_locked(
+                session,
+                Some(&context_id),
+                Some(&uc),
+                "browsingContext.contextCreated",
+                info,
+            );
+            emit_event_locked(
+                session,
+                Some(&context_id),
+                Some(&uc),
+                "script.realmCreated",
+                r_info,
+            );
+            None
+        } else {
+            Some((slot, BidiError::invalid_session_id("session not found")))
+        }
+    };
+
+    if let Some((slot, err)) = commit_err {
+        let _ = engine_guard.disarm();
+        teardown_context_slot(slot, true).await;
+        return Err(err);
+    }
+    Ok((context_id, "about:blank".to_string()))
+}
+
+/// Close one browsing context inside `sid`, emitting `browsingContext.contextDestroyed`.
+#[allow(dead_code)] // Called by Wave 2 `browsingContext.close` and `browser.removeUserContext`.
+pub(crate) async fn close_bidi_context(
+    hub: &BidiHub,
+    sid: &str,
+    context_id: &str,
+) -> Result<(), BidiError> {
+    let slot = {
+        let mut guard = hub.lock().await;
+        let session = guard
+            .sessions
+            .get_mut(sid)
+            .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
+        let slot = session.contexts.remove(context_id).ok_or_else(|| {
+            BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
+        })?;
+        session.context_order.retain(|c| c != context_id);
+        for sc in session.bidi_init_scripts.values_mut() {
+            sc.engine_script_ids.remove(context_id);
+        }
+        let info = context_info_json(&slot);
+        let uc = slot.user_context.clone();
+        emit_event_locked(
+            session,
+            Some(context_id),
+            Some(&uc),
+            "browsingContext.contextDestroyed",
+            info,
+        );
+        slot
+    };
+    teardown_context_slot(slot, true).await;
+    Ok(())
+}
+
+/// Tear down an entire BiDi session: close all engine tabs, clear all registered
+/// storage partitions, and drop all client outboxes.
+pub(crate) async fn close_bidi_session(hub: &BidiHub, sid: &str) -> bool {
+    let (slots, disposed_ctxs, existed) = {
+        let mut guard = hub.lock().await;
+        let Some(mut session) = guard.sessions.remove(sid) else {
+            return false;
+        };
+        let mut slots = Vec::with_capacity(session.contexts.len());
+        let order = std::mem::take(&mut session.context_order);
+        for cid in order {
+            if let Some(slot) = session.contexts.remove(&cid) {
+                let info = context_info_json(&slot);
+                let uc = slot.user_context.clone();
+                emit_event_locked(
+                    &session,
+                    Some(&cid),
+                    Some(&uc),
+                    "browsingContext.contextDestroyed",
+                    info,
+                );
+                slots.push(slot);
+            }
+        }
+        for (_, slot) in session.contexts.drain() {
+            slots.push(slot);
+        }
+        let mut disposed_ctxs = Vec::new();
+        for (_, reg_key) in session.user_contexts.drain() {
+            if let Some(iso) = guard.contexts_reg.remove_non_default(&reg_key) {
+                disposed_ctxs.push(iso);
+            }
+        }
+        session.clients.clear();
+        (slots, disposed_ctxs, true)
+    };
+    for slot in slots {
+        teardown_context_slot(slot, true).await;
+    }
+    for iso in disposed_ctxs {
+        iso.clear_storage();
+    }
+    existed
+}
+
+/// Emit console calls drained directly from an `EvalRemote`/`CallOn` command
+/// reply as BiDi `script.message` (when carrying `BIDI_CHANNEL_PREFIX`) or
+/// `log.entryAdded` (ignoring internal NUL-prefixed engine/CDP sentinels).
+pub(crate) async fn emit_console_calls(
+    hub: &BidiHub,
+    sid: &str,
+    context_id: &str,
+    calls: Vec<(String, String, String)>,
+) {
+    if calls.is_empty() {
+        return;
+    }
+    let ts = now_millis();
+    let guard = hub.lock().await;
+    let Some(session) = guard.sessions.get(sid) else {
+        return;
+    };
+    let Some(slot) = session.contexts.get(context_id) else {
+        return;
+    };
+    let realm_id = slot.realm_id.clone();
+    let uc = slot.user_context.clone();
+    for (level, text, url) in calls {
+        if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
+            if let Ok(payload) = serde_json::from_str::<Value>(rest)
+                && let Some(channel) = payload.get("channel").and_then(Value::as_str)
+            {
+                let data = payload
+                    .get("value")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "undefined" }));
+                emit_event_locked(
+                    session,
+                    Some(context_id),
+                    Some(&uc),
+                    "script.message",
+                    json!({
+                        "channel": channel,
+                        "data": data,
+                        "source": {
+                            "realm": realm_id,
+                            "context": context_id,
+                        }
+                    }),
+                );
+            }
+            continue;
+        }
+        if text.starts_with('\0') {
+            continue;
+        }
+        if let Some(entry) =
+            super::log::console_event_to_log_entry(&level, &text, &url, context_id, &realm_id, ts)
+        {
+            emit_event_locked(
+                session,
+                Some(context_id),
+                Some(&uc),
+                "log.entryAdded",
+                entry,
+            );
+        }
+    }
+}

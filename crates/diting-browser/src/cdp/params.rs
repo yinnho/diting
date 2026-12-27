@@ -181,9 +181,6 @@ pub(super) fn valid_proxy_server_with_private(raw: &str, allow_private: bool) ->
     let Some(u) = parsed else {
         return false;
     };
-    if !allow_private && is_private_proxy_host(&u) {
-        return false;
-    }
     let check_url = if let Some(rest) = raw
         .strip_prefix("socks5h://")
         .or_else(|| raw.strip_prefix("socks5://"))
@@ -195,6 +192,9 @@ pub(super) fn valid_proxy_server_with_private(raw: &str, allow_private: bool) ->
     } else {
         u
     };
+    if !allow_private && is_private_proxy_host(&check_url) {
+        return false;
+    }
     diting::diting_net::client::validate_url(&check_url, allow_private).is_ok()
 }
 

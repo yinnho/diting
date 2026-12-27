@@ -60,6 +60,23 @@ Measured independently by the [WebStone](https://webstone.lexmount.io/?track=web
 | **WebMainBench (545 frozen pages)** | **67.53** overall (`103 ms` p50) | **#1 of 6 browsers** (`+12.00` vs. Moli `55.53`, `+17.67` vs. Chromium 156 `49.86`, `+20.26` vs. Lightpanda `47.27`) | [`webstone-site#56`](https://github.com/lexmount/webstone-site/pull/56#issuecomment-7979093738) |
 | **LexBench Web Fetch (532 live tasks)** | **69.2%** Full / **83.3%** Main | **#1 of 6 local configurations** | [`webstone#515`](https://github.com/lexmount/webstone/pull/515) |
 
+### C. Native W3C WebDriver BiDi
+
+Diting exposes a native W3C WebDriver BiDi WebSocket face on the same `:8089` port as REST, CDP, and W3C WebDriver Classic — supporting both **standalone BiDi** (`GET /session`) and **Classic `webSocketUrl: true` upgrade handoff** (`POST /session` → `GET /session/{sessionId}` sharing the same isolated cookie jar, HTTP cache, storage partition, and window handles; detaching the WebSocket keeps the Classic session alive):
+
+| BiDi Domain | Implemented Surface |
+| --- | --- |
+| **`session`** | `status`, `new`, `end`, `subscribe`, `unsubscribe` |
+| **`browser`** | `getUserContexts`, `createUserContext`, `removeUserContext`, `close` |
+| **`browsingContext`** | `activate`, `captureScreenshot`, `close`, `create`, `getTree`, `handleUserPrompt`, `locateNodes` (`css`, `xpath`, `innerText`, `context`, `accessibility`), `navigate`, `print`, `reload`, `setViewport`, `traverseHistory`, plus lifecycle & user-prompt events |
+| **`script`** | `evaluate`, `callFunction` (`sharedId`, `handle`, `ChannelValue`), `getRealms`, `addPreloadScript`, `removePreloadScript`, `disown`, plus `script.message` and realm lifecycle events |
+| **`log`** | `log.entryAdded` (console & uncaught JS exceptions) |
+| **`network`** | `addIntercept`, `removeIntercept`, `continueRequest`, `continueResponse`, `provideResponse`, `failRequest`, `continueWithAuth`, `setCacheBehavior`, plus `beforeRequestSent`, `responseStarted`, `responseCompleted`, `authRequired`, `fetchError` events |
+| **`storage`** | `getCookies`, `setCookie`, `deleteCookies` across `context` and `storageKey` partitions |
+| **`input`** | `performActions` (`key`, `pointer`, `wheel`, `pause` with W3C PUA keys & element origins), `releaseActions`, `setFiles`, plus `input.fileDialogOpened` |
+
+- Commands serialize FIFO per browsing context while pause resolvers (`network.continue*`, `network.provideResponse`, `network.failRequest`, `browsingContext.handleUserPrompt`, `session.*`, `browser.close`) run on a non-blocking fast lane, verified end-to-end over loopback WebSockets in [`crates/diting-browser/src/bidi/tests.rs`](crates/diting-browser/src/bidi/tests.rs).
+
 ---
 
 ## 3. Isolated-World & Security Invariants
@@ -72,7 +89,7 @@ Measured independently by the [WebStone](https://webstone.lexmount.io/?track=web
 
 ## 4. What Is Not There Yet (Honest Gaps)
 
-- **W3C WebDriver BiDi**: Native CDP (Playwright/Puppeteer) and W3C WebDriver Classic (Selenium) are implemented and tested; native WebDriver BiDi is not yet implemented.
+- **Upstream W3C WebDriver BiDi `wdspec` scoring**: Core native W3C WebDriver BiDi (all 8 domains above, standalone `GET /session` WebSocket, and Classic `webSocketUrl: true` upgrade handoff) is implemented and end-to-end contract-tested, while full upstream WPT `webdriver/tests/bidi` (`wdspec`) scoring is upcoming.
 - **Audio & video playback decoding**: Container metadata (`HTMLVideoElement`/`HTMLAudioElement`, MP4/MOV/WebM duration/dimensions/`TimeRanges`/`seeking`) is parsed natively in Rust, while live audio/video frame playback is not decoded.
 - **Full Chromium CSS pixel-for-pixel parity**: Diting's own CSS/layout/paint/GPU stack covers flexbox, grid, tables, transforms, `backdrop-filter`, SVG, Canvas 2D, and bundled CJK fonts, but complex legacy layouts (subgrid, exotic CSS Houdini, full WebGL2 shaders) can still differ from Chrome.
 - **Hardware GPU (`--features gpu`)**: Opt-in on macOS Metal, Linux Vulkan/GLES (Turnip/Panfrost/Mesa), and Windows DX12; prebuilt default musl static releases stay pure CPU for maximum portability, with opt-in `aarch64-unknown-linux-gnu-gpu` builds available for GPU-enabled Linux devices.

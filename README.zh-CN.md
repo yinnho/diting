@@ -38,7 +38,7 @@ diting search "rust browser engine" --limit 5                       # → 21 引
 
 # 服务模式、MCP 与 Generative UI
 diting setup claude-code                     # → 一键接入 MCP（另支持 cursor / opencode / codex / windsurf / vscode）
-DITING_BIND=127.0.0.1:8089 diting serve      # → HTTP、CDP、WebDriver Classic、Firecrawl v1/v2 与原生 WebMCP 共用 :8089
+DITING_BIND=127.0.0.1:8089 diting serve      # → HTTP、CDP、WebDriver Classic 与 BiDi（GET/POST /session）、Firecrawl v1/v2 与原生 WebMCP 共用 :8089
 diting mcp                                   # → 内置 MCP JSON-RPC 2.0 stdio 服务（16 工具，零 Node.js）
 diting ui-check examples/agent-ui/2048.html  # → 沙箱化 Generative UI 自检门禁（JSON 回执，50ms Watchdog）
 diting preview examples/agent-ui/snake.html  # → 任意浏览器秒开 Agent 生成 HTML 交互预览（零 Chromium）
@@ -61,7 +61,7 @@ diting preview examples/agent-ui/snake.html  # → 任意浏览器秒开 Agent �
 - **第三方独立评测 [WebStone](https://webstone.lexmount.io/?track=webfetch) 官方双榜第一（维护者基于 `v0.18.2` 实测）**：**WebMainBench（545 页冻存 HTML）全部 6 款浏览器第 1 名**，综合 **67.53**（领先 Moli 1.1.31 `55.53` 整整 **+12.00 分**、领先 Chromium 156 `49.86` **+17.67 分**、领先 Lightpanda `47.27` **+20.26 分**；公式 `86.70` / 正文 `60.33` / 代码 `91.13`，p50 仅 **103 ms**，比 Moli 快 **4.4×**、比 Chromium 快 **14.2×**，见 [`webstone-site#56`](https://github.com/lexmount/webstone-site/pull/56#issuecomment-7979093738)）；**LexBench Web Fetch（532 题在线实测）全部 6 个本地配置第 1 名**，Full content **69.2%** / Main content **83.3%**（[`webstone#515`](https://github.com/lexmount/webstone/pull/515)）
 - **7.1 MB 冷启动，10 路并发 V8 会话仅 56.2 MB**（对比 Headless Chrome `~1.8+ GB` 省 **96%** 内存），全关回落至 `14.9–15.3 MB`
 - **比 Headless Chrome 快 5.4× ～ 7.6×** 直出干净 Markdown / 编号引用，多步 Agent 任务**节省 92.0% 模型上下文 Token**（`1,517` vs `18,907`）
-- **一行命令接通全协议栈**：`diting setup <客户端>` 自动把**内置 16 工具 MCP**（零 Node.js）写入 Claude Code / Cursor / OpenCode / Codex / Windsurf / VS Code / Claude Desktop；同一进程 `:8089` 同时提供 **Firecrawl v1/v2 兼容层**、**Playwright CDP**（Lexbench 0.4.2 99.90%）、**21 引擎元搜索**与**原生 WebMCP**
+- **一行命令接通全协议栈**：`diting setup <客户端>` 自动把**内置 16 工具 MCP**（零 Node.js）写入 Claude Code / Cursor / OpenCode / Codex / Windsurf / VS Code / Claude Desktop；同一进程 `:8089` 同时提供 **Firecrawl v1/v2 兼容层**、**Playwright CDP**（Lexbench 0.4.2 99.90%）、**原生 W3C WebDriver Classic 与 BiDi**（`GET /session` 及 `POST /session` 带 `webSocketUrl: true`）、**21 引擎元搜索**与**原生 WebMCP**
 - **引擎优先的标准兼容与安全底盘**：47 套件官方上游 WPT Tier-A 实测 **92.40%**（`9,394 / 10,167`，非 `encoding` **91.36%**、**11 套件 100%** 含 `workers` 与 `cors`、**36 套件 ≥ 90%**、耗时 `-21.9%` 至 `14m33s`）且提供全量标准 `wpt.fyi` [**`wptreport.json.gz`**](https://diting.aginx.net/wpt/wptreport-v0.19.0-tier-a-47-suites.json.gz) 下载（10,167 用例可审计），四重 Realm 隔离世界对齐，WebStone Headless L2 **181/181（100%）** 与 Playwright **133/133（100%）**，Round 3 全仓安全/UB 审计 **50/50** 清零
 - **全面升级 Rust 1.101.0 · Edition 2024 · V8 15.8（Chrome 158）**：全部 15 个自研 crate 原生运行于 **Rust 1.101.0**（`rust-toolchain.toml` + `rust-version = "1.101"`）、**Edition 2024**、Cargo `resolver = "3"` 与 **`rusty_v8 158.1.0`**（**V8 `15.8.62.23`**）——**Tailwind 4K 快 5.25×**（`108.7 ms`）、**`dispatchEvent` 快 10.0×**（`19.25 ms`）、**Reflow 降 37.7%**（`67.5 ms`），启用零本机路径泄露的 `trim-paths = "object"` 发布构建与函数级 `#[optimize(size)]` 冷路径优化
 
@@ -330,6 +330,8 @@ await browser.close();
 ```
 
 这条路径再加上 `locator.click()`、`locator.fill()` 和 `page.setContent()`。屏幕外的目标会滚进视口。可以同时接多个 CDP 客户端。一个连接断开时，只关掉它自己打开的页面。
+
+同一 `:8089` 端口同时原生提供 **W3C WebDriver Classic 与 BiDi**——既支持直连 `ws://127.0.0.1:8089/session` 独立 BiDi 会话，也支持通过 Classic `POST /session`（`{"capabilities":{"alwaysMatch":{"webSocketUrl":true}}}`）升级握手，覆盖 `session`、`browser`、`browsingContext`、`script`、`log`、`network`、`storage`、`input` 全部 8 大核心域。
 
 ## 它的位置
 
