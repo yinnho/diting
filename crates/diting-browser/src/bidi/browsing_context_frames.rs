@@ -205,8 +205,11 @@ async fn list_child_frames_probed(
             var blockedCsp=!blockedAnc&&!blockedXfo&&isHttp&&(!h||!h.doc||docUrl===''||docUrl==='about:blank');\
             var plannedNav=(fe&&typeof fe._iframePlannedNav==='boolean')?fe._iframePlannedNav:null;\
             if(typeof fh==='function'&&!blockedXfo&&!blockedCsp){\
-                if(h&&h.win){try{fh(h.win,id);}catch(_){}}\
-                else if(fe&&c.iframeHandles){try{var hl=c.iframeHandles(fe,true);if(hl&&hl.win)fh(hl.win,id);}catch(_){}}\
+                var hw=h&&h.win?h.win:null,hd=h&&h.doc?h.doc:null;\
+                if(!hw&&fe&&c.iframeHandles){try{var hl=c.iframeHandles(fe,true);if(hl){hw=hl.win;hd=hl.doc;}}catch(_){}}\
+                if(hw){try{fh(hw,id);}catch(_){}}\
+                var dh=c&&c.wdReg&&c.wdReg.__bidiHookDocOpen;\
+                if(typeof dh==='function'&&hd){try{dh(hd,id);}catch(_){}}\
             }\
             out.push({\
                 frameId:id,\
@@ -308,12 +311,26 @@ pub(crate) async fn sync_child_frames_with_resp(
         .retain(|fid, cf| cf.top_context_id != top_cid || live_ids.contains(fid.as_str()));
 
     let mut newly_created: Vec<ChildFrameProbe> = Vec::new();
+    let mut origin_upgraded: Vec<(String, String, Vec<String>, Value)> = Vec::new();
     for probe in &probes {
         if let Some(existing) = session.extras.child_frames.get_mut(&probe.frame_id) {
+            let old_origin = diting::whatwg_url_origin_str(&existing.url);
+            let new_origin = diting::whatwg_url_origin_str(&probe.url);
+            let origin_changed = emit_events
+                && existing.url == "about:blank"
+                && probe.url != "about:blank"
+                && old_origin != new_origin;
             existing.parent_context_id = probe.parent_id.clone();
             existing.top_context_id = top_cid.to_string();
             existing.user_context = uc.clone();
             existing.url = probe.url.clone();
+            if origin_changed {
+                let old_realm = std::mem::replace(&mut existing.realm_id, new_realm_id());
+                let old_sbs: Vec<String> =
+                    existing.sandbox_realms.drain().map(|(_, r)| r).collect();
+                let r_info = super::hub::child_realm_info_json_hub(existing, None);
+                origin_upgraded.push((probe.frame_id.clone(), old_realm, old_sbs, r_info));
+            }
         } else {
             session.extras.child_frames.insert(
                 probe.frame_id.clone(),
@@ -347,6 +364,34 @@ pub(crate) async fn sync_child_frames_with_resp(
             .retain(|fid| live_ids.contains(fid.as_str()));
     }
 
+    if emit_events && !origin_upgraded.is_empty() {
+        for (fid, old_realm, old_sbs, r_info) in origin_upgraded {
+            for sb_r in old_sbs {
+                emit_event_locked(
+                    session,
+                    Some(&fid),
+                    Some(&uc),
+                    "script.realmDestroyed",
+                    json!({ "realm": sb_r }),
+                );
+            }
+            emit_event_locked(
+                session,
+                Some(&fid),
+                Some(&uc),
+                "script.realmDestroyed",
+                json!({ "realm": old_realm }),
+            );
+            emit_event_locked(
+                session,
+                Some(&fid),
+                Some(&uc),
+                "script.realmCreated",
+                r_info,
+            );
+        }
+    }
+
     if emit_events && !newly_created.is_empty() {
         for probe in &newly_created {
             let blocked_coep = !probe.blocked_ancestor
@@ -372,6 +417,11 @@ pub(crate) async fn sync_child_frames_with_resp(
                 "originalOpener": Value::Null, "clientWindow": cw,
                 "hasPlannedNavigation": planned,
             });
+            let realm_info = session
+                .extras
+                .child_frames
+                .get(&probe.frame_id)
+                .map(|cf| super::hub::child_realm_info_json_hub(cf, None));
             emit_event_locked(
                 session,
                 Some(&probe.frame_id),
@@ -380,6 +430,15 @@ pub(crate) async fn sync_child_frames_with_resp(
                 created,
             );
             if is_blocked {
+                if let Some(r_info) = realm_info {
+                    emit_event_locked(
+                        session,
+                        Some(&probe.frame_id),
+                        Some(&uc),
+                        "script.realmCreated",
+                        r_info,
+                    );
+                }
                 let child_nav = uuid::Uuid::new_v4().to_string();
                 let ev = json!({
                     "context": probe.frame_id, "navigation": child_nav, "timestamp": ts,
@@ -401,6 +460,10 @@ pub(crate) async fn sync_child_frames_with_resp(
                 );
             } else if planned {
                 let child_nav = uuid::Uuid::new_v4().to_string();
+                session
+                    .extras
+                    .child_frame_last_nav
+                    .insert(probe.frame_id.clone(), child_nav.clone());
                 let ev = json!({
                     "context": probe.frame_id, "navigation": child_nav, "timestamp": ts,
                     "url": nav_url, "userContext": uc,
@@ -408,11 +471,36 @@ pub(crate) async fn sync_child_frames_with_resp(
                 for m in [
                     "browsingContext.navigationStarted",
                     "browsingContext.navigationCommitted",
-                    "browsingContext.domContentLoaded",
-                    "browsingContext.load",
                 ] {
                     emit_event_locked(session, Some(&probe.frame_id), Some(&uc), m, ev.clone());
                 }
+                if let Some(r_info) = realm_info {
+                    emit_event_locked(
+                        session,
+                        Some(&probe.frame_id),
+                        Some(&uc),
+                        "script.realmCreated",
+                        r_info,
+                    );
+                }
+                for m in ["browsingContext.domContentLoaded", "browsingContext.load"] {
+                    emit_event_locked(session, Some(&probe.frame_id), Some(&uc), m, ev.clone());
+                }
+            } else {
+                if let Some(r_info) = realm_info {
+                    emit_event_locked(
+                        session,
+                        Some(&probe.frame_id),
+                        Some(&uc),
+                        "script.realmCreated",
+                        r_info,
+                    );
+                }
+                session
+                    .extras
+                    .child_frame_last_nav
+                    .entry(probe.frame_id.clone())
+                    .or_insert_with(|| uuid::Uuid::new_v4().to_string());
             }
         }
     }
@@ -454,6 +542,9 @@ pub(crate) fn drain_old_child_frames_locked(
         .extras
         .child_frames
         .retain(|_, cf| cf.top_context_id != top_cid);
+    for cf in &old {
+        session.extras.child_frame_last_nav.remove(&cf.frame_id);
+    }
     let ts = now_millis();
     for cf in &old {
         if let Some((ref nav_id, ref nav_url, _)) = cf.pending_nav {
@@ -725,6 +816,126 @@ pub(crate) fn maybe_settle_inflight_iframes_locked(
             );
         }
         barrier.notify_waiters();
+    }
+}
+
+/// Return true if `row` represents a child `<iframe>` subdocument load (either
+/// via `resource_type` or via the engine's `Sec-Fetch-Dest: iframe` request header).
+pub(crate) fn is_iframe_network_row(row: &diting::diting_browser::page::NetworkEvent) -> bool {
+    matches!(row.resource_type.as_str(), "Iframe" | "SubDocument")
+        || row.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("sec-fetch-dest") && v.eq_ignore_ascii_case("iframe")
+        })
+}
+
+/// Match an iframe `NetworkEvent` to its discovered child `frame_id` under
+/// `top_cid` (falling back to the sole child frame when a failed iframe
+/// navigation left the frame at `about:blank`).
+pub(crate) fn match_iframe_row_context(
+    session: &BidiSession,
+    top_cid: &str,
+    row: &diting::diting_browser::page::NetworkEvent,
+) -> Option<(String, Option<String>)> {
+    let final_url = if !row.final_url.is_empty() {
+        row.final_url.as_str()
+    } else {
+        row.url.as_str()
+    };
+    let mut top_children: Vec<&BidiChildFrame> = session
+        .extras
+        .child_frames
+        .values()
+        .filter(|cf| cf.top_context_id == top_cid)
+        .collect();
+    if top_children.is_empty() {
+        return None;
+    }
+    top_children.sort_by(|a, b| a.frame_id.cmp(&b.frame_id));
+    let matched = top_children
+        .iter()
+        .copied()
+        .find(|cf| {
+            cf.url == row.url
+                || cf.url == final_url
+                || cf
+                    .pending_nav
+                    .as_ref()
+                    .is_some_and(|(_, pu, _)| pu == &row.url || pu == final_url)
+        })
+        .or_else(|| (top_children.len() == 1).then(|| top_children[0]))?;
+    let nav_id = matched
+        .pending_nav
+        .as_ref()
+        .map(|(nid, _, _)| nid.clone())
+        .or_else(|| {
+            session
+                .extras
+                .child_frame_last_nav
+                .get(&matched.frame_id)
+                .cloned()
+        });
+    Some((matched.frame_id.clone(), nav_id))
+}
+
+/// Project deferred iframe network rows onto their discovered child contexts
+/// and emit any deferred top-level `browsingContext.load` event strictly after
+/// child frame sync completes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn emit_iframe_rows_and_deferred_load(
+    hub: &BidiHub,
+    sid: &str,
+    top_cid: &str,
+    uc: &str,
+    iframe_rows: &[diting::diting_browser::page::NetworkEvent],
+    is_reload: bool,
+    ignore_cache: bool,
+    deferred_top_load: Option<Value>,
+    ts: u64,
+) {
+    if iframe_rows.is_empty() && deferred_top_load.is_none() {
+        return;
+    }
+    let mut guard = hub.lock().await;
+    let state = &mut *guard;
+    let Some(session) = state.sessions.get_mut(sid) else {
+        return;
+    };
+    let jar = session
+        .user_contexts
+        .get(uc)
+        .and_then(|rk| state.contexts_reg.jar(rk));
+    for row in iframe_rows {
+        let (target_ctx, target_nav) = match_iframe_row_context(session, top_cid, row)
+            .unwrap_or_else(|| (top_cid.to_string(), None));
+        let mut projected = super::network::project_network_event_with_ctx(
+            row,
+            &target_ctx,
+            Some(uc),
+            target_nav.as_deref(),
+            ts,
+            jar.as_deref(),
+        );
+        super::hub::apply_cache_mirror_to_events(
+            session,
+            top_cid,
+            uc,
+            row,
+            is_reload,
+            ignore_cache,
+            &mut projected,
+        );
+        for (m, p) in projected {
+            emit_event_locked(session, Some(&target_ctx), Some(uc), m, p);
+        }
+    }
+    if let Some(load_payload) = deferred_top_load {
+        emit_event_locked(
+            session,
+            Some(top_cid),
+            Some(uc),
+            "browsingContext.load",
+            load_payload,
+        );
     }
 }
 

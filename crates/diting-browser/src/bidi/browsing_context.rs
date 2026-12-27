@@ -755,6 +755,20 @@ async fn finish_nav(
     meta: (String, String, bool),
     data: (Result<NavLanded, String>, NetEvents, ConsoleCalls),
 ) -> Res {
+    finish_nav_opts(hub, sid, ctx, guard, meta, data, false, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_nav_opts(
+    hub: &BidiHub,
+    sid: &str,
+    ctx: &BidiContextRef,
+    guard: NavGuard,
+    meta: (String, String, bool),
+    data: (Result<NavLanded, String>, NetEvents, ConsoleCalls),
+    is_reload: bool,
+    ignore_cache: bool,
+) -> Res {
     let (nav, target_url, is_hist) = meta;
     let (nav_res, rows, calls) = data;
     let (ts, cid, uc) = (now_millis(), &ctx.context_id, &ctx.user_context);
@@ -790,6 +804,13 @@ async fn finish_nav(
         .collect();
     let mut should_sync_children = false;
     let mut children_settled = true;
+    let mut iframe_rows: NetEvents = Vec::new();
+    let mut deferred_top_load: Option<Value> = None;
+    let has_dialog = ctx
+        .pending_dialog
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
     let out = {
         let mut g = hub.lock().await;
         let jar = g
@@ -800,15 +821,29 @@ async fn finish_nav(
         let res = if let Some(s) = g.sessions.get_mut(sid) {
             if !is_hist {
                 for row in &rows {
+                    if super::browsing_context_frames::is_iframe_network_row(row) {
+                        iframe_rows.push(row.clone());
+                        continue;
+                    }
                     let row_nav = nav_by_epoch.get(&row.nav).copied().unwrap_or(nav.as_str());
-                    for (m, p) in super::network::project_network_event_with_ctx(
+                    let mut projected = super::network::project_network_event_with_ctx(
                         row,
                         cid,
                         Some(uc),
                         Some(row_nav),
                         ts,
                         jar.as_deref(),
-                    ) {
+                    );
+                    super::hub::apply_cache_mirror_to_events(
+                        s,
+                        cid,
+                        uc,
+                        row,
+                        is_reload,
+                        ignore_cache,
+                        &mut projected,
+                    );
+                    for (m, p) in projected {
                         emit(s, m, p);
                     }
                 }
@@ -885,6 +920,7 @@ async fn finish_nav(
                                 } else {
                                     nav.clone()
                                 };
+                                slot.meta.last_nav_id = final_nav.clone();
                                 if landed.load {
                                     slot.meta.pending_deferred_load = false;
                                     slot.meta.pending_deferred_nav_id = None;
@@ -964,7 +1000,11 @@ async fn finish_nav(
                                     should_sync_children = true;
                                 }
                                 if landed.load {
-                                    emit(s, "browsingContext.load", b);
+                                    if should_sync_children && !has_dialog {
+                                        deferred_top_load = Some(b);
+                                    } else {
+                                        emit(s, "browsingContext.load", b);
+                                    }
                                 }
                             } else {
                                 let b = json!({"context": cid, "navigation": nav, "timestamp": ts, "url": url, "userContext": uc});
@@ -974,7 +1014,11 @@ async fn finish_nav(
                                     should_sync_children = true;
                                 }
                                 if landed.load {
-                                    emit(s, "browsingContext.load", b);
+                                    if should_sync_children && !has_dialog {
+                                        deferred_top_load = Some(b);
+                                    } else {
+                                        emit(s, "browsingContext.load", b);
+                                    }
                                 }
                             }
                         }
@@ -1017,11 +1061,6 @@ async fn finish_nav(
         drop(guard);
         res
     };
-    let has_dialog = ctx
-        .pending_dialog
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
     if should_sync_children && !has_dialog {
         let _ = sync_child_frames_with_resp(
             hub,
@@ -1034,6 +1073,18 @@ async fn finish_nav(
         )
         .await;
     }
+    super::browsing_context_frames::emit_iframe_rows_and_deferred_load(
+        hub,
+        sid,
+        cid,
+        uc,
+        &iframe_rows,
+        is_reload,
+        ignore_cache,
+        deferred_top_load,
+        ts,
+    )
+    .await;
     emit_console_calls(hub, sid, cid, calls).await;
     out
 }
@@ -1081,7 +1132,7 @@ async fn drive_nav(
     ctx: &BidiContextRef,
     url: String,
     wait: &str,
-    reset_cache_after: bool,
+    (is_reload, ignore_cache, reset_cache_after): (bool, bool, bool),
 ) -> Res {
     let nav_id = uuid::Uuid::new_v4().to_string();
     let started = json!({
@@ -1130,13 +1181,15 @@ async fn drive_nav(
         let url_bg = url.clone();
         tokio::spawn(async move {
             let data = run_top_nav_cdp(&ctx_bg.engine_session, &url_bg, true).await;
-            let res = finish_nav(
+            let res = finish_nav_opts(
                 &hub_bg,
                 &sid_bg,
                 &ctx_bg,
                 guard,
                 (nav_bg, url_bg, false),
                 data,
+                is_reload,
+                ignore_cache,
             )
             .await;
             if reset_cache_after {
@@ -1145,7 +1198,8 @@ async fn drive_nav(
                     .await
                     .sessions
                     .get(&sid_bg)
-                    .is_some_and(|s| s.cache_behavior_global == "bypass");
+                    .and_then(|s| s.contexts.get(&ctx_bg.context_id))
+                    .is_some_and(|sl| sl.meta.cache_bypass);
                 if !still_bypass {
                     set_cache_disabled(&ctx_bg.engine_session, false).await;
                 }
@@ -1160,14 +1214,25 @@ async fn drive_nav(
 
     let guard = NavGuard::arm(Arc::clone(&ctx.nav_commit_in_flight));
     let data = run_top_nav_cdp(&ctx.engine_session, &url, false).await;
-    let out = finish_nav(hub, sid, ctx, guard, (nav_id, url, false), data).await;
+    let out = finish_nav_opts(
+        hub,
+        sid,
+        ctx,
+        guard,
+        (nav_id, url, false),
+        data,
+        is_reload,
+        ignore_cache,
+    )
+    .await;
     if reset_cache_after {
         let still_bypass = hub
             .lock()
             .await
             .sessions
             .get(sid)
-            .is_some_and(|s| s.cache_behavior_global == "bypass");
+            .and_then(|s| s.contexts.get(&ctx.context_id))
+            .is_some_and(|sl| sl.meta.cache_bypass);
         if !still_bypass {
             set_cache_disabled(&ctx.engine_session, false).await;
         }
@@ -1226,7 +1291,7 @@ pub(crate) async fn handle_navigate(hub: &BidiHub, sid: &str, p: &Value) -> Res 
     if is_same_doc_fragment(&ctx.url, &target_url) {
         return drive_fragment_nav(hub, sid, &ctx, target_url).await;
     }
-    drive_nav(hub, sid, &ctx, target_url, wait, false).await
+    drive_nav(hub, sid, &ctx, target_url, wait, (false, false, false)).await
 }
 
 async fn set_cache_disabled(eng: &str, disabled: bool) {
@@ -1265,13 +1330,14 @@ pub(crate) async fn handle_reload(hub: &BidiHub, sid: &str, p: &Value) -> Res {
     let bypass = |g: &super::hub::BidiHubState| {
         g.sessions
             .get(sid)
-            .is_some_and(|s| s.cache_behavior_global == "bypass")
+            .and_then(|s| s.contexts.get(&ctx.context_id))
+            .is_some_and(|sl| sl.meta.cache_bypass)
     };
     let toggled = ic && !bypass(&*hub.lock().await);
     if toggled {
         set_cache_disabled(eng, true).await;
     }
-    drive_nav(hub, sid, &ctx, url, wait, toggled).await
+    drive_nav(hub, sid, &ctx, url, wait, (true, ic, toggled)).await
 }
 
 pub(crate) async fn handle_set_viewport(hub: &BidiHub, sid: &str, p: &Value) -> Res {

@@ -200,7 +200,7 @@ pub async fn render_page_set_with(
             paint(page, band.x, band.y, (band.vw, band.vh))
         }
         .ok_or(PageError::NoLiveDocument)?;
-        text_ops.push(frame.text_ops);
+        text_ops.push(filter_band_text_ops(frame.text_ops, band.vh));
         let (fw, fh) = (frame.width, frame.height);
         let img = PageImage {
             rgba: frame.rgba,
@@ -248,34 +248,36 @@ fn print_bands(
     // Bottoms of body's direct children (document coords — gBCR reads the
     // same Rust layout cache the band paint uses), forced CSS page-break
     // positions across body descendants, plus scroll/viewport extents in one probe.
-    let probe = page.evaluate_with_timeout(
-        "(() => { const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','LINK','META']); \
-         const forced = new Set(['always','page','left','right','recto','verso']); \
-         const kids = (document.body && document.body.children) || []; \
-         const out = []; \
-         for (const e of kids) { if (skip.has(e.tagName)) continue; out.push(e.getBoundingClientRect().bottom); } \
-         const brk = []; let maxB = 0; \
-         if (document.body && typeof document.body.querySelectorAll === 'function') { \
-           const all = document.body.querySelectorAll('*'); \
-           const lim = Math.min(all.length, 4096); \
-           for (let i = 0; i < lim; i++) { \
-             const el = all[i]; if (skip.has(el.tagName)) continue; \
-             const r = el.getBoundingClientRect(); \
-             if (r && isFinite(r.bottom) && r.height > 0 && r.bottom > maxB) maxB = r.bottom; \
-             try { \
-               const cs = getComputedStyle(el); \
-               if (!cs || cs.display === 'none') continue; \
-               const bb = String(cs.breakBefore || cs.pageBreakBefore || '').trim().toLowerCase(); \
-               const ba = String(cs.breakAfter || cs.pageBreakAfter || '').trim().toLowerCase(); \
-               if (forced.has(bb) && isFinite(r.top) && r.top > 0.5) brk.push(r.top); \
-               if (forced.has(ba) && isFinite(r.bottom) && r.bottom > 0.5) brk.push(r.bottom); \
-             } catch (_) {} \
-           } \
-         } \
-         const d = document.documentElement; \
-         return { b: out, f: brk, mb: maxB, sh: d.scrollHeight, ih: window.innerHeight }; })()",
-        PAGE_EVAL_TIMEOUT,
-    );
+    let probe = diting::diting_layout::without_classic_scrollbars(|| {
+        page.evaluate_with_timeout(
+            "(() => { const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','LINK','META']); \
+             const forced = new Set(['always','page','left','right','recto','verso']); \
+             const kids = (document.body && document.body.children) || []; \
+             const out = []; \
+             for (const e of kids) { if (skip.has(e.tagName)) continue; out.push(e.getBoundingClientRect().bottom); } \
+             const brk = []; let maxB = 0; \
+             if (document.body && typeof document.body.querySelectorAll === 'function') { \
+               const all = document.body.querySelectorAll('*'); \
+               const lim = Math.min(all.length, 4096); \
+               for (let i = 0; i < lim; i++) { \
+                 const el = all[i]; if (skip.has(el.tagName)) continue; \
+                 const r = el.getBoundingClientRect(); \
+                 if (r && isFinite(r.bottom) && r.height > 0 && r.bottom > maxB) maxB = r.bottom; \
+                 try { \
+                   const cs = getComputedStyle(el); \
+                   if (!cs || cs.display === 'none') continue; \
+                   const bb = String(cs.breakBefore || cs.pageBreakBefore || '').trim().toLowerCase(); \
+                   const ba = String(cs.breakAfter || cs.pageBreakAfter || '').trim().toLowerCase(); \
+                   if (forced.has(bb) && isFinite(r.top) && r.top > 0.5) brk.push(r.top); \
+                   if (forced.has(ba) && isFinite(r.bottom) && r.bottom > 0.5) brk.push(r.bottom); \
+                 } catch (_) {} \
+               } \
+             } \
+             const d = document.documentElement; \
+             return { b: out, f: brk, mb: maxB, sh: d.scrollHeight, ih: window.innerHeight }; })()",
+            PAGE_EVAL_TIMEOUT,
+        )
+    });
     let obj = probe.as_object();
     let mut bottoms: Vec<f32> = obj
         .and_then(|o| o.get("b"))
@@ -304,7 +306,9 @@ fn print_bands(
         })
         .unwrap_or((0.0, 0.0));
     let block_h = bottoms.last().copied().unwrap_or(0.0).max(max_box_bottom);
-    let ink_h = page.text_ink_extent().map(|(_, h)| h).unwrap_or(0.0);
+    let ink_h = diting::diting_layout::without_classic_scrollbars(|| page.text_ink_extent())
+        .map(|(_, h)| h)
+        .unwrap_or(0.0);
     let content_h = if browser_mode {
         let visual_h = block_h.max(ink_h);
         if visual_h > 0.0 {
@@ -500,16 +504,42 @@ fn slide_bands(page: &mut Page, selector: &str, max_pages: usize) -> Result<Vec<
     Ok(bands)
 }
 
+/// Drop `PdfOp::Line` runs that sit strictly outside `[0, band_h]` in band-local
+/// coordinates (e.g., a previous page's descender touching `band.y` so its
+/// baseline falls at `glyph.y <= 0.0`), while preserving oversized single-line
+/// glyphs taller than `band_h` (`#218`) that legitimately span multiple pages.
+fn filter_band_text_ops(
+    ops: Vec<diting::diting_layout::paint::PdfOp>,
+    band_h: f32,
+) -> Vec<diting::diting_layout::paint::PdfOp> {
+    use diting::diting_layout::paint::PdfOp;
+    ops.into_iter()
+        .filter(|op| match op {
+            PdfOp::Line(l) => {
+                if l.glyphs.is_empty() {
+                    return false;
+                }
+                let all_above = l.glyphs.iter().all(|g| g.y <= 0.0);
+                let all_below = l.font_size <= band_h
+                    && l.glyphs.iter().all(|g| g.y - l.font_size * 0.85 >= band_h);
+                !(all_above || all_below)
+            }
+            _ => true,
+        })
+        .collect()
+}
+
 /// One band paint, the shared primitive. Cut semantics (#60): `(x, y)` is
 /// the page's document-space origin, not a scroll offset — the root-overflow
-/// extent collapse must not eat it.
+/// extent collapse must not eat it. Print/authoring cuts paint without classic
+/// viewport scrollbars so multi-page documents do not lose 15px on the right.
 fn paint(
     page: &Page,
     x: f32,
     y: f32,
     viewport: (f32, f32),
 ) -> Option<(diting::diting_js::ops::BandFrame, Vec<String>)> {
-    page.viewport_band_cut(x, y, viewport)
+    diting::diting_layout::without_classic_scrollbars(|| page.viewport_band_cut(x, y, viewport))
 }
 
 /// One band paint with the vector text layer collected (the PDF path): the
@@ -521,7 +551,9 @@ fn paint_with_text(
     y: f32,
     viewport: (f32, f32),
 ) -> Option<(diting::diting_js::ops::BandFrame, Vec<String>)> {
-    page.viewport_band_cut_with_text(x, y, viewport)
+    diting::diting_layout::without_classic_scrollbars(|| {
+        page.viewport_band_cut_with_text(x, y, viewport)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -598,15 +630,48 @@ pub fn rle_rgb_of(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
-/// Pure-Rust zero-GID-remapping TrueType subsetter for PDF `FontFile2`: keeps
-/// `.notdef` (GID 0), every GID referenced by `used_gids`, and any composite
-/// glyph components recursively, replacing unused glyphs in `0..=max_gid` with
-/// 0-byte `glyf` slices while preserving original GIDs so `Tj`, `/W`,
-/// `/ToUnicode`, and `/CIDToGIDMap /Identity` need zero remapping.
-fn subset_ttf_preserve_gids<'a>(
+/// Like [`rle_rgb_of`], but collapses any uniform solid-color RGBA frame into
+/// a 5-byte 1×1 PDF `RunLengthDecode` stream (`[2, r, g, b, 128]`) that
+/// [`pdf_of_pages_with_layout`] pairs with `/Width 1 /Height 1` while scaling
+/// to the full page box. Eliminates ~90 KB white-band bloat on text-only PDFs.
+pub fn rle_rgb_or_solid_of(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(expect) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Err("frame dimensions overflow".to_string());
+    };
+    if rgba.len() != expect {
+        return Err("frame buffer size mismatch".to_string());
+    }
+    if expect >= 4 {
+        let (r0, g0, b0) = (rgba[0], rgba[1], rgba[2]);
+        if rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&[r, g, b, _]| r == r0 && g == g0 && b == b0)
+        {
+            return Ok(vec![2, r0, g0, b0, 128]);
+        }
+    }
+    rle_rgb_of(width, height, rgba)
+}
+
+/// Pure-Rust TrueType subsetter for PDF `FontFile2`: keeps `.notdef` (GID 0),
+/// every GID in `used_gids`, and composite glyph components recursively. When
+/// `remap_dense` is true, kept GIDs are packed densely into `0..keep.len()`
+/// (updating composite component references and emitting a 32-byte `post` v3.0
+/// table) so sparse high GIDs (e.g. digits at GID 8050+) do not inflate
+/// `loca`/`hmtx` by 64 KB+.
+fn subset_ttf_inner<'a>(
     bytes: &'a [u8],
     used_gids: &std::collections::BTreeSet<u16>,
-) -> std::borrow::Cow<'a, [u8]> {
+    remap_dense: bool,
+) -> (
+    std::borrow::Cow<'a, [u8]>,
+    Option<std::collections::BTreeMap<u16, u16>>,
+) {
     use std::borrow::Cow;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -619,24 +684,24 @@ fn subset_ttf_preserve_gids<'a>(
         Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
     };
     if bytes.len() < 12 || rb_u32(bytes, 0) != Some(0x0001_0000) {
-        return Cow::Borrowed(bytes);
+        return (Cow::Borrowed(bytes), None);
     }
     let Some(num_tables) = rb_u16(bytes, 4).map(usize::from) else {
-        return Cow::Borrowed(bytes);
+        return (Cow::Borrowed(bytes), None);
     };
     if bytes.len() < 12 + num_tables * 16 {
-        return Cow::Borrowed(bytes);
+        return (Cow::Borrowed(bytes), None);
     }
     let mut tables: BTreeMap<[u8; 4], &[u8]> = BTreeMap::new();
     for i in 0..num_tables {
         let rec = 12 + i * 16;
         let tag: [u8; 4] = bytes[rec..rec + 4].try_into().unwrap_or([0; 4]);
         let (Some(off), Some(len)) = (rb_u32(bytes, rec + 8), rb_u32(bytes, rec + 12)) else {
-            return Cow::Borrowed(bytes);
+            return (Cow::Borrowed(bytes), None);
         };
         let (off, len) = (off as usize, len as usize);
         let Some(slice) = bytes.get(off..off.saturating_add(len)) else {
-            return Cow::Borrowed(bytes);
+            return (Cow::Borrowed(bytes), None);
         };
         tables.insert(tag, slice);
     }
@@ -656,28 +721,28 @@ fn subset_ttf_preserve_gids<'a>(
         tables.get(b"glyf"),
     )
     else {
-        return Cow::Borrowed(bytes);
+        return (Cow::Borrowed(bytes), None);
     };
     if orig_head.len() < 54 || orig_maxp.len() < 6 || orig_hhea.len() < 36 {
-        return Cow::Borrowed(bytes);
+        return (Cow::Borrowed(bytes), None);
     }
     let Some(loc_fmt) = rb_u16(orig_head, 50) else {
-        return Cow::Borrowed(bytes);
+        return (Cow::Borrowed(bytes), None);
     };
     let Some(orig_ng) = rb_u16(orig_maxp, 4).map(usize::from) else {
-        return Cow::Borrowed(bytes);
+        return (Cow::Borrowed(bytes), None);
     };
     let Some(orig_nhm) = rb_u16(orig_hhea, 34).map(usize::from) else {
-        return Cow::Borrowed(bytes);
+        return (Cow::Borrowed(bytes), None);
     };
     if orig_ng == 0 || orig_nhm == 0 || orig_nhm > orig_ng {
-        return Cow::Borrowed(bytes);
+        return (Cow::Borrowed(bytes), None);
     }
     let mut offsets: Vec<usize> = Vec::with_capacity(orig_ng + 1);
     match loc_fmt {
         0 => {
             if orig_loca.len() < (orig_ng + 1) * 2 {
-                return Cow::Borrowed(bytes);
+                return (Cow::Borrowed(bytes), None);
             }
             for i in 0..=orig_ng {
                 offsets.push(usize::from(rb_u16(orig_loca, i * 2).unwrap_or(0)) * 2);
@@ -685,13 +750,13 @@ fn subset_ttf_preserve_gids<'a>(
         }
         1 => {
             if orig_loca.len() < (orig_ng + 1) * 4 {
-                return Cow::Borrowed(bytes);
+                return (Cow::Borrowed(bytes), None);
             }
             for i in 0..=orig_ng {
                 offsets.push(rb_u32(orig_loca, i * 4).unwrap_or(0) as usize);
             }
         }
-        _ => return Cow::Borrowed(bytes),
+        _ => return (Cow::Borrowed(bytes), None),
     }
 
     // Expand composite glyph components transitively starting from {0} U used_gids.
@@ -738,20 +803,73 @@ fn subset_ttf_preserve_gids<'a>(
         }
     }
 
-    let new_ng = (keep.iter().next_back().copied().unwrap_or(0) as usize + 1)
-        .min(orig_ng)
-        .max(1);
+    let dense_map: Option<BTreeMap<u16, u16>> = if remap_dense {
+        Some(
+            keep.iter()
+                .enumerate()
+                .map(|(idx, &old)| (old, idx as u16))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let kept_list: Vec<u16> = keep.iter().copied().collect();
+    let new_ng = if dense_map.is_some() {
+        kept_list.len().max(1)
+    } else {
+        (keep.iter().next_back().copied().unwrap_or(0) as usize + 1)
+            .min(orig_ng)
+            .max(1)
+    };
     let mut new_glyf: Vec<u8> = Vec::new();
     let mut new_loca: Vec<u8> = Vec::with_capacity((new_ng + 1) * 4);
-    for g in 0..new_ng {
-        new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
-        if keep.contains(&(g as u16)) {
-            let (start, end) = (offsets[g], offsets[g + 1]);
-            if start < end && end <= orig_glyf.len() {
-                new_glyf.extend_from_slice(&orig_glyf[start..end]);
-                while !new_glyf.len().is_multiple_of(4) {
-                    new_glyf.push(0);
+    let append_glyph = |old_gid: usize, dst: &mut Vec<u8>, map: Option<&BTreeMap<u16, u16>>| {
+        let (start, end) = (offsets[old_gid], offsets[old_gid + 1]);
+        if start < end && end <= orig_glyf.len() {
+            let base = dst.len();
+            dst.extend_from_slice(&orig_glyf[start..end]);
+            if let Some(m) = map
+                && end - start >= 10
+                && i16::from_be_bytes([dst[base], dst[base + 1]]) < 0
+            {
+                let mut pos = base + 10;
+                let end_dst = base + (end - start);
+                while pos + 4 <= end_dst {
+                    let flags = u16::from_be_bytes([dst[pos], dst[pos + 1]]);
+                    let comp = u16::from_be_bytes([dst[pos + 2], dst[pos + 3]]);
+                    let mapped = m.get(&comp).copied().unwrap_or(0);
+                    dst[pos + 2..pos + 4].copy_from_slice(&mapped.to_be_bytes());
+                    pos += 4;
+                    pos += if flags & 0x0001 != 0 { 4 } else { 2 };
+                    pos += if flags & 0x0008 != 0 {
+                        2
+                    } else if flags & 0x0040 != 0 {
+                        4
+                    } else if flags & 0x0080 != 0 {
+                        8
+                    } else {
+                        0
+                    };
+                    if flags & 0x0020 == 0 {
+                        break;
+                    }
                 }
+            }
+            while !dst.len().is_multiple_of(4) {
+                dst.push(0);
+            }
+        }
+    };
+    if dense_map.is_some() {
+        for &old_gid in &kept_list {
+            new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+            append_glyph(old_gid as usize, &mut new_glyf, dense_map.as_ref());
+        }
+    } else {
+        for g in 0..new_ng {
+            new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+            if keep.contains(&(g as u16)) {
+                append_glyph(g, &mut new_glyf, None);
             }
         }
     }
@@ -774,18 +892,27 @@ fn subset_ttf_preserve_gids<'a>(
     let last_adv = orig_hmtx
         .get((orig_nhm - 1) * 4..(orig_nhm - 1) * 4 + 2)
         .unwrap_or(&[0, 0]);
-    for g in 0..new_ng {
-        if g < orig_nhm {
-            if let Some(ent) = orig_hmtx.get(g * 4..g * 4 + 4) {
-                new_hmtx.extend_from_slice(ent);
+    let push_hmtx = |old_g: usize, dst: &mut Vec<u8>| {
+        if old_g < orig_nhm {
+            if let Some(ent) = orig_hmtx.get(old_g * 4..old_g * 4 + 4) {
+                dst.extend_from_slice(ent);
             } else {
-                new_hmtx.extend_from_slice(&[0, 0, 0, 0]);
+                dst.extend_from_slice(&[0, 0, 0, 0]);
             }
         } else {
-            let lsb_off = orig_nhm * 4 + (g - orig_nhm) * 2;
+            let lsb_off = orig_nhm * 4 + (old_g - orig_nhm) * 2;
             let lsb = orig_hmtx.get(lsb_off..lsb_off + 2).unwrap_or(&[0, 0]);
-            new_hmtx.extend_from_slice(last_adv);
-            new_hmtx.extend_from_slice(lsb);
+            dst.extend_from_slice(last_adv);
+            dst.extend_from_slice(lsb);
+        }
+    };
+    if dense_map.is_some() {
+        for &old_gid in &kept_list {
+            push_hmtx(old_gid as usize, &mut new_hmtx);
+        }
+    } else {
+        for g in 0..new_ng {
+            push_hmtx(g, &mut new_hmtx);
         }
     }
 
@@ -805,7 +932,18 @@ fn subset_ttf_preserve_gids<'a>(
     out_tables.insert(*b"loca", new_loca);
     out_tables.insert(*b"maxp", new_maxp);
     for tag in [b"OS/2", b"cvt ", b"fpgm", b"name", b"post", b"prep"] {
-        if let Some(&data) = tables.get(tag) {
+        if tag == b"post" && dense_map.is_some() {
+            // Emit compact 32-byte post format 3.0 so glyphNameIndex never
+            // mismatches the compacted `maxp.numGlyphs`.
+            let mut post3 = vec![0u8; 32];
+            post3[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+            if let Some(&orig_post) = tables.get(b"post")
+                && orig_post.len() >= 32
+            {
+                post3[4..32].copy_from_slice(&orig_post[4..32]);
+            }
+            out_tables.insert(*tag, post3);
+        } else if let Some(&data) = tables.get(tag) {
             out_tables.insert(*tag, data.to_vec());
         }
     }
@@ -865,7 +1003,15 @@ fn subset_ttf_preserve_gids<'a>(
         let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
         out[ho + 8..ho + 12].copy_from_slice(&adj.to_be_bytes());
     }
-    Cow::Owned(out)
+    (Cow::Owned(out), dense_map)
+}
+
+#[cfg(test)]
+fn subset_ttf_preserve_gids<'a>(
+    bytes: &'a [u8],
+    used_gids: &std::collections::BTreeSet<u16>,
+) -> std::borrow::Cow<'a, [u8]> {
+    subset_ttf_inner(bytes, used_gids, false).0
 }
 
 /// Encode an RGBA frame as PNG (the standalone-pages path).
@@ -969,6 +1115,28 @@ pub fn pdf_of_pages_with_layout(
         }
     }
 
+    // Pre-subset every used face before emitting pages so sparse high GIDs
+    // (> 2048, e.g. digits at GID 8050+) can be densely remapped consistently
+    // across `Tj`, `/W`, `/ToUnicode`, and `FontFile2`.
+    type FaceSubset<'a> = (std::borrow::Cow<'a, [u8]>, Option<BTreeMap<u16, u16>>);
+    let mut face_subsets: BTreeMap<PdfFace, FaceSubset<'_>> = BTreeMap::new();
+    for f in &used_faces {
+        let used_gids: std::collections::BTreeSet<u16> = widths[f].keys().copied().collect();
+        let max_gid = used_gids.iter().next_back().copied().unwrap_or(0);
+        let dense = max_gid > 2048;
+        face_subsets.insert(
+            *f,
+            subset_ttf_inner(fonts.pdf_face_bytes(*f), &used_gids, dense),
+        );
+    }
+    let remap_gid = |f: &PdfFace, gid: u16| -> u16 {
+        face_subsets
+            .get(f)
+            .and_then(|(_, m)| m.as_ref())
+            .and_then(|m| m.get(&gid).copied())
+            .unwrap_or(gid)
+    };
+
     let base_font = |f: &PdfFace| -> &'static str {
         match f {
             PdfFace::Regular => "DitingCJK-Regular",
@@ -985,8 +1153,9 @@ pub fn pdf_of_pages_with_layout(
     };
     let w_array = |f: &PdfFace| -> String {
         let mut s = String::from("[");
-        for (gid, w) in &widths[f] {
-            s.push_str(&format!(" {gid} [{w:.0}]"));
+        for (&gid, &w) in &widths[f] {
+            let out_gid = remap_gid(f, gid);
+            s.push_str(&format!(" {out_gid} [{w:.0}]"));
         }
         s.push_str(" ]");
         s
@@ -998,9 +1167,13 @@ pub fn pdf_of_pages_with_layout(
              /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
              1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
         );
-        let entries: Vec<(&u16, &String)> = to_unicode
+        let entries: Vec<(u16, &String)> = to_unicode
             .get(f)
-            .map(|m| m.iter().collect())
+            .map(|m| {
+                m.iter()
+                    .map(|(&gid, text)| (remap_gid(f, gid), text))
+                    .collect()
+            })
             .unwrap_or_default();
         for chunk in entries.chunks(100) {
             s.push_str(&format!("{} beginbfchar\n", chunk.len()));
@@ -1155,7 +1328,7 @@ pub fn pdf_of_pages_with_layout(
                             "1 0 0 1 {:.2} {:.2} Tm <{:04X}> Tj\n",
                             offset_x + glyph.x as f64 * px_to_pt,
                             band_top_pt - glyph.y as f64 * px_to_pt,
-                            glyph.gid,
+                            remap_gid(&glyph.face, glyph.gid),
                         ));
                     }
                     content.push_str("ET\n");
@@ -1203,10 +1376,15 @@ pub fn pdf_of_pages_with_layout(
         } else {
             "/RunLengthDecode"
         };
+        let (img_w, img_h) = if jpeg.len() == 5 && jpeg[0] == 2 && jpeg[4] == 128 {
+            (1, 1)
+        } else {
+            (w, h)
+        };
         out.extend_from_slice(
             format!(
                 "{img_num} 0 obj\n<< /Type /XObject /Subtype /Image \
-                 /Width {w} /Height {h} /ColorSpace /DeviceRGB \
+                 /Width {img_w} /Height {img_h} /ColorSpace /DeviceRGB \
                  /BitsPerComponent 8 /Filter {img_filter} /Length {} >>\nstream\n",
                 jpeg.len()
             )
@@ -1232,8 +1410,7 @@ pub fn pdf_of_pages_with_layout(
         let (cid, desc, file, cmap) = (fid + 1, fid + 2, fid + 3, fid + 4);
         let name = base_font(f);
         let (asc, dsc, upem) = metrics[f];
-        let used_gids: std::collections::BTreeSet<u16> = widths[f].keys().copied().collect();
-        let bytes = subset_ttf_preserve_gids(fonts.pdf_face_bytes(*f), &used_gids);
+        let bytes = &face_subsets[f].0;
 
         offsets.push(out.len());
         out.extend_from_slice(
@@ -1277,7 +1454,7 @@ pub fn pdf_of_pages_with_layout(
             )
             .as_bytes(),
         );
-        out.extend_from_slice(&bytes);
+        out.extend_from_slice(bytes);
         out.extend_from_slice(b"\nendstream\nendobj\n");
 
         let tounicode = to_unicode_stream(f);
@@ -2327,5 +2504,107 @@ div { page-break-after: always; }
             &[0, 0, 0],
             "root black background must paint black pixels"
         );
+    }
+
+    #[test]
+    fn wave3b_dense_ttf_subset_and_solid_rle_stay_compact() {
+        use diting::diting_layout::paint::{PdfLine, PdfOp};
+        use diting::diting_layout::text::{PdfFace, PdfGlyph};
+        use std::collections::BTreeSet;
+
+        let fonts = diting::diting_fonts::font_book();
+        let orig = fonts.pdf_face_bytes(PdfFace::Regular);
+        // Simulate high GIDs (e.g. digits at GID 8044..8053 in DitingCJK-Regular).
+        let used: BTreeSet<u16> = [3, 8044, 8045, 8050].into_iter().collect();
+        let (sub, map) = subset_ttf_inner(orig, &used, true);
+        let map = map.expect("dense subset returns gid map");
+        assert!(
+            sub.len() < 8 * 1024,
+            "dense TTF subset ({} B) must not carry 64 KB loca/hmtx padding",
+            sub.len()
+        );
+        assert_eq!(*map.get(&0).unwrap(), 0, ".notdef stays GID 0");
+        assert!(map.values().all(|&g| g < 32), "dense GIDs stay small");
+        let mut sum = 0u32;
+        for chunk in sub.chunks(4) {
+            let mut w = [0u8; 4];
+            w[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(w));
+        }
+        assert_eq!(sum, 0xB1B0_AFBA, "dense TTF checksum must validate");
+
+        // Uniform solid-white page raster collapses to 5 bytes and emits /Width 1 /Height 1.
+        let white = vec![255u8; 1200 * 1600 * 4];
+        let enc = rle_rgb_or_solid_of(1200, 1600, &white).expect("solid rle");
+        assert_eq!(enc, vec![2, 255, 255, 255, 128]);
+        let ops = [PdfOp::Line(PdfLine {
+            font_size: 16.0,
+            color: [0, 0, 0, 255],
+            glyphs: vec![PdfGlyph {
+                x: 10.0,
+                y: 20.0,
+                gid: 8044,
+                advance: 8.0,
+                face: PdfFace::Regular,
+                unicode: "1".to_string(),
+            }],
+            strokes: Vec::new(),
+        })];
+        let pdf = pdf_of_pages(&[(1200, 1600, &enc, &ops)]);
+        assert!(
+            pdf.len() < 12 * 1024,
+            "1200x1600 text-only PDF ({} B) must stay compact",
+            pdf.len()
+        );
+        let font_bin = pdf
+            .windows(b"/Length1 ".len())
+            .position(|w| w == b"/Length1 ")
+            .unwrap_or(pdf.len());
+        let head = String::from_utf8_lossy(&pdf[..font_bin]);
+        assert!(head.contains("/Width 1 /Height 1"), "solid image is 1x1");
+        assert!(
+            head.contains("q 900.00 0 0 1200.00 0 0 cm /Im0 Do Q"),
+            "1x1 solid image scales to full page box"
+        );
+        assert!(
+            head.contains("<0001> Tj"),
+            "high GID 8044 remapped densely to 0001: {head}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave3b_page_breaks_do_not_bleed_previous_line_text() {
+        use diting::diting_layout::paint::PdfOp;
+
+        let html = r#"<!doctype html><html><head><style>
+div { page-break-after: always; }
+</style></head><body>
+<div>Page 1</div><div>Page 2</div><div>Page 3</div>
+</body></html>"#;
+        let mut page = navigated(html, "no-bleed.html").await;
+        let opts = PagePumpOptions {
+            mode: PageMode::BrowserPrint,
+            page_size: (740.0, 980.0),
+            max_pages: 10,
+            collect_text: true,
+        };
+        let set = render_page_set(&mut page, &opts).await.expect("render");
+        assert_eq!(set.pages.len(), 3);
+        let page_texts: Vec<String> = set
+            .text_ops
+            .iter()
+            .map(|ops| {
+                let mut s = String::new();
+                for op in ops {
+                    if let PdfOp::Line(l) = op {
+                        for g in &l.glyphs {
+                            s.push_str(&g.unicode);
+                        }
+                    }
+                }
+                s
+            })
+            .collect();
+        assert_eq!(page_texts, vec!["Page 1", "Page 2", "Page 3"]);
     }
 }

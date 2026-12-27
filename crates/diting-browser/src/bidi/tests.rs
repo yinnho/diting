@@ -2514,3 +2514,251 @@ async fn bidi_wave3_traverse_history_child_frames_and_fragments() {
     fserver.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn bidi_wave3b_cache_behavior_file_cancel_doc_open_and_iframe_network() {
+    diting::diting_net::client::set_allow_private_network(true);
+    let fixture_app = Router::new()
+        .route(
+            "/host",
+            get(|| async { Html("<!doctype html><body><iframe src='/child'></iframe></body>") }),
+        )
+        .route(
+            "/child",
+            get(|| async { Html("<!doctype html><body>Child</body>") }),
+        )
+        .route(
+            "/cached",
+            get(|| async {
+                (
+                    [
+                        ("content-type", "text/plain"),
+                        ("cache-control", "max-age=3600"),
+                    ],
+                    "cached-body",
+                )
+            }),
+        );
+    let flistener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let faddr = flistener.local_addr().unwrap();
+    let fserver = tokio::spawn(async move {
+        let _ = axum::serve(flistener, fixture_app).await;
+    });
+    let base = format!("http://{faddr}");
+
+    let (_app, addr, server) = spawn_bidi_server().await;
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    client
+        .call_ok(
+            "session.new",
+            json!({"capabilities": {"alwaysMatch": {"unhandledPromptBehavior": {"file": "dismiss"}}}}),
+        )
+        .await;
+    let tree = client.call_ok("browsingContext.getTree", json!({})).await;
+    let cid = tree["contexts"][0]["context"].as_str().unwrap().to_string();
+
+    // 1. unhandledPromptBehavior.file = dismiss -> trusted cancel event on detached <input type=file>.
+    let cancel_res = client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "new Promise(r => { const p = document.createElement('input'); p.type = 'file'; p.addEventListener('cancel', e => r(e.isTrusted)); p.click(); })",
+                "target": {"context": cid},
+                "awaitPromise": true,
+                "userActivation": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        cancel_res["result"],
+        json!({"type": "boolean", "value": true}),
+        "auto-dismissed file dialog must fire trusted cancel event"
+    );
+
+    // 2. Subscribe to load, domContentLoaded, and network events.
+    client
+        .call_ok(
+            "session.subscribe",
+            json!({"events": [
+                "browsingContext.domContentLoaded",
+                "browsingContext.load",
+                "network.responseStarted",
+                "network.responseCompleted"
+            ]}),
+        )
+        .await;
+
+    // 3. Navigate to /host with child iframe: iframe load precedes parent load,
+    // and iframe network event carries child frame context.
+    let nav_mark = client.events.len();
+    let nav_res = client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/host"), "wait": "complete"}),
+        )
+        .await;
+    let top_nav_id = nav_res["navigation"].as_str().unwrap().to_string();
+    let ft = client
+        .call_ok("browsingContext.getTree", json!({"root": cid}))
+        .await;
+    let fid = ft["contexts"][0]["children"][0]["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let loads: Vec<&str> = client.events[nav_mark..]
+        .iter()
+        .filter(|e| e["method"] == "browsingContext.load")
+        .filter_map(|e| e["params"]["context"].as_str())
+        .collect();
+    assert_eq!(
+        loads,
+        vec![fid.as_str(), cid.as_str()],
+        "child iframe load must arrive before parent load"
+    );
+    let child_net = client.events[nav_mark..].iter().find(|e| {
+        e["method"] == "network.responseCompleted"
+            && e["params"]["request"]["url"] == format!("{base}/child")
+    });
+    assert_eq!(
+        child_net.and_then(|e| e["params"]["context"].as_str()),
+        Some(fid.as_str()),
+        "iframe network event must be attributed to child frame context"
+    );
+
+    // 4. document.open() / write() / close() emits [domContentLoaded, load] with top_nav_id.
+    let reopen_mark = client.events.len();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "document.open(); document.write('<h1>Replaced</h1>'); document.close();",
+                "target": {"context": cid},
+                "awaitPromise": true
+            }),
+        )
+        .await;
+    let load_ev = client
+        .wait_event_since(reopen_mark, "document.open load", |e| {
+            e["method"] == "browsingContext.load" && e["params"]["context"] == cid
+        })
+        .await;
+    assert_eq!(load_ev["params"]["navigation"], json!(top_nav_id));
+    let dcl_ev = client.events[reopen_mark..]
+        .iter()
+        .find(|e| {
+            e["method"] == "browsingContext.domContentLoaded" && e["params"]["context"] == cid
+        })
+        .expect("document.open must emit domContentLoaded");
+    assert_eq!(dcl_ev["params"]["navigation"], json!(top_nav_id));
+
+    // 5. network.setCacheBehavior: default -> fromCache: true, bypass -> fromCache: false,
+    // and newly created tab inherits global bypass.
+    let cached_url = format!("{base}/cached?r=1");
+    let m1 = client.events.len();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": format!("fetch({cached_url:?}).then(r => r.text())"),
+                "target": {"context": cid},
+                "awaitPromise": true
+            }),
+        )
+        .await;
+    let r1 = client
+        .wait_event_since(m1, "first cached fetch", |e| {
+            e["method"] == "network.responseCompleted"
+                && e["params"]["request"]["url"] == cached_url
+        })
+        .await;
+    assert_eq!(r1["params"]["response"]["fromCache"], json!(false));
+
+    let m2 = client.events.len();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": format!("fetch({cached_url:?}).then(r => r.text())"),
+                "target": {"context": cid},
+                "awaitPromise": true
+            }),
+        )
+        .await;
+    let r2 = client
+        .wait_event_since(m2, "second cached fetch", |e| {
+            e["method"] == "network.responseCompleted"
+                && e["params"]["request"]["url"] == cached_url
+        })
+        .await;
+    assert_eq!(r2["params"]["response"]["fromCache"], json!(true));
+
+    client
+        .call_ok(
+            "network.setCacheBehavior",
+            json!({"cacheBehavior": "bypass"}),
+        )
+        .await;
+    let tab2 = client
+        .call_ok("browsingContext.create", json!({"type": "tab"}))
+        .await["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": tab2, "url": format!("{base}/child"), "wait": "complete"}),
+        )
+        .await;
+    let cached_url2 = format!("{base}/cached?r=2");
+    for _ in 0..2 {
+        let mb = client.events.len();
+        client
+            .call_ok(
+                "script.evaluate",
+                json!({
+                    "expression": format!("fetch({cached_url2:?}).then(r => r.text())"),
+                    "target": {"context": tab2},
+                    "awaitPromise": true
+                }),
+            )
+            .await;
+        let rb = client
+            .wait_event_since(mb, "bypassed fetch on new tab", |e| {
+                e["method"] == "network.responseCompleted"
+                    && e["params"]["request"]["url"] == cached_url2
+            })
+            .await;
+        assert_eq!(rb["params"]["response"]["fromCache"], json!(false));
+    }
+
+    // 6. data: URL navigation reports protocol="data" and title-cased Content-Type header.
+    let dm = client.events.len();
+    let data_url = "data:text/html,<div>hi</div>";
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": data_url, "wait": "complete"}),
+        )
+        .await;
+    let dr = client
+        .wait_event_since(dm, "data url responseStarted", |e| {
+            e["method"] == "network.responseStarted" && e["params"]["request"]["url"] == data_url
+        })
+        .await;
+    assert_eq!(dr["params"]["response"]["protocol"], json!("data"));
+    assert_eq!(dr["params"]["response"]["mimeType"], json!("text/html"));
+    assert!(
+        dr["params"]["response"]["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["name"] == "Content-Type" && h["value"]["value"] == "text/html"),
+        "data: URL response must include Content-Type header"
+    );
+
+    client.call_ok("session.end", json!({})).await;
+    client.close().await;
+    fserver.abort();
+    server.abort();
+}

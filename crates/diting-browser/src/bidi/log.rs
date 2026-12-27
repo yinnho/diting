@@ -73,7 +73,7 @@ fn build_console_args(method: &str, text: &str) -> Vec<Value> {
     vec![json!({ "type": "string", "value": text })]
 }
 
-fn patch_empty_window_contexts(val: &mut Value, context_id: &str, depth: usize) {
+pub(crate) fn patch_empty_window_contexts(val: &mut Value, context_id: &str, depth: usize) {
     if depth > 32 {
         return;
     }
@@ -682,30 +682,12 @@ pub(crate) async fn emit_script_console_calls(
         };
         for (level, text, url) in calls {
             if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
-                if let Ok(payload) = serde_json::from_str::<Value>(rest)
-                    && let Some(channel) = payload.get("channel").and_then(Value::as_str)
-                {
-                    let mut data = payload
-                        .get("value")
-                        .cloned()
-                        .unwrap_or_else(|| json!({ "type": "undefined" }));
-                    patch_empty_window_contexts(&mut data, &target.context_id, 0);
-                    hub::emit_event_locked(
-                        session,
-                        Some(&target.context_id),
-                        Some(&target.user_context),
-                        "script.message",
-                        json!({
-                            "channel": channel,
-                            "data": data,
-                            "source": {
-                                "realm": target.realm_id,
-                                "context": target.context_id,
-                                "userContext": target.user_context,
-                            }
-                        }),
-                    );
-                }
+                hub::emit_channel_message_locked(
+                    session,
+                    &target.context_id,
+                    Some(&target.realm_id),
+                    rest,
+                );
                 continue;
             }
             if let Some(rest) = text.strip_prefix(BIDI_EV_PREFIX) {

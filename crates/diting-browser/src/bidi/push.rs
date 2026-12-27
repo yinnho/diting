@@ -209,15 +209,35 @@ async fn handle_push_network_event(
             .user_contexts
             .get(&uc)
             .and_then(|rk| state.contexts_reg.jar(rk));
-        for (method, params) in super::network::project_network_event_with_ctx(
+        let (target_ctx, target_nav) =
+            if super::browsing_context_frames::is_iframe_network_row(&row)
+                && let Some((fid, fnav)) = super::browsing_context_frames::match_iframe_row_context(
+                    session, context_id, &row,
+                )
+            {
+                (fid, fnav)
+            } else {
+                (context_id.to_string(), None)
+            };
+        let mut projected = super::network::project_network_event_with_ctx(
             &row,
-            context_id,
+            &target_ctx,
             Some(&uc),
-            None,
+            target_nav.as_deref(),
             ts,
             jar.as_deref(),
-        ) {
-            emit_event_locked(session, Some(context_id), Some(&uc), method, params);
+        );
+        super::hub::apply_cache_mirror_to_events(
+            session,
+            context_id,
+            &uc,
+            &row,
+            false,
+            false,
+            &mut projected,
+        );
+        for (method, params) in projected {
+            emit_event_locked(session, Some(&target_ctx), Some(&uc), method, params);
         }
     }
     if let Some((frame_id, child_nav_id)) = child_dl_match {
@@ -321,14 +341,24 @@ async fn handle_push_navigated_event(
         .and_then(|rk| state.contexts_reg.jar(rk));
     if !nav.history {
         for row in &nav.rows {
-            for (method, params) in super::network::project_network_event_with_ctx(
+            let mut projected = super::network::project_network_event_with_ctx(
                 row,
                 context_id,
                 Some(&uc),
                 Some(&nav_id),
                 ts,
                 jar.as_deref(),
-            ) {
+            );
+            super::hub::apply_cache_mirror_to_events(
+                session,
+                context_id,
+                &uc,
+                row,
+                false,
+                false,
+                &mut projected,
+            );
+            for (method, params) in projected {
                 emit_event_locked(session, Some(context_id), Some(&uc), method, params);
             }
         }
@@ -341,6 +371,7 @@ async fn handle_push_navigated_event(
             slot.url = url.clone();
             slot.title = title;
             slot.realm_id = new_realm_id();
+            slot.meta.last_nav_id = nav_id.clone();
             (old, sbs, realm_info_json(slot, None))
         };
         for sb_r in old_sbs {
@@ -602,6 +633,7 @@ pub(crate) async fn spawn_context_push(
                 }
                 other => {
                     let mut pending_action = None;
+                    let mut pending_file_cancel: Option<String> = None;
                     {
                         let mut guard = hub.lock().await;
                         let Some(session) = guard.sessions.get_mut(&sid) else {
@@ -617,30 +649,12 @@ pub(crate) async fn spawn_context_push(
                                     (slot.realm_id.clone(), slot.user_context.clone())
                                 };
                                 if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
-                                    if let Ok(payload) = serde_json::from_str::<Value>(rest)
-                                        && let Some(channel) =
-                                            payload.get("channel").and_then(Value::as_str)
-                                    {
-                                        let data = payload
-                                            .get("value")
-                                            .cloned()
-                                            .unwrap_or_else(|| json!({ "type": "undefined" }));
-                                        emit_event_locked(
-                                            session,
-                                            Some(&context_id),
-                                            Some(&uc),
-                                            "script.message",
-                                            json!({
-                                                "channel": channel,
-                                                "data": data,
-                                                "source": {
-                                                    "realm": realm_id,
-                                                    "context": context_id,
-                                                    "userContext": uc,
-                                                }
-                                            }),
-                                        );
-                                    }
+                                    super::hub::emit_channel_message_locked(
+                                        session,
+                                        &context_id,
+                                        None,
+                                        rest,
+                                    );
                                     continue;
                                 }
                                 if let Some(rest) = text.strip_prefix(BIDI_EV_PREFIX) {
@@ -677,11 +691,27 @@ pub(crate) async fn spawn_context_push(
                                     } else {
                                         std::borrow::Cow::Borrowed(rest)
                                     };
+                                    pending_file_cancel =
+                                        super::lifecycle::file_dialog_cancel_target(
+                                            session,
+                                            &uc,
+                                            &effective_rest,
+                                        );
                                     pending_action = super::log::handle_bidi_internal_ev_locked(
                                         session,
                                         &context_id,
                                         &uc,
                                         &effective_rest,
+                                        ts,
+                                    );
+                                } else if let Some(rest) =
+                                    text.strip_prefix(super::lifecycle::BIDI_DOC_OPEN_PREFIX)
+                                {
+                                    super::lifecycle::handle_doc_open_event_locked(
+                                        session,
+                                        &context_id,
+                                        &uc,
+                                        rest,
                                         ts,
                                     );
                                 } else if let Some(rest) = text.strip_prefix(
@@ -715,33 +745,7 @@ pub(crate) async fn spawn_context_push(
                                     );
                                 }
                             }
-                            SessionEvent::WriteNav => {
-                                let (url, uc) = {
-                                    let slot = &session.contexts[&context_id];
-                                    (slot.url.clone(), slot.user_context.clone())
-                                };
-                                let payload = json!({
-                                    "context": context_id,
-                                    "navigation": Value::Null,
-                                    "timestamp": ts,
-                                    "url": url,
-                                    "userContext": uc,
-                                });
-                                emit_event_locked(
-                                    session,
-                                    Some(&context_id),
-                                    Some(&uc),
-                                    "browsingContext.domContentLoaded",
-                                    payload.clone(),
-                                );
-                                emit_event_locked(
-                                    session,
-                                    Some(&context_id),
-                                    Some(&uc),
-                                    "browsingContext.load",
-                                    payload,
-                                );
-                            }
+                            SessionEvent::WriteNav => {}
                             SessionEvent::ParserTailSettled {
                                 title,
                                 has_inflight_iframes,
@@ -797,7 +801,8 @@ pub(crate) async fn spawn_context_push(
                                     let slot =
                                         session.contexts.get_mut(&context_id).expect("checked");
                                     slot.meta.pending_parser_media = false;
-                                    let ready = !slot.meta.pending_inflight_iframes;
+                                    let ready = slot.meta.pending_deferred_load
+                                        && !slot.meta.pending_inflight_iframes;
                                     let nav_id = if ready {
                                         slot.meta.pending_deferred_load = false;
                                         slot.meta.pending_deferred_nav_id.take()
@@ -829,20 +834,7 @@ pub(crate) async fn spawn_context_push(
                                     barrier.notify_waiters();
                                 }
                             }
-                            SessionEvent::FileChooserOpened { mode, .. } => {
-                                let uc = session.contexts[&context_id].user_context.clone();
-                                emit_event_locked(
-                                    session,
-                                    Some(&context_id),
-                                    Some(&uc),
-                                    "input.fileDialogOpened",
-                                    json!({
-                                        "context": context_id,
-                                        "multiple": mode == "selectMultiple",
-                                        "userContext": uc,
-                                    }),
-                                );
-                            }
+                            SessionEvent::FileChooserOpened { .. } => {}
                             SessionEvent::Navigated(nav) => {
                                 if let Some((url, title)) = nav.landed
                                     && let Some(slot) = session.contexts.get_mut(&context_id)
@@ -858,6 +850,12 @@ pub(crate) async fn spawn_context_push(
                             | SessionEvent::Download(_)
                             | SessionEvent::SameDocument { .. } => {}
                         }
+                    }
+                    if let Some(el_sid) = pending_file_cancel {
+                        super::lifecycle::spawn_trusted_file_cancel(
+                            engine_session_owned.clone(),
+                            el_sid,
+                        );
                     }
                     if let Some(act) = pending_action {
                         super::popup::run_async_actions(&hub, &sid, vec![act]).await;

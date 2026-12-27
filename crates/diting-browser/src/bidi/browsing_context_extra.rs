@@ -622,6 +622,9 @@ pub(super) async fn drive_child_nav(
                     rinfo,
                 );
             }
+            s.extras
+                .child_frame_last_nav
+                .insert(fid.to_string(), nav_id.clone());
             let ev = json!({
                 "context": fid, "navigation": nav_id, "timestamp": ts,
                 "url": landed_url, "userContext": ctx.user_context,

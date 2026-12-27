@@ -192,6 +192,12 @@ pub(crate) struct BidiSessionExtras {
     /// Weak back-reference to Classic `WdHub` for upgraded (`webSocketUrl: true`)
     /// sessions so BiDi-created/closed tabs sync into Classic `window/handles`.
     pub classic_wd: Option<crate::webdriver::WdHubWeak>,
+    /// Per-userContext RFC 7234 cacheability mirror (`url -> expires_at`) used to
+    /// project accurate `fromCache` flags on BiDi network response events.
+    pub http_cache_mirror: HashMap<String, HashMap<String, std::time::Instant>>,
+    /// Most recent committed navigation UUID per child `<iframe>` context id
+    /// (used for `document.open()` / `document.close()` lifecycle events).
+    pub child_frame_last_nav: HashMap<String, String>,
 }
 
 /// One step in a top-level browsing context's joint session history (tracking
@@ -224,6 +230,10 @@ pub(crate) struct BidiContextMeta {
     pub joint_history: Vec<JointHistoryStep>,
     pub joint_history_idx: usize,
     pub initial_about_blank_frames: HashSet<String>,
+    /// Effective per-context HTTP cache bypass state (`network.setCacheBehavior`).
+    pub cache_bypass: bool,
+    /// Most recent committed navigation UUID for this top-level context.
+    pub last_nav_id: String,
 }
 
 /// One top-level BiDi browsing context mapped 1:1 to a Diting engine session
@@ -509,6 +519,93 @@ pub(crate) fn child_realm_info_json_hub(child: &BidiChildFrame, sandbox: Option<
     obj
 }
 
+/// Resolve the realm id for a BiDi channel message (creating and announcing a
+/// sandbox realm on first use when `sandbox` is present) and emit `script.message`.
+pub(crate) fn emit_channel_message_locked(
+    session: &mut BidiSession,
+    context_id: &str,
+    default_realm: Option<&str>,
+    rest: &str,
+) {
+    let Ok(payload) = serde_json::from_str::<Value>(rest) else {
+        return;
+    };
+    let Some(channel) = payload.get("channel").and_then(Value::as_str) else {
+        return;
+    };
+    let sb = payload
+        .get("sandbox")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let mut created_realm: Option<Value> = None;
+    let (realm_id, uc) = if let Some(slot) = session.contexts.get_mut(context_id) {
+        let uc = slot.user_context.clone();
+        let rid = if let Some(sb) = sb {
+            if let Some(existing) = slot.sandbox_realms.get(sb) {
+                existing.clone()
+            } else {
+                let rid = new_realm_id();
+                slot.sandbox_realms.insert(sb.to_string(), rid.clone());
+                created_realm = Some(realm_info_json(slot, Some(sb)));
+                rid
+            }
+        } else {
+            default_realm
+                .map(str::to_string)
+                .unwrap_or_else(|| slot.realm_id.clone())
+        };
+        (rid, uc)
+    } else if let Some(child) = session.extras.child_frames.get_mut(context_id) {
+        let uc = child.user_context.clone();
+        let rid = if let Some(sb) = sb {
+            if let Some(existing) = child.sandbox_realms.get(sb) {
+                existing.clone()
+            } else {
+                let rid = new_realm_id();
+                child.sandbox_realms.insert(sb.to_string(), rid.clone());
+                created_realm = Some(child_realm_info_json_hub(child, Some(sb)));
+                rid
+            }
+        } else {
+            default_realm
+                .map(str::to_string)
+                .unwrap_or_else(|| child.realm_id.clone())
+        };
+        (rid, uc)
+    } else {
+        return;
+    };
+    if let Some(info) = created_realm {
+        emit_event_locked(
+            session,
+            Some(context_id),
+            Some(&uc),
+            "script.realmCreated",
+            info,
+        );
+    }
+    let mut data = payload
+        .get("value")
+        .cloned()
+        .unwrap_or_else(|| json!({ "type": "undefined" }));
+    super::log::patch_empty_window_contexts(&mut data, context_id, 0);
+    emit_event_locked(
+        session,
+        Some(context_id),
+        Some(&uc),
+        "script.message",
+        json!({
+            "channel": channel,
+            "data": data,
+            "source": {
+                "realm": realm_id,
+                "context": context_id,
+                "userContext": uc,
+            }
+        }),
+    );
+}
+
 /// Return true if `sub` matches `(method, context_opt, user_context_opt)`,
 /// treating subscriptions on a top-level navigable as covering descendant frames.
 pub(crate) fn subscription_matches_in_session(
@@ -623,5 +720,148 @@ pub(crate) async fn emit_event(
     let guard = hub.lock().await;
     if let Some(session) = guard.sessions.get(sid) {
         emit_event_locked(session, context_opt, user_context_opt, method, params);
+    }
+}
+
+const MAX_CACHE_MIRROR_ENTRIES: usize = 1024;
+
+fn eval_cache_mirror_hop(
+    mirror: &mut HashMap<String, std::time::Instant>,
+    (bypassed, skip_lookup): (bool, bool),
+    method: &str,
+    url: &str,
+    req_hdrs: &HashMap<String, String>,
+    status: u16,
+    resp_hdrs: &HashMap<String, String>,
+) -> bool {
+    use diting::diting_net::cache_policy::{
+        compute_expires_at, get_header_ci, parse_response_cache_policy, parse_vary_header_names,
+        request_forbids_cache_lookup, request_forbids_cache_storage, request_requires_validation,
+    };
+
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return false;
+    }
+    if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        mirror.remove(url);
+        return false;
+    }
+    if method != "GET" || status == 304 || status == 0 {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let forbids_lookup =
+        request_forbids_cache_lookup(Some(req_hdrs)) || request_requires_validation(Some(req_hdrs));
+    if !bypassed && !skip_lookup && !forbids_lookup && mirror.get(url).is_some_and(|exp| *exp > now)
+    {
+        return true;
+    }
+    if !bypassed && !request_forbids_cache_storage(Some(req_hdrs)) {
+        let cacheable_status = status == 200
+            || (matches!(status, 301 | 302 | 307 | 308)
+                && get_header_ci(resp_hdrs, "location").is_some());
+        let no_set_cookie = get_header_ci(resp_hdrs, "set-cookie").is_none();
+        let vary_ok = parse_vary_header_names(resp_hdrs, Some(4))
+            .is_some_and(|v| v.is_empty() || v.iter().all(|h| h == "accept-encoding"));
+        if cacheable_status && no_set_cookie && vary_ok {
+            let policy = parse_response_cache_policy(resp_hdrs, false);
+            let now_unix = now_millis() / 1000;
+            if policy.store
+                && let Some(exp) = compute_expires_at(&policy, now, now_unix, Some(86_400), false)
+            {
+                if mirror.len() >= MAX_CACHE_MIRROR_ENTRIES {
+                    mirror.retain(|_, v| *v > now);
+                    if mirror.len() >= MAX_CACHE_MIRROR_ENTRIES
+                        && let Some(old_k) = mirror.keys().next().cloned()
+                    {
+                        mirror.remove(&old_k);
+                    }
+                }
+                mirror.insert(url.to_string(), exp);
+            }
+        }
+    }
+    false
+}
+
+/// Update `response.fromCache` on projected BiDi network events using the
+/// session's per-userContext RFC 7234 cache mirror and per-context
+/// `cacheBehavior` bypass flag.
+pub(crate) fn apply_cache_mirror_to_events(
+    session: &mut BidiSession,
+    context_id: &str,
+    uc: &str,
+    row: &diting::diting_browser::page::NetworkEvent,
+    is_reload: bool,
+    ignore_cache: bool,
+    events: &mut [(&'static str, Value)],
+) {
+    let bypassed = ignore_cache
+        || session
+            .contexts
+            .get(context_id)
+            .is_some_and(|s| s.meta.cache_bypass || s.fetch_armed);
+    let mirror = session
+        .extras
+        .http_cache_mirror
+        .entry(uc.to_string())
+        .or_default();
+
+    let mark_from_cache = |evs: &mut [(&'static str, Value)], rc: usize| {
+        for (method, ev) in evs.iter_mut() {
+            if matches!(
+                *method,
+                "network.responseStarted" | "network.responseCompleted"
+            ) && ev.get("redirectCount").and_then(Value::as_u64) == Some(rc as u64)
+                && let Some(resp) = ev.get_mut("response").and_then(Value::as_object_mut)
+            {
+                resp.insert("fromCache".to_string(), Value::Bool(true));
+            }
+        }
+    };
+
+    for (idx, hop) in row.redirects.iter().enumerate() {
+        let hop_url = if idx == 0 {
+            row.url.as_str()
+        } else {
+            row.redirects[idx - 1].url.as_str()
+        };
+        let hop_method = hop.request_method.as_deref().unwrap_or(&row.method);
+        let hop_req_hdrs = hop.request_headers.as_ref().unwrap_or(&row.headers);
+        if eval_cache_mirror_hop(
+            mirror,
+            (bypassed, false),
+            hop_method,
+            hop_url,
+            hop_req_hdrs,
+            hop.status,
+            &hop.headers,
+        ) {
+            mark_from_cache(events, idx);
+        }
+    }
+
+    if row.status > 0 {
+        let final_url = if !row.final_url.is_empty() {
+            row.final_url.as_str()
+        } else if let Some(last) = row.redirects.last() {
+            last.url.as_str()
+        } else {
+            row.url.as_str()
+        };
+        let skip_doc_reload = is_reload && row.resource_type == "Document";
+        if row.from_cache
+            || eval_cache_mirror_hop(
+                mirror,
+                (bypassed, skip_doc_reload),
+                &row.method,
+                final_url,
+                &row.headers,
+                row.status,
+                &row.response_headers,
+            )
+        {
+            mark_from_cache(events, row.redirects.len());
+        }
     }
 }

@@ -570,7 +570,7 @@ impl SessionActor {
         use super::super::super::commands::PrintToPdfError;
         use crate::authoring::pages::{
             MAX_PAGE_PIXELS, PageError, PageImage, PageMode, PagePumpOptions, PdfPageLayout,
-            jpeg_of, pdf_of_pages_with_layout, render_page_set_with, rle_rgb_of,
+            jpeg_of, pdf_of_pages_with_layout, render_page_set_with, rle_rgb_or_solid_of,
         };
 
         self.drain_pending_navigation().await;
@@ -676,7 +676,7 @@ impl SessionActor {
         for page_num in selected {
             let idx = page_num - 1;
             let p = &pages[idx];
-            let enc = match rle_rgb_of(p.width, p.height, &p.rgba) {
+            let enc = match rle_rgb_or_solid_of(p.width, p.height, &p.rgba) {
                 Ok(rle) if rle.len() <= MAX_LOSSLESS_RLE_PAGE_BYTES => Ok(rle),
                 _ => jpeg_of(p.width, p.height, &p.rgba, 90),
             };

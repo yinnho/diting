@@ -343,6 +343,15 @@ async fn arm_context_hooks(
         reply,
     })
     .await;
+    let _ = send_command(engine_session, |reply| SessionCommand::Page {
+        op: PageOp::AddInitScript {
+            identifier: "__diting_bidi_doc_open".to_string(),
+            source: BIDI_DOC_OPEN_HOOK_JS.to_string(),
+            run_immediately: true,
+        },
+        reply,
+    })
+    .await;
 
     let dialog_task = super::push::arm_dialog_on_context(
         hub.clone(),
@@ -378,22 +387,269 @@ async fn arm_context_hooks(
     (push_task, dialog_task, fetch_task)
 }
 
-/// Install a lightweight document-start init script recording whether
-/// `unhandledPromptBehavior.file == "ignore"` for this context.
-pub(crate) async fn install_file_prompt_cfg(engine_session: &str, file_ignore: bool) {
-    let src = format!(
-        "globalThis.__diting_bidi_file_ignore={};",
-        if file_ignore { "true" } else { "false" }
-    );
+/// Hidden console prefix emitted by the privileged `__diting_bidi_doc_open`
+/// hook when `document.open()` + `document.close()` finishes reopening a
+/// top-level or child-iframe document.
+pub(crate) const BIDI_DOC_OPEN_PREFIX: &str = "\u{0}__diting_bidi_docopen__:";
+
+const BIDI_DOC_OPEN_HOOK_JS: &str = r#"(function(){
+var c=globalThis.__diting_cdp,wd=c&&c.wdReg;
+if(!wd)return;
+var PFX='\x00__diting_bidi_docopen__:';
+var emit=typeof wd.__bidiEmit==='function'?wd.__bidiEmit:(globalThis.console&&typeof globalThis.console.log==='function'?globalThis.console.log.bind(globalThis.console):null);
+var _setTO=globalThis.setTimeout,_toJson=JSON.stringify,_WSet=WeakSet,_WMap=WeakMap;
+var hookedProtos=new _WSet(),docFrameMap=new _WMap(),winFrameMap=new _WMap(),docOpened=new _WSet();
+function emitDocOpen(doc){
+  if(!emit)return;
+  var fid='';
+  try{fid=docFrameMap.get(doc)||'';}catch(_){}
+  if(!fid){try{var w=doc&&doc.defaultView;if(w)fid=winFrameMap.get(w)||'';}catch(_){}}
+  var u='';
+  try{u=String((doc&&doc.URL)||'');}catch(_){}
+  var msg=PFX+_toJson({c:fid,u:u});
+  try{
+    if(typeof _setTO==='function'){_setTO(function(){try{emit(msg);}catch(_){}},10);}
+    else{emit(msg);}
+  }catch(_){try{emit(msg);}catch(_2){}}
+}
+function hookProto(proto){
+  if(!proto||typeof proto!=='object'||hookedProtos.has(proto))return;
+  hookedProtos.add(proto);
+  var origOpen=proto.open,origClose=proto.close;
+  if(typeof origOpen==='function'){
+    proto.open=function open(){try{docOpened.add(this);}catch(_){}return origOpen.apply(this,arguments);};
+  }
+  if(typeof origClose==='function'){
+    proto.close=function close(){
+      var wasOpen=false;
+      try{wasOpen=docOpened.has(this);if(wasOpen)docOpened.delete(this);}catch(_){}
+      var r=origClose.apply(this,arguments);
+      if(wasOpen)emitDocOpen(this);
+      return r;
+    };
+  }
+}
+function hookDoc(doc,fid){
+  if(!doc||typeof doc!=='object')return;
+  if(typeof fid==='string'&&fid){
+    try{docFrameMap.set(doc,fid);}catch(_){}
+    try{var w0=doc.defaultView;if(w0)winFrameMap.set(w0,fid);}catch(_){}
+  }
+  try{var p=Object.getPrototypeOf(doc);if(p)hookProto(p);}catch(_){}
+  try{var w1=doc.defaultView;if(w1&&w1.Document&&w1.Document.prototype)hookProto(w1.Document.prototype);}catch(_){}
+  try{
+    if(Object.prototype.hasOwnProperty.call(doc,'open')&&!doc.__diting_docopen_wrapped){
+      var oo=doc.open,oc=doc.close;
+      Object.defineProperty(doc,'__diting_docopen_wrapped',{value:true,configurable:true});
+      if(typeof oo==='function'){
+        doc.open=function open(){try{docOpened.add(this);}catch(_){}return oo.apply(this,arguments);};
+      }
+      if(typeof oc==='function'){
+        doc.close=function close(){
+          var wasOpen=false;
+          try{wasOpen=docOpened.has(this);if(wasOpen)docOpened.delete(this);}catch(_){}
+          var r=oc.apply(this,arguments);
+          if(wasOpen)emitDocOpen(this);
+          return r;
+        };
+      }
+    }
+  }catch(_){}
+}
+wd.__bidiHookDocOpen=hookDoc;
+try{if(globalThis.Document&&globalThis.Document.prototype)hookProto(globalThis.Document.prototype);}catch(_){}
+try{if(globalThis.HTMLDocument&&globalThis.HTMLDocument.prototype)hookProto(globalThis.HTMLDocument.prototype);}catch(_){}
+try{if(globalThis.document)hookDoc(globalThis.document,'');}catch(_){}
+})();"#;
+
+/// Handle a `BIDI_DOC_OPEN_PREFIX` console envelope emitted after
+/// `document.open(); ...; document.close();` on a top-level or child context.
+pub(crate) fn handle_doc_open_event_locked(
+    session: &mut BidiSession,
+    top_cid: &str,
+    uc: &str,
+    rest: &str,
+    ts: u64,
+) {
+    let payload: Value = serde_json::from_str(rest).unwrap_or(Value::Null);
+    let fid = payload
+        .get("c")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let doc_url = payload.get("u").and_then(Value::as_str).unwrap_or("");
+    if let Some(child_id) = fid {
+        let Some(cf) = session.extras.child_frames.get(child_id) else {
+            return;
+        };
+        if cf.top_context_id != top_cid {
+            return;
+        }
+        let url = if !doc_url.is_empty() {
+            doc_url.to_string()
+        } else {
+            cf.url.clone()
+        };
+        let nav_id = session
+            .extras
+            .child_frame_last_nav
+            .entry(child_id.to_string())
+            .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+            .clone();
+        let ev = json!({
+            "context": child_id,
+            "navigation": nav_id,
+            "timestamp": ts,
+            "url": url,
+            "userContext": uc,
+        });
+        emit_event_locked(
+            session,
+            Some(child_id),
+            Some(uc),
+            "browsingContext.domContentLoaded",
+            ev.clone(),
+        );
+        emit_event_locked(
+            session,
+            Some(child_id),
+            Some(uc),
+            "browsingContext.load",
+            ev,
+        );
+        return;
+    }
+    let Some(slot) = session.contexts.get_mut(top_cid) else {
+        return;
+    };
+    let url = if !doc_url.is_empty() {
+        doc_url.to_string()
+    } else {
+        slot.url.clone()
+    };
+    if slot.meta.pending_deferred_load {
+        slot.meta.pending_deferred_load = false;
+        slot.meta.pending_parser_media = false;
+        slot.meta.pending_inflight_iframes = false;
+        let nav_id = slot
+            .meta
+            .pending_deferred_nav_id
+            .take()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if slot.meta.last_nav_id.is_empty() {
+                    slot.meta.last_nav_id = uuid::Uuid::new_v4().to_string();
+                }
+                slot.meta.last_nav_id.clone()
+            });
+        let barrier = Arc::clone(&slot.nav_barrier);
+        emit_event_locked(
+            session,
+            Some(top_cid),
+            Some(uc),
+            "browsingContext.load",
+            json!({
+                "context": top_cid,
+                "navigation": nav_id,
+                "timestamp": ts,
+                "url": url,
+                "userContext": uc,
+            }),
+        );
+        barrier.notify_waiters();
+    } else {
+        if slot.meta.last_nav_id.is_empty() {
+            slot.meta.last_nav_id = uuid::Uuid::new_v4().to_string();
+        }
+        let nav_id = slot.meta.last_nav_id.clone();
+        let ev = json!({
+            "context": top_cid,
+            "navigation": nav_id,
+            "timestamp": ts,
+            "url": url,
+            "userContext": uc,
+        });
+        emit_event_locked(
+            session,
+            Some(top_cid),
+            Some(uc),
+            "browsingContext.domContentLoaded",
+            ev.clone(),
+        );
+        emit_event_locked(session, Some(top_cid), Some(uc), "browsingContext.load", ev);
+    }
+}
+
+/// Install a lightweight document-start init script suppressing the unprivileged
+/// JS `setTimeout` `cancel` dispatch in `dom_hooks_js.rs` (where `markTrusted`
+/// is gated by `cb_cdp_priv_gate`). Trusted auto-cancel for non-`"ignore"`
+/// `unhandledPromptBehavior.file` policies is dispatched via privileged eval in
+/// [`spawn_trusted_file_cancel`] upon receiving the `fileDialog` hook event.
+pub(crate) async fn install_file_prompt_cfg(engine_session: &str, _file_ignore: bool) {
     let _ = send_command(engine_session, |reply| SessionCommand::Page {
         op: PageOp::AddInitScript {
             identifier: "__diting_bidi_file_cfg".to_string(),
-            source: src,
+            source: "globalThis.__diting_bidi_file_ignore=true;".to_string(),
             run_immediately: true,
         },
         reply,
     })
     .await;
+}
+
+/// If a `BIDI_EV_PREFIX` JSON payload is a `fileDialog` event for an element
+/// whose user context auto-dismisses/accepts file prompts (`handler != "ignore"`),
+/// return the element's `sharedId` so [`spawn_trusted_file_cancel`] can fire a
+/// trusted `cancel` event via `EvalPrivileged`.
+pub(crate) fn file_dialog_cancel_target(
+    session: &BidiSession,
+    uc: &str,
+    rest: &str,
+) -> Option<String> {
+    if !rest.contains("\"fileDialog\"") {
+        return None;
+    }
+    let payload: serde_json::Value = serde_json::from_str(rest).ok()?;
+    if payload.get("e").and_then(serde_json::Value::as_str) != Some("fileDialog") {
+        return None;
+    }
+    let el_sid = payload
+        .get("s")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let upb = session
+        .extras
+        .uc_unhandled_prompt
+        .get(uc)
+        .unwrap_or(&session.unhandled_prompt_behavior);
+    if super::push::resolve_prompt_handler(upb, "file") == "ignore" {
+        return None;
+    }
+    Some(el_sid.to_string())
+}
+
+/// Dispatch a trusted (`event.isTrusted === true`) `cancel` event on the
+/// registered `<input type=file>` element outside the `BidiHub` lock.
+pub(crate) fn spawn_trusted_file_cancel(engine_session: String, shared_id: String) {
+    let sid_lit = serde_json::to_string(&shared_id).unwrap_or_else(|_| "\"\"".to_string());
+    let script = format!(
+        "(function(){{\
+            var c=globalThis.__diting_cdp,m=c&&c.wdReg&&c.wdReg.map;\
+            var el=m?m[{sid_lit}]:null;if(!el)return false;\
+            var w=(el.ownerDocument&&el.ownerDocument.defaultView)||globalThis;\
+            var EC=(w&&w.Event)||Event;\
+            var ce=new EC('cancel',{{bubbles:true}});\
+            if(c&&typeof c.markTrusted==='function')c.markTrusted(ce);\
+            el.dispatchEvent(ce);return true;\
+        }})()"
+    );
+    tokio::spawn(async move {
+        let _ = send_command(&engine_session, |reply| SessionCommand::EvalPrivileged {
+            script,
+            timeout_ms: Some(1500),
+            reply,
+        })
+        .await;
+    });
 }
 
 /// Arm bootstrap, dialog, optional fetch, and push listeners on an engine tab
@@ -406,20 +662,38 @@ pub(crate) async fn build_armed_context_slot(
     user_context: &str,
     arm_fetch: bool,
 ) -> BidiContextSlot {
-    let file_ignore_opt = {
+    let (file_ignore_opt, cache_bypass) = {
         let guard = hub.lock().await;
-        guard.sessions.get(sid).map(|session| {
-            let upb = session
-                .extras
-                .uc_unhandled_prompt
-                .get(user_context)
-                .unwrap_or(&session.unhandled_prompt_behavior);
-            super::push::resolve_prompt_handler(upb, "file") == "ignore"
-        })
+        match guard.sessions.get(sid) {
+            Some(session) => {
+                let upb = session
+                    .extras
+                    .uc_unhandled_prompt
+                    .get(user_context)
+                    .unwrap_or(&session.unhandled_prompt_behavior);
+                (
+                    Some(super::push::resolve_prompt_handler(upb, "file") == "ignore"),
+                    session.cache_behavior_global == "bypass",
+                )
+            }
+            None => (None, false),
+        }
     };
     if let Some(fi) = file_ignore_opt {
         install_file_prompt_cfg(&engine_session, fi).await;
     }
+    if cache_bypass {
+        let _ = send_command(&engine_session, |reply| SessionCommand::Page {
+            op: PageOp::CacheDisabled { disabled: true },
+            reply,
+        })
+        .await;
+    }
+    let _ = send_command(&engine_session, |reply| SessionCommand::Page {
+        op: PageOp::FetchParserMedia { enabled: true },
+        reply,
+    })
+    .await;
     let realm_id = new_realm_id();
     let (nav_tx, _) = watch::channel(false);
     let nav_tx = Arc::new(nav_tx);
@@ -443,6 +717,8 @@ pub(crate) async fn build_armed_context_slot(
         meta: super::hub::BidiContextMeta {
             client_window: context_id.clone(),
             active: true,
+            cache_bypass,
+            last_nav_id: uuid::Uuid::new_v4().to_string(),
             ..Default::default()
         },
         context_id,
@@ -869,6 +1145,7 @@ pub(crate) async fn emit_console_calls(
     let calls = super::log::normalize_loc_fragment_calls(calls);
     let ts = now_millis();
     let mut async_actions = Vec::new();
+    let mut file_cancels: Vec<(String, String)> = Vec::new();
     {
         let mut guard = hub.lock().await;
         let Some(session) = guard.sessions.get_mut(sid) else {
@@ -879,39 +1156,25 @@ pub(crate) async fn emit_console_calls(
         };
         let realm_id = slot.realm_id.clone();
         let uc = slot.user_context.clone();
+        let eng = slot.engine_session.clone();
         for (level, text, url) in calls {
             if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
-                if let Ok(payload) = serde_json::from_str::<Value>(rest)
-                    && let Some(channel) = payload.get("channel").and_then(Value::as_str)
-                {
-                    let data = payload
-                        .get("value")
-                        .cloned()
-                        .unwrap_or_else(|| json!({ "type": "undefined" }));
-                    emit_event_locked(
-                        session,
-                        Some(context_id),
-                        Some(&uc),
-                        "script.message",
-                        json!({
-                            "channel": channel,
-                            "data": data,
-                            "source": {
-                                "realm": realm_id,
-                                "context": context_id,
-                                "userContext": uc,
-                            }
-                        }),
-                    );
-                }
+                super::hub::emit_channel_message_locked(session, context_id, None, rest);
                 continue;
             }
             if let Some(rest) = text.strip_prefix(BIDI_EV_PREFIX) {
+                if let Some(el_sid) = file_dialog_cancel_target(session, &uc, rest) {
+                    file_cancels.push((eng.clone(), el_sid));
+                }
                 if let Some(act) =
                     super::log::handle_bidi_internal_ev_locked(session, context_id, &uc, rest, ts)
                 {
                     async_actions.push(act);
                 }
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix(BIDI_DOC_OPEN_PREFIX) {
+                handle_doc_open_event_locked(session, context_id, &uc, rest, ts);
                 continue;
             }
             if let Some(rest) =
@@ -933,6 +1196,9 @@ pub(crate) async fn emit_console_calls(
                 emit_and_buffer_log_locked(session, &target_ctx, &uc, entry);
             }
         }
+    }
+    for (eng, el_sid) in file_cancels {
+        spawn_trusted_file_cancel(eng, el_sid);
     }
     if !async_actions.is_empty() {
         super::popup::run_async_actions(hub, sid, async_actions).await;

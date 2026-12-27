@@ -297,7 +297,14 @@ fn build_request_data(
         .filter(|(k, _)| !is_internal_header(k))
         .map(|(k, v)| k.len() + v.len() + 4)
         .sum();
-    let (destination, initiator_type) = resource_type_dest_and_initiator(resource_type);
+    let (mut destination, mut initiator_type) = resource_type_dest_and_initiator(resource_type);
+    if hdrs
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("sec-fetch-dest") && v.eq_ignore_ascii_case("iframe"))
+    {
+        destination = "iframe";
+        initiator_type = Some("iframe");
+    }
     let initiator_type_val = initiator_type.map_or(Value::Null, |s| Value::String(s.to_string()));
     let cookies =
         build_request_cookies_with_override(url, hdrs, jar, fallback_to_jar, cookie_override);
@@ -323,13 +330,32 @@ fn resp_json(
     hdrs: &HashMap<String, String>,
     body: Option<usize>,
 ) -> Value {
+    let is_data = url.starts_with("data:");
+    let protocol = if is_data { "data" } else { "http/1.1" };
+    let data_mime = is_data.then(|| {
+        let raw = url
+            .strip_prefix("data:")
+            .and_then(|s| s.split(',').next())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if raw.is_empty() {
+            "text/plain".to_string()
+        } else {
+            raw.to_string()
+        }
+    });
     let (mime, h_sz, b_sz) = match body {
-        None => (String::new(), 0, 0),
+        None => (data_mime.clone().unwrap_or_default(), 0, 0),
         Some(b) => {
             let m = hdrs
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| data_mime.clone())
                 .unwrap_or_default();
             let hs: usize = hdrs
                 .iter()
@@ -339,14 +365,28 @@ fn resp_json(
             (m, hs, b)
         }
     };
+    let bidi_headers = if is_data {
+        let mut out = vec![json!({
+            "name": "Content-Type",
+            "value": { "type": "string", "value": mime },
+        })];
+        for (k, v) in hdrs {
+            if !is_internal_header(k) && !k.eq_ignore_ascii_case("content-type") {
+                out.push(json!({ "name": k, "value": { "type": "string", "value": v } }));
+            }
+        }
+        out
+    } else {
+        headers_to_bidi(hdrs)
+    };
     let status_text = txt_override.unwrap_or_else(|| canonical_status_text(st));
     let mut obj = json!({
         "url": url,
-        "protocol": "http/1.1",
+        "protocol": protocol,
         "status": st,
         "statusText": status_text,
         "fromCache": cache,
-        "headers": headers_to_bidi(hdrs),
+        "headers": bidi_headers,
         "mimeType": mime,
         "bytesReceived": b_sz + h_sz,
         "headersSize": h_sz,
@@ -1283,17 +1323,24 @@ pub(crate) async fn handle_set_cache_behavior(hub: &BidiHub, sid: &str, params: 
                 if sess.extras.child_frames.contains_key(cid) {
                     return Err(inv(format!("context '{cid}' is not a top-level context")));
                 }
-                let slot = sess
-                    .contexts
-                    .get(cid)
-                    .ok_or_else(|| BidiError::no_such_frame(format!("unknown context: {cid}")))?;
-                if seen.insert(cid.as_str()) {
-                    out.push(slot.engine_session.clone());
+                if !sess.contexts.contains_key(cid) {
+                    return Err(BidiError::no_such_frame(format!("unknown context: {cid}")));
+                }
+            }
+            for cid in ctxs {
+                if let Some(slot) = sess.contexts.get_mut(cid) {
+                    slot.meta.cache_bypass = disabled;
+                    if seen.insert(cid.as_str()) {
+                        out.push(slot.engine_session.clone());
+                    }
                 }
             }
             out
         } else {
             sess.cache_behavior_global = behavior.to_string();
+            for slot in sess.contexts.values_mut() {
+                slot.meta.cache_bypass = disabled;
+            }
             sess.contexts
                 .values()
                 .map(|s| s.engine_session.clone())
