@@ -723,7 +723,9 @@ pub(crate) fn on_connected_fast_insert(
     if is_obj_or_embed {
         maybe_prepare_object_or_embed(scope, global, el.into());
     }
-    if crate::webidl::core::v8_util::priv_get_bool(scope, global, b"diting#g:shadowEver") {
+    if crate::webidl::core::v8_util::priv_get_bool(scope, global, b"diting#g:shadowEver")
+        && crate::dom_direct::with_dom_tree_ref(scope, |h| h.0.has_shadow_roots()).unwrap_or(true)
+    {
         super::domhit_prep::run_shadow_scripts_in_subtree(scope, global, el.into());
     }
 }

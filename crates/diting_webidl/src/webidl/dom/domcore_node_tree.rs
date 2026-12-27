@@ -600,7 +600,7 @@ pub(crate) fn node_append_child_direct<'s>(
 ) {
     let this = args.this();
     if args.length() >= 1
-        && matches!(cached_realm_doc_flags(scope), Some((0, _)))
+        && matches!(cached_realm_doc_flags(scope), Some((0 | 1, _)))
         && let Ok(c_fast) = Local::<v8::Object>::try_from(args.get(0))
         && super::dom_tokens_life::try_append_child_detached_fast(scope, this, c_fast)
     {

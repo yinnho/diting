@@ -782,13 +782,20 @@ pub(super) fn node_parent_node_get_elem_fast(
         crate::dom_wrapper::cached_realm_doc_flags(scope),
         Some((0, _))
     );
-    if !no_foreign {
+    if !no_foreign && crate::dom_wrapper::is_doc_root_nid(scope, nid_i) {
         node_parent_node_get_impl_lazy(scope, this, rv);
         return;
     }
-    if let Some(p) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(nid_i)) {
+    let addr = diting_runtime::isolate_identity(scope);
+    if let Some(p) = crate::dom_direct::with_dom_tree_by_addr(addr, |h| h.parent_node(nid_i))
+        .or_else(|| crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(nid_i)))
+    {
         if p >= 0 {
-            rv.set(wrap_node_lazy(scope, p));
+            if let Some(hit) = crate::dom_wrapper::wrapper_get_fast_by_addr(scope, addr, p) {
+                rv.set(hit.into());
+            } else {
+                rv.set(wrap_node_lazy(scope, p));
+            }
         } else {
             rv.set_null();
         }
@@ -880,29 +887,24 @@ pub(super) fn node_parent_elem_get_impl_lazy(
     this: Local<'_, v8::Object>,
     rv: &mut ReturnValue<v8::Value>,
 ) {
-    let maybe_iframe_root = if matches!(
-        crate::dom_wrapper::cached_realm_doc_flags(scope),
-        Some((0, _))
-    ) {
-        false
-    } else {
-        let global = scope.get_current_context().global(scope);
-        foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
-            && has_own_prop_bytes(scope, this, b"_isIframeDocRoot")
-    };
-    if !maybe_iframe_root
-        && let Some(nid) = nid_i32(scope, this)
-        && let Some(p) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-            let p = h.parent_node(nid);
-            if p >= 0 && h.node_type(p) == 1 { p } else { -1 }
-        })
-    {
-        if p >= 0 {
-            rv.set(wrap_node_lazy(scope, p));
-        } else {
-            rv.set_null();
+    if let Some(nid) = nid_i32(scope, this) {
+        let maybe_iframe_root = !matches!(
+            crate::dom_wrapper::cached_realm_doc_flags(scope),
+            Some((0, _))
+        ) && crate::dom_wrapper::is_doc_root_nid(scope, nid);
+        if !maybe_iframe_root
+            && let Some(p) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                let p = h.parent_node(nid);
+                if p >= 0 && h.node_type(p) == 1 { p } else { -1 }
+            })
+        {
+            if p >= 0 {
+                rv.set(wrap_node_lazy(scope, p));
+            } else {
+                rv.set_null();
+            }
+            return;
         }
-        return;
     }
     if let Some(po) =
         get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1075,10 +1077,11 @@ pub(crate) fn exec_node_getter_fast_lazy(
     tag: i32,
     rv: &mut ReturnValue<v8::Value>,
 ) {
+    let is_elem = (known_brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0;
     match tag {
-        1 => rv.set_int32(1),
+        1 => rv.set_int32(crate::dom_wrapper::dom_brand_to_node_type(known_brand)),
         2 => node_name_get_impl_lazy(scope, this, Some(known_brand), rv),
-        5 => node_parent_node_get_impl_lazy(scope, this, rv),
+        5 => node_parent_node_get_elem_fast(scope, this, known_nid, rv),
         6 => node_parent_elem_get_impl_lazy(scope, this, rv),
         7 => {
             if let Some(nl) =
@@ -1087,9 +1090,21 @@ pub(crate) fn exec_node_getter_fast_lazy(
                 rv.set(nl);
             }
         }
+        8 | 9 if !is_elem => rv.set_null(),
         8..=11 => node_rel_get_impl_nid(scope, known_nid, tag - 8, rv),
         12 => node_text_content_get_impl_lazy(scope, this, Some(known_brand), rv),
-        13 => rv.set_null(),
+        13 => {
+            if is_elem {
+                rv.set_null();
+            } else if known_nid >= 0
+                && let Some(s) =
+                    crate::dom_direct::with_dom_tree_ref(scope, |h| h.text_content(known_nid))
+            {
+                rv.set(v8_text_str(scope, &s).into());
+            } else {
+                node_value_get_impl_lazy(scope, this, Some(known_brand), rv);
+            }
+        }
         _ => {
             let global = scope.get_current_context().global(scope);
             exec_node_getter_fast(scope, global, this, tag, rv);

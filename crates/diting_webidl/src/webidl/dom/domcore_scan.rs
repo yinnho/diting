@@ -19,7 +19,10 @@ pub(crate) fn ce_ever_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    priv_get_bool(scope, global, b"diting#g:ceEver")
+    crate::dom_core::with_dom_core_ref(scope, |c| {
+        c.ce_observed.borrow().values().any(|m| !m.is_empty()) || !c.ce_state.borrow().is_empty()
+    })
+    .unwrap_or_else(|| priv_get_bool(scope, global, b"diting#g:ceEver"))
 }
 
 #[inline]
@@ -181,10 +184,95 @@ pub(crate) fn post_remove_scan_reactions_ex(
     }
 }
 
+/// Pure-Rust check whether a native DOM subtree inserted inside a live iframe
+/// contains any element requiring post-insert iframe scanning (`<iframe>`,
+/// `<frame>`, `<script>`, `<link>`, `<style>`, `<object>`, `<embed>`, or a
+/// shadow host). Returns `Some(false)` for plain elements/text inside or
+/// outside an iframe, skipping JS `parentNode` walks AND `_scanSubtree` V8
+/// allocations completely.
+fn iframe_subtree_needs_insert_scan(
+    scope: &mut v8::PinScope<'_, '_>,
+    node_w: Local<'_, v8::Value>,
+) -> Option<bool> {
+    let no = as_obj(node_w)?;
+    let nid = crate::dom_wrapper::dom_node_nid(scope, no).filter(|&n| n >= 0)?;
+    if !crate::dom_wrapper::wrapper_is_in_live_iframe(scope, nid) {
+        return Some(false);
+    }
+    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        let rv = h.0.read_view();
+        let has_shadow = rv.has_shadow_roots();
+        let root = diting_dom::NodeId::new(nid as u32);
+        let Some(root_node) = rv.get(root) else {
+            return false;
+        };
+        // Fast leaf check (zero heap allocation for leaf elements / text nodes).
+        if root_node.first_child.is_none() && !(has_shadow && rv.shadow_root(root).is_some()) {
+            return root_node.as_element().is_some_and(|el| {
+                matches!(
+                    el.local.as_str(),
+                    "iframe" | "frame" | "script" | "link" | "style" | "object" | "embed"
+                ) || el.local.as_str().eq_ignore_ascii_case("iframe")
+                    || el.local.as_str().eq_ignore_ascii_case("frame")
+                    || el.local.as_str().eq_ignore_ascii_case("script")
+                    || el.local.as_str().eq_ignore_ascii_case("link")
+                    || el.local.as_str().eq_ignore_ascii_case("style")
+                    || el.local.as_str().eq_ignore_ascii_case("object")
+                    || el.local.as_str().eq_ignore_ascii_case("embed")
+            });
+        }
+        let cap = rv.node_slot_count();
+        let mut stack = vec![root];
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            steps += 1;
+            if steps > cap {
+                return true;
+            }
+            let Some(node) = rv.get(id) else {
+                continue;
+            };
+            if has_shadow && rv.shadow_root(id).is_some() {
+                return true;
+            }
+            if let Some(el) = node.as_element() {
+                let loc = el.local.as_str();
+                if loc.eq_ignore_ascii_case("iframe")
+                    || loc.eq_ignore_ascii_case("frame")
+                    || loc.eq_ignore_ascii_case("script")
+                    || loc.eq_ignore_ascii_case("link")
+                    || loc.eq_ignore_ascii_case("style")
+                    || loc.eq_ignore_ascii_case("object")
+                    || loc.eq_ignore_ascii_case("embed")
+                {
+                    return true;
+                }
+            }
+            let mut c = node.first_child;
+            let mut cs = 0usize;
+            while let Some(cid) = c {
+                cs += 1;
+                if cs > cap {
+                    return true;
+                }
+                stack.push(cid);
+                c = rv.get(cid).and_then(|n| n.next_sibling);
+            }
+        }
+        false
+    })
+}
+
 pub(crate) fn in_iframe_doc_root(
     scope: &mut v8::PinScope<'_, '_>,
     node_w: Local<'_, v8::Value>,
 ) -> bool {
+    if let Some(no) = as_obj(node_w)
+        && let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, no).filter(|&n| n >= 0)
+        && crate::dom_wrapper::wrapper_is_in_live_iframe(scope, nid)
+    {
+        return true;
+    }
     let mut cur = as_obj(node_w);
     for _ in 0..512 {
         let Some(n) = cur else { return false };
@@ -372,7 +460,8 @@ pub(crate) fn post_insert_scan_reactions_ex_opts(
 ) {
     if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
         if has_iframe_docs_fast(scope, global)
-            && in_iframe_doc_root(scope, node_w)
+            && iframe_subtree_needs_insert_scan(scope, node_w)
+                .unwrap_or_else(|| in_iframe_doc_root(scope, node_w))
             && let Some(no) = as_obj(node_w)
         {
             let nid = nid_val(scope, no);
@@ -412,6 +501,8 @@ pub(crate) fn post_insert_scan_reactions_ex_opts(
             handle_foreign_doc_ce_insert(scope, global, no);
         }
         if priv_get_bool(scope, global, b"diting#g:shadowEver")
+            && crate::dom_direct::with_dom_tree_ref(scope, |h| h.0.has_shadow_roots())
+                .unwrap_or(true)
             && as_obj(node_w).is_some_and(|no| prop_bool(scope, no, "isConnected"))
         {
             super::domhit_prep::run_shadow_scripts_in_subtree(scope, global, node_w);
@@ -449,7 +540,8 @@ pub(crate) fn post_insert_scan_reactions_ex_opts(
         register_iframes_in_host(scope, global, node_w, sc.into());
     } else if (bits & 0x001) == 0
         && has_iframe_docs_fast(scope, global)
-        && in_iframe_doc_root(scope, node_w)
+        && iframe_subtree_needs_insert_scan(scope, node_w)
+            .unwrap_or_else(|| in_iframe_doc_root(scope, node_w))
         && let Some(no) = as_obj(node_w)
     {
         let nid = nid_val(scope, no);

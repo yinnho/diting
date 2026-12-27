@@ -70,6 +70,10 @@ pub(crate) const DOM_PACKED_FIELD_COUNT: usize = 3;
 /// slot 1 using `DOM_PTR_TAG`. Must stay disjoint from `DOM_PACKED_FIELD_COUNT`
 /// and every other native/WebIDL interface's `internal_fields`.
 pub(crate) const NL_PACKED_FIELD_COUNT: usize = 7;
+/// Exclusive internal-field count reserved for native live `HTMLCollection`
+/// wrappers (`live_collections_native.rs`), storing packed metadata in slot 1
+/// and aligned-pointer cache stamps in slots 5..=7 using `DOM_PTR_TAG`.
+pub(crate) const HC_PACKED_FIELD_COUNT: usize = 8;
 /// External-pointer tag (`0 <= tag <= V8_EMBEDDER_DATA_TAG_COUNT - 1`) for
 /// `set_aligned_pointer_in_internal_field` / `get_aligned_pointer_from_internal_field`.
 pub(crate) const DOM_PTR_TAG: u16 = 0;
@@ -1123,5 +1127,73 @@ mod tests {
             "true",
             "isolate_identity must match inside V8 CallbackScope so TLS fast paths hit"
         );
+    }
+
+    #[test]
+    fn creation_realm_override_only_attr_inheritance_and_disposal() {
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let mut reg = creation_realm::CreationRealmRegistry::new();
+            let w1 = v8::Object::new(scope);
+            let m1 = v8::Map::new(scope);
+            let w2 = v8::Object::new(scope);
+            let m2 = v8::Map::new(scope);
+            let r1 = reg.register_realm(scope, w1, m1);
+            let r2 = reg.register_realm(scope, w2, m2);
+
+            let nid = 42;
+            reg.set_node_realm(nid, r1);
+            // Same-realm attribute inherits node realm with zero override storage.
+            reg.record_attr_realm(nid, "", "class", r1);
+            assert_eq!(reg.attr_realm(nid, "", "class"), r1);
+            assert_eq!(reg.attr_realm(nid, "", "data-id"), r1);
+
+            // Cross-realm write from main realm (0) overrides inheritance to 0.
+            reg.record_attr_realm(nid, "", "title", 0);
+            assert_eq!(reg.attr_realm(nid, "", "title"), 0);
+            assert_eq!(reg.attr_realm(nid, "", "class"), r1);
+
+            // Cross-realm write from realm 2 stores override and refcounts realm 2.
+            reg.record_attr_realm(nid, "", "lang", r2);
+            assert_eq!(reg.attr_realm(nid, "", "lang"), r2);
+
+            reg.mark_disposed(r1);
+            reg.mark_disposed(r2);
+            assert!(reg.lookup(scope, r1).is_some());
+            assert!(reg.lookup(scope, r2).is_some());
+
+            // Purging the freed node drops both disposed realms once refcounts hit 0.
+            reg.purge_freed_nids(&[nid]);
+            assert!(reg.lookup(scope, r1).is_none());
+            assert!(reg.lookup(scope, r2).is_none());
+            assert!(!reg.is_active());
+        });
+    }
+
+    #[test]
+    fn doc_root_nids_tracked_and_purged_on_gc() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let root_id = dom.new_node(NodeData::DocumentFragment);
+        let root_nid = root_id.raw() as i32;
+        crate::set_dom_tree(&mut vm, Some(dom.clone()));
+
+        vm.with_scope(|scope| {
+            let obj = v8::Object::new(scope);
+            wrapper_insert_weak(scope, root_nid, obj);
+            set_doc_root_nid_flag(scope, root_nid, true);
+            assert!(is_doc_root_nid(scope, root_nid));
+        });
+
+        for _ in 0..3 {
+            vm.shrink_heap();
+            if dom.get_node(root_id).is_none() {
+                break;
+            }
+        }
+        assert!(dom.get_node(root_id).is_none());
+        vm.with_scope(|scope| {
+            assert!(!is_doc_root_nid(scope, root_nid));
+        });
     }
 }

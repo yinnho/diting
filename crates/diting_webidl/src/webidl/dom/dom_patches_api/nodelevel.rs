@@ -163,21 +163,37 @@ webidl_cb!(pub(super) fn cb_nodelevel_get(scope, args, mut rv) -> Option<()> {
     let this = args.this();
     let data_v = args.data();
     if data_v.is_int32()
-        && let Some(packed) = data_v.int32_value(scope) {
-            let tag = packed >> 20;
-            if tag > 0
-                && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this)
-                    && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-                        if tag == 1 {
-                            rv.set_int32(1);
-                            return None;
-                        }
-                        crate::webidl::dom::domcore_node::exec_node_getter_fast_lazy(
-                            scope, this, nid, brand, tag, &mut rv,
-                        );
-                        return None;
-                    }
+        && let Some(packed) = data_v.int32_value(scope)
+    {
+        let tag = packed >> 20;
+        if tag > 0
+            && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this)
+        {
+            if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+                if tag == 1 {
+                    rv.set_int32(1);
+                    return None;
+                }
+                crate::webidl::dom::domcore_node::exec_node_getter_fast_lazy(
+                    scope, this, nid, brand, tag, &mut rv,
+                );
+                return None;
+            }
+            // Text (excluding CDATASection) and Comment do not override `nodeValue`,
+            // `parentNode`, `parentElement`, `firstChild`, `lastChild`, `nextSibling`,
+            // `previousSibling`, or `textContent` on their prototypes.
+            if (brand & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
+                != 0
+                && (brand & crate::dom_wrapper::DOM_BRAND_CDATA) == 0
+                && matches!(tag, 1 | 5 | 6 | 8..=13)
+            {
+                crate::webidl::dom::domcore_node::exec_node_getter_fast_lazy(
+                    scope, this, nid, brand, tag, &mut rv,
+                );
+                return None;
+            }
         }
+    }
     let global = scope.get_current_context().global(scope);
     let data = read_nl_slot(scope, global, data_v)?;
     let entry = nl_resolve_entry(scope, data, this)?;
@@ -196,21 +212,48 @@ webidl_cb!(pub(super) fn cb_nodelevel_set(scope, args) -> Option<()> {
     let this = args.this();
     let data_v = args.data();
     if data_v.is_int32()
-        && let Some(packed) = data_v.int32_value(scope) {
-            let tag = packed >> 20;
-            if tag > 0
-                && let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, this)
-                    && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-                        if tag == 15 {
-                            crate::webidl::dom::domcore_node::node_text_content_set_impl(
-                                scope,
-                                this,
-                                args.get(0),
-                            );
-                        }
+        && let Some(packed) = data_v.int32_value(scope)
+    {
+        let tag = packed >> 20;
+        if tag > 0
+            && let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, this)
+        {
+            if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+                if tag == 15 {
+                    crate::webidl::dom::domcore_node::node_text_content_set_impl(
+                        scope,
+                        this,
+                        args.get(0),
+                    );
+                }
+                return None;
+            }
+            if (brand & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
+                != 0
+                && (brand & crate::dom_wrapper::DOM_BRAND_CDATA) == 0
+            {
+                match tag {
+                    15 => {
+                        crate::webidl::dom::domcore_node::node_text_content_set_impl(
+                            scope,
+                            this,
+                            args.get(0),
+                        );
                         return None;
                     }
+                    16 => {
+                        crate::webidl::dom::domcore_node::node_value_set_impl(
+                            scope,
+                            this,
+                            args.get(0),
+                        );
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
         }
+    }
     let global = scope.get_current_context().global(scope);
     let data = read_nl_slot(scope, global, data_v)?;
     let entry = nl_resolve_entry(scope, data, this)?;

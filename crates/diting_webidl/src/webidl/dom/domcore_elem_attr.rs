@@ -488,9 +488,7 @@ fn set_element_attr_impl(
         }) {
             if check_realm && !existed {
                 let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
-                if rid != 0 {
-                    crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", n_s, rid);
-                }
+                crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", n_s, rid);
             }
             super::named_access::on_elem_attr_mutated(scope, this, n_s);
             if !w.has_reactions() && !w.sh {
@@ -600,9 +598,7 @@ fn set_element_attr_impl(
         && let Some(nid) = nid_opt
     {
         let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
-        if rid != 0 {
-            crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", n_s, rid);
-        }
+        crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", n_s, rid);
     }
     if w.has_reactions() {
         handle_dom_attr_write(scope, global, this, &w, true);
@@ -1055,9 +1051,7 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
         && let Some(nid) = nid_opt
     {
         let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
-        if rid != 0 {
-            crate::dom_wrapper::record_attr_creation_realm(scope, nid, ns_str, &local_name, rid);
-        }
+        crate::dom_wrapper::record_attr_creation_realm(scope, nid, ns_str, &local_name, rid);
     }
     if w.has_reactions() {
         handle_dom_attr_write(scope, global, this, &w, false);

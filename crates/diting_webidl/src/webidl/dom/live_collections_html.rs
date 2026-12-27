@@ -18,7 +18,7 @@ use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 /// Returns `Some(root_nid)` when `root` is directly backed by the main `DomTree`
 /// (not a JS-fabricated `_IframeDocument` / `DOMParser` document carrying `_root`).
 #[inline]
-fn direct_dom_root_nid(
+pub(super) fn direct_dom_root_nid(
     scope: &mut v8::PinScope<'_, '_>,
     root: Local<'_, v8::Object>,
 ) -> Option<i32> {
@@ -45,7 +45,7 @@ fn direct_dom_root_nid(
 
 /// Walk strict element descendants of `root_nid` inside a single `DomReadView`
 /// borrow, pushing matching raw node IDs with zero V8 re-entry.
-fn filter_descendant_elements_direct(
+pub(super) fn filter_descendant_elements_direct(
     scope: &mut v8::PinScope<'_, '_>,
     root_nid: i32,
     mut pred: impl FnMut(&diting_dom::tree::Node, &diting_dom::diting_html5ever::QualName) -> bool,
@@ -100,7 +100,7 @@ fn filter_descendant_elements_direct(
 }
 
 /// Wrap matched node IDs into a V8 Array while honouring `__parserScriptCeiling`.
-fn wrap_nids_to_v8_array<'s>(
+pub(super) fn wrap_nids_to_v8_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     ids: Vec<i32>,
@@ -131,7 +131,7 @@ fn wrap_nids_to_v8_array<'s>(
 }
 
 #[inline]
-fn qualname_eq_str(name: &diting_dom::diting_html5ever::QualName, target: &str) -> bool {
+pub(super) fn qualname_eq_str(name: &diting_dom::diting_html5ever::QualName, target: &str) -> bool {
     match name.prefix.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => {
             target.len() == p.len() + 1 + name.local.len()
@@ -205,7 +205,7 @@ pub(crate) fn collect_descendant_elements_sel<'s>(
     out
 }
 
-fn collect_descendant_elements<'s>(
+pub(super) fn collect_descendant_elements<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
@@ -217,7 +217,7 @@ fn collect_descendant_elements<'s>(
 /// CSS type selector (matches HTML elements and lowercase foreign elements
 /// identically; uppercase/mixed-case queries like `createElementNS(..., "FOO")`
 /// keep the exact full scan while still benefiting from the DOM-epoch cache).
-fn is_simple_html_tag_selector(qn: &str) -> bool {
+pub(super) fn is_simple_html_tag_selector(qn: &str) -> bool {
     let b = qn.as_bytes();
     !b.is_empty()
         && b[0].is_ascii_lowercase()
@@ -226,7 +226,7 @@ fn is_simple_html_tag_selector(qn: &str) -> bool {
 }
 
 /// True for a simple ASCII CSS class identifier safe to pre-filter as `.tok`.
-fn is_simple_css_class_token(tok: &str) -> bool {
+pub(super) fn is_simple_css_class_token(tok: &str) -> bool {
     let b = tok.as_bytes();
     if b.is_empty() || b[0].is_ascii_digit() {
         return false;
@@ -238,7 +238,10 @@ fn is_simple_css_class_token(tok: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
 }
 
-fn elem_qualified_name(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
+pub(super) fn elem_qualified_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> String {
     let raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
     let ln = get_prop(scope, raw, "localName")
         .filter(|v| !v.is_null_or_undefined())
@@ -251,7 +254,7 @@ fn elem_qualified_name(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Objec
     }
 }
 
-fn split_ascii_ws(s: &str) -> Vec<&str> {
+pub(super) fn split_ascii_ws(s: &str) -> Vec<&str> {
     s.split(['\t', '\n', '\x0C', '\r', ' '])
         .filter(|t| !t.is_empty())
         .collect()
@@ -621,6 +624,11 @@ pub(crate) fn make_live_html_collection<'s>(
     a0: Option<Local<'_, v8::Value>>,
     a1: Option<Local<'_, v8::Value>>,
 ) -> Option<Local<'s, v8::Value>> {
+    if let Some(native) = super::live_collections_native::try_make_native_html_collection(
+        scope, global, owner, kind, a0, a1,
+    ) {
+        return Some(native);
+    }
     let spec = v8::Object::new(scope);
     set_prop_str(scope, spec, "kind", kind);
     if let Some(v0) = a0 {

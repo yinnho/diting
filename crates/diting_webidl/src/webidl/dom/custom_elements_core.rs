@@ -198,8 +198,7 @@ pub(crate) fn ce_set_upgraded(
 }
 
 pub(crate) fn ce_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
-    crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:ceEver")
-        .is_some_and(|v| v.boolean_value(scope))
+    super::domcore_scan::ce_ever_fast(scope, global)
 }
 
 pub(crate) fn ce_registry_for_el<'s>(
@@ -299,15 +298,19 @@ pub(crate) fn ce_get_binding<'s>(
     let Some(nobj) = as_obj(node) else {
         return win_ce;
     };
-    if let Some(doc_cer) =
-        get_prop(scope, nobj, "_customElementRegistry").filter(|v| v.is_object() && !v.is_null())
+    let fallback_ce = if let Some(doc_cer) =
+        get_prop(scope, nobj, "_customElementRegistry").filter(|v| v.is_null() || v.is_object())
     {
-        return doc_cer;
-    }
-    let fallback_ce = prop_obj(scope, nobj, "ownerDocument")
-        .and_then(|od| get_prop(scope, od, "_customElementRegistry"))
-        .filter(|v| v.is_object() && !v.is_null())
-        .unwrap_or(win_ce);
+        if !doc_cer.is_null() {
+            return doc_cer;
+        }
+        doc_cer
+    } else {
+        prop_obj(scope, nobj, "ownerDocument")
+            .and_then(|od| get_prop(scope, od, "_customElementRegistry"))
+            .filter(|v| v.is_null() || v.is_object())
+            .unwrap_or(win_ce)
+    };
     let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, nobj) else {
         return fallback_ce;
     };

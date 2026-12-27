@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 use v8::Local;
 
-use super::table::{collect_subtree_nids, with_wrappers_ref, with_wrappers_ref_mut};
+use super::table::{with_wrappers_ref, with_wrappers_ref_mut};
+use super::table_gc::collect_subtree_nids;
 use crate::dom_direct::{DirectDom, with_dom_tree_ref};
 
 pub(crate) struct RealmProtoEntry {
@@ -118,6 +119,9 @@ impl CreationRealmRegistry {
     }
 
     fn dec_attr_ref(&mut self, rid: u32) {
+        if rid == 0 {
+            return;
+        }
         let should_drop = if let Some(entry) = self.realm_protos.get_mut(&rid) {
             entry.live_attrs = entry.live_attrs.saturating_sub(1);
             entry.disposed && entry.live_nodes == 0 && entry.live_attrs == 0
@@ -153,8 +157,18 @@ impl CreationRealmRegistry {
         self.node_creation_realm.get(&nid).copied().unwrap_or(0)
     }
 
+    /// Record an attribute's creation realm as a sparse override whenever it
+    /// differs from the owning element's `node_realm(nid)`. Same-realm writes
+    /// (99.9% of iframe `innerHTML`/`setAttribute`/`className`/`classList`)
+    /// inherit `node_realm(nid)` with zero HashMap or String allocations.
     pub(crate) fn record_attr_realm(&mut self, nid: i32, ns: &str, local: &str, rid: u32) {
-        if nid < 0 || rid == 0 || !self.realm_protos.contains_key(&rid) {
+        if nid < 0 {
+            return;
+        }
+        if rid == self.node_realm(nid) {
+            return;
+        }
+        if rid != 0 && !self.realm_protos.contains_key(&rid) {
             return;
         }
         let key = (nid, ns.to_string(), local.to_string());
@@ -166,18 +180,24 @@ impl CreationRealmRegistry {
             .entry(nid)
             .or_default()
             .push((ns.to_string(), local.to_string()));
-        if let Some(entry) = self.realm_protos.get_mut(&rid) {
+        if rid != 0
+            && let Some(entry) = self.realm_protos.get_mut(&rid)
+        {
             entry.live_attrs = entry.live_attrs.saturating_add(1);
         }
     }
 
     pub(crate) fn attr_realm(&self, nid: i32, ns: &str, local: &str) -> u32 {
-        if self.attr_creation_realm.is_empty() || nid < 0 || !self.node_attr_keys.contains_key(&nid)
-        {
+        if nid < 0 {
             return 0;
         }
-        let key = (nid, ns.to_string(), local.to_string());
-        self.attr_creation_realm.get(&key).copied().unwrap_or(0)
+        if !self.attr_creation_realm.is_empty() && self.node_attr_keys.contains_key(&nid) {
+            let key = (nid, ns.to_string(), local.to_string());
+            if let Some(&rid) = self.attr_creation_realm.get(&key) {
+                return rid;
+            }
+        }
+        self.node_realm(nid)
     }
 
     pub(crate) fn remove_attr_realm(&mut self, nid: i32, ns: &str, local: &str) {
@@ -295,7 +315,7 @@ pub(crate) fn record_attr_creation_realm(
     local: &str,
     rid: u32,
 ) {
-    if nid < 0 || rid == 0 {
+    if nid < 0 {
         return;
     }
     let _ = with_wrappers_ref(scope, |tbl| {
@@ -338,8 +358,9 @@ pub(crate) fn remove_attr_creation_realm(
 }
 
 /// Stamp creation realm `rid` onto every node in the DOM subtree rooted at
-/// `root_nid` (optionally excluding `root_nid` itself) and onto every existing
-/// attribute on element nodes in that subtree.
+/// `root_nid` (optionally excluding `root_nid` itself). Attributes parsed with
+/// those elements inherit `node_realm(nid)` automatically with zero per-attr
+/// allocations.
 pub(crate) fn stamp_subtree_creation_realm(
     scope: &v8::PinScope<'_, '_>,
     root_nid: i32,
@@ -349,51 +370,36 @@ pub(crate) fn stamp_subtree_creation_realm(
     if root_nid < 0 || rid == 0 {
         return;
     }
-    let Some(collected) = with_dom_tree_ref(scope, |dom| {
-        let nids = collect_subtree_nids(dom, root_nid);
-        let mut nodes_and_attrs: Vec<(i32, Vec<(String, String)>)> = Vec::with_capacity(nids.len());
-        for nid in nids {
-            if !include_root && nid == root_nid {
-                continue;
-            }
-            let attrs = if dom.attribute_count(nid) > 0 {
-                dom.attributes_info(nid)
-                    .into_iter()
-                    .map(|r| (r.ns.unwrap_or_default(), r.local))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            nodes_and_attrs.push((nid, attrs));
-        }
-        nodes_and_attrs
-    }) else {
+    let Some(nids) = with_dom_tree_ref(scope, |dom| collect_subtree_nids(dom, root_nid)) else {
         return;
     };
-    if collected.is_empty() {
+    if nids.is_empty() {
         return;
     }
     let _ = with_wrappers_ref(scope, |tbl| {
         let mut t = tbl.borrow_mut();
-        for (nid, attrs) in collected {
-            t.creation_realms.set_node_realm(nid, rid);
-            for (ns, local) in attrs {
-                t.creation_realms.record_attr_realm(nid, &ns, &local, rid);
+        for nid in nids {
+            if !include_root && nid == root_nid {
+                continue;
             }
+            t.creation_realms.set_node_realm(nid, rid);
         }
     });
 }
 
 /// Zero-V8-FFI helper for Fast API attribute setters (`fast_el_set_attr`,
 /// `fast_el_class_name_set`): returns `true` iff any creation realm is active
-/// AND `nid` is not connected to the main document (meaning a newly added
-/// attribute may belong to a foreign/iframe document realm and must take the
-/// slow path).
+/// AND either `nid` has a non-main creation realm (may need a `0` override on
+/// cross-realm write) or `nid` is not connected to the main document.
 #[inline]
 pub(crate) fn needs_attr_realm_slow_path_by_addr(addr: usize, nid: i32) -> bool {
     crate::realm_state::with_active_realm_addr(addr, |st| {
-        if !st.dom_wrappers.borrow().creation_realms.is_active() {
+        let cr = &st.dom_wrappers.borrow().creation_realms;
+        if !cr.is_active() {
             return false;
+        }
+        if cr.node_realm(nid) != 0 {
+            return true;
         }
         let dom_opt = st.dom_tree.borrow().clone();
         dom_opt.is_none_or(|d| !DirectDom(&d).is_connected(nid))

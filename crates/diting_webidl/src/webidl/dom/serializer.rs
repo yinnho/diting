@@ -7,7 +7,7 @@ use crate::webidl::core::v8_util::{
 };
 use v8::{self, Local};
 
-use super::dom_wrap_sel::{mk_ctor, mk_fn};
+use super::dom_wrap_sel::{mk_ctor, mk_fn, wrap_nid_fast};
 use super::domcore_node::nid_i32;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
@@ -334,4 +334,261 @@ pub fn install_serializer(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         &[ser_fn.into()],
     );
     set_prop(scope, global, "XMLSerializer", ctor.into());
+}
+
+// ---------------------------------------------------------------------------
+// Detached `DOMParser` fast tree walkers (single-borrow `DomReadView` fast path
+// with JS fallback for synthetic nodes)
+// ---------------------------------------------------------------------------
+
+const MAX_DOMPARSER_WALK_DEPTH: usize = 256;
+
+pub(super) fn walk_find_tag<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'s, v8::Object>,
+    tag: &str,
+    is_html_doc: bool,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(root_nid) = crate::dom_wrapper::dom_node_nid(scope, node).filter(|&n| n >= 0) {
+        let found = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            let rv = h.0.read_view();
+            let cap = rv.node_slot_count();
+            let mut stack: Vec<(diting_dom::NodeId, usize)> = Vec::with_capacity(16);
+            stack.push((diting_dom::NodeId::new(root_nid as u32), 0));
+            let mut steps = 0usize;
+            while let Some((id, depth)) = stack.pop() {
+                steps += 1;
+                if steps > cap || depth >= MAX_DOMPARSER_WALK_DEPTH {
+                    continue;
+                }
+                let Some(n) = rv.get(id) else {
+                    continue;
+                };
+                if let Some(el) = n.as_element() {
+                    let matched = if is_html_doc && el.ns == diting_dom::diting_html5ever::ns!(html)
+                    {
+                        el.prefix.is_none() && el.local.as_str().eq_ignore_ascii_case(tag)
+                    } else {
+                        super::live_collections_html::qualname_eq_str(el, tag)
+                    };
+                    if matched {
+                        return Some(id.raw() as i32);
+                    }
+                }
+                let mut c = n.last_child;
+                let mut cs = 0usize;
+                while let Some(cid) = c {
+                    cs += 1;
+                    if cs > cap {
+                        break;
+                    }
+                    stack.push((cid, depth + 1));
+                    c = rv.get(cid).and_then(|cn| cn.prev_sibling);
+                }
+            }
+            None
+        })
+        .flatten();
+        return found.and_then(|id| as_obj(wrap_nid_fast(scope, global, id)));
+    }
+    walk_find_tag_depth(scope, node, tag, 0)
+}
+
+fn walk_find_tag_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+    tag: &str,
+    depth: usize,
+) -> Option<Local<'s, v8::Object>> {
+    if depth >= MAX_DOMPARSER_WALK_DEPTH || scope.is_execution_terminating() {
+        return None;
+    }
+    if prop_i32(scope, node, "nodeType") == Some(1)
+        && get_prop(scope, node, "tagName").is_some_and(|v| v.to_rust_string_lossy(scope) == tag)
+    {
+        return Some(node);
+    }
+    let children = prop_obj(scope, node, "children")?;
+    let len = prop_u32(scope, children, "length")
+        .unwrap_or(0)
+        .min(100_000);
+    for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
+        if let Some(ch) = idx_obj(scope, children, i)
+            && let Some(found) = walk_find_tag_depth(scope, ch, tag, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub(super) fn walk_collect_by_name<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'s, v8::Object>,
+    needle: &str,
+    out: &mut Vec<Local<'s, v8::Object>>,
+) {
+    if let Some(root_nid) = crate::dom_wrapper::dom_node_nid(scope, node).filter(|&n| n >= 0) {
+        let hits = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            let rv = h.0.read_view();
+            let cap = rv.node_slot_count();
+            let mut stack: Vec<(diting_dom::NodeId, usize)> = Vec::with_capacity(16);
+            stack.push((diting_dom::NodeId::new(root_nid as u32), 0));
+            let mut res = Vec::new();
+            let mut steps = 0usize;
+            while let Some((id, depth)) = stack.pop() {
+                steps += 1;
+                if steps > cap || depth >= MAX_DOMPARSER_WALK_DEPTH {
+                    continue;
+                }
+                let Some(n) = rv.get(id) else {
+                    continue;
+                };
+                if n.is_element() && n.get_attribute("name") == Some(needle) {
+                    res.push(id.raw() as i32);
+                }
+                let mut c = n.last_child;
+                let mut cs = 0usize;
+                while let Some(cid) = c {
+                    cs += 1;
+                    if cs > cap {
+                        break;
+                    }
+                    stack.push((cid, depth + 1));
+                    c = rv.get(cid).and_then(|cn| cn.prev_sibling);
+                }
+            }
+            res
+        })
+        .unwrap_or_default();
+        for id in hits {
+            if let Some(el) = as_obj(wrap_nid_fast(scope, global, id)) {
+                out.push(el);
+            }
+        }
+        return;
+    }
+    walk_collect_by_name_depth(scope, node, needle, out, 0);
+}
+
+fn walk_collect_by_name_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+    needle: &str,
+    out: &mut Vec<Local<'s, v8::Object>>,
+    depth: usize,
+) {
+    if depth >= MAX_DOMPARSER_WALK_DEPTH || scope.is_execution_terminating() {
+        return;
+    }
+    if prop_i32(scope, node, "nodeType") == Some(1)
+        && get_prop(scope, node, "getAttribute").is_some_and(|v| v.is_function())
+    {
+        let nk = v8_str(scope, "name");
+        if call_method(scope, node, "getAttribute", &[nk.into()])
+            .filter(|v| !v.is_null_or_undefined())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == needle)
+        {
+            out.push(node);
+        }
+    }
+    let Some(children) = prop_obj(scope, node, "children") else {
+        return;
+    };
+    let len = prop_u32(scope, children, "length")
+        .unwrap_or(0)
+        .min(100_000);
+    for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
+        if let Some(ch) = idx_obj(scope, children, i) {
+            walk_collect_by_name_depth(scope, ch, needle, out, depth + 1);
+        }
+    }
+}
+
+pub(super) fn walk_find_id<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'s, v8::Object>,
+    needle: &str,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(root_nid) = crate::dom_wrapper::dom_node_nid(scope, node).filter(|&n| n >= 0) {
+        let found = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            let rv = h.0.read_view();
+            let cap = rv.node_slot_count();
+            let mut stack: Vec<(diting_dom::NodeId, usize)> = Vec::with_capacity(16);
+            stack.push((diting_dom::NodeId::new(root_nid as u32), 0));
+            let mut steps = 0usize;
+            while let Some((id, depth)) = stack.pop() {
+                steps += 1;
+                if steps > cap || depth >= MAX_DOMPARSER_WALK_DEPTH {
+                    continue;
+                }
+                let Some(n) = rv.get(id) else {
+                    continue;
+                };
+                if n.is_element() && n.get_attribute("id") == Some(needle) {
+                    return Some(id.raw() as i32);
+                }
+                let mut c = n.last_child;
+                let mut cs = 0usize;
+                while let Some(cid) = c {
+                    cs += 1;
+                    if cs > cap {
+                        break;
+                    }
+                    stack.push((cid, depth + 1));
+                    c = rv.get(cid).and_then(|cn| cn.prev_sibling);
+                }
+            }
+            None
+        })
+        .flatten();
+        return found.and_then(|id| as_obj(wrap_nid_fast(scope, global, id)));
+    }
+    walk_find_id_depth(scope, node, needle, 0)
+}
+
+fn walk_find_id_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+    needle: &str,
+    depth: usize,
+) -> Option<Local<'s, v8::Object>> {
+    if depth >= MAX_DOMPARSER_WALK_DEPTH || scope.is_execution_terminating() {
+        return None;
+    }
+    if prop_i32(scope, node, "nodeType") == Some(1)
+        && get_prop(scope, node, "getAttribute").is_some_and(|v| v.is_function())
+    {
+        let idk = v8_str(scope, "id");
+        if call_method(scope, node, "getAttribute", &[idk.into()])
+            .filter(|v| !v.is_null_or_undefined())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == needle)
+        {
+            return Some(node);
+        }
+    }
+    let children = prop_obj(scope, node, "children")?;
+    let len = prop_u32(scope, children, "length")
+        .unwrap_or(0)
+        .min(100_000);
+    for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
+        if let Some(ch) = idx_obj(scope, children, i)
+            && let Some(found) = walk_find_id_depth(scope, ch, needle, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
 }

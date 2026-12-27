@@ -308,9 +308,7 @@ fn dtl_write_str(
         }) {
             if check_realm && !existed {
                 let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, el);
-                if rid != 0 {
-                    crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", "class", rid);
-                }
+                crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", "class", rid);
             }
             if w.has_reactions() || w.conn || w.sh {
                 super::domcore_elem_attr::finish_class_name_write(scope, el, &w);
@@ -1294,24 +1292,13 @@ pub fn install_wrap_lifetime(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     def_hidden_fn(scope, global, "_cacheLive", 1, cb_cache_live);
 }
 
-/// Pre-unpacked fast path for `frag.appendChild(div)` and detached plain
-/// appends when the caller already unpacked `(pnid, pbrand)` and `(cnid, cbrand)`.
 #[inline]
-pub(crate) fn try_append_child_detached_packed(
-    scope: &mut v8::PinScope<'_, '_>,
-    pnid: i32,
-    pbrand: i32,
-    cnid: i32,
-    cbrand: i32,
-) -> bool {
+fn detached_append_brands_safe(pbrand: i32, cbrand: i32) -> bool {
     use crate::dom_wrapper::{
         DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
-        DOM_BRAND_TEXT, HTML_TAG_FORM, HTML_TAG_INPUT, HTML_TAG_SCRIPT, HTML_TAG_SELECT,
-        HTML_TAG_STYLE, HTML_TAG_TEMPLATE, detached_append_realm_ready, dom_brand_tag_id,
+        DOM_BRAND_TEXT, HTML_TAG_FORM, HTML_TAG_IFRAME, HTML_TAG_INPUT, HTML_TAG_LINK,
+        HTML_TAG_SCRIPT, HTML_TAG_SELECT, HTML_TAG_STYLE, HTML_TAG_TEMPLATE, dom_brand_tag_id,
     };
-    if pnid < 0 || cnid < 0 || pnid == cnid {
-        return false;
-    }
     if (pbrand & (DOM_BRAND_ELEMENT | DOM_BRAND_FRAGMENT)) == 0
         || (pbrand & DOM_BRAND_SHADOW_ROOT) != 0
     {
@@ -1330,8 +1317,8 @@ pub(crate) fn try_append_child_detached_packed(
     }
     if (cbrand & DOM_BRAND_ELEMENT) != 0 {
         let ctag = dom_brand_tag_id(cbrand);
-        // Exclude form-associated / fieldset / legend / script / style / template
-        // elements so FACE sync and special-element hooks are guaranteed no-ops.
+        // Exclude form-associated / fieldset / legend / script / style / link /
+        // template / iframe elements so special-element hooks are no-ops.
         if ctag == 0
             || matches!(
                 ctag,
@@ -1342,7 +1329,9 @@ pub(crate) fn try_append_child_detached_packed(
                     | 15 /* textarea */
                     | HTML_TAG_SCRIPT
                     | HTML_TAG_STYLE
+                    | HTML_TAG_LINK
                     | HTML_TAG_TEMPLATE
+                    | HTML_TAG_IFRAME
                     | 80 /* fieldset */
                     | 81 /* legend */
                     | 82 /* output */
@@ -1354,7 +1343,23 @@ pub(crate) fn try_append_child_detached_packed(
     } else if (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT)) == 0 {
         return false;
     }
-    let Some(has_gc) = detached_append_realm_ready(scope) else {
+    true
+}
+
+/// Pre-unpacked fast path for `frag.appendChild(div)` and detached plain
+/// appends when the caller already unpacked `(pnid, pbrand)` and `(cnid, cbrand)`.
+#[inline]
+pub(crate) fn try_append_child_detached_packed(
+    scope: &mut v8::PinScope<'_, '_>,
+    pnid: i32,
+    pbrand: i32,
+    cnid: i32,
+    cbrand: i32,
+) -> bool {
+    if pnid < 0 || cnid < 0 || pnid == cnid || !detached_append_brands_safe(pbrand, cbrand) {
+        return false;
+    }
+    let Some(has_gc) = crate::dom_wrapper::detached_append_realm_ready(scope) else {
         return false;
     };
     if crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
@@ -1385,7 +1390,7 @@ pub(crate) fn try_append_child_detached_packed(
 /// Zero-`global` / zero-`sr_slot_arr` fast path for `frag.appendChild(div)`
 /// (and appending plain leaf/text-only nodes into any detached plain Element
 /// or DocumentFragment). Falls back (`false`) before mutating on any complex
-/// case (connected tree, MO, shadow roots, foreign docs, special elements,
+/// case (connected tree, MO, shadow roots, live iframes, special elements,
 /// non-leaf subtrees, or live ranges when reparenting).
 #[inline]
 pub(crate) fn try_append_child_detached_fast(
@@ -1403,5 +1408,38 @@ pub(crate) fn try_append_child_detached_fast(
     else {
         return false;
     };
+    if !matches!(
+        crate::dom_wrapper::cached_realm_doc_flags(scope),
+        Some((0, _))
+    ) {
+        if pnid < 0
+            || cnid < 0
+            || pnid == cnid
+            || !detached_append_brands_safe(pbrand, cbrand)
+            || crate::dom_wrapper::is_doc_root_nid(scope, cnid)
+            || crate::dom_wrapper::wrapper_is_in_live_iframe(scope, pnid)
+            || crate::dom_wrapper::wrapper_is_in_live_iframe(scope, cnid)
+        {
+            return false;
+        }
+        let p_od = crate::webidl::core::v8_util::owner_doc_get(scope, this.into());
+        let c_od = crate::webidl::core::v8_util::owner_doc_get(scope, child.into());
+        let same_od = match (p_od, c_od) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.strict_equals(b),
+            _ => false,
+        };
+        if !same_od {
+            return false;
+        }
+        if crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.append_child_detached_fast(dom, h, pnid, cnid, false)
+        }) == Some(true)
+        {
+            drain_pending_gc(scope);
+            return true;
+        }
+        return false;
+    }
     try_append_child_detached_packed(scope, pnid, pbrand, cnid, cbrand)
 }

@@ -58,7 +58,7 @@ fn el_attr_name(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> Opti
     crate::webidl::svg::svg_values::el_get_attr(scope, el, "name")
 }
 
-fn lookup_single<'s>(
+pub(crate) fn lookup_single<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     arr: Local<'_, v8::Array>,
     name: &str,
@@ -184,7 +184,10 @@ pub(crate) fn lookup_controls<'s>(
     }
 }
 
-fn supported_names(scope: &mut v8::PinScope<'_, '_>, arr: Local<v8::Array>) -> Vec<String> {
+pub(crate) fn supported_names(
+    scope: &mut v8::PinScope<'_, '_>,
+    arr: Local<v8::Array>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let idk = istr(scope, b"id");
@@ -320,6 +323,10 @@ pub(crate) fn get_coll_ctx<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local
 }
 
 webidl_cb!(fn cb_coll_len_get(scope, args, mut rv) {
+    if let Some(len) = super::live_collections_native::native_hc_len(scope, args.this()) {
+        rv.set_uint32(len);
+        return;
+    }
     let Some(ctx) = get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
@@ -354,15 +361,29 @@ webidl_cb!(fn cb_coll_len_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_coll_item(scope, args, mut rv) {
+    let this = args.this();
+    const PRE: &str = "Failed to execute 'item' on 'HTMLCollection'";
+    if super::live_collections_native::is_native_hc(scope, this) {
+        if !require_args(scope, args.length(), 1, PRE) {
+            return;
+        }
+        let Some(idx_f) = unsigned_long(scope, args.get(0), PRE) else {
+            return;
+        };
+        if let Some(val) = super::live_collections_native::native_hc_item(scope, this, idx_f as u32)
+        {
+            rv.set(val);
+        }
+        return;
+    }
     let Some(ctx) = get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = store_slot(scope, ctx, args.this().into()) else {
+    let Some(st) = store_slot(scope, ctx, this.into()) else {
         illegal_invocation(scope);
         return;
     };
-    const PRE: &str = "Failed to execute 'item' on 'HTMLCollection'";
     if !require_args(scope, args.length(), 1, PRE) {
         return;
     }
@@ -381,15 +402,28 @@ webidl_cb!(fn cb_coll_item(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_coll_named_item(scope, args, mut rv) {
+    let this = args.this();
+    const PRE: &str = "Failed to execute 'namedItem' on 'HTMLCollection'";
+    if super::live_collections_native::is_native_hc(scope, this) {
+        if !require_args(scope, args.length(), 1, PRE) {
+            return;
+        }
+        let Some(name) = dom_string(scope, args.get(0), PRE) else {
+            return;
+        };
+        if let Some(v) = super::live_collections_native::native_hc_named_item(scope, this, &name) {
+            rv.set(v);
+        }
+        return;
+    }
     let Some(ctx) = get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = store_slot(scope, ctx, args.this().into()) else {
+    let Some(st) = store_slot(scope, ctx, this.into()) else {
         illegal_invocation(scope);
         return;
     };
-    const PRE: &str = "Failed to execute 'namedItem' on 'HTMLCollection'";
     if !require_args(scope, args.length(), 1, PRE) {
         return;
     }

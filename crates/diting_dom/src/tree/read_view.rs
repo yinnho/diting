@@ -37,6 +37,10 @@ impl DomReadView<'_> {
         !self.0.template_hosts_by_contents.is_empty()
     }
 
+    pub fn template_host(&self, contents: NodeId) -> Option<NodeId> {
+        self.0.template_hosts_by_contents.get(&contents).copied()
+    }
+
     pub fn is_connected(&self, id: NodeId) -> bool {
         DomTree::is_connected_inner(&self.0, id)
     }

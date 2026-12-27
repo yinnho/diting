@@ -952,8 +952,7 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
                 }
             }
         }
-        if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:ceEver")
-            .is_some_and(|v| v.boolean_value(scope))
+        if super::domcore_scan::ce_ever_fast(scope, global)
             && (get_prop(scope, global, "document")
                 .is_some_and(|d| d.strict_equals(this_doc.into()))
                 || get_prop(scope, this_doc, "_customElementRegistry")

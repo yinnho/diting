@@ -239,14 +239,27 @@ fn live_nl_items<'s>(
 /// for caching DomTree-backed live collections safely across O(N) iteration.
 /// Returns `None` when the DomTree epoch op is unavailable (so caching degrades
 /// safely to live recomputation).
+#[inline]
+pub(crate) fn live_cache_stamp_raw(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<(u64, u64, i32)> {
+    let dom_ep = crate::dom_direct::with_dom_tree_ref(scope, |h| h.dom_mutation_epoch())?;
+    let js_ep = crate::dom_core::with_dom_core_ref(scope, |c| c.mutation_epoch()).unwrap_or(0);
+    let ck = crate::webidl::core::v8_util::istr(scope, b"__parserScriptCeiling");
+    let ceil = global
+        .get(scope, ck.into())
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    Some((dom_ep, js_ep, ceil))
+}
+
 pub(crate) fn live_cache_stamp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<(f64, f64, i32)> {
-    let dom_ep = crate::dom_direct::with_dom_tree_ref(scope, |h| h.dom_mutation_epoch())? as f64;
-    let js_ep = crate::webidl::core::bootstrap::current_mutation_epoch(scope, global);
-    let ceil = prop_i32(scope, global, "__parserScriptCeiling").unwrap_or(-1);
-    Some((dom_ep, js_ep, ceil))
+    let (dom_ep, js_ep, ceil) = live_cache_stamp_raw(scope, global)?;
+    Some((dom_ep as f64, js_ep as f64, ceil))
 }
 
 pub(crate) fn read_cached_array<'s>(
@@ -341,41 +354,66 @@ fn native_nl_parts<'s>(
     Some((owner, kind))
 }
 
+const NL_CACHE_VALID_BIT: usize = 1usize << 47;
+const NL_CACHE_EP_MASK: u64 = (1u64 << 46) - 1;
+
+#[inline(always)]
+fn pack_nl_cache_ep(ep: u64) -> usize {
+    NL_CACHE_VALID_BIT | (((ep & NL_CACHE_EP_MASK) as usize) << 1)
+}
+
+#[inline(always)]
+fn pack_nl_cache_ceil(ceil: i32) -> usize {
+    NL_CACHE_VALID_BIT | (((ceil as u32) as usize) << 1)
+}
+
 #[inline]
 fn native_nl_read_cache<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     holder: Local<'_, v8::Object>,
-    stamp: (f64, f64, i32),
+    stamp: (u64, u64, i32),
 ) -> Option<Local<'s, v8::Array>> {
+    // SAFETY: `holder` has verified `NL_PACKED_FIELD_COUNT` (7); slots 4..=6
+    // hold either `0` (initial uncached nullptr) or aligned-pointer stamps.
+    let s_dom = unsafe { holder.get_aligned_pointer_from_internal_field(4, DOM_PTR_TAG) } as usize;
+    if s_dom != pack_nl_cache_ep(stamp.0) {
+        return None;
+    }
+    let s_js = unsafe { holder.get_aligned_pointer_from_internal_field(5, DOM_PTR_TAG) } as usize;
+    if s_js != pack_nl_cache_ep(stamp.1) {
+        return None;
+    }
+    let s_ceil = unsafe { holder.get_aligned_pointer_from_internal_field(6, DOM_PTR_TAG) } as usize;
+    if s_ceil != pack_nl_cache_ceil(stamp.2) {
+        return None;
+    }
     let raw = holder.get_internal_field(scope, 3)?;
     let val: Local<v8::Value> = raw.try_into().ok()?;
-    let cache = Local::<v8::Array>::try_from(val).ok()?;
-    let d = cache.get_index(scope, 0)?.number_value(scope)?;
-    let j = cache.get_index(scope, 1)?.number_value(scope)?;
-    let c = cache.get_index(scope, 2)?.int32_value(scope)?;
-    if d == stamp.0 && j == stamp.1 && c == stamp.2 {
-        cache.get_index(scope, 3).and_then(as_arr)
-    } else {
-        None
-    }
+    Local::<v8::Array>::try_from(val).ok()
 }
 
 #[inline]
 fn native_nl_store_cache(
-    scope: &mut v8::PinScope<'_, '_>,
     holder: Local<'_, v8::Object>,
-    stamp: (f64, f64, i32),
+    stamp: (u64, u64, i32),
     arr: Local<'_, v8::Array>,
 ) {
-    let cache = v8::Array::new(scope, 4);
-    let vd = v8::Number::new(scope, stamp.0);
-    let vj = v8::Number::new(scope, stamp.1);
-    let vc = v8::Integer::new(scope, stamp.2);
-    cache.set_index(scope, 0, vd.into());
-    cache.set_index(scope, 1, vj.into());
-    cache.set_index(scope, 2, vc.into());
-    cache.set_index(scope, 3, arr.into());
-    holder.set_internal_field(3, cache.into());
+    holder.set_internal_field(3, arr.into());
+    holder.set_aligned_pointer_in_internal_field(
+        4,
+        pack_nl_cache_ep(stamp.0) as *const std::ffi::c_void,
+        DOM_PTR_TAG,
+    );
+    holder.set_aligned_pointer_in_internal_field(
+        5,
+        pack_nl_cache_ep(stamp.1) as *const std::ffi::c_void,
+        DOM_PTR_TAG,
+    );
+    holder.set_aligned_pointer_in_internal_field(
+        6,
+        pack_nl_cache_ceil(stamp.2) as *const std::ffi::c_void,
+        DOM_PTR_TAG,
+    );
 }
 
 fn native_nl_items<'s>(
@@ -411,13 +449,15 @@ fn native_nl_array<'s>(
 ) -> Local<'s, v8::Array> {
     let can_cache = kind != NL_KIND_LABELS
         && (dom_node_nid_and_brand(scope, owner).is_some() || nid_val(scope, owner).is_number());
-    let stamp = can_cache.then(|| live_cache_stamp(scope, global)).flatten();
+    let stamp = can_cache
+        .then(|| live_cache_stamp_raw(scope, global))
+        .flatten();
     if let Some(arr) = stamp.and_then(|st| native_nl_read_cache(scope, holder, st)) {
         return arr;
     }
     let arr = vec_to_v8_array(native_nl_items(scope, global, holder, owner, kind), scope);
     if let Some(st) = stamp {
-        native_nl_store_cache(scope, holder, st, arr);
+        native_nl_store_cache(holder, st, arr);
     }
     arr
 }

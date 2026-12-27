@@ -51,6 +51,7 @@ pub(crate) mod intersection_root;
 pub(crate) mod intersection_v2;
 pub(crate) mod live_collections;
 pub(crate) mod live_collections_html;
+pub(crate) mod live_collections_native;
 pub(crate) mod named_access;
 pub(crate) mod range;
 pub(crate) mod range_mut;
