@@ -367,21 +367,25 @@ fn keychain_password() -> Result<Vec<u8>, String> {
 }
 
 fn chrome_key(password: &[u8]) -> [u8; 16] {
+    let dk = diting::diting_js::ops::crypto_boring::pbkdf2_hmac(
+        "SHA-1",
+        password,
+        b"saltysalt",
+        1003,
+        16,
+    )
+    .expect("BoringSSL PBKDF2-HMAC-SHA1");
     let mut key = [0u8; 16];
-    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, b"saltysalt", 1003, &mut key);
+    key.copy_from_slice(&dk);
     key
 }
 
 /// Open one `encrypted_value`. None = not something this build can decrypt.
 fn chrome_decrypt(key: &[u8; 16], host: &str, enc: &[u8]) -> Option<String> {
-    use cbc::cipher::block_padding::Pkcs7;
-    use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
     let body = enc.strip_prefix(b"v10")?;
-    let plain = cbc::Decryptor::<aes::Aes128>::new_from_slices(key, &[b' '; 16])
-        .ok()?
-        .decrypt_padded_vec::<Pkcs7>(body)
-        .ok()?;
-    let digest = <sha2::Sha256 as sha2::Digest>::digest(host.as_bytes());
+    let plain =
+        diting::diting_js::ops::crypto_boring::aes_cbc(false, key, &[b' '; 16], body).ok()?;
+    let digest = diting::diting_js::ops::crypto_boring::sha256(host.as_bytes());
     let value = match plain.strip_prefix(digest.as_slice()) {
         Some(rest) => rest.to_vec(),
         None => plain,
@@ -446,18 +450,16 @@ mod tests {
     const KEY_PW: &[u8] = b"fixture-safe-storage";
 
     fn enc(key: &[u8; 16], host: &str, value: &str, hashed: bool) -> Vec<u8> {
-        use cbc::cipher::block_padding::Pkcs7;
-        use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
         let mut plain = Vec::new();
         if hashed {
-            plain.extend_from_slice(&<sha2::Sha256 as sha2::Digest>::digest(host.as_bytes()));
+            plain.extend_from_slice(&diting::diting_js::ops::crypto_boring::sha256(
+                host.as_bytes(),
+            ));
         }
         plain.extend_from_slice(value.as_bytes());
         let mut out = b"v10".to_vec();
         out.extend(
-            cbc::Encryptor::<aes::Aes128>::new_from_slices(key, &[b' '; 16])
-                .unwrap()
-                .encrypt_padded_vec::<Pkcs7>(&plain),
+            diting::diting_js::ops::crypto_boring::aes_cbc(true, key, &[b' '; 16], &plain).unwrap(),
         );
         out
     }

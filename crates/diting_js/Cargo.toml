@@ -79,49 +79,10 @@ diting_ops = { path = "../diting_ops" }
 # bumps are our call (fingerprint self-consistency).
 v8 = { version = "=158.1.0", default-features = false, features = ["simdutf"] }
 base64 = "0.23"
-sha1 = "0.11"
-sha2 = "0.11"
-# WebCrypto (crypto.subtle) secret-key primitives. RustCrypto, pure Rust, no
-# CMake/OpenSSL, unify on the digest 0.11 / cipher 0.5 stack already in tree.
-hmac = "0.13"
-aes = "0.9"
-# ghash: AES-GCM by hand (any IV length, truncated tags — Chrome takes
-# both; aes-gcm pins them as type parameters). Same instance diting-browser's
-# aes-gcm pulls in.
-ghash = "0.6"
-cbc = { version = "0.2", features = ["alloc"] }
-pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
-hkdf = "0.13"
-# ECDSA (P-256/P-384) for crypto.subtle — same RustCrypto family as the
-# secret-key ops, all four crates move in lockstep (0.14 rides ecdsa 0.17 +
-# elliptic-curve 0.14 + rand_core 0.9). `ecdsa` is a direct dep for the
-# hazmat prehash traits; p256/p384 with arithmetic+pkcs8 for key
-# encode/decode. Key generation uses Generate::generate() (ambient OS RNG,
-# enabled by the std→getrandom feature chain).
-ecdsa = { version = "0.17", default-features = false, features = ["digest", "pkcs8", "pem", "std"] }
-p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "std"] }
-p384 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "std"] }
-p521 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "std"] }
-# sec1: the ECPrivateKey structure inside PKCS#8, decoded by hand so the
-# import can check what Chrome checks (curve params, embedded public key).
-# Same instance elliptic-curve already pulls in.
-sec1 = { version = "0.8", default-features = false, features = ["der"] }
-# Ed25519 for crypto.subtle: core sign/verify only; DER wrapping is done by hand
-# in the JS shim (fixed 16/12-byte prefixes) and seeds come from op_random_bytes.
-ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize", "alloc"] }
-curve25519-dalek = { version = "5", default-features = false }
-# rsa 0.10-rc: num-bigint → crypto-bigint, rides the digest 0.11 line
-# (sha2 is a mandatory dep; our own sha1/sha2 0.11 pins are the same crate
-# instances, so the scheme types bind directly — no feature pins needed).
-# hazmat: the unchecked keygen — Chrome generates RSA from 512 bits, rsa's
-# checked keygen floors at 1024 (the 512 floor is enforced in crypto_rsa.rs).
-rsa = { version = "=0.10.0-rc.21", features = ["hazmat"] }
-# rsa re-exports rand_core, so no own pin. getrandom rides 0.4 with the
-# rsa rc (rand_core 0.6 → getrandom 0.2 is gone); sys_rng exposes SysRng
-# implementing rand_core 0.10's TryRng.
-getrandom = { version = "0.4", features = ["sys_rng"] }
-# ML-KEM-768/1024. Same vendored BoringSSL the TLS stack already links;
-# `mlkem` only checks the symbols exist. ML-KEM-512 is not in this snapshot.
+getrandom = "0.4"
+# WebCrypto (RSA, ECDSA/ECDH P-256/384/521, Ed25519, X25519, AES-GCM/CBC/CTR/KW,
+# ChaCha20-Poly1305, HMAC, HKDF, PBKDF2, SHA-1/256/384/512/512-224) + ML-KEM-768/1024
+# all ride the same statically linked BoringSSL (`btls-sys`) the TLS stack uses.
 btls-sys = { version = "0.5.6", features = ["mlkem"] }
 
 # Enable V8 pointer compression on the 3 targets where denoland/rusty_v8 v158.1.0

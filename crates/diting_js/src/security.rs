@@ -1486,15 +1486,15 @@ fn sources_allow_url(sources: &[SourceExpr], doc_url: Option<&Url>, target_url: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::crypto_boring::{sha256, sha384};
     use base64::engine::general_purpose::STANDARD;
-    use sha2::{Digest, Sha256, Sha384};
 
     #[test]
     fn sri_strongest_hash_and_unknown_algo_fallback() {
         let body = b"console.log('hello');";
-        let sha256_b64 = STANDARD.encode(Sha256::digest(body));
-        let sha384_b64 = STANDARD.encode(Sha384::digest(body));
-        let bad_sha384 = STANDARD.encode(Sha384::digest(b"tampered"));
+        let sha256_b64 = STANDARD.encode(sha256(body));
+        let sha384_b64 = STANDARD.encode(sha384(body));
+        let bad_sha384 = STANDARD.encode(sha384(b"tampered"));
 
         assert!(verify_subresource_integrity(body, ""));
         assert!(verify_subresource_integrity(body, "md5-abcdef123456"));
@@ -1540,7 +1540,7 @@ mod tests {
     fn csp_script_nonce_hash_connect_and_meta_frame_ancestors() {
         let doc = Url::parse("https://app.example.com/page").unwrap();
         let code = "window.__ok = 1;";
-        let code_hash = STANDARD.encode(Sha256::digest(code.as_bytes()));
+        let code_hash = STANDARD.encode(sha256(code.as_bytes()));
 
         let mut csp = CspPolicyList::default();
         csp.add_header_value(&format!(
@@ -1665,8 +1665,8 @@ mod tests {
         let raw_rel = "./worklet_module.js";
         let resolved_w =
             Url::parse("https://web-platform.test:8443/csp/worklet_module.js").unwrap();
-        let rel_hash = STANDARD.encode(Sha256::digest(raw_rel.as_bytes()));
-        let bare_hash = STANDARD.encode(Sha256::digest(b"worklet_module.js"));
+        let rel_hash = STANDARD.encode(sha256(raw_rel.as_bytes()));
+        let bare_hash = STANDARD.encode(sha256(b"worklet_module.js"));
 
         let mut wk_allow = CspPolicyList::default();
         wk_allow.add_header_value(&format!("script-src 'url-sha256-{rel_hash}'"));

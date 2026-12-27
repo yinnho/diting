@@ -109,12 +109,9 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 # linked — V8's Temporal pulls it in — so this line adds the name, not code.
 icu_locale_core = { version = "2", features = ["alloc"] }
 
-# #26 browser-profile import: Chrome macOS cookies are AES-128-CBC under a
-# PBKDF2-HMAC-SHA1 key; the snapshot copy of the profile db lives in a
-# private TempDir. Same versions the engine's WebCrypto already locks.
-aes = "0.9"
-cbc = { version = "0.2", features = ["alloc"] }
-pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+# #26 browser-profile import uses `diting_js::ops::crypto_boring` (BoringSSL);
+# `sha1` stays for RFC 6455 `Sec-WebSocket-Accept` in `ws_upgrade.rs` (same
+# crate version `tungstenite 0.30` already locks).
 sha1 = "0.11"
 tempfile = "3"
 # On macOS, override C/C++ malloc/free/new/delete via mimalloc's zone + symbol

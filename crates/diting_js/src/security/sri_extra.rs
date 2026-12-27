@@ -7,9 +7,10 @@ use std::collections::HashMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signature, VerifyingKey};
-use sha2::{Digest, Sha256, Sha384, Sha512};
 use url::Url;
+
+use crate::ops::crypto_boring::{sha256, sha384, sha512};
+use crate::ops::ed25519::verify_ed25519;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HashAlgo {
@@ -33,9 +34,9 @@ impl HashAlgo {
 
     pub fn digest(self, data: &[u8]) -> Vec<u8> {
         match self {
-            Self::Sha256 => Sha256::digest(data).to_vec(),
-            Self::Sha384 => Sha384::digest(data).to_vec(),
-            Self::Sha512 => Sha512::digest(data).to_vec(),
+            Self::Sha256 => sha256(data).to_vec(),
+            Self::Sha384 => sha384(data).to_vec(),
+            Self::Sha512 => sha512(data).to_vec(),
         }
     }
 
@@ -322,9 +323,9 @@ pub fn verify_unencoded_digest_headers(
     };
     for (alg, expected) in &entries {
         let actual: Vec<u8> = match alg.as_str() {
-            "sha-256" => Sha256::digest(body).to_vec(),
-            "sha-384" => Sha384::digest(body).to_vec(),
-            "sha-512" => Sha512::digest(body).to_vec(),
+            "sha-256" => sha256(body).to_vec(),
+            "sha-384" => sha384(body).to_vec(),
+            "sha-512" => sha512(body).to_vec(),
             _ => continue,
         };
         if actual != *expected {
@@ -735,12 +736,6 @@ pub fn verify_http_message_signatures(
                     entry.label
                 ));
             };
-            let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) else {
-                return Err(format!(
-                    "Invalid Ed25519 verifying key for '{}'",
-                    entry.label
-                ));
-            };
             let Some(sig_base) = build_signature_base(entry, headers, status, req_url.as_ref())
             else {
                 return Err(format!(
@@ -748,8 +743,7 @@ pub fn verify_http_message_signatures(
                     entry.label
                 ));
             };
-            let sig = Signature::from_bytes(&sig_arr);
-            if vk.verify_strict(sig_base.as_bytes(), &sig).is_err() {
+            if !verify_ed25519(&pk_arr, &sig_arr, sig_base.as_bytes()) {
                 return Err(format!(
                     "Ed25519 HTTP message signature verification failed for '{}'",
                     entry.label

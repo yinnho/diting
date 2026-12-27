@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use diting_ops::diting_op;
 
+use super::crypto_boring::{self, EcCurve};
 use super::crypto_keccak::{sha3_256, sha3_512, shake128_sponge, shake256, shake256_sponge};
 use super::crypto_secret::crypto_err;
 use super::mlkem::{mlkem_decap, mlkem_encap, mlkem_generate, mlkem_public};
@@ -530,29 +531,27 @@ fn hybrid_expand_seed(
         HybridKind::Mlkem768X25519 => {
             let mut sk_t = [0u8; 32];
             prg.squeeze_into(&mut sk_t);
-            let pk_t = curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(sk_t)
-                .to_bytes()
-                .to_vec();
+            let pk_t = crypto_boring::x25519_public(&sk_t).to_vec();
             Ok((seed_pq, sk_t.to_vec(), pk_t))
         }
         HybridKind::Mlkem768P256 => {
-            use p256::elliptic_curve::sec1::ToSec1Point;
             let mut sk_bytes = [0u8; 32];
             loop {
                 prg.squeeze_into(&mut sk_bytes);
-                if let Ok(sk) = p256::SecretKey::from_slice(&sk_bytes) {
-                    let pk_t = sk.public_key().to_sec1_point(false).as_bytes().to_vec();
+                if let Some(sk) = crypto_boring::ec_key_from_scalar(EcCurve::P256, &sk_bytes) {
+                    let pk_t = crypto_boring::ec_key_uncompressed_sec1(&sk, EcCurve::P256)
+                        .ok_or_else(|| crypto_err("P-256 public key derivation failed"))?;
                     return Ok((seed_pq, sk_bytes.to_vec(), pk_t));
                 }
             }
         }
         HybridKind::Mlkem1024P384 => {
-            use p384::elliptic_curve::sec1::ToSec1Point;
             let mut sk_bytes = [0u8; 48];
             loop {
                 prg.squeeze_into(&mut sk_bytes);
-                if let Ok(sk) = p384::SecretKey::from_slice(&sk_bytes) {
-                    let pk_t = sk.public_key().to_sec1_point(false).as_bytes().to_vec();
+                if let Some(sk) = crypto_boring::ec_key_from_scalar(EcCurve::P384, &sk_bytes) {
+                    let pk_t = crypto_boring::ec_key_uncompressed_sec1(&sk, EcCurve::P384)
+                        .ok_or_else(|| crypto_err("P-384 public key derivation failed"))?;
                     return Ok((seed_pq, sk_bytes.to_vec(), pk_t));
                 }
             }
@@ -610,56 +609,44 @@ fn hybrid_encap(kind: HybridKind, ek: &[u8]) -> Result<Vec<u8>, diting_runtime::
         HybridKind::Mlkem768X25519 => {
             let mut eph = [0u8; 32];
             getrandom::fill(&mut eph).map_err(crypto_err)?;
-            let ct = curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(eph)
-                .to_bytes()
-                .to_vec();
+            let ct = crypto_boring::x25519_public(&eph).to_vec();
             let peer_arr: [u8; 32] = ek_t.try_into().unwrap();
-            let shared = curve25519_dalek::montgomery::MontgomeryPoint(peer_arr)
-                .mul_clamped(eph)
-                .to_bytes();
-            if shared.iter().all(|&b| b == 0) {
-                return Err(crypto_err("X25519 shared secret is all zero"));
-            }
+            let shared = crypto_boring::x25519_derive(&eph, &peer_arr)
+                .ok_or_else(|| crypto_err("X25519 shared secret is all zero"))?;
             (ct, shared.to_vec())
         }
         HybridKind::Mlkem768P256 => {
-            use p256::elliptic_curve::sec1::ToSec1Point;
-            let peer = p256::PublicKey::from_sec1_bytes(ek_t)
-                .map_err(|_| crypto_err("invalid P-256 public key"))?;
             if ek_t.first() != Some(&4) {
                 return Err(crypto_err("P-256 public key must be uncompressed"));
             }
-            let eph = loop {
-                let mut b = [0u8; 32];
-                getrandom::fill(&mut b).map_err(crypto_err)?;
-                if let Ok(sk) = p256::SecretKey::from_slice(&b) {
-                    break sk;
-                }
-            };
-            let ct = eph.public_key().to_sec1_point(false).as_bytes().to_vec();
-            let ss = p256::ecdh::diffie_hellman(eph.to_nonzero_scalar(), peer.as_affine())
-                .raw_secret_bytes()
-                .to_vec();
+            if crypto_boring::ec_point_to_uncompressed(EcCurve::P256, ek_t).is_none() {
+                return Err(crypto_err("invalid P-256 public key"));
+            }
+            let eph = crypto_boring::ec_key_generate(EcCurve::P256)
+                .ok_or_else(|| crypto_err("P-256 key generation failed"))?;
+            let ct = crypto_boring::ec_key_uncompressed_sec1(&eph, EcCurve::P256)
+                .ok_or_else(|| crypto_err("P-256 public key encode failed"))?;
+            let eph_scalar = crypto_boring::ec_key_scalar_padded(&eph, EcCurve::P256)
+                .ok_or_else(|| crypto_err("P-256 scalar encode failed"))?;
+            let ss = crypto_boring::ecdh_derive_raw(EcCurve::P256, &eph_scalar, ek_t)
+                .ok_or_else(|| crypto_err("P-256 ECDH failed"))?;
             (ct, ss)
         }
         HybridKind::Mlkem1024P384 => {
-            use p384::elliptic_curve::sec1::ToSec1Point;
-            let peer = p384::PublicKey::from_sec1_bytes(ek_t)
-                .map_err(|_| crypto_err("invalid P-384 public key"))?;
             if ek_t.first() != Some(&4) {
                 return Err(crypto_err("P-384 public key must be uncompressed"));
             }
-            let eph = loop {
-                let mut b = [0u8; 48];
-                getrandom::fill(&mut b).map_err(crypto_err)?;
-                if let Ok(sk) = p384::SecretKey::from_slice(&b) {
-                    break sk;
-                }
-            };
-            let ct = eph.public_key().to_sec1_point(false).as_bytes().to_vec();
-            let ss = p384::ecdh::diffie_hellman(eph.to_nonzero_scalar(), peer.as_affine())
-                .raw_secret_bytes()
-                .to_vec();
+            if crypto_boring::ec_point_to_uncompressed(EcCurve::P384, ek_t).is_none() {
+                return Err(crypto_err("invalid P-384 public key"));
+            }
+            let eph = crypto_boring::ec_key_generate(EcCurve::P384)
+                .ok_or_else(|| crypto_err("P-384 key generation failed"))?;
+            let ct = crypto_boring::ec_key_uncompressed_sec1(&eph, EcCurve::P384)
+                .ok_or_else(|| crypto_err("P-384 public key encode failed"))?;
+            let eph_scalar = crypto_boring::ec_key_scalar_padded(&eph, EcCurve::P384)
+                .ok_or_else(|| crypto_err("P-384 scalar encode failed"))?;
+            let ss = crypto_boring::ecdh_derive_raw(EcCurve::P384, &eph_scalar, ek_t)
+                .ok_or_else(|| crypto_err("P-384 ECDH failed"))?;
             (ct, ss)
         }
     };
@@ -689,35 +676,23 @@ fn hybrid_decap(
         HybridKind::Mlkem768X25519 => {
             let sk_arr: [u8; 32] = sk_t.try_into().unwrap();
             let peer_arr: [u8; 32] = ct_t.try_into().unwrap();
-            let shared = curve25519_dalek::montgomery::MontgomeryPoint(peer_arr)
-                .mul_clamped(sk_arr)
-                .to_bytes();
-            if shared.iter().all(|&b| b == 0) {
-                return Err(crypto_err("X25519 shared secret is all zero"));
-            }
-            shared.to_vec()
+            crypto_boring::x25519_derive(&sk_arr, &peer_arr)
+                .ok_or_else(|| crypto_err("X25519 shared secret is all zero"))?
+                .to_vec()
         }
         HybridKind::Mlkem768P256 => {
             if ct_t.first() != Some(&4) {
                 return Err(crypto_err("P-256 ciphertext must be uncompressed"));
             }
-            let peer = p256::PublicKey::from_sec1_bytes(ct_t)
-                .map_err(|_| crypto_err("invalid P-256 ciphertext point"))?;
-            let sk = p256::SecretKey::from_slice(&sk_t).map_err(crypto_err)?;
-            p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), peer.as_affine())
-                .raw_secret_bytes()
-                .to_vec()
+            crypto_boring::ecdh_derive_raw(EcCurve::P256, &sk_t, ct_t)
+                .ok_or_else(|| crypto_err("invalid P-256 ciphertext point"))?
         }
         HybridKind::Mlkem1024P384 => {
             if ct_t.first() != Some(&4) {
                 return Err(crypto_err("P-384 ciphertext must be uncompressed"));
             }
-            let peer = p384::PublicKey::from_sec1_bytes(ct_t)
-                .map_err(|_| crypto_err("invalid P-384 ciphertext point"))?;
-            let sk = p384::SecretKey::from_slice(&sk_t).map_err(crypto_err)?;
-            p384::ecdh::diffie_hellman(sk.to_nonzero_scalar(), peer.as_affine())
-                .raw_secret_bytes()
-                .to_vec()
+            crypto_boring::ecdh_derive_raw(EcCurve::P384, &sk_t, ct_t)
+                .ok_or_else(|| crypto_err("invalid P-384 ciphertext point"))?
         }
     };
     Ok(hybrid_combine(kind, &ss_pq, &ss_t, ct_t, &ek_t).to_vec())

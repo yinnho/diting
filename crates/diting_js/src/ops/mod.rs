@@ -89,6 +89,7 @@ pub(crate) use ed25519::{
 };
 mod crypto_aead;
 mod crypto_argon2;
+pub mod crypto_boring;
 mod crypto_keccak;
 mod crypto_mldsa;
 mod crypto_pq_kem;

@@ -732,9 +732,11 @@ async fn frame_ancestors_reports_and_sri_base64_polish() {
     // 1. SRI malformed base64 skip + CORS gate metadata helper
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
-    use sha2::{Digest, Sha256};
     let body = b"console.log(1);";
-    let good_hash = format!("sha256-{}", STANDARD.encode(Sha256::digest(body)));
+    let good_hash = format!(
+        "sha256-{}",
+        STANDARD.encode(crate::ops::crypto_boring::sha256(body))
+    );
     assert!(verify_subresource_integrity(
         body,
         &format!("sha256-!!!invalid!!! {good_hash}")
@@ -1538,15 +1540,16 @@ async fn battlefront3c_fetch_empty_formdata_and_blob_mime_serialization() {
 #[tokio::test(flavor = "current_thread")]
 async fn battlefront3c_csp_eval_hashes_and_override_unsafe_eval() {
     use base64::Engine as _;
-    use sha2::{Digest, Sha256};
 
     let short_src = "1 + 1";
     let long_src = "/* long eval payload exceeding forty characters */ 20 + 22";
-    let short_hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(short_src));
-    let long_hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(long_src));
+    let short_hash = base64::engine::general_purpose::STANDARD
+        .encode(crate::ops::crypto_boring::sha256(short_src.as_bytes()));
+    let long_hash = base64::engine::general_purpose::STANDARD
+        .encode(crate::ops::crypto_boring::sha256(long_src.as_bytes()));
     let blocked_src = "2 + 2";
-    let blocked_hash =
-        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(blocked_src));
+    let blocked_hash = base64::engine::general_purpose::STANDARD
+        .encode(crate::ops::crypto_boring::sha256(blocked_src.as_bytes()));
 
     // Policy includes BOTH `'unsafe-eval'` and `'eval-sha256-*'`: per CSP3
     // eval-hashes proposal, presence of any valid `'eval-sha*'` overrides
@@ -1607,7 +1610,6 @@ async fn battlefront3c_csp_eval_hashes_and_override_unsafe_eval() {
 #[tokio::test(flavor = "current_thread")]
 async fn battlefront3c_csp_strict_dynamic_url_sandbox_img_dedup_and_redirect_hash() {
     use base64::Engine as _;
-    use sha2::{Digest, Sha256};
 
     let _guard = AllowPrivateNetGuard::acquire();
 
@@ -1749,7 +1751,8 @@ async fn battlefront3c_csp_strict_dynamic_url_sandbox_img_dedup_and_redirect_has
     );
     let expected_url_hash = format!(
         "url-sha256-{}",
-        base64::engine::general_purpose::STANDARD.encode(Sha256::digest("/redir-to-xo.js"))
+        base64::engine::general_purpose::STANDARD
+            .encode(crate::ops::crypto_boring::sha256(b"/redir-to-xo.js"))
     );
     let redir_spvs = res["redirSpvs"].as_array().unwrap();
     assert_eq!(redir_spvs.len(), 1, "expected 1 iframe redirect SPV: {res}");

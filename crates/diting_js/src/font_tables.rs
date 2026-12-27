@@ -160,7 +160,7 @@ pub(crate) fn lookup(table: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{BLOCK_CACHE_CAPACITY, cache, data, decoded_block, hex, index, lookup};
-    use sha2::{Digest, Sha256};
+    use crate::ops::crypto_boring::sha256;
 
     #[test]
     fn serves_entries_and_misses() {
@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn v2_blob_matches_index_sha256() {
         let ix = index();
-        let digest = Sha256::digest(data::FONT_DATA);
+        let digest = sha256(data::FONT_DATA);
         assert_eq!(
             hex(&digest),
             ix.data_sha256,
