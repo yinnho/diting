@@ -343,6 +343,215 @@ impl SessionActor {
     }
 
     #[cfg(all(feature = "screenshot", feature = "authoring"))]
+    async fn composite_print_iframes(
+        &mut self,
+        pages: &mut [crate::authoring::pages::PageImage],
+        text_ops: &mut [Vec<diting::diting_layout::paint::PdfOp>],
+        selected: &[usize],
+    ) {
+        const IFRAME_PRINT_PROBE_JS: &str = "(function(){\
+            var c=globalThis.__diting_cdp;\
+            if(!c||typeof c.iframeHandles!=='function'||!document.querySelector('iframe'))return [];\
+            var out=[];\
+            function parseColor(s){\
+                var m=/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/i.exec(String(s||''));\
+                return m?[+m[1],+m[2],+m[3],255]:[0,0,0,255];\
+            }\
+            function collectTexts(doc,win,ox,oy,outT){\
+                if(!doc||!doc.body||outT.length>=256)return;\
+                var stack=[doc.body];\
+                var skip={SCRIPT:1,STYLE:1,NOSCRIPT:1,TEMPLATE:1,IFRAME:1};\
+                while(stack.length&&outT.length<256){\
+                    var node=stack.pop();\
+                    if(!node)continue;\
+                    if(node.nodeType===1){\
+                        if(skip[node.tagName])continue;\
+                        try{var cs=win.getComputedStyle(node);if(cs&&(cs.display==='none'||cs.visibility==='hidden'))continue;}catch(_){}\
+                        var ch=node.childNodes;\
+                        if(ch)for(var ci=ch.length-1;ci>=0;ci--)stack.push(ch[ci]);\
+                    }else if(node.nodeType===3){\
+                        var raw=String(node.nodeValue||'');\
+                        if(!raw.trim())continue;\
+                        var par=node.parentElement||doc.body;\
+                        var x=ox,y=oy,w=300,fs=16,lh=20,bold=false,mono=false,col=[0,0,0,255];\
+                        try{\
+                            var pcs=win.getComputedStyle(par);\
+                            if(pcs){\
+                                fs=parseFloat(pcs.fontSize)||16;\
+                                lh=parseFloat(pcs.lineHeight)||(fs*1.2);\
+                                var fw=String(pcs.fontWeight||'');\
+                                bold=fw==='bold'||fw==='bolder'||(+fw>=600);\
+                                mono=/mono/i.test(String(pcs.fontFamily||''));\
+                                col=parseColor(pcs.color);\
+                            }\
+                            var r=null;\
+                            if(typeof doc.createRange==='function'){\
+                                var rng=doc.createRange();rng.selectNodeContents(node);\
+                                var rr=rng.getBoundingClientRect();\
+                                if(rr&&rr.width>0&&rr.height>0)r=rr;\
+                            }\
+                            if(!r&&par&&typeof par.getBoundingClientRect==='function')r=par.getBoundingClientRect();\
+                            if(r&&isFinite(r.left)&&isFinite(r.top)){\
+                                x=ox+r.left;y=oy+r.top;\
+                                if(r.width>0)w=r.width;\
+                            }\
+                        }catch(_){}\
+                        outT.push([raw,x,y,w,fs,lh,bold,mono,col[0],col[1],col[2]]);\
+                    }\
+                }\
+            }\
+            function walk(doc,win,ox,oy,depth){\
+                if(!doc||depth>4||out.length>=16)return;\
+                var ls=doc.querySelectorAll?doc.querySelectorAll('iframe'):[];\
+                for(var i=0;i<ls.length&&out.length<16;i++){\
+                    var f=ls[i];\
+                    try{var cs=win.getComputedStyle(f);if(cs&&(cs.display==='none'||cs.visibility==='hidden'))continue;}catch(_){}\
+                    var h=c.iframeHandles(f,true),kd=(h&&h.doc)||null,kw=(h&&h.win)||null;\
+                    if(!kd)continue;\
+                    var re=(kd._root)||(kd.documentElement)||null;\
+                    var nid=re&&globalThis._nodeId?globalThis._nodeId(re):0;\
+                    var g=c.iframeHostGeom?c.iframeHostGeom(f,''):null,fx,fy,cw,ch;\
+                    if(g&&g.length>=15&&g[2]>0&&g[3]>0){\
+                        var lx=g[0]+g[12],ly=g[1]+g[13];\
+                        fx=g[4]*lx+g[6]*ly+g[8]+g[10];fy=g[5]*lx+g[7]*ly+g[9]+g[11];\
+                        cw=g[2];ch=g[3];\
+                    }else{\
+                        var r=f.getBoundingClientRect();\
+                        if(!r||r.width<=0||r.height<=0)continue;\
+                        fx=r.left;fy=r.top;cw=r.width;ch=r.height;\
+                    }\
+                    var ax=ox+fx,ay=oy+fy,texts=[];\
+                    collectTexts(kd,kw||win,ax,ay,texts);\
+                    out.push({nid:nid||0,x:ax,y:ay,w:cw,h:ch,texts:texts});\
+                    walk(kd,kw||win,ax,ay,depth+1);\
+                }\
+            }\
+            walk(document,window,0,0,0);\
+            return out;\
+        })()";
+
+        let Ok(Value::Array(iframes)) = self
+            .page
+            .evaluate_async_checked_privileged(IFRAME_PRINT_PROBE_JS, Some(2_000))
+            .await
+        else {
+            return;
+        };
+        if iframes.is_empty() {
+            return;
+        }
+        let fonts = diting::diting_fonts::font_book();
+        for item in iframes {
+            let nid = item.get("nid").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let fx = item.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let fy = item.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let fw = item.get("w").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let fh = item.get("h").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            if !fx.is_finite() || !fy.is_finite() || fw <= 0.0 || fh <= 0.0 {
+                continue;
+            }
+            let sub_frame = (nid > 0)
+                .then(|| {
+                    self.page.inner.subdoc_band_frame_dpr(
+                        nid,
+                        (fw.clamp(1.0, 4096.0), fh.clamp(1.0, 4096.0)),
+                        1.0,
+                    )
+                })
+                .flatten();
+            let texts = item
+                .get("texts")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for &page_num in selected {
+                let idx = page_num - 1;
+                let Some(p) = pages.get_mut(idx) else {
+                    continue;
+                };
+                let band_top = p.origin_y;
+                let band_bot = p.origin_y + p.height as f32;
+                if fy + fh <= band_top || fy >= band_bot {
+                    continue;
+                }
+                if let Some(ref sf) = sub_frame {
+                    diting::diting_js::ops::blit_rgba_clipped(
+                        &mut p.rgba,
+                        p.width as usize,
+                        p.height as usize,
+                        &sf.rgba,
+                        sf.width as usize,
+                        sf.height as usize,
+                        fx.round() as i64,
+                        (fy - band_top).round() as i64,
+                    );
+                }
+                let mut paint_items = Vec::new();
+                for t in &texts {
+                    let Some(arr) = t.as_array() else { continue };
+                    let Some(s) = arr.first().and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let tx = arr.get(1).and_then(Value::as_f64).unwrap_or(fx as f64) as f32;
+                    let ty = arr.get(2).and_then(Value::as_f64).unwrap_or(fy as f64) as f32;
+                    let tw = arr.get(3).and_then(Value::as_f64).unwrap_or(fw as f64) as f32;
+                    let fs = arr.get(4).and_then(Value::as_f64).unwrap_or(16.0) as f32;
+                    let lh = arr
+                        .get(5)
+                        .and_then(Value::as_f64)
+                        .unwrap_or((fs * 1.2) as f64) as f32;
+                    let bold = arr.get(6).and_then(Value::as_bool).unwrap_or(false);
+                    let mono = arr.get(7).and_then(Value::as_bool).unwrap_or(false);
+                    let r = arr.get(8).and_then(Value::as_u64).unwrap_or(0).min(255) as u8;
+                    let g = arr.get(9).and_then(Value::as_u64).unwrap_or(0).min(255) as u8;
+                    let b = arr.get(10).and_then(Value::as_u64).unwrap_or(0).min(255) as u8;
+                    if ty + lh < band_top || ty > band_bot {
+                        continue;
+                    }
+                    paint_items.push(diting::diting_layout::PaintItem::Text {
+                        text: s.to_string(),
+                        font_size: fs.max(1.0),
+                        bold,
+                        color: [r, g, b, 255],
+                        line_height: lh.max(fs),
+                        x: tx,
+                        y: ty - band_top,
+                        wrap_at: tw.max(1.0),
+                        gradient: None,
+                        decorations: diting::diting_css::TextDecorations::default(),
+                        mono,
+                        word_spacing: 0.0,
+                        truncate_at: None,
+                        tokens: None,
+                        ws: diting::diting_css::WhiteSpace::Normal,
+                        text_shadow: None,
+                        small_caps: false,
+                        han: None,
+                        last_line_align: None,
+                        src: None,
+                    });
+                }
+                if !paint_items.is_empty()
+                    && let Some(ops_dst) = text_ops.get_mut(idx)
+                {
+                    let (iframe_ops, _) =
+                        diting::diting_layout::paint::pdf_text_ops(&paint_items, &fonts);
+                    if !iframe_ops.is_empty() {
+                        ops_dst.push(diting::diting_layout::paint::PdfOp::Clip {
+                            x: fx,
+                            y: fy - band_top,
+                            w: fw,
+                            h: fh,
+                        });
+                        ops_dst.extend(iframe_ops);
+                        ops_dst.push(diting::diting_layout::paint::PdfOp::PopClip);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "screenshot", feature = "authoring"))]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn on_print_to_pdf(
         &mut self,
@@ -361,13 +570,15 @@ impl SessionActor {
         use super::super::super::commands::PrintToPdfError;
         use crate::authoring::pages::{
             MAX_PAGE_PIXELS, PageError, PageImage, PageMode, PagePumpOptions, PdfPageLayout,
-            jpeg_of, pdf_of_pages_with_layout, render_page_set_with,
+            jpeg_of, pdf_of_pages_with_layout, render_page_set_with, rle_rgb_of,
         };
 
         self.drain_pending_navigation().await;
-        let printable_w = (((paper_w_in - margin_left - margin_right).max(0.5)) * 96.0 / scale)
+        let printable_w = (((paper_w_in - margin_left - margin_right).max(1.0 / 72.0)) * 96.0
+            / scale)
             .clamp(1.0, 8192.0) as f32;
-        let printable_h = (((paper_h_in - margin_top - margin_bottom).max(0.5)) * 96.0 / scale)
+        let printable_h = (((paper_h_in - margin_top - margin_bottom).max(1.0 / 72.0)) * 96.0
+            / scale)
             .clamp(1.0, 8192.0) as f32;
         let page_px = (printable_w.ceil() as u64).saturating_mul(printable_h.ceil() as u64);
         if page_px == 0 || page_px > MAX_PAGE_PIXELS {
@@ -397,20 +608,14 @@ impl SessionActor {
         self.page.inner.sync_canvas_bitmaps();
 
         let opts = PagePumpOptions {
-            mode: PageMode::Print,
+            mode: PageMode::BrowserPrint,
             page_size: (printable_w, printable_h),
             max_pages: 500,
             collect_text: true,
         };
         let rendered = render_page_set_with(&mut self.page.inner, &opts, None).await;
 
-        self.page
-            .inner
-            .restore_viewport_state(prev_vp, prev_dpr, prev_screen);
-        self.page.inner.restore_emulated_media(prev_media);
-        self.page.band_frame_cache = None;
-
-        let (pages, text_ops) = match rendered {
+        let (mut pages, mut text_ops) = match rendered {
             Ok(set) if !set.pages.is_empty() => (set.pages, set.text_ops),
             Ok(_) | Err(PageError::EmptyDocument) => {
                 // Chrome prints an empty / `about:blank` document as one blank page.
@@ -428,27 +633,54 @@ impl SessionActor {
                 )
             }
             Err(e) => {
+                self.page
+                    .inner
+                    .restore_viewport_state(prev_vp, prev_dpr, prev_screen);
+                self.page.inner.restore_emulated_media(prev_media);
+                self.page.band_frame_cache = None;
                 let _ = reply.send(Ok(Err(PrintToPdfError::Failed(e.to_string()))));
                 return;
             }
         };
 
-        let selected =
+        let mut selected =
             match super::super::super::commands::parse_pdf_page_ranges(&page_ranges, pages.len()) {
                 Ok(s) => s,
                 Err(e) => {
+                    self.page
+                        .inner
+                        .restore_viewport_state(prev_vp, prev_dpr, prev_screen);
+                    self.page.inner.restore_emulated_media(prev_media);
+                    self.page.band_frame_cache = None;
                     let _ = reply.send(Ok(Err(e)));
                     return;
                 }
             };
+        selected.sort_unstable();
+
+        // Composite visible `<iframe>` raster + vector text while still in the
+        // print viewport / `@media print` context, then restore live state.
+        self.composite_print_iframes(&mut pages, &mut text_ops, &selected)
+            .await;
+
+        self.page
+            .inner
+            .restore_viewport_state(prev_vp, prev_dpr, prev_screen);
+        self.page.inner.restore_emulated_media(prev_media);
+        self.page.band_frame_cache = None;
 
         const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
-        let mut jpegs: Vec<(u32, u32, Vec<u8>, usize)> = Vec::with_capacity(selected.len());
+        const MAX_LOSSLESS_RLE_PAGE_BYTES: usize = 512 * 1024;
+        let mut encoded_pages: Vec<(u32, u32, Vec<u8>, usize)> = Vec::with_capacity(selected.len());
         let mut total_encoded = 0usize;
         for page_num in selected {
             let idx = page_num - 1;
             let p = &pages[idx];
-            match jpeg_of(p.width, p.height, &p.rgba, 90) {
+            let enc = match rle_rgb_of(p.width, p.height, &p.rgba) {
+                Ok(rle) if rle.len() <= MAX_LOSSLESS_RLE_PAGE_BYTES => Ok(rle),
+                _ => jpeg_of(p.width, p.height, &p.rgba, 90),
+            };
+            match enc {
                 Ok(j) => {
                     total_encoded = total_encoded.saturating_add(j.len());
                     if total_encoded > MAX_PDF_BYTES {
@@ -457,7 +689,7 @@ impl SessionActor {
                         )))));
                         return;
                     }
-                    jpegs.push((p.width, p.height, j, idx));
+                    encoded_pages.push((p.width, p.height, j, idx));
                 }
                 Err(e) => {
                     let _ = reply.send(Ok(Err(PrintToPdfError::Failed(e))));
@@ -466,13 +698,14 @@ impl SessionActor {
             }
         }
         let empty_ops: [diting::diting_layout::paint::PdfOp; 0] = [];
-        let pdf_refs: Vec<(u32, u32, &[u8], &[diting::diting_layout::paint::PdfOp])> = jpegs
-            .iter()
-            .map(|(w, h, j, idx)| {
-                let ops = text_ops.get(*idx).map(Vec::as_slice).unwrap_or(&empty_ops);
-                (*w, *h, j.as_slice(), ops)
-            })
-            .collect();
+        let pdf_refs: Vec<(u32, u32, &[u8], &[diting::diting_layout::paint::PdfOp])> =
+            encoded_pages
+                .iter()
+                .map(|(w, h, j, idx)| {
+                    let ops = text_ops.get(*idx).map(Vec::as_slice).unwrap_or(&empty_ops);
+                    (*w, *h, j.as_slice(), ops)
+                })
+                .collect();
         let pdf_bytes = pdf_of_pages_with_layout(
             &pdf_refs,
             Some(PdfPageLayout {

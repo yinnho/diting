@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 
 use crate::session::{EmulateOp, PageOp, SESSIONS, SessionCommand, send_command};
 
-use super::super::browsing_context_frames::{iframe_blocked_by_coep, sync_child_frames};
+use super::super::browsing_context_frames::{
+    check_beforeunload_prompt, iframe_blocked_by_coep, sync_child_frames,
+};
 use super::super::envelope::BidiError;
 use super::super::hub::{
     BidiClientWindow, BidiContextRef, BidiEngineCancelGuard, BidiHub, BidiQuotaGuard,
@@ -33,10 +35,6 @@ use super::{
     is_same_doc_fragment, js_json, no_frame, no_sess, opt_bool, opt_obj, opt_str, opt_u64, req_str,
     req_str_any, set_doc_vis_focus, uc_viewport_get,
 };
-
-/// Minimum print page dimension in centimetres (`1 pt = 2.54 / 72 cm`).
-#[cfg(all(feature = "screenshot", feature = "authoring"))]
-const MIN_PRINT_PAGE_CM: f64 = 2.54 / 72.0;
 
 /// Create a new top-level browsing context with explicit `clientWindow`,
 /// `background` visibility/focus handling, per-userContext viewport inheritance,
@@ -296,6 +294,8 @@ pub(super) async fn create_bidi_context_ex(
         return Err(err);
     }
 
+    super::super::classic_bridge::sync_bidi_window_added(hub, sid, &context_id, &engine).await;
+
     for (other_eng, same_win) in demote_engines {
         let vis = if same_win { Some(false) } else { None };
         set_doc_vis_focus(&other_eng, vis, false).await;
@@ -375,6 +375,18 @@ pub(super) async fn drive_child_nav(
         }
     };
 
+    if !check_beforeunload_prompt(hub, sid, ctx).await? {
+        clear_child_pending_nav(hub, sid, fid, &nav_id).await;
+        let failed = json!({
+            "context": fid, "navigation": nav_id, "timestamp": now_millis(),
+            "url": target_url, "userContext": ctx.user_context,
+        });
+        emit_ctx(hub, sid, ctx, "browsingContext.navigationFailed", failed).await;
+        return Err(BidiError::unknown_error(
+            "navigation canceled by beforeunload prompt",
+        ));
+    }
+
     let fid_lit = js_json(&Value::String(fid.to_string()));
     let nav_lit = js_json(&Value::String(nav_id.clone()));
     let url_lit = js_json(&Value::String(target_url.clone()));
@@ -386,19 +398,24 @@ pub(super) async fn drive_child_nav(
          var c=globalThis.__diting_cdp,f=c&&c.findIframeById&&c.findIframeById({fid_lit});\
          if(!f)return{{__err:'no_such_frame'}};\
          var h0=c.iframeHandles?c.iframeHandles(f,false):null;\
-         var prevUrl='';try{{if(h0&&h0.doc&&h0.doc.URL)prevUrl=''+h0.doc.URL;}}catch(_){{}}\
+         var prevDoc=(h0&&h0.doc)||null;\
+         var prevUrl='';try{{if(prevDoc&&prevDoc.URL)prevUrl=''+prevDoc.URL;}}catch(_){{}}\
          var h=c.iframeHandles?c.iframeHandles(f,true):null,w=(h&&h.win)||f.contentWindow;\
          var waitMode={wait_lit},isReload={reload_lit},target={url_lit},navId={nav_lit},fid={fid_lit};\
          var isDataTgt=/^\\s*data:/i.test(target),isHttpTgt=/^https?:/i.test(target);\
-         var checkBlocked=function(){{\
-           var hc=c.iframeHandles?c.iframeHandles(f,false):null;\
-           var du='';try{{if(hc&&hc.doc&&hc.doc.URL)du=''+hc.doc.URL;}}catch(_){{}}\
+         var readDocSafe=function(){{\
+           try{{var hc=c.iframeHandles?c.iframeHandles(f,false):null;if(hc&&hc.doc)return hc.doc;}}catch(_){{}}\
+           try{{return f.contentDocument||null;}}catch(_){{return null;}}\
+         }};\
+         var checkBlockedAsync=function(){{\
+           if(f._iframeBlocked)return true;\
+           var d=readDocSafe(),du='';\
+           try{{if(d&&d.URL)du=''+d.URL;}}catch(_){{}}\
            if(du==='data:text/html,'&&!isDataTgt)return true;\
-           var cd=null;try{{cd=f.contentDocument;}}catch(_){{cd=null;}}\
-           if(cd===null&&isHttpTgt&&du!==target&&(du===''||du==='about:blank'||(du===prevUrl&&prevUrl!==target)))return true;\
            return false;\
          }};\
          var startNav=function(){{\
+           try{{f._iframeBlocked=false;}}catch(_){{}}\
            globalThis.__diting_bidi_child_nav_cmd=true;\
            try{{\
              if(isReload){{if(w&&w.location&&typeof w.location.reload==='function')w.location.reload();else f.src=target;}}\
@@ -412,9 +429,9 @@ pub(super) async fn drive_child_nav(
              try{{\
                var em=c&&c.wdReg&&c.wdReg.__bidiEmit,toJ=(c&&c.wdReg&&c.wdReg.__bidiToJson)||JSON.stringify;\
                if(typeof em==='function'){{\
-                 var hc=c.iframeHandles?c.iframeHandles(f,false):null;\
-                 var du='';try{{if(hc&&hc.doc&&hc.doc.URL)du=''+hc.doc.URL;}}catch(_){{}}\
-                 em('\\x00__diting_bidi_ev__:'+toJ({{e:'childNavDone',c:fid,n:navId,u:du||target,b:!!(failed||checkBlocked())}}));\
+                 var d=readDocSafe(),du='';\
+                 try{{if(d&&d.URL)du=''+d.URL;}}catch(_){{}}\
+                 em('\\x00__diting_bidi_ev__:'+toJ({{e:'childNavDone',c:fid,n:navId,u:du||target,b:!!(failed||checkBlockedAsync())}}));\
                }}\
              }}catch(_){{}}\
            }};\
@@ -427,20 +444,38 @@ pub(super) async fn drive_child_nav(
          }}\
          var done=false;\
          return new Promise(function(resolve){{\
-           var timer=null;\
+           var timer=null,dclPoll=null;\
            var finish=function(res){{\
-             if(done)return;done=true;if(timer)clearTimeout(timer);\
-             try{{f.removeEventListener('load',onLoad);f.removeEventListener('error',onErr);}}catch(_){{}}\
-             if(!f.isConnected){{resolve({{__err:'aborted'}});return;}}\
-             if(!res||!res.__err){{if(checkBlocked()){{resolve({{__err:'blocked'}});return;}}}}\
-             resolve(res||{{ok:true}});\
+             if(done)return;done=true;\
+             try{{\
+               if(timer)clearTimeout(timer);if(dclPoll)clearInterval(dclPoll);\
+               try{{f.removeEventListener('load',onLoad);f.removeEventListener('error',onErr);}}catch(_){{}}\
+               if(!f.isConnected){{resolve({{__err:'aborted'}});return;}}\
+               if(!res||!res.__err){{if(checkBlockedAsync()){{resolve({{__err:'blocked'}});return;}}}}\
+               resolve(res||{{ok:true}});\
+             }}catch(_){{resolve(res||{{ok:true}});}}\
            }};\
            var onLoad=function(){{setTimeout(function(){{finish({{ok:true}});}},0);}};\
            var onErr=function(){{finish({{__err:'failed'}});}};\
            try{{f.addEventListener('load',onLoad,{{once:true}});f.addEventListener('error',onErr,{{once:true}});}}catch(_){{}}\
+           if(waitMode==='interactive'){{\
+             dclPoll=setInterval(function(){{\
+               if(done)return;\
+               if(!f.isConnected){{finish({{__err:'aborted'}});return;}}\
+               if(f._iframeBlocked){{finish({{__err:'blocked'}});return;}}\
+               var d=readDocSafe();\
+               if(d&&d!==prevDoc){{\
+                 var rs='';try{{rs=''+d.readyState;}}catch(_){{}}\
+                 var du='';try{{if(d.URL)du=''+d.URL;}}catch(_){{}}\
+                 if((rs==='interactive'||rs==='complete')&&(du!==''&&(du!=='about:blank'||target==='about:blank'))){{\
+                   finish({{ok:true,dclOnly:rs!=='complete'}});\
+                 }}\
+               }}\
+             }},25);\
+           }}\
            startNav();if(done)return;\
            if(target==='about:blank'){{setTimeout(function(){{finish({{ok:true}});}},10);return;}}\
-           timer=setTimeout(function(){{finish({{ok:true}});}},4000);\
+           timer=setTimeout(function(){{finish({{ok:true}});}},10000);\
          }});}})()"
     );
 
@@ -449,7 +484,7 @@ pub(super) async fn drive_child_nav(
             script,
             await_promise: true,
             return_by_value: true,
-            timeout_ms: Some(10_000),
+            timeout_ms: Some(15_000),
             reply,
         }
     })
@@ -495,13 +530,19 @@ pub(super) async fn drive_child_nav(
         return Ok(json!({ "navigation": nav_id, "url": target_url }));
     }
 
+    let prev_url_lit = js_json(&Value::String(ctx.url.clone()));
     let probe_js = format!(
         "(function(){{\
          var c=globalThis.__diting_cdp,f=c&&c.findIframeById&&c.findIframeById({fid_lit});\
          if(!f)return{{__err:'aborted'}};\
+         if(f._iframeBlocked)return{{__err:'blocked'}};\
          var h=c.iframeHandles?c.iframeHandles(f,false):null;\
          var u=(h&&h.doc&&h.doc.URL)||(h&&h.win&&h.win.location&&h.win.location.href)||'';\
-         if(u==='data:text/html,'&&!/^\\s*data:/i.test({url_lit}))return{{__err:'blocked'}};\
+         var target={url_lit},prevUrl={prev_url_lit};\
+         var isDataTgt=/^\\s*data:/i.test(target),isHttpTgt=/^https?:/i.test(target);\
+         if(u==='data:text/html,'&&!isDataTgt)return{{__err:'blocked'}};\
+         var cd=null;try{{cd=f.contentDocument;}}catch(_){{cd=null;}}\
+         if(cd===null&&isHttpTgt&&u!==target&&(u===''||u==='about:blank'||(u===prevUrl&&prevUrl!==target)))return{{__err:'blocked'}};\
          return{{url:u}};}})()"
     );
     let probe = eval_quick(&ctx.engine_session, probe_js).await;
@@ -536,16 +577,26 @@ pub(super) async fn drive_child_nav(
     {
         let mut g = hub.lock().await;
         if let Some(s) = g.sessions.get_mut(sid) {
-            let (old_r, old_sbs, new_r) = if let Some(cf) = s.extras.child_frames.get_mut(fid) {
-                cf.pending_nav = None;
-                cf.url = landed_url.clone();
-                let old = std::mem::replace(&mut cf.realm_id, new_realm_id());
-                let sbs: Vec<String> = cf.sandbox_realms.drain().map(|(_, r)| r).collect();
-                let rinfo = child_realm_info_json_hub(cf, None);
-                (Some(old), sbs, Some(rinfo))
-            } else {
-                (None, Vec::new(), None)
-            };
+            let (old_r, old_sbs, new_r, prev_url) =
+                if let Some(cf) = s.extras.child_frames.get_mut(fid) {
+                    let prev = cf.url.clone();
+                    cf.pending_nav = None;
+                    cf.url = landed_url.clone();
+                    let old = std::mem::replace(&mut cf.realm_id, new_realm_id());
+                    let sbs: Vec<String> = cf.sandbox_realms.drain().map(|(_, r)| r).collect();
+                    let rinfo = child_realm_info_json_hub(cf, None);
+                    (Some(old), sbs, Some(rinfo), prev)
+                } else {
+                    (None, Vec::new(), None, String::new())
+                };
+            super::record_child_nav_locked(
+                s,
+                &ctx.top_context_id,
+                fid,
+                &prev_url,
+                &landed_url,
+                is_reload,
+            );
             for sb_r in old_sbs {
                 emit_event_locked(
                     s,
@@ -1151,96 +1202,6 @@ fn crop_rgba(src: &DecodedImage, cx: i32, cy: i32, cw: u32, ch: u32) -> DecodedI
         }
     }
     DecodedImage::new(cw, ch, rgba)
-}
-
-// ---------------------------------------------------------------------------
-// PDF printing (`browsingContext.print`)
-// ---------------------------------------------------------------------------
-
-#[cfg(not(all(feature = "screenshot", feature = "authoring")))]
-pub(super) async fn handle_print(_: &BidiHub, _: &str, _: &Value) -> Res {
-    Err(BidiError::unsupported_operation(
-        "print requires screenshot and authoring features",
-    ))
-}
-
-#[cfg(all(feature = "screenshot", feature = "authoring"))]
-pub(super) async fn handle_print(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    use crate::session::PrintToPdfError;
-    let cid = req_str_any(p, "context")?;
-    let _ = (opt_bool(p, "background")?, opt_bool(p, "shrinkToFit")?);
-    let landscape = match opt_str(p, "orientation")? {
-        None | Some("portrait") => false,
-        Some("landscape") => true,
-        Some(o) => return Err(bad_arg(format!("invalid orientation: {o}"))),
-    };
-    let scale = opt_f64(p, "scale")?.unwrap_or(1.0);
-    if !scale.is_finite() || !(0.1..=2.0).contains(&scale) {
-        return Err(bad_arg("scale must be in 0.1..=2.0"));
-    }
-    let cm = |obj: Option<&Value>, k: &str, def: f64, min_cm: f64| -> Result<f64, BidiError> {
-        let n = obj.map_or(Ok(None), |o| opt_f64(o, k))?.unwrap_or(def);
-        if !n.is_finite() || !(min_cm..=2540.0).contains(&n) {
-            return Err(bad_arg(format!("invalid print '{k}'")));
-        }
-        Ok(n / 2.54)
-    };
-    let (m, pg) = (opt_obj(p, "margin")?, opt_obj(p, "page")?);
-    let (mt, mb) = (cm(m, "top", 1.0, 0.0)?, cm(m, "bottom", 1.0, 0.0)?);
-    let (ml, mr) = (cm(m, "left", 1.0, 0.0)?, cm(m, "right", 1.0, 0.0)?);
-    let min_page = MIN_PRINT_PAGE_CM - 1e-9;
-    let (pw, ph) = (
-        cm(pg, "width", 21.59, min_page)?,
-        cm(pg, "height", 27.94, min_page)?,
-    );
-    let page_ranges = match p.get("pageRanges") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for v in arr {
-                let s = v.as_str().map(str::to_string).or_else(|| {
-                    v.as_u64()
-                        .filter(|&n| (1..=MAX_SAFE_UINT).contains(&n))
-                        .map(|n| n.to_string())
-                });
-                out.push(s.ok_or_else(|| bad_arg("invalid pageRanges entry"))?);
-            }
-            out.join(",")
-        }
-        _ => return Err(bad_arg("pageRanges must be array")),
-    };
-    let (paper_w_in, paper_h_in) = if landscape { (ph, pw) } else { (pw, ph) };
-    let ctx = resolve_context(hub, sid, cid).await?;
-    if ctx.frame_id.is_some() {
-        return Err(bad_arg("print requires a top-level browsing context"));
-    }
-    if mt + mb > paper_h_in + 1e-6 || ml + mr > paper_w_in + 1e-6 {
-        return Err(BidiError::unsupported_operation(
-            "margins exceed page dimensions",
-        ));
-    }
-    let cmd = send_command(&ctx.engine_session, |reply| SessionCommand::PrintToPdf {
-        paper_w_in,
-        paper_h_in,
-        margin_top: mt,
-        margin_bottom: mb,
-        margin_left: ml,
-        margin_right: mr,
-        scale,
-        page_ranges,
-        reply,
-    });
-    let pdf = cmd
-        .await
-        .map_err(BidiError::from_session_err)?
-        .map_err(|e| match e {
-            PrintToPdfError::InvalidParams(m) | PrintToPdfError::Refused(m) => bad_arg(m),
-            PrintToPdfError::Failed(m) => BidiError::unknown_error(m),
-        })?;
-    let b64 = tokio::task::spawn_blocking(move || STANDARD.encode(&pdf))
-        .await
-        .map_err(|e| BidiError::unknown_error(format!("PDF encode failed: {e}")))?;
-    Ok(json!({ "data": b64 }))
 }
 
 // ---------------------------------------------------------------------------

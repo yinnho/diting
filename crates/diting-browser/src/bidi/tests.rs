@@ -1775,3 +1775,742 @@ async fn bidi_e2e_navigation_events_history_blocking_and_downloads() {
     fserver.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn bidi_wave3_classic_window_sync_and_context_created_planned_nav() {
+    diting::diting_net::client::set_allow_private_network(true);
+    let fixture_app = Router::new()
+        .route(
+            "/blank-src",
+            get(|| async { Html("<!doctype html><body><iframe src=''></iframe></body>") }),
+        )
+        .route(
+            "/js-src",
+            get(|| async {
+                Html("<!doctype html><body><iframe src='javascript:void(0)'></iframe></body>")
+            }),
+        )
+        .route(
+            "/obj-blank",
+            get(|| async {
+                Html("<!doctype html><body><object type='text/html' data='about:blank'></object></body>")
+            }),
+        )
+        .route(
+            "/self-embed",
+            get(|| async { Html("<!doctype html><body><div>foo</div></body>") }),
+        );
+    let flistener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let faddr = flistener.local_addr().unwrap();
+    let fserver = tokio::spawn(async move {
+        let _ = axum::serve(flistener, fixture_app).await;
+    });
+    let base = format!("http://{faddr}");
+
+    let (app, addr, server) = spawn_bidi_server().await;
+    let host = addr.to_string();
+    let (st, created) = http_json(
+        &app,
+        "POST",
+        "/session",
+        Some(&host),
+        Some(json!({ "capabilities": { "alwaysMatch": { "webSocketUrl": true } } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sid = created["value"]["sessionId"].as_str().unwrap().to_string();
+    let ws_url = created["value"]["capabilities"]["webSocketUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut client = BidiTestClient::connect(&ws_url).await;
+
+    let tree0 = client.call_ok("browsingContext.getTree", json!({})).await;
+    let top_cid = tree0["contexts"][0]["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. BiDi browsingContext.create must sync into Classic window/handles so
+    // WPT `_restore_windows` closes leaked tabs.
+    let tab2 = client
+        .call_ok("browsingContext.create", json!({"type": "tab"}))
+        .await;
+    let tab2_id = tab2["context"].as_str().unwrap().to_string();
+    let (hst, handles) = http_json(
+        &app,
+        "GET",
+        &format!("/session/{sid}/window/handles"),
+        Some(&host),
+        None,
+    )
+    .await;
+    assert_eq!(hst, StatusCode::OK);
+    let hlist: Vec<&str> = handles["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        hlist.contains(&top_cid.as_str()) && hlist.contains(&tab2_id.as_str()),
+        "Classic handles must contain BiDi-created tab: {hlist:?}"
+    );
+
+    // Switching to tab2 and closing it via Classic DELETE /window removes it from BiDi too.
+    let (sst, _) = http_json(
+        &app,
+        "POST",
+        &format!("/session/{sid}/window"),
+        Some(&host),
+        Some(json!({"handle": tab2_id})),
+    )
+    .await;
+    assert_eq!(sst, StatusCode::OK);
+    let (dst, _) = http_json(
+        &app,
+        "DELETE",
+        &format!("/session/{sid}/window"),
+        Some(&host),
+        None,
+    )
+    .await;
+    assert_eq!(dst, StatusCode::OK);
+    let tree1 = client.call_ok("browsingContext.getTree", json!({})).await;
+    assert_eq!(tree1["contexts"].as_array().unwrap().len(), 1);
+
+    // 2. hasPlannedNavigation for <iframe src="">, javascript:, <object data="about:blank">.
+    client
+        .call_ok(
+            "session.subscribe",
+            json!({"events": ["browsingContext.contextCreated"]}),
+        )
+        .await;
+
+    for (path, expect_planned) in [
+        ("/blank-src", false),
+        ("/js-src", true),
+        ("/obj-blank", false),
+    ] {
+        let mark = client.event_mark();
+        client
+            .call_ok(
+                "browsingContext.navigate",
+                json!({"context": top_cid, "url": format!("{base}{path}"), "wait": "complete"}),
+            )
+            .await;
+        let ev = client
+            .wait_event_since(mark, &format!("contextCreated for {path}"), |e| {
+                e["method"] == "browsingContext.contextCreated" && e["params"]["parent"] == top_cid
+            })
+            .await;
+        assert_eq!(
+            ev["params"]["hasPlannedNavigation"], expect_planned,
+            "path={path} ev={ev}"
+        );
+    }
+
+    // 3. Ancestor URL recursion check: top -> frame(same url) -> grandchild(same url) => false.
+    let self_url = format!("{base}/self-embed");
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": top_cid, "url": self_url, "wait": "complete"}),
+        )
+        .await;
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "document.body.appendChild(document.createElement('iframe')); undefined;",
+                "target": {"context": top_cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    let tree_self = client
+        .call_ok("browsingContext.getTree", json!({"root": top_cid}))
+        .await;
+    let child_id = tree_self["contexts"][0]["children"][0]["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": child_id, "url": self_url, "wait": "complete"}),
+        )
+        .await;
+    let mark_anc = client.event_mark();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "const f = document.createElement('iframe'); f.src = location.href + '#loop'; document.body.appendChild(f); undefined;",
+                "target": {"context": child_id},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    let anc_ev = client
+        .wait_event_since(mark_anc, "ancestor-blocked iframe contextCreated", |e| {
+            e["method"] == "browsingContext.contextCreated" && e["params"]["parent"] == child_id
+        })
+        .await;
+    assert_eq!(anc_ev["params"]["hasPlannedNavigation"], false, "{anc_ev}");
+
+    let _ = http_json(
+        &app,
+        "DELETE",
+        &format!("/session/{sid}"),
+        Some(&host),
+        None,
+    )
+    .await;
+    client.close().await;
+    fserver.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn bidi_wave3_navigate_iframe_settle_beforeunload_and_same_url_replace() {
+    diting::diting_net::client::set_allow_private_network(true);
+    let fixture_app = Router::new()
+        .route(
+            "/host",
+            get(|| async {
+                Html("<!doctype html><body><iframe src='/slow-child'></iframe></body>")
+            }),
+        )
+        .route(
+            "/slow-child",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Html("<!doctype html><body><p>Child Ready</p></body>")
+            }),
+        )
+        .route(
+            "/bu-host",
+            get(|| async { Html("<!doctype html><body><iframe src='/bu-child'></iframe></body>") }),
+        )
+        .route(
+            "/bu-child",
+            get(|| async {
+                Html(
+                    r#"<!doctype html><body><button id="act">Click</button>
+                    <script>
+                      window.addEventListener('beforeunload', function(e) { e.preventDefault(); });
+                    </script></body>"#,
+                )
+            }),
+        )
+        .route(
+            "/dest",
+            get(|| async { Html("<!doctype html><body><h1>Landed</h1></body>") }),
+        );
+    let flistener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let faddr = flistener.local_addr().unwrap();
+    let fserver = tokio::spawn(async move {
+        let _ = axum::serve(flistener, fixture_app).await;
+    });
+    let base = format!("http://{faddr}");
+
+    let (_app, addr, server) = spawn_bidi_server().await;
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    client
+        .call_ok(
+            "session.new",
+            json!({
+                "capabilities": {
+                    "alwaysMatch": {
+                        "unhandledPromptBehavior": { "beforeUnload": "ignore" }
+                    }
+                }
+            }),
+        )
+        .await;
+    let tree = client.call_ok("browsingContext.getTree", json!({})).await;
+    let cid = tree["contexts"][0]["context"].as_str().unwrap().to_string();
+    client
+        .call_ok(
+            "session.subscribe",
+            json!({"events": ["browsingContext.load", "browsingContext.userPromptOpened"]}),
+        )
+        .await;
+
+    // 1. wait="complete" with async iframe settles quickly (no 30s barrier hang).
+    let t0 = Instant::now();
+    let mark = client.event_mark();
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/host"), "wait": "complete"}),
+        )
+        .await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "iframe wait=complete should settle promptly, took {:?}",
+        t0.elapsed()
+    );
+    client
+        .wait_event_since(mark, "deferred top browsingContext.load", |e| {
+            e["method"] == "browsingContext.load" && e["params"]["context"] == cid
+        })
+        .await;
+    let tree_after = client
+        .call_ok("browsingContext.getTree", json!({"root": cid}))
+        .await;
+    assert_eq!(
+        tree_after["contexts"][0]["children"][0]["url"],
+        format!("{base}/slow-child")
+    );
+
+    // 2. Navigating to the exact same URL replaces the current history entry.
+    let len_before = client
+        .call_ok(
+            "script.evaluate",
+            json!({"expression": "history.length", "target": {"context": cid}, "awaitPromise": false}),
+        )
+        .await["result"]["value"]
+        .as_u64()
+        .unwrap();
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/host"), "wait": "complete"}),
+        )
+        .await;
+    let len_after = client
+        .call_ok(
+            "script.evaluate",
+            json!({"expression": "history.length", "target": {"context": cid}, "awaitPromise": false}),
+        )
+        .await["result"]["value"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        len_after, len_before,
+        "same-URL navigate must replace history"
+    );
+
+    // 3. beforeunload in child iframe pauses both child nav and top-level nav.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/bu-host"), "wait": "complete"}),
+        )
+        .await;
+    let bu_tree = client
+        .call_ok("browsingContext.getTree", json!({"root": cid}))
+        .await;
+    let fid = bu_tree["contexts"][0]["children"][0]["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "document.getElementById('act').click(); true;",
+                "target": {"context": fid},
+                "awaitPromise": false,
+                "userActivation": true
+            }),
+        )
+        .await;
+
+    // 3a. Dismissing beforeunload cancels child navigation.
+    let m_bu1 = client.event_mark();
+    let nav_child_id = client
+        .send(
+            "browsingContext.navigate",
+            json!({"context": fid, "url": format!("{base}/dest"), "wait": "complete"}),
+        )
+        .await;
+    let opened1 = client
+        .wait_event_since(m_bu1, "child beforeunload prompt", |e| {
+            e["method"] == "browsingContext.userPromptOpened"
+        })
+        .await;
+    assert_eq!(opened1["params"]["context"], cid);
+    assert_eq!(opened1["params"]["type"], "beforeunload");
+    client
+        .call_ok(
+            "browsingContext.handleUserPrompt",
+            json!({"context": cid, "accept": false}),
+        )
+        .await;
+    let nav_child_resp = client.wait_response(nav_child_id).await;
+    assert_eq!(nav_child_resp["type"], "error");
+    assert_eq!(nav_child_resp["error"], "unknown error");
+
+    // 3b. Accepting beforeunload allows top-level navigation to complete.
+    let m_bu2 = client.event_mark();
+    let nav_top_id = client
+        .send(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/dest"), "wait": "complete"}),
+        )
+        .await;
+    let opened2 = client
+        .wait_event_since(m_bu2, "top nav child beforeunload prompt", |e| {
+            e["method"] == "browsingContext.userPromptOpened"
+        })
+        .await;
+    assert_eq!(opened2["params"]["context"], cid);
+    client
+        .call_ok(
+            "browsingContext.handleUserPrompt",
+            json!({"context": cid, "accept": true}),
+        )
+        .await;
+    let nav_top_resp = client.wait_response(nav_top_id).await;
+    assert_eq!(nav_top_resp["type"], "success", "{nav_top_resp}");
+
+    client.call_ok("session.end", json!({})).await;
+    client.close().await;
+    fserver.abort();
+    server.abort();
+}
+
+#[cfg(all(feature = "screenshot", feature = "authoring"))]
+#[tokio::test]
+async fn bidi_wave3_print_options_breaks_subsetting_and_child_frame() {
+    diting::diting_net::client::set_allow_private_network(true);
+    let fixture_app = Router::new()
+        .route(
+            "/ranges",
+            get(|| async {
+                Html(
+                    "<!doctype html><style>div{page-break-after:always;}</style>\
+                     <div>Page 1</div><div>Page 2</div><div>Page 3</div><div>Page 4</div>\
+                     <div>Page 5</div><div>Page 6</div><div>Page 7</div><div>Page 8</div>\
+                     <div>Page 9</div><div>Page 10</div>",
+                )
+            }),
+        )
+        .route(
+            "/shrink",
+            get(|| async {
+                Html(
+                    "<!doctype html><style>div{width:1200px;height:400px;}</style>\
+                     <div>Block 1</div><div>Block 2</div><div>Block 3</div><div>Block 4</div>",
+                )
+            }),
+        )
+        .route(
+            "/bg",
+            get(|| async { Html("<!doctype html><style>:root{background-color:black;}</style>") }),
+        )
+        .route(
+            "/with-iframe",
+            get(|| async {
+                Html("<!doctype html><body>Test<br/><iframe src='/sub'></iframe></body>")
+            }),
+        )
+        .route(
+            "/sub",
+            get(|| async { Html("<!doctype html><body>Iframe</body>") }),
+        );
+    let flistener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let faddr = flistener.local_addr().unwrap();
+    let fserver = tokio::spawn(async move {
+        let _ = axum::serve(flistener, fixture_app).await;
+    });
+    let base = format!("http://{faddr}");
+
+    let (_app, addr, server) = spawn_bidi_server().await;
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    client
+        .call_ok("session.new", json!({"capabilities": {}}))
+        .await;
+    let tree = client.call_ok("browsingContext.getTree", json!({})).await;
+    let cid = tree["contexts"][0]["context"].as_str().unwrap().to_string();
+
+    // 1. pageRanges sorted + page-break-after + compact subsetted TTF.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/ranges"), "wait": "complete"}),
+        )
+        .await;
+    let res_ranges = client
+        .call_ok(
+            "browsingContext.print",
+            json!({"context": cid, "pageRanges": ["-2", "9-", "7"]}),
+        )
+        .await;
+    let b64_ranges = res_ranges["data"].as_str().unwrap();
+    assert!(
+        b64_ranges.len() < 400_000,
+        "subsetted PDF base64 should stay compact (got {} B)",
+        b64_ranges.len()
+    );
+    let pdf_ranges = STANDARD.decode(b64_ranges).unwrap();
+    let pdf_ranges_s = String::from_utf8_lossy(&pdf_ranges);
+    assert!(pdf_ranges_s.starts_with("%PDF-1.4\n"));
+    assert!(
+        pdf_ranges_s.contains("/Count 5"),
+        "expected 5 selected pages for ['-2','9-','7']"
+    );
+
+    // 2. shrinkToFit true (1 page) vs false (2 pages).
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/shrink"), "wait": "complete"}),
+        )
+        .await;
+    let pdf_fit = STANDARD
+        .decode(
+            client
+                .call_ok(
+                    "browsingContext.print",
+                    json!({"context": cid, "shrinkToFit": true}),
+                )
+                .await["data"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&pdf_fit).contains("/Count 1"),
+        "shrinkToFit=true should fit 4x(1200x400) blocks on 1 page"
+    );
+    let pdf_nofit = STANDARD
+        .decode(
+            client
+                .call_ok(
+                    "browsingContext.print",
+                    json!({"context": cid, "shrinkToFit": false}),
+                )
+                .await["data"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&pdf_nofit).contains("/Count 2"),
+        "shrinkToFit=false should paginate 4x(1200x400) blocks across 2 pages"
+    );
+
+    // 3. background=false vs background=true on 1pt x 1pt black root.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/bg"), "wait": "complete"}),
+        )
+        .await;
+    let pt1_cm = 2.54 / 72.0;
+    let p_nobg = client
+        .call_ok(
+            "browsingContext.print",
+            json!({
+                "context": cid,
+                "background": false,
+                "margin": {"top": 0, "bottom": 0, "left": 0, "right": 0},
+                "page": {"width": pt1_cm, "height": pt1_cm}
+            }),
+        )
+        .await["data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p_bg = client
+        .call_ok(
+            "browsingContext.print",
+            json!({
+                "context": cid,
+                "background": true,
+                "margin": {"top": 0, "bottom": 0, "left": 0, "right": 0},
+                "page": {"width": pt1_cm, "height": pt1_cm}
+            }),
+        )
+        .await["data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        p_nobg, p_bg,
+        "background=true must differ from background=false"
+    );
+
+    // 4. Whole-page iframe print + direct child-frame print.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/with-iframe"), "wait": "complete"}),
+        )
+        .await;
+    let whole_pdf = STANDARD
+        .decode(
+            client
+                .call_ok("browsingContext.print", json!({"context": cid}))
+                .await["data"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(whole_pdf.starts_with(b"%PDF-1.4\n"));
+    let ft = client
+        .call_ok("browsingContext.getTree", json!({"root": cid}))
+        .await;
+    let fid = ft["contexts"][0]["children"][0]["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_pdf = STANDARD
+        .decode(
+            client
+                .call_ok("browsingContext.print", json!({"context": fid}))
+                .await["data"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(child_pdf.starts_with(b"%PDF-1.4\n"));
+    assert!(
+        String::from_utf8_lossy(&child_pdf).contains("beginbfchar"),
+        "child-frame PDF should include vector text CMap"
+    );
+
+    client.call_ok("session.end", json!({})).await;
+    client.close().await;
+    fserver.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn bidi_wave3_traverse_history_child_frames_and_fragments() {
+    diting::diting_net::client::set_allow_private_network(true);
+    let fixture_app = Router::new()
+        .route(
+            "/host",
+            get(|| async {
+                Html("<!doctype html><body><iframe id='a' src='/f1'></iframe><iframe id='b'></iframe></body>")
+            }),
+        )
+        .route("/f1", get(|| async { Html("<!doctype html><body>F1</body>") }))
+        .route("/f2", get(|| async { Html("<!doctype html><body>F2</body>") }))
+        .route("/sib", get(|| async { Html("<!doctype html><body>Sib</body>") }));
+    let flistener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let faddr = flistener.local_addr().unwrap();
+    let fserver = tokio::spawn(async move {
+        let _ = axum::serve(flistener, fixture_app).await;
+    });
+    let base = format!("http://{faddr}");
+
+    let (_app, addr, server) = spawn_bidi_server().await;
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    client
+        .call_ok("session.new", json!({"capabilities": {}}))
+        .await;
+    let tree = client.call_ok("browsingContext.getTree", json!({})).await;
+    let cid = tree["contexts"][0]["context"].as_str().unwrap().to_string();
+
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/host"), "wait": "complete"}),
+        )
+        .await;
+    // Navigate #a -> /f2 (pushes joint history entry).
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": format!("document.getElementById('a').src = '{base}/f2';"),
+                "target": {"context": cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Navigate #b (initial about:blank) -> /sib (replaces, does NOT push!).
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": format!("document.getElementById('b').src = '{base}/sib';"),
+                "target": {"context": cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // delta=-1 must restore #a back to /f1 (proving #b replaced initial about:blank).
+    client
+        .call_ok(
+            "browsingContext.traverseHistory",
+            json!({"context": cid, "delta": -1}),
+        )
+        .await;
+    let t_back = client
+        .call_ok("browsingContext.getTree", json!({"root": cid}))
+        .await;
+    let urls_back: Vec<&str> = t_back["contexts"][0]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["url"].as_str())
+        .collect();
+    assert!(
+        urls_back.contains(&format!("{base}/f1").as_str()),
+        "delta=-1 must restore #a to /f1, got {urls_back:?}"
+    );
+
+    // delta=+1 restores #a forward to /f2.
+    client
+        .call_ok(
+            "browsingContext.traverseHistory",
+            json!({"context": cid, "delta": 1}),
+        )
+        .await;
+    let t_fwd = client
+        .call_ok("browsingContext.getTree", json!({"root": cid}))
+        .await;
+    let urls_fwd: Vec<&str> = t_fwd["contexts"][0]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["url"].as_str())
+        .collect();
+    assert!(
+        urls_fwd.contains(&format!("{base}/f2").as_str()),
+        "delta=+1 must restore #a to /f2, got {urls_fwd:?}"
+    );
+
+    // Combined main-frame fragment + iframe history traversal (delta=-2).
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/host#sec"), "wait": "complete"}),
+        )
+        .await;
+    client
+        .call_ok(
+            "browsingContext.traverseHistory",
+            json!({"context": cid, "delta": -2}),
+        )
+        .await;
+    let t_both = client
+        .call_ok("browsingContext.getTree", json!({"root": cid}))
+        .await;
+    assert_eq!(t_both["contexts"][0]["url"], format!("{base}/host"));
+    let urls_both: Vec<&str> = t_both["contexts"][0]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["url"].as_str())
+        .collect();
+    assert!(
+        urls_both.contains(&format!("{base}/f1").as_str()),
+        "delta=-2 must restore both top URL and #a to /f1, got {urls_both:?}"
+    );
+
+    client.call_ok("session.end", json!({})).await;
+    client.close().await;
+    fserver.abort();
+    server.abort();
+}

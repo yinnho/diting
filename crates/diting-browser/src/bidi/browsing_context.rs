@@ -7,6 +7,10 @@
 
 #[path = "browsing_context_extra.rs"]
 mod browsing_context_extra;
+#[path = "browsing_context_history.rs"]
+mod browsing_context_history;
+#[path = "browsing_context_print.rs"]
+mod browsing_context_print;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -18,11 +22,16 @@ use crate::session::{EmulateOp, PageOp, SameDocumentKind, SessionCommand, send_c
 
 use self::browsing_context_extra::{
     create_bidi_context_ex, drive_child_nav, handle_capture_screenshot, handle_locate_nodes,
-    handle_print,
 };
+pub(crate) use self::browsing_context_history::{
+    handle_traverse_history, note_child_frame_settled_locked, record_child_nav_locked,
+    record_top_nav_step,
+};
+use self::browsing_context_print::handle_print;
 use super::browsing_context_frames::{
-    build_kids, ctx_info_root, drain_old_child_frames_locked, has_coep_require_corp,
-    sync_child_frames, sync_child_frames_with_resp,
+    build_kids, check_beforeunload_prompt, ctx_info_root, drain_old_child_frames_locked,
+    has_coep_require_corp, sync_child_frames, sync_child_frames_with_resp,
+    wait_deferred_load_complete,
 };
 use super::envelope::BidiError;
 use super::hub::{
@@ -225,7 +234,7 @@ fn parse_wait(p: &Value) -> Result<&'static str, BidiError> {
     }
 }
 
-fn js_json(v: &Value) -> String {
+pub(crate) fn js_json(v: &Value) -> String {
     serde_json::to_string(v)
         .unwrap_or_else(|_| "null".into())
         .replace('\u{2028}', "\\u2028")
@@ -236,7 +245,7 @@ async fn emit_ctx(hub: &BidiHub, sid: &str, c: &BidiContextRef, m: &str, p: Valu
     emit_event(hub, sid, Some(&c.context_id), Some(&c.user_context), m, p).await;
 }
 
-async fn eval_quick(eng: &str, script: String) -> Option<Value> {
+pub(crate) async fn eval_quick(eng: &str, script: String) -> Option<Value> {
     let cmd = send_command(eng, |reply| SessionCommand::EvalPrivileged {
         script,
         timeout_ms: Some(1500),
@@ -648,9 +657,24 @@ async fn drive_fragment_nav(
         let mut g = hub.lock().await;
         if let Some(s) = g.sessions.get_mut(sid) {
             if let Some(ref fid) = ctx.frame_id {
-                if let Some(cf) = s.extras.child_frames.get_mut(fid) {
-                    cf.url = target_url.clone();
-                }
+                let prev_u = s
+                    .extras
+                    .child_frames
+                    .get_mut(fid)
+                    .map(|cf| {
+                        let prev = cf.url.clone();
+                        cf.url = target_url.clone();
+                        prev
+                    })
+                    .unwrap_or_default();
+                record_child_nav_locked(
+                    s,
+                    &ctx.top_context_id,
+                    fid,
+                    &prev_u,
+                    &target_url,
+                    same_exact,
+                );
             } else if let Some(slot) = s.contexts.get_mut(&ctx.context_id) {
                 slot.url = target_url.clone();
                 slot.meta.last_sd_url = target_url.clone();
@@ -669,6 +693,9 @@ async fn drive_fragment_nav(
             );
         }
     }
+    if ctx.frame_id.is_none() {
+        record_top_nav_step(hub, sid, &ctx.context_id, &ctx.engine_session, true).await;
+    }
     Ok(json!({ "navigation": nav_id, "url": target_url }))
 }
 
@@ -679,6 +706,7 @@ struct NavLanded {
     dcl: bool,
     load: bool,
     has_inflight_iframes: bool,
+    has_pending_parser_media: bool,
     post_same_doc: Option<(String, SameDocumentKind)>,
 }
 
@@ -852,6 +880,24 @@ async fn finish_nav(
                             slot.title = landed.title;
                             if !landed.same_doc {
                                 slot.meta.coep_require_corp = top_coep;
+                                let final_nav = if doc_hops.len() >= 2 {
+                                    hop_nav_ids[doc_hops.len() - 1].clone()
+                                } else {
+                                    nav.clone()
+                                };
+                                if landed.load {
+                                    slot.meta.pending_deferred_load = false;
+                                    slot.meta.pending_deferred_nav_id = None;
+                                    slot.meta.pending_inflight_iframes = false;
+                                    slot.meta.pending_parser_media = false;
+                                } else {
+                                    slot.meta.pending_deferred_load = true;
+                                    slot.meta.pending_deferred_nav_id = Some(final_nav);
+                                    slot.meta.pending_inflight_iframes =
+                                        landed.has_inflight_iframes;
+                                    slot.meta.pending_parser_media =
+                                        landed.has_pending_parser_media;
+                                }
                                 old_r = Some(std::mem::replace(&mut slot.realm_id, new_realm_id()));
                                 old_sbs = slot.sandbox_realms.drain().map(|(_, r)| r).collect();
                                 new_r = Some(realm_info_json(slot, None));
@@ -992,98 +1038,6 @@ async fn finish_nav(
     out
 }
 
-/// HTML §7.4.6.4 + W3C BiDi `beforeunload` prompt check. Returns `Ok(true)` if
-/// unloading should proceed, `Ok(false)` if canceled by the user prompt.
-async fn check_beforeunload_prompt(
-    hub: &BidiHub,
-    sid: &str,
-    ctx: &BidiContextRef,
-) -> Result<bool, BidiError> {
-    if ctx.url.is_empty()
-        || ctx.url.eq_ignore_ascii_case("about:blank")
-        || *ctx.nav_commit_in_flight.borrow()
-    {
-        return Ok(true);
-    }
-    let probe_js = "(function(){try{\
-        var ua=navigator&&navigator.userActivation;\
-        if(ua&&!ua.hasBeenActive)return false;\
-        var ev=new Event('beforeunload',{cancelable:true});\
-        var rv='';var setRv=false;\
-        try{Object.defineProperty(ev,'returnValue',{get:function(){return rv;},set:function(v){rv=String(v);if(rv!=='')setRv=true;},configurable:true});}catch(_){}\
-        window.dispatchEvent(ev);\
-        return !!(ev.defaultPrevented||setRv);\
-    }catch(_){return false;}})()";
-    let wants_prompt = eval_quick(&ctx.engine_session, probe_js.into())
-        .await
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !wants_prompt {
-        return Ok(true);
-    }
-    let (handler, wait_rx) = {
-        let guard = hub.lock().await;
-        let session = guard.sessions.get(sid).ok_or_else(no_sess)?;
-        let upb = session
-            .extras
-            .uc_unhandled_prompt
-            .get(&ctx.user_context)
-            .unwrap_or(&session.unhandled_prompt_behavior);
-        let handler = super::push::resolve_prompt_handler(upb, "beforeunload");
-        let opened = json!({
-            "context": ctx.context_id,
-            "type": "beforeunload",
-            "message": "",
-            "handler": handler,
-            "userContext": ctx.user_context,
-        });
-        emit_event_locked(
-            session,
-            Some(&ctx.context_id),
-            Some(&ctx.user_context),
-            "browsingContext.userPromptOpened",
-            opened,
-        );
-        if handler == "ignore" {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, Option<String>)>(1);
-            if let Ok(mut pending) = ctx.pending_dialog.lock() {
-                *pending = Some(super::hub::BidiPendingDialog {
-                    kind: "beforeunload".to_string(),
-                    message: String::new(),
-                    default_prompt: String::new(),
-                    resolver: tx,
-                });
-            }
-            (handler, Some(rx))
-        } else {
-            let accepted = handler == "accept";
-            emit_event_locked(
-                session,
-                Some(&ctx.context_id),
-                Some(&ctx.user_context),
-                "browsingContext.userPromptClosed",
-                json!({
-                    "context": ctx.context_id,
-                    "accepted": accepted,
-                    "type": "beforeunload",
-                    "userContext": ctx.user_context,
-                }),
-            );
-            (handler, None)
-        }
-    };
-    if let Some(rx) = wait_rx {
-        let accepted = tokio::task::spawn_blocking(move || rx.recv())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .is_some_and(|(acc, _)| acc);
-        Ok(accepted)
-    } else {
-        Ok(handler == "accept")
-    }
-}
-
 async fn run_top_nav_cdp(
     eng: &str,
     url: &str,
@@ -1106,6 +1060,7 @@ async fn run_top_nav_cdp(
                     dcl,
                     load: dcl && !resp.has_inflight_iframes && !resp.has_pending_parser_media,
                     has_inflight_iframes: resp.has_inflight_iframes,
+                    has_pending_parser_media: resp.has_pending_parser_media,
                     post_same_doc: resp.post_load_same_doc,
                 }
             }),
@@ -1147,6 +1102,24 @@ async fn drive_nav(
             "navigation canceled by beforeunload prompt",
         ));
     }
+    let my_seq = {
+        let mut g = hub.lock().await;
+        if let Some(slot) = g
+            .sessions
+            .get_mut(sid)
+            .and_then(|s| s.contexts.get_mut(&ctx.context_id))
+        {
+            slot.meta.nav_seq = slot.meta.nav_seq.wrapping_add(1);
+            slot.meta.pending_deferred_load = false;
+            slot.meta.pending_deferred_nav_id = None;
+            slot.meta.pending_inflight_iframes = false;
+            slot.meta.pending_parser_media = false;
+            slot.nav_barrier.notify_waiters();
+            slot.meta.nav_seq
+        } else {
+            0
+        }
+    };
     if wait == "none" {
         let guard = NavGuard::arm(Arc::clone(&ctx.nav_commit_in_flight));
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1179,21 +1152,14 @@ async fn drive_nav(
             }
             let _ = tx.send(res);
         });
-        return match tokio::time::timeout(std::time::Duration::from_millis(80), rx).await {
+        return match tokio::time::timeout(std::time::Duration::from_millis(300), rx).await {
             Ok(Ok(res)) => res,
             _ => Ok(json!({ "navigation": nav_id, "url": url })),
         };
     }
 
-    let load_fut = ctx.nav_barrier.notified();
-    tokio::pin!(load_fut);
-    if wait == "complete" {
-        load_fut.as_mut().enable();
-    }
     let guard = NavGuard::arm(Arc::clone(&ctx.nav_commit_in_flight));
     let data = run_top_nav_cdp(&ctx.engine_session, &url, false).await;
-    let need_wait_load =
-        wait == "complete" && matches!(&data.0, Ok(l) if !l.same_doc && l.dcl && !l.load);
     let out = finish_nav(hub, sid, ctx, guard, (nav_id, url, false), data).await;
     if reset_cache_after {
         let still_bypass = hub
@@ -1206,8 +1172,20 @@ async fn drive_nav(
             set_cache_disabled(&ctx.engine_session, false).await;
         }
     }
-    if out.is_ok() && need_wait_load {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), load_fut).await;
+    if out.is_ok() && wait == "complete" {
+        wait_deferred_load_complete(hub, sid, ctx, my_seq).await?;
+    }
+    if out.is_ok() {
+        let is_pending_dl = hub
+            .lock()
+            .await
+            .sessions
+            .get(sid)
+            .and_then(|s| s.contexts.get(&ctx.context_id))
+            .is_some_and(|sl| sl.meta.pending_download_nav.is_some());
+        if !is_pending_dl {
+            record_top_nav_step(hub, sid, &ctx.context_id, &ctx.engine_session, false).await;
+        }
     }
     out
 }
@@ -1294,63 +1272,6 @@ pub(crate) async fn handle_reload(hub: &BidiHub, sid: &str, p: &Value) -> Res {
         set_cache_disabled(eng, true).await;
     }
     drive_nav(hub, sid, &ctx, url, wait, toggled).await
-}
-
-pub(crate) async fn handle_traverse_history(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    let cid = req_str_any(p, "context")?;
-    let delta = p
-        .get("delta")
-        .and_then(Value::as_i64)
-        .filter(|&n| (MIN_SAFE_INT..=MAX_SAFE_INT).contains(&n))
-        .ok_or_else(|| bad_arg("invalid delta"))?;
-    let ctx = resolve_context(hub, sid, cid).await?;
-    if ctx.frame_id.is_some() {
-        return Err(bad_arg(
-            "cannot traverse history on a non-top-level browsing context",
-        ));
-    }
-    let eng = &ctx.engine_session;
-    let (entries, cur) = send_command(eng, |reply| SessionCommand::NavigationHistory { reply })
-        .await
-        .map_err(BidiError::from_session_err)?;
-    let target = (cur as i128) + (delta as i128);
-    if !(0..entries.len() as i128).contains(&target) {
-        return Err(BidiError::no_such_history_entry(format!(
-            "delta {delta} out of bounds"
-        )));
-    }
-    if delta == 0 {
-        return Ok(json!({}));
-    }
-    let idx = target as usize;
-    let url = entries.get(idx).cloned().unwrap_or_else(|| ctx.url.clone());
-    let nav_id = uuid::Uuid::new_v4().to_string();
-    let guard = NavGuard::arm(Arc::clone(&ctx.nav_commit_in_flight));
-    let cmd = send_command(eng, |reply| SessionCommand::NavigateHistoryCdp {
-        index: idx,
-        reply,
-    });
-    let data = match cmd.await {
-        Ok((r, _, _, calls)) => (
-            r.map(|resp| NavLanded {
-                url: resp.url,
-                title: resp.title.unwrap_or_default(),
-                same_doc: resp.same_document,
-                dcl: true,
-                load: true,
-                has_inflight_iframes: false,
-                post_same_doc: None,
-            }),
-            Vec::new(),
-            calls,
-        ),
-        Err(e) => (
-            Err(BidiError::from_session_err(e).message),
-            Vec::new(),
-            Vec::new(),
-        ),
-    };
-    finish_nav(hub, sid, &ctx, guard, (nav_id, url, true), data).await
 }
 
 pub(crate) async fn handle_set_viewport(hub: &BidiHub, sid: &str, p: &Value) -> Res {

@@ -321,7 +321,46 @@ pub(crate) fn handle_bidi_internal_ev_locked(
             );
             None
         }
+        "childFragNav" => {
+            if let Some((top_cid, prev_url)) =
+                session.extras.child_frames.get_mut(target_ctx).map(|cf| {
+                    let prev = cf.url.clone();
+                    if !url.is_empty() {
+                        cf.url = url.clone();
+                    }
+                    (cf.top_context_id.clone(), prev)
+                })
+            {
+                super::browsing_context::record_child_nav_locked(
+                    session, &top_cid, target_ctx, &prev_url, &url, false,
+                );
+                hub::emit_event_locked(
+                    session,
+                    Some(target_ctx),
+                    Some(uc),
+                    "browsingContext.fragmentNavigated",
+                    json!({
+                        "context": target_ctx,
+                        "navigation": Value::Null,
+                        "timestamp": ts,
+                        "url": url,
+                        "userContext": uc,
+                    }),
+                );
+            }
+            None
+        }
         "childNavStart" => {
+            if let Some((top_cid, prev_url)) = session
+                .extras
+                .child_frames
+                .get_mut(target_ctx)
+                .map(|cf| (cf.top_context_id.clone(), cf.url.clone()))
+            {
+                super::browsing_context::record_child_nav_locked(
+                    session, &top_cid, target_ctx, &prev_url, &url, false,
+                );
+            }
             if let Some(cf) = session.extras.child_frames.get_mut(target_ctx) {
                 let old_pending = cf.pending_nav.take();
                 let child_nav = uuid::Uuid::new_v4().to_string();

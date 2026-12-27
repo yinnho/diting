@@ -21,6 +21,11 @@ pub enum PageMode {
     /// Fixed-height pages over the whole document, breaking at top-level
     /// block boundaries where possible.
     Print,
+    /// Browser / W3C `browsingContext.print` pagination: slices at exact
+    /// printable `page_h` (no greedy 0.55 block-pulling or tail merging),
+    /// honors CSS forced page breaks, and paints root backgrounds even on
+    /// empty documents.
+    BrowserPrint,
     /// One page per CSS-selector match, sized to the element.
     Slides(String),
 }
@@ -157,7 +162,8 @@ pub async fn render_page_set_with(
     let content_size = probe.content_size;
 
     let bands = match &opts.mode {
-        PageMode::Print => print_bands(page, w, page_h, opts.max_pages)?,
+        PageMode::Print => print_bands(page, w, page_h, opts.max_pages, false)?,
+        PageMode::BrowserPrint => print_bands(page, w, page_h, opts.max_pages, true)?,
         PageMode::Slides(selector) => slide_bands(page, selector, opts.max_pages)?,
     };
     if bands.len() > opts.max_pages {
@@ -223,32 +229,51 @@ pub async fn render_page_set_with(
     })
 }
 
-/// Print pagination: greedy breaks at top-level block bottoms. For each
-/// page, the candidate break is the largest `body`-child bottom inside
-/// `(y + 0.55·page_h, y + page_h]` — blocks taller than a page guillotine at
-/// the nominal boundary (v1 accepts cutting nested content inside an
-/// oversized top-level block).
+/// Print pagination: honors CSS forced page breaks (`page-break-after`,
+/// `break-after`, `page-break-before`, `break-before`), and in authoring
+/// `Print` mode breaks greedily at top-level block bottoms with a 0.55 floor.
+/// In `BrowserPrint` mode, slices at exact `page_h` without greedy pulling or
+/// `MIN_TAIL` merging, and renders a single full-viewport band for empty docs
+/// so `:root` / `body` backgrounds still paint.
 fn print_bands(
     page: &mut Page,
     page_w: f32,
     page_h: f32,
     max_pages: usize,
+    browser_mode: bool,
 ) -> Result<Vec<Band>, PageError> {
     if !(page_w.is_finite() && page_w > 0.0 && page_h.is_finite() && page_h > 0.0) {
         return Err(PageError::EmptyDocument);
     }
     // Bottoms of body's direct children (document coords — gBCR reads the
-    // same Rust layout cache the band paint uses), plus the scroll extent
-    // and viewport height in one probe. Script/style and friends have no
-    // visual box — their gBCR would fall back to synthetic grid cells and
-    // poison the break search, so they're skipped in JS.
+    // same Rust layout cache the band paint uses), forced CSS page-break
+    // positions across body descendants, plus scroll/viewport extents in one probe.
     let probe = page.evaluate_with_timeout(
         "(() => { const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','LINK','META']); \
+         const forced = new Set(['always','page','left','right','recto','verso']); \
          const kids = (document.body && document.body.children) || []; \
          const out = []; \
          for (const e of kids) { if (skip.has(e.tagName)) continue; out.push(e.getBoundingClientRect().bottom); } \
+         const brk = []; let maxB = 0; \
+         if (document.body && typeof document.body.querySelectorAll === 'function') { \
+           const all = document.body.querySelectorAll('*'); \
+           const lim = Math.min(all.length, 4096); \
+           for (let i = 0; i < lim; i++) { \
+             const el = all[i]; if (skip.has(el.tagName)) continue; \
+             const r = el.getBoundingClientRect(); \
+             if (r && isFinite(r.bottom) && r.height > 0 && r.bottom > maxB) maxB = r.bottom; \
+             try { \
+               const cs = getComputedStyle(el); \
+               if (!cs || cs.display === 'none') continue; \
+               const bb = String(cs.breakBefore || cs.pageBreakBefore || '').trim().toLowerCase(); \
+               const ba = String(cs.breakAfter || cs.pageBreakAfter || '').trim().toLowerCase(); \
+               if (forced.has(bb) && isFinite(r.top) && r.top > 0.5) brk.push(r.top); \
+               if (forced.has(ba) && isFinite(r.bottom) && r.bottom > 0.5) brk.push(r.bottom); \
+             } catch (_) {} \
+           } \
+         } \
          const d = document.documentElement; \
-         return { b: out, sh: d.scrollHeight, ih: window.innerHeight }; })()",
+         return { b: out, f: brk, mb: maxB, sh: d.scrollHeight, ih: window.innerHeight }; })()",
         PAGE_EVAL_TIMEOUT,
     );
     let obj = probe.as_object();
@@ -264,6 +289,12 @@ fn print_bands(
     bottoms.retain(|b| b.is_finite() && *b > 0.0);
     bottoms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
+    let max_box_bottom = obj
+        .and_then(|o| o.get("mb"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0) as f32;
+
     let (sh, ih) = obj
         .map(|o| {
             (
@@ -272,39 +303,83 @@ fn print_bands(
             )
         })
         .unwrap_or((0.0, 0.0));
-    // scrollHeight is viewport-clamped (Chrome semantics: at least
-    // innerHeight) — right for scrolling, wrong for pagination, where a
-    // document shorter than the viewport must not grow blank tail pages.
-    // Overflowing scrollHeight IS the content extent; otherwise the deepest
-    // block bottom is. A bare-text body has no block bottoms at all, so the
-    // text-ink extent off the same layout the band paint rides takes over —
-    // never scrollHeight, which for it is just the viewport wearing a hat.
-    // (The test viewport is persona-random, so the old numbers were flaky
-    // by whole pages.)
-    let content_h = if sh.is_finite() && sh > 0.0 && sh <= f32::MAX as f64 && sh > ih {
+    let block_h = bottoms.last().copied().unwrap_or(0.0).max(max_box_bottom);
+    let ink_h = page.text_ink_extent().map(|(_, h)| h).unwrap_or(0.0);
+    let content_h = if browser_mode {
+        let visual_h = block_h.max(ink_h);
+        if visual_h > 0.0 {
+            visual_h
+        } else if sh.is_finite() && sh > 0.0 && sh <= f32::MAX as f64 && sh > ih {
+            sh as f32
+        } else {
+            0.0
+        }
+    } else if sh.is_finite() && sh > 0.0 && sh <= f32::MAX as f64 && sh > ih {
         sh as f32
     } else {
-        let block_h = bottoms.last().copied().unwrap_or(0.0);
-        let ink_h = page.text_ink_extent().map(|(_, h)| h).unwrap_or(0.0);
         block_h.max(ink_h)
     };
     if !(content_h.is_finite() && content_h > 0.0) {
+        if browser_mode {
+            return Ok(vec![Band {
+                x: 0.0,
+                y: 0.0,
+                vw: page_w,
+                vh: page_h,
+            }]);
+        }
         return Err(PageError::EmptyDocument);
+    }
+
+    let break_limit = if max_box_bottom > 0.5 {
+        max_box_bottom.min(content_h) - 0.5
+    } else {
+        content_h - 0.5
+    };
+    let mut forced_breaks: Vec<f32> = obj
+        .and_then(|o| o.get("f"))
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_f64().map(|n| n as f32))
+                .filter(|b| b.is_finite() && *b > 0.5 && *b < break_limit)
+                .collect()
+        })
+        .unwrap_or_default();
+    forced_breaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut dedup_breaks: Vec<f32> = Vec::with_capacity(forced_breaks.len());
+    for b in forced_breaks {
+        if dedup_breaks.last().is_none_or(|&prev| b - prev > 0.5) {
+            dedup_breaks.push(b);
+        }
     }
 
     let mut bands: Vec<Band> = Vec::new();
     let mut y = 0.0f32;
-    // Allow one extra band before checking `max_pages` so a sub-MIN_TAIL tail
-    // page still gets a chance to merge into the preceding page (line below),
-    // while clamping direct-caller max_pages against MAX_PRINT_PAGES.
+    let mut last_ended_at_forced = false;
     let effective_cap = max_pages.min(MAX_PRINT_PAGES);
     let loop_cap = effective_cap.saturating_add(2);
-    while y < content_h {
+    while y < content_h - 0.5 || bands.is_empty() {
         if bands.len() >= loop_cap {
             return Err(PageError::PageCapExceeded {
                 asked: bands.len(),
                 cap: effective_cap,
             });
+        }
+        let ceiling = (y + page_h).min(content_h);
+        if let Some(&fb) = dedup_breaks
+            .iter()
+            .find(|&&b| b > y + 0.5 && b <= ceiling + 0.01)
+        {
+            bands.push(Band {
+                x: 0.0,
+                y,
+                vw: page_w,
+                vh: (fb - y).max(1.0),
+            });
+            y = fb;
+            last_ended_at_forced = true;
+            continue;
         }
         let remaining = content_h - y;
         if remaining <= page_h {
@@ -317,15 +392,19 @@ fn print_bands(
             });
             break;
         }
-        let floor = y + page_h * 0.55;
-        let ceiling = y + page_h;
-        // Largest block bottom that fits with the half-page floor behind it.
-        let next = bottoms
-            .iter()
-            .rev()
-            .find(|b| **b > floor && **b <= ceiling)
-            .copied()
-            .unwrap_or(ceiling);
+        let next = if browser_mode {
+            y + page_h
+        } else {
+            let floor = y + page_h * 0.55;
+            let raw_ceil = y + page_h;
+            // Largest block bottom that fits with the half-page floor behind it.
+            bottoms
+                .iter()
+                .rev()
+                .find(|b| **b > floor && **b <= raw_ceil)
+                .copied()
+                .unwrap_or(raw_ceil)
+        };
         if next <= y {
             break;
         }
@@ -336,10 +415,12 @@ fn print_bands(
             vh: (next - y).max(1.0),
         });
         y = next;
+        last_ended_at_forced = false;
     }
-    // Merge a sub-MIN_TAIL remainder into the previous page instead of a
-    // near-blank tail (per-page MediaBoxes make variable heights free).
-    if bands.len() >= 2 {
+    // Merge a sub-MIN_TAIL remainder into the previous page in authoring Print
+    // mode (never across an explicit forced CSS page break, and never in
+    // BrowserPrint mode where exact page breaks and overflow pages matter).
+    if !browser_mode && !last_ended_at_forced && bands.len() >= 2 {
         let last = bands.last().expect("len checked").vh;
         if last < MIN_TAIL {
             let tail = bands.pop().expect("len checked");
@@ -468,6 +549,323 @@ pub fn jpeg_of(width: u32, height: u32, rgba: &[u8], quality: u8) -> Result<Vec<
     diting::diting_layout::image::encode_jpeg_rgb(&mut out, &rgb, width, height, quality)
         .map_err(|e| format!("jpeg encode: {e}"))?;
     Ok(out)
+}
+
+/// Encode an RGBA frame as lossless PDF `/Filter /RunLengthDecode` RGB bytes
+/// (PDF 1.4 §7.4.5). Repeat runs require length `>= 3` (`header <= 254 = 0xFE`)
+/// so byte 0 is never `0xFF`, guaranteeing zero collision with JPEG `0xFF 0xD8`.
+pub fn rle_rgb_of(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(expect) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Err("frame dimensions overflow".to_string());
+    };
+    if rgba.len() != expect {
+        return Err("frame buffer size mismatch".to_string());
+    }
+    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+    for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[r, g, b]);
+    }
+    let mut out = Vec::with_capacity((rgb.len() / 4).max(64));
+    let mut i = 0usize;
+    let n = rgb.len();
+    while i < n {
+        let mut run = 1usize;
+        while i + run < n && run < 128 && rgb[i + run] == rgb[i] {
+            run += 1;
+        }
+        if run >= 3 {
+            out.push((257 - run) as u8);
+            out.push(rgb[i]);
+            i += run;
+            continue;
+        }
+        let start = i;
+        let mut lit = 0usize;
+        while i < n && lit < 128 {
+            if i + 2 < n && rgb[i] == rgb[i + 1] && rgb[i] == rgb[i + 2] {
+                break;
+            }
+            i += 1;
+            lit += 1;
+        }
+        out.push((lit - 1) as u8);
+        out.extend_from_slice(&rgb[start..start + lit]);
+    }
+    out.push(128);
+    Ok(out)
+}
+
+/// Pure-Rust zero-GID-remapping TrueType subsetter for PDF `FontFile2`: keeps
+/// `.notdef` (GID 0), every GID referenced by `used_gids`, and any composite
+/// glyph components recursively, replacing unused glyphs in `0..=max_gid` with
+/// 0-byte `glyf` slices while preserving original GIDs so `Tj`, `/W`,
+/// `/ToUnicode`, and `/CIDToGIDMap /Identity` need zero remapping.
+fn subset_ttf_preserve_gids<'a>(
+    bytes: &'a [u8],
+    used_gids: &std::collections::BTreeSet<u16>,
+) -> std::borrow::Cow<'a, [u8]> {
+    use std::borrow::Cow;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let rb_u16 = |buf: &[u8], off: usize| -> Option<u16> {
+        let s = buf.get(off..off + 2)?;
+        Some(u16::from_be_bytes([s[0], s[1]]))
+    };
+    let rb_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+        let s = buf.get(off..off + 4)?;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    if bytes.len() < 12 || rb_u32(bytes, 0) != Some(0x0001_0000) {
+        return Cow::Borrowed(bytes);
+    }
+    let Some(num_tables) = rb_u16(bytes, 4).map(usize::from) else {
+        return Cow::Borrowed(bytes);
+    };
+    if bytes.len() < 12 + num_tables * 16 {
+        return Cow::Borrowed(bytes);
+    }
+    let mut tables: BTreeMap<[u8; 4], &[u8]> = BTreeMap::new();
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag: [u8; 4] = bytes[rec..rec + 4].try_into().unwrap_or([0; 4]);
+        let (Some(off), Some(len)) = (rb_u32(bytes, rec + 8), rb_u32(bytes, rec + 12)) else {
+            return Cow::Borrowed(bytes);
+        };
+        let (off, len) = (off as usize, len as usize);
+        let Some(slice) = bytes.get(off..off.saturating_add(len)) else {
+            return Cow::Borrowed(bytes);
+        };
+        tables.insert(tag, slice);
+    }
+    let (
+        Some(&orig_head),
+        Some(&orig_maxp),
+        Some(&orig_hhea),
+        Some(&orig_hmtx),
+        Some(&orig_loca),
+        Some(&orig_glyf),
+    ) = (
+        tables.get(b"head"),
+        tables.get(b"maxp"),
+        tables.get(b"hhea"),
+        tables.get(b"hmtx"),
+        tables.get(b"loca"),
+        tables.get(b"glyf"),
+    )
+    else {
+        return Cow::Borrowed(bytes);
+    };
+    if orig_head.len() < 54 || orig_maxp.len() < 6 || orig_hhea.len() < 36 {
+        return Cow::Borrowed(bytes);
+    }
+    let Some(loc_fmt) = rb_u16(orig_head, 50) else {
+        return Cow::Borrowed(bytes);
+    };
+    let Some(orig_ng) = rb_u16(orig_maxp, 4).map(usize::from) else {
+        return Cow::Borrowed(bytes);
+    };
+    let Some(orig_nhm) = rb_u16(orig_hhea, 34).map(usize::from) else {
+        return Cow::Borrowed(bytes);
+    };
+    if orig_ng == 0 || orig_nhm == 0 || orig_nhm > orig_ng {
+        return Cow::Borrowed(bytes);
+    }
+    let mut offsets: Vec<usize> = Vec::with_capacity(orig_ng + 1);
+    match loc_fmt {
+        0 => {
+            if orig_loca.len() < (orig_ng + 1) * 2 {
+                return Cow::Borrowed(bytes);
+            }
+            for i in 0..=orig_ng {
+                offsets.push(usize::from(rb_u16(orig_loca, i * 2).unwrap_or(0)) * 2);
+            }
+        }
+        1 => {
+            if orig_loca.len() < (orig_ng + 1) * 4 {
+                return Cow::Borrowed(bytes);
+            }
+            for i in 0..=orig_ng {
+                offsets.push(rb_u32(orig_loca, i * 4).unwrap_or(0) as usize);
+            }
+        }
+        _ => return Cow::Borrowed(bytes),
+    }
+
+    // Expand composite glyph components transitively starting from {0} U used_gids.
+    let mut keep: BTreeSet<u16> = BTreeSet::new();
+    let mut stack: Vec<u16> = Vec::with_capacity(used_gids.len() + 1);
+    keep.insert(0);
+    stack.push(0);
+    for &g in used_gids {
+        if (g as usize) < orig_ng && keep.insert(g) {
+            stack.push(g);
+        }
+    }
+    while let Some(gid) = stack.pop() {
+        let g = gid as usize;
+        let (start, end) = (offsets[g], offsets[g + 1]);
+        if end <= start || end > orig_glyf.len() || end - start < 10 {
+            continue;
+        }
+        let n_contours = i16::from_be_bytes([orig_glyf[start], orig_glyf[start + 1]]);
+        if n_contours >= 0 {
+            continue;
+        }
+        let mut pos = start + 10;
+        while pos + 4 <= end {
+            let flags = u16::from_be_bytes([orig_glyf[pos], orig_glyf[pos + 1]]);
+            let comp = u16::from_be_bytes([orig_glyf[pos + 2], orig_glyf[pos + 3]]);
+            if (comp as usize) < orig_ng && keep.insert(comp) {
+                stack.push(comp);
+            }
+            pos += 4;
+            pos += if flags & 0x0001 != 0 { 4 } else { 2 };
+            pos += if flags & 0x0008 != 0 {
+                2
+            } else if flags & 0x0040 != 0 {
+                4
+            } else if flags & 0x0080 != 0 {
+                8
+            } else {
+                0
+            };
+            if flags & 0x0020 == 0 {
+                break;
+            }
+        }
+    }
+
+    let new_ng = (keep.iter().next_back().copied().unwrap_or(0) as usize + 1)
+        .min(orig_ng)
+        .max(1);
+    let mut new_glyf: Vec<u8> = Vec::new();
+    let mut new_loca: Vec<u8> = Vec::with_capacity((new_ng + 1) * 4);
+    for g in 0..new_ng {
+        new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+        if keep.contains(&(g as u16)) {
+            let (start, end) = (offsets[g], offsets[g + 1]);
+            if start < end && end <= orig_glyf.len() {
+                new_glyf.extend_from_slice(&orig_glyf[start..end]);
+                while !new_glyf.len().is_multiple_of(4) {
+                    new_glyf.push(0);
+                }
+            }
+        }
+    }
+    new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+    if new_glyf.is_empty() {
+        new_glyf.extend_from_slice(&[0u8; 4]);
+    }
+
+    let mut new_head = orig_head.to_vec();
+    new_head[8..12].copy_from_slice(&[0, 0, 0, 0]);
+    new_head[50..52].copy_from_slice(&1u16.to_be_bytes());
+
+    let mut new_maxp = orig_maxp.to_vec();
+    new_maxp[4..6].copy_from_slice(&(new_ng as u16).to_be_bytes());
+
+    let mut new_hhea = orig_hhea.to_vec();
+    new_hhea[34..36].copy_from_slice(&(new_ng as u16).to_be_bytes());
+
+    let mut new_hmtx: Vec<u8> = Vec::with_capacity(new_ng * 4);
+    let last_adv = orig_hmtx
+        .get((orig_nhm - 1) * 4..(orig_nhm - 1) * 4 + 2)
+        .unwrap_or(&[0, 0]);
+    for g in 0..new_ng {
+        if g < orig_nhm {
+            if let Some(ent) = orig_hmtx.get(g * 4..g * 4 + 4) {
+                new_hmtx.extend_from_slice(ent);
+            } else {
+                new_hmtx.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        } else {
+            let lsb_off = orig_nhm * 4 + (g - orig_nhm) * 2;
+            let lsb = orig_hmtx.get(lsb_off..lsb_off + 2).unwrap_or(&[0, 0]);
+            new_hmtx.extend_from_slice(last_adv);
+            new_hmtx.extend_from_slice(lsb);
+        }
+    }
+
+    // Minimal valid format-4 cmap (single sentinel segment 0xFFFF).
+    let minimal_cmap: Vec<u8> = vec![
+        0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12, // header + record (3,1 -> 12)
+        0, 4, 0, 24, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, // format 4, len 24, segCountX2=2
+        0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 1, 0, 0, // end, pad, start, delta, rangeOff
+    ];
+
+    let mut out_tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
+    out_tables.insert(*b"cmap", minimal_cmap);
+    out_tables.insert(*b"glyf", new_glyf);
+    out_tables.insert(*b"head", new_head);
+    out_tables.insert(*b"hhea", new_hhea);
+    out_tables.insert(*b"hmtx", new_hmtx);
+    out_tables.insert(*b"loca", new_loca);
+    out_tables.insert(*b"maxp", new_maxp);
+    for tag in [b"OS/2", b"cvt ", b"fpgm", b"name", b"post", b"prep"] {
+        if let Some(&data) = tables.get(tag) {
+            out_tables.insert(*tag, data.to_vec());
+        }
+    }
+
+    let nt = out_tables.len() as u16;
+    let mut entry_sel = 0u16;
+    let mut max_pow2 = 1u16;
+    while max_pow2.saturating_mul(2) <= nt {
+        max_pow2 *= 2;
+        entry_sel += 1;
+    }
+    let search_range = max_pow2 * 16;
+    let range_shift = nt * 16 - search_range;
+
+    let checksum = |buf: &[u8]| -> u32 {
+        let mut sum = 0u32;
+        let mut idx = 0usize;
+        while idx < buf.len() {
+            let b0 = *buf.get(idx).unwrap_or(&0);
+            let b1 = *buf.get(idx + 1).unwrap_or(&0);
+            let b2 = *buf.get(idx + 2).unwrap_or(&0);
+            let b3 = *buf.get(idx + 3).unwrap_or(&0);
+            sum = sum.wrapping_add(u32::from_be_bytes([b0, b1, b2, b3]));
+            idx += 4;
+        }
+        sum
+    };
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&nt.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_sel.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut cur_off = 12 + (nt as usize) * 16;
+    let mut head_off = None;
+    for (tag, data) in &out_tables {
+        if tag == b"head" {
+            head_off = Some(cur_off);
+        }
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum(data).to_be_bytes());
+        out.extend_from_slice(&(cur_off as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        cur_off += (data.len() + 3) & !3;
+    }
+    for data in out_tables.values() {
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    if let Some(ho) = head_off
+        && ho + 12 <= out.len()
+    {
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
+        out[ho + 8..ho + 12].copy_from_slice(&adj.to_be_bytes());
+    }
+    Cow::Owned(out)
 }
 
 /// Encode an RGBA frame as PNG (the standalone-pages path).
@@ -800,11 +1198,16 @@ pub fn pdf_of_pages_with_layout(
             .as_bytes(),
         );
         offsets.push(out.len());
+        let img_filter = if jpeg.starts_with(&[0xFF, 0xD8]) {
+            "/DCTDecode"
+        } else {
+            "/RunLengthDecode"
+        };
         out.extend_from_slice(
             format!(
                 "{img_num} 0 obj\n<< /Type /XObject /Subtype /Image \
                  /Width {w} /Height {h} /ColorSpace /DeviceRGB \
-                 /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                 /BitsPerComponent 8 /Filter {img_filter} /Length {} >>\nstream\n",
                 jpeg.len()
             )
             .as_bytes(),
@@ -829,7 +1232,8 @@ pub fn pdf_of_pages_with_layout(
         let (cid, desc, file, cmap) = (fid + 1, fid + 2, fid + 3, fid + 4);
         let name = base_font(f);
         let (asc, dsc, upem) = metrics[f];
-        let bytes = fonts.pdf_face_bytes(*f);
+        let used_gids: std::collections::BTreeSet<u16> = widths[f].keys().copied().collect();
+        let bytes = subset_ttf_preserve_gids(fonts.pdf_face_bytes(*f), &used_gids);
 
         offsets.push(out.len());
         out.extend_from_slice(
@@ -873,7 +1277,7 @@ pub fn pdf_of_pages_with_layout(
             )
             .as_bytes(),
         );
-        out.extend_from_slice(bytes);
+        out.extend_from_slice(&bytes);
         out.extend_from_slice(b"\nendstream\nendobj\n");
 
         let tounicode = to_unicode_stream(f);
@@ -1561,12 +1965,19 @@ html,body{margin:0;padding:0}
             "unused mono face not embedded"
         );
 
-        // The FontFile2 stream is the shaper's own bytes, verbatim.
+        // The FontFile2 stream embeds a compact subsetted TTF carrying the
+        // used glyphs while preserving GIDs.
         let fonts = diting::diting_fonts::font_book();
         let regular = fonts.pdf_face_bytes(PdfFace::Regular);
         assert!(
-            text.contains(&format!("/Length1 {}", regular.len())),
-            "FontFile2 carries the full TTF"
+            text.contains("/Length1 "),
+            "FontFile2 carries Length1 for the subsetted TTF"
+        );
+        assert!(
+            pdf.len() < regular.len(),
+            "subsetted PDF ({} B) must be smaller than the full regular TTF ({} B)",
+            pdf.len(),
+            regular.len()
         );
 
         // Content stream: image draw, clip bracket (y flipped), color +
@@ -1794,6 +2205,127 @@ html,body{margin:0;padding:0}
         assert!(
             pdf.windows(b"begincmap".len()).any(|w| w == b"begincmap"),
             "ToUnicode CMap stream must be emitted without panicking"
+        );
+    }
+
+    #[test]
+    fn wave3_rle_rgb_roundtrip_and_no_jpeg_magic_collision() {
+        fn decode_rle(encoded: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < encoded.len() {
+                let b = encoded[i];
+                i += 1;
+                if b == 128 {
+                    break;
+                } else if b < 128 {
+                    let len = usize::from(b) + 1;
+                    out.extend_from_slice(&encoded[i..i + len]);
+                    i += len;
+                } else {
+                    let count = 257 - usize::from(b);
+                    let val = encoded[i];
+                    i += 1;
+                    out.extend(std::iter::repeat_n(val, count));
+                }
+            }
+            out
+        }
+
+        // Top-left pixel starts with [0xD8, 0xD8, 0x11] — would collide with
+        // JPEG magic [0xFF, 0xD8] if 2-byte repeat runs were emitted.
+        let rgba = [
+            0xD8, 0xD8, 0x11, 255, // pixel 0
+            0x00, 0x00, 0x00, 255, // pixel 1
+            0x00, 0x00, 0x00, 255, // pixel 2
+            0xFF, 0xFF, 0xFF, 255, // pixel 3
+        ];
+        let enc = rle_rgb_of(4, 1, &rgba).expect("rle encode");
+        assert_ne!(
+            &enc[..2],
+            &[0xFF, 0xD8],
+            "RLE stream must never begin with JPEG SOI magic"
+        );
+        let expected_rgb: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect();
+        assert_eq!(decode_rle(&enc), expected_rgb, "lossless RLE roundtrip");
+
+        let pdf = pdf_of_pages(&[(4, 1, &enc, &[])]);
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(
+            s.contains("/Filter /RunLengthDecode"),
+            "non-JPEG stream uses /RunLengthDecode"
+        );
+        assert!(!s.contains("/Filter /DCTDecode"));
+    }
+
+    #[test]
+    fn wave3_ttf_subsetter_preserves_gids_and_shrinks_bundled_font() {
+        use diting::diting_layout::text::PdfFace;
+        use std::collections::BTreeSet;
+
+        let fonts = diting::diting_fonts::font_book();
+        let orig = fonts.pdf_face_bytes(PdfFace::Regular);
+        let used: BTreeSet<u16> = [3, 36, 55, 70].into_iter().collect();
+        let sub = subset_ttf_preserve_gids(orig, &used);
+        assert!(
+            sub.len() < 64 * 1024,
+            "subsetted TTF ({} B) should be compact (orig {} B)",
+            sub.len(),
+            orig.len()
+        );
+        assert_eq!(&sub[0..4], &0x0001_0000u32.to_be_bytes(), "SFNT version");
+        // Verify whole-font checksum matches OpenType invariant 0xB1B0AFBA.
+        let mut sum = 0u32;
+        for chunk in sub.chunks(4) {
+            let mut w = [0u8; 4];
+            w[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(w));
+        }
+        assert_eq!(sum, 0xB1B0_AFBA, "head.checkSumAdjustment must validate");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave3_browser_print_honors_page_break_after_and_root_background() {
+        let html = r#"<!doctype html><html><head><style>
+div { page-break-after: always; }
+</style></head><body>
+<div>Page 1</div><div>Page 2</div><div>Page 3</div><div>Page 4</div><div>Page 5</div>
+</body></html>"#;
+        let mut page = navigated(html, "breaks.html").await;
+        let opts = PagePumpOptions {
+            mode: PageMode::BrowserPrint,
+            page_size: (740.0, 980.0),
+            max_pages: 20,
+            collect_text: true,
+        };
+        let set = render_page_set(&mut page, &opts).await.expect("render");
+        assert_eq!(
+            set.pages.len(),
+            5,
+            "5 page-break-after divs must yield exactly 5 pages"
+        );
+
+        let bg_html = r#"<!doctype html><html><head><style>:root{background-color:black;}</style></head></html>"#;
+        let mut bg_page = navigated(bg_html, "rootbg.html").await;
+        let bg_opts = PagePumpOptions {
+            mode: PageMode::BrowserPrint,
+            page_size: (2.0, 2.0),
+            max_pages: 5,
+            collect_text: false,
+        };
+        let bg_set = render_page_set(&mut bg_page, &bg_opts)
+            .await
+            .expect("empty-body root bg renders 1 band");
+        assert_eq!(bg_set.pages.len(), 1);
+        assert_eq!(
+            &bg_set.pages[0].rgba[0..3],
+            &[0, 0, 0],
+            "root black background must paint black pixels"
         );
     }
 }

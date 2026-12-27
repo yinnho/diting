@@ -188,6 +188,8 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "will-change",
     "transform-style",
     "overflow-clip-margin",
+    "break-before",
+    "break-after",
     "font-family",
     "padding-top",
     "padding-right",
@@ -835,6 +837,18 @@ fn computed_color_spacing(
                 .as_deref()
                 .and_then(|r| r.overflow_clip_margin.clone())
                 .unwrap_or_else(|| "0px".into()),
+        ),
+        "break-before" => Some(
+            s.rare_layout
+                .as_deref()
+                .and_then(|r| r.break_before.clone())
+                .unwrap_or_else(|| "auto".into()),
+        ),
+        "break-after" => Some(
+            s.rare_layout
+                .as_deref()
+                .and_then(|r| r.break_after.clone())
+                .unwrap_or_else(|| "auto".into()),
         ),
         // Same posture as background-image: the author's stack, verbatim.
         "font-family" => s.font_family.as_deref().map(str::to_string),

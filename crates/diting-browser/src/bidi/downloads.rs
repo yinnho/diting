@@ -199,7 +199,7 @@ pub(crate) async fn handle_page_download(
             let Some(slot) = session.contexts.get_mut(context_id) else {
                 return false;
             };
-            let pending_nav = slot.meta.pending_download_nav.take();
+            let pending_nav = slot.meta.pending_download_nav.clone();
             let resolved_nav = nav_id.or(pending_nav);
             let done_notify = std::sync::Arc::clone(&slot.meta.download_done);
             let uc = slot.user_context.clone();
@@ -239,6 +239,9 @@ pub(crate) async fn handle_page_download(
             }),
         );
         if policy == EffectiveDownloadPolicy::Denied {
+            if let Some(slot) = session.contexts.get_mut(context_id) {
+                slot.meta.pending_download_nav = None;
+            }
             emit_event_locked(
                 session,
                 Some(&effective_ctx),
@@ -272,11 +275,14 @@ pub(crate) async fn handle_page_download(
             .ok()
             .and_then(Result::ok);
 
-    let guard = hub.lock().await;
-    let Some(session) = guard.sessions.get(sid) else {
+    let mut guard = hub.lock().await;
+    let Some(session) = guard.sessions.get_mut(sid) else {
         download_done.notify_waiters();
         return false;
     };
+    if let Some(slot) = session.contexts.get_mut(context_id) {
+        slot.meta.pending_download_nav = None;
+    }
     if !session.contexts.contains_key(&effective_ctx) && !session.contexts.contains_key(context_id)
     {
         download_done.notify_waiters();

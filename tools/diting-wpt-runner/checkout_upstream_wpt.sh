@@ -41,12 +41,14 @@ git sparse-checkout set \
   service-workers/service-worker/resources \
   pointerevents \
   tools/wptserve \
+  tools/wptrunner \
   tools/serve \
   tools/manifest \
   tools/gitignore \
   tools/metadata \
   tools/wpt \
   tools/certs \
+  tools/third_party/pdf_js \
   tools/third_party/six \
   tools/third_party/h2 \
   tools/third_party/hyperframe \

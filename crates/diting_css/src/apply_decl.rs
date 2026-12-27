@@ -593,6 +593,35 @@ pub(crate) fn apply_css_wide_keyword(
         }
         return true;
     }
+    if matches!(
+        name,
+        "break-before" | "page-break-before" | "break-after" | "page-break-after"
+    ) {
+        let is_before = matches!(name, "break-before" | "page-break-before");
+        if is_inherit {
+            let pv = parent.and_then(|p| {
+                p.rare_layout.as_deref().and_then(|r| {
+                    if is_before {
+                        r.break_before.clone()
+                    } else {
+                        r.break_after.clone()
+                    }
+                })
+            });
+            if is_before {
+                style.rare_layout_mut().break_before = pv;
+            } else {
+                style.rare_layout_mut().break_after = pv;
+            }
+        } else if let Some(r) = style.rare_layout.as_deref_mut() {
+            if is_before {
+                r.break_before = None;
+            } else {
+                r.break_after = None;
+            }
+        }
+        return true;
+    }
     let mut applied = false;
     let single = [name];
     let expanded: &[&str] = css_wide_expand(name).unwrap_or(&single);

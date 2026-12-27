@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, Semaphore, mpsc};
@@ -314,10 +315,37 @@ pub(crate) fn routing_hint(text: &str) -> (Option<String>, BidiDispatchLane) {
     (ctx_key, BidiDispatchLane::Context)
 }
 
+struct LaneEntry {
+    tx: mpsc::Sender<String>,
+    in_nav: Arc<AtomicBool>,
+}
+
+struct NavFlagGuard(Option<Arc<AtomicBool>>);
+impl Drop for NavFlagGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn is_nav_command(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|m| {
+            matches!(
+                m.as_str(),
+                "browsingContext.navigate" | "browsingContext.reload"
+            )
+        })
+}
+
 /// Per-WebSocket BiDi command dispatcher: preserves FIFO order per browsing
-/// context while fast-laning pause resolvers and session control commands.
+/// context while fast-laning pause resolvers, session control commands, and
+/// superseding navigations (so a second `navigate`/`reload` aborts an in-flight one).
 pub(crate) struct BidiSocketDispatcher {
-    lanes: HashMap<Option<String>, mpsc::Sender<String>>,
+    lanes: HashMap<Option<String>, LaneEntry>,
     immediate_sem: Arc<Semaphore>,
 }
 
@@ -341,7 +369,13 @@ impl BidiSocketDispatcher {
         text: String,
     ) {
         let (lane, kind) = routing_hint(&text);
-        if kind == BidiDispatchLane::Immediate {
+        let superseding_nav = kind == BidiDispatchLane::Context
+            && is_nav_command(&text)
+            && self
+                .lanes
+                .get(&lane)
+                .is_some_and(|e| !e.tx.is_closed() && e.in_nav.load(Ordering::Acquire));
+        if kind == BidiDispatchLane::Immediate || superseding_nav {
             let sem = self.immediate_sem.clone();
             tokio::spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
@@ -352,15 +386,17 @@ impl BidiSocketDispatcher {
             });
             return;
         }
-        self.lanes.retain(|_, tx| !tx.is_closed());
+        self.lanes.retain(|_, entry| !entry.tx.is_closed());
         if !self.lanes.contains_key(&lane) && self.lanes.len() >= MAX_LANES_PER_SOCKET {
             let _ = results_tx.try_send(lane_overflow_error(&text));
             return;
         }
         let lane_key = lane.clone();
         let results_tx_lane = results_tx.clone();
-        let tx = self.lanes.entry(lane).or_insert_with(|| {
+        let entry = self.lanes.entry(lane).or_insert_with(|| {
             let (tx, mut rx) = mpsc::channel::<String>(LANE_QUEUE_CAPACITY);
+            let in_nav = Arc::new(AtomicBool::new(false));
+            let in_nav_worker = Arc::clone(&in_nav);
             tokio::spawn(async move {
                 loop {
                     let frame =
@@ -387,6 +423,12 @@ impl BidiSocketDispatcher {
                                 continue;
                             }
                         };
+                    let _nav_guard = if is_nav_command(&frame) {
+                        in_nav_worker.store(true, Ordering::Release);
+                        NavFlagGuard(Some(Arc::clone(&in_nav_worker)))
+                    } else {
+                        NavFlagGuard(None)
+                    };
                     let out = super::dispatch(
                         hub.clone(),
                         client_id,
@@ -395,14 +437,15 @@ impl BidiSocketDispatcher {
                         &frame,
                     )
                     .await;
+                    drop(_nav_guard);
                     if results_tx_lane.send(out).await.is_err() {
                         break;
                     }
                 }
             });
-            tx
+            LaneEntry { tx, in_nav }
         });
-        if let Err(mpsc::error::TrySendError::Full(dropped)) = tx.try_send(text) {
+        if let Err(mpsc::error::TrySendError::Full(dropped)) = entry.tx.try_send(text) {
             let _ = results_tx.try_send(lane_overflow_error(&dropped));
         }
     }

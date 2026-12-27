@@ -74,7 +74,7 @@ struct WdSession {
 }
 
 #[derive(Default)]
-struct WdHubState {
+pub(crate) struct WdHubState {
     contexts: crate::context_registry::BrowserContextRegistry,
     sessions: HashMap<String, WdSession>,
     in_flight_sessions: Arc<AtomicUsize>,
@@ -119,6 +119,48 @@ impl Drop for WdEngineCancelGuard {
 }
 
 type WdHub = Arc<Mutex<WdHubState>>;
+pub(crate) type WdHubWeak = std::sync::Weak<Mutex<WdHubState>>;
+
+/// Mirror a BiDi-created top-level context (tab, window, or popup) into the
+/// linked Classic WebDriver session so `GET /session/:sid/window/handles` and
+/// WPT `_restore_windows` cleanup see and close it. Never steals `s.active`
+/// unless the active handle is missing.
+pub(crate) async fn bidi_sync_add_window(
+    wd: &WdHubWeak,
+    sid: &str,
+    handle: String,
+    engine: String,
+) {
+    let Some(hub) = wd.upgrade() else {
+        return;
+    };
+    let mut guard = hub.lock().await;
+    if let Some(sess) = guard.sessions.get_mut(sid) {
+        sess.windows.insert(handle.clone(), engine);
+        if !sess.order.iter().any(|h| h == &handle) {
+            sess.order.push(handle.clone());
+        }
+        if sess.active.is_empty() || !sess.windows.contains_key(&sess.active) {
+            sess.active = handle;
+        }
+    }
+}
+
+/// Remove a BiDi-closed top-level context from the linked Classic WebDriver
+/// session so Classic window handles stay in sync without closing the session.
+pub(crate) async fn bidi_sync_remove_window(wd: &WdHubWeak, sid: &str, handle: &str) {
+    let Some(hub) = wd.upgrade() else {
+        return;
+    };
+    let mut guard = hub.lock().await;
+    if let Some(sess) = guard.sessions.get_mut(sid) {
+        sess.windows.remove(handle);
+        sess.order.retain(|h| h != handle);
+        if sess.active == handle {
+            sess.active = sess.order.first().cloned().unwrap_or_default();
+        }
+    }
+}
 
 fn total_wd_windows(hub: &WdHubState) -> usize {
     hub.sessions.values().map(|s| s.windows.len()).sum()
@@ -577,6 +619,7 @@ async fn new_session(
             iso_ctx,
             accept_insecure,
             unhandled_prompt.clone(),
+            Some(Arc::downgrade(&hub)),
         )
         .await;
         ws_url = Some(format!(

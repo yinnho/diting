@@ -7,7 +7,7 @@
 //! (`bidi_init_scripts`) and delegates execution via `PageOp::AddInitScript` /
 //! `PageOp::RemoveInitScript`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -189,9 +189,22 @@ pub(crate) struct BidiSessionExtras {
     pub uc_accept_insecure: HashMap<String, bool>,
     pub uc_unhandled_prompt: HashMap<String, Value>,
     pub screencasts: HashMap<String, super::screencast::BidiScreencast>,
+    /// Weak back-reference to Classic `WdHub` for upgraded (`webSocketUrl: true`)
+    /// sessions so BiDi-created/closed tabs sync into Classic `window/handles`.
+    pub classic_wd: Option<crate::webdriver::WdHubWeak>,
 }
 
-/// Per-context UI/window metadata.
+/// One step in a top-level browsing context's joint session history (tracking
+/// both top-level document/fragment transitions and child `<iframe>` navigations).
+#[derive(Debug, Clone)]
+pub(crate) struct JointHistoryStep {
+    pub top_url: String,
+    pub top_doc_epoch: u64,
+    pub top_hist_idx: usize,
+    pub frame_urls: BTreeMap<String, String>,
+}
+
+/// Per-context UI/window, navigation barrier, and joint-history metadata.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BidiContextMeta {
     pub client_window: String,
@@ -202,6 +215,15 @@ pub(crate) struct BidiContextMeta {
     pub coep_require_corp: bool,
     pub pending_download_nav: Option<String>,
     pub download_done: Arc<Notify>,
+    pub nav_seq: u64,
+    pub pending_deferred_load: bool,
+    pub pending_deferred_nav_id: Option<String>,
+    pub pending_inflight_iframes: bool,
+    pub pending_parser_media: bool,
+    pub top_doc_epoch: u64,
+    pub joint_history: Vec<JointHistoryStep>,
+    pub joint_history_idx: usize,
+    pub initial_about_blank_frames: HashSet<String>,
 }
 
 /// One top-level BiDi browsing context mapped 1:1 to a Diting engine session

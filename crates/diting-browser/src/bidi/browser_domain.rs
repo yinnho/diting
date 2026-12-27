@@ -786,6 +786,7 @@ pub(crate) async fn handle_remove_user_context(
     };
 
     for slot in removed_slots {
+        super::classic_bridge::sync_bidi_window_removed(hub, &sid, &slot.context_id).await;
         teardown_context_slot(slot, true).await;
     }
     if let Some(iso) = disposed_iso {

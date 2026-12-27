@@ -595,6 +595,7 @@ pub(crate) async fn create_bidi_context(
         }
     }
 
+    let engine_id = engine.clone();
     let slot = build_armed_context_slot(
         hub,
         sid,
@@ -649,6 +650,7 @@ pub(crate) async fn create_bidi_context(
         teardown_context_slot(slot, true).await;
         return Err(err);
     }
+    super::classic_bridge::sync_bidi_window_added(hub, sid, &context_id, &engine_id).await;
     Ok((context_id, "about:blank".to_string()))
 }
 
@@ -809,6 +811,7 @@ pub(crate) async fn close_bidi_context(
         emit_destroyed_context_and_realms_locked(session, &slot);
         (slot, ids)
     };
+    super::classic_bridge::sync_bidi_window_removed(hub, sid, context_id).await;
     super::input::clear_input_state_for_contexts(sid, &cleared_ids);
     teardown_context_slot(slot, true).await;
     Ok(())
@@ -909,6 +912,14 @@ pub(crate) async fn emit_console_calls(
                 {
                     async_actions.push(act);
                 }
+                continue;
+            }
+            if let Some(rest) =
+                text.strip_prefix(super::browsing_context_frames::ENGINE_FRAME_EVENT_PREFIX)
+            {
+                super::browsing_context_frames::handle_engine_frame_event_locked(
+                    session, context_id, &uc, rest, ts,
+                );
                 continue;
             }
             if text.starts_with('\0') {

@@ -747,19 +747,29 @@ pub(crate) async fn spawn_context_push(
                                 has_inflight_iframes,
                                 has_pending_parser_media,
                             } => {
-                                let (url, uc, barrier) = {
+                                let (url, uc, barrier, nav_id) = {
                                     let slot =
                                         session.contexts.get_mut(&context_id).expect("checked");
                                     slot.title = title;
+                                    slot.meta.pending_inflight_iframes = has_inflight_iframes;
+                                    slot.meta.pending_parser_media = has_pending_parser_media;
+                                    let nav_id =
+                                        if !has_inflight_iframes && !has_pending_parser_media {
+                                            slot.meta.pending_deferred_load = false;
+                                            slot.meta.pending_deferred_nav_id.take()
+                                        } else {
+                                            slot.meta.pending_deferred_nav_id.clone()
+                                        };
                                     (
                                         slot.url.clone(),
                                         slot.user_context.clone(),
                                         Arc::clone(&slot.nav_barrier),
+                                        nav_id,
                                     )
                                 };
                                 let payload = json!({
                                     "context": context_id,
-                                    "navigation": Value::Null,
+                                    "navigation": nav_id.map(Value::String).unwrap_or(Value::Null),
                                     "timestamp": ts,
                                     "url": url,
                                     "userContext": uc,
@@ -783,28 +793,41 @@ pub(crate) async fn spawn_context_push(
                                 }
                             }
                             SessionEvent::ParserMediaSettled => {
-                                let (url, uc, barrier) = {
-                                    let slot = &session.contexts[&context_id];
+                                let (url, uc, barrier, emit_load, nav_id) = {
+                                    let slot =
+                                        session.contexts.get_mut(&context_id).expect("checked");
+                                    slot.meta.pending_parser_media = false;
+                                    let ready = !slot.meta.pending_inflight_iframes;
+                                    let nav_id = if ready {
+                                        slot.meta.pending_deferred_load = false;
+                                        slot.meta.pending_deferred_nav_id.take()
+                                    } else {
+                                        None
+                                    };
                                     (
                                         slot.url.clone(),
                                         slot.user_context.clone(),
                                         Arc::clone(&slot.nav_barrier),
+                                        ready,
+                                        nav_id,
                                     )
                                 };
-                                emit_event_locked(
-                                    session,
-                                    Some(&context_id),
-                                    Some(&uc),
-                                    "browsingContext.load",
-                                    json!({
-                                        "context": context_id,
-                                        "navigation": Value::Null,
-                                        "timestamp": ts,
-                                        "url": url,
-                                        "userContext": uc,
-                                    }),
-                                );
-                                barrier.notify_waiters();
+                                if emit_load {
+                                    emit_event_locked(
+                                        session,
+                                        Some(&context_id),
+                                        Some(&uc),
+                                        "browsingContext.load",
+                                        json!({
+                                            "context": context_id,
+                                            "navigation": nav_id.map(Value::String).unwrap_or(Value::Null),
+                                            "timestamp": ts,
+                                            "url": url,
+                                            "userContext": uc,
+                                        }),
+                                    );
+                                    barrier.notify_waiters();
+                                }
                             }
                             SessionEvent::FileChooserOpened { mode, .. } => {
                                 let uc = session.contexts[&context_id].user_context.clone();
@@ -820,9 +843,18 @@ pub(crate) async fn spawn_context_push(
                                     }),
                                 );
                             }
+                            SessionEvent::Navigated(nav) => {
+                                if let Some((url, title)) = nav.landed
+                                    && let Some(slot) = session.contexts.get_mut(&context_id)
+                                {
+                                    if !url.is_empty() {
+                                        slot.url = url;
+                                    }
+                                    slot.title = title;
+                                }
+                            }
                             SessionEvent::Barrier(_)
                             | SessionEvent::Network(_)
-                            | SessionEvent::Navigated(_)
                             | SessionEvent::Download(_)
                             | SessionEvent::SameDocument { .. } => {}
                         }

@@ -1336,7 +1336,17 @@ impl Page {
                     .filter(|u| u.as_str() != "about:blank")
                     .cloned()
             });
-        let nav_type = match method {
+        let effective_method = if method == "GET"
+            && self
+                .url
+                .as_ref()
+                .is_some_and(|cur| cur.as_str() != "about:blank" && *cur == response.url)
+        {
+            "GET_REPLACE"
+        } else {
+            method
+        };
+        let nav_type = match effective_method {
             "GET_REPLACE" => "replace",
             "GET_RELOAD" => "reload",
             "GET_TRAVERSE" => "traverse",
@@ -1354,7 +1364,7 @@ impl Page {
         });
         self.url = Some(response.url.clone());
         self.dom = Some(dom);
-        self.commit_navigation_history(method);
+        self.commit_navigation_history(effective_method);
         self.init_js();
         if let Some(js) = self.js.as_mut() {
             let cap = wire_capture.lock().map(|g| g.clone()).unwrap_or_default();

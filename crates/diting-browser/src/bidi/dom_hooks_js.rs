@@ -275,14 +275,23 @@ try {
               var resolved = raw ? _resolveUrlStr(raw) : '';
               var prevRaw = typeof this.getAttribute === 'function' ? (this.getAttribute('src') || '') : '';
               var prevRes = prevRaw ? _resolveUrlStr(prevRaw) : '';
-              var sameFrag = resolved && _FnCall.call(_StrIndexOf, resolved, '#') !== -1 && prevRes && _baseNoHash(prevRes) === _baseNoHash(resolved);
+              var hasHash = _FnCall.call(_StrIndexOf, resolved, '#') !== -1 || _FnCall.call(_StrIndexOf, prevRes, '#') !== -1;
+              var sameFrag = resolved && hasHash && prevRes && _baseNoHash(prevRes) === _baseNoHash(resolved);
               var fid = _frameIdOf(this);
-              if (fid && resolved && resolved !== 'about:blank' && !sameFrag) {
-                var ev = _OCreate(null);
-                ev.e = 'childNavStart';
-                ev.c = fid;
-                ev.u = resolved;
-                _emitBidiEv(ev);
+              if (fid && resolved && resolved !== 'about:blank') {
+                if (sameFrag && resolved !== prevRes) {
+                  var fev = _OCreate(null);
+                  fev.e = 'childFragNav';
+                  fev.c = fid;
+                  fev.u = resolved;
+                  _emitBidiEv(fev);
+                } else if (!sameFrag) {
+                  var ev = _OCreate(null);
+                  ev.e = 'childNavStart';
+                  ev.c = fid;
+                  ev.u = resolved;
+                  _emitBidiEv(ev);
+                }
               }
             }
           } catch (e) {}

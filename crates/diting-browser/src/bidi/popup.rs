@@ -384,6 +384,7 @@ async fn open_popup_context(
         teardown_context_slot(slot, true).await;
         return Ok(());
     }
+    super::classic_bridge::sync_bidi_window_added(hub, sid, &popup_id, &engine).await;
 
     if has_planned {
         let hub_bg = hub.clone();

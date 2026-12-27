@@ -91,6 +91,7 @@ pub(crate) fn parse_unhandled_prompt_behavior(body: &Value) -> Value {
 /// Attach a newly created Classic WebDriver session (`webSocketUrl: true`) to
 /// `BidiHub` with `is_standalone: false`, sharing the same `IsolatedContext`
 /// (cookie jar, HTTP cache, origin context, storage partition) and initial tab.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn attach_classic_session(
     hub: &BidiHub,
     sid: String,
@@ -99,6 +100,7 @@ pub(crate) async fn attach_classic_session(
     mut isolated_ctx: IsolatedContext,
     accept_insecure_certs: bool,
     unhandled_prompt_behavior: Value,
+    classic_wd: Option<crate::webdriver::WdHubWeak>,
 ) {
     let reg_key = format!("classic:{sid}:{DEFAULT_USER_CONTEXT}");
     isolated_ctx.id = reg_key.clone();
@@ -147,7 +149,10 @@ pub(crate) async fn attach_classic_session(
         accept_insecure_certs,
         unhandled_prompt_behavior,
         cache_behavior_global: "default".to_string(),
-        extras: Default::default(),
+        extras: super::hub::BidiSessionExtras {
+            classic_wd,
+            ..Default::default()
+        },
     };
 
     let mut guard = hub.lock().await;
@@ -265,10 +270,40 @@ pub(crate) async fn attach_classic_window(
     }
 }
 
+/// Propagate a BiDi-created top-level context into the linked Classic `WdHub`
+/// (drops `BidiHub` lock before locking `WdHub` to avoid lock-order cycles).
+pub(crate) async fn sync_bidi_window_added(hub: &BidiHub, sid: &str, handle: &str, engine: &str) {
+    let wd = {
+        let guard = hub.lock().await;
+        guard
+            .sessions
+            .get(sid)
+            .and_then(|s| s.extras.classic_wd.clone())
+    };
+    if let Some(wd) = wd {
+        crate::webdriver::bidi_sync_add_window(&wd, sid, handle.to_string(), engine.to_string())
+            .await;
+    }
+}
+
+/// Propagate a BiDi-closed top-level context removal into the linked Classic `WdHub`.
+pub(crate) async fn sync_bidi_window_removed(hub: &BidiHub, sid: &str, handle: &str) {
+    let wd = {
+        let guard = hub.lock().await;
+        guard
+            .sessions
+            .get(sid)
+            .and_then(|s| s.extras.classic_wd.clone())
+    };
+    if let Some(wd) = wd {
+        crate::webdriver::bidi_sync_remove_window(&wd, sid, handle).await;
+    }
+}
+
 /// Remove a Classic WebDriver window (`DELETE /session/:sid/window`) from `BidiHub`
 /// (Classic owns closing the underlying engine session).
 pub(crate) async fn detach_classic_window(hub: &BidiHub, sid: &str, handle: &str) {
-    let slot = {
+    let (slot, cleared_ids) = {
         let mut guard = hub.lock().await;
         let Some(session) = guard.sessions.get_mut(sid) else {
             return;
@@ -293,10 +328,34 @@ pub(crate) async fn detach_classic_window(hub: &BidiHub, sid: &str, handle: &str
             .filter(|cf| cf.top_context_id == handle)
             .cloned()
             .collect();
+        let mut cleared_ids: Vec<String> = old_kids.iter().map(|cf| cf.frame_id.clone()).collect();
+        cleared_ids.push(handle.to_string());
         session
             .extras
             .child_frames
             .retain(|_, cf| cf.top_context_id != handle);
+        for sc in session.extras.screencasts.values_mut() {
+            if sc.context_id == handle {
+                sc.abort_task();
+            }
+        }
+        session
+            .extras
+            .screencasts
+            .retain(|_, sc| sc.context_id != handle);
+        let live_cws: std::collections::HashSet<String> = session
+            .contexts
+            .values()
+            .map(super::browsing_context::effective_cw)
+            .collect();
+        session
+            .extras
+            .client_windows
+            .retain(|k, _| live_cws.contains(k));
+        session
+            .extras
+            .client_window_order
+            .retain(|k| live_cws.contains(k));
         for cf in &old_kids {
             for sb_r in cf.sandbox_realms.values() {
                 emit_event_locked(
@@ -338,8 +397,9 @@ pub(crate) async fn detach_classic_window(hub: &BidiHub, sid: &str, handle: &str
             "browsingContext.contextDestroyed",
             info,
         );
-        slot
+        (slot, cleared_ids)
     };
+    super::input::clear_input_state_for_contexts(sid, &cleared_ids);
     teardown_context_slot(slot, false).await;
 }
 

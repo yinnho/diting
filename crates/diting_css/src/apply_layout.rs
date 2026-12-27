@@ -970,6 +970,51 @@ pub(crate) fn apply_position(
                 _ => return Some(false),
             }
         }
+        "break-before" | "break-after" => {
+            let low = v.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "auto"
+                    | "avoid"
+                    | "always"
+                    | "all"
+                    | "avoid-page"
+                    | "page"
+                    | "left"
+                    | "right"
+                    | "recto"
+                    | "verso"
+                    | "avoid-column"
+                    | "column"
+                    | "avoid-region"
+                    | "region"
+            ) {
+                if name == "break-before" {
+                    style.rare_layout_mut().break_before = Some(low);
+                } else {
+                    style.rare_layout_mut().break_after = Some(low);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        "page-break-before" | "page-break-after" => {
+            let mapped = match v.to_ascii_lowercase().as_str() {
+                "auto" => "auto",
+                "always" => "page",
+                "avoid" => "avoid",
+                "left" => "left",
+                "right" => "right",
+                _ => return Some(false),
+            };
+            if name == "page-break-before" {
+                style.rare_layout_mut().break_before = Some(mapped.to_string());
+            } else {
+                style.rare_layout_mut().break_after = Some(mapped.to_string());
+            }
+            true
+        }
         "overflow-clip-margin" => {
             let low = v.to_ascii_lowercase();
             let mut visual_box: Option<&str> = None;

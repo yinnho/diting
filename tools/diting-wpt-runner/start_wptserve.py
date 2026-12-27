@@ -12,9 +12,56 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
+
+PRINT_PDF_RUNNER_HTML_FALLBACK = b"""<!doctype html>
+<title></title>
+<script src="/_pdf_js/pdf.js"></script>
+<canvas></canvas>
+<script>
+function render(pdfData) {
+  return _render(pdfData);
+}
+
+async function _render(pdfData) {
+  let loadingTask = pdfjsLib.getDocument({data: atob(pdfData)});
+  let pdf = await loadingTask.promise;
+  let rendered = [];
+  for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+    let page = await pdf.getPage(pageNumber);
+    const viewport = page.getViewport({ scale: 96. / 72. });
+    const canvas = document.getElementsByTagName('canvas')[0];
+    const context = canvas.getContext('2d');
+    canvas.height = viewport.height;
+    canvas.width = viewport.width;
+    await page.render({ canvasContext: context, viewport }).promise;
+    rendered.push(canvas.toDataURL());
+  }
+  return rendered;
+}
+</script>
+"""
+
+
+def load_wpt_asset(wpt_root: Path, rel_path: str, fallback: bytes | None = None) -> bytes | None:
+    disk_path = wpt_root / rel_path
+    if disk_path.is_file():
+        return disk_path.read_bytes()
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(wpt_root), "show", f"HEAD:{rel_path}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            return res.stdout
+    except OSError:
+        pass
+    return fallback
 
 TESTHARNESSREPORT_JS = b"""(function (global) {
   "use strict";
@@ -233,6 +280,13 @@ def main() -> int:
         logger.addHandler(logging.NullHandler())
 
     testdriver_vendor_js = load_testdriver_vendor_js()
+    print_pdf_runner_html = load_wpt_asset(
+        wpt_root,
+        "tools/wptrunner/wptrunner/print_pdf_runner.html",
+        PRINT_PDF_RUNNER_HTML_FALLBACK,
+    )
+    pdf_js_bytes = load_wpt_asset(wpt_root, "tools/third_party/pdf_js/pdf.js")
+    pdf_worker_js_bytes = load_wpt_asset(wpt_root, "tools/third_party/pdf_js/pdf.worker.js")
     p_http1, p_http2, p_https1, p_https2, p_h2, p_ws, p_wss = alloc_free_ports(7)
     key_file, cert_file = ensure_tls_cert(wpt_root)
 
@@ -283,6 +337,28 @@ def main() -> int:
         response.headers.set(b"Cache-Control", b"no-store")
         return testdriver_vendor_js
 
+    @wpt_handlers.handler
+    def serve_print_pdf_runner(request, response):
+        response.headers.set(b"Content-Type", b"text/html; charset=utf-8")
+        response.headers.set(b"Cache-Control", b"no-store")
+        return print_pdf_runner_html or PRINT_PDF_RUNNER_HTML_FALLBACK
+
+    @wpt_handlers.handler
+    def serve_pdf_js(request, response):
+        if pdf_js_bytes is None:
+            return 404, [], b"pdf.js not available"
+        response.headers.set(b"Content-Type", b"text/javascript; charset=utf-8")
+        response.headers.set(b"Cache-Control", b"no-store")
+        return pdf_js_bytes
+
+    @wpt_handlers.handler
+    def serve_pdf_worker_js(request, response):
+        if pdf_worker_js_bytes is None:
+            return 404, [], b"pdf.worker.js not available"
+        response.headers.set(b"Content-Type", b"text/javascript; charset=utf-8")
+        response.headers.set(b"Cache-Control", b"no-store")
+        return pdf_worker_js_bytes
+
     if wpt_serve is not None:
         rb = wpt_serve.RoutesBuilder()
         base_routes = list(rb.get_routes())
@@ -294,6 +370,9 @@ def main() -> int:
     custom_routes = [
         ("GET", "/resources/testharnessreport.js", serve_testharnessreport),
         ("GET", "/resources/testdriver-vendor.js", serve_testdriver_vendor),
+        ("GET", "/print_pdf_runner.html", serve_print_pdf_runner),
+        ("GET", "/_pdf_js/pdf.js", serve_pdf_js),
+        ("GET", "/_pdf_js/pdf.worker.js", serve_pdf_worker_js),
     ] + base_routes
 
     def start_httpd(httpd) -> None:

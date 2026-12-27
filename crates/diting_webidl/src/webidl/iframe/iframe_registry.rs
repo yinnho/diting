@@ -55,6 +55,48 @@ fn parent_frame_id_of(
     String::new()
 }
 
+fn raw_frame_src_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<String> {
+    if !get_prop(scope, el, "getAttribute").is_some_and(|v| v.is_function()) {
+        return None;
+    }
+    let is_obj = get_prop(scope, el, "localName")
+        .or_else(|| get_prop(scope, el, "tagName"))
+        .is_some_and(|v| v.to_rust_string_lossy(scope).eq_ignore_ascii_case("object"));
+    let attr = v8_str(scope, if is_obj { "data" } else { "src" });
+    call_method(scope, el, "getAttribute", &[attr.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+}
+
+fn compute_planned_nav(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> (bool, bool) {
+    if get_prop(scope, el, "hasAttribute").is_some_and(|v| v.is_function()) {
+        let sd = v8_str(scope, "srcdoc");
+        if call_method(scope, el, "hasAttribute", &[sd.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            return (true, false);
+        }
+    }
+    let Some(raw) = raw_frame_src_attr(scope, el) else {
+        return (false, false);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return (false, false);
+    }
+    if !frame_load_allowed(scope, global, el, trimmed) {
+        return (false, true);
+    }
+    (true, false)
+}
+
 fn iframe_url_and_name(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
@@ -73,9 +115,15 @@ fn iframe_url_and_name(
                 .map(|v| v.to_rust_string_lossy(scope))
         })
         .or_else(|| {
+            let raw = raw_frame_src_attr(scope, el)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+                return None;
+            }
             get_prop(scope, el, "src")
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
+                .or(Some(trimmed.to_string()))
         })
         .unwrap_or_else(|| "about:blank".to_string());
     let name = if get_prop(scope, el, "getAttribute").is_some_and(|v| v.is_function()) {
@@ -88,6 +136,13 @@ fn iframe_url_and_name(
         String::new()
     };
     (url, name)
+}
+
+fn inflight_iframes_count(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> i32 {
+    priv_get(scope, global, b"diting#g:inflightIframes")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        .max(0)
 }
 
 fn emit_frame_event_impl(
@@ -113,6 +168,16 @@ fn emit_frame_event_impl(
     set_prop(scope, payload, "parentFrameId", pfv.into());
     set_prop(scope, payload, "url", uv.into());
     set_prop(scope, payload, "name", nv.into());
+    if let Some(pv) = get_prop(scope, el, "_iframePlannedNav").filter(|v| v.is_boolean()) {
+        set_prop(scope, payload, "planned", pv);
+    }
+    if prop_bool(scope, el, "_iframeAncestorBlocked") {
+        let bv = v8::Boolean::new(scope, true);
+        set_prop(scope, payload, "blocked", bv.into());
+    }
+    let inf_cnt = inflight_iframes_count(scope, global);
+    let inf = v8::Integer::new(scope, inf_cnt);
+    set_prop(scope, payload, "inflight", inf.into());
     v8::tc_scope!(let tc, scope);
     if let Some(json) = v8::json::stringify(tc, payload.into())
         && let Some(ops) = crate::webidl::core::v8_util::ops_obj(tc, global)
@@ -153,6 +218,10 @@ webidl_cb!(fn cb_find_iframe_by_id(scope, args, mut rv) {
 webidl_cb!(fn cb_list_frames(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
+    if args.get(0).is_string() && args.get(0).to_rust_string_lossy(scope) == "inflight" {
+        rv.set_int32(inflight_iframes_count(scope, global));
+        return;
+    }
     let out = v8::Array::new(scope, 0);
     let Some(map) = ir_state(scope, global, slot)
         .and_then(|s| s.get_index(scope, 2))
@@ -328,6 +397,16 @@ fn register_iframe_impl<'s>(
         return;
     };
     crate::webidl::html::htmlelem_core::def_own_hidden(scope, el, "_parentWin", host.into());
+    let (planned_nav, ancestor_blocked) = compute_planned_nav(scope, global, el);
+    let pv = v8::Boolean::new(scope, planned_nav);
+    crate::webidl::html::htmlelem_core::def_own_hidden(scope, el, "_iframePlannedNav", pv.into());
+    let abv = v8::Boolean::new(scope, ancestor_blocked);
+    crate::webidl::html::htmlelem_core::def_own_hidden(
+        scope,
+        el,
+        "_iframeAncestorBlocked",
+        abv.into(),
+    );
     let idx = reg.length();
     reg.set_index(scope, idx, el.into());
     let fid = frame_id_of(scope, el);
@@ -408,21 +487,26 @@ pub(crate) fn frame_load_allowed(
     }
     let abs_stripped = abs.split('#').next().unwrap_or("");
     let mut depth = 0u32;
+    let mut matches = 0u32;
     let mut cur = prop_obj(scope, f, "_parentWin");
     while let Some(w) = cur {
-        if w.strict_equals(global.into()) {
-            break;
-        }
         depth += 1;
         if depth > 8 {
             return false;
         }
-        if let Some(href) = prop_obj(scope, w, "location")
-            .and_then(|l| get_prop(scope, l, "href"))
-            .map(|v| v.to_rust_string_lossy(scope))
+        if !abs_stripped.is_empty()
+            && let Some(href) = prop_obj(scope, w, "location")
+                .and_then(|l| get_prop(scope, l, "href"))
+                .map(|v| v.to_rust_string_lossy(scope))
             && href.split('#').next().unwrap_or("") == abs_stripped
         {
-            return false;
+            matches += 1;
+            if matches >= 2 {
+                return false;
+            }
+        }
+        if w.strict_equals(global.into()) {
+            break;
         }
         cur = super::iframe_nav::frame_el_of_win(scope, w)
             .and_then(|fe| prop_obj(scope, fe, "_parentWin"));
@@ -454,7 +538,10 @@ pub(crate) fn attach_frame_to<'s>(
     let s = call_method(scope, f, "getAttribute", &[src_k.into()])
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope));
-    if let Some(src_s) = s.filter(|s| s != "about:blank") {
+    if let Some(src_s) = s.filter(|s| {
+        let t = s.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("about:blank")
+    }) {
         if frame_load_allowed(scope, global, f, &src_s) {
             let sv = v8_str(scope, &src_s);
             let _ = priv_call(

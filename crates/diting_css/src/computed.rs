@@ -590,6 +590,8 @@ pub struct RareLayoutStrings {
     pub contain_raw: Option<String>,
     pub will_change: Option<String>,
     pub overflow_clip_margin: Option<String>,
+    pub break_before: Option<String>,
+    pub break_after: Option<String>,
 }
 
 impl ComputedStyle {
