@@ -39,6 +39,10 @@ use crate::webidl::finalize::finalize_core::{ObjHelpers, get_own_desc, obj_helpe
 use crate::webidl::finalize::finalize_window::{
     RawCb, alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot,
 };
+use crate::webidl::html::htmlelem_img_win::{
+    MAX_IMG_ERROR_CHAIN, PRIV_IMG_ERR_CHAIN, PRIV_IMG_IN_ERR, PRIV_IMG_LAST_FAILED_URL,
+    PRIV_IMG_STATE, PRIV_IMG_SUPPRESS_ATTR_LOAD,
+};
 use crate::webidl::worker::worker_core::call_method;
 use v8::{Local, Name, PropertyAttribute};
 
@@ -710,9 +714,33 @@ webidl_cb!(fn cb_csp_iframe_src_set(scope, args) -> Option<()> {
     let _ = orig_set.call(scope, this.into(), &[v]);
 });
 
+fn set_blocked_img_src_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    img: Local<'_, v8::Object>,
+    val_v8_s: Local<'_, v8::String>,
+) {
+    // Update the `src` content attribute without re-entering `trigger_img_load`
+    // (which would otherwise run a second CSP check and dispatch a duplicate
+    // `error` event, turning `<img onerror="this.src='...'">` into a 2^N storm).
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    priv_set(scope, img, PRIV_IMG_SUPPRESS_ATTR_LOAD, tv);
+    let sk = v8_str(scope, "src");
+    let _ = call_method(scope, img, "setAttribute", &[sk.into(), val_v8_s.into()]);
+    priv_set(scope, img, PRIV_IMG_SUPPRESS_ATTR_LOAD, fv);
+    if let Some(st) = priv_get_obj(scope, img, PRIV_IMG_STATE) {
+        set_prop_bool(scope, st, "complete", false);
+    }
+}
+
 webidl_cb!(fn cb_csp_img_error_dispatch(scope, args) -> Option<()> {
     let img = as_obj(args.data())?;
     let global = scope.get_current_context().global(scope);
+    let prev_in_err = crate::webidl::core::v8_util::priv_get(scope, img, PRIV_IMG_IN_ERR)
+        .is_some_and(|v| v.boolean_value(scope));
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    let restore_v: Local<v8::Value> = v8::Boolean::new(scope, prev_in_err).into();
+    priv_set(scope, img, PRIV_IMG_IN_ERR, tv);
     v8::tc_scope!(let tc, scope);
     if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
         let ev_ty = v8_str(tc, "error");
@@ -720,9 +748,8 @@ webidl_cb!(fn cb_csp_img_error_dispatch(scope, args) -> Option<()> {
             let _ = call_method(tc, img, "dispatchEvent", &[ev.into()]);
         }
     }
-    if tc.has_caught() {
-        tc.reset();
-    }
+    priv_set(tc, img, PRIV_IMG_IN_ERR, restore_v);
+    crate::webidl::core::v8_util::tc_reset_safe!(tc);
 });
 
 webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
@@ -773,6 +800,33 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
             .unwrap_or_else(|| trimmed.to_string())
     };
 
+    // Guard against infinite `<img onerror="this.src='/fallback.jpg'">` loops
+    // when the fallback URL is also blocked by CSP: break once the same blocked
+    // URL repeats inside `onerror` or the consecutive CSP-blocked chain exceeds
+    // the safety bound.
+    let in_err = crate::webidl::core::v8_util::priv_get(scope, this, PRIV_IMG_IN_ERR)
+        .is_some_and(|v| v.boolean_value(scope));
+    let prev_blocked =
+        crate::webidl::core::v8_util::priv_get(scope, this, PRIV_IMG_LAST_FAILED_URL)
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope));
+    let err_chain = if in_err {
+        crate::webidl::core::v8_util::priv_get(scope, this, PRIV_IMG_ERR_CHAIN)
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0)
+    } else {
+        let zero_v: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+        priv_set(scope, this, PRIV_IMG_ERR_CHAIN, zero_v);
+        0
+    };
+    if in_err
+        && (prev_blocked.as_deref() == Some(full_url.as_str())
+            || err_chain >= MAX_IMG_ERROR_CHAIN)
+    {
+        set_blocked_img_src_attr(scope, this, val_v8_s);
+        return None;
+    }
+
     let allowed = if let Some(od) = owner_doc.filter(|_| is_iframe_doc) {
         let spv_tgt = prop_bool(scope, this, "isConnected").then_some(this);
         iframe_csp::check_iframe_subresource_csp(scope, global, od, spv_tgt, "img", &full_url)
@@ -780,20 +834,26 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
         check_element_csp(scope, global, "img", &full_url, "")
     };
     if !allowed {
-        let sk = v8_str(scope, "src");
-        let _ = call_method(scope, this, "setAttribute", &[sk.into(), val_v8_s.into()]);
-        if let Some(st) = priv_get_obj(
-            scope,
-            this,
-            crate::webidl::html::htmlelem_img_win::PRIV_IMG_STATE,
-        ) {
-            set_prop_bool(scope, st, "complete", false);
-        }
+        set_blocked_img_src_attr(scope, this, val_v8_s);
+        let uv: Local<v8::Value> = v8_str(scope, &full_url).into();
+        priv_set(scope, this, PRIV_IMG_LAST_FAILED_URL, uv);
+        let next_chain: Local<v8::Value> =
+            v8::Integer::new(scope, err_chain.saturating_add(1)).into();
+        priv_set(scope, this, PRIV_IMG_ERR_CHAIN, next_chain);
+        // HTML §4.8.4.3.5: queue a DOM manipulation task (macrotask), not a
+        // microtask, so `onerror` fallbacks never starve the event loop.
         if let Some(cb) = mk_runtime_fn(scope, cb_csp_img_error_dispatch, this.into(), 0) {
-            let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
+            let z: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+            if call_global(scope, global, "setTimeout", &[cb.into(), z]).is_none() {
+                let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
+            }
         }
         return None;
     }
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    priv_set(scope, this, PRIV_IMG_LAST_FAILED_URL, undef);
+    let zero_v: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+    priv_set(scope, this, PRIV_IMG_ERR_CHAIN, zero_v);
     let low = full_url.to_ascii_lowercase();
     record_prechecked_img_csp(scope, global, &full_url);
     if !is_iframe_doc && (low.starts_with("http://") || low.starts_with("https://")) {

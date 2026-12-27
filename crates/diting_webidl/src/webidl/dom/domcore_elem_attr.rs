@@ -718,7 +718,13 @@ fn set_element_attr_impl(
                     let has_src_or_srcset = !val_s.to_rust_string_lossy(scope).trim().is_empty()
                         || crate::webidl::svg::svg_values::el_get_attr(scope, this, "srcset")
                             .is_some_and(|v| !v.trim().is_empty());
-                    if is_html && !is_lazy && has_src_or_srcset {
+                    let suppressed = crate::webidl::core::v8_util::priv_get(
+                        scope,
+                        this,
+                        crate::webidl::html::htmlelem_img_win::PRIV_IMG_SUPPRESS_ATTR_LOAD,
+                    )
+                    .is_some_and(|v| v.boolean_value(scope));
+                    if is_html && !is_lazy && has_src_or_srcset && !suppressed {
                         crate::webidl::html::htmlelem_img_win::trigger_img_load(
                             scope, global, this,
                         );

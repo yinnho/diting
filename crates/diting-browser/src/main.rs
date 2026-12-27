@@ -457,43 +457,27 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
 
     // CLI face: `diting setup` configures MCP clients and exits before V8 or
     // global `--help` handling so `diting setup --help` prints setup usage.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "setup subcommand exits with its CLI status code"
-    )]
     if args.get(1).map(String::as_str) == Some("setup") {
-        std::process::exit(setup_cli::run(&args[2..]));
+        release_mem::exit_cleanly(setup_cli::run(&args[2..]));
     }
 
     // CLI face: `diting ui-check` validates local UI HTML/CSS/JS bundles and
     // emits pure JSON on stdout before global `--help` handling.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "ui-check subcommand exits with its validation status code"
-    )]
     if is_ui_check {
-        std::process::exit(ui_check_cli::run(&args[2..]).await);
+        release_mem::exit_cleanly(ui_check_cli::run(&args[2..]).await);
     }
 
     // CLI face: `diting preview` serves an interactive loopback UI preview
     // session for a local HTML file before global `--help` handling.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "preview subcommand exits with its CLI status code"
-    )]
     if is_preview {
-        std::process::exit(ui_compositor::run_preview_cli(&args[2..]).await);
+        release_mem::exit_cleanly(ui_compositor::run_preview_cli(&args[2..]).await);
     }
 
     // CLI face: zero-server one-shot commands (`html`, `markdown`, `text`,
     // `links`, `extract`, `eval`, `screenshot`, `pdf`, `search`) handle their
     // own `--help` and exit with their POSIX status code.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "one-shot CLI subcommand exits with its POSIX status code"
-    )]
     if is_oneshot {
-        std::process::exit(oneshot_cli::run(&args[1], &args[2..]).await);
+        release_mem::exit_cleanly(oneshot_cli::run(&args[1], &args[2..]).await);
     }
 
     // Metadata flags exit before anything boots — before #98 these were
@@ -508,14 +492,9 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // CLI face: doctor's contract is "exit code = diagnosis outcome", the one
-    // place the process exit ban doesn't apply (see clippy.toml).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "doctor subcommand exits with its diagnosis code"
-    )]
+    // CLI face: doctor's contract is "exit code = diagnosis outcome".
     if args.get(1).map(String::as_str) == Some("doctor") {
-        std::process::exit(doctor_cli::run().await);
+        release_mem::exit_cleanly(doctor_cli::run().await);
     }
 
     // Log any `RLIMIT_NOFILE` increase performed in `main()` before Tokio booted.
@@ -525,13 +504,9 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
 
     // A typo'd or stale recipe (the historical `--port` never bound anything)
     // must not start a silently-misconfigured server.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "usage error exits 2 by CLI convention"
-    )]
     if let Some(bad) = first_unknown_flag(&args) {
         eprintln!("diting: unrecognized argument {bad:?} (see --help)");
-        std::process::exit(2);
+        release_mem::exit_cleanly(2);
     }
 
     // The workflow directory is the agent's home for its own flows; a failure
@@ -634,7 +609,7 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
             crate::store::shrink_memory();
         })
         .await;
-        return Ok(());
+        release_mem::exit_cleanly(0);
     }
 
     // #162: the gate layers on AFTER every route above (screenshot routes

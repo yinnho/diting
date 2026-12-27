@@ -220,6 +220,7 @@ fn scan_media_root(
     out: &mut Vec<String>,
     seen: &mut HashSet<String>,
     saw_blob_media: &mut bool,
+    has_shadow: bool,
     depth: usize,
 ) {
     if depth > 16 || seen_roots.has(scope, root.into()).unwrap_or(false) {
@@ -325,21 +326,25 @@ fn scan_media_root(
         }
     }
 
-    // 7. Shadow roots
-    for el in qsa(scope, root, "*") {
-        if let Some(sr) =
-            get_obj(scope, el, "_shadowRoot").or_else(|| get_obj(scope, el, "shadowRoot"))
-        {
-            scan_media_root(
-                scope,
-                sr,
-                base_str,
-                seen_roots,
-                out,
-                seen,
-                saw_blob_media,
-                depth + 1,
-            );
+    // 7. Shadow roots (skip O(N) `querySelectorAll("*")` wrapper walk when the
+    // document tree has no shadow roots attached).
+    if has_shadow {
+        for el in qsa(scope, root, "*") {
+            if let Some(sr) =
+                get_obj(scope, el, "_shadowRoot").or_else(|| get_obj(scope, el, "shadowRoot"))
+            {
+                scan_media_root(
+                    scope,
+                    sr,
+                    base_str,
+                    seen_roots,
+                    out,
+                    seen,
+                    saw_blob_media,
+                    has_shadow,
+                    depth + 1,
+                );
+            }
         }
     }
 
@@ -368,6 +373,7 @@ fn scan_media_root(
                 out,
                 seen,
                 saw_blob_media,
+                has_shadow,
                 depth + 1,
             );
         }
@@ -380,6 +386,9 @@ impl JsRuntime {
     /// Resource Timing entries, natively via V8 APIs with zero JS compilation.
     pub fn probe_media_urls(&mut self) -> Vec<String> {
         self.recover_heap_limit();
+        let has_shadow = self
+            .with_dom(|dom| !dom.shadow_roots().is_empty())
+            .unwrap_or(false);
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
@@ -404,6 +413,7 @@ impl JsRuntime {
                 &mut out,
                 &mut seen,
                 &mut saw_blob_media,
+                has_shadow,
                 0,
             );
 

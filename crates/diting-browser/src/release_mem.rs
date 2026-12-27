@@ -435,6 +435,41 @@ pub fn current_rss_bytes() -> Option<u64> {
     None
 }
 
+/// Terminate a short-lived CLI process after flushing Rust and C stdio buffers.
+///
+/// Calling `std::process::exit` from inside an active Tokio runtime while
+/// `runtime_pool` worker threads are tearing down `v8::OwnedIsolate` /
+/// `mi_collect` and V8's global `DefaultPlatform` background threads remain
+/// live triggers C/C++ `atexit`/`.fini_array` destructors (including
+/// `mimalloc v3`'s `mi_process_done()` on Linux/musl) concurrently with running
+/// threads, causing intermittent exit-stage `SIGSEGV` in tight loops such as
+/// repeated `diting screenshot` calls. Flushing stdio and calling `_exit` on
+/// Unix lets the kernel reap all threads atomically without racing static
+/// destructors.
+pub fn exit_cleanly(code: i32) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    {
+        // SAFETY: `fflush(NULL)` flushes any C stdio streams before `_exit`
+        // terminates the process atomically without running `atexit` handlers
+        // concurrently with live V8 / Tokio / mimalloc worker threads.
+        unsafe {
+            libc::fflush(std::ptr::null_mut());
+            libc::_exit(code);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "non-Unix CLI exit fallback after flushing stdio"
+        )]
+        std::process::exit(code);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

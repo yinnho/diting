@@ -22,6 +22,11 @@ use crate::webidl::svg::svg_values::{
 };
 
 pub(crate) const PRIV_IMG_STATE: &[u8] = b"diting#img_state";
+pub const PRIV_IMG_IN_ERR: &[u8] = b"diting#img_in_err";
+pub(crate) const PRIV_IMG_SUPPRESS_ATTR_LOAD: &[u8] = b"diting#img_suppress_attr_load";
+pub const PRIV_IMG_LAST_FAILED_URL: &[u8] = b"diting#img_last_failed_url";
+pub(crate) const PRIV_IMG_ERR_CHAIN: &[u8] = b"diting#img_err_chain";
+pub(crate) const MAX_IMG_ERROR_CHAIN: i32 = 4;
 const PRIV_DOC_AVAIL_IMAGES: &[u8] = b"diting#doc_avail_imgs";
 const PRIV_IMG_BARRIER_CB: &[u8] = b"diting#img_barrier_cb";
 
@@ -440,7 +445,16 @@ fn img_fail(
     st: Local<'_, v8::Object>,
 ) {
     set_bool(scope, st, "complete", false);
+    if let Some(cur) = prop_to_str(scope, st, "currentSrc").filter(|s| !s.is_empty()) {
+        let uv: Local<v8::Value> = v8_str(scope, &cur).into();
+        priv_set(scope, img, PRIV_IMG_LAST_FAILED_URL, uv);
+    }
+    let prev_in_err = priv_get(scope, img, PRIV_IMG_IN_ERR).is_some_and(|v| v.boolean_value(scope));
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    let restore_v: Local<v8::Value> = v8::Boolean::new(scope, prev_in_err).into();
+    priv_set(scope, img, PRIV_IMG_IN_ERR, tv);
     dispatch_img_ev_in_realm(scope, global, img, "error");
+    priv_set(scope, img, PRIV_IMG_IN_ERR, restore_v);
     notify_img_barrier(scope, global, img);
 }
 
@@ -848,6 +862,31 @@ webidl_cb!(pub(crate) fn cb_img_st_load(scope, args) {
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or(src)
     };
+
+    // Guard synchronously against `<img onerror="this.setAttribute('src', ...)">`
+    // infinite reload loops before scheduling any async fetch microtask/timer.
+    let in_err = priv_get(scope, img, PRIV_IMG_IN_ERR).is_some_and(|v| v.boolean_value(scope));
+    let prev_failed = priv_get(scope, img, PRIV_IMG_LAST_FAILED_URL)
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope));
+    let err_chain = if in_err {
+        priv_get(scope, img, PRIV_IMG_ERR_CHAIN)
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0)
+    } else {
+        let zero_v: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+        priv_set(scope, img, PRIV_IMG_ERR_CHAIN, zero_v);
+        0
+    };
+    if in_err
+        && (prev_failed.as_deref() == Some(full_url.as_str()) || err_chain >= MAX_IMG_ERROR_CHAIN)
+    {
+        return;
+    }
+    if in_err {
+        let next_v: Local<v8::Value> = v8::Integer::new(scope, err_chain.saturating_add(1)).into();
+        priv_set(scope, img, PRIV_IMG_ERR_CHAIN, next_v);
+    }
 
     if full_url.starts_with("data:") || full_url.starts_with("blob:") {
         let is_blob = full_url.starts_with("blob:");

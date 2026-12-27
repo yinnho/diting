@@ -171,12 +171,33 @@ pub(super) fn as_obj_or_parse_json<'s>(
     parsed.and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
+fn record_failed_img_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    target: Local<'_, v8::Object>,
+    url: &str,
+) {
+    if !url.is_empty() {
+        let uv: Local<v8::Value> = s_val(scope, url).into();
+        diting_webidl::global_priv_set(scope, target, diting_webidl::PRIV_IMG_LAST_FAILED_URL, uv);
+    }
+}
+
 fn dispatch_simple_event(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
     name: &str,
 ) {
+    let is_err = name == "error";
+    let prev_in_err = if is_err {
+        let prev = diting_webidl::global_priv_get(scope, target, diting_webidl::PRIV_IMG_IN_ERR)
+            .is_some_and(|v| v.boolean_value(scope));
+        let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+        diting_webidl::global_priv_set(scope, target, diting_webidl::PRIV_IMG_IN_ERR, tv);
+        prev
+    } else {
+        false
+    };
     v8::tc_scope!(let tc, scope);
     if let Some(ev_ctor) = get_fn(tc, global, "Event") {
         let nv = s_val(tc, name);
@@ -184,7 +205,11 @@ fn dispatch_simple_event(
             let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
         }
     }
-    if tc.has_caught() {
+    if is_err {
+        let rv_b: Local<v8::Value> = v8::Boolean::new(tc, prev_in_err).into();
+        diting_webidl::global_priv_set(tc, target, diting_webidl::PRIV_IMG_IN_ERR, rv_b);
+    }
+    if tc.has_caught() && !tc.has_terminated() {
         tc.reset();
     }
 }
@@ -440,6 +465,7 @@ fn cb_subres_done_inner(
         let redir_kind = format!("{csp}:redirect");
         if !check_element_csp(scope, global, &redir_kind, &final_url) {
             if !is_poster {
+                record_failed_img_url(scope, err_tgt, &url);
                 dispatch_simple_event(scope, global, err_tgt, "error");
             }
             return;
@@ -548,6 +574,7 @@ fn cb_subres_done_inner(
             let ev_name = if is_media { "loadeddata" } else { "load" };
             dispatch_simple_event(scope, global, el, ev_name);
         } else {
+            record_failed_img_url(scope, err_tgt, &url);
             dispatch_simple_event(scope, global, err_tgt, "error");
         }
     }
@@ -579,6 +606,12 @@ fn cb_subres_fail(
         else {
             return;
         };
+        if let Some(url) = ctx
+            .get_index(scope, 2)
+            .map(|v| v.to_rust_string_lossy(scope))
+        {
+            record_failed_img_url(scope, err_tgt, &url);
+        }
         dispatch_simple_event(scope, global, err_tgt, "error");
     });
 }
@@ -986,6 +1019,7 @@ impl JsRuntime {
 
                 if !check_element_csp(tc, global, it.csp, &it.url) {
                     if !is_poster {
+                        record_failed_img_url(tc, it.err_target, &it.url);
                         schedule_microtask_event(tc, global, it.err_target, "error");
                     }
                     continue;

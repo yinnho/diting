@@ -1368,3 +1368,71 @@ async fn track_a1_tainted_script_doc_write_and_worker_sw_surface() {
         "ServiceWorker require-trusted-types-for 'script' must block importScripts(): {sw_tt}"
     );
 }
+
+#[tokio::test]
+async fn csp_blocked_img_onerror_fallback_terminates_without_fork_bomb() {
+    let html = r#"<!doctype html><html><body>
+        <img id="loop-src" src="https://blocked.test/a.jpg"
+             onerror="window.__srcErrs = (window.__srcErrs || 0) + 1; this.src = 'https://blocked.test/fallback.jpg';">
+        <img id="loop-attr" src="https://blocked.test/b.jpg"
+             onerror="window.__attrErrs = (window.__attrErrs || 0) + 1; this.setAttribute('src', 'https://blocked.test/fallback-attr.jpg');">
+        <img id="loop-dyn" src="https://blocked.test/c.jpg"
+             onerror="window.__dynErrs = (window.__dynErrs || 0) + 1; this.src = 'https://blocked.test/dyn-' + window.__dynErrs + '.jpg';">
+        <img id="ok-data" src="https://blocked.test/d.jpg"
+             onerror="window.__dataErrs = (window.__dataErrs || 0) + 1; this.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';"
+             onload="window.__dataLoaded = true;">
+    </body></html>"#;
+    let mut rt = setup_csp_runtime(
+        html,
+        "https://app.example/page.html",
+        &["img-src data:; script-src 'unsafe-inline'"],
+        &[],
+        "",
+        "",
+    );
+    rt.boot_parser_subresources(false);
+    rt.evaluate(
+        r#"(() => {
+            const img = document.createElement('img');
+            img.onerror = function() {
+                window.__jsErrs = (window.__jsErrs || 0) + 1;
+                this.src = 'https://blocked.test/js-fallback.jpg';
+            };
+            document.body.appendChild(img);
+            img.src = 'https://blocked.test/js-initial.jpg';
+        })()"#,
+    )
+    .unwrap();
+    rt.run_event_loop_until_idle(2000).await;
+    let res = rt
+        .evaluate(
+            "({ srcErrs: window.__srcErrs || 0, attrErrs: window.__attrErrs || 0, dynErrs: window.__dynErrs || 0, jsErrs: window.__jsErrs || 0, dataErrs: window.__dataErrs || 0, dataLoaded: !!window.__dataLoaded })",
+        )
+        .unwrap();
+    // Initial blocked src fires error #1, blocked fallback fires error #2, then
+    // repeating the same blocked fallback inside `onerror` breaks the cycle.
+    assert!(
+        (1..=2).contains(&res["srcErrs"].as_u64().unwrap_or(99)),
+        "expected bounded error count for img.src fallback loop: {res}"
+    );
+    assert!(
+        (1..=2).contains(&res["attrErrs"].as_u64().unwrap_or(99)),
+        "expected bounded error count for setAttribute('src') fallback loop: {res}"
+    );
+    assert!(
+        (2..=6).contains(&res["dynErrs"].as_u64().unwrap_or(99)),
+        "expected bounded error count for dynamic blocked fallback loop: {res}"
+    );
+    assert!(
+        (1..=2).contains(&res["jsErrs"].as_u64().unwrap_or(99)),
+        "expected bounded error count for JS-assigned img.src fallback loop: {res}"
+    );
+    assert_eq!(
+        res["dataErrs"], 1,
+        "initial blocked img should fire error once before loading data: fallback: {res}"
+    );
+    assert_eq!(
+        res["dataLoaded"], true,
+        "allowed data: URI fallback set inside onerror must still load: {res}"
+    );
+}

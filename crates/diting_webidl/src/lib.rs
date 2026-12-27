@@ -34,6 +34,7 @@ pub use realm_state::{
 };
 pub use vm_bridge::{SettleStateSnapshot, VmWebidlExt};
 pub use webidl::core::v8_util::{PRIV_OPS, ops_obj};
+pub use webidl::html::htmlelem_img_win::{PRIV_IMG_IN_ERR, PRIV_IMG_LAST_FAILED_URL};
 pub use webidl::perf::perf_entries::{NavigationNetworkTiming, stamp_navigation_network_timing};
 pub use webidl::perf::perf_rt::parse_server_timing_header;
 pub use webidl::perf::screen_cdp::update_visual_viewport_pinch;
