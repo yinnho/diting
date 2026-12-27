@@ -225,6 +225,8 @@ struct PseudoEntry {
 
 struct Entry {
     tag: Box<str>,
+    nid_raw: u32,
+    attr_rev: u32,
     attrs_hash: (u64, u64),
     matched: Box<[(u32, u32)]>,
     parent_version: u64,
@@ -328,14 +330,7 @@ impl MemoRun {
                 layer_ranks: diting_css::rule_layer_ranks(rules),
                 registry,
                 viewport,
-                entries: FxHashMap::with_capacity_and_hasher(
-                    if within_root.is_some() {
-                        64
-                    } else {
-                        tree.node_slot_count() / 2 + 16
-                    },
-                    Default::default(),
-                ),
+                entries: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             },
         };
         let run = MemoRun {
@@ -384,37 +379,51 @@ impl MemoRun {
         tree.set_style_memo(Box::new(memo));
     }
 
-    /// The previous cascade output when every input matches.
-    pub(crate) fn lookup(&self, tree: &DomTree, k: &ElemKey) -> Option<ComputedStyle> {
+    #[inline]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.face.entries.len()
+    }
+
+    /// The previous cascade output when every input matches, using a single
+    /// borrowed `DomReadView` and O(1) `(nid_raw, attr_rev)` verification before
+    /// falling back to full attribute fingerprinting.
+    pub(crate) fn lookup_with_view(
+        &self,
+        view: &diting_dom::DomReadView<'_>,
+        k: &ElemKey,
+    ) -> Option<ComputedStyle> {
         let pv = k.parent_version?;
         let e = self.face.entries.get(&(k.nid.index() as u32))?;
-        let same = e.cacheable
+        if !(e.cacheable
             && e.parent_version == pv
             && e.root_fs == k.root_fs.to_bits()
             && e.focus_visible == k.focus_visible
             && &*e.tag == k.tag
-            && matched_eq(&e.matched, k.matched)
-            && tree
-                .with_node(k.nid, |n| {
-                    n.attrs()
-                        .is_some_and(|a| attrs_fingerprint(a) == e.attrs_hash)
-                })
-                .unwrap_or(false);
-        same.then(|| e.raw.clone())
+            && matched_eq(&e.matched, k.matched))
+        {
+            return None;
+        }
+        let attrs_same = (e.nid_raw == k.nid.raw() && e.attr_rev == view.attr_rev(k.nid))
+            || view
+                .get(k.nid)
+                .and_then(|n| n.attrs())
+                .is_some_and(|a| attrs_fingerprint(a) == e.attrs_hash);
+        attrs_same.then(|| e.raw.clone())
     }
 
     /// Record this run's result and return the element's face version for
     /// its children. `raw` is `Some` on a miss (the fresh cascade output),
     /// `None` on a hit (the entry already holds it).
-    pub(crate) fn record(
+    pub(crate) fn record_with_view(
         &mut self,
-        tree: &DomTree,
+        view: &diting_dom::DomReadView<'_>,
         k: &ElemKey,
         raw: Option<ComputedStyle>,
         face: &ComputedStyle,
     ) -> u64 {
         let idx = k.nid.index() as u32;
         let old_version = self.face.entries.get(&idx).map(|e| e.version);
+        let live_attr_rev = view.attr_rev(k.nid);
         let stable;
         match raw {
             None => {
@@ -424,6 +433,8 @@ impl MemoRun {
                     .entries
                     .get_mut(&idx)
                     .expect("memo hit without an entry");
+                e.nid_raw = k.nid.raw();
+                e.attr_rev = live_attr_rev;
                 stable = if face.animation.is_none() && e.face.is_none() {
                     // No sampler on either side: face == raw == last face.
                     true
@@ -443,8 +454,9 @@ impl MemoRun {
                     .entries
                     .get(&idx)
                     .is_some_and(|e| e.face() == face);
-                let (attrs_hash, cacheable) = tree
-                    .with_node(k.nid, |n| {
+                let (attrs_hash, cacheable) = view
+                    .get(k.nid)
+                    .map(|n| {
                         let dir_auto = n
                             .get_attribute("dir")
                             .is_some_and(|d| d.trim().eq_ignore_ascii_case("auto"));
@@ -464,6 +476,8 @@ impl MemoRun {
                     idx,
                     Entry {
                         tag: Box::from(k.tag),
+                        nid_raw: k.nid.raw(),
+                        attr_rev: live_attr_rev,
                         attrs_hash,
                         matched: pack_matched(k.matched),
                         parent_version: k.parent_version.unwrap_or(UNTRACKED_PARENT),
@@ -1038,5 +1052,59 @@ mod tests {
             );
             tree.set_style_memo(boxed);
         }
+    }
+
+    #[test]
+    fn attr_rev_fast_path_and_iterative_cascade_match_cold_under_mutations_and_slots() {
+        let html = r#"<html><body>
+            <div id="host"><span id="slotted" class="a">hi</span></div>
+            <div id="sib" class="b" style="color: rgb(1, 2, 3)"><p id="deep">x</p></div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let host = tree.get_element_by_id("host").unwrap();
+        let slotted = tree.get_element_by_id("slotted").unwrap();
+        let sib = tree.get_element_by_id("sib").unwrap();
+        let deep = tree.get_element_by_id("deep").unwrap();
+        let sr = tree
+            .attach_shadow_root(host, diting_dom::ShadowRootMode::Open)
+            .unwrap();
+        let slot_el = tree.new_node(diting_dom::NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from("slot")),
+            attrs: vec![mk_attr(ns!(), None, "style", "color: rgb(9, 8, 7)")],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        tree.append_child(sr, slot_el);
+
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) = parse_stylesheet_full(
+            ".a { font-size: 18px; } .b { padding: 4px; } .c { color: rgb(20, 30, 40); }",
+            vp,
+            CssMediaType::Screen,
+            &Default::default(),
+        );
+
+        let s1 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(55));
+        assert_eq!(s1[&slotted].color, Some(diting_css::Color(9, 8, 7, 255)));
+        assert_eq!(s1[&sib].color, Some(diting_css::Color(1, 2, 3, 255)));
+
+        // Second pass hits the O(1) (nid_raw, attr_rev) fast path.
+        let s2 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(55));
+        assert_eq!(s1, s2);
+        let (hits, _) = last_stats(&tree);
+        assert!(hits >= 4, "expected attr_rev memo hits, got {hits}");
+
+        // Mutating style attr bumps attr_rev and recomputes exact cold cascade.
+        tree.set_attribute_noted(sib, "style", "color: rgb(44, 55, 66)");
+        tree.set_attribute_noted(deep, "class", "c");
+        let warm = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(55));
+        clear_style_memo(&tree);
+        let cold = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, None);
+        assert_eq!(warm, cold);
+        assert_eq!(warm[&sib].color, Some(diting_css::Color(44, 55, 66, 255)));
+        assert_eq!(warm[&deep].color, Some(diting_css::Color(20, 30, 40, 255)));
     }
 }

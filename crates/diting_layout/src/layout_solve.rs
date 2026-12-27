@@ -380,24 +380,33 @@ fn compute_baseline_shifts(
     fonts: &FontBook,
 ) -> HashMap<diting_taffy::tree::NodeId, f32> {
     let mut shifts: HashMap<diting_taffy::tree::NodeId, f32> = HashMap::new();
+    if run_wrappers.is_empty() {
+        return shifts;
+    }
     // First-line baselines of processed wrappers: a nested wrapper (flattened
     // inline content) joins an outer run as ONE item and, as a flex
     // container, contributes its FIRST baseline (css-align, blitz#750's
     // Display::Flex arm).
-    let mut first_baselines: HashMap<diting_taffy::tree::NodeId, f32> = HashMap::new();
+    let mut first_baselines: rustc_hash::FxHashMap<diting_taffy::tree::NodeId, f32> =
+        rustc_hash::FxHashMap::default();
     // Inner wrappers first: outer runs read their shifts and first baselines.
-    let depth = |mut n: diting_taffy::tree::NodeId| {
-        let mut d = 0usize;
-        while let Some(p) = taffy_tree.parent(n) {
-            d += 1;
-            n = p;
-        }
-        d
-    };
-    let mut ordered: Vec<diting_taffy::tree::NodeId> = run_wrappers.iter().copied().collect();
-    ordered.sort_by_key(|w| (std::cmp::Reverse(depth(*w)), u64::from(*w)));
+    // Precompute depth once per wrapper instead of recomputing ancestor chains
+    // on every comparison inside `sort_by_key`.
+    let mut ordered: Vec<(usize, u64, diting_taffy::tree::NodeId)> = run_wrappers
+        .iter()
+        .map(|&w| {
+            let mut d = 0usize;
+            let mut cur = w;
+            while let Some(p) = taffy_tree.parent(cur) {
+                d += 1;
+                cur = p;
+            }
+            (d, u64::from(w), w)
+        })
+        .collect();
+    ordered.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    for wrapper in ordered {
+    for (_, _, wrapper) in ordered {
         // Vertical writing-mode run wrappers stack items along `y` (Column),
         // not along a shared horizontal baseline row.
         if taffy_tree
@@ -406,7 +415,9 @@ fn compute_baseline_shifts(
         {
             continue;
         }
-        let children = taffy_tree.children(wrapper).unwrap_or_default().to_vec();
+        let Ok(children) = taffy_tree.children(wrapper) else {
+            continue;
+        };
         if children.len() < 2 {
             // A lone item aligns to itself; nothing to shift. Still record
             // the first baseline for an enclosing run.
@@ -466,7 +477,9 @@ fn compute_baseline_shifts(
                 None => lines.push((l.location.y, vec![(child, b)])),
             }
         }
-        lines.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        if lines.len() > 1 {
+            lines.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        }
         if let Some((_, items)) = lines.first() {
             let b = items
                 .iter()
@@ -542,7 +555,7 @@ fn item_baseline(
     taffy_tree: &TaffyTree<TextLeaf>,
     child: diting_taffy::tree::NodeId,
     shifts: &HashMap<diting_taffy::tree::NodeId, f32>,
-    first_baselines: &HashMap<diting_taffy::tree::NodeId, f32>,
+    first_baselines: &rustc_hash::FxHashMap<diting_taffy::tree::NodeId, f32>,
     fonts: &FontBook,
     height: f32,
 ) -> f32 {
@@ -1090,7 +1103,7 @@ fn solve_pass(
         }
     }
     let images_dims_only = decode_mode == ImageDecodeMode::DimensionsOnly;
-    let has_shadows = !tree.shadow_roots().is_empty();
+    let has_shadows = root.is_some_and(|r| tree.subtree_has_shadow_roots(r));
     let mut had_imgs = false;
     if let Some(root_id) = &root {
         collect_img_nodes(

@@ -1168,3 +1168,100 @@ pub(crate) fn collect_ancestor_chain_urls(
     }
     entries.join("\n")
 }
+
+// HTML §7.3.3 named access on iframe child `Window`: resolves `<el id="...">`
+// inside the iframe's own document when not shadowed by own/prototype
+// properties on `child_proxy` / `child_proto`.
+webidl_cb!(pub(super) fn cb_child_named_get(scope, args, mut rv) -> Option<()> {
+    let target = as_obj(args.get(0))?;
+    let prop = args.get(1);
+    let receiver = as_obj(args.get(2)).unwrap_or(target);
+    if let Some(v) = target.get_with_receiver(scope, prop, receiver)
+        && !v.is_undefined()
+    {
+        rv.set(v);
+        return None;
+    }
+    if prop.is_string()
+        && let Some(win) = as_obj(args.data())
+    {
+        let name_s = prop.to_rust_string_lossy(scope);
+        if !name_s.is_empty()
+            && !name_s.starts_with('_')
+            && let Some(doc) = prop_obj(scope, win, "document")
+        {
+            if let Some(found) =
+                super::iframe_doc::iframe_doc_get_element_by_id_nid(scope, doc, &name_s)
+            {
+                if let Some(nid) = found {
+                    let cur_g = scope.get_current_context().global(scope);
+                    let top_g =
+                        super::iframe_context::top_global_for_child_global(scope, cur_g)
+                            .unwrap_or(cur_g);
+                    rv.set(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                        scope,
+                        top_g,
+                        nid.raw() as i32,
+                    ));
+                    return None;
+                }
+                rv.set_undefined();
+                return None;
+            }
+            v8::tc_scope!(let tc, scope);
+            if let Some(el) = crate::webidl::fetch::blob_form::call_method(
+                tc,
+                doc,
+                "getElementById",
+                &[prop],
+            )
+            .filter(|v| !v.is_null_or_undefined())
+            {
+                rv.set(el);
+                return None;
+            }
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+        }
+    }
+    rv.set_undefined();
+});
+
+webidl_cb!(pub(super) fn cb_child_named_has(scope, args, mut rv) -> Option<()> {
+    let target = as_obj(args.get(0))?;
+    let prop = args.get(1);
+    if target.has(scope, prop).unwrap_or(false) {
+        rv.set_bool(true);
+        return None;
+    }
+    if prop.is_string()
+        && let Some(win) = as_obj(args.data())
+    {
+        let name_s = prop.to_rust_string_lossy(scope);
+        if !name_s.is_empty()
+            && !name_s.starts_with('_')
+            && let Some(doc) = prop_obj(scope, win, "document")
+        {
+            if let Some(found) =
+                super::iframe_doc::iframe_doc_get_element_by_id_nid(scope, doc, &name_s)
+            {
+                rv.set_bool(found.is_some());
+                return None;
+            }
+            v8::tc_scope!(let tc, scope);
+            let found = crate::webidl::fetch::blob_form::call_method(
+                tc,
+                doc,
+                "getElementById",
+                &[prop],
+            )
+            .is_some_and(|v| !v.is_null_or_undefined());
+            if tc.has_caught() {
+                crate::webidl::core::v8_util::tc_reset_safe!(tc);
+            } else if found {
+                rv.set_bool(true);
+                return None;
+            }
+        }
+    }
+    rv.set_bool(false);
+});

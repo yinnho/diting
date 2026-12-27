@@ -205,6 +205,118 @@ pub fn last_line_offset(
     }
 }
 
+/// Zero-allocation measurement twin of [`greedy_wrap`] for `measure_text_leaf`:
+/// returns `(line_count, max_line_width)` after applying `line_clamp`,
+/// bit-identical to `greedy_wrap` without allocating `Vec<WrapLine>` or per-line
+/// `token_idx` buffers. Falls back to `greedy_wrap` only when a run contains
+/// soft-hyphen (`is_shy`) tokens.
+pub(crate) fn greedy_wrap_metrics(
+    tokens: &[Token],
+    wrap_at: Option<f32>,
+    ws: diting_css::WhiteSpace,
+    line_clamp: Option<u32>,
+) -> (usize, f32) {
+    let clamp = line_clamp.map(|n| n as usize);
+    if ws.preserves_newlines() {
+        let mut line_count = 1usize;
+        let mut cur_w = 0.0f32;
+        let mut max_w = 0.0f32;
+        let mut break_opened_last = false;
+        let within_clamp = |cnt: usize| clamp.is_none_or(|c| cnt <= c);
+        for t in tokens {
+            if t.is_break {
+                if within_clamp(line_count) {
+                    max_w = max_w.max(cur_w);
+                }
+                line_count += 1;
+                cur_w = 0.0;
+                break_opened_last = true;
+                continue;
+            }
+            break_opened_last = false;
+            if let Some(avail) = wrap_at
+                && cur_w > 0.0
+                && cur_w + t.width > avail
+                && (ws == diting_css::WhiteSpace::BreakSpaces || !t.is_space)
+            {
+                if within_clamp(line_count) {
+                    max_w = max_w.max(cur_w);
+                }
+                line_count += 1;
+                cur_w = t.width;
+                continue;
+            }
+            cur_w += t.width;
+        }
+        if break_opened_last {
+            line_count -= 1;
+        } else if within_clamp(line_count) {
+            max_w = max_w.max(cur_w);
+        }
+        if let Some(c) = clamp {
+            line_count = line_count.min(c);
+        }
+        return (line_count, max_w);
+    }
+
+    if tokens.iter().any(|t| t.is_shy) {
+        let mut lines = greedy_wrap(tokens, wrap_at, ws);
+        if let Some(n) = clamp.filter(|&n| lines.len() > n) {
+            lines.truncate(n);
+        }
+        let max_w = lines.iter().map(|l| l.width).fold(0.0, f32::max);
+        return (lines.len(), max_w);
+    }
+
+    let mut line_count = 1usize;
+    let mut cur_w = 0.0f32;
+    let mut max_w = 0.0f32;
+    let mut pending_space = 0.0f32;
+    let mut break_opened_last = false;
+    let within_clamp = |cnt: usize| clamp.is_none_or(|c| cnt <= c);
+    for t in tokens {
+        if t.is_break {
+            pending_space = 0.0;
+            if within_clamp(line_count) {
+                max_w = max_w.max(cur_w);
+            }
+            line_count += 1;
+            cur_w = 0.0;
+            break_opened_last = true;
+            continue;
+        }
+        if t.is_space {
+            pending_space += t.width;
+            continue;
+        }
+        if let Some(avail) = wrap_at
+            && cur_w > 0.0
+            && cur_w + pending_space + t.width > avail
+        {
+            if within_clamp(line_count) {
+                max_w = max_w.max(cur_w);
+            }
+            line_count += 1;
+            cur_w = t.width;
+            pending_space = 0.0;
+            break_opened_last = false;
+            continue;
+        }
+        cur_w += pending_space + t.width;
+        pending_space = 0.0;
+        break_opened_last = false;
+    }
+    if break_opened_last {
+        line_count -= 1;
+    } else if within_clamp(line_count) {
+        max_w = max_w.max(cur_w);
+    }
+    if let Some(c) = clamp {
+        line_count = line_count.min(c);
+    }
+    (line_count, max_w)
+}
+
 /// The greedy line breaker — the single wrap truth shared by the measure
 /// path (`measure_text_leaf`) and the paint path (`rasterize_wrapped`),
 /// locked by the batch-3a probes: break before a token that would overflow
@@ -632,4 +744,73 @@ pub(crate) fn line_clamp_bake(
     out.extend(marker);
     let text: String = out.iter().map(|t| t.text.as_str()).collect();
     Some((out, text))
+}
+
+#[cfg(test)]
+mod wrap_metrics_tests {
+    use super::*;
+    use diting_css::WhiteSpace;
+
+    #[test]
+    fn greedy_wrap_metrics_matches_greedy_wrap_across_whitespace_and_clamp() {
+        let fonts = crate::diting_fonts::font_book();
+        let samples = [
+            "Hello world this is a wrapping paragraph with multiple words",
+            "  leading   and   trailing   spaces  ",
+            "line1\n\nline3\n",
+            "super\u{00AD}cali\u{00AD}fragilistic longword",
+            "alpha\u{2028}beta\u{2028}",
+            "oneword",
+            "   ",
+        ];
+        let modes = [
+            WhiteSpace::Normal,
+            WhiteSpace::Nowrap,
+            WhiteSpace::Pre,
+            WhiteSpace::PreWrap,
+            WhiteSpace::PreLine,
+            WhiteSpace::BreakSpaces,
+        ];
+        let widths = [None, Some(40.0), Some(90.0), Some(180.0), Some(600.0)];
+        let clamps = [None, Some(1), Some(2), Some(5)];
+
+        for sample in samples {
+            for ws in modes {
+                let toks = crate::text_run::run_tokens(
+                    sample,
+                    16.0,
+                    false,
+                    &fonts,
+                    false,
+                    0.0,
+                    ws,
+                    &std::cell::RefCell::new(None),
+                    false,
+                    None,
+                );
+                for wrap_at in widths {
+                    for clamp in clamps {
+                        let mut expected_lines = greedy_wrap(&toks, wrap_at, ws);
+                        if let Some(n) = clamp.filter(|&n| expected_lines.len() > n as usize) {
+                            expected_lines.truncate(n as usize);
+                        }
+                        let expected_max = expected_lines
+                            .iter()
+                            .map(|l| l.width)
+                            .fold(0.0f32, f32::max);
+                        let (got_count, got_max) = greedy_wrap_metrics(&toks, wrap_at, ws, clamp);
+                        assert_eq!(
+                            got_count,
+                            expected_lines.len(),
+                            "line_count mismatch for sample={sample:?} ws={ws:?} wrap_at={wrap_at:?} clamp={clamp:?}"
+                        );
+                        assert!(
+                            (got_max - expected_max).abs() < 1e-4,
+                            "max_width mismatch ({got_max} vs {expected_max}) for sample={sample:?} ws={ws:?} wrap_at={wrap_at:?} clamp={clamp:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

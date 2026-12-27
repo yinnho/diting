@@ -198,8 +198,41 @@ impl DomTree {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             super::style_epoch::on_connected_subtree_attached(&mut inner, root, anc.inside_style);
+        } else {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+            inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+            inner.within_stylesheet_epoch_gen = inner.within_stylesheet_epoch_gen.wrapping_add(1);
         }
         Ok(())
+    }
+
+    /// True when at least one shadow root is hosted on an element at or below
+    /// `root` (via parent or shadow-root-to-host edges). O(1) when no shadow
+    /// roots exist anywhere in the tree.
+    pub fn subtree_has_shadow_roots(&self, root: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        if inner.shadow_roots.is_empty() {
+            return false;
+        }
+        inner.shadow_roots.values().any(|sr| {
+            let mut cur = Some(sr.host);
+            for _ in 0..=inner.nodes.len() {
+                let Some(c) = cur else { return false };
+                if c == root {
+                    return true;
+                }
+                if c == inner.document {
+                    return false;
+                }
+                let next_parent = inner
+                    .nodes
+                    .get(c.index())
+                    .and_then(|n| n.as_ref())
+                    .and_then(|n| n.parent);
+                cur = next_parent.or_else(|| inner.shadow_roots.get(&c).map(|r| r.host));
+            }
+            false
+        })
     }
 
     /// Return the native root hosted by `host`, including closed roots. Web API

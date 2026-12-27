@@ -463,6 +463,33 @@ pub(crate) fn has_active_web_fonts() -> bool {
     ACTIVE_FACES.with_borrow(|slot| !slot.is_empty())
 }
 
+/// Fast fingerprint of the currently bound web-font face set (`0` when empty),
+/// used to key cached `SolvedGeometry` across font-load transitions.
+pub fn active_web_fonts_key() -> u64 {
+    ACTIVE_FACES.with_borrow(|slot| {
+        if slot.is_empty() {
+            return 0;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        slot.len().hash(&mut h);
+        for f in slot {
+            f.family.hash(&mut h);
+            f.weight.0.to_bits().hash(&mut h);
+            f.weight.1.to_bits().hash(&mut h);
+            match f.bytes.as_ref() {
+                Some(b) => {
+                    1u8.hash(&mut h);
+                    b.as_ptr().hash(&mut h);
+                    b.len().hash(&mut h);
+                }
+                None => 0u8.hash(&mut h),
+            }
+        }
+        h.finish().max(1)
+    })
+}
+
 /// Bind the resolved custom web-font candidates for DOM node `id` while `f`
 /// runs, so `FontBook::advance_width` measures with the winning web font(s).
 pub(crate) fn with_node_web_font<R>(

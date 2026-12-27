@@ -29,63 +29,7 @@ use crate::webidl::core::v8_util::{
     as_fn, as_obj, priv_get, priv_get_obj, priv_set, prop_bool, prop_fn, prop_i32, prop_obj,
     prop_u32, webidl_cb,
 };
-use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-
-// HTML §7.3.3 named access on iframe child `Window`: resolves `<el id="...">`
-// inside the iframe's own document when not shadowed by own/prototype
-// properties on `child_proxy` / `child_proto`.
-webidl_cb!(fn cb_child_named_get(scope, args, mut rv) -> Option<()> {
-    let target = as_obj(args.get(0))?;
-    let prop = args.get(1);
-    let receiver = as_obj(args.get(2)).unwrap_or(target);
-    if let Some(v) = target.get_with_receiver(scope, prop, receiver)
-        && !v.is_undefined() {
-            rv.set(v);
-            return None;
-        }
-    if prop.is_string()
-        && let Some(win) = as_obj(args.data()) {
-            let name_s = prop.to_rust_string_lossy(scope);
-            if !name_s.is_empty() && !name_s.starts_with('_')
-                && let Some(doc) = prop_obj(scope, win, "document") {
-                    v8::tc_scope!(let tc, scope);
-                    if let Some(el) = call_method(tc, doc, "getElementById", &[prop])
-                        .filter(|v| !v.is_null_or_undefined())
-                    {
-                        rv.set(el);
-                        return None;
-                    }
-                    crate::webidl::core::v8_util::tc_reset_safe!(tc);
-                }
-        }
-    rv.set_undefined();
-});
-
-webidl_cb!(fn cb_child_named_has(scope, args, mut rv) -> Option<()> {
-    let target = as_obj(args.get(0))?;
-    let prop = args.get(1);
-    if target.has(scope, prop).unwrap_or(false) {
-        rv.set_bool(true);
-        return None;
-    }
-    if prop.is_string()
-        && let Some(win) = as_obj(args.data()) {
-            let name_s = prop.to_rust_string_lossy(scope);
-            if !name_s.is_empty() && !name_s.starts_with('_')
-                && let Some(doc) = prop_obj(scope, win, "document") {
-                    v8::tc_scope!(let tc, scope);
-                    let found = call_method(tc, doc, "getElementById", &[prop])
-                        .is_some_and(|v| !v.is_null_or_undefined());
-                    if tc.has_caught() {
-                        crate::webidl::core::v8_util::tc_reset_safe!(tc);
-                    } else if found {
-                        rv.set_bool(true);
-                        return None;
-                    }
-                }
-        }
-    rv.set_bool(false);
-});
+use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 
 const PRIV_IFRAME_CTX_ID: &[u8] = b"diting#iframeCtxId";
 pub(crate) const PRIV_IFRAME_DISPOSED: &[u8] = b"diting#iframeDisposed";
@@ -175,6 +119,7 @@ pub(crate) struct IframeContextRegistry {
     /// or navigating a child iframe evicts its isolated-world contexts too.
     pub(super) iso_owners: HashMap<i64, u32>,
     disposed_since_gc: u32,
+    disposed_dom_nodes: usize,
     last_pressure_at: Option<std::time::Instant>,
 }
 
@@ -182,6 +127,7 @@ impl IframeContextRegistry {
     pub(crate) fn clear_with_scope(&mut self, scope: &mut v8::PinScope<'_, '_, ()>) {
         self.modules.clear();
         self.disposed_since_gc = 0;
+        self.disposed_dom_nodes = 0;
         self.last_pressure_at = None;
         let drained: Vec<v8::Global<v8::Context>> = self.contexts.drain().map(|(_, c)| c).collect();
         for ctx_g in drained {
@@ -203,14 +149,18 @@ impl IframeContextRegistry {
         self.iso_contexts.clear();
         self.iso_owners.clear();
         self.disposed_since_gc = 0;
+        self.disposed_dom_nodes = 0;
         self.last_pressure_at = None;
     }
 
     fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) -> bool {
-        const HIGH_MEM_BYTES: usize = 384 * 1024 * 1024;
-        const MID_MEM_BYTES: usize = 192 * 1024 * 1024;
-        const MID_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
-        const HIGH_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(400);
+        const HIGH_MEM_BYTES: usize = 256 * 1024 * 1024;
+        const MID_MEM_BYTES: usize = 96 * 1024 * 1024;
+        const DOM_NODE_PRESSURE: usize = 1_500;
+        const DOM_NODE_FORCE: usize = 3_500;
+        const DISPOSED_CTX_PRESSURE: u32 = 4;
+        const MID_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(120);
+        const HIGH_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
         self.modules.remove(&id);
         let mut should_pressure = false;
         if let Some(ctx_g) = self.contexts.remove(&id) {
@@ -227,12 +177,16 @@ impl IframeContextRegistry {
             let pressure_bytes = live_bytes.max(hs.total_heap_size());
             let elapsed_ok =
                 |cd: std::time::Duration| self.last_pressure_at.is_none_or(|t| t.elapsed() >= cd);
-            if (self.disposed_since_gc >= 5
-                && pressure_bytes > MID_MEM_BYTES
-                && elapsed_ok(MID_COOLDOWN))
+            if self.disposed_dom_nodes >= DOM_NODE_FORCE
+                || (self.disposed_dom_nodes >= DOM_NODE_PRESSURE && elapsed_ok(MID_COOLDOWN))
+                || (self.disposed_since_gc >= DISPOSED_CTX_PRESSURE && elapsed_ok(MID_COOLDOWN))
+                || (self.disposed_since_gc >= 2
+                    && pressure_bytes > MID_MEM_BYTES
+                    && elapsed_ok(MID_COOLDOWN))
                 || (live_bytes > HIGH_MEM_BYTES && elapsed_ok(HIGH_COOLDOWN))
             {
                 self.disposed_since_gc = 0;
+                self.disposed_dom_nodes = 0;
                 self.last_pressure_at = Some(std::time::Instant::now());
                 should_pressure = true;
             }
@@ -623,11 +577,11 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         // HTML §7.3.3 named ID access (`target`, `window.target`) resolves
         // elements inside the iframe's own document.
         let named_handler = v8::Object::new(cscope);
-        let f_ng = v8::FunctionTemplate::builder_raw(cb_child_named_get)
+        let f_ng = v8::FunctionTemplate::builder_raw(super::iframe_proxy::cb_child_named_get)
             .data(win.into())
             .build(cscope)
             .get_function(cscope);
-        let f_nh = v8::FunctionTemplate::builder_raw(cb_child_named_has)
+        let f_nh = v8::FunctionTemplate::builder_raw(super::iframe_proxy::cb_child_named_has)
             .data(win.into())
             .build(cscope)
             .get_function(cscope);
@@ -1100,16 +1054,23 @@ pub(crate) fn snapshot_user_props_before_dispose(
     }
 }
 
+/// Credit newly unloaded orphan DOM nodes toward the iframe GC pressure budget.
+pub(super) fn note_disposed_iframe_dom_nodes(scope: &v8::PinScope<'_, '_>, count: usize) {
+    if let Some(reg) = iframe_ctx_reg(scope) {
+        let mut borrow = reg.borrow_mut();
+        borrow.disposed_dom_nodes = borrow.disposed_dom_nodes.saturating_add(count);
+    }
+}
+
 /// Run full V8 compaction + `DomTree::free_subtree` drain + OS allocator
 /// reclamation after an inner `HandleScope` holding disposed iframe objects has
 /// dropped.
 pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
     scope.low_memory_notification();
-    if crate::dom_wrapper::drain_pending_gc(scope) {
-        let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
-            h.release_allocator_memory();
-        });
-    }
+    let _ = crate::dom_wrapper::drain_pending_gc(scope);
+    let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
+        h.release_allocator_memory();
+    });
 }
 
 /// Deterministically clear all V8 slots and dispose the child `v8::Context`

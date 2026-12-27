@@ -35,15 +35,33 @@ fn render_children_depth(tree: &DomTree, id: NodeId, depth: usize) -> Vec<NodeId
     if depth >= MAX_COMPOSED_DEPTH {
         return Vec::new();
     }
-    let raw: Vec<NodeId> = match tree.shadow_root(id) {
-        Some(root) => tree.children(root),
-        None => tree.children(id),
+    let (raw, has_special) = {
+        let view = tree.read_view();
+        let container = view.shadow_root(id).unwrap_or(id);
+        let mut raw = Vec::new();
+        let mut has_special = false;
+        let max_nodes = view.node_slot_count();
+        let mut child = view.get(container).and_then(|n| n.first_child);
+        while let Some(cid) = child {
+            if raw.len() >= max_nodes {
+                break;
+            }
+            if let Some(cn) = view.get(cid) {
+                if let Some(el) = cn.as_element()
+                    && &*el.ns == HTML_NS
+                    && matches!(el.local.as_str(), "slot" | "noscript")
+                {
+                    has_special = true;
+                }
+                raw.push(cid);
+                child = cn.next_sibling;
+            } else {
+                break;
+            }
+        }
+        (raw, has_special)
     };
-    if raw.is_empty()
-        || !raw
-            .iter()
-            .any(|&c| tree.is_html_slot_element(c) || is_suppressed_html_noscript(tree, c))
-    {
+    if !has_special {
         return raw;
     }
     let mut out = Vec::with_capacity(raw.len());
@@ -84,7 +102,7 @@ pub fn shadow_scoped_style_roots_with_edits(
     adopted_by_host: &std::collections::HashMap<u32, String>,
     edited_styles: &std::collections::HashMap<u32, String>,
 ) -> Vec<(String, Vec<diting_dom::NodeId>)> {
-    if tree.shadow_roots().is_empty() {
+    if !tree.has_connected_shadow_roots() {
         return Vec::new();
     }
     fn collect_into(

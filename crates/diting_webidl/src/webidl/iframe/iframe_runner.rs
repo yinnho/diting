@@ -918,8 +918,8 @@ pub(super) fn finish_srcdoc_dcl(
             end_srcdoc_inflight(scope, global, guard);
             return;
         }
-        // Barrier state: [0: kind=12, 1: remaining_i32, 2: done_bool, 3: el, 4: seq, 5: guard]
-        let bctx = v8::Array::new(scope, 6);
+        // Barrier state: [0: kind=12, 1: remaining_i32, 2: done_bool, 3: el, 4: seq, 5: guard, 6: timer_id]
+        let bctx = v8::Array::new(scope, 7);
         bctx.set_index(scope, 0, v8::Integer::new(scope, 12).into());
         bctx.set_index(scope, 1, v8::Integer::new(scope, 0).into());
         bctx.set_index(scope, 2, v8::Boolean::new(scope, false).into());
@@ -930,6 +930,7 @@ pub(super) fn finish_srcdoc_dcl(
         } else {
             bctx.set_index(scope, 5, v8::undefined(scope).into());
         }
+        bctx.set_index(scope, 6, v8::undefined(scope).into());
         let tick_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, bctx.into());
         let mut pending = 0i32;
         if let Some(root) = prop_obj(scope, doc, "_root") {
@@ -961,7 +962,9 @@ pub(super) fn finish_srcdoc_dcl(
                 to_ctx.set_index(scope, 1, bctx.into());
                 let to_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, to_ctx.into());
                 let ms = v8::Integer::new(scope, 5000);
-                let _ = st_fn.call(scope, global.into(), &[to_fn.into(), ms.into()]);
+                if let Some(tid) = st_fn.call(scope, global.into(), &[to_fn.into(), ms.into()]) {
+                    bctx.set_index(scope, 6, tid);
+                }
             }
             return;
         }

@@ -12,9 +12,36 @@ use diting_dom::{DomTree, NodeId};
 #[cfg(feature = "screenshot")]
 use super::super::JsState;
 #[cfg(feature = "screenshot")]
-use super::LayoutRun;
-#[cfg(feature = "screenshot")]
 use super::sheet_cache;
+#[cfg(feature = "screenshot")]
+use super::{LayoutIdentity, LayoutRun};
+
+#[cfg(feature = "screenshot")]
+struct IframeGeomCacheEntry {
+    tree_id: u64,
+    root: NodeId,
+    struct_epoch: u64,
+    vwb: u32,
+    vhb: u32,
+    sb_hidden: bool,
+    web_fonts_key: u64,
+    ident: LayoutIdentity,
+    solved: diting_layout::SolvedGeometry,
+}
+
+#[cfg(feature = "screenshot")]
+thread_local! {
+    static IFRAME_GEOM_CACHE: std::cell::RefCell<Option<IframeGeomCacheEntry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn clear_thread_iframe_caches() {
+    IFRAME_GEOM_CACHE.with(|c| {
+        *c.borrow_mut() = None;
+    });
+    sheet_cache::clear_iframe_sheet_scan_cache();
+}
 
 /// Parse the `"w,h[,noscroll]"` viewport the JS side measured for the iframe
 /// element on the host page (arg2 of the iframe layout ops). Anything
@@ -99,16 +126,18 @@ fn compute_iframe_styles_fresh(
         );
         // Resolve iframe `@property` initial values against the iframe viewport
         // before restoring the main document's property registry.
-        for cs in styles_map.values_mut() {
-            let fctx = diting_css::FontCtx {
-                own: cs.font_size.unwrap_or(16.0),
-                root: 16.0,
-                viewport_w: vw,
-                viewport_h: vh,
-            };
-            let miss = diting_css::props::missing_initials_with_fonts(&cs.custom, &fctx);
-            if !miss.is_empty() {
-                cs.custom.extend(miss);
+        if !parsed.2.is_empty() {
+            for cs in styles_map.values_mut() {
+                let fctx = diting_css::FontCtx {
+                    own: cs.font_size.unwrap_or(16.0),
+                    root: 16.0,
+                    viewport_w: vw,
+                    viewport_h: vh,
+                };
+                let miss = diting_css::props::missing_initials_with_fonts(&cs.custom, &fctx);
+                if !miss.is_empty() {
+                    cs.custom.extend(miss);
+                }
             }
         }
         styles_map
@@ -126,7 +155,7 @@ pub(crate) fn cached_iframe_layout_run(
     vh: f32,
     no_scroll: bool,
 ) -> Option<std::rc::Rc<LayoutRun>> {
-    let epoch = dom.epoch();
+    let epoch = dom.within_epoch();
     let (vwb, vhb) = (if no_scroll { -vw } else { vw }.to_bits(), vh.to_bits());
     gs.iframe_layout_cache
         .borrow()
@@ -147,7 +176,7 @@ pub(crate) fn iframe_styles_only(
     vw: f32,
     vh: f32,
 ) -> std::rc::Rc<HashMap<NodeId, diting_css::ComputedStyle>> {
-    let epoch = dom.epoch();
+    let epoch = dom.within_epoch();
     let (vwb, vhb) = (vw.to_bits(), vh.to_bits());
     if let Some(hit) = gs
         .iframe_style_cache
@@ -229,7 +258,7 @@ pub(crate) fn iframe_layout_run_opts_with_ink(
     no_scroll: bool,
     need_paint: bool,
 ) -> (std::rc::Rc<LayoutRun>, (f32, f32)) {
-    let epoch = dom.epoch();
+    let epoch = dom.within_epoch();
     let (vwb, vhb) = (if no_scroll { -vw } else { vw }.to_bits(), vh.to_bits());
     if let Some(hit) =
         gs.iframe_layout_cache
@@ -264,16 +293,82 @@ pub(crate) fn iframe_layout_run_opts_with_ink(
     let mut styles_map =
         reused_styles.unwrap_or_else(|| compute_iframe_styles_fresh(gs, dom, root, vw, vh));
     let fonts = diting_layout::diting_fonts::font_book();
+    let tree_id = dom.tree_id();
+    let struct_epoch = dom.within_structure_epoch();
+    let sb_hidden = gs.scrollbars_hidden.get() || no_scroll;
+    let ident = super::layout_identity(&styles_map);
     let ((rects, items, paint_order, local_geom, sticky_spans, scroller_spans), ink) =
         super::super::fonts::with_doc_web_fonts(gs, dom, root.raw(), || {
-            let decode_mode = if need_paint {
-                diting_layout::ImageDecodeMode::FullRgba
+            let web_fonts_key = diting_layout::web_fonts::active_web_fonts_key();
+            let collect_from =
+                |solved: &diting_layout::SolvedGeometry,
+                 styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
+                    if need_paint {
+                        let canvases = gs.canvas_images.borrow();
+                        let res = diting_layout::layout_collect_with_images(
+                            dom,
+                            styles,
+                            &fonts,
+                            solved,
+                            vw,
+                            Some(&canvases),
+                        );
+                        drop(canvases);
+                        let ink = diting_layout::paint::text_ink_extent(&res.1);
+                        (res, ink)
+                    } else {
+                        let (rects, paint_order, local_geom, ink) =
+                            diting_layout::layout_collect_geometry(dom, styles, &fonts, solved, vw);
+                        (
+                            (
+                                rects,
+                                Vec::new(),
+                                paint_order,
+                                local_geom,
+                                Vec::new(),
+                                Vec::new(),
+                            ),
+                            ink,
+                        )
+                    }
+                };
+            let reuse = IFRAME_GEOM_CACHE.with(|cell| {
+                cell.borrow().as_ref().is_some_and(|e| {
+                    e.tree_id == tree_id
+                        && e.root == root
+                        && e.struct_epoch == struct_epoch
+                        && e.vwb == vwb
+                        && e.vhb == vhb
+                        && e.sb_hidden == sb_hidden
+                        && e.web_fonts_key == web_fonts_key
+                        && e.ident == ident
+                })
+            });
+            if reuse {
+                if need_paint {
+                    IFRAME_GEOM_CACHE.with(|cell| {
+                        let mut guard = cell.borrow_mut();
+                        let entry = guard.as_mut().expect("freshness checked above");
+                        super::upgrade_solved_images(gs, &mut entry.solved);
+                    });
+                }
+                IFRAME_GEOM_CACHE.with(|cell| {
+                    let guard = cell.borrow();
+                    let entry = guard.as_ref().expect("freshness checked above");
+                    entry.solved.annotate_styles(&mut styles_map);
+                    collect_from(&entry.solved, &styles_map)
+                })
             } else {
-                diting_layout::ImageDecodeMode::DimensionsOnly
-            };
-            let solved = diting_layout::with_scrollbars_hidden(
-                gs.scrollbars_hidden.get() || no_scroll,
-                || {
+                // Drop stale cached geometry before rebuilding to avoid 2x peak.
+                IFRAME_GEOM_CACHE.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                let decode_mode = if need_paint {
+                    diting_layout::ImageDecodeMode::FullRgba
+                } else {
+                    diting_layout::ImageDecodeMode::DimensionsOnly
+                };
+                let solved = diting_layout::with_scrollbars_hidden(sb_hidden, || {
                     diting_layout::layout_solve_rooted_with_cache(
                         dom,
                         &styles_map,
@@ -286,36 +381,23 @@ pub(crate) fn iframe_layout_run_opts_with_ink(
                         Some(&gs.image_decode_cache),
                         decode_mode,
                     )
-                },
-            );
-            solved.annotate_styles(&mut styles_map);
-            if need_paint {
-                let canvases = gs.canvas_images.borrow();
-                let res = diting_layout::layout_collect_with_images(
-                    dom,
-                    &styles_map,
-                    &fonts,
-                    &solved,
-                    vw,
-                    Some(&canvases),
-                );
-                drop(canvases);
-                let ink = diting_layout::paint::text_ink_extent(&res.1);
-                (res, ink)
-            } else {
-                let (rects, paint_order, local_geom, ink) =
-                    diting_layout::layout_collect_geometry(dom, &styles_map, &fonts, &solved, vw);
-                (
-                    (
-                        rects,
-                        Vec::new(),
-                        paint_order,
-                        local_geom,
-                        Vec::new(),
-                        Vec::new(),
-                    ),
-                    ink,
-                )
+                });
+                solved.annotate_styles(&mut styles_map);
+                let out = collect_from(&solved, &styles_map);
+                IFRAME_GEOM_CACHE.with(|cell| {
+                    *cell.borrow_mut() = Some(IframeGeomCacheEntry {
+                        tree_id,
+                        root,
+                        struct_epoch,
+                        vwb,
+                        vhb,
+                        sb_hidden,
+                        web_fonts_key,
+                        ident,
+                        solved,
+                    });
+                });
+                out
             }
         });
     let run = std::rc::Rc::new((

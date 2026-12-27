@@ -226,6 +226,13 @@ pub fn initial_for_js_entry(
     resolve_initial(&p, fonts)
 }
 
+impl RegistrySnapshot {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 pub fn registry_snapshot() -> RegistrySnapshot {
     ACTIVE.with(|r| {
         let mut v: Vec<(String, RegProp)> = r
@@ -564,8 +571,11 @@ pub fn missing_initials_with_fonts(
     fonts: &super::FontCtx,
 ) -> Vec<(String, String)> {
     ACTIVE.with(|r| {
-        r.borrow()
-            .map
+        let r = r.borrow();
+        if r.map.is_empty() {
+            return Vec::new();
+        }
+        r.map
             .iter()
             .filter(|(n, _)| !custom.contains_key(n))
             .filter_map(|(n, p)| resolve_initial(p, fonts).map(|i| (n.clone(), i)))

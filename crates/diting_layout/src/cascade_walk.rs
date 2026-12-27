@@ -351,18 +351,24 @@ pub(crate) fn build_cascade_buckets(
     }
 }
 
-enum ChildWalk {
-    Direct(Vec<NodeId>),
-    Slotted(Vec<(NodeId, NodeId)>),
+enum FrameChildren {
+    Direct(Option<NodeId>),
+    Slotted {
+        pairs: Vec<(NodeId, NodeId)>,
+        idx: usize,
+    },
 }
 
-struct EnteredNode {
-    cs: Box<diting_css::ComputedStyle>,
+struct WalkFrame {
+    nid: NodeId,
+    cs: diting_css::ComputedStyle,
     before_pseudo: Option<Box<diting_css::ComputedStyle>>,
     my_version: Option<u64>,
     z: f32,
+    root_fs: f32,
     child_root_fs: f32,
-    walk: ChildWalk,
+    depth: usize,
+    children: FrameChildren,
 }
 
 /// Immutable per-pass parameters shared across recursive cascade walk frames.
@@ -386,6 +392,7 @@ pub(crate) struct CascadeWalkCtx<'a> {
 #[allow(clippy::too_many_arguments)]
 fn cascade_enter(
     ctx: &CascadeWalkCtx<'_>,
+    view: &diting_dom::DomReadView<'_>,
     nid: NodeId,
     parent: Option<&diting_css::ComputedStyle>,
     root_fs: f32,
@@ -394,11 +401,10 @@ fn cascade_enter(
     zoom_accum: f32,
     memo: &mut Option<style_memo::MemoRun>,
     parent_version: Option<u64>,
-) -> Option<EnteredNode> {
-    let tag = ctx
-        .tree
-        .with_node(nid, |n| n.as_element().map(|e| e.local.clone()))
-        .flatten()?;
+) -> Option<WalkFrame> {
+    let node = view.get(nid)?;
+    let el = node.as_element()?;
+    let tag_str = el.local.as_str();
     let filtered_idx: Vec<(usize, u32)>;
     let matched_idx: &[(usize, u32)] = match ctx.gated {
         None => ctx.node_rules.get(nid.index()),
@@ -420,36 +426,33 @@ fn cascade_enter(
     };
     let key = style_memo::ElemKey {
         nid,
-        tag: tag.as_str(),
+        tag: tag_str,
         matched: matched_idx,
         parent_version,
         root_fs,
-        focus_visible: ctx.tree.is_focus_visible(nid),
+        focus_visible: view.is_focus_visible(nid),
     };
     let t_c = ctx.styles_trace.then(std::time::Instant::now);
-    let mut inline_cached: Option<Option<String>> = None;
-    let (mut cs, fresh) = match memo.as_ref().and_then(|m| m.lookup(ctx.tree, &key)) {
-        Some(remembered) => (Box::new(remembered), None),
+    let mut inline_cached: Option<Option<&str>> = None;
+    let (mut cs, fresh) = match memo.as_ref().and_then(|m| m.lookup_with_view(view, &key)) {
+        Some(remembered) => (remembered, None),
         None => {
-            let inline = ctx
-                .tree
-                .with_node(nid, |n| n.get_attribute("style").map(|s| s.to_string()))
-                .flatten();
+            let inline = node.get_attribute("style");
             let raw = diting_css::cascade_element_indexed(
-                tag.as_str(),
+                tag_str,
                 ctx.tree,
                 nid,
                 ctx.rules,
                 matched_idx,
                 parent,
-                inline.as_deref(),
+                inline,
                 root_fs,
                 ctx.viewport,
             );
             inline_cached = Some(inline);
             match memo {
-                Some(_) => (Box::new(raw.clone()), Some(raw)),
-                None => (Box::new(raw), None),
+                Some(_) => (raw.clone(), Some(raw)),
+                None => (raw, None),
             }
         }
     };
@@ -525,22 +528,20 @@ fn cascade_enter(
                 }
             }
         }
-        let inline_owned = inline_cached.unwrap_or_else(|| {
-            ctx.tree
-                .with_node(nid, |n| n.get_attribute("style").map(|s| s.to_string()))
-                .flatten()
-        });
+        let inline_ref = inline_cached.unwrap_or_else(|| node.get_attribute("style"));
         diting_css::reapply_var_decls(
             &mut cs,
             ctx.rules,
             matched_idx,
-            inline_owned.as_deref(),
+            inline_ref,
             &anim_fonts,
             parent,
             &direct_kf_props,
         );
     }
-    let my_version = memo.as_mut().map(|m| m.record(ctx.tree, &key, fresh, &cs));
+    let my_version = memo
+        .as_mut()
+        .map(|m| m.record_with_view(view, &key, fresh, &cs));
     let raw_z = zoom_accum * cs.zoom_declared.unwrap_or(1.0);
     let z = if raw_z.is_finite() && raw_z > 0.0 {
         raw_z.clamp(1e-4, 1e4)
@@ -578,96 +579,84 @@ fn cascade_enter(
     } else {
         root_fs
     };
-    let slot_consumed = ctx.has_shadows
-        && ctx.tree.is_html_slot_element(nid)
-        && ctx.tree.assigned_nodes(nid).is_some_and(|a| !a.is_empty());
     let t_ch = ctx.styles_trace.then(std::time::Instant::now);
-    let walk: ChildWalk = if slot_consumed {
-        ChildWalk::Direct(Vec::new())
+    let children = if !ctx.has_shadows {
+        FrameChildren::Direct(node.first_child)
     } else {
-        let raw: Vec<NodeId> = if ctx.has_shadows {
-            match ctx.tree.shadow_root(nid) {
-                Some(root) => ctx.tree.children(root),
-                None => ctx.tree.children(nid),
-            }
+        let slot_consumed = ctx.tree.is_html_slot_element(nid)
+            && ctx.tree.assigned_nodes(nid).is_some_and(|a| !a.is_empty());
+        if slot_consumed {
+            FrameChildren::Direct(None)
         } else {
-            ctx.tree.children(nid)
-        };
-        if !ctx.has_shadows
-            || !raw.iter().any(|&child| {
-                ctx.tree.is_html_slot_element(child) && ctx.tree.assigned_nodes(child).is_some()
-            })
-        {
-            ChildWalk::Direct(raw)
-        } else {
-            let mut w = Vec::with_capacity(raw.len());
-            for child in raw {
-                w.push((child, nid));
-                if ctx.tree.is_html_slot_element(child)
-                    && let Some(assigned) = ctx.tree.assigned_nodes(child)
-                {
-                    for node in assigned {
-                        w.push((node, child));
-                    }
+            let container = view.shadow_root(nid).unwrap_or(nid);
+            let first = view.get(container).and_then(|n| n.first_child);
+            let mut has_assigned_slot = false;
+            let mut cur = first;
+            while let Some(c) = cur {
+                if ctx.tree.is_html_slot_element(c) && ctx.tree.assigned_nodes(c).is_some() {
+                    has_assigned_slot = true;
+                    break;
                 }
+                cur = view.get(c).and_then(|n| n.next_sibling);
             }
-            ChildWalk::Slotted(w)
+            if !has_assigned_slot {
+                FrameChildren::Direct(first)
+            } else {
+                let mut pairs = Vec::new();
+                let mut cur = first;
+                while let Some(child) = cur {
+                    pairs.push((child, nid));
+                    if ctx.tree.is_html_slot_element(child)
+                        && let Some(assigned) = ctx.tree.assigned_nodes(child)
+                    {
+                        for assigned_node in assigned {
+                            pairs.push((assigned_node, child));
+                        }
+                    }
+                    cur = view.get(child).and_then(|n| n.next_sibling);
+                }
+                FrameChildren::Slotted { pairs, idx: 0 }
+            }
         }
     };
     if let Some(t_ch) = t_ch {
         T_CHILDREN.with(|c| c.set(c.get() + t_ch.elapsed().as_nanos() as u64));
     }
-    Some(EnteredNode {
+    Some(WalkFrame {
+        nid,
         cs,
         before_pseudo,
         my_version,
         z,
+        root_fs,
         child_root_fs,
-        walk,
+        depth,
+        children,
     })
-}
-
-#[inline(never)]
-fn slot_parent_style(
-    out: &HashMap<NodeId, diting_css::ComputedStyle>,
-    inherit_from: NodeId,
-    fallback: &diting_css::ComputedStyle,
-) -> Box<diting_css::ComputedStyle> {
-    Box::new(
-        out.get(&inherit_from)
-            .cloned()
-            .unwrap_or_else(|| fallback.clone()),
-    )
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn cascade_leave(
     ctx: &CascadeWalkCtx<'_>,
-    nid: NodeId,
-    mut cs: Box<diting_css::ComputedStyle>,
-    before_pseudo: Option<Box<diting_css::ComputedStyle>>,
-    my_version: Option<u64>,
-    root_fs: f32,
+    mut frame: WalkFrame,
     out: &mut HashMap<NodeId, diting_css::ComputedStyle>,
     counters: &mut CounterState,
-    depth: usize,
-    z: f32,
     memo: &mut Option<style_memo::MemoRun>,
 ) {
     let after_pseudo = if ctx.has_pseudo {
         let t_p = ctx.styles_trace.then(std::time::Instant::now);
         let after = pseudo_styles(
             ctx,
-            ctx.node_pseudo[1].get(nid.index()),
-            nid,
-            &cs,
-            root_fs,
+            ctx.node_pseudo[1].get(frame.nid.index()),
+            frame.nid,
+            &frame.cs,
+            frame.root_fs,
             counters,
-            depth,
+            frame.depth,
             1,
             memo,
-            my_version.unwrap_or(style_memo::ROOT_PARENT),
+            frame.my_version.unwrap_or(style_memo::ROOT_PARENT),
         );
         if let Some(t_p) = t_p {
             T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
@@ -676,31 +665,29 @@ fn cascade_leave(
     } else {
         None
     };
-    if before_pseudo.is_some() || after_pseudo.is_some() {
-        cs.pseudos = Some(Box::new(diting_css::PseudoPair {
-            before: before_pseudo.map(|b| *b),
+    if frame.before_pseudo.is_some() || after_pseudo.is_some() {
+        frame.cs.pseudos = Some(Box::new(diting_css::PseudoPair {
+            before: frame.before_pseudo.map(|b| *b),
             after: after_pseudo.map(|b| *b),
             overflow_extent: None,
         }));
     }
-    pop_out_of_scope(counters, depth);
-    if (z - 1.0).abs() > f32::EPSILON {
-        let mut scaled = *cs;
-        diting_css::scale_computed_px(&mut scaled, z);
-        if let Some(pp) = scaled.pseudos.as_mut() {
+    pop_out_of_scope(counters, frame.depth);
+    if (frame.z - 1.0).abs() > f32::EPSILON {
+        diting_css::scale_computed_px(&mut frame.cs, frame.z);
+        if let Some(pp) = frame.cs.pseudos.as_mut() {
             if let Some(before) = pp.before.as_mut() {
-                diting_css::scale_computed_px(before, z);
+                diting_css::scale_computed_px(before, frame.z);
             }
             if let Some(after) = pp.after.as_mut() {
-                diting_css::scale_computed_px(after, z);
+                diting_css::scale_computed_px(after, frame.z);
             }
         }
-        scaled.zoom_accum = z;
-        out.insert(nid, scaled);
+        frame.cs.zoom_accum = frame.z;
     } else {
-        cs.zoom_accum = 1.0;
-        out.insert(nid, *cs);
+        frame.cs.zoom_accum = 1.0;
     }
+    out.insert(frame.nid, frame.cs);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -720,15 +707,10 @@ pub(crate) fn visit(
     if depth > MAX_CASCADE_DEPTH {
         return;
     }
-    let Some(EnteredNode {
-        cs,
-        before_pseudo,
-        my_version,
-        z,
-        child_root_fs,
-        walk,
-    }) = cascade_enter(
+    let view = ctx.tree.read_view();
+    let Some(root_frame) = cascade_enter(
         ctx,
+        &view,
         nid,
         parent,
         root_fs,
@@ -737,73 +719,74 @@ pub(crate) fn visit(
         zoom_accum,
         memo,
         parent_version,
-    )
-    else {
+    ) else {
         return;
     };
-    match walk {
-        ChildWalk::Direct(children) => {
-            for child in children {
-                visit(
-                    ctx,
-                    child,
-                    Some(&cs),
-                    child_root_fs,
-                    out,
-                    counters,
-                    depth + 1,
-                    z,
-                    memo,
-                    my_version,
-                );
-            }
-        }
-        ChildWalk::Slotted(pairs) => {
-            for (child, inherit_from) in pairs {
-                if inherit_from == nid {
-                    visit(
-                        ctx,
-                        child,
-                        Some(&cs),
-                        child_root_fs,
-                        out,
-                        counters,
-                        depth + 1,
-                        z,
-                        memo,
-                        my_version,
-                    );
-                } else {
-                    let slot_parent = slot_parent_style(out, inherit_from, &cs);
-                    visit(
-                        ctx,
-                        child,
-                        Some(&slot_parent),
-                        child_root_fs,
-                        out,
-                        counters,
-                        depth + 1,
-                        z,
-                        memo,
-                        None,
-                    );
+    let mut stack: Vec<WalkFrame> = Vec::with_capacity(32);
+    stack.push(root_frame);
+    while !stack.is_empty() {
+        let next_step: Option<(NodeId, Option<NodeId>)> = {
+            let top = stack.last_mut().expect("non-empty stack");
+            match &mut top.children {
+                FrameChildren::Direct(cur) => {
+                    let mut chosen = None;
+                    while let Some(cid) = *cur {
+                        let next_sib = view.get(cid).and_then(|n| n.next_sibling);
+                        *cur = next_sib;
+                        if view.get(cid).is_some_and(|n| n.is_element()) {
+                            chosen = Some((cid, None));
+                            break;
+                        }
+                    }
+                    chosen
+                }
+                FrameChildren::Slotted { pairs, idx } => {
+                    let mut chosen = None;
+                    while *idx < pairs.len() {
+                        let (cid, inherit_from) = pairs[*idx];
+                        *idx += 1;
+                        if view.get(cid).is_some_and(|n| n.is_element()) {
+                            let alt = (inherit_from != top.nid).then_some(inherit_from);
+                            chosen = Some((cid, alt));
+                            break;
+                        }
+                    }
+                    chosen
                 }
             }
+        };
+        if let Some((child_id, alt_inherit)) = next_step {
+            let child_depth = stack.last().expect("non-empty").depth + 1;
+            if child_depth > MAX_CASCADE_DEPTH {
+                continue;
+            }
+            let next_frame = {
+                let top = stack.last().expect("non-empty");
+                let (p_style, p_ver) = match alt_inherit {
+                    None => (Some(&top.cs), top.my_version),
+                    Some(inherit_from) => (Some(out.get(&inherit_from).unwrap_or(&top.cs)), None),
+                };
+                cascade_enter(
+                    ctx,
+                    &view,
+                    child_id,
+                    p_style,
+                    top.child_root_fs,
+                    counters,
+                    child_depth,
+                    top.z,
+                    memo,
+                    p_ver,
+                )
+            };
+            if let Some(frame) = next_frame {
+                stack.push(frame);
+            }
+        } else {
+            let done = stack.pop().expect("non-empty");
+            cascade_leave(ctx, done, out, counters, memo);
         }
     }
-    cascade_leave(
-        ctx,
-        nid,
-        cs,
-        before_pseudo,
-        my_version,
-        root_fs,
-        out,
-        counters,
-        depth,
-        z,
-        memo,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]

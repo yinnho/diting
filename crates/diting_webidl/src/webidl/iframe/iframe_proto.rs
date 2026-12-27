@@ -992,13 +992,16 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
     let old_root_opt = prop_obj(scope, old_doc, "_root");
     let win_opt = prop_obj(scope, old_doc, "_win")
         .or_else(|| old_root_opt.and_then(|r| priv_get_obj(scope, r, PRIV_IFRAME_ROOT_WIN)));
-    super::iframe_cleanup::cleanup_iframe_runtime(
+    let disposed_nodes = super::iframe_cleanup::cleanup_iframe_runtime(
         scope,
         top_global,
         win_opt,
         Some(old_doc),
         old_root_opt,
     );
+    if disposed_nodes > 0 {
+        super::iframe_context::note_disposed_iframe_dom_nodes(scope, disposed_nodes);
+    }
     if let Some(inert_doc) = prop_obj(scope, old_doc, "_inertTemplateDoc")
         && let Some(inid) = crate::dom_wrapper::dom_node_nid(scope, inert_doc)
         && inid >= 0
@@ -1014,6 +1017,10 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
     if let Some(rnid) = crate::dom_wrapper::dom_node_nid(scope, old_root)
         && rnid >= 0
     {
+        let _ = crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+            dom.0
+                .invalidate_iframe_subtree_caches(diting_dom::NodeId::new(rnid as u32));
+        });
         crate::document::ext_sheet_put(scope, &format!("\u{0}iframe_base:{rnid}"), "");
         crate::document::ext_sheet_put(scope, &format!("\u{0}adopted_iframe:{rnid}"), "");
     }

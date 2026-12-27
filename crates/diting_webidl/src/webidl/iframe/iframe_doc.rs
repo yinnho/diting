@@ -709,6 +709,28 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
     }
 });
 
+/// Fast O(1) id lookup inside an `_IframeDocument`'s orphan DOM subtree.
+/// Returns `None` if `doc` is not an `_IframeDocument` (no `_root`), or
+/// `Some(hit)` with the first matching element `NodeId` in document order.
+pub(super) fn iframe_doc_get_element_by_id_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    id: &str,
+) -> Option<Option<diting_dom::NodeId>> {
+    let root = prop_obj(scope, doc, "_root")?;
+    let rnid = crate::dom_wrapper::dom_node_nid(scope, root)?;
+    if rnid < 0 {
+        return Some(None);
+    }
+    Some(
+        crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+            dom.0
+                .get_element_by_id_within(diting_dom::NodeId::new(rnid as u32), id)
+        })
+        .flatten(),
+    )
+}
+
 // _IframeDocument methods:
 // 0: getElementById, 1: querySelector, 2: querySelectorAll, 3: elementFromPoint,
 // 4: elementsFromPoint, 5: getElementsByTagName, 6: getElementsByClassName,
@@ -726,23 +748,14 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
             if id.is_empty() {
                 return;
             }
-            if let Some(root) = prop_obj(scope, this, "_root") {
-                let sel = v8_str(scope, "[id]");
-                if let Some(list) =
-                    call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
-                {
-                    let len = prop_u32(scope, list, "length").unwrap_or(0);
-                    for i in 0..len {
-                        if let Some(el) = idx_obj(scope, list, i)
-                            && crate::webidl::svg::svg_values::el_get_attr(scope, el, "id")
-                                .as_deref()
-                                == Some(id.as_str())
-                            {
-                                rv.set(el.into());
-                                return;
-                            }
-                    }
-                }
+            if let Some(Some(nid)) = iframe_doc_get_element_by_id_nid(scope, this, &id) {
+                let top_g = super::iframe_context::top_global_for_child_global(scope, global)
+                    .unwrap_or(global);
+                rv.set(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                    scope,
+                    top_g,
+                    nid.raw() as i32,
+                ));
             }
         }
         1 => {

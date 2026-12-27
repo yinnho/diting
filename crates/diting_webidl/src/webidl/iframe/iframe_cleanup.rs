@@ -1219,7 +1219,7 @@ fn cleanup_iframe_runtime_in_top_ctx(
     win_opt: Option<Local<'_, v8::Object>>,
     old_doc_opt: Option<Local<'_, v8::Object>>,
     old_root_opt: Option<Local<'_, v8::Object>>,
-) {
+) -> usize {
     let win_opt =
         win_opt.map(|w| super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, w)));
     let child_ctx_opt =
@@ -1288,6 +1288,7 @@ fn cleanup_iframe_runtime_in_top_ctx(
     );
     super::iframe_cleanup_extra::cleanup_iframe_nav_state(scope, win_opt);
 
+    let disposed_nodes = subtree.all_nids.len();
     if !already_purged_dom || !dead_rids.is_empty() {
         purge_iframe_dom_side_tables(scope, &subtree.all_nids, &dead_rids);
         if let Some(root) = old_root_opt
@@ -1297,6 +1298,7 @@ fn cleanup_iframe_runtime_in_top_ctx(
             priv_set(scope, root, PRIV_IFRAME_DOM_PURGED, tv.into());
         }
     }
+    disposed_nodes
 }
 
 /// Centralized, idempotent teardown for an unloaded, navigated-away, or
@@ -1304,27 +1306,26 @@ fn cleanup_iframe_runtime_in_top_ctx(
 ///
 /// Switches into `top_global`'s V8 context if `scope` is currently entered in
 /// a child iframe context so no temporary V8 values ever pin the dying child
-/// context.
+/// context. Returns the number of newly purged orphan DOM nodes.
 pub(crate) fn cleanup_iframe_runtime(
     scope: &mut v8::PinScope<'_, '_>,
     top_global: Local<'_, v8::Object>,
     win_opt: Option<Local<'_, v8::Object>>,
     old_doc_opt: Option<Local<'_, v8::Object>>,
     old_root_opt: Option<Local<'_, v8::Object>>,
-) {
+) -> usize {
     let cur_g = scope.get_current_context().global(scope);
     if !cur_g.strict_equals(top_global.into())
         && let Some(top_ctx) = top_global.get_creation_context(scope)
     {
         let top_scope = &mut v8::ContextScope::new(scope, top_ctx);
-        cleanup_iframe_runtime_in_top_ctx(
+        return cleanup_iframe_runtime_in_top_ctx(
             top_scope,
             top_global,
             win_opt,
             old_doc_opt,
             old_root_opt,
         );
-        return;
     }
-    cleanup_iframe_runtime_in_top_ctx(scope, top_global, win_opt, old_doc_opt, old_root_opt);
+    cleanup_iframe_runtime_in_top_ctx(scope, top_global, win_opt, old_doc_opt, old_root_opt)
 }

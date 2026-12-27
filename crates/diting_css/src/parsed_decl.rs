@@ -167,6 +167,11 @@ const FLAG_HAS_FONT_SIZE: u16 = 1 << 6;
 const FLAG_HAS_ALL: u16 = 1 << 7;
 const FLAG_HAS_ANIMATION_DECL: u16 = 1 << 8;
 const FLAG_HAS_TRANSITION_DECL: u16 = 1 << 9;
+const FLAG_HAS_LINE_HEIGHT: u16 = 1 << 10;
+const FLAG_HAS_WM_OR_DIR: u16 = 1 << 11;
+const FLAG_HAS_FONT_FAMILY_OR_FONT: u16 = 1 << 12;
+const FLAG_HAS_FONT_SHORTHAND: u16 = 1 << 13;
+const FLAG_HAS_COLOR: u16 = 1 << 14;
 
 /// Pre-parsed declarations plus O(1) summary flags for one declaration block.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -239,6 +244,31 @@ impl ParsedDeclBlock {
     #[inline]
     pub fn has_transition_decl(&self) -> bool {
         (self.flags & FLAG_HAS_TRANSITION_DECL) != 0
+    }
+
+    #[inline]
+    pub fn has_line_height(&self) -> bool {
+        (self.flags & FLAG_HAS_LINE_HEIGHT) != 0
+    }
+
+    #[inline]
+    pub fn has_wm_or_dir(&self) -> bool {
+        (self.flags & FLAG_HAS_WM_OR_DIR) != 0
+    }
+
+    #[inline]
+    pub fn has_font_family_or_font(&self) -> bool {
+        (self.flags & FLAG_HAS_FONT_FAMILY_OR_FONT) != 0
+    }
+
+    #[inline]
+    pub fn has_font_or_all(&self) -> bool {
+        (self.flags & (FLAG_HAS_FONT_SHORTHAND | FLAG_HAS_ALL)) != 0
+    }
+
+    #[inline]
+    pub fn has_color(&self) -> bool {
+        (self.flags & FLAG_HAS_COLOR) != 0
     }
 }
 
@@ -423,22 +453,29 @@ pub fn parse_declaration_block(css: &str) -> ParsedDeclBlock {
         if has_revert {
             flags |= FLAG_HAS_REVERT;
         }
-        if name_lower == "font-size" {
-            flags |= FLAG_HAS_FONT_SIZE;
-        } else if name_lower == "all" {
-            flags |= FLAG_HAS_ALL;
-        } else if name_lower == "animation"
-            || name_lower.starts_with("animation-")
-            || name_lower == "-webkit-animation"
-            || name_lower.starts_with("-webkit-animation-")
-        {
-            flags |= FLAG_HAS_ANIMATION_DECL;
-        } else if name_lower == "transition"
-            || name_lower.starts_with("transition-")
-            || name_lower == "-webkit-transition"
-            || name_lower.starts_with("-webkit-transition-")
-        {
-            flags |= FLAG_HAS_TRANSITION_DECL;
+        match name_lower.as_str() {
+            "font-size" => flags |= FLAG_HAS_FONT_SIZE,
+            "all" => flags |= FLAG_HAS_ALL,
+            "line-height" => flags |= FLAG_HAS_LINE_HEIGHT,
+            "writing-mode" | "direction" => flags |= FLAG_HAS_WM_OR_DIR,
+            "font-family" => flags |= FLAG_HAS_FONT_FAMILY_OR_FONT,
+            "font" => flags |= FLAG_HAS_FONT_FAMILY_OR_FONT | FLAG_HAS_FONT_SHORTHAND,
+            "color" => flags |= FLAG_HAS_COLOR,
+            s if s == "animation"
+                || s.starts_with("animation-")
+                || s == "-webkit-animation"
+                || s.starts_with("-webkit-animation-") =>
+            {
+                flags |= FLAG_HAS_ANIMATION_DECL;
+            }
+            s if s == "transition"
+                || s.starts_with("transition-")
+                || s == "-webkit-transition"
+                || s.starts_with("-webkit-transition-") =>
+            {
+                flags |= FLAG_HAS_TRANSITION_DECL;
+            }
+            _ => {}
         }
         decls.push(ParsedDecl {
             name: name_lower,

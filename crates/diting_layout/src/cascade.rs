@@ -377,10 +377,9 @@ fn compute_styles_impl(
         node_pseudo: &node_pseudo,
         pseudo_content_rule: &pseudo_content_rule,
         has_pseudo,
-        has_shadows: if within_root.is_some() {
-            !tree.shadow_roots().is_empty()
-        } else {
-            tree.has_connected_shadow_roots()
+        has_shadows: match within_root {
+            Some(root) => tree.subtree_has_shadow_roots(root),
+            None => tree.has_connected_shadow_roots(),
         },
         keyframes,
         css_time,
@@ -391,11 +390,8 @@ fn compute_styles_impl(
     };
     let mut memo = use_memo
         .then(|| style_memo::MemoRun::begin(tree, rules, viewport, memo_css_key, within_root));
-    let mut out = HashMap::with_capacity(if within_root.is_some() {
-        64
-    } else {
-        tree.node_slot_count() / 2 + 16
-    });
+    let init_cap = memo.as_ref().map_or(64, |m| m.entry_count().max(64));
+    let mut out = HashMap::with_capacity(init_cap);
     let mut counters = CounterState::default();
     let root_nodes: Vec<NodeId> = match within_root {
         Some(root) if tree.with_node(root, |n| n.is_element()).unwrap_or(false) => vec![root],

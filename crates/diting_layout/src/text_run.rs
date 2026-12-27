@@ -1221,16 +1221,8 @@ pub(crate) fn measure_text_leaf(
             _ => None,
         }
     };
-    // Greedy wrap over the shared breaker (batch 4a): measure and paint see
-    // the same lines by construction.
-    let mut lines = text::greedy_wrap(tokens, wrap_at, ws);
-    // line-clamp (#271): limit by line COUNT only — never the content
-    // height. N lines summing a hair past a rounded box height all stay
-    // (takumi #1965's exactly-fits edge); exactly N wrapped lines is not a
-    // clamp at all, so a run that fits keeps every line and its height.
-    if let Some(n) = line_clamp.filter(|n| lines.len() > *n as usize) {
-        lines.truncate(n as usize);
-    }
+    // Zero-allocation greedy wrap metrics over the shared breaker contract.
+    let (line_count, wrapped_max_line) = text::greedy_wrap_metrics(tokens, wrap_at, ws, line_clamp);
     let min_content = matches!(
         inputs.available_space.width,
         diting_taffy::AvailableSpace::MinContent
@@ -1240,11 +1232,11 @@ pub(crate) fn measure_text_leaf(
     let max_line = if min_content && !ws.no_soft_wrap() {
         widest_token
     } else {
-        lines.iter().map(|l| l.width).fold(0.0, f32::max)
+        wrapped_max_line
     };
     let size = diting_taffy::geometry::Size {
         width: known.width.unwrap_or(max_line.ceil()),
-        height: known.height.unwrap_or(lines.len() as f32 * lh + pad),
+        height: known.height.unwrap_or(line_count as f32 * lh + pad),
     };
     // taffy >= 1b918ba replaced the `content_size: Size` second argument
     // with a scrollable-overflow `Rect`; a text leaf's content is exactly

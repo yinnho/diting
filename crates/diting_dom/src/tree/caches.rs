@@ -5,14 +5,41 @@
 
 use super::{DomTree, MatchCacheBox, MatchDirty, NodeId, WithinMatchCache};
 
+#[inline]
+fn attr_may_affect_intrinsic_geometry(name: &str) -> bool {
+    matches!(
+        name,
+        "src"
+            | "srcset"
+            | "width"
+            | "height"
+            | "value"
+            | "placeholder"
+            | "rows"
+            | "cols"
+            | "size"
+            | "colspan"
+            | "rowspan"
+            | "type"
+            | "open"
+            | "multiple"
+            | "dir"
+            | "media"
+    )
+}
+
 impl DomTree {
     /// Mark an element's selector matches stale without saying what
     /// changed: the next sync rebuilds. Writers that know what they changed
     /// use the scoped hooks instead (`note_attr_change` and friends).
-    pub fn note_restyle(&self, _id: NodeId) {
+    pub fn note_restyle(&self, id: NodeId) {
         let mut inner = self.inner.borrow_mut();
         inner.stamp_match_dirty(|d| d.set_full());
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        if !Self::is_connected_inner(&inner, id) {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+            inner.within_stylesheet_epoch_gen = inner.within_stylesheet_epoch_gen.wrapping_add(1);
+        }
     }
 
     /// Escape hatch for mutation paths the dirty registry cannot describe:
@@ -83,8 +110,46 @@ impl DomTree {
     pub fn note_attr_change(&self, id: NodeId, name: &str, old: Option<&str>, new: Option<&str>) {
         let mut inner = self.inner.borrow_mut();
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        if name.eq_ignore_ascii_case("id") {
+            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+        }
+        let is_live = inner.generations.get(id.index()).copied() == Some(id.generation());
+        if !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some() {
+            if !Self::is_connected_inner(&inner, id) {
+                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+                if attr_may_affect_intrinsic_geometry(name) {
+                    inner.within_structure_epoch_gen =
+                        inner.within_structure_epoch_gen.wrapping_add(1);
+                }
+                if is_live
+                    && inner
+                        .nodes
+                        .get(id.index())
+                        .and_then(|n| n.as_ref())
+                        .is_some_and(super::style_epoch::is_stylesheet_element)
+                {
+                    inner.within_stylesheet_epoch_gen =
+                        inner.within_stylesheet_epoch_gen.wrapping_add(1);
+                }
+            }
+        } else {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+            if attr_may_affect_intrinsic_geometry(name) {
+                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+            }
+            if is_live
+                && inner
+                    .nodes
+                    .get(id.index())
+                    .and_then(|n| n.as_ref())
+                    .is_some_and(super::style_epoch::is_stylesheet_element)
+            {
+                inner.within_stylesheet_epoch_gen =
+                    inner.within_stylesheet_epoch_gen.wrapping_add(1);
+            }
+        }
         if inner.has_any_match_cache() {
-            let parent = if inner.generations.get(id.index()).copied() == Some(id.generation()) {
+            let parent = if is_live {
                 inner
                     .nodes
                     .get(id.index())
@@ -138,6 +203,9 @@ impl DomTree {
             let now_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
             (old, parent, was_sa, now_sa, ss_el)
         };
+        if let Some(rev) = inner.attr_revs.get_mut(id.index()) {
+            *rev = rev.wrapping_add(1);
+        }
         if is_id_attr {
             super::id_index::update_id_index_inner(&mut inner, id, old.as_deref(), Some(value));
         }
@@ -149,6 +217,8 @@ impl DomTree {
             });
         }
         let style_attr_changed = was_style_attr != now_style_attr;
+        let need_within_check =
+            !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();
         let conn = if style_attr_changed || is_ss_elem {
             let anc = super::style_epoch::ancestor_info_inner(&inner, id);
             if anc.connected {
@@ -160,11 +230,33 @@ impl DomTree {
                 if is_ss_elem {
                     inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
                 }
+            } else {
+                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+                if attr_may_affect_intrinsic_geometry(name) {
+                    inner.within_structure_epoch_gen =
+                        inner.within_structure_epoch_gen.wrapping_add(1);
+                }
+                if is_ss_elem {
+                    inner.within_stylesheet_epoch_gen =
+                        inner.within_stylesheet_epoch_gen.wrapping_add(1);
+                }
             }
             anc.connected
-        } else if check_conn {
-            Self::is_connected_inner(&inner, id)
+        } else if check_conn || need_within_check {
+            let c = Self::is_connected_inner(&inner, id);
+            if !c {
+                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+                if attr_may_affect_intrinsic_geometry(name) {
+                    inner.within_structure_epoch_gen =
+                        inner.within_structure_epoch_gen.wrapping_add(1);
+                }
+            }
+            c
         } else {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+            if attr_may_affect_intrinsic_geometry(name) {
+                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+            }
             false
         };
         (old, conn)
@@ -237,10 +329,29 @@ impl DomTree {
         inner.stamp_match_dirty(|d| d.state = true);
     }
 
+    pub(crate) fn note_state_change_scoped(&self, affects_main: bool, affects_within: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if affects_main && inner.match_cache.is_some() {
+            inner.match_dirty.state = true;
+        }
+        if affects_within && inner.within_match_cache.is_some() {
+            inner.within_match_dirty.state = true;
+        }
+    }
+
     /// A text node's data changed in place (`:empty` on its parent).
     pub fn note_text_change(&self, id: NodeId) {
         let mut inner = self.inner.borrow_mut();
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        let anc = super::style_epoch::ancestor_info_inner(&inner, id);
+        if !anc.connected {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+            inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+            if anc.inside_style {
+                inner.within_stylesheet_epoch_gen =
+                    inner.within_stylesheet_epoch_gen.wrapping_add(1);
+            }
+        }
         if inner.has_any_match_cache() {
             let parent = if inner.generations.get(id.index()).copied() == Some(id.generation()) {
                 inner
@@ -272,5 +383,7 @@ impl DomTree {
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
         inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+        inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+        inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
     }
 }

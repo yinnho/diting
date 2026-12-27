@@ -1337,6 +1337,7 @@ pub(crate) fn repair_replaced_sizes(
         let Some(mut ts) = taffy_tree.style(tnid).ok().cloned() else {
             continue;
         };
+        let orig_ts = ts.clone();
         let mut changed = false;
 
         if (in_run_wrapper && pct_h_ok)
@@ -1435,7 +1436,7 @@ pub(crate) fn repair_replaced_sizes(
             }
         }
 
-        if changed {
+        if changed && ts != orig_ts {
             float_fixups |= st.float_side.is_some();
             let _ = taffy_tree.set_style(tnid, ts);
             any_changed = true;

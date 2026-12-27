@@ -21,7 +21,10 @@ pub(crate) use iframe_run::{
     parse_iframe_viewport_opts,
 };
 #[cfg(feature = "screenshot")]
-pub(crate) use sheet_cache::clear_thread_piece_cache as clear_thread_sheet_piece_cache;
+pub(crate) fn clear_thread_sheet_piece_cache() {
+    sheet_cache::clear_thread_piece_cache();
+    iframe_run::clear_thread_iframe_caches();
+}
 
 /// Compact deterministic digest of the paint-stripped cascade (element count +
 /// two independent 64-bit hashes over sorted `(NodeId, layout_fields)`), stored
@@ -84,7 +87,7 @@ pub(super) fn sheet_base_url(dom: &DomTree, doc_url: &str) -> Option<Url> {
 }
 
 #[cfg(feature = "screenshot")]
-fn upgrade_solved_images(gs: &JsState, solved: &mut diting_layout::SolvedGeometry) {
+pub(super) fn upgrade_solved_images(gs: &JsState, solved: &mut diting_layout::SolvedGeometry) {
     if solved.needs_paint_images() {
         let bytes_map = gs.image_bytes.borrow();
         let net = (!bytes_map.is_empty()).then_some(&*bytes_map);
@@ -754,7 +757,9 @@ fn clear_layout_cache_slot(gs: &JsState) {
 /// beside the solve (24 bytes total) so the next run decides without cloning
 /// every element's `ComputedStyle`.
 #[cfg(feature = "screenshot")]
-fn layout_identity(styles: &HashMap<NodeId, diting_css::ComputedStyle>) -> LayoutIdentity {
+pub(super) fn layout_identity(
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+) -> LayoutIdentity {
     use std::hash::{Hash, Hasher};
     let mut entries: Vec<(u32, &diting_css::ComputedStyle)> =
         styles.iter().map(|(id, style)| (id.0, style)).collect();
@@ -1799,5 +1804,166 @@ mod tests {
             (geom[2] - 400.0).abs() < 1.0 && (geom[3] - 300.0).abs() < 1.0,
             "stage clientWidth/clientHeight mismatch: {geom:?}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn iframe_repeated_create_navigate_remove_reclaims_without_manual_gc() {
+        let dom = diting_dom::parse_html(r#"<html><body><div id="slot"></div></body></html>"#);
+        let mut rt = crate::runtime::JsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_url("http://example.com/bench");
+        let baseline_nodes = rt.with_dom(|d| d.len()).unwrap();
+
+        let script = r##"(async () => {
+            const slot = document.getElementById('slot');
+            for (let iter = 0; iter < 12; iter++) {
+                const f = document.createElement('iframe');
+                f.style.width = '400px';
+                f.style.height = '300px';
+                slot.appendChild(f);
+                await new Promise(resolve => {
+                    f.onload = resolve;
+                    f.srcdoc = '<!doctype html><head><style>.row{height:16px;color:#112233}</style></head><body><div id="wrap"></div><button id="btn">Go</button><script>'
+                        + 'const w = document.getElementById("wrap");'
+                        + 'for (let i = 0; i < 500; i++) {'
+                        + '  const el = document.createElement("div");'
+                        + '  el.className = "row";'
+                        + '  el.id = "r" + i;'
+                        + '  if (i < 10) el.textContent = "item-" + i;'
+                        + '  if (i < 5) { const sr = el.attachShadow({ mode: "open" }); const sp = document.createElement("span"); sr.appendChild(sp); }'
+                        + '  w.appendChild(el);'
+                        + '}'
+                        + 'const b = document.getElementById("btn");'
+                        + 'if (window.btn !== b || document.getElementById("r199") !== w.children[199]) throw new Error("id lookup mismatch");'
+                        + 'b.focus();'
+                        + 'const rect = b.getBoundingClientRect();'
+                        + 'if (!(rect.width > 0 && rect.height > 0)) throw new Error("bad rect");'
+                        + '</script></body>';
+                });
+                f.remove();
+            }
+            return true;
+        })()"##;
+
+        let outcome = rt
+            .evaluate_remote_outcome(
+                script,
+                true,
+                true,
+                30_000,
+                None,
+                crate::runtime::EvalInput::Forgiving,
+            )
+            .await
+            .unwrap();
+        assert!(
+            outcome.exception.is_none(),
+            "unexpected JS exception: {:?}",
+            outcome.exception
+        );
+        assert_eq!(outcome.info.value, Some(serde_json::json!(true)));
+
+        // Without ANY manual low_memory_notification() in the test, DOM-node-aware
+        // iframe GC pressure must have reclaimed prior iterations (12 * ~520 = ~6.2k
+        // nodes created, so staying well under ~2.2k proves continuous automatic reclamation).
+        let live_nodes = rt.with_dom(|d| d.len()).unwrap();
+        let live_shadows = rt.with_dom(|d| d.shadow_root_count()).unwrap();
+        let live_ctxs = rt.live_iframe_context_count();
+        assert_eq!(
+            live_ctxs, 0,
+            "all disposed iframe V8 contexts must be removed"
+        );
+        assert!(
+            live_nodes < baseline_nodes + 2_200,
+            "iframe DOM nodes leaked across 12 cycles without manual GC: baseline={baseline_nodes}, live={live_nodes}"
+        );
+        assert!(
+            live_shadows <= 20,
+            "iframe shadow roots leaked across 12 cycles without manual GC: live_shadows={live_shadows}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn iframe_geometry_cache_and_fast_get_element_by_id_preserve_exact_geometry() {
+        let dom = diting_dom::parse_html(r#"<html><body><div id="host"></div></body></html>"#);
+        let mut rt = crate::runtime::JsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_url("http://example.com/iframe-geom");
+
+        let script = r##"(async () => {
+            const f = document.createElement('iframe');
+            f.style.width = '500px';
+            f.style.height = '400px';
+            document.getElementById('host').appendChild(f);
+            await new Promise(resolve => {
+                f.onload = resolve;
+                f.srcdoc = '<!doctype html><head><style>'
+                    + 'body { margin: 0; }'
+                    + '#box { width: 120px; height: 40px; color: rgb(1, 2, 3); }'
+                    + '#box.paint { color: rgb(10, 20, 30); background-color: rgb(40, 50, 60); }'
+                    + '#box.wide { width: 260px; height: 80px; }'
+                    + '</style></head><body>'
+                    + '<div id="box">hello</div>'
+                    + '<div id="dup">first</div><div id="dup">second</div>'
+                    + '</body>';
+            });
+            const idoc = f.contentDocument;
+            const iwin = f.contentWindow;
+            const box = idoc.getElementById('box');
+            const dup = idoc.getElementById('dup');
+            if (dup.textContent !== 'first') throw new Error('dup order wrong');
+            if (iwin.box !== box) throw new Error('named access wrong');
+
+            // 1. Initial geometry solve.
+            const r1 = box.getBoundingClientRect();
+            const c1 = iwin.getComputedStyle(box).color;
+
+            // 2. Paint-only class flip: reuses cached SolvedGeometry while updating computed color.
+            box.className = 'paint';
+            const r2 = box.getBoundingClientRect();
+            const c2 = iwin.getComputedStyle(box).color;
+
+            // 3. Layout-changing class flip: invalidates SolvedGeometry via LayoutIdentity.
+            box.className = 'paint wide';
+            const r3 = box.getBoundingClientRect();
+
+            // 4. Dynamic ID removal flips getElementById('dup') to second element.
+            dup.removeAttribute('id');
+            const dup2 = idoc.getElementById('dup');
+
+            return {
+                w1: r1.width, h1: r1.height, c1,
+                w2: r2.width, h2: r2.height, c2,
+                w3: r3.width, h3: r3.height,
+                dup2Text: dup2 ? dup2.textContent : null,
+            };
+        })()"##;
+
+        let outcome = rt
+            .evaluate_remote_outcome(
+                script,
+                true,
+                true,
+                15_000,
+                None,
+                crate::runtime::EvalInput::Forgiving,
+            )
+            .await
+            .unwrap();
+        assert!(
+            outcome.exception.is_none(),
+            "unexpected JS exception: {:?}",
+            outcome.exception
+        );
+        let v = outcome.info.value.expect("object result");
+        assert_eq!(v["w1"], serde_json::json!(120));
+        assert_eq!(v["h1"], serde_json::json!(40));
+        assert_eq!(v["c1"], serde_json::json!("rgb(1, 2, 3)"));
+        assert_eq!(v["w2"], serde_json::json!(120));
+        assert_eq!(v["h2"], serde_json::json!(40));
+        assert_eq!(v["c2"], serde_json::json!("rgb(10, 20, 30)"));
+        assert_eq!(v["w3"], serde_json::json!(260));
+        assert_eq!(v["h3"], serde_json::json!(80));
+        assert_eq!(v["dup2Text"], serde_json::json!("second"));
     }
 }

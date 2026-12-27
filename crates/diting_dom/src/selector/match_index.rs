@@ -348,16 +348,60 @@ impl DomTree {
         }
 
         // Pass 1 — element-scoped: inserted, moved, detached, and freed
-        // subtrees. Track purge slots (`purge_seen`) separately from live
-        // probed slots (`probe_seen`) so a stale-generation freed NodeId
-        // purges its old slot's hits without masking a newer live node that
-        // recycled the same slot inside the same mutation window.
-        let mut purge_seen: Vec<bool> = Vec::new();
+        // subtrees. Use sparse FxHashSet tracking when `slots` is large relative
+        // to `stamp_count` so a small dirty window in a high-water-mark arena
+        // never allocates multi-MB dense `Vec<bool>` buffers.
+        enum SlotSeen {
+            Empty,
+            Dense(Vec<bool>),
+            Sparse(rustc_hash::FxHashSet<usize>),
+        }
+        impl SlotSeen {
+            #[inline]
+            fn insert(&mut self, i: usize, slots: usize) -> bool {
+                if i >= slots {
+                    return false;
+                }
+                match self {
+                    Self::Empty => false,
+                    Self::Dense(v) => {
+                        if v[i] {
+                            false
+                        } else {
+                            v[i] = true;
+                            true
+                        }
+                    }
+                    Self::Sparse(s) => s.insert(i),
+                }
+            }
+            #[inline]
+            fn contains(&self, i: usize, slots: usize) -> bool {
+                if i >= slots {
+                    return false;
+                }
+                match self {
+                    Self::Empty => false,
+                    Self::Dense(v) => v[i],
+                    Self::Sparse(s) => s.contains(&i),
+                }
+            }
+        }
+        let mut purge_seen = SlotSeen::Empty;
         let mut purge_count = 0usize;
         let mut attached: Vec<NodeId> = Vec::new();
         if stamp_count > 0 {
-            purge_seen = vec![false; slots];
-            let mut probe_seen = vec![false; slots];
+            let use_sparse = slots > 1024 && stamp_count.saturating_mul(16) < slots;
+            purge_seen = if use_sparse {
+                SlotSeen::Sparse(rustc_hash::FxHashSet::default())
+            } else {
+                SlotSeen::Dense(vec![false; slots])
+            };
+            let mut probe_seen = if use_sparse {
+                SlotSeen::Sparse(rustc_hash::FxHashSet::default())
+            } else {
+                SlotSeen::Dense(vec![false; slots])
+            };
             let is_live = |nid: NodeId| -> bool {
                 let inner = self.borrow_inner();
                 let i = nid.index();
@@ -365,9 +409,7 @@ impl DomTree {
                     && inner.nodes.get(i).is_some_and(Option::is_some)
             };
             let mut mark_purge = |nid: NodeId| {
-                let i = nid.index();
-                if i < slots && !purge_seen[i] {
-                    purge_seen[i] = true;
+                if purge_seen.insert(nid.index(), slots) {
                     purge_count += 1;
                 }
             };
@@ -381,21 +423,15 @@ impl DomTree {
                 if !is_live(root) {
                     continue;
                 }
-                let ri = root.index();
-                if ri < slots && !probe_seen[ri] {
+                if probe_seen.insert(root.index(), slots) {
                     let root_attached = self.match_probe_attached(root);
-                    probe_seen[ri] = true;
                     if root_attached {
                         attached.push(root);
                     }
                     for d in self.descendants(root) {
                         mark_purge(d);
-                        let di = d.index();
-                        if di < slots && !probe_seen[di] {
-                            probe_seen[di] = true;
-                            if root_attached {
-                                attached.push(d);
-                            }
+                        if probe_seen.insert(d.index(), slots) && root_attached {
+                            attached.push(d);
                         }
                     }
                 }
@@ -539,7 +575,7 @@ impl DomTree {
                 .values_mut()
                 .chain(sets.pseudo_hits.values_mut().flat_map(|s| s.iter_mut()))
             {
-                rule_hits.retain(|&(i, _)| !(i < slots && purge_seen[i]));
+                rule_hits.retain(|&(i, _)| !purge_seen.contains(i, slots));
             }
         }
         if trace {

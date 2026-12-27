@@ -410,23 +410,179 @@ fn simple_tag_selector(selector: &str) -> Option<&str> {
     }
 }
 
+fn is_simple_ascii_ident(s: &str) -> bool {
+    let Some(first) = s.as_bytes().first().copied() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// If `selector` is a bare ASCII id selector like `#main`, return the id (without
 /// the `#`). Conservative: escapes, combinators, commas, whitespace, non-ASCII, or
 /// a non-letter/underscore first character fall through to the full selector engine.
 fn simple_id_selector(selector: &str) -> Option<&str> {
     let id = trim_css_ascii_whitespace(selector).strip_prefix('#')?;
-    let first = id.as_bytes().first().copied()?;
-    if !(first.is_ascii_alphabetic() || first == b'_') {
+    is_simple_ascii_ident(id).then_some(id)
+}
+
+enum SimpleQuery<'a> {
+    Class(&'a str),
+    Tag(&'a str),
+    TagClass(&'a str, &'a str),
+    AttrPresent(&'a str),
+    Id(&'a str),
+}
+
+fn classify_simple_query(selector: &str) -> Option<SimpleQuery<'_>> {
+    let s = trim_css_ascii_whitespace(selector);
+    if s.is_empty() {
         return None;
     }
-    if id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        Some(id)
-    } else {
-        None
+    if let Some(cls) = s.strip_prefix('.') {
+        return is_simple_ascii_ident(cls).then_some(SimpleQuery::Class(cls));
     }
+    if let Some(id) = s.strip_prefix('#') {
+        return is_simple_ascii_ident(id).then_some(SimpleQuery::Id(id));
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        let attr = trim_css_ascii_whitespace(inner);
+        return is_simple_ascii_ident(attr).then_some(SimpleQuery::AttrPresent(attr));
+    }
+    if let Some((tag, cls)) = s.split_once('.') {
+        return (simple_tag_selector(tag).is_some() && is_simple_ascii_ident(cls))
+            .then_some(SimpleQuery::TagClass(tag, cls));
+    }
+    simple_tag_selector(s).map(SimpleQuery::Tag)
+}
+
+#[inline]
+fn node_has_class_token(node: &crate::tree::Node, class_name: &str) -> bool {
+    node.get_attribute_ns("", "class")
+        .is_some_and(|val| val.split_ascii_whitespace().any(|tok| tok == class_name))
+}
+
+#[inline]
+fn matches_simple_query(node: &crate::tree::Node, q: &SimpleQuery<'_>) -> bool {
+    let Some(el) = node.as_element() else {
+        return false;
+    };
+    match q {
+        SimpleQuery::Class(cls) => node_has_class_token(node, cls),
+        SimpleQuery::Id(id) => node.get_attribute_ns("", "id") == Some(*id),
+        SimpleQuery::Tag(tag) => {
+            if el.ns == ns!(html) {
+                el.local.as_str().eq_ignore_ascii_case(tag)
+            } else {
+                el.local.as_str() == *tag
+            }
+        }
+        SimpleQuery::TagClass(tag, cls) => {
+            let tag_ok = if el.ns == ns!(html) {
+                el.local.as_str().eq_ignore_ascii_case(tag)
+            } else {
+                el.local.as_str() == *tag
+            };
+            tag_ok && node_has_class_token(node, cls)
+        }
+        SimpleQuery::AttrPresent(attr) => node.attrs().is_some_and(|attrs| {
+            if el.ns == ns!(html) {
+                attrs.iter().any(|a| {
+                    a.name.ns.is_empty() && a.name.local.as_str().eq_ignore_ascii_case(attr)
+                })
+            } else {
+                attrs
+                    .iter()
+                    .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == *attr)
+            }
+        }),
+    }
+}
+
+fn scan_simple_first(tree: &DomTree, root: NodeId, q: &SimpleQuery<'_>) -> Option<NodeId> {
+    let view = tree.read_view();
+    let max_nodes = view.node_slot_count();
+    let mut stack = Vec::new();
+    let root_node = view.get(root)?;
+    let mut child = root_node.last_child;
+    let mut ksteps = 0usize;
+    while let Some(cid) = child {
+        ksteps += 1;
+        if ksteps > max_nodes {
+            break;
+        }
+        stack.push(cid);
+        child = view.get(cid).and_then(|c| c.prev_sibling);
+    }
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > max_nodes {
+            break;
+        }
+        let Some(node) = view.get(cur) else {
+            continue;
+        };
+        if matches_simple_query(node, q) {
+            return Some(cur);
+        }
+        let mut c = node.last_child;
+        let mut csteps = 0usize;
+        while let Some(cid) = c {
+            csteps += 1;
+            if csteps > max_nodes {
+                break;
+            }
+            stack.push(cid);
+            c = view.get(cid).and_then(|cn| cn.prev_sibling);
+        }
+    }
+    None
+}
+
+fn scan_simple_all(tree: &DomTree, root: NodeId, q: &SimpleQuery<'_>) -> Vec<NodeId> {
+    let view = tree.read_view();
+    let max_nodes = view.node_slot_count();
+    let mut results = Vec::new();
+    let mut stack = Vec::new();
+    let Some(root_node) = view.get(root) else {
+        return results;
+    };
+    let mut child = root_node.last_child;
+    let mut ksteps = 0usize;
+    while let Some(cid) = child {
+        ksteps += 1;
+        if ksteps > max_nodes {
+            break;
+        }
+        stack.push(cid);
+        child = view.get(cid).and_then(|c| c.prev_sibling);
+    }
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > max_nodes {
+            break;
+        }
+        let Some(node) = view.get(cur) else {
+            continue;
+        };
+        if matches_simple_query(node, q) {
+            results.push(cur);
+        }
+        let mut c = node.last_child;
+        let mut csteps = 0usize;
+        while let Some(cid) = c {
+            csteps += 1;
+            if csteps > max_nodes {
+                break;
+            }
+            stack.push(cid);
+            c = view.get(cid).and_then(|cn| cn.prev_sibling);
+        }
+    }
+    results
 }
 
 impl DomTree {
@@ -444,24 +600,29 @@ impl DomTree {
         selector: &str,
     ) -> Result<Option<NodeId>, String> {
         // Fast path: a bare "#id" selector resolves through the id index in O(1)
-        // instead of scanning every descendant. The index holds only elements
-        // in the main light document, so only use it when `root` itself is in
-        // the main document — detached subtrees, DocumentFragments, ShadowRoots,
-        // and iframe subdocuments are not indexed there and must scan `root`.
+        // for both connected main-document queries and detached/iframe subtrees.
         // In quirks mode `#id` matches ASCII-case-insensitively, so skip too.
-        if !self.is_quirks()
-            && (root == self.document() || self.ancestors(root).contains(&self.document()))
-            && let Some(id) = simple_id_selector(selector)
-        {
-            match self.get_element_by_id(id) {
-                // querySelector matches strict descendants of root only, so the
-                // indexed element must have root among its ancestors.
-                Some(nid) if self.ancestors(nid).contains(&root) => return Ok(Some(nid)),
-                // No element in the main document has this id: cannot match.
-                None => return Ok(None),
-                // Indexed (first) element is not under a scoped root; a later
-                // duplicate could still be a descendant, so fall through to scan.
-                Some(_) => {}
+        if !self.is_quirks() {
+            if let Some(id) = simple_id_selector(selector) {
+                if root == self.document() || self.ancestors(root).contains(&self.document()) {
+                    match self.get_element_by_id(id) {
+                        // querySelector matches strict descendants of root only, so the
+                        // indexed element must have root among its ancestors.
+                        Some(nid) if self.ancestors(nid).contains(&root) => return Ok(Some(nid)),
+                        // No element in the main document has this id: cannot match.
+                        None => return Ok(None),
+                        // Indexed (first) element is not under a scoped root; a later
+                        // duplicate could still be a descendant, so fall through to scan.
+                        Some(_) => {}
+                    }
+                } else {
+                    return Ok(self.get_descendant_by_id_within(root, id));
+                }
+            }
+            if !self.is_xml_document()
+                && let Some(q) = classify_simple_query(selector)
+            {
+                return Ok(scan_simple_first(self, root, &q));
             }
         }
         let Some(selector_list) = parse_dom_query_selector(selector)? else {
@@ -527,6 +688,12 @@ impl DomTree {
         root: NodeId,
         selector: &str,
     ) -> Result<Vec<NodeId>, String> {
+        if !self.is_quirks()
+            && !self.is_xml_document()
+            && let Some(q) = classify_simple_query(selector)
+        {
+            return Ok(scan_simple_all(self, root, &q));
+        }
         let Some(selector_list) = parse_dom_query_selector(selector)? else {
             return Ok(Vec::new());
         };

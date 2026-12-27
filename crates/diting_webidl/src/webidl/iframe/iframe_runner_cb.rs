@@ -116,8 +116,8 @@ pub(super) fn wait_preceding_stylesheets_promise<'s>(
     }
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise: Local<v8::Object> = resolver.get_promise(scope).into();
-    // wctx: [0: remaining_i32, 1: resolved_bool, 2: resolver]
-    let wctx = v8::Array::new(scope, 3);
+    // wctx: [0: remaining_i32, 1: resolved_bool, 2: resolver, 3: timer_id]
+    let wctx = v8::Array::new(scope, 4);
     wctx.set_index(
         scope,
         0,
@@ -125,6 +125,7 @@ pub(super) fn wait_preceding_stylesheets_promise<'s>(
     );
     wctx.set_index(scope, 1, v8::Boolean::new(scope, false).into());
     wctx.set_index(scope, 2, resolver.into());
+    wctx.set_index(scope, 3, v8::undefined(scope).into());
     let lk = v8_str(scope, "load");
     let ek = v8_str(scope, "error");
     for link in pending_links {
@@ -142,7 +143,9 @@ pub(super) fn wait_preceding_stylesheets_promise<'s>(
         to_ctx.set_index(scope, 1, wctx.into());
         let to_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, to_ctx.into());
         let ms = v8::Integer::new(scope, 5000);
-        let _ = st_fn.call(scope, global.into(), &[to_fn.into(), ms.into()]);
+        if let Some(tid) = st_fn.call(scope, global.into(), &[to_fn.into(), ms.into()]) {
+            wctx.set_index(scope, 3, tid);
+        }
     }
     Some(promise)
 }
@@ -638,8 +641,19 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
             ctx.set_index(scope, 1, v8::Integer::new(scope, rem).into());
             if rem <= 0 {
                 ctx.set_index(scope, 2, v8::Boolean::new(scope, true).into());
+                if let Some(tid) = ctx.get_index(scope, 6).filter(|v| !v.is_null_or_undefined())
+                    && let Some(ct_fn) = prop_fn(scope, global, "clearTimeout")
+                {
+                    let _ = ct_fn.call(scope, global.into(), &[tid]);
+                }
+                let el = idx_obj(scope, ctx, 3);
+                let seq = ctx.get_index(scope, 4);
                 let guard = idx_arr(scope, ctx, 5);
-                if let (Some(el), Some(seq)) = (idx_obj(scope, ctx, 3), ctx.get_index(scope, 4)) {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                ctx.set_index(scope, 3, undef);
+                ctx.set_index(scope, 5, undef);
+                ctx.set_index(scope, 6, undef);
+                if let (Some(el), Some(seq)) = (el, seq) {
                     finish_srcdoc_load(scope, global, el, seq, guard);
                 } else {
                     end_srcdoc_inflight(scope, global, guard);
@@ -671,10 +685,14 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
             if let Some(bctx) = idx_arr(scope, ctx, 1)
                 && !idx_bool(scope, bctx, 2) {
                     bctx.set_index(scope, 2, v8::Boolean::new(scope, true).into());
+                    let el = idx_obj(scope, bctx, 3);
+                    let seq = bctx.get_index(scope, 4);
                     let guard = idx_arr(scope, bctx, 5);
-                    if let (Some(el), Some(seq)) =
-                        (idx_obj(scope, bctx, 3), bctx.get_index(scope, 4))
-                    {
+                    let undef: Local<v8::Value> = v8::undefined(scope).into();
+                    bctx.set_index(scope, 3, undef);
+                    bctx.set_index(scope, 5, undef);
+                    bctx.set_index(scope, 6, undef);
+                    if let (Some(el), Some(seq)) = (el, seq) {
                         finish_srcdoc_load(scope, global, el, seq, guard);
                     } else {
                         end_srcdoc_inflight(scope, global, guard);
@@ -720,12 +738,19 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
             wctx.set_index(scope, 0, v8::Integer::new(scope, rem).into());
             if rem <= 0 {
                 wctx.set_index(scope, 1, v8::Boolean::new(scope, true).into());
-                if let Some(res) = wctx
-                    .get_index(scope, 2)
-                    .and_then(crate::webidl::crypto::crypto_keys::as_resolver)
+                if let Some(tid) = wctx.get_index(scope, 3).filter(|v| !v.is_null_or_undefined())
+                    && let Some(ct_fn) = prop_fn(scope, global, "clearTimeout")
                 {
-                    let undef = v8::undefined(scope);
-                    let _ = res.resolve(scope, undef.into());
+                    let _ = ct_fn.call(scope, global.into(), &[tid]);
+                }
+                let res_opt = wctx
+                    .get_index(scope, 2)
+                    .and_then(crate::webidl::crypto::crypto_keys::as_resolver);
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                wctx.set_index(scope, 2, undef);
+                wctx.set_index(scope, 3, undef);
+                if let Some(res) = res_opt {
+                    let _ = res.resolve(scope, undef);
                 }
             }
         }
@@ -734,12 +759,14 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
             let wctx = idx_arr(scope, ctx, 1)?;
             if !idx_bool(scope, wctx, 1) {
                 wctx.set_index(scope, 1, v8::Boolean::new(scope, true).into());
-                if let Some(res) = wctx
+                let res_opt = wctx
                     .get_index(scope, 2)
-                    .and_then(crate::webidl::crypto::crypto_keys::as_resolver)
-                {
-                    let undef = v8::undefined(scope);
-                    let _ = res.resolve(scope, undef.into());
+                    .and_then(crate::webidl::crypto::crypto_keys::as_resolver);
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                wctx.set_index(scope, 2, undef);
+                wctx.set_index(scope, 3, undef);
+                if let Some(res) = res_opt {
+                    let _ = res.resolve(scope, undef);
                 }
             }
         }

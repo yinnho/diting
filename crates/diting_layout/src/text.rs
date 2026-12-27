@@ -100,6 +100,10 @@ pub struct FontBook {
     /// 128-bit ASCII coverage bitmasks `[regular, bold, mono]` computed once
     /// so pure-ASCII runs bypass `segments()` cmap walks and heap Vecs.
     ascii_caps: std::sync::OnceLock<AsciiMasks>,
+    /// Cached unscaled vertical metrics `[regular, bold]` as
+    /// `(ascent/upem, descent.abs()/upem, leading.abs()/upem)` so
+    /// `FontBook::metrics` avoids re-parsing TTF tables on every text leaf.
+    primary_metrics_norm: std::sync::OnceLock<[Option<(f32, f32, f32)>; 2]>,
 }
 
 /// Hash a book's whole face set into the cache identity (see
@@ -186,6 +190,7 @@ impl FontBook {
             fingerprint,
             keys: std::sync::OnceLock::new(),
             ascii_caps: std::sync::OnceLock::new(),
+            primary_metrics_norm: std::sync::OnceLock::new(),
         })
     }
 
@@ -223,6 +228,7 @@ impl FontBook {
         );
         self.keys = std::sync::OnceLock::new();
         self.ascii_caps = std::sync::OnceLock::new();
+        self.primary_metrics_norm = std::sync::OnceLock::new();
         self
     }
 
@@ -245,6 +251,7 @@ impl FontBook {
         );
         self.keys = std::sync::OnceLock::new();
         self.ascii_caps = std::sync::OnceLock::new();
+        self.primary_metrics_norm = std::sync::OnceLock::new();
         self
     }
 
@@ -660,14 +667,24 @@ impl FontBook {
     }
 
     fn primary_metrics(&self, font_size: f32, bold: bool) -> Option<ScaledMetrics> {
-        let bytes = self.face(bold);
-        let font = self.font_ref(bytes)?;
-        let m = MetricsProxy::from_font(&font).materialize_metrics(&font, &[]);
-        let scale = font_size / m.units_per_em as f32;
+        let table = self.primary_metrics_norm.get_or_init(|| {
+            let compute = |is_bold: bool| -> Option<(f32, f32, f32)> {
+                let bytes = self.face(is_bold);
+                let font = self.font_ref(bytes)?;
+                let m = MetricsProxy::from_font(&font).materialize_metrics(&font, &[]);
+                if m.units_per_em == 0 {
+                    return None;
+                }
+                let inv = 1.0 / m.units_per_em as f32;
+                Some((m.ascent * inv, m.descent.abs() * inv, m.leading.abs() * inv))
+            };
+            [compute(false), compute(true)]
+        });
+        let (a, d, l) = table[usize::from(bold)]?;
         Some(ScaledMetrics {
-            ascent: m.ascent * scale,
-            descent: m.descent.abs() * scale,
-            line_gap: m.leading.abs() * scale,
+            ascent: a * font_size,
+            descent: d * font_size,
+            line_gap: l * font_size,
         })
     }
 
@@ -722,7 +739,9 @@ pub use raster::{TextRaster, clear_raster_cache};
 // `text::Token` / `super::text::greedy_wrap` path working unchanged.
 mod wrap;
 
-pub(crate) use wrap::{SMALL_CAPS_RATIO, caps_case_runs, line_clamp_bake, truncate_tokens};
+pub(crate) use wrap::{
+    SMALL_CAPS_RATIO, caps_case_runs, greedy_wrap_metrics, line_clamp_bake, truncate_tokens,
+};
 pub use wrap::{Token, WrapLine, greedy_wrap, greedy_wrap_by, last_line_offset, tokens_of};
 
 /// 批240 / blitz#924: `text-transform` case mapping, Chrome-grounded via a

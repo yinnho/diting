@@ -356,6 +356,10 @@ pub(crate) struct DomTreeInner {
     /// Per-slot generation parallel to `nodes` — see NodeId. Bumped at free
     /// time so the next allocation of the slot carries the new generation.
     pub(crate) generations: Vec<u8>,
+    /// Per-slot attribute-mutation revision parallel to `nodes`. Bumped on
+    /// every attribute/node mutation so `StyleMemo` can verify unchanged
+    /// attributes in O(1) without rehashing every attribute string.
+    pub(crate) attr_revs: Vec<u32>,
     /// Raw SLOT numbers (not tagged NodeIds) awaiting reuse.
     pub(crate) free_list: Vec<u32>,
     pub(crate) document: NodeId,
@@ -365,6 +369,11 @@ pub(crate) struct DomTreeInner {
     /// from the document light tree, allowing `get_element_by_id` to answer
     /// misses in O(1) without scanning all descendants.
     pub(crate) id_index_complete: bool,
+    /// Monotonic counter bumped whenever any element `id` attribute or tree
+    /// structure changes, invalidating `within_id_cache`.
+    pub(crate) within_id_struct_gen: u64,
+    /// Lazy O(1) id index for one active detached/iframe subtree root.
+    pub(crate) within_id_cache: Option<Box<WithinIdCache>>,
     /// Cached `(structure_epoch_gen, is_xml)` for `is_xml_document()`.
     pub(crate) xml_doc_cache: std::cell::Cell<Option<(u64, bool)>>,
     /// Shadow roots are arena nodes with their own child list. They are kept
@@ -500,6 +509,12 @@ pub(crate) struct DomTreeInner {
     /// write, or text/child edits inside `<style>`). Normal `div`/`span`/text
     /// mutations leave this unchanged.
     pub(crate) stylesheet_epoch_gen: u64,
+    /// Detached/iframe subdocument epochs: bumped on mutations outside the
+    /// connected main document so main-doc updates never invalidate iframe
+    /// style/layout/geometry caches and vice versa.
+    pub(crate) within_epoch_gen: u64,
+    pub(crate) within_structure_epoch_gen: u64,
+    pub(crate) within_stylesheet_epoch_gen: u64,
     /// Exact count of live connected elements (document light tree + connected
     /// shadow trees) carrying a null-namespace `style` attribute.
     pub(crate) inline_style_count: usize,
@@ -540,6 +555,14 @@ pub(crate) struct WithinMatchCache {
     pub(crate) cache: MatchCacheBox,
 }
 
+/// Lazy O(1) `id -> first element in tree order` map for one detached/iframe
+/// subtree root, keyed by `(root, within_id_struct_gen)`.
+pub(crate) struct WithinIdCache {
+    pub(crate) root: NodeId,
+    pub(crate) struct_gen: u64,
+    pub(crate) map: FxHashMap<String, NodeId>,
+}
+
 impl DomTreeInner {
     #[inline]
     pub(crate) fn has_any_match_cache(&self) -> bool {
@@ -568,10 +591,12 @@ mod clone;
 mod fragment;
 mod id_index;
 mod mutate;
+mod read_view;
 mod shadow;
 mod style_epoch;
 mod text;
 mod walk;
+pub use read_view::DomReadView;
 pub use shadow::{
     AttachShadowError, ShadowRoot, ShadowRootFlags, ShadowRootMode, is_valid_custom_element_name,
     is_valid_shadow_host_local_name,
@@ -593,11 +618,14 @@ impl DomTree {
                 nodes: vec![Some(doc_node)],
                 live_nodes: 1,
                 generations: vec![0],
+                attr_revs: vec![0],
                 free_list: Vec::new(),
                 document: NodeId(0),
                 id_index: HashMap::new(),
                 dup_ids: HashSet::new(),
                 id_index_complete: true,
+                within_id_struct_gen: 0,
+                within_id_cache: None,
                 xml_doc_cache: std::cell::Cell::new(None),
                 shadow_roots: FxHashMap::default(),
                 shadow_root_flags: FxHashMap::default(),
@@ -642,6 +670,9 @@ impl DomTree {
                 mutate_gen: 0,
                 tree_id: NEXT_DOM_TREE_ID.fetch_add(1, Ordering::Relaxed),
                 stylesheet_epoch_gen: 0,
+                within_epoch_gen: 0,
+                within_structure_epoch_gen: 0,
+                within_stylesheet_epoch_gen: 0,
                 inline_style_count: 0,
                 stylesheet_elem_count: 0,
                 base_ever: false,
@@ -837,6 +868,27 @@ impl DomTree {
         self.inner.borrow().structure_epoch_gen
     }
 
+    pub fn within_epoch(&self) -> u64 {
+        self.inner.borrow().within_epoch_gen
+    }
+
+    pub fn within_structure_epoch(&self) -> u64 {
+        self.inner.borrow().within_structure_epoch_gen
+    }
+
+    pub fn within_stylesheet_epoch(&self) -> u64 {
+        self.inner.borrow().within_stylesheet_epoch_gen
+    }
+
+    #[inline]
+    pub fn attr_rev(&self, id: NodeId) -> u32 {
+        let inner = self.inner.borrow();
+        if inner.generations.get(id.index()).copied() != Some(id.generation()) {
+            return 0;
+        }
+        inner.attr_revs.get(id.index()).copied().unwrap_or(0)
+    }
+
     /// Process-unique identifier of this `DomTree` instance.
     pub fn tree_id(&self) -> u64 {
         self.inner.borrow().tree_id
@@ -944,10 +996,26 @@ impl DomTree {
         let mut inner = self.inner.borrow_mut();
         if active {
             if inner.subdoc_roots.insert(node) {
-                inner.stamp_match_dirty(|d| d.set_full());
+                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+                inner.within_stylesheet_epoch_gen =
+                    inner.within_stylesheet_epoch_gen.wrapping_add(1);
+                inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+                if Self::is_connected_inner(&inner, node) {
+                    inner.stamp_match_dirty(|d| d.set_full());
+                } else if inner.within_match_cache.is_some() {
+                    inner.within_match_dirty.set_full();
+                }
             }
         } else {
             let removed = inner.subdoc_roots.remove(&node);
+            if inner
+                .within_id_cache
+                .as_ref()
+                .is_some_and(|c| c.root == node)
+            {
+                inner.within_id_cache = None;
+            }
             if inner
                 .within_match_cache
                 .as_ref()
@@ -956,7 +1024,18 @@ impl DomTree {
                 inner.within_match_cache = None;
                 inner.within_match_dirty.clear();
             } else if removed {
-                inner.stamp_match_dirty(|d| d.set_full());
+                if Self::is_connected_inner(&inner, node) {
+                    inner.stamp_match_dirty(|d| d.set_full());
+                } else if inner.within_match_cache.is_some() {
+                    inner.within_match_dirty.set_full();
+                }
+            }
+            if removed {
+                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+                inner.within_stylesheet_epoch_gen =
+                    inner.within_stylesheet_epoch_gen.wrapping_add(1);
+                inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
             }
         }
     }
@@ -1044,6 +1123,7 @@ impl DomTree {
             let idx = inner.nodes.len() as u32;
             inner.nodes.push(None);
             inner.generations.push(0);
+            inner.attr_revs.push(0);
             idx
         };
         let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
@@ -1081,6 +1161,7 @@ impl DomTree {
             let idx = inner.nodes.len() as u32;
             inner.nodes.push(None);
             inner.generations.push(0);
+            inner.attr_revs.push(0);
             idx
         };
         let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
@@ -1148,9 +1229,10 @@ impl DomTree {
         if inner.generations.get(id.index()).copied() != Some(id.generation()) {
             return None;
         }
+        let track_id = inner.id_index_complete || inner.within_id_cache.is_some();
         let (was_style_attr, was_ss_elem, was_text, was_id_hash) = {
             let node = inner.nodes.get(id.index())?.as_ref()?;
-            let id_hash = if inner.id_index_complete {
+            let id_hash = if track_id {
                 node.get_attribute_ns("", "id").map(id_index::fnv1a_64)
             } else {
                 None
@@ -1163,9 +1245,12 @@ impl DomTree {
             )
         };
         let out = inner.nodes.get_mut(id.index())?.as_mut().map(f)?;
+        if let Some(rev) = inner.attr_revs.get_mut(id.index()) {
+            *rev = rev.wrapping_add(1);
+        }
         let (now_style_attr, now_ss_elem, now_text, now_id_hash) = {
             let node = inner.nodes.get(id.index())?.as_ref()?;
-            let id_hash = if inner.id_index_complete {
+            let id_hash = if track_id {
                 node.get_attribute_ns("", "id").map(id_index::fnv1a_64)
             } else {
                 None
@@ -1177,13 +1262,17 @@ impl DomTree {
                 id_hash,
             )
         };
-        if inner.id_index_complete && was_id_hash != now_id_hash {
-            inner.id_index_complete = false;
+        if was_id_hash != now_id_hash {
+            if inner.id_index_complete {
+                inner.id_index_complete = false;
+            }
+            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
         }
         let style_attr_changed = was_style_attr != now_style_attr;
         let ss_elem_touched = was_ss_elem || now_ss_elem;
         let text_may_affect_style = (was_text || now_text) && inner.stylesheet_elem_count > 0;
-        if style_attr_changed || ss_elem_touched || text_may_affect_style {
+        let has_subdocs = !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();
+        if style_attr_changed || ss_elem_touched || text_may_affect_style || has_subdocs {
             let anc = style_epoch::ancestor_info_inner(&inner, id);
             if anc.connected {
                 if !was_style_attr && now_style_attr {
@@ -1199,6 +1288,21 @@ impl DomTree {
                 if ss_elem_touched || ((was_text || now_text) && anc.inside_style) {
                     inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
                 }
+            } else {
+                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+                if was_text || now_text {
+                    inner.within_structure_epoch_gen =
+                        inner.within_structure_epoch_gen.wrapping_add(1);
+                }
+                if ss_elem_touched || ((was_text || now_text) && anc.inside_style) {
+                    inner.within_stylesheet_epoch_gen =
+                        inner.within_stylesheet_epoch_gen.wrapping_add(1);
+                }
+            }
+        } else {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+            if was_text || now_text {
+                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
             }
         }
         Some(out)
@@ -1235,150 +1339,7 @@ impl DomTree {
         inner.match_dirty.clear();
         inner.within_match_cache = None;
         inner.within_match_dirty.clear();
-    }
-}
-
-/// Zero-copy read-only view into `DomTree` for the duration of a single
-/// traversal (such as Markdown export). Holds the `RefCell` borrow so callers
-/// can borrow `&Node`, tag names, text contents, and attribute values directly.
-pub struct DomReadView<'a>(std::cell::Ref<'a, DomTreeInner>);
-
-impl DomReadView<'_> {
-    pub fn document(&self) -> NodeId {
-        self.0.document
-    }
-
-    pub fn get(&self, id: NodeId) -> Option<&Node> {
-        if self.0.generations.get(id.index()).copied() != Some(id.generation()) {
-            return None;
-        }
-        self.0.nodes.get(id.index())?.as_ref()
-    }
-
-    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
-        self.0.shadow_roots_by_host.get(&host).copied()
-    }
-
-    pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
-        self.0.shadow_roots.get(&root).map(|sr| sr.host)
-    }
-
-    pub fn has_shadow_roots(&self) -> bool {
-        !self.0.shadow_roots_by_host.is_empty()
-    }
-
-    pub fn has_template_hosts(&self) -> bool {
-        !self.0.template_hosts_by_contents.is_empty()
-    }
-
-    pub fn is_connected(&self, id: NodeId) -> bool {
-        DomTree::is_connected_inner(&self.0, id)
-    }
-
-    pub fn node_slot_count(&self) -> usize {
-        self.0.nodes.len()
-    }
-
-    /// Nodes directly assigned to an HTML `<slot>` element, or `None` if
-    /// `slot` is not an HTML `<slot>` in a shadow tree (or `Some(Vec::new())`
-    /// for duplicate later same-name slots, matching `DomTree::assigned_nodes`).
-    pub fn assigned_nodes(&self, slot: NodeId) -> Option<Vec<NodeId>> {
-        let slot_node = self.get(slot)?;
-        let slot_el = slot_node.as_element()?;
-        if slot_el.ns.as_str() != "http://www.w3.org/1999/xhtml" || slot_el.local.as_str() != "slot"
-        {
-            return None;
-        }
-        let mut cur = slot;
-        let mut root = None;
-        for _ in 0..=self.0.nodes.len() {
-            let n = self.get(cur)?;
-            match n.parent {
-                Some(p) => cur = p,
-                None => {
-                    if self.0.shadow_roots.contains_key(&cur) {
-                        root = Some(cur);
-                    }
-                    break;
-                }
-            }
-        }
-        let root = root?;
-        let host = self.0.shadow_roots.get(&root)?.host;
-        let name = slot_node.get_attribute_ns("", "name").unwrap_or("");
-
-        let mut stack = Vec::new();
-        if let Some(first) = self.get(root).and_then(|n| n.first_child) {
-            let mut kids = Vec::new();
-            let mut c = Some(first);
-            while let Some(cid) = c {
-                if kids.len() > self.0.nodes.len() {
-                    break;
-                }
-                kids.push(cid);
-                c = self.get(cid).and_then(|n| n.next_sibling);
-            }
-            for cid in kids.into_iter().rev() {
-                stack.push(cid);
-            }
-        }
-        let max_steps = self.0.nodes.len().saturating_add(16);
-        let mut steps = 0usize;
-        while let Some(cand) = stack.pop() {
-            steps += 1;
-            if steps > max_steps {
-                break;
-            }
-            if cand == slot {
-                break;
-            }
-            if let Some(cn) = self.get(cand) {
-                if let Some(cel) = cn.as_element()
-                    && cel.ns.as_str() == "http://www.w3.org/1999/xhtml"
-                    && cel.local.as_str() == "slot"
-                    && cn.get_attribute("name").unwrap_or("") == name
-                {
-                    return Some(Vec::new());
-                }
-                let mut kids = Vec::new();
-                let mut c = cn.first_child;
-                while let Some(cid) = c {
-                    if kids.len() > self.0.nodes.len() {
-                        break;
-                    }
-                    kids.push(cid);
-                    c = self.get(cid).and_then(|n| n.next_sibling);
-                }
-                for cid in kids.into_iter().rev() {
-                    stack.push(cid);
-                }
-            }
-        }
-
-        let mut assigned = Vec::new();
-        let mut c = self.get(host).and_then(|n| n.first_child);
-        let limit = self.0.nodes.len();
-        while let Some(cid) = c {
-            if assigned.len() > limit {
-                break;
-            }
-            if let Some(cn) = self.get(cid) {
-                let matches = if cn.is_element() {
-                    cn.get_attribute("slot").unwrap_or("") == name
-                } else if cn.text_content_of_text_node().is_some() {
-                    name.is_empty()
-                } else {
-                    false
-                };
-                if matches {
-                    assigned.push(cid);
-                }
-                c = cn.next_sibling;
-            } else {
-                break;
-            }
-        }
-        Some(assigned)
+        inner.within_id_cache = None;
     }
 }
 

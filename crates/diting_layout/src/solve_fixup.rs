@@ -101,8 +101,9 @@ pub(crate) fn harvest_static_positions(
                     .unwrap_or(icb_node)
             };
             // Filter BEFORE running an extra full-tree Taffy solve: only nodes
-            // reparented to a different containing block (or flex/grid children
-            // needing self-alignment fixup) require a harvested static position.
+            // reparented to a different containing block (or grid children, or
+            // flex children with explicit `align-self` on an auto cross axis)
+            // require a harvested static position.
             let needs_static: Vec<(
                 diting_taffy::tree::NodeId,
                 NodeId,
@@ -112,18 +113,35 @@ pub(crate) fn harvest_static_positions(
                 .filter_map(|(tnid, dom_id)| {
                     let cb_tnid = find_cb_tnid(dom_id);
                     let current_parent = taffy_tree.parent(tnid);
-                    let parent_is_flex_or_grid = tree
-                        .with_node(dom_id, |n| n.parent)
-                        .flatten()
-                        .and_then(|pd| styles.get(&pd))
-                        .is_some_and(|p| {
-                            matches!(p.display, Some(CssDisplay::Flex) | Some(CssDisplay::Grid))
-                        });
-                    if current_parent == Some(cb_tnid) && !parent_is_flex_or_grid {
-                        None
-                    } else {
-                        Some((tnid, dom_id, cb_tnid))
+                    if current_parent == Some(cb_tnid) {
+                        let parent_style = tree
+                            .with_node(dom_id, |n| n.parent)
+                            .flatten()
+                            .and_then(|pd| styles.get(&pd));
+                        let needs_align_fixup = match parent_style.and_then(|p| p.display) {
+                            Some(CssDisplay::Grid) => true,
+                            Some(CssDisplay::Flex) => styles.get(&dom_id).is_some_and(|st| {
+                                if st.align_self.is_none() {
+                                    return false;
+                                }
+                                let column = matches!(
+                                    parent_style.and_then(|p| p.flex_direction),
+                                    Some(CssFlexDirection::Column)
+                                        | Some(CssFlexDirection::ColumnReverse)
+                                );
+                                if column {
+                                    st.left.is_none() && st.right.is_none()
+                                } else {
+                                    st.top.is_none() && st.bottom.is_none()
+                                }
+                            }),
+                            _ => false,
+                        };
+                        if !needs_align_fixup {
+                            return None;
+                        }
                     }
+                    Some((tnid, dom_id, cb_tnid))
                 })
                 .collect();
             if !needs_static.is_empty() {
@@ -361,12 +379,30 @@ pub(crate) fn reparent_out_of_flow(
         // after reparenting (paint order then diverges from both blitz and
         // the DOM). Sort the reparented nodes by their pre-order rank.
         if reparents.len() > 1 {
-            let mut rank: HashMap<NodeId, usize> = HashMap::new();
+            let mut rank: FxHashMap<NodeId, usize> = FxHashMap::default();
             const MAX_FIXUP_WALK_DEPTH: usize = 512;
-            fn preorder(
+            fn preorder_plain(
+                view: &diting_dom::DomReadView<'_>,
+                id: NodeId,
+                rank: &mut FxHashMap<NodeId, usize>,
+                ctr: &mut usize,
+                depth: usize,
+            ) {
+                if depth >= MAX_FIXUP_WALK_DEPTH {
+                    return;
+                }
+                rank.insert(id, *ctr);
+                *ctr += 1;
+                let mut child = view.get(id).and_then(|n| n.first_child);
+                while let Some(cid) = child {
+                    preorder_plain(view, cid, rank, ctr, depth + 1);
+                    child = view.get(cid).and_then(|n| n.next_sibling);
+                }
+            }
+            fn preorder_composed(
                 tree: &DomTree,
                 id: NodeId,
-                rank: &mut HashMap<NodeId, usize>,
+                rank: &mut FxHashMap<NodeId, usize>,
                 ctr: &mut usize,
                 depth: usize,
             ) {
@@ -376,13 +412,16 @@ pub(crate) fn reparent_out_of_flow(
                 rank.insert(id, *ctr);
                 *ctr += 1;
                 for child in render_children(tree, id) {
-                    preorder(tree, child, rank, ctr, depth + 1);
+                    preorder_composed(tree, child, rank, ctr, depth + 1);
                 }
             }
-            {
+            if let Some(root_id) = root {
                 let mut ctr = 0usize;
-                if let Some(root_id) = root {
-                    preorder(tree, root_id, &mut rank, &mut ctr, 0);
+                if !tree.subtree_has_shadow_roots(root_id) {
+                    let view = tree.read_view();
+                    preorder_plain(&view, root_id, &mut rank, &mut ctr, 0);
+                } else {
+                    preorder_composed(tree, root_id, &mut rank, &mut ctr, 0);
                 }
             }
             reparents.sort_by_key(|(taffy_nid, _)| {
@@ -792,6 +831,7 @@ pub(crate) fn repair_calc_widths(
         if !fixups.is_empty() {
             fixups.sort_by_key(|(t, _)| taffy_depth(taffy_tree, *t, icb_node));
             let mut float_fixups = false;
+            let mut any_changed = false;
             for (tnid, dom_id) in fixups {
                 let Some(st) = styles.get(&dom_id) else {
                     continue;
@@ -816,6 +856,7 @@ pub(crate) fn repair_calc_widths(
                         .unwrap_or(cbw * percent / 100.0 + px)
                         .max(0.0)
                 };
+                let orig = ts.clone();
                 if let Some((percent, px)) = as_calc(st.width) {
                     let content = calc_px(st.width_expr.as_deref(), percent, px);
                     ts.size.width = Dimension::length(content + infl);
@@ -836,12 +877,17 @@ pub(crate) fn repair_calc_widths(
                     let content = calc_px(st.max_width_expr.as_deref(), percent, px);
                     ts.max_size.width = LengthPercentageAuto::length(content + infl);
                 }
-                let _ = taffy_tree.set_style(tnid, ts);
+                if ts != orig {
+                    let _ = taffy_tree.set_style(tnid, ts);
+                    any_changed = true;
+                }
             }
-            if float_fixups {
-                bust_subtree_cache(icb_node, taffy_tree);
+            if any_changed {
+                if float_fixups {
+                    bust_subtree_cache(icb_node, taffy_tree);
+                }
+                re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
             }
-            re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
         }
     }
     Ok(())
