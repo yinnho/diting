@@ -236,6 +236,60 @@ pub(super) async fn call_on_cmd(
     .map_err(BidiError::from_session_err)
 }
 
+/// Scoped RAII guard enabling V8 `set_allow_generation_from_strings(true)` on
+/// the target engine session while an async BiDi `script.evaluate` /
+/// `script.callFunction` (`awaitPromise: true`) waits for promise settlement,
+/// restoring CSP enforcement immediately upon completion or cancellation.
+pub(super) struct BidiCodegenGuard {
+    engine: Option<String>,
+}
+
+impl BidiCodegenGuard {
+    pub(super) async fn enter(engine: &str) -> Self {
+        let ok = call_on_cmd(
+            engine,
+            "__DITING_BIDI_CODEGEN_ENTER__".to_string(),
+            None,
+            (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
+        )
+        .await
+        .is_ok();
+        Self {
+            engine: ok.then(|| engine.to_string()),
+        }
+    }
+
+    pub(super) async fn release(mut self) {
+        if let Some(eng) = self.engine.take() {
+            let _ = call_on_cmd(
+                &eng,
+                "__DITING_BIDI_CODEGEN_EXIT__".to_string(),
+                None,
+                (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for BidiCodegenGuard {
+    fn drop(&mut self) {
+        if let Some(eng) = self.engine.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = call_on_cmd(
+                    &eng,
+                    "__DITING_BIDI_CODEGEN_EXIT__".to_string(),
+                    None,
+                    (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
+                )
+                .await;
+            });
+        }
+    }
+}
+
 pub(super) async fn release_object_id(engine: &str, oid: &str) {
     let mut it = oid.split('.');
     let realm = it.next().and_then(|s| s.parse::<i64>().ok());
@@ -494,6 +548,12 @@ fn install_frame_console_js(win_expr: &str, fid_lit: &str) -> String {
     )
 }
 
+fn ensure_frame_preloads_js(el_expr: &str, win_expr: &str) -> String {
+    format!(
+        "try{{var __rp=__c&&__c.wdReg&&__c.wdReg.__bidiRunPreloadsOnFrame;if(typeof __rp==='function')__rp({el_expr},{win_expr});}}catch(e){{}}"
+    )
+}
+
 pub(super) fn build_sandbox_eval_decl(sb: &str, expression: &str, user_activation: bool) -> String {
     let wid = sandbox_world_id(sb);
     let expr_lit = js_string_literal(expression);
@@ -519,8 +579,9 @@ pub(super) fn build_frame_eval_decl(
             "function(){{var __c=globalThis.__diting_cdp;var __f=__c&&__c.findIframeById&&__c.findIframeById({fid_lit});if(!__f)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');var __h=__c.iframeHandles?__c.iframeHandles(__f,true):null;var __d=(__h&&__h.doc)||__f.contentDocument;var __w=(__h&&__h.win)||__f.contentWindow;if(!__w||!__d)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');{con_js}{ua_js}{ENSURE_ISO_PROTO_JS}var __p=__c.getIsoProto({wid},__w);var __isoDoc=__p.document||__d;return __c.evalIsolatedWorld({wid},__isoDoc,__p,{expr_lit});}}"
         )
     } else {
+        let pre_js = ensure_frame_preloads_js("__f", "__w");
         format!(
-            "function(){{var __c=globalThis.__diting_cdp;var __f=__c&&__c.findIframeById&&__c.findIframeById({fid_lit});if(!__f)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');var __h=__c.iframeHandles?__c.iframeHandles(__f,true):null;var __w=(__h&&__h.win)||__f.contentWindow;if(!__w)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');{con_js}{ua_js}return __c.evalInFrame(__w,{expr_lit});}}"
+            "function(){{var __c=globalThis.__diting_cdp;var __f=__c&&__c.findIframeById&&__c.findIframeById({fid_lit});if(!__f)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');var __h=__c.iframeHandles?__c.iframeHandles(__f,true):null;var __w=(__h&&__h.win)||__f.contentWindow;if(!__w)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');{con_js}{pre_js}{ua_js}return __c.evalInFrame(__w,{expr_lit});}}"
         )
     }
 }
@@ -554,9 +615,10 @@ pub(super) fn build_non_main_call_decl(
         (Some(fid), None) => {
             let fid_lit = js_string_literal(fid);
             let con_js = install_frame_console_js("__w", &fid_lit);
+            let pre_js = ensure_frame_preloads_js("__f", "__w");
             let ua_js = user_activation_js("__w", user_activation);
             format!(
-                "function(){{var __c=globalThis.__diting_cdp;var __f=__c&&__c.findIframeById&&__c.findIframeById({fid_lit});if(!__f)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');var __h=__c.iframeHandles?__c.iframeHandles(__f,true):null;var __w=(__h&&__h.win)||__f.contentWindow;if(!__w)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');{con_js}{ua_js}return __c.callInFrame(__w,{wrapper_lit},undefined,{pass_args});}}"
+                "function(){{var __c=globalThis.__diting_cdp;var __f=__c&&__c.findIframeById&&__c.findIframeById({fid_lit});if(!__f)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');var __h=__c.iframeHandles?__c.iframeHandles(__f,true):null;var __w=(__h&&__h.win)||__f.contentWindow;if(!__w)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');{con_js}{pre_js}{ua_js}return __c.callInFrame(__w,{wrapper_lit},undefined,{pass_args});}}"
             )
         }
         (None, Some(sb)) => {

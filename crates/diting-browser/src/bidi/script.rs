@@ -30,15 +30,17 @@ use crate::session::{PageOp, SessionCommand, send_command};
 use super::envelope::BidiError;
 use super::hub::{self, BidiHub, BidiInitScript, BidiTargetRef};
 use super::remote_value::{
-    BidiChannelBinding, js_string_literal, local_value_to_js_expr_for_realm,
+    BidiChannelBinding, bidi_preload_err_event_name, bidi_preload_reg_event_name,
+    js_string_literal, local_value_to_js_expr_for_realm,
 };
 use script_helpers::{
-    ENSURE_ISO_PROTO_JS, EvalSerOpts, SERIALIZE_TIMEOUT_MS, build_exception_details,
-    build_frame_eval_decl, build_non_main_call_decl, build_sandbox_eval_decl, call_on_cmd,
-    child_realm_info_json, eval_remote, inv, opt_array_capped, opt_str, parse_eval_ser_opts,
-    parse_opt_non_empty_list, primitive_exception_text, primitive_info_to_remote_value,
-    realm_info_with_uc, release_object_id, req_bool, req_str, resolve_script_target,
-    sandbox_world_id, serialize_outcome_info, sync_child_frames_for_session, target_handle_bucket,
+    BidiCodegenGuard, ENSURE_ISO_PROTO_JS, EvalSerOpts, SERIALIZE_TIMEOUT_MS,
+    build_exception_details, build_frame_eval_decl, build_non_main_call_decl,
+    build_sandbox_eval_decl, call_on_cmd, child_realm_info_json, eval_remote, inv,
+    opt_array_capped, opt_str, parse_eval_ser_opts, parse_opt_non_empty_list,
+    primitive_exception_text, primitive_info_to_remote_value, realm_info_with_uc,
+    release_object_id, req_bool, req_str, resolve_script_target, sandbox_world_id,
+    serialize_outcome_info, sync_child_frames_for_session, target_handle_bucket,
     user_activation_js,
 };
 
@@ -172,12 +174,21 @@ pub(crate) async fn handle_evaluate(
             .await?;
             super::log::emit_script_console_calls(hub, sid, &target, ua_calls).await;
         }
-        eval_remote(
+        let codegen_guard = if await_promise {
+            Some(BidiCodegenGuard::enter(&target.engine_session).await)
+        } else {
+            None
+        };
+        let eval_res = eval_remote(
             &target.engine_session,
             expression,
             (await_promise, false, None, false),
         )
-        .await?
+        .await;
+        if let Some(guard) = codegen_guard {
+            guard.release().await;
+        }
+        eval_res?
     };
     finish_eval_outcome(hub, sid, &target, outcome, calls, &opts).await
 }
@@ -259,6 +270,11 @@ pub(crate) async fn handle_call_function(
         let decl = format!(
             "function(){{var __diting_bidi_fn=(\n{function_decl}\n);if(typeof __diting_bidi_fn!=='function')throw new TypeError('Given expression does not evaluate to a function');return __diting_bidi_fn.apply({recv_args});}}"
         );
+        let codegen_guard = if await_promise {
+            Some(BidiCodegenGuard::enter(&target.engine_session).await)
+        } else {
+            None
+        };
         let run_res = call_on_cmd(
             &target.engine_session,
             decl,
@@ -266,6 +282,9 @@ pub(crate) async fn handle_call_function(
             (await_promise, false, None, false),
         )
         .await;
+        if let Some(guard) = codegen_guard {
+            guard.release().await;
+        }
         if let Some(ref soid) = setup_oid {
             release_object_id(&target.engine_session, soid).await;
         }
@@ -410,39 +429,77 @@ pub(crate) async fn handle_get_realms(
     Ok(json!({ "realms": realms }))
 }
 
+fn parse_script_seq(script_id: &str) -> u64 {
+    script_id
+        .strip_prefix("script-")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+const PRELOAD_UPSERT_JS: &str = "function __up(w,e){if(typeof w.__bidiRegisterPreload==='function'){w.__bidiRegisterPreload(e);return;}var l=w.__bidiPreloads||(w.__bidiPreloads=[]);for(var i=0;i<l.length;i++){if(l[i]&&l[i].id===e.id){l[i]=e;return;}}l[l.length]=e;for(var s=l.length-1;s>0;s--){if((l[s-1].seq||0)>(l[s].seq||0)){var t=l[s-1];l[s-1]=l[s];l[s]=t;}else break;}}";
+
 fn compile_init_script_source(
+    script_id: &str,
+    seq: u64,
     function_decl: &str,
     channel_fn_exprs: &[String],
     sandbox: Option<&str>,
+    ctx_scoped: bool,
 ) -> (String, bool) {
+    let id_lit = js_string_literal(script_id);
+    let decl_lit = js_string_literal(function_decl);
+    let ctx_scoped_js = if ctx_scoped { "true" } else { "false" };
     if let Some(sb) = sandbox {
-        let (wid, decl_lit, args_js) = (
-            sandbox_world_id(sb),
-            js_string_literal(function_decl),
-            channel_fn_exprs.join(","),
-        );
+        let (wid, args_js) = (sandbox_world_id(sb), channel_fn_exprs.join(","));
         return (
             format!(
-                "(function(){{var __c=globalThis.__diting_cdp;if(!__c||typeof __c.callIsolatedWorld!=='function')return;{ENSURE_ISO_PROTO_JS}var __a=[{args_js}];var __p=__c.getIsoProto({wid},globalThis);__c.callIsolatedWorld({wid},null,__p,{decl_lit},undefined,__a);}})();"
+                "(function(){{var __c=globalThis.__diting_cdp;if(!__c||typeof __c.callIsolatedWorld!=='function')return;var __wd=__c.wdReg||(__c.wdReg={{next:1,map:Object.create(null),rev:new WeakMap()}});{ENSURE_ISO_PROTO_JS}var __a=[{args_js}];var __p=__c.getIsoProto({wid},globalThis);var __ps=__wd.__bidiCurPreloadSeq||0;__wd.__bidiCurPreloadSeq={seq};try{{__c.callIsolatedWorld({wid},null,__p,{decl_lit},undefined,__a);}}catch(__e){{if(__wd.__bidiBooted&&typeof __wd.__bidiReportJsError==='function'){{try{{__wd.__bidiReportJsError(__e);}}catch(_){{}}}}else{{var __eq=__wd.__bidiPreBootErrQ||(__wd.__bidiPreBootErrQ=[]);__eq[__eq.length]=__e;}}}}finally{{__wd.__bidiCurPreloadSeq=__ps;}}}})();"
             ),
             true,
         );
     }
     if !channel_fn_exprs.is_empty() {
-        let (decl_lit, args_js) = (js_string_literal(function_decl), channel_fn_exprs.join(","));
+        let args_js = channel_fn_exprs.join(",");
         return (
             format!(
-                "(function(){{var __a=[{args_js}];var __d={decl_lit};var __et=new EventTarget();__et.addEventListener('__r',function(){{var __f=(0,eval)('('+__d+'\\n)');if(typeof __f==='function')__f.apply(globalThis,__a);}});__et.dispatchEvent(new Event('__r'));}})();"
+                "(function(){{var __c=globalThis.__diting_cdp;var __wd=(__c&&__c.wdReg)||(__c&&(__c.wdReg={{next:1,map:Object.create(null),rev:new WeakMap()}}));var __a=[{args_js}];var __d={decl_lit};if(__wd){{{PRELOAD_UPSERT_JS}__up(__wd,{{id:{id_lit},seq:{seq},decl:__d,sb:null,ctxScoped:{ctx_scoped_js},hasArgs:true,args:__a}});}}var __ps=__wd?(__wd.__bidiCurPreloadSeq||0):0;if(__wd)__wd.__bidiCurPreloadSeq={seq};var __ce,__hc=false;try{{var __et=new EventTarget();__et.addEventListener('__r',function(){{try{{var __f=(0,eval)('('+__d+'\\n)');if(typeof __f==='function')__f.apply(globalThis,__a);}}catch(__e){{__ce=__e;__hc=true;}}}});__et.dispatchEvent(new Event('__r'));}}finally{{if(__wd)__wd.__bidiCurPreloadSeq=__ps;}}if(__hc){{if(__wd&&__wd.__bidiBooted&&typeof __wd.__bidiReportJsError==='function'){{try{{__wd.__bidiReportJsError(__ce);}}catch(_){{}}}}else if(__wd){{var __eq=__wd.__bidiPreBootErrQ||(__wd.__bidiPreBootErrQ=[]);__eq[__eq.length]=__ce;}}}}}})();"
             ),
             true,
         );
     }
+    let reg_ev_lit = js_string_literal(bidi_preload_reg_event_name());
+    let err_ev_lit = js_string_literal(bidi_preload_err_event_name());
     (
         format!(
-            "(function(){{var __diting_bidi_fn=(\n{function_decl}\n);if(typeof __diting_bidi_fn==='function')__diting_bidi_fn.call(globalThis);}})();"
+            "(function(){{try{{var __d={{id:{id_lit},seq:{seq},decl:{decl_lit},sb:null,ctxScoped:{ctx_scoped_js},hasArgs:false}};var __ev=new CustomEvent({reg_ev_lit},{{detail:__d,cancelable:true}});if(globalThis.dispatchEvent(__ev)){{var __sk=Symbol.for({reg_ev_lit});var __sq=globalThis[__sk];if(!__sq){{__sq=[];Object.defineProperty(globalThis,__sk,{{value:__sq,configurable:true,writable:true,enumerable:false}});}}__sq[__sq.length]=__d;}}}}catch(_e){{}}}})();\n(function(){{try{{var __diting_bidi_fn=(\n{function_decl}\n);if(typeof __diting_bidi_fn==='function')__diting_bidi_fn.call(globalThis);}}catch(__e){{try{{var __ev=new CustomEvent({err_ev_lit},{{detail:__e,cancelable:true}});if(globalThis.dispatchEvent(__ev)){{var __sk=Symbol.for({err_ev_lit});var __sq=globalThis[__sk];if(!__sq){{__sq=[];Object.defineProperty(globalThis,__sk,{{value:__sq,configurable:true,writable:true,enumerable:false}});}}__sq[__sq.length]=__e;}}}}catch(_e2){{}}}}}})();"
         ),
         false,
     )
+}
+
+fn build_live_preload_register_decl(
+    script_id: &str,
+    seq: u64,
+    function_decl: &str,
+    channel_fn_exprs: &[String],
+    sandbox: Option<&str>,
+    ctx_scoped: bool,
+) -> Option<String> {
+    if sandbox.is_some() {
+        return None;
+    }
+    let id_lit = js_string_literal(script_id);
+    let decl_lit = js_string_literal(function_decl);
+    let ctx_scoped_js = if ctx_scoped { "true" } else { "false" };
+    let has_args_js = if channel_fn_exprs.is_empty() {
+        "false"
+    } else {
+        "true"
+    };
+    let args_js = channel_fn_exprs.join(",");
+    Some(format!(
+        "function(){{var __c=globalThis.__diting_cdp;var __wd=(__c&&__c.wdReg)||(__c&&(__c.wdReg={{next:1,map:Object.create(null),rev:new WeakMap()}}));if(!__wd)return true;if(typeof __wd.__bidiMarkExistingFramesInited==='function')__wd.__bidiMarkExistingFramesInited();{PRELOAD_UPSERT_JS}var __a=[{args_js}];__up(__wd,{{id:{id_lit},seq:{seq},decl:{decl_lit},sb:null,ctxScoped:{ctx_scoped_js},hasArgs:{has_args_js},args:__a}});return true;}}"
+    ))
 }
 
 pub(crate) async fn handle_add_preload_script(
@@ -485,9 +542,6 @@ pub(crate) async fn handle_add_preload_script(
             &mut channels,
         )?);
     }
-
-    let (compiled_source, needs_priv) =
-        compile_init_script_source(&function_decl, &channel_fn_exprs, sandbox.as_deref());
 
     // If any specified `contexts` entry is not a top-level context, sync child
     // frames so non-top-level iframe ids yield `invalid argument` per W3C BiDi.
@@ -545,6 +599,24 @@ pub(crate) async fn handle_add_preload_script(
         (guard.alloc_script_id(), targets)
     };
 
+    let seq = parse_script_seq(&script_id);
+    let (compiled_source, needs_priv) = compile_init_script_source(
+        &script_id,
+        seq,
+        &function_decl,
+        &channel_fn_exprs,
+        sandbox.as_deref(),
+        contexts.is_some(),
+    );
+    let live_reg_decl = build_live_preload_register_decl(
+        &script_id,
+        seq,
+        &function_decl,
+        &channel_fn_exprs,
+        sandbox.as_deref(),
+        contexts.is_some(),
+    );
+
     let mut engine_script_ids = HashMap::new();
     for (cid, engine) in targets {
         let pfx = if needs_priv {
@@ -562,6 +634,15 @@ pub(crate) async fn handle_add_preload_script(
         .is_ok()
         {
             engine_script_ids.insert(cid, eng_id);
+            if let Some(ref reg_decl) = live_reg_decl {
+                let _ = call_on_cmd(
+                    &engine,
+                    reg_decl.clone(),
+                    None,
+                    (false, true, Some(SERIALIZE_TIMEOUT_MS), true),
+                )
+                .await;
+            }
         }
     }
 
@@ -613,11 +694,22 @@ pub(crate) async fn handle_remove_preload_script(
             })
             .collect()
     };
+    let id_lit = js_string_literal(script_id);
+    let live_unreg_decl = format!(
+        "function(){{var __c=globalThis.__diting_cdp;var __wd=__c&&__c.wdReg;if(__wd&&typeof __wd.__bidiRemovePreload==='function')__wd.__bidiRemovePreload({id_lit});return true;}}"
+    );
     for (engine, identifier) in to_remove {
         let _ = send_command(&engine, |reply| SessionCommand::Page {
             op: PageOp::RemoveInitScript { identifier },
             reply,
         })
+        .await;
+        let _ = call_on_cmd(
+            &engine,
+            live_unreg_decl.clone(),
+            None,
+            (false, true, Some(SERIALIZE_TIMEOUT_MS), true),
+        )
         .await;
     }
     Ok(json!({}))
@@ -1511,6 +1603,510 @@ mod tests {
                     .unwrap(),
             )
             .await;
+        server.abort();
+    }
+
+    async fn drain_bidi_events(ws: &mut Ws, wait_ms: u64) -> Vec<Value> {
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, ws.next()).await {
+                Ok(Some(Ok(WsMsg::Text(raw)))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw)
+                        && v.get("type").and_then(Value::as_str) == Some("event")
+                    {
+                        out.push(v);
+                    }
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn script_evaluate_top_level_semantics_and_csp_bypass() {
+        let _net = crate::server::test_util::net_env_guard();
+        let csp_html = concat!(
+            "<!DOCTYPE html><html lang=\"en\"><head>",
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'un",
+            "safe-inline'\">",
+            "</head><body onclick=\"return eval('2 + 1')\">",
+            "<script type=\"text/javascript\">",
+            "window.inlineScriptEval = function () { return eval('2 + 1'); }",
+            "</script></body></html>"
+        );
+        let (port, _hits) = crate::server::test_util::recording_server(&[("GET /csp", csp_html)]);
+        let csp_url = format!("http://127.0.0.1:{port}/csp");
+
+        let (mut ws, server, ctx) = start_bidi_ws().await;
+
+        // 1. Top-level lexical bindings (`let`/`const`/`class`), non-configurable `var`,
+        //    and immunity to `window.eval` replacement.
+        let r1 = send_cmd(
+            &mut ws,
+            10,
+            "script.evaluate",
+            json!({
+                "expression": "let __topLet = 11; const __topConst = 22; class __TopCls { static v = 33; } var __topVar = 44;",
+                "target": { "context": ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+        assert_eq!(r1["result"]["type"], "success", "{r1}");
+
+        let r2 = send_cmd(
+            &mut ws,
+            11,
+            "script.evaluate",
+            json!({
+                "expression": "[__topLet, __topConst, __TopCls.v, Object.getOwnPropertyDescriptor(window, '__topVar').configurable]",
+                "target": { "context": ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+        assert_eq!(
+            r2["result"]["result"]["value"],
+            json!([
+                { "type": "number", "value": 11 },
+                { "type": "number", "value": 22 },
+                { "type": "number", "value": 33 },
+                { "type": "boolean", "value": false }
+            ]),
+            "{r2}"
+        );
+
+        let redecl = send_cmd(
+            &mut ws,
+            12,
+            "script.evaluate",
+            json!({
+                "expression": "let __topLet = 99;",
+                "target": { "context": ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+        assert_eq!(redecl["result"]["type"], "exception", "{redecl}");
+
+        let rep = send_cmd(
+            &mut ws,
+            13,
+            "script.evaluate",
+            json!({
+                "expression": "window.eval = () => 'replaced';",
+                "target": { "context": ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+        assert_eq!(rep["result"]["type"], "success", "{rep}");
+        let after_rep = send_cmd(
+            &mut ws,
+            14,
+            "script.evaluate",
+            json!({
+                "expression": "1 + 2",
+                "target": { "context": ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+        assert_eq!(
+            after_rep["result"]["result"],
+            json!({ "type": "number", "value": 3 }),
+            "{after_rep}"
+        );
+
+        // 2. CSP `default-src 'unsafe-inline'` bypass for both `script.evaluate`
+        //    and `script.callFunction` (sync + async timers + preload + event handler).
+        let add_pre = send_cmd(
+            &mut ws,
+            20,
+            "script.addPreloadScript",
+            json!({
+                "functionDeclaration": "() => { window.preloadScriptEval = function () { return eval('2 + 1'); }; window.preloadScriptAsyncEval = async function () { await new Promise(r => setTimeout(r, 0)); return eval('2 + 1'); }; }",
+                "contexts": [ctx]
+            }),
+        )
+        .await;
+        assert_eq!(add_pre["type"], "success", "{add_pre}");
+
+        let nav = send_cmd(
+            &mut ws,
+            21,
+            "browsingContext.navigate",
+            json!({ "context": ctx, "url": csp_url, "wait": "complete" }),
+        )
+        .await;
+        assert_eq!(nav["type"], "success", "{nav}");
+
+        let csp_cases = [
+            ("default", "2 + 1"),
+            ("eval", "eval('2 + 1')"),
+            ("new Function", "new Function('return 2 + 1')()"),
+            (
+                "promise eval",
+                "new Promise(r => { setTimeout(() => { r(eval('2 + 1')); }, 0); })",
+            ),
+            (
+                "async eval",
+                "(async () => { await new Promise(r => setTimeout(r, 0)); return eval('2 + 1'); })()",
+            ),
+            ("eval from inline script", "window.inlineScriptEval()"),
+            ("eval from preload script", "window.preloadScriptEval()"),
+            (
+                "async eval from preload script",
+                "window.preloadScriptAsyncEval()",
+            ),
+            ("eval from event handler", "window.document.body.onclick()"),
+            ("nested eval", "eval(\"eval('2+1')\")"),
+            (
+                "nested new Function",
+                "new Function(\"return new Function('return 2 + 1')()\")()",
+            ),
+            (
+                "new Function nested in eval",
+                "eval(\"new Function('return 2 + 1')()\")",
+            ),
+            (
+                "eval nested in new Function",
+                "new Function(\"return eval('2+1')\")()",
+            ),
+        ];
+        for (i, (label, expr)) in csp_cases.iter().enumerate() {
+            let ev = send_cmd(
+                &mut ws,
+                100 + i as u64,
+                "script.evaluate",
+                json!({
+                    "expression": expr,
+                    "target": { "context": ctx },
+                    "awaitPromise": true
+                }),
+            )
+            .await;
+            assert_eq!(
+                ev["result"]["result"],
+                json!({ "type": "number", "value": 3 }),
+                "script.evaluate CSP case `{label}` failed: {ev}"
+            );
+
+            let cf = send_cmd(
+                &mut ws,
+                200 + i as u64,
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": format!("() => {expr}"),
+                    "target": { "context": ctx },
+                    "awaitPromise": true
+                }),
+            )
+            .await;
+            assert_eq!(
+                cf["result"]["result"],
+                json!({ "type": "number", "value": 3 }),
+                "script.callFunction CSP case `{label}` failed: {cf}"
+            );
+        }
+
+        let _ = ws.close(None).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn script_preload_channels_errors_iframes_and_popups() {
+        let _net = crate::server::test_util::net_env_guard();
+        let (port, _hits) = crate::server::test_util::recording_server(&[
+            (
+                "GET /plain",
+                "<!doctype html><html><body><div>ok</div></body></html>",
+            ),
+            (
+                "GET /parent",
+                "<!doctype html><html><body><div>parent</div><iframe src=\"/child\"></iframe></body></html>",
+            ),
+            (
+                "GET /child",
+                "<!doctype html><html><body><div>child</div></body></html>",
+            ),
+            (
+                "GET /opener",
+                "<!doctype html><html><body><button id=\"open\" onclick=\"window.open('/popup')\">Open</button></body></html>",
+            ),
+            (
+                "GET /popup",
+                "<!doctype html><html><body><div>popup</div></body></html>",
+            ),
+        ]);
+        let plain_url = format!("http://127.0.0.1:{port}/plain");
+        let parent_url = format!("http://127.0.0.1:{port}/parent");
+        let opener_url = format!("http://127.0.0.1:{port}/opener");
+
+        let (mut ws, server, ctx) = start_bidi_ws().await;
+        let sub = send_cmd(
+            &mut ws,
+            10,
+            "session.subscribe",
+            json!({ "events": ["script.message", "log.entryAdded", "browsingContext.contextCreated"] }),
+        )
+        .await;
+        assert_eq!(sub["type"], "success", "{sub}");
+
+        // 1. Preload error reports `log.entryAdded` with level="error" and error text.
+        let err_sc = send_cmd(
+            &mut ws,
+            11,
+            "script.addPreloadScript",
+            json!({
+                "functionDeclaration": "() => { throw Error('error in preload script'); }",
+                "contexts": [ctx]
+            }),
+        )
+        .await;
+        let err_sc_id = err_sc["result"]["script"].as_str().unwrap().to_string();
+        let (nav_err, mut evs) = send_cmd_and_collect_events(
+            &mut ws,
+            12,
+            "browsingContext.navigate",
+            json!({ "context": ctx, "url": plain_url, "wait": "complete" }),
+        )
+        .await;
+        assert_eq!(nav_err["type"], "success", "{nav_err}");
+        evs.extend(drain_bidi_events(&mut ws, 100).await);
+        assert!(
+            evs.iter().any(|e| {
+                e["method"] == "log.entryAdded"
+                    && e["params"]["level"] == "error"
+                    && e["params"]["text"] == "Error: error in preload script"
+            }),
+            "missing preload error log entry in {evs:?}"
+        );
+        let _ = send_cmd(
+            &mut ws,
+            13,
+            "script.removePreloadScript",
+            json!({ "script": err_sc_id }),
+        )
+        .await;
+
+        // 2. Channel serialization + ownership + multiple channels on `browsingContext.create`.
+        let ch_sc = send_cmd(
+            &mut ws,
+            20,
+            "script.addPreloadScript",
+            json!({
+                "functionDeclaration": "(c1, c2) => { c1({'foo': 'bar', 'baz': {'1': 2}}, 'ignored'); c2({'k': 1}); }",
+                "arguments": [
+                    { "type": "channel", "value": { "channel": "ch1", "ownership": "root" } },
+                    { "type": "channel", "value": { "channel": "ch2", "serializationOptions": { "maxObjectDepth": 0 } } }
+                ]
+            }),
+        )
+        .await;
+        let ch_sc_id = ch_sc["result"]["script"].as_str().unwrap().to_string();
+        let (created, mut ch_evs) = send_cmd_and_collect_events(
+            &mut ws,
+            21,
+            "browsingContext.create",
+            json!({ "type": "tab" }),
+        )
+        .await;
+        assert_eq!(created["type"], "success", "{created}");
+        let new_ctx = created["result"]["context"].as_str().unwrap().to_string();
+        ch_evs.extend(drain_bidi_events(&mut ws, 250).await);
+        let ch_msgs: Vec<&Value> = ch_evs
+            .iter()
+            .filter(|e| {
+                e["method"] == "script.message" && e["params"]["source"]["context"] == new_ctx
+            })
+            .collect();
+        assert_eq!(
+            ch_msgs.len(),
+            2,
+            "expected 2 channel messages, got {ch_evs:?}"
+        );
+        assert_eq!(ch_msgs[0]["params"]["channel"], "ch1");
+        assert!(ch_msgs[0]["params"]["data"]["handle"].is_string());
+        assert_eq!(
+            ch_msgs[0]["params"]["data"]["value"],
+            json!([
+                ["foo", { "type": "string", "value": "bar" }],
+                ["baz", { "type": "object", "value": [["1", { "type": "number", "value": 2 }]] }]
+            ])
+        );
+        assert_eq!(ch_msgs[1]["params"]["channel"], "ch2");
+        assert_eq!(ch_msgs[1]["params"]["data"], json!({ "type": "object" }));
+        let _ = send_cmd(
+            &mut ws,
+            22,
+            "script.removePreloadScript",
+            json!({ "script": ch_sc_id }),
+        )
+        .await;
+
+        // 3. Two ordered channel preloads on `window.open`.
+        let nav_op = send_cmd(
+            &mut ws,
+            30,
+            "browsingContext.navigate",
+            json!({ "context": new_ctx, "url": opener_url, "wait": "complete" }),
+        )
+        .await;
+        assert_eq!(nav_op["type"], "success", "{nav_op}");
+        let s1 = send_cmd(
+            &mut ws,
+            31,
+            "script.addPreloadScript",
+            json!({
+                "functionDeclaration": "(ch) => ch({'script': 1})",
+                "arguments": [{ "type": "channel", "value": { "channel": "pop_ch" } }]
+            }),
+        )
+        .await;
+        let s1_id = s1["result"]["script"].as_str().unwrap().to_string();
+        let s2 = send_cmd(
+            &mut ws,
+            32,
+            "script.addPreloadScript",
+            json!({
+                "functionDeclaration": "(ch) => ch({'script': 2})",
+                "arguments": [{ "type": "channel", "value": { "channel": "pop_ch" } }]
+            }),
+        )
+        .await;
+        let s2_id = s2["result"]["script"].as_str().unwrap().to_string();
+        let (clk, mut pop_evs) = send_cmd_and_collect_events(
+            &mut ws,
+            33,
+            "script.evaluate",
+            json!({
+                "expression": "document.getElementById('open').click()",
+                "target": { "context": new_ctx },
+                "awaitPromise": true
+            }),
+        )
+        .await;
+        assert_eq!(clk["type"], "success", "{clk}");
+        pop_evs.extend(drain_bidi_events(&mut ws, 400).await);
+        let pop_ctx = pop_evs
+            .iter()
+            .find(|e| e["method"] == "browsingContext.contextCreated")
+            .and_then(|e| e["params"]["context"].as_str())
+            .unwrap_or_else(|| panic!("missing popup contextCreated in {pop_evs:?}"))
+            .to_string();
+        let pop_msgs: Vec<&Value> = pop_evs
+            .iter()
+            .filter(|e| {
+                e["method"] == "script.message"
+                    && e["params"]["channel"] == "pop_ch"
+                    && e["params"]["source"]["context"] == pop_ctx
+            })
+            .collect();
+        assert!(
+            pop_msgs.len() >= 2,
+            "expected >=2 popup messages, got {pop_evs:?}"
+        );
+        assert_eq!(
+            pop_msgs[0]["params"]["data"],
+            json!({ "type": "object", "value": [["script", { "type": "number", "value": 1 }]] })
+        );
+        assert_eq!(
+            pop_msgs[1]["params"]["data"],
+            json!({ "type": "object", "value": [["script", { "type": "number", "value": 2 }]] })
+        );
+        let _ = send_cmd(
+            &mut ws,
+            34,
+            "script.removePreloadScript",
+            json!({ "script": s1_id }),
+        )
+        .await;
+        let _ = send_cmd(
+            &mut ws,
+            35,
+            "script.removePreloadScript",
+            json!({ "script": s2_id }),
+        )
+        .await;
+
+        // 4. Preload propagation in static iframes, dynamic iframes, and sync popup proxy.
+        let prop_sc = send_cmd(
+            &mut ws,
+            40,
+            "script.addPreloadScript",
+            json!({ "functionDeclaration": "() => { window.foo = 'bar'; }" }),
+        )
+        .await;
+        let prop_sc_id = prop_sc["result"]["script"].as_str().unwrap().to_string();
+        let nav_par = send_cmd(
+            &mut ws,
+            41,
+            "browsingContext.navigate",
+            json!({ "context": ctx, "url": parent_url, "wait": "complete" }),
+        )
+        .await;
+        assert_eq!(nav_par["type"], "success", "{nav_par}");
+        let tree = send_cmd(
+            &mut ws,
+            42,
+            "browsingContext.getTree",
+            json!({ "root": ctx }),
+        )
+        .await;
+        let frame_ctx = tree["result"]["contexts"][0]["children"][0]["context"]
+            .as_str()
+            .expect("missing child iframe")
+            .to_string();
+        let child_foo = send_cmd(
+            &mut ws,
+            43,
+            "script.evaluate",
+            json!({ "expression": "window.foo", "target": { "context": frame_ctx }, "awaitPromise": false }),
+        )
+        .await;
+        assert_eq!(
+            child_foo["result"]["result"],
+            json!({ "type": "string", "value": "bar" }),
+            "{child_foo}"
+        );
+
+        let dyn_chk = send_cmd(
+            &mut ws,
+            44,
+            "script.evaluate",
+            json!({
+                "expression": "(() => { const f1 = document.createElement('iframe'); document.body.appendChild(f1); const f2 = document.createElement('iframe'); f2.src = 'about:blank'; document.body.appendChild(f2); const p1 = window.open(); const p2 = window.open('about:blank'); return [f1.contentWindow.foo, f2.contentWindow.foo, p1.foo, p2.foo]; })()",
+                "target": { "context": ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+        assert_eq!(
+            dyn_chk["result"]["result"]["value"],
+            json!([
+                { "type": "string", "value": "bar" },
+                { "type": "string", "value": "bar" },
+                { "type": "string", "value": "bar" },
+                { "type": "string", "value": "bar" }
+            ]),
+            "{dyn_chk}"
+        );
+
+        let _ = send_cmd(
+            &mut ws,
+            45,
+            "script.removePreloadScript",
+            json!({ "script": prop_sc_id }),
+        )
+        .await;
+        let _ = ws.close(None).await;
         server.abort();
     }
 }

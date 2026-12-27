@@ -433,6 +433,17 @@ try {
     wp.blur = function blur() {};
     wp.postMessage = function postMessage() {};
     try { _FnCall.call(_WMapSet, _popMap, wp, cid); } catch (e) {}
+    var preloads = __wd.__bidiPreloads;
+    if (preloads && preloads.length && (!resolved || resolved === 'about:blank')) {
+      for (var pi = 0; pi < preloads.length; pi++) {
+        var pe = preloads[pi];
+        if (!pe || pe.ctxScoped || pe.sb || pe.hasArgs) continue;
+        try {
+          var pfn = (new _Function('window', 'self', 'globalThis', 'return (\n' + pe.decl + '\n);'))(wp, wp, wp);
+          if (typeof pfn === 'function') _FnCall.call(pfn, wp);
+        } catch (e) {}
+      }
+    }
     return wp;
   }
   globalThis.open = function open(url, target, features) {
@@ -571,4 +582,180 @@ try {
     }
   }
 } catch (e) {}
+// ---- BiDi preload script propagation for child iframes & live tabs ----
+(function() {
+  function __upsertPreload(entry) {
+    if (!entry || !entry.id) return;
+    var list = __wd.__bidiPreloads || (__wd.__bidiPreloads = []);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === entry.id) {
+        list[i] = entry;
+        return;
+      }
+    }
+    list[list.length] = entry;
+    for (var si = list.length - 1; si > 0; si--) {
+      if ((list[si - 1].seq || 0) > (list[si].seq || 0)) {
+        var tmp = list[si - 1];
+        list[si - 1] = list[si];
+        list[si] = tmp;
+      } else {
+        break;
+      }
+    }
+  }
+  function __removePreload(id) {
+    var list = __wd.__bidiPreloads;
+    if (!list || !list.length) return;
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (list[i] && list[i].id === id) {
+        list.splice(i, 1);
+      }
+    }
+  }
+  __wd.__bidiRegisterPreload = __upsertPreload;
+  __wd.__bidiRemovePreload = __removePreload;
+  if (typeof globalThis.addEventListener === 'function' && typeof _BIDI_PRELOAD_REG_EV === 'string') {
+    try {
+      globalThis.addEventListener(_BIDI_PRELOAD_REG_EV, function(ev) {
+        if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+        if (ev && ev.detail && typeof ev.detail === 'object') __upsertPreload(ev.detail);
+      });
+    } catch (e) {}
+    try {
+      var _rSym = Symbol.for(_BIDI_PRELOAD_REG_EV);
+      var _rQ = globalThis[_rSym];
+      if (_rQ && _rQ.length) {
+        delete globalThis[_rSym];
+        for (var _ri = 0; _ri < _rQ.length; _ri++) {
+          if (_rQ[_ri] && typeof _rQ[_ri] === 'object') __upsertPreload(_rQ[_ri]);
+        }
+      }
+    } catch (e) {}
+  }
+  if (typeof globalThis.addEventListener === 'function' && typeof _BIDI_PRELOAD_ERR_EV === 'string') {
+    try {
+      globalThis.addEventListener(_BIDI_PRELOAD_ERR_EV, function(ev) {
+        if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+        if (ev && typeof __wd.__bidiReportJsError === 'function') {
+          try { __wd.__bidiReportJsError(ev.detail); } catch (e) {}
+        }
+      });
+    } catch (e) {}
+    try {
+      var _eSym = Symbol.for(_BIDI_PRELOAD_ERR_EV);
+      var _eQ = globalThis[_eSym];
+      if (_eQ && _eQ.length) {
+        delete globalThis[_eSym];
+        for (var _ei = 0; _ei < _eQ.length; _ei++) {
+          if (typeof __wd.__bidiReportJsError === 'function') {
+            try { __wd.__bidiReportJsError(_eQ[_ei]); } catch (e) {}
+          }
+        }
+      }
+    } catch (e) {}
+  }
+  var _callInFrame = (__c && typeof __c.callInFrame === 'function') ? __c.callInFrame : null;
+  var _getCW = (typeof HTMLIFrameElement === 'function' && HTMLIFrameElement.prototype)
+    ? _gget(HTMLIFrameElement, 'contentWindow') : null;
+  var _frameInited = new _WSet();
+  function __bidiRunPreloadsOnFrame(el, rawWin) {
+    var list = __wd.__bidiPreloads;
+    if (!list || !list.length) return;
+    var targetWin = rawWin;
+    if (!targetWin && el) {
+      try { targetWin = _getCW ? _FnCall.call(_getCW, el) : el.contentWindow; } catch (e) { targetWin = null; }
+    }
+    if (!targetWin) return;
+    var childKey = null;
+    var usePriv = false;
+    if (_callInFrame) {
+      try {
+        var pk = _callInFrame(targetWin, 'function(){return Object;}', undefined, []);
+        if (pk && (typeof pk === 'function' || typeof pk === 'object')) {
+          childKey = pk;
+          usePriv = true;
+        }
+      } catch (e) {}
+    }
+    var childFnCtor = null;
+    if (!usePriv) {
+      try {
+        var uk = targetWin.Object;
+        var uf = targetWin.Function;
+        if (uk && (typeof uk === 'function' || typeof uk === 'object') && typeof uf === 'function') {
+          childKey = uk;
+          childFnCtor = uf;
+        }
+      } catch (e) { return; }
+    }
+    if (!childKey) return;
+    if (_FnCall.call(_WSetHas, _frameInited, childKey)) return;
+    _FnCall.call(_WSetAdd, _frameInited, childKey);
+    for (var i = 0; i < list.length; i++) {
+      var entry = list[i];
+      if (!entry || entry.sb) continue;
+      var argsArr = entry.args || [];
+      if (usePriv) {
+        var runner = 'function(__a){try{var __f=(\n' + entry.decl + '\n);if(typeof __f==="function")__f.apply(globalThis,__a);return null;}catch(__e){return {__err:__e};}}';
+        try {
+          var r = _callInFrame(targetWin, runner, undefined, [argsArr]);
+          if (r && typeof r === 'object' && '__err' in r && typeof __wd.__bidiReportJsError === 'function') {
+            __wd.__bidiReportJsError(r.__err);
+          }
+        } catch (e) {}
+      } else {
+        try {
+          var body = 'try{var __f=(\n' + entry.decl + '\n);if(typeof __f==="function")__f.apply(globalThis,__a);return null;}catch(__e){return {__err:__e};}';
+          var cf = new childFnCtor('__a', body);
+          var r2 = cf(argsArr);
+          if (r2 && typeof r2 === 'object' && '__err' in r2 && typeof __wd.__bidiReportJsError === 'function') {
+            __wd.__bidiReportJsError(r2.__err);
+          }
+        } catch (e) {}
+      }
+    }
+  }
+  __wd.__bidiRunPreloadsOnFrame = __bidiRunPreloadsOnFrame;
+  __wd.__bidiMarkExistingFramesInited = function() {
+    if (!_callInFrame || !__c || typeof __c.listFrames !== 'function' || typeof __c.findIframeById !== 'function') return;
+    var fs = null;
+    try { fs = __c.listFrames(); } catch (e) { fs = null; }
+    if (!fs || !fs.length) return;
+    for (var fi = 0; fi < fs.length; fi++) {
+      var fid = fs[fi] && fs[fi].frameId;
+      if (!fid) continue;
+      try {
+        var fe = __c.findIframeById(fid);
+        var h = fe && __c.iframeHandles ? __c.iframeHandles(fe, false) : null;
+        if (h && h.win) {
+          var ck = _callInFrame(h.win, 'function(){return Object;}', undefined, []);
+          if (ck && (typeof ck === 'function' || typeof ck === 'object')) _FnCall.call(_WSetAdd, _frameInited, ck);
+        }
+      } catch (e) {}
+    }
+  };
+  try {
+    if (typeof globalThis.__iframeBlankLoad === 'function') {
+      var _origBlankLoad = globalThis.__iframeBlankLoad;
+      _ODef(globalThis, '__iframeBlankLoad', {
+        value: function __iframeBlankLoad(el) {
+          try { __bidiRunPreloadsOnFrame(el, null); } catch (e) {}
+          return _FnCall.call(_FnApply, _origBlankLoad, this, arguments);
+        },
+        writable: true, enumerable: false, configurable: true
+      });
+    }
+    if (typeof globalThis._runSrcdocScripts === 'function') {
+      var _origRunSrcdoc = globalThis._runSrcdocScripts;
+      _ODef(globalThis, '_runSrcdocScripts', {
+        value: function _runSrcdocScripts(el, seq) {
+          try { __bidiRunPreloadsOnFrame(el, null); } catch (e) {}
+          return _FnCall.call(_FnApply, _origRunSrcdoc, this, arguments);
+        },
+        writable: true, enumerable: false, configurable: true
+      });
+    }
+  } catch (e) {}
+})();
 "#;

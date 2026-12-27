@@ -11,10 +11,30 @@
 #[path = "remote_value_js.rs"]
 mod remote_value_js;
 
+use std::sync::LazyLock;
+
 use serde_json::{Map, Value};
 
 use super::envelope::BidiError;
 pub(crate) use remote_value_js::{BIDI_SERIALIZE_HELPER_JS, bidi_bootstrap_script};
+
+/// Per-process secret CustomEvent name allowing unprivileged document-start
+/// BiDi preload scripts to register metadata for child iframes and popups
+/// without touching `globalThis.__diting_cdp` or exposing any global symbol.
+pub(crate) fn bidi_preload_reg_event_name() -> &'static str {
+    static TOKEN: LazyLock<String> =
+        LazyLock::new(|| format!("__diting_bidi_reg_{}", uuid::Uuid::new_v4().simple()));
+    TOKEN.as_str()
+}
+
+/// Per-process secret CustomEvent / Symbol.for name allowing unprivileged
+/// preload scripts to report uncaught errors as `log.JavascriptLogEntry`
+/// events even if they execute before bootstrap.
+pub(crate) fn bidi_preload_err_event_name() -> &'static str {
+    static TOKEN: LazyLock<String> =
+        LazyLock::new(|| format!("__diting_bidi_err_{}", uuid::Uuid::new_v4().simple()));
+    TOKEN.as_str()
+}
 
 /// Sentinel console prefix emitted by BiDi channel functions and intercepted
 /// by `bidi::push` / `bidi::script` to emit `script.message` events.
@@ -231,20 +251,35 @@ pub(crate) fn channel_value_to_js_fn_bucket(
     let own_lit = js_string_literal(ownership);
     let bucket_lit = js_string_literal(handle_bucket);
     let prefix_lit = js_string_literal(BIDI_CHANNEL_PREFIX);
+    let sb_lit = js_string_literal(handle_bucket.strip_prefix("sb:").unwrap_or(""));
     format!(
         "(function(){{\
-            {BIDI_SERIALIZE_HELPER_JS}\
-            var __ser = (__bidiWd && typeof __bidiWd.__bidiSer === 'function') ? __bidiWd.__bidiSer : __bidiSerialize;\
-            var __toJ = (__bidiWd && typeof __bidiWd.__bidiToJson === 'function') ? __bidiWd.__bidiToJson : JSON.stringify;\
-            var __emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventEmitter === 'function')\
-                ? globalThis.__diting_cdp.mintEventEmitter()\
-                : (globalThis.__diting_cdp && globalThis.__diting_cdp.wdReg && globalThis.__diting_cdp.wdReg.__bidiEmit)\
-                    ? globalThis.__diting_cdp.wdReg.__bidiEmit\
+            var __c = globalThis.__diting_cdp;\
+            var __wd = (__c && __c.wdReg) || (__c && (__c.wdReg = {{ next: 1, map: Object.create(null), rev: new WeakMap() }}));\
+            var __emit = (__c && typeof __c.mintEventEmitter === 'function')\
+                ? __c.mintEventEmitter()\
+                : (__wd && __wd.__bidiEmit)\
+                    ? __wd.__bidiEmit\
                     : function(m){{ if (typeof console === 'object' && console && typeof console.debug === 'function') console.debug(m); }};\
             var __opts = {{ maxDepth: {max_depth_js}, maxDomDepth: {max_dom_js}, includeShadowTree: {shadow_lit}, ownership: {own_lit}, handleBucket: {bucket_lit} }};\
+            var __ch = {ch_lit};\
+            var __sb = {sb_lit};\
+            var __pfx = {prefix_lit};\
             return function(arg){{\
-                var rv = __ser(arg, __opts);\
-                __emit({prefix_lit} + __toJ({{ channel: {ch_lit}, value: rv }}));\
+                if (__wd && !__wd.__bidiBooted) {{\
+                    var q = __wd.__bidiPreBootChQ || (__wd.__bidiPreBootChQ = []);\
+                    q[q.length] = {{ seq: __wd.__bidiCurPreloadSeq || 0, ord: q.length, ch: __ch, sb: __sb, arg: arg, opts: __opts, emit: __emit }};\
+                    return;\
+                }}\
+                var ser = (__wd && typeof __wd.__bidiSer === 'function') ? __wd.__bidiSer : null;\
+                var toJ = (__wd && typeof __wd.__bidiToJson === 'function') ? __wd.__bidiToJson : JSON.stringify;\
+                var B = __wd && __wd.__bidiBuiltins;\
+                var rv = ser ? ser(arg, __opts) : (arg === undefined ? {{ type: 'undefined' }} : arg === null ? {{ type: 'null' }} : {{ type: 'object', value: [] }});\
+                var obj = B ? B.ObjectCreate(null) : {{}};\
+                obj.channel = __ch;\
+                obj.value = rv;\
+                if (__sb) obj.sandbox = __sb;\
+                __emit(__pfx + toJ(obj));\
             }};\
         }})()"
     )

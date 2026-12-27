@@ -167,6 +167,59 @@ pub(super) fn get_or_create_objects_table<'s>(
     Some(table)
 }
 
+/// Compile and execute `expression` directly as a top-level V8 `Script`
+/// (bypassing page `window.eval` overrides, creating real global lexical
+/// `let`/`const`/`class` bindings and non-configurable `var` bindings, and
+/// preserving `<eval-script>` line/column coordinates).
+fn eval_top_level_script_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    expression: &str,
+) -> NativeExecOutcome {
+    {
+        v8::tc_scope!(let tc, scope);
+        let global = tc.get_current_context().global(tc);
+        if let Some(f) = get_obj_prop(tc, global, "_namedBoot")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let _ = f.call(tc, global.into(), &[]);
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    let name =
+        v8::String::new(scope, super::remote_object::EVAL_SCRIPT_ORIGIN).expect("origin name fits");
+    let origin = v8::ScriptOrigin::new(
+        scope,
+        name.into(),
+        0,
+        0,
+        false,
+        -1,
+        None,
+        false,
+        false,
+        false,
+        None,
+    );
+    v8::tc_scope!(let tc, scope);
+    let Some(src) = v8::String::new(tc, expression) else {
+        let u: Local<v8::Value> = v8::undefined(tc).into();
+        return NativeExecOutcome::Ok(v8::Global::new(tc, u));
+    };
+    let res = v8::Script::compile(tc, src, Some(&origin)).and_then(|s| s.run(tc));
+    match res {
+        Some(val) => NativeExecOutcome::Ok(v8::Global::new(tc, val)),
+        None => {
+            if tc.has_terminated() {
+                return NativeExecOutcome::Terminated;
+            }
+            let exc = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+            NativeExecOutcome::Thrown(v8::Global::new(tc, exc))
+        }
+    }
+}
+
 fn format_watchdog_duration(d: std::time::Duration) -> String {
     if d < std::time::Duration::from_secs(1) {
         format!("{}ms", d.as_millis())
@@ -331,8 +384,12 @@ impl JsRuntime {
         let eval_wd = self.arm_watchdog(wd_budget);
         let exec_res: Result<NativeExecOutcome, String> =
             self.runtime.with_active_scope(|scope| {
-                let run = || match frame_nid {
-                    None => Ok(eval_script_native(scope, expression, input)),
+                let run_in_target = |scope: &mut v8::PinScope<'_, '_>| match frame_nid {
+                    None => Ok(if input == EvalInput::Script {
+                        eval_top_level_script_native(scope, expression)
+                    } else {
+                        eval_script_native(scope, expression, input)
+                    }),
                     Some(nid) => {
                         let Some(nid_i) = i32::try_from(nid).ok() else {
                             return Err(format!(
@@ -340,7 +397,11 @@ impl JsRuntime {
                             ));
                         };
                         diting_webidl::with_iframe_child_context(scope, nid_i, |cscope| {
-                            eval_script_native(cscope, expression, input)
+                            if input == EvalInput::Script {
+                                eval_top_level_script_native(cscope, expression)
+                            } else {
+                                eval_script_native(cscope, expression, input)
+                            }
                         })
                         .ok_or_else(|| {
                             format!(
@@ -349,10 +410,21 @@ impl JsRuntime {
                         })
                     }
                 };
-                if privileged {
-                    diting_runtime::vm::with_cdp_bridge_privileged(run)
+                let run_with_priv = |scope: &mut v8::PinScope<'_, '_>| {
+                    if privileged {
+                        diting_runtime::vm::with_cdp_bridge_privileged(|| run_in_target(scope))
+                    } else {
+                        diting_runtime::vm::without_cdp_bridge_privileged(|| run_in_target(scope))
+                    }
+                };
+                if input == EvalInput::Script {
+                    // Match Chromium V8RuntimeAgentImpl::evaluate: CDP/BiDi
+                    // top-level script evaluations bypass the host page's
+                    // `'unsafe-eval'` CSP gate, while `EvalInput::Forgiving`
+                    // (`SessionCommand::Eval`) keeps full CSP enforcement.
+                    diting_runtime::vm::with_internal_codegen_allowed(scope, run_with_priv)
                 } else {
-                    diting_runtime::vm::without_cdp_bridge_privileged(run)
+                    run_with_priv(scope)
                 }
             });
         let eval_fired = self.disarm_watchdog(eval_wd);
@@ -693,6 +765,25 @@ impl JsRuntime {
         .await
     }
 
+    /// Ref-counted toggle for V8 `set_allow_generation_from_strings` on the
+    /// active context so async WebDriver BiDi `script.evaluate` /
+    /// `script.callFunction` (`awaitPromise: true`) allow `eval()`/`new Function()`
+    /// across timer/microtask resumptions and immediately restore CSP afterward.
+    fn adjust_bidi_codegen_bypass(&mut self, delta: i32) {
+        self.runtime.with_scope(|scope| {
+            let ctx = scope.get_current_context();
+            let global = ctx.global(scope);
+            let cur = diting_webidl::global_priv_get(scope, global, b"diting#g:bidiCodegenDepth")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0)
+                .max(0);
+            let next = cur.saturating_add(delta).max(0);
+            let nv: Local<v8::Value> = v8::Integer::new(scope, next).into();
+            diting_webidl::global_priv_set(scope, global, b"diting#g:bidiCodegenDepth", nv);
+            ctx.set_allow_generation_from_strings(next > 0);
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn call_function_on_remote_outcome_inner(
         &mut self,
@@ -705,6 +796,22 @@ impl JsRuntime {
         privileged: bool,
         explicit_timeout_ms: Option<u64>,
     ) -> Result<EvalOutcome, String> {
+        if privileged && frame_nid.is_none() {
+            if function_declaration == "__DITING_BIDI_CODEGEN_ENTER__" {
+                self.adjust_bidi_codegen_bypass(1);
+                return Ok(EvalOutcome {
+                    info: Self::undefined_info(),
+                    exception: None,
+                });
+            }
+            if function_declaration == "__DITING_BIDI_CODEGEN_EXIT__" {
+                self.adjust_bidi_codegen_bypass(-1);
+                return Ok(EvalOutcome {
+                    info: Self::undefined_info(),
+                    exception: None,
+                });
+            }
+        }
         let resolved_this = self.resolve_this(object_id);
         let arg_globals = self.build_args_native(arguments)?;
 

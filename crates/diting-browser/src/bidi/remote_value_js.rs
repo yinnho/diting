@@ -100,8 +100,11 @@ var _MathMax = Math.max;
 var _ParseInt = parseInt;
 var _FnCall = Function.prototype.call;
 var _FnApply = Function.prototype.apply;
+var _Function = Function;
 var _ReflectConstruct = Reflect.construct;
 var _EvalFn = globalThis.eval;
+var _ReportError = typeof globalThis.reportError === 'function' ? globalThis.reportError : null;
+var _OrigSetTimeout = typeof globalThis.setTimeout === 'function' ? globalThis.setTimeout : null;
 var _PerfNow = (typeof performance === 'object' && performance && typeof performance.now === 'function')
   ? performance.now.bind(performance)
   : function(){ return _Date.now(); };
@@ -215,6 +218,8 @@ __B.dfQsa = globalThis.DocumentFragment && globalThis.DocumentFragment.prototype
 __B.docQsa = globalThis.Document && globalThis.Document.prototype && globalThis.Document.prototype.querySelectorAll;
 __B.docEval = globalThis.Document && globalThis.Document.prototype && globalThis.Document.prototype.evaluate;
 __B.evalFn = _EvalFn;
+__B.Function = _Function;
+__B.reportError = _ReportError;
 __B.proxies = _proxies;
 __wd.__bidiBuiltins = __B;
 
@@ -1194,15 +1199,78 @@ function __installConsoleOn(win, frameId) {
   };
 }
 __wd.__bidiInstallConsole = __installConsoleOn;
+function _emitJsError(errObj) {
+  var msg = _fmtConsoleArg(errObj);
+  var st = (errObj && typeof errObj.stack === 'string') ? _parseStack(errObj.stack, 0) : [];
+  var je = _OCreate(null);
+  je.type = 'javascript';
+  je.level = 'error';
+  je.text = msg;
+  var jst = _OCreate(null);
+  jst.callFrames = st;
+  je.stackTrace = jst;
+  _emitBidiLog(je);
+}
+__wd.__bidiReportJsError = _emitJsError;
 __installConsoleOn(globalThis);
+if (__wd.__bidiPreBootErrQ && __wd.__bidiPreBootErrQ.length) {
+  var __peq = __wd.__bidiPreBootErrQ;
+  __wd.__bidiPreBootErrQ = null;
+  for (var __pei = 0; __pei < __peq.length; __pei++) {
+    try { _emitJsError(__peq[__pei]); } catch (e) {}
+  }
+}
+if (__wd.__bidiPreBootChQ && __wd.__bidiPreBootChQ.length) {
+  var __pq = __wd.__bidiPreBootChQ;
+  __wd.__bidiPreBootChQ = null;
+  for (var __si = 1; __si < __pq.length; __si++) {
+    var __cur = __pq[__si];
+    var __sj = __si - 1;
+    while (__sj >= 0 && ((__pq[__sj].seq || 0) > (__cur.seq || 0)
+      || ((__pq[__sj].seq || 0) === (__cur.seq || 0) && (__pq[__sj].ord || 0) > (__cur.ord || 0)))) {
+      __pq[__sj + 1] = __pq[__sj];
+      __sj--;
+    }
+    __pq[__sj + 1] = __cur;
+  }
+  var __msgs = [];
+  for (var __qi = 0; __qi < __pq.length; __qi++) {
+    var __it = __pq[__qi];
+    try {
+      var __qrv = __ser(__it.arg, __it.opts);
+      var __qobj = _OCreate(null);
+      __qobj.channel = __it.ch;
+      __qobj.value = __qrv;
+      if (__it.sb) __qobj.sandbox = __it.sb;
+      __msgs[__msgs.length] = { emit: __it.emit, msg: '\x00__diting_bidi_ch__:' + __toJson(__qobj) };
+    } catch (e) {}
+  }
+  var __href = '';
+  try { __href = globalThis.location ? ('' + globalThis.location.href) : ''; } catch (e) {}
+  if (__href === 'about:blank' && _OrigSetTimeout) {
+    _OrigSetTimeout(function() {
+      for (var __mi = 0; __mi < __msgs.length; __mi++) {
+        try { __msgs[__mi].emit(__msgs[__mi].msg); } catch (e) {}
+      }
+    }, 20);
+  } else {
+    for (var __mi = 0; __mi < __msgs.length; __mi++) {
+      try { __msgs[__mi].emit(__msgs[__mi].msg); } catch (e) {}
+    }
+  }
+}
 "#;
 
 /// Assemble the full privileged document-start bootstrap script by appending
 /// `dom_hooks_js::BIDI_DOM_HOOKS_BODY_JS` inside the pristine bootstrap IIFE.
 pub(crate) fn bidi_bootstrap_script() -> String {
+    let reg_ev = super::js_string_literal(super::bidi_preload_reg_event_name());
+    let err_ev = super::js_string_literal(super::bidi_preload_err_event_name());
     format!(
-        "{}\n{}\n}})();",
+        "{}\nvar _BIDI_PRELOAD_REG_EV = {};\nvar _BIDI_PRELOAD_ERR_EV = {};\n{}\n}})();",
         BIDI_BOOTSTRAP_JS_HEAD,
+        reg_ev,
+        err_ev,
         super::super::dom_hooks_js::BIDI_DOM_HOOKS_BODY_JS
     )
 }

@@ -384,10 +384,7 @@ async fn control_a_selects_and_reaches_the_page() {
     assert_eq!(client.eval("window.downs", &session).await, 1);
     assert_eq!(
         client
-            .eval(
-                "const inp = document.getElementById('inp'); inp.selectionStart + '/' + inp.selectionEnd",
-                &session
-            )
+            .eval("inp.selectionStart + '/' + inp.selectionEnd", &session)
             .await,
         "0/5"
     );
