@@ -60,6 +60,102 @@ pub(crate) fn lpa_clamp(v: Option<diting_css::Length>, extra_px: f32) -> LengthP
     }
 }
 
+/// True when `width` / `min-width` / `max-width` `calc()` and content-box `%`
+/// expressions on `style` can be evaluated natively inside Taffy via
+/// `Dimension::calc` / `LengthPercentageAuto::calc`, eliminating the post-solve
+/// `repair_calc_widths` re-solve pass.
+pub(crate) fn can_native_calc_width(style: &ComputedStyle) -> bool {
+    style.width_expr.is_none()
+        && style.min_width_expr.is_none()
+        && style.max_width_expr.is_none()
+        && !matches!(
+            style.position,
+            Some(PositionMode::Absolute | PositionMode::Fixed)
+        )
+        && style.float_side.is_none()
+        && !matches!(
+            style.display,
+            Some(
+                CssDisplay::Table
+                    | CssDisplay::TableRow
+                    | CssDisplay::TableCell
+                    | CssDisplay::TableCaption
+            )
+        )
+}
+
+/// True when every `calc()` / content-box `%` width slot on `style` was
+/// already encoded natively as a Taffy `calc()` handle on `ts`.
+pub(crate) fn is_native_calc_width_done(style: &ComputedStyle, ts: &Style) -> bool {
+    if !can_native_calc_width(style) {
+        return false;
+    }
+    let infl = if matches!(style.box_sizing, Some(diting_css::BoxSizing::BorderBox)) {
+        0.0
+    } else {
+        side_px(style.padding.left)
+            + side_px(style.padding.right)
+            + if style.border_style.is_some() {
+                side_px(style.border_width.left) + side_px(style.border_width.right)
+            } else {
+                0.0
+            }
+    };
+    let width_ok = match style.width {
+        Some(diting_css::Length::Calc { .. }) => matches!(
+            ts.size.width.expand(),
+            diting_taffy::style::ExpandedDimension::Calc(_)
+        ),
+        Some(diting_css::Length::Percent(_)) if infl > 0.0 => matches!(
+            ts.size.width.expand(),
+            diting_taffy::style::ExpandedDimension::Calc(_)
+        ),
+        _ => true,
+    };
+    let min_ok = match style.min_width {
+        Some(diting_css::Length::Calc { .. }) => matches!(
+            ts.min_size.width.expand(),
+            diting_taffy::style::ExpandedLengthPercentageAuto::Calc(_)
+        ),
+        Some(diting_css::Length::Percent(_)) if infl > 0.0 => matches!(
+            ts.min_size.width.expand(),
+            diting_taffy::style::ExpandedLengthPercentageAuto::Calc(_)
+        ),
+        _ => true,
+    };
+    let max_ok = match style.max_width {
+        Some(diting_css::Length::Calc { .. }) => matches!(
+            ts.max_size.width.expand(),
+            diting_taffy::style::ExpandedLengthPercentageAuto::Calc(_)
+        ),
+        Some(diting_css::Length::Percent(_)) if infl > 0.0 => matches!(
+            ts.max_size.width.expand(),
+            diting_taffy::style::ExpandedLengthPercentageAuto::Calc(_)
+        ),
+        _ => true,
+    };
+    width_ok && min_ok && max_ok
+}
+
+fn lpa_clamp_width(
+    v: Option<diting_css::Length>,
+    extra_px: f32,
+    native_calc: bool,
+) -> LengthPercentageAuto {
+    if native_calc {
+        match v {
+            Some(diting_css::Length::Calc { percent, px }) => {
+                return LengthPercentageAuto::calc(pack_clamped_calc(percent, px, extra_px));
+            }
+            Some(diting_css::Length::Percent(p)) if extra_px > 0.0 => {
+                return LengthPercentageAuto::calc(pack_clamped_calc(p, 0.0, extra_px));
+            }
+            _ => {}
+        }
+    }
+    lpa_clamp(v, extra_px)
+}
+
 pub(crate) fn lpa_auto(v: Option<diting_css::Length>) -> LengthPercentageAuto {
     lpa_clamp(v, 0.0)
 }
@@ -276,17 +372,25 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
         )
     };
     let border_box = matches!(style.box_sizing, Some(diting_css::BoxSizing::BorderBox));
+    let native_calc_w = can_native_calc_width(style);
+    let extra_x_sz = if border_box {
+        0.0
+    } else {
+        pl_sz + pr_sz + bl + br
+    };
     s.size = Size {
         width: match style.width {
-            Some(diting_css::Length::Px(w)) => Dimension::length(if border_box {
-                w
-            } else {
-                w + pl_sz + pr_sz + bl + br
-            }),
+            Some(diting_css::Length::Px(w)) => Dimension::length(w + extra_x_sz),
+            Some(diting_css::Length::Percent(p)) if native_calc_w && extra_x_sz > 0.0 => {
+                Dimension::calc(pack_clamped_calc(p, 0.0, extra_x_sz))
+            }
             Some(diting_css::Length::Percent(p)) => Dimension::percent(p / 100.0),
-            // Mixed calc rides in as a percent-only placeholder; the px part
-            // is resolved against the real containing block in the post-
-            // layout calc repair pass (height keeps the placeholder).
+            Some(diting_css::Length::Calc { percent, px }) if native_calc_w => {
+                Dimension::calc(pack_clamped_calc(percent, px, extra_x_sz))
+            }
+            // Mixed calc that cannot ride natively (e.g. non-linear math expr
+            // or abspos/float/table) stays a percent placeholder and resolves
+            // in the post-layout calc repair pass.
             Some(diting_css::Length::Calc { percent, .. }) => Dimension::percent(percent / 100.0),
             // width/min/max: auto is the CSS initial value = unset. Sizing
             // keywords ride in as auto — resolve_sizing_keywords replaces
@@ -560,11 +664,11 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
         side_px(style.padding.top) + side_px(style.padding.bottom) + bt + bb
     };
     s.min_size = Size {
-        width: lpa_clamp(style.min_width, extra_x),
+        width: lpa_clamp_width(style.min_width, extra_x, native_calc_w),
         height: lpa_clamp(style.min_height, extra_y),
     };
     s.max_size = Size {
-        width: lpa_clamp(style.max_width, extra_x),
+        width: lpa_clamp_width(style.max_width, extra_x, native_calc_w),
         height: lpa_clamp(style.max_height, extra_y),
     };
     if let Some(ar) = style.aspect_ratio
@@ -652,7 +756,9 @@ pub(crate) fn measure_leaf_unfloated(
         | Some(TextLeaf::Replaced { .. })
         | Some(TextLeaf::Pseudo { .. })
         | Some(TextLeaf::EmptyInline { .. })
-        | None => diting_taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
+        | None => {
+            diting_taffy::compute_leaf_layout(inputs, style, resolve_track_expr, |_, _| Size::ZERO)
+        }
     }
 }
 
@@ -765,6 +871,7 @@ pub(crate) fn resolve_sizing_keywords(
 /// start of the next solve. The handle's low 3 bits are taffy's tag.
 enum TrackExpr {
     Add { percent: f32, px: f32 },
+    ClampedAdd { percent: f32, px: f32, infl: f32 },
     Tree { root: u8, nodes: [MathNode; 8] },
 }
 
@@ -806,6 +913,9 @@ pub(crate) fn resolve_track_expr(ptr: *const (), basis: f32) -> f32 {
         };
         match expr {
             TrackExpr::Add { percent, px } => basis * percent / 100.0 + px,
+            TrackExpr::ClampedAdd { percent, px, infl } => {
+                (basis * percent / 100.0 + px).max(0.0) + infl
+            }
             TrackExpr::Tree { root, nodes } => eval_math_node(nodes, *root, basis),
         }
     })
@@ -920,6 +1030,10 @@ pub(crate) fn grid_line(v: &Option<String>) -> GridPlacement<String> {
 /// the grid container's content box), `auto` sizes to content.
 pub(crate) fn pack_track_calc(percent: f32, px: f32) -> *const () {
     register_track_expr(TrackExpr::Add { percent, px })
+}
+
+fn pack_clamped_calc(percent: f32, px: f32, infl: f32) -> *const () {
+    register_track_expr(TrackExpr::ClampedAdd { percent, px, infl })
 }
 
 fn pack_track_math(root: u8, nodes: [MathNode; 8]) -> *const () {

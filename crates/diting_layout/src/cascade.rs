@@ -407,13 +407,14 @@ fn compute_styles_impl(
         diting_css::sample_css_transitions(transitions, css_time, &mut out);
     }
     let (memo_hits, memo_misses) = memo.as_ref().map_or((0, 0), |m| (m.hits, m.misses));
-    let record_layout_summary = within_root.is_none()
-        && transitions.is_empty()
+    let record_layout_summary = transitions.is_empty()
         && anim_custom.is_none()
         && memo.as_ref().is_some_and(|m| m.layout_count == out.len());
     if let Some(m) = memo {
         m.finish(tree, record_layout_summary);
-    } else if within_root.is_none() {
+    } else if let Some(root) = within_root {
+        style_memo::clear_last_layout_summary_within(tree, root);
+    } else {
         style_memo::clear_last_layout_summary(tree);
     }
     let matched_rule_sets_len = storage.matched_rule_sets_len();
@@ -737,6 +738,11 @@ mod within_incremental_tests {
             (400.0, 300.0),
             Some(2),
         );
+        // Incremental iframe layout identity must match compute_layout_identity bit-for-bit.
+        assert_eq!(
+            crate::last_cascade_layout_identity_within(&tree, iframe_root),
+            Some(crate::compute_layout_identity(&sub1))
+        );
         let sub1_uncached = compute_styles_timed_within(
             &tree,
             &iframe_rules,
@@ -752,5 +758,111 @@ mod within_incremental_tests {
             sub1.get(&card).and_then(|s| s.width),
             Some(diting_css::Length::Px(120.0))
         );
+    }
+
+    #[test]
+    fn style_share_and_iframe_patched_buckets_match_cold_cascade_across_special_nodes_and_pseudos()
+    {
+        let css = r#"
+            .list { display: flex; flex-direction: column; color: rgb(10, 20, 30); --accent: rgb(1, 2, 3); }
+            .item { padding: 4px; color: var(--accent); }
+            .item.badged::before { content: "*"; width: 8px; display: inline-block; }
+            .item a { text-decoration: none; }
+            svg.icon { width: 16px; height: 16px; }
+            path.fill { fill: currentColor; }
+            .item[data-hi] { opacity: 0.75; }
+        "#;
+        let (rules, kf) = diting_css::parse_stylesheet_timed(
+            css,
+            (800.0, 600.0),
+            diting_css::CssMediaType::Screen,
+        );
+        let html = r#"<html><body>
+            <div class="list">
+                <div class="item badged" id="i0"><a href="https://example.com">link</a><svg class="icon"><path class="fill"/></svg></div>
+                <div class="item badged" id="i1"><a>nohref</a><svg class="icon"><path class="fill" clip-path="url(#c)"/></svg></div>
+                <div class="item badged" id="i2" style="padding: 9px"><a href="https://example.com">link2</a><svg class="icon"><path class="fill"/></svg></div>
+                <div class="item" id="i3" hidden><span dir="auto">שלום</span></div>
+                <div class="item" id="i4"><a href="https://example.com">link4</a><svg class="icon"><path class="fill"/></svg></div>
+                <div class="item" id="i5"><a href="https://example.com">link5</a><svg class="icon"><path class="fill"/></svg></div>
+            </div>
+            <div class="list">
+                <div class="item badged" id="j0"><a href="https://example.com">link</a><svg class="icon"><path class="fill"/></svg></div>
+                <div class="item badged" id="j1"><a href="https://example.com">link</a><svg class="icon"><path class="fill"/></svg></div>
+            </div>
+        </body></html>"#;
+        let tree = diting_dom::tree_sink::parse_html(html);
+        let root = tree
+            .children(tree.document())
+            .into_iter()
+            .find(|&c| tree.with_node(c, |n| n.is_element()).unwrap_or(false))
+            .unwrap();
+
+        // Cold cascade with StyleShareCache + iframe patched buckets.
+        let s0 = compute_styles_timed_within_cached(
+            &tree,
+            &rules,
+            &kf,
+            None,
+            root,
+            &[],
+            (800.0, 600.0),
+            Some(99),
+        );
+        assert_eq!(
+            crate::last_cascade_layout_identity_within(&tree, root),
+            Some(crate::compute_layout_identity(&s0))
+        );
+        let s0_ref =
+            compute_styles_timed_within(&tree, &rules, &kf, None, root, &[], (800.0, 600.0));
+        assert_eq!(
+            s0, s0_ref,
+            "cold shared cascade must match uncached cascade"
+        );
+        assert_eq!(
+            crate::last_cascade_layout_identity_within(&tree, root),
+            None,
+            "uncached cascade must clear cached iframe layout identity"
+        );
+
+        // Warm no-op hit (pseudos hit cache AND cached layout hash!).
+        let s0_warm = compute_styles_timed_within_cached(
+            &tree,
+            &rules,
+            &kf,
+            None,
+            root,
+            &[],
+            (800.0, 600.0),
+            Some(99),
+        );
+        assert_eq!(s0_warm, s0_ref);
+        assert_eq!(
+            crate::last_cascade_layout_identity_within(&tree, root),
+            Some(crate::compute_layout_identity(&s0_warm))
+        );
+
+        // Remove `badged` from i0 so its `::before` disappears — cached layout hash must update!
+        let i0 = tree.get_element_by_id("i0").unwrap();
+        tree.set_attribute_noted(i0, "class", "item");
+        let s1 = compute_styles_timed_within_cached(
+            &tree,
+            &rules,
+            &kf,
+            None,
+            root,
+            &[],
+            (800.0, 600.0),
+            Some(99),
+        );
+        assert_eq!(
+            crate::last_cascade_layout_identity_within(&tree, root),
+            Some(crate::compute_layout_identity(&s1)),
+            "cached iframe layout identity must reflect removed ::before"
+        );
+        let s1_ref =
+            compute_styles_timed_within(&tree, &rules, &kf, None, root, &[], (800.0, 600.0));
+        assert_eq!(s1, s1_ref, "pseudo removal must match uncached cascade");
+        assert!(s1.get(&i0).and_then(|s| s.pseudos.as_ref()).is_none());
     }
 }

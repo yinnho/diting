@@ -134,6 +134,7 @@ fn run_collect_pass(
     icb_node: diting_taffy::tree::NodeId,
     viewport_width: f32,
     collect_paint: bool,
+    compute_ink: bool,
     rects: &mut HashMap<NodeId, Rect>,
     local_geom: &mut HashMap<NodeId, (Rect, [f32; 6])>,
     abs_by_node: &mut HashMap<diting_taffy::tree::NodeId, Rect>,
@@ -147,8 +148,10 @@ fn run_collect_pass(
     let mut root_escapes: Vec<ZEscape> = Vec::new();
     let mut pseudo_hits_buf = solved.pseudo_hits.borrow_mut();
     pseudo_hits_buf.clear();
+    let dom_view = tree.read_view();
     let cx = collect::Ctx {
         tree,
+        dom_view: &dom_view,
         taffy_tree: &solved.taffy_tree,
         node_map: &solved.node_map,
         styles,
@@ -160,6 +163,7 @@ fn run_collect_pass(
         viewport_width,
         viewport_height: solved.viewport_height,
         collect_paint,
+        compute_ink,
         record_abs_by_node: collect_paint || !solved.flattened.is_empty(),
     };
     let mut out = collect::Out {
@@ -209,6 +213,26 @@ pub fn layout_collect_geometry(
     HashMap<NodeId, (Rect, [f32; 6])>,
     (f32, f32),
 ) {
+    layout_collect_geometry_opts(tree, styles, fonts, solved, viewport_width, true)
+}
+
+/// Like [`layout_collect_geometry`], with an explicit `compute_ink` toggle so
+/// callers that only need element rects/hit-test geometry (e.g.
+/// `getBoundingClientRect`) can skip bare-text ink extent estimation.
+#[allow(clippy::type_complexity)]
+pub fn layout_collect_geometry_opts(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    solved: &SolvedGeometry,
+    viewport_width: f32,
+    compute_ink: bool,
+) -> (
+    HashMap<NodeId, Rect>,
+    Vec<NodeId>,
+    HashMap<NodeId, (Rect, [f32; 6])>,
+    (f32, f32),
+) {
     let cap = solved.node_map.len();
     let mut rects = HashMap::with_capacity(cap);
     let mut paint_order: Vec<NodeId> = Vec::with_capacity(cap);
@@ -231,6 +255,7 @@ pub fn layout_collect_geometry(
         icb_node,
         viewport_width,
         false,
+        compute_ink,
         &mut rects,
         &mut local_geom,
         &mut abs_by_node,
@@ -375,6 +400,7 @@ pub fn layout_collect_with_images(
         icb_node,
         viewport_width,
         true,
+        false,
         &mut rects,
         &mut local_geom,
         &mut abs_by_node,
@@ -842,5 +868,60 @@ mod paint_recollect_tests {
                 _ => None,
             })
             .unwrap_or(0.0)
+    }
+
+    #[test]
+    fn native_calc_widths_and_geometry_collect_without_ink_match_full_geometry() {
+        let html = r#"<!DOCTYPE html><html><body style="margin:0">
+            <div style="display:flex; width:400px;">
+                <div id="c1" style="box-sizing:border-box; width:calc(50% - 10px); padding:12px;">Card One</div>
+                <div id="c2" style="box-sizing:content-box; width:calc(50% - 20px); padding:10px; border:2px solid black;">Card Two</div>
+            </div>
+            <div style="width:300px;">
+                <div id="p1" style="box-sizing:content-box; width:50%; padding:10px;">Pct Content Box</div>
+            </div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let (rules, _kf) = diting_css::parse_stylesheet_timed(
+            "",
+            (800.0, 600.0),
+            diting_css::CssMediaType::Screen,
+        );
+        let styles = crate::compute_styles(&tree, &rules, (800.0, 600.0));
+        let fonts = font_book();
+        let solved = layout_solve(&tree, &styles, &fonts, 800.0, 600.0, None, None);
+
+        let (rects_ink, order_ink, local_ink, ink) =
+            super::layout_collect_geometry_opts(&tree, &styles, &fonts, &solved, 800.0, true);
+        let (rects_no_ink, order_no_ink, local_no_ink, no_ink) =
+            super::layout_collect_geometry_opts(&tree, &styles, &fonts, &solved, 800.0, false);
+
+        assert_eq!(rects_ink, rects_no_ink);
+        assert_eq!(order_ink, order_no_ink);
+        assert_eq!(local_ink, local_no_ink);
+        assert!(ink.0 > 0.0 && ink.1 > 0.0);
+        assert_eq!(no_ink, (0.0, 0.0));
+
+        let c1 = tree.get_element_by_id("c1").unwrap();
+        let c2 = tree.get_element_by_id("c2").unwrap();
+        let p1 = tree.get_element_by_id("p1").unwrap();
+        // c1: border-box calc(50% of 400 - 10) = 190px
+        assert!(
+            (rects_ink[&c1].width - 190.0).abs() < 1.0,
+            "c1={:?}",
+            rects_ink[&c1]
+        );
+        // c2: content-box calc(50% of 400 - 20) + 20 pad + 4 border = 204px
+        assert!(
+            (rects_ink[&c2].width - 204.0).abs() < 1.0,
+            "c2={:?}",
+            rects_ink[&c2]
+        );
+        // p1: content-box 50% of 300 + 20 pad = 170px
+        assert!(
+            (rects_ink[&p1].width - 170.0).abs() < 1.0,
+            "p1={:?}",
+            rects_ink[&p1]
+        );
     }
 }

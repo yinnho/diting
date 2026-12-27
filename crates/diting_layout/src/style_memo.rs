@@ -68,17 +68,36 @@ impl CachedNodeBuckets {
         sets: &diting_dom::selector::RuleMatchSets,
     ) -> Self {
         let mut max_slot = 0usize;
-        let mut has_any_normal = false;
+        let mut total_normal = 0usize;
         for hits in sets.hits.values() {
+            total_normal += hits.len();
             for &(slot, _) in hits {
-                has_any_normal = true;
                 if slot > max_slot {
                     max_slot = slot;
                 }
             }
         }
-        let mut node_rules: Vec<Vec<(usize, u32)>> = if has_any_normal {
-            vec![Vec::new(); max_slot + 1]
+        let mut node_rules: Vec<Vec<(usize, u32)>> = if total_normal > 0 {
+            if total_normal > 4096 {
+                let mut counts = vec![0u32; max_slot + 1];
+                for hits in sets.hits.values() {
+                    for &(slot, _) in hits {
+                        counts[slot] += 1;
+                    }
+                }
+                counts
+                    .into_iter()
+                    .map(|c| {
+                        if c == 0 {
+                            Vec::new()
+                        } else {
+                            Vec::with_capacity(c as usize)
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![Vec::new(); max_slot + 1]
+            }
         } else {
             Vec::new()
         };
@@ -314,7 +333,9 @@ pub fn compute_layout_identity(
 #[derive(Default)]
 struct StyleMemoExtra {
     cached_buckets: Option<CachedNodeBuckets>,
+    iframe_cached_buckets: Option<(NodeId, CachedNodeBuckets)>,
     last_layout_identity: Option<(usize, u64, u64)>,
+    last_iframe_layout_identity: Option<(NodeId, (usize, u64, u64))>,
     last_has_animation: Option<bool>,
 }
 
@@ -677,7 +698,22 @@ impl MemoRun {
                     ex.last_has_animation = None;
                 }
             }
-            Some(root) => memo.iframe_face = Some(Box::new((root, self.face))),
+            Some(root) => {
+                memo.iframe_face = Some(Box::new((root, self.face)));
+                if record_layout_summary {
+                    let ex = memo.extra.get_or_insert_with(Default::default);
+                    ex.last_iframe_layout_identity = Some((
+                        root,
+                        (self.layout_count, self.layout_acc1, self.layout_acc2),
+                    ));
+                } else if let Some(ex) = memo.extra.as_deref_mut()
+                    && ex
+                        .last_iframe_layout_identity
+                        .is_some_and(|(r, _)| r == root)
+                {
+                    ex.last_iframe_layout_identity = None;
+                }
+            }
         }
         memo.next_version = self.next_version;
         memo.run_gen = run_gen;
@@ -689,6 +725,81 @@ impl MemoRun {
     #[inline]
     pub(crate) fn entry_count(&self) -> usize {
         self.face.entries.len()
+    }
+
+    /// Fused memo lookup + hit-touch fast path for non-animated elements when
+    /// `anim_custom` is absent: performs a single `entries.get_mut(&idx)`
+    /// lookup instead of separate `lookup_with_view` + `record_with_view`
+    /// lookups. Returns `Some((raw, version, cached_raw_layout_hash))` on a
+    /// non-animated hit; returns `None` on miss OR when animation sampling is
+    /// required (in which case the caller falls back to the general path).
+    pub(crate) fn lookup_and_touch_fast(
+        &mut self,
+        view: &diting_dom::DomReadView<'_>,
+        k: &ElemKey,
+        has_pseudo_in_sheet: bool,
+    ) -> Option<(ComputedStyle, u64, Option<u64>)> {
+        let pv = k.parent_version?;
+        let e = self.face.entries.get_mut(&(k.nid.index() as u32))?;
+        if !(e.cacheable
+            && e.parent_version == pv
+            && e.root_fs == k.root_fs.to_bits()
+            && e.focus_visible == k.focus_visible
+            && e.raw.animation.is_none()
+            && e.face.is_none()
+            && &*e.tag == k.tag
+            && matched_eq(&e.matched, k.matched))
+        {
+            return None;
+        }
+        let live_attr_rev = view.attr_rev(k.nid);
+        let attrs_same = (e.nid_raw == k.nid.raw() && e.attr_rev == live_attr_rev)
+            || view
+                .get(k.nid)
+                .and_then(|n| n.attrs())
+                .is_some_and(|a| attrs_fingerprint(a) == e.attrs_hash);
+        if !attrs_same {
+            return None;
+        }
+        self.hits += 1;
+        e.nid_raw = k.nid.raw();
+        e.attr_rev = live_attr_rev;
+        e.last_seen = self.run_gen;
+        if !has_pseudo_in_sheet && e.pseudos.is_some() {
+            e.pseudos = None;
+            e.raw_layout_hash = None;
+        }
+        Some((e.raw.clone(), e.version, e.raw_layout_hash))
+    }
+
+    /// Confirm that `nid` has no generated box for pseudo slot `kind` on this
+    /// run. Returns `true` if the stored pseudo slot already agreed (absent or
+    /// `NoContent`), or `false` if a previously cached `Style` had to be
+    /// evicted (also clearing `raw_layout_hash`).
+    #[inline]
+    pub(crate) fn confirm_no_pseudo(&mut self, nid: NodeId, kind: usize) -> bool {
+        let Some(entry) = self.face.entries.get_mut(&(nid.index() as u32)) else {
+            return true;
+        };
+        let Some(pair) = entry.pseudos.as_deref_mut() else {
+            return true;
+        };
+        let had_style = matches!(
+            pair.get(kind).and_then(Option::as_ref),
+            Some(PseudoEntry {
+                value: PseudoValue::Style(_),
+                ..
+            })
+        );
+        if had_style {
+            pair[kind] = None;
+            if pair[0].is_none() && pair[1].is_none() {
+                entry.pseudos = None;
+            }
+            entry.raw_layout_hash = None;
+            return false;
+        }
+        true
     }
 
     /// The previous cascade output when every input matches, using a single
@@ -890,6 +1001,7 @@ impl MemoRun {
         let Some(entry) = self.face.entries.get_mut(&(nid.index() as u32)) else {
             return;
         };
+        entry.raw_layout_hash = None;
         if cacheable {
             let value = match style {
                 Some(s) => PseudoValue::Style(Box::new(s.clone())),
@@ -946,6 +1058,42 @@ pub(crate) fn put_cached_buckets(tree: &DomTree, buckets: CachedNodeBuckets) {
     tree.set_style_memo(Box::new(memo));
 }
 
+/// Take the persistent iframe subtree rule buckets out of `DomTree`'s `StyleMemo`.
+pub(crate) fn take_cached_buckets_within(
+    tree: &DomTree,
+    root: NodeId,
+) -> Option<CachedNodeBuckets> {
+    let mut memo = tree
+        .take_style_memo()
+        .and_then(|b| b.downcast::<StyleMemo>().ok())
+        .map(|b| *b)?;
+    let buckets = memo.extra.as_deref_mut().and_then(|e| {
+        if e.iframe_cached_buckets
+            .as_ref()
+            .is_some_and(|(r, _)| *r == root)
+        {
+            e.iframe_cached_buckets.take().map(|(_, b)| b)
+        } else {
+            None
+        }
+    });
+    tree.set_style_memo(Box::new(memo));
+    buckets
+}
+
+/// Store the persistent iframe subtree rule buckets back into `DomTree`'s `StyleMemo`.
+pub(crate) fn put_cached_buckets_within(tree: &DomTree, root: NodeId, buckets: CachedNodeBuckets) {
+    let mut memo = tree
+        .take_style_memo()
+        .and_then(|b| b.downcast::<StyleMemo>().ok())
+        .map(|b| *b)
+        .unwrap_or_default();
+    memo.extra
+        .get_or_insert_with(Default::default)
+        .iframe_cached_buckets = Some((root, buckets));
+    tree.set_style_memo(Box::new(memo));
+}
+
 /// Drop the tree's cascade memo (the next run recomputes every element).
 pub fn clear_style_memo(tree: &DomTree) {
     drop(tree.take_style_memo());
@@ -967,6 +1115,24 @@ pub(crate) fn clear_last_layout_summary(tree: &DomTree) {
     }
 }
 
+/// Clear any cached iframe subtree layout summary for `root`.
+pub(crate) fn clear_last_layout_summary_within(tree: &DomTree, root: NodeId) {
+    if let Some(mut memo) = tree
+        .take_style_memo()
+        .and_then(|b| b.downcast::<StyleMemo>().ok())
+        .map(|b| *b)
+    {
+        if let Some(ex) = memo.extra.as_deref_mut()
+            && ex
+                .last_iframe_layout_identity
+                .is_some_and(|(r, _)| r == root)
+        {
+            ex.last_iframe_layout_identity = None;
+        }
+        tree.set_style_memo(Box::new(memo));
+    }
+}
+
 /// Return the O(1) incremental 128-bit layout digest recorded by the last
 /// main-document `compute_styles*` call, if valid.
 pub fn last_cascade_layout_identity(tree: &DomTree) -> Option<(usize, u64, u64)> {
@@ -975,6 +1141,22 @@ pub fn last_cascade_layout_identity(tree: &DomTree) -> Option<(usize, u64, u64)>
         .downcast_ref::<StyleMemo>()
         .and_then(|m| m.extra.as_deref())
         .and_then(|e| e.last_layout_identity);
+    tree.set_style_memo(memo);
+    val
+}
+
+/// Return the O(1) incremental 128-bit layout digest recorded by the last
+/// iframe-subtree `compute_styles_timed_within_cached` call for `root`, if valid.
+pub fn last_cascade_layout_identity_within(
+    tree: &DomTree,
+    root: NodeId,
+) -> Option<(usize, u64, u64)> {
+    let memo = tree.take_style_memo()?;
+    let val = memo
+        .downcast_ref::<StyleMemo>()
+        .and_then(|m| m.extra.as_deref())
+        .and_then(|e| e.last_iframe_layout_identity)
+        .and_then(|(r, ident)| (r == root).then_some(ident));
     tree.set_style_memo(memo);
     val
 }

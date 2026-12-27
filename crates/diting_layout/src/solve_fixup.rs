@@ -74,11 +74,12 @@ pub(crate) fn harvest_static_positions(
         if !raw_candidates.is_empty() {
             let dom_of: FxHashMap<NodeId, diting_taffy::tree::NodeId> =
                 node_map.iter().map(|(k, v)| (*v, *k)).collect();
+            let view = tree.read_view();
             let find_cb_tnid = |dom_id: NodeId| -> diting_taffy::tree::NodeId {
                 let fixed = styles
                     .get(&dom_id)
                     .is_some_and(|s| s.position == Some(PositionMode::Fixed));
-                let mut cur = tree.with_node(dom_id, |n| n.parent).flatten();
+                let mut cur = view.get(dom_id).and_then(|n| n.parent);
                 while let Some(nid) = cur {
                     let ancestor = styles.get(&nid);
                     let transformed = ancestor.is_some_and(|s| s.creates_fixed_containing_block());
@@ -95,7 +96,7 @@ pub(crate) fn harvest_static_positions(
                     {
                         break;
                     }
-                    cur = tree.with_node(nid, |n| n.parent).flatten();
+                    cur = view.get(nid).and_then(|n| n.parent);
                 }
                 cur.and_then(|d| dom_of.get(&d).copied())
                     .unwrap_or(icb_node)
@@ -114,9 +115,9 @@ pub(crate) fn harvest_static_positions(
                     let cb_tnid = find_cb_tnid(dom_id);
                     let current_parent = taffy_tree.parent(tnid);
                     if current_parent == Some(cb_tnid) {
-                        let parent_style = tree
-                            .with_node(dom_id, |n| n.parent)
-                            .flatten()
+                        let parent_style = view
+                            .get(dom_id)
+                            .and_then(|n| n.parent)
                             .and_then(|pd| styles.get(&pd));
                         let needs_align_fixup = match parent_style.and_then(|p| p.display) {
                             Some(CssDisplay::Grid) => true,
@@ -193,7 +194,7 @@ pub(crate) fn harvest_static_positions(
                     for &(tnid, dom_id, cb_tnid) in &needs_static {
                         let (Some(style), Some(parent_dom), Some(entry)) = (
                             styles.get(&dom_id),
-                            tree.with_node(dom_id, |n| n.parent).flatten(),
+                            view.get(dom_id).and_then(|n| n.parent),
                             static_pos.get_mut(&dom_id),
                         ) else {
                             continue;
@@ -318,59 +319,62 @@ pub(crate) fn reparent_out_of_flow(
     }
     // Absolute/fixed reparent pass (upstream's containing-block fix-up):
     {
-        let dom_of: HashMap<NodeId, diting_taffy::tree::NodeId> =
+        let dom_of: FxHashMap<NodeId, diting_taffy::tree::NodeId> =
             node_map.iter().map(|(k, v)| (*v, *k)).collect();
-        let mut reparents: Vec<(diting_taffy::tree::NodeId, diting_taffy::tree::NodeId)> = node_map
-            .iter()
-            .filter_map(|(taffy_nid, dom_id)| {
-                let style = styles.get(dom_id)?;
-                let fixed = style.position == Some(PositionMode::Fixed);
-                if style.position != Some(PositionMode::Absolute) && !fixed {
-                    return None;
-                }
-                let target_dom = {
-                    let mut cur = tree.with_node(*dom_id, |n| n.parent).flatten();
-                    while let Some(nid) = cur {
-                        let ancestor = styles.get(&nid);
-                        // CSS Transforms: a non-none transform makes an
-                        // ancestor the containing block for BOTH absolute
-                        // and fixed descendants, and so do `filter` and
-                        // `perspective` (filter-effects-1 § containing
-                        // block; transform-style perspective). For fixed
-                        // those are the only ancestor kinds that override
-                        // the viewport — a merely positioned ancestor
-                        // doesn't pin it.
-                        let transformed =
-                            ancestor.is_some_and(|s| s.creates_fixed_containing_block());
-                        if transformed
-                            || (!fixed
-                                && ancestor.is_some_and(|s| {
-                                    matches!(
-                                        s.position,
-                                        Some(PositionMode::Relative)
-                                            | Some(PositionMode::Absolute)
-                                            | Some(PositionMode::Fixed)
-                                    )
-                                }))
-                        {
-                            break;
-                        }
-                        cur = tree.with_node(nid, |n| n.parent).flatten();
+        let mut reparents: Vec<(diting_taffy::tree::NodeId, diting_taffy::tree::NodeId)> = {
+            let view = tree.read_view();
+            node_map
+                .iter()
+                .filter_map(|(taffy_nid, dom_id)| {
+                    let style = styles.get(dom_id)?;
+                    let fixed = style.position == Some(PositionMode::Fixed);
+                    if style.position != Some(PositionMode::Absolute) && !fixed {
+                        return None;
                     }
-                    cur
-                };
-                let target = target_dom
-                    .and_then(|d| dom_of.get(&d))
-                    .copied()
-                    .unwrap_or(icb_node);
-                let current = taffy_tree.parent(*taffy_nid)?;
-                if current != target {
-                    Some((*taffy_nid, target))
-                } else {
-                    None
-                }
-            })
-            .collect();
+                    let target_dom = {
+                        let mut cur = view.get(*dom_id).and_then(|n| n.parent);
+                        while let Some(nid) = cur {
+                            let ancestor = styles.get(&nid);
+                            // CSS Transforms: a non-none transform makes an
+                            // ancestor the containing block for BOTH absolute
+                            // and fixed descendants, and so do `filter` and
+                            // `perspective` (filter-effects-1 § containing
+                            // block; transform-style perspective). For fixed
+                            // those are the only ancestor kinds that override
+                            // the viewport — a merely positioned ancestor
+                            // doesn't pin it.
+                            let transformed =
+                                ancestor.is_some_and(|s| s.creates_fixed_containing_block());
+                            if transformed
+                                || (!fixed
+                                    && ancestor.is_some_and(|s| {
+                                        matches!(
+                                            s.position,
+                                            Some(PositionMode::Relative)
+                                                | Some(PositionMode::Absolute)
+                                                | Some(PositionMode::Fixed)
+                                        )
+                                    }))
+                            {
+                                break;
+                            }
+                            cur = view.get(nid).and_then(|n| n.parent);
+                        }
+                        cur
+                    };
+                    let target = target_dom
+                        .and_then(|d| dom_of.get(&d))
+                        .copied()
+                        .unwrap_or(icb_node);
+                    let current = taffy_tree.parent(*taffy_nid)?;
+                    if current != target {
+                        Some((*taffy_nid, target))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
         if reparents.is_empty() {
             return;
         }
@@ -487,7 +491,7 @@ pub(crate) fn continue_floats(
                     height: layout.size.height,
                 },
             );
-            for child in taffy_tree.children(node).unwrap_or_default() {
+            for &child in taffy_tree.children_slice(node) {
                 abs_rects(taffy_tree, child, abs, out, depth + 1);
             }
         }
@@ -819,20 +823,25 @@ pub(crate) fn repair_calc_widths(
                     && !matches!(s.box_sizing, Some(diting_css::BoxSizing::BorderBox))
                     && horiz_pb(s) > 0.0)
         };
-        let mut fixups: Vec<(diting_taffy::tree::NodeId, NodeId)> = node_map
+        let mut fixups: Vec<(usize, diting_taffy::tree::NodeId, NodeId)> = node_map
             .iter()
             .filter(|(t, d)| {
                 !pre_resolved.contains(*t)
                     && !repaired.contains_key(*t)
-                    && styles.get(*d).is_some_and(has_calc_width)
+                    && styles.get(*d).is_some_and(|st| {
+                        has_calc_width(st)
+                            && !taffy_tree
+                                .style(**t)
+                                .is_ok_and(|ts| crate::style_map::is_native_calc_width_done(st, ts))
+                    })
             })
-            .map(|(t, d)| (*t, *d))
+            .map(|(t, d)| (taffy_depth(taffy_tree, *t, icb_node), *t, *d))
             .collect();
         if !fixups.is_empty() {
-            fixups.sort_by_key(|(t, _)| taffy_depth(taffy_tree, *t, icb_node));
+            fixups.sort_by_key(|(depth, _, _)| *depth);
             let mut float_fixups = false;
             let mut any_changed = false;
-            for (tnid, dom_id) in fixups {
+            for (_, tnid, dom_id) in fixups {
                 let Some(st) = styles.get(&dom_id) else {
                     continue;
                 };
@@ -949,15 +958,15 @@ pub(crate) fn repair_box_sizes(
                     || px(s.min_height)
                     || px(s.max_height))
         };
-        let mut fixups: Vec<(diting_taffy::tree::NodeId, NodeId)> = node_map
+        let mut fixups: Vec<(usize, diting_taffy::tree::NodeId, NodeId)> = node_map
             .iter()
             .filter(|(_, d)| styles.get(*d).is_some_and(needs))
-            .map(|(t, d)| (*t, *d))
+            .map(|(t, d)| (taffy_depth(taffy_tree, *t, icb_node), *t, *d))
             .collect();
         if !fixups.is_empty() {
-            fixups.sort_by_key(|(t, _)| taffy_depth(taffy_tree, *t, icb_node));
+            fixups.sort_by_key(|(depth, _, _)| *depth);
             let mut float_fixups = false;
-            for (tnid, dom_id) in fixups {
+            for (_, tnid, dom_id) in fixups {
                 let Some(st) = styles.get(&dom_id) else {
                     continue;
                 };
@@ -1081,7 +1090,7 @@ pub(crate) fn repair_wrap_host_intrinsics(
                     )
                 })
         };
-        let mut fixups: Vec<(diting_taffy::tree::NodeId, NodeId)> = node_map
+        let mut fixups: Vec<(usize, diting_taffy::tree::NodeId, NodeId)> = node_map
             .iter()
             .filter(|(_, d)| {
                 let Some(st) = styles.get(*d) else {
@@ -1090,16 +1099,16 @@ pub(crate) fn repair_wrap_host_intrinsics(
                 content_sized(st, **d)
                     && float_flow::eligible(tree, styles, **d, st, &render_children(tree, **d))
             })
-            .map(|(t, d)| (*t, *d))
+            .map(|(t, d)| (taffy_depth(taffy_tree, *t, icb_node), *t, *d))
             .collect();
         if !fixups.is_empty() {
-            fixups.sort_by_key(|(t, _)| taffy_depth(taffy_tree, *t, icb_node));
+            fixups.sort_by_key(|(depth, _, _)| *depth);
             let mut float_fixups = false;
             // host → final border-box width: a nested figure's outer sum
             // reads the inner host's repaired size, not the stale solve.
             let mut sized: HashMap<diting_taffy::tree::NodeId, f32> = HashMap::new();
             let dom_of = |t: diting_taffy::tree::NodeId| node_map.get(&t).copied();
-            for (tnid, dom_id) in fixups {
+            for (_, tnid, dom_id) in fixups {
                 let Some(st) = styles.get(&dom_id) else {
                     continue;
                 };
@@ -1204,7 +1213,7 @@ pub(crate) fn repair_wrap_host_intrinsics(
                         );
                     }
                     let (mut max_c, mut min_c) = (0.0f32, 0.0f32);
-                    for c in taffy_tree.children(node).unwrap_or_default() {
+                    for &c in taffy_tree.children_slice(node) {
                         let (a, b) = runs_under(taffy_tree, c, fonts, depth + 1);
                         max_c += a;
                         min_c = min_c.max(b);
@@ -1314,7 +1323,7 @@ pub(crate) fn repair_wrap_host_intrinsics(
                             return;
                         }
                     }
-                    for c in taffy_tree.children(node).unwrap_or_default() {
+                    for &c in taffy_tree.children_slice(node) {
                         contribute(
                             taffy_tree,
                             c,
@@ -1330,7 +1339,7 @@ pub(crate) fn repair_wrap_host_intrinsics(
                         );
                     }
                 }
-                for c in taffy_tree.children(tnid).unwrap_or_default().to_vec() {
+                for &c in taffy_tree.children_slice(tnid) {
                     contribute(
                         taffy_tree,
                         c,

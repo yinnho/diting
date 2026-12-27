@@ -229,8 +229,8 @@ impl LayoutPartialTree for N {
     fn set_unrounded_layout(&mut self, id: NodeId, l: &Layout) {
         self.at_mut(id).layout = *l;
     }
-    fn resolve_calc_value(&self, _: *const (), _: f32) -> f32 {
-        0.0
+    fn resolve_calc_value(&self, val: *const (), basis: f32) -> f32 {
+        crate::style_map::resolve_track_expr(val, basis)
     }
     fn compute_child_layout(&mut self, id: NodeId, inputs: LayoutInput) -> LayoutOutput {
         compute_cached_layout(self, id, inputs, |tree, id, inputs| {
@@ -241,7 +241,7 @@ impl LayoutPartialTree for N {
                 compute_leaf_layout(
                     inputs,
                     &tree.at(id).style,
-                    |_, _| 0.0,
+                    crate::style_map::resolve_track_expr,
                     |known, _| Size {
                         width: known.width.unwrap_or(0.0),
                         height: known.height.unwrap_or(0.0),

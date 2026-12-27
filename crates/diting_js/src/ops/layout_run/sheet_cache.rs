@@ -166,7 +166,7 @@ pub(in crate::ops) fn env_hash(gs: &JsState) -> u64 {
 }
 
 #[cfg(feature = "screenshot")]
-fn ext_sheets_fingerprint(ext_map: &HashMap<String, String>) -> (usize, usize, u64) {
+pub(super) fn ext_sheets_fingerprint(ext_map: &HashMap<String, String>) -> (usize, usize, u64) {
     let mut total_bytes = 0usize;
     let mut acc = 0u64;
     for (k, v) in ext_map {
@@ -1340,6 +1340,52 @@ fn scan_iframe_sheet_refs(dom: &DomTree, root: NodeId) -> Vec<IframeSheetRef> {
         }
     }
     refs
+}
+
+/// Zero-allocation byte-length sum of direct text children inside the cached
+/// `<style>` elements of an iframe subtree, guarding fast stylesheet caching
+/// against `append_text_to` writes that do not bump `within_stylesheet_epoch`.
+#[cfg(feature = "screenshot")]
+pub(super) fn iframe_style_text_len(dom: &DomTree, root: NodeId) -> usize {
+    let tree_id = dom.tree_id();
+    let within_ss_epoch = dom.within_stylesheet_epoch();
+    IFRAME_SHEET_SCAN_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let fresh = guard.as_ref().is_some_and(|c| {
+            c.tree_id == tree_id && c.root == root && c.within_ss_epoch == within_ss_epoch
+        });
+        if !fresh {
+            let scanned = scan_iframe_sheet_refs(dom, root);
+            *guard = Some(IframeSheetScan {
+                tree_id,
+                root,
+                within_ss_epoch,
+                refs: scanned,
+            });
+        }
+        let scan = guard.as_ref().expect("just populated");
+        let view = dom.read_view();
+        let max_nodes = view.node_slot_count();
+        let mut total = 0usize;
+        for entry in &scan.refs {
+            if let IframeSheetRef::Style(cur) = entry {
+                let mut child = view.get(*cur).and_then(|n| n.first_child);
+                let mut steps = 0usize;
+                while let Some(cid) = child {
+                    steps += 1;
+                    if steps > max_nodes {
+                        break;
+                    }
+                    let Some(cn) = view.get(cid) else { break };
+                    if let diting_dom::NodeData::Text { contents } = &cn.data {
+                        total = total.saturating_add(contents.len());
+                    }
+                    child = cn.next_sibling;
+                }
+            }
+        }
+        total
+    })
 }
 
 /// Collect CSS text for an iframe subtree (`<style>` and `<link rel="stylesheet">`

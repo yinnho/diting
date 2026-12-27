@@ -185,7 +185,7 @@ fn expand_wrapped_leaves_depth(
         return;
     }
     if wrapper_set.contains(&node) {
-        for c in taffy_tree.children(node).unwrap_or_default() {
+        for &c in taffy_tree.children_slice(node) {
             expand_wrapped_leaves_depth(
                 c,
                 taffy_tree,
@@ -346,7 +346,7 @@ fn subtree_last_baseline(
         // baseline, the bottom-edge fallback applies.
         Some(TextLeaf::Pseudo { .. }) | Some(TextLeaf::EmptyInline { .. }) | None => {}
     }
-    for child in taffy_tree.children(node).unwrap_or_default() {
+    for &child in taffy_tree.children_slice(node) {
         let Ok(cl) = taffy_tree.layout(child) else {
             continue;
         };
@@ -415,9 +415,7 @@ fn compute_baseline_shifts(
         {
             continue;
         }
-        let Ok(children) = taffy_tree.children(wrapper) else {
-            continue;
-        };
+        let children = taffy_tree.children_slice(wrapper);
         if children.len() < 2 {
             // A lone item aligns to itself; nothing to shift. Still record
             // the first baseline for an enclosing run.
@@ -443,7 +441,7 @@ fn compute_baseline_shifts(
         // Group into flex lines by y (taffy rounds locations to the pixel
         // grid, so same-line items share a y).
         let mut lines: Vec<(f32, Vec<(diting_taffy::tree::NodeId, f32)>)> = Vec::new();
-        for child in children {
+        for &child in children {
             let Ok(l) = taffy_tree.layout(child) else {
                 continue;
             };
@@ -589,7 +587,7 @@ fn item_baseline(
             if let Some(b) = first_baselines.get(&child) {
                 return *b;
             }
-            let base = if taffy_tree.children(child).map_or(0, |c| c.len()) > 0 {
+            let base = if !taffy_tree.children_slice(child).is_empty() {
                 // Atomic inline-level box: last in-flow line baseline.
                 let mut best = None;
                 subtree_last_baseline(taffy_tree, child, 0.0, shifts, fonts, &mut best, 0);

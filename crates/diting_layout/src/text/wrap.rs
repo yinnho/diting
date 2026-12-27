@@ -4,7 +4,188 @@
 //! raster state, no metrics cache: everything here is callable from both
 //! the paint path and the PDF path.
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+
 use super::FontBook;
+
+type RunTokensBucketKey = (u64, u32, u32, u16);
+type RunTokensCache = FxHashMap<RunTokensBucketKey, FxHashMap<Box<str>, Arc<[Token]>>>;
+
+const RUN_TOKENS_BUCKETS_MAX: usize = 128;
+const RUN_TOKENS_BUCKET_MAX: usize = 2048;
+const RUN_TOKENS_TEXT_LEN_MAX: usize = 2048;
+
+thread_local! {
+    /// Bounded thread-local shaped-token cache shared across consecutive layout
+    /// solves on the same thread (keyed by `(book_fp, font_size, word_spacing,
+    /// flags)` -> `text -> Arc<[Token]>`). Bypassed while custom `@font-face`
+    /// web fonts are active so font-load transitions never read stale widths.
+    static RUN_TOKENS_CACHE: RefCell<RunTokensCache> = RefCell::new(FxHashMap::default());
+}
+
+pub(crate) fn clear_run_tokens_cache() {
+    RUN_TOKENS_CACHE.with(|c| {
+        let mut m = c.borrow_mut();
+        m.clear();
+        m.shrink_to_fit();
+    });
+}
+
+#[inline]
+fn run_tokens_flags(
+    bold: bool,
+    mono: bool,
+    ws: diting_css::WhiteSpace,
+    small_caps: bool,
+    han: Option<super::HanSlot>,
+) -> u16 {
+    let ws_bits: u16 = match ws {
+        diting_css::WhiteSpace::Normal => 0,
+        diting_css::WhiteSpace::Nowrap => 1,
+        diting_css::WhiteSpace::Pre => 2,
+        diting_css::WhiteSpace::PreWrap => 3,
+        diting_css::WhiteSpace::PreLine => 4,
+        diting_css::WhiteSpace::BreakSpaces => 5,
+    };
+    let han_bits: u16 = match han {
+        None => 0,
+        Some(super::HanSlot::Simplified) => 1,
+        Some(super::HanSlot::Traditional) => 2,
+        Some(super::HanSlot::Japanese) => 3,
+        Some(super::HanSlot::Korean) => 4,
+    };
+    (bold as u16)
+        | ((mono as u16) << 1)
+        | ((small_caps as u16) << 2)
+        | (ws_bits << 3)
+        | (han_bits << 6)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_run_tokens(
+    text: &str,
+    font_size: f32,
+    bold: bool,
+    fonts: &FontBook,
+    mono: bool,
+    word_spacing: f32,
+    ws: diting_css::WhiteSpace,
+    small_caps: bool,
+    han: Option<super::HanSlot>,
+) -> Arc<[Token]> {
+    // #275: a <br> folded into a clamped run rides as U+2028 markers. Split
+    // before tokenize_ws so Normal doesn't collapse U+2028 to a space.
+    if !text.contains('\u{2028}') {
+        tokens_of(
+            text,
+            font_size,
+            bold,
+            fonts,
+            mono,
+            word_spacing,
+            ws,
+            small_caps,
+            han,
+        )
+        .into()
+    } else {
+        let mut out: Vec<Token> = Vec::new();
+        for (i, piece) in text.split('\u{2028}').enumerate() {
+            if i > 0 {
+                out.push(Token {
+                    text: "\u{2028}".to_string(),
+                    width: 0.0,
+                    is_space: false,
+                    is_break: true,
+                    scale: 1.0,
+                    is_ellipsis: false,
+                    is_shy: false,
+                    hyphen_width: 0.0,
+                });
+            }
+            out.extend(tokens_of(
+                piece,
+                font_size,
+                bold,
+                fonts,
+                mono,
+                word_spacing,
+                ws,
+                small_caps,
+                han,
+            ));
+        }
+        out.into()
+    }
+}
+
+/// Cross-solve thread-local cached shaped tokens for a `TextLeaf::Run`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cached_run_tokens(
+    text: &str,
+    font_size: f32,
+    bold: bool,
+    fonts: &FontBook,
+    mono: bool,
+    word_spacing: f32,
+    ws: diting_css::WhiteSpace,
+    small_caps: bool,
+    han: Option<super::HanSlot>,
+) -> Arc<[Token]> {
+    if text.len() > RUN_TOKENS_TEXT_LEN_MAX || crate::web_fonts::has_active_web_fonts() {
+        return build_run_tokens(
+            text,
+            font_size,
+            bold,
+            fonts,
+            mono,
+            word_spacing,
+            ws,
+            small_caps,
+            han,
+        );
+    }
+    let key: RunTokensBucketKey = (
+        fonts.fingerprint(),
+        font_size.to_bits(),
+        word_spacing.to_bits(),
+        run_tokens_flags(bold, mono, ws, small_caps, han),
+    );
+    if let Some(hit) = RUN_TOKENS_CACHE.with(|c| {
+        c.borrow()
+            .get(&key)
+            .and_then(|bucket| bucket.get(text))
+            .cloned()
+    }) {
+        return hit;
+    }
+    let built = build_run_tokens(
+        text,
+        font_size,
+        bold,
+        fonts,
+        mono,
+        word_spacing,
+        ws,
+        small_caps,
+        han,
+    );
+    RUN_TOKENS_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= RUN_TOKENS_BUCKETS_MAX && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        let bucket = cache.entry(key).or_default();
+        if bucket.len() >= RUN_TOKENS_BUCKET_MAX {
+            bucket.clear();
+        }
+        bucket.insert(text.into(), Arc::clone(&built));
+    });
+    built
+}
 
 /// One wrap token — a word, a single space, or a per-glyph CJK char — with
 /// its real shaped advance. The measure path reads `width`/`is_space`; the
@@ -129,6 +310,71 @@ pub fn tokens_of(
     small_caps: bool,
     han: Option<super::HanSlot>,
 ) -> Vec<Token> {
+    // Fast path for ASCII normal/nowrap runs without small-caps: avoids
+    // building an intermediate `Vec<String>` in `tokenize_ws` and caches the
+    // space advance across the whole run. Matches `tokenize(text.trim())`
+    // identically (`0x0b` vertical tab is included in `char::is_whitespace`).
+    if matches!(
+        ws,
+        diting_css::WhiteSpace::Normal | diting_css::WhiteSpace::Nowrap
+    ) && !small_caps
+        && text.is_ascii()
+    {
+        let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() && is_ws(bytes[start]) {
+            start += 1;
+        }
+        let mut end = bytes.len();
+        while end > start && is_ws(bytes[end - 1]) {
+            end -= 1;
+        }
+        if start == end {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut space_w: Option<f32> = None;
+        let mut i = start;
+        while i < end {
+            let word_start = i;
+            while i < end && !is_ws(bytes[i]) {
+                i += 1;
+            }
+            if i > word_start {
+                let w = &text[word_start..i];
+                out.push(Token {
+                    is_space: false,
+                    is_break: false,
+                    is_ellipsis: false,
+                    is_shy: false,
+                    hyphen_width: 0.0,
+                    width: fonts.advance_width(w, font_size, bold, mono, han),
+                    text: w.to_string(),
+                    scale: 1.0,
+                });
+            }
+            if i < end {
+                while i < end && is_ws(bytes[i]) {
+                    i += 1;
+                }
+                let sw = *space_w.get_or_insert_with(|| {
+                    fonts.advance_width(" ", font_size, bold, mono, han) + word_spacing
+                });
+                out.push(Token {
+                    is_space: true,
+                    is_break: false,
+                    is_ellipsis: false,
+                    is_shy: false,
+                    hyphen_width: 0.0,
+                    width: sw,
+                    text: " ".to_string(),
+                    scale: 1.0,
+                });
+            }
+        }
+        return out;
+    }
     let raw = crate::text_run::tokenize_ws(text, ws);
     let mut out = Vec::with_capacity(raw.len());
     for t in raw {
@@ -812,5 +1058,99 @@ mod wrap_metrics_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cached_run_tokens_shares_arc_isolates_keys_and_matches_ascii_fast_path() {
+        clear_run_tokens_cache();
+        let fonts = crate::diting_fonts::font_book();
+        let samples = [
+            "  hello   world\tfoo\r\nbar\x0bbaz\x0cqux  ",
+            "singleword",
+            "   \t\n  ",
+            "a b c d e",
+        ];
+        for s in samples {
+            for ws in [WhiteSpace::Normal, WhiteSpace::Nowrap] {
+                let fast = tokens_of(s, 16.0, false, &fonts, false, 1.5, ws, false, None);
+                let raw = crate::text_run::tokenize_ws(s, ws);
+                assert_eq!(fast.len(), raw.len(), "token count mismatch for {s:?}");
+                for (tok, expected) in fast.iter().zip(raw.iter()) {
+                    assert_eq!(&tok.text, expected, "token text mismatch for {s:?}");
+                    let expected_space = expected.trim().is_empty();
+                    assert_eq!(tok.is_space, expected_space);
+                }
+            }
+        }
+
+        let a = cached_run_tokens(
+            "News headline card",
+            16.0,
+            false,
+            &fonts,
+            false,
+            0.0,
+            WhiteSpace::Normal,
+            false,
+            None,
+        );
+        let b = cached_run_tokens(
+            "News headline card",
+            16.0,
+            false,
+            &fonts,
+            false,
+            0.0,
+            WhiteSpace::Normal,
+            false,
+            None,
+        );
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "identical call must hit RUN_TOKENS_CACHE"
+        );
+
+        // Changing font_size, bold, or word_spacing must isolate cache buckets.
+        let bigger = cached_run_tokens(
+            "News headline card",
+            24.0,
+            false,
+            &fonts,
+            false,
+            0.0,
+            WhiteSpace::Normal,
+            false,
+            None,
+        );
+        assert!(!Arc::ptr_eq(&a, &bigger));
+        assert!(bigger[0].width > a[0].width);
+
+        let spaced = cached_run_tokens(
+            "News headline card",
+            16.0,
+            false,
+            &fonts,
+            false,
+            10.0,
+            WhiteSpace::Normal,
+            false,
+            None,
+        );
+        assert!(!Arc::ptr_eq(&a, &spaced));
+        assert!((spaced[1].width - a[1].width - 10.0).abs() < 1e-4);
+
+        clear_run_tokens_cache();
+        let after_clear = cached_run_tokens(
+            "News headline card",
+            16.0,
+            false,
+            &fonts,
+            false,
+            0.0,
+            WhiteSpace::Normal,
+            false,
+            None,
+        );
+        assert!(!Arc::ptr_eq(&a, &after_clear));
     }
 }

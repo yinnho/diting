@@ -95,7 +95,7 @@ fn collect_depth(
         child_base.1 += translate_px(&t.ty, layout.size.height);
     }
     let child_cb = if pos.is_positioned() { child_base } else { cb };
-    for child in taffy_tree.children(node).unwrap_or_default() {
+    for &child in taffy_tree.children_slice(node) {
         collect_depth(
             taffy_tree,
             styles,

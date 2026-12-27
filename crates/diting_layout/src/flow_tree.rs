@@ -68,15 +68,17 @@ impl<T> Chunked<T> {
     }
 }
 
+const NO_CACHE: u32 = u32::MAX;
+
 struct Node<C> {
     style: Style,
     ctx: Option<C>,
     children: Vec<NodeId>,
     parent: Option<NodeId>,
-    /// Allocated on first use and dropped for the whole tree once layout is
-    /// done (`drop_caches`): the tree is rebuilt every run, so a result cache
-    /// is dead weight (408 B a node) afterwards.
-    cache: Option<Box<Cache>>,
+    /// Index into [`FlowTree::caches`], or [`NO_CACHE`] when none is allocated.
+    /// Contiguous pool cleared in `drop_caches` so finished trees hold zero
+    /// cache weight without per-node `Box<Cache>` malloc/free churn.
+    cache_idx: u32,
     /// Always unrounded; rounding reads this so it never rounds twice.
     unrounded: Layout,
     final_layout: Layout,
@@ -113,6 +115,7 @@ pub struct FlowTree<C = ()> {
     /// Slots are never reused: a stale id must not alias a newer node.
     nodes: Chunked<Option<Node<C>>>,
     words: Chunked<Option<Word<C>>>,
+    caches: Vec<Cache>,
     rounding: bool,
     /// Boxes whose max-content width is their min-content width (table
     /// captions: they widen a table to their longest word, never to a line).
@@ -138,6 +141,7 @@ impl<C> FlowTree<C> {
         FlowTree {
             nodes: Chunked::new(),
             words: Chunked::new(),
+            caches: Vec::new(),
             rounding: true,
             min_as_max: HashSet::new(),
             blank: Style::default(),
@@ -151,10 +155,13 @@ impl<C> FlowTree<C> {
 
     /// Layout is done: free every node's result cache.
     pub fn drop_caches(&mut self) {
-        for chunk in &mut self.nodes.chunks {
-            for n in chunk.iter_mut().flatten() {
-                n.cache = None;
+        if !self.caches.is_empty() {
+            for chunk in &mut self.nodes.chunks {
+                for n in chunk.iter_mut().flatten() {
+                    n.cache_idx = NO_CACHE;
+                }
             }
+            self.caches = Vec::new();
         }
     }
 
@@ -172,7 +179,7 @@ impl<C> FlowTree<C> {
             ctx,
             children,
             parent: None,
-            cache: None,
+            cache_idx: NO_CACHE,
             unrounded: Layout::new(),
             final_layout: Layout::new(),
             hoisted: Vec::new(),
@@ -379,6 +386,15 @@ impl<C> FlowTree<C> {
         Ok(self.get(parent)?.children.clone())
     }
 
+    /// Zero-allocation slice view over a node's children (empty for word/missing nodes).
+    #[inline]
+    pub fn children_slice(&self, parent: NodeId) -> &[NodeId] {
+        if word_index(parent).is_some() {
+            return &[];
+        }
+        self.get(parent).map_or(&[], |n| n.children.as_slice())
+    }
+
     pub fn set_style(&mut self, node: NodeId, style: Style) -> Res<()> {
         self.get_mut(node)?.style = style;
         self.mark_dirty(node)
@@ -517,13 +533,20 @@ impl<C> FlowTree<C> {
                 cur = self.parent(id);
                 continue;
             }
-            let n = self.get_mut(id)?;
-            let was_empty = n.cache.as_ref().is_none_or(|c| c.is_empty());
-            n.cache = None;
+            let (idx, parent) = {
+                let n = self.get(id)?;
+                (n.cache_idx, n.parent)
+            };
+            if idx == NO_CACHE {
+                break;
+            }
+            let cache = &mut self.caches[idx as usize];
+            let was_empty = cache.is_empty();
+            cache.clear();
             if was_empty {
                 break;
             }
-            cur = n.parent;
+            cur = parent;
         }
         Ok(())
     }
@@ -786,11 +809,23 @@ where
     }
 }
 
-pub struct ChildIter(std::vec::IntoIter<NodeId>);
-impl Iterator for ChildIter {
+pub struct ChildIter<'a>(std::slice::Iter<'a, NodeId>);
+impl Iterator for ChildIter<'_> {
     type Item = NodeId;
+    #[inline]
     fn next(&mut self) -> Option<NodeId> {
-        self.0.next()
+        self.0.next().copied()
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+impl ExactSizeIterator for ChildIter<'_> {}
+impl DoubleEndedIterator for ChildIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<NodeId> {
+        self.0.next_back().copied()
     }
 }
 
@@ -805,14 +840,15 @@ where
     ) -> LayoutOutput,
 {
     type ChildIter<'a>
-        = ChildIter
+        = ChildIter<'a>
     where
         Self: 'a;
-    fn child_ids(&self, parent: NodeId) -> ChildIter {
+    #[inline]
+    fn child_ids(&self, parent: NodeId) -> ChildIter<'_> {
         if word_index(parent).is_some() {
-            return ChildIter(Vec::new().into_iter());
+            return ChildIter([].iter());
         }
-        ChildIter(self.n(parent).children.clone().into_iter())
+        ChildIter(self.n(parent).children.iter())
     }
     fn child_count(&self, parent: NodeId) -> usize {
         if word_index(parent).is_some() {
@@ -922,19 +958,32 @@ where
         if word_index(id).is_some() {
             return None;
         }
-        self.n_mut(id).cache.as_mut()?.get(input)
+        let idx = self.n(id).cache_idx;
+        if idx == NO_CACHE {
+            return None;
+        }
+        self.tree.caches[idx as usize].get(input)
     }
     fn cache_store(&mut self, id: NodeId, input: &LayoutInput, out: LayoutOutput) {
         if word_index(id).is_none() {
-            self.n_mut(id)
-                .cache
-                .get_or_insert_with(|| Box::new(Cache::new()))
-                .store(input, out)
+            let idx = self.n(id).cache_idx;
+            if idx == NO_CACHE {
+                let new_idx = self.tree.caches.len() as u32;
+                let mut c = Cache::new();
+                c.store(input, out);
+                self.tree.caches.push(c);
+                self.n_mut(id).cache_idx = new_idx;
+            } else {
+                self.tree.caches[idx as usize].store(input, out);
+            }
         }
     }
     fn cache_clear(&mut self, id: NodeId) {
         if word_index(id).is_none() {
-            self.n_mut(id).cache = None;
+            let idx = self.n(id).cache_idx;
+            if idx != NO_CACHE {
+                self.tree.caches[idx as usize].clear();
+            }
         }
     }
 }

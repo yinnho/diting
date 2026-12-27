@@ -101,7 +101,7 @@ pub use composed::{
 use container_units::bake_container_units;
 pub use layout_collect::{
     body_overflow_propagates, effective_viewport_overflow, layout_collect, layout_collect_geometry,
-    layout_collect_with_images,
+    layout_collect_geometry_opts, layout_collect_with_images,
 };
 pub use layout_solve::{
     ImageDecodeMode, SolvedGeometry, layout_dom, layout_dom_with_paint,
@@ -113,7 +113,7 @@ pub use scrollbar_paint::{ScrollbarGeom, scrollbar_items};
 pub use scrollbars::{with_scrollbars_hidden, without_classic_scrollbars};
 pub use style_memo::{
     clear_style_memo, compute_layout_identity, last_cascade_has_animation,
-    last_cascade_layout_identity,
+    last_cascade_layout_identity, last_cascade_layout_identity_within,
 };
 #[cfg(test)]
 use text_run::{

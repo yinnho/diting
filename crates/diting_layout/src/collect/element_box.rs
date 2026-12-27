@@ -580,7 +580,7 @@ pub(super) fn band_children(
     pending: &mut Vec<ZEscape>,
 ) {
     let Ctx {
-        tree,
+        dom_view,
         taffy_tree,
         node_map,
         styles,
@@ -617,26 +617,22 @@ pub(super) fn band_children(
         // look-through only fires for a static group with positioned
         // member rows (z≠0 members stay per-parent, pre-existing).
         if !positioned {
-            let is_group = node_map
-                .get(&child)
-                .and_then(|d| {
-                    tree.with_node(*d, |n| {
-                        n.as_element()
-                            .map(|e| {
-                                matches!(
-                                    e.local.to_ascii_lowercase().as_str(),
-                                    "thead" | "tbody" | "tfoot"
-                                )
-                            })
-                            .unwrap_or(false)
+            let is_group = node_map.get(&child).is_some_and(|d| {
+                dom_view
+                    .get(*d)
+                    .and_then(|n| n.as_element())
+                    .is_some_and(|e| {
+                        let l = e.local.as_str();
+                        l.eq_ignore_ascii_case("thead")
+                            || l.eq_ignore_ascii_case("tbody")
+                            || l.eq_ignore_ascii_case("tfoot")
                     })
-                })
-                .unwrap_or(false);
+            });
             if is_group {
                 let mut any_pos = false;
                 let mut member_max_z: i32 = 0;
                 let mut member_min_z: i32 = 0;
-                for m in taffy_tree.children(child).unwrap_or_default() {
+                for &m in taffy_tree.children_slice(child) {
                     if let Some(s) = node_map.get(&m).and_then(|d| styles.get(d))
                         && matches!(
                             s.position,

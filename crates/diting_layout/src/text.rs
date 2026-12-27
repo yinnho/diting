@@ -142,7 +142,7 @@ thread_local! {
 
 const NORMAL_LH_RATIOS_MAX: usize = 256;
 const ADVANCE_CACHE_BUCKET_MAX: usize = 4096;
-const ADVANCE_CACHE_BUCKETS_MAX: usize = 32;
+const ADVANCE_CACHE_BUCKETS_MAX: usize = 128;
 
 /// Reset thread-local text shaping, outline scaling, web-font, line-height
 /// ratio, text-source, grid-track expression, and scrollbar scratch caches on
@@ -162,6 +162,7 @@ pub fn clear_thread_text_caches() {
         m.clear();
         m.shrink_to_fit();
     });
+    wrap::clear_run_tokens_cache();
     raster::clear_scale_ctx();
     crate::web_fonts::clear_thread_caches();
     crate::text_src::clear_thread_caches();
@@ -740,7 +741,8 @@ pub use raster::{TextRaster, clear_raster_cache};
 mod wrap;
 
 pub(crate) use wrap::{
-    SMALL_CAPS_RATIO, caps_case_runs, greedy_wrap_metrics, line_clamp_bake, truncate_tokens,
+    SMALL_CAPS_RATIO, cached_run_tokens, caps_case_runs, greedy_wrap_metrics, line_clamp_bake,
+    truncate_tokens,
 };
 pub use wrap::{Token, WrapLine, greedy_wrap, greedy_wrap_by, last_line_offset, tokens_of};
 

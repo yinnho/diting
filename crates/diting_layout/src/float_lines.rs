@@ -383,7 +383,7 @@ pub(crate) fn measure_node(
         _ => diting_taffy::compute_leaf_layout(
             inputs,
             style,
-            |_, _| 0.0,
+            crate::style_map::resolve_track_expr,
             |_, _| diting_taffy::geometry::Size::ZERO,
         ),
     }

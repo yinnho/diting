@@ -175,6 +175,7 @@ pub(crate) enum CascadeBucketStorage {
         matched_rule_sets_len: usize,
     },
     Cached(style_memo::CachedNodeBuckets),
+    CachedIframe(NodeId, style_memo::CachedNodeBuckets),
 }
 
 impl CascadeBucketStorage {
@@ -182,7 +183,7 @@ impl CascadeBucketStorage {
     pub(crate) fn get_normal(&self, slot: usize) -> &[(usize, u32)] {
         match self {
             Self::Csr { node_rules, .. } => node_rules.get(slot),
-            Self::Cached(c) => c.get_normal(slot),
+            Self::Cached(c) | Self::CachedIframe(_, c) => c.get_normal(slot),
         }
     }
 
@@ -190,7 +191,7 @@ impl CascadeBucketStorage {
     pub(crate) fn get_pseudo(&self, kind: usize, slot: usize) -> &[(usize, u32)] {
         match self {
             Self::Csr { node_pseudo, .. } => node_pseudo[kind].get(slot),
-            Self::Cached(c) => c.get_pseudo(kind, slot),
+            Self::Cached(c) | Self::CachedIframe(_, c) => c.get_pseudo(kind, slot),
         }
     }
 
@@ -201,7 +202,7 @@ impl CascadeBucketStorage {
                 pseudo_content_rule,
                 ..
             } => pseudo_content_rule,
-            Self::Cached(c) => &c.pseudo_content_rule,
+            Self::Cached(c) | Self::CachedIframe(_, c) => &c.pseudo_content_rule,
         }
     }
 
@@ -209,7 +210,7 @@ impl CascadeBucketStorage {
     pub(crate) fn has_pseudo(&self) -> bool {
         match self {
             Self::Csr { has_pseudo, .. } => *has_pseudo,
-            Self::Cached(c) => c.has_pseudo,
+            Self::Cached(c) | Self::CachedIframe(_, c) => c.has_pseudo,
         }
     }
 
@@ -220,20 +221,22 @@ impl CascadeBucketStorage {
                 matched_rule_sets_len,
                 ..
             } => *matched_rule_sets_len,
-            Self::Cached(c) => c.matched_rule_sets_len,
+            Self::Cached(c) | Self::CachedIframe(_, c) => c.matched_rule_sets_len,
         }
     }
 
     pub(crate) fn total_matched_entries(&self) -> usize {
         match self {
             Self::Csr { node_rules, .. } => node_rules.entries.len(),
-            Self::Cached(c) => c.node_rules.iter().map(Vec::len).sum(),
+            Self::Cached(c) | Self::CachedIframe(_, c) => c.node_rules.iter().map(Vec::len).sum(),
         }
     }
 
     pub(crate) fn return_to_memo(self, tree: &DomTree) {
-        if let Self::Cached(c) = self {
-            style_memo::put_cached_buckets(tree, c);
+        match self {
+            Self::Cached(c) => style_memo::put_cached_buckets(tree, c),
+            Self::CachedIframe(root, c) => style_memo::put_cached_buckets_within(tree, root, c),
+            Self::Csr { .. } => {}
         }
     }
 }
@@ -287,6 +290,44 @@ pub(crate) fn build_cascade_buckets(
             _ => CascadeBucketStorage::Cached(style_memo::CachedNodeBuckets::build_from_sets(
                 key, rules, new_rev, &sets,
             )),
+        };
+        return BuiltCascadeBuckets { storage, t_match };
+    }
+    // Persistent O(dirty) patched buckets for iframe-subtree incremental
+    // cascades (`within_root`): avoids rebuilding CSR buckets over hundreds of
+    // thousands of matched entries on single-element edits.
+    if let Some(root) = within_root
+        && gated.is_none()
+        && shadow_ranges.is_empty()
+        && let Some(key) = css_key
+        && key != 0
+    {
+        let mut cached = style_memo::take_cached_buckets_within(tree, root)
+            .filter(|b| b.css_key == key && b.rules_len == rules.len());
+        let expected_rev = cached.as_ref().map(|b| b.match_rev);
+        let (sets, prev_rev, new_rev, mode) = tree.rule_match_sets_within_incremental_patched(
+            &rule_selectors,
+            root,
+            key,
+            |op, a1, a2, triples| {
+                if let Some(b) = cached.as_mut() {
+                    b.apply_patch_op(op, a1, a2, triples, rules);
+                }
+            },
+        );
+        let t_match = t_styles.map(|t| t.elapsed()).unwrap_or_default();
+        let storage = match (mode, cached, expected_rev) {
+            (0, Some(b), Some(exp)) if exp == new_rev => {
+                CascadeBucketStorage::CachedIframe(root, b)
+            }
+            (1, Some(mut b), Some(exp)) if exp == prev_rev => {
+                b.finalize_patched(new_rev, sets.hits.len());
+                CascadeBucketStorage::CachedIframe(root, b)
+            }
+            _ => CascadeBucketStorage::CachedIframe(
+                root,
+                style_memo::CachedNodeBuckets::build_from_sets(key, rules, new_rev, &sets),
+            ),
         };
         return BuiltCascadeBuckets { storage, t_match };
     }
@@ -469,12 +510,144 @@ struct WalkFrame {
     cs: diting_css::ComputedStyle,
     before_pseudo: Option<Box<diting_css::ComputedStyle>>,
     my_version: Option<u64>,
+    my_share_id: u64,
     cached_raw_layout_hash: Option<u64>,
+    pseudo_cacheable: bool,
     z: f32,
     root_fs: f32,
     child_root_fs: f32,
     depth: usize,
     children: FrameChildren,
+}
+
+/// Per-pass style-sharing cache for cold cascades: identical elements sharing
+/// `(parent_share_id, root_fs, flags, tag, matched_rules)` with no special
+/// cascade attributes clone the already-cascaded `ComputedStyle` in O(1) and
+/// propagate the same canonical `share_id` to their descendants.
+struct ShareEntry {
+    parent_share_id: u64,
+    root_fs_bits: u32,
+    flags: u8,
+    tag: Box<str>,
+    matched: Box<[(usize, u32)]>,
+    style: diting_css::ComputedStyle,
+}
+
+struct StyleShareCache {
+    index: rustc_hash::FxHashMap<u64, usize>,
+    entries: Vec<ShareEntry>,
+    next_unique_id: u64,
+}
+
+const STYLE_SHARE_CAP: usize = 2048;
+
+#[derive(Clone, Copy)]
+struct ShareKey<'a> {
+    parent_share_id: u64,
+    root_fs_bits: u32,
+    flags: u8,
+    tag: &'a str,
+    matched: &'a [(usize, u32)],
+}
+
+impl StyleShareCache {
+    fn new() -> Self {
+        Self {
+            index: rustc_hash::FxHashMap::default(),
+            entries: Vec::new(),
+            // Canonical shared IDs occupy `1..=STYLE_SHARE_CAP` (`0` = root);
+            // unshared parents allocate distinct IDs above `1 << 32`.
+            next_unique_id: 1u64 << 32,
+        }
+    }
+
+    #[inline]
+    fn alloc_unique_id(&mut self) -> u64 {
+        let id = self.next_unique_id;
+        self.next_unique_id += 1;
+        id
+    }
+
+    #[inline]
+    fn key_hash(k: ShareKey<'_>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        k.parent_share_id.hash(&mut h);
+        k.root_fs_bits.hash(&mut h);
+        k.flags.hash(&mut h);
+        k.tag.hash(&mut h);
+        k.matched.len().hash(&mut h);
+        for &(ri, spec) in k.matched {
+            ri.hash(&mut h);
+            spec.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    #[inline]
+    fn lookup(&self, hash: u64, k: ShareKey<'_>) -> Option<(u64, &diting_css::ComputedStyle)> {
+        let &idx = self.index.get(&hash)?;
+        let e = &self.entries[idx];
+        if e.parent_share_id == k.parent_share_id
+            && e.root_fs_bits == k.root_fs_bits
+            && e.flags == k.flags
+            && &*e.tag == k.tag
+            && e.matched.as_ref() == k.matched
+        {
+            Some(((idx as u64) + 1, &e.style))
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, hash: u64, k: ShareKey<'_>, style: diting_css::ComputedStyle) -> u64 {
+        if self.entries.len() >= STYLE_SHARE_CAP || self.index.contains_key(&hash) {
+            return self.alloc_unique_id();
+        }
+        let idx = self.entries.len();
+        self.entries.push(ShareEntry {
+            parent_share_id: k.parent_share_id,
+            root_fs_bits: k.root_fs_bits,
+            flags: k.flags,
+            tag: Box::from(k.tag),
+            matched: k.matched.into(),
+            style,
+        });
+        self.index.insert(hash, idx);
+        (idx as u64) + 1
+    }
+}
+
+/// Returns `Some(linked_anchor)` iff every input `cascade_element_indexed`
+/// reads from this element's DOM node is purely determined by `(tag,
+/// is_html_ns, linked_anchor, focus_visible, parent, root_fs, matched_idx)`.
+#[inline]
+fn shareable_element_flags(
+    tag: &str,
+    is_html_ns: bool,
+    attrs: Option<&[diting_dom::tree::Attribute]>,
+) -> Option<bool> {
+    if tag.eq_ignore_ascii_case("dialog")
+        || tag.eq_ignore_ascii_case("input")
+        || tag.eq_ignore_ascii_case("audio")
+        || tag.eq_ignore_ascii_case("iframe")
+        || matches!(tag, "bdi" | "td" | "th" | "tr")
+    {
+        return None;
+    }
+    let mut linked_anchor = false;
+    if let Some(attrs) = attrs {
+        for attr in attrs {
+            let local = attr.name.local.as_str();
+            match local {
+                "style" | "hidden" | "popover" | "lang" | "xml:lang" | "dir" => return None,
+                "clip-path" if !is_html_ns => return None,
+                "href" if tag == "a" => linked_anchor = true,
+                _ => {}
+            }
+        }
+    }
+    Some(linked_anchor)
 }
 
 /// Immutable per-pass parameters shared across recursive cascade walk frames.
@@ -492,7 +665,6 @@ pub(crate) struct CascadeWalkCtx<'a> {
     pub(crate) anim_custom: Option<&'a crate::cascade::AnimCustomOverrides>,
 }
 
-#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn cascade_enter(
     ctx: &CascadeWalkCtx<'_>,
@@ -505,6 +677,8 @@ fn cascade_enter(
     zoom_accum: f32,
     memo: &mut Option<style_memo::MemoRun>,
     parent_version: Option<u64>,
+    parent_share_id: Option<u64>,
+    share_cache: &mut StyleShareCache,
 ) -> Option<WalkFrame> {
     let node = view.get(nid)?;
     let el = node.as_element()?;
@@ -528,128 +702,206 @@ fn cascade_enter(
             &filtered_idx
         }
     };
+    let focus_visible = view.is_focus_visible(nid);
     let key = style_memo::ElemKey {
         nid,
         tag: tag_str,
         matched: matched_idx,
         parent_version,
         root_fs,
-        focus_visible: view.is_focus_visible(nid),
+        focus_visible,
     };
     let t_c = ctx.styles_trace.then(std::time::Instant::now);
     let mut inline_cached: Option<Option<&str>> = None;
-    let (mut cs, fresh) = match memo.as_ref().and_then(|m| m.lookup_with_view(view, &key)) {
-        Some(remembered) => (remembered, None),
-        None => {
-            let inline = node.get_attribute("style");
-            let raw = diting_css::cascade_element_indexed(
-                tag_str,
-                ctx.tree,
-                nid,
-                ctx.rules,
-                matched_idx,
-                parent,
-                inline,
-                root_fs,
-                ctx.viewport,
-            );
-            inline_cached = Some(inline);
-            match memo {
-                Some(_) => (raw.clone(), Some(raw)),
-                None => (raw, None),
-            }
-        }
-    };
-    if let Some(t_c) = t_c {
-        T_CASCADE.with(|c| c.set(c.get() + t_c.elapsed().as_nanos() as u64));
-    }
+    let mut cs: diting_css::ComputedStyle;
+    let my_version: Option<u64>;
+    let mut cached_raw_layout_hash: Option<u64>;
+    let my_share_id: u64;
     let mut anim_custom_changed = false;
-    let mut direct_kf_props: Vec<&str> = Vec::new();
-    if let Some(entries) = ctx.anim_custom.and_then(|m| m.get(&nid))
-        && !entries.is_empty()
+
+    // Fused single-lookup memo hit fast path when `anim_custom` is absent and
+    // the cached element carries no animation.
+    if ctx.anim_custom.is_none()
+        && let Some(m) = memo.as_mut()
+        && let Some((remembered, ver, raw_hash)) =
+            m.lookup_and_touch_fast(view, &key, ctx.has_pseudo)
     {
-        for (k, v) in entries {
-            match v {
-                Some(val) => {
-                    cs.custom.insert(k.clone(), val.clone());
+        cs = remembered;
+        my_version = Some(ver);
+        cached_raw_layout_hash = raw_hash;
+        my_share_id = share_cache.alloc_unique_id();
+        if let Some(t_c) = t_c {
+            T_CASCADE.with(|c| c.set(c.get() + t_c.elapsed().as_nanos() as u64));
+        }
+    } else {
+        let mut shared_id_candidate: Option<u64> = None;
+        let fresh: Option<diting_css::ComputedStyle>;
+        if let Some(remembered) = memo.as_ref().and_then(|m| m.lookup_with_view(view, &key)) {
+            cs = remembered;
+            fresh = None;
+        } else {
+            let is_html_ns = &*el.ns == "http://www.w3.org/1999/xhtml";
+            let share_probe = parent_share_id.and_then(|psid| {
+                if ctx.anim_custom.is_some() {
+                    return None;
+                }
+                let linked_anchor = shareable_element_flags(tag_str, is_html_ns, node.attrs())?;
+                let flags = (is_html_ns as u8)
+                    | ((focus_visible as u8) << 1)
+                    | ((linked_anchor as u8) << 2);
+                let sk = ShareKey {
+                    parent_share_id: psid,
+                    root_fs_bits: root_fs.to_bits(),
+                    flags,
+                    tag: tag_str,
+                    matched: matched_idx,
+                };
+                Some((sk, StyleShareCache::key_hash(sk)))
+            });
+            let raw = if let Some((sk, hash)) = share_probe {
+                if let Some((sid, hit_style)) = share_cache.lookup(hash, sk) {
+                    shared_id_candidate = Some(sid);
+                    inline_cached = Some(None);
+                    hit_style.clone()
+                } else {
+                    let computed = diting_css::cascade_element_indexed(
+                        tag_str,
+                        ctx.tree,
+                        nid,
+                        ctx.rules,
+                        matched_idx,
+                        parent,
+                        None,
+                        root_fs,
+                        ctx.viewport,
+                    );
+                    inline_cached = Some(None);
+                    let sid = share_cache.insert(hash, sk, computed.clone());
+                    shared_id_candidate = Some(sid);
+                    computed
+                }
+            } else {
+                let inline = node.get_attribute("style");
+                inline_cached = Some(inline);
+                diting_css::cascade_element_indexed(
+                    tag_str,
+                    ctx.tree,
+                    nid,
+                    ctx.rules,
+                    matched_idx,
+                    parent,
+                    inline,
+                    root_fs,
+                    ctx.viewport,
+                )
+            };
+            match memo {
+                Some(_) => {
+                    cs = raw.clone();
+                    fresh = Some(raw);
                 }
                 None => {
-                    cs.custom.remove(k);
+                    cs = raw;
+                    fresh = None;
                 }
             }
         }
-        anim_custom_changed = true;
-    }
-    if cs.animation.is_some() {
-        let anim_fonts = diting_css::FontCtx {
-            own: cs.font_size.unwrap_or(root_fs),
-            root: root_fs,
-            viewport_w: ctx.viewport.0,
-            viewport_h: ctx.viewport.1,
-        };
-        if let Some(kf) = cs
-            .animation
-            .as_ref()
-            .and_then(|a| ctx.keyframes.get(&a.name))
+        if let Some(t_c) = t_c {
+            T_CASCADE.with(|c| c.set(c.get() + t_c.elapsed().as_nanos() as u64));
+        }
+        let mut direct_kf_props: Vec<&str> = Vec::new();
+        if let Some(entries) = ctx.anim_custom.and_then(|m| m.get(&nid))
+            && !entries.is_empty()
         {
-            for st in &kf.stops {
-                for (k, _) in &st.decls {
-                    if !k.starts_with("--") && !direct_kf_props.contains(&k.as_str()) {
-                        direct_kf_props.push(k.as_str());
+            for (k, v) in entries {
+                match v {
+                    Some(val) => {
+                        cs.custom.insert(k.clone(), val.clone());
+                    }
+                    None => {
+                        cs.custom.remove(k);
                     }
                 }
             }
-        }
-        if diting_css::sample_css_animation_with_ctx(
-            &mut cs,
-            ctx.keyframes,
-            ctx.css_time,
-            parent,
-            &anim_fonts,
-        ) {
             anim_custom_changed = true;
         }
-    }
-    if anim_custom_changed {
-        let anim_fonts = diting_css::FontCtx {
-            own: cs.font_size.unwrap_or(root_fs),
-            root: root_fs,
-            viewport_w: ctx.viewport.0,
-            viewport_h: ctx.viewport.1,
-        };
-        if let Some(with_var) = cs.raw_custom_with_var.as_deref().cloned() {
-            for (k, raw_v) in with_var {
-                if let Some(sub) = diting_css::substitute_vars(raw_v.trim(), &cs.custom, 0) {
-                    let resolved =
-                        match diting_css::props::compute_registered(&k, &sub, &anim_fonts) {
-                            None => Some(sub),
-                            Some(Some(c)) => Some(c),
-                            Some(None) => None,
-                        };
-                    if let Some(rv) = resolved {
-                        cs.custom.insert(k, rv);
+        if cs.animation.is_some() {
+            let anim_fonts = diting_css::FontCtx {
+                own: cs.font_size.unwrap_or(root_fs),
+                root: root_fs,
+                viewport_w: ctx.viewport.0,
+                viewport_h: ctx.viewport.1,
+            };
+            if let Some(kf) = cs
+                .animation
+                .as_ref()
+                .and_then(|a| ctx.keyframes.get(&a.name))
+            {
+                for st in &kf.stops {
+                    for (k, _) in &st.decls {
+                        if !k.starts_with("--") && !direct_kf_props.contains(&k.as_str()) {
+                            direct_kf_props.push(k.as_str());
+                        }
                     }
                 }
             }
+            if diting_css::sample_css_animation_with_ctx(
+                &mut cs,
+                ctx.keyframes,
+                ctx.css_time,
+                parent,
+                &anim_fonts,
+            ) {
+                anim_custom_changed = true;
+            }
         }
-        let inline_ref = inline_cached.unwrap_or_else(|| node.get_attribute("style"));
-        diting_css::reapply_var_decls(
-            &mut cs,
-            ctx.rules,
-            matched_idx,
-            inline_ref,
-            &anim_fonts,
-            parent,
-            &direct_kf_props,
-        );
+        if anim_custom_changed {
+            let anim_fonts = diting_css::FontCtx {
+                own: cs.font_size.unwrap_or(root_fs),
+                root: root_fs,
+                viewport_w: ctx.viewport.0,
+                viewport_h: ctx.viewport.1,
+            };
+            if let Some(with_var) = cs.raw_custom_with_var.as_deref().cloned() {
+                for (k, raw_v) in with_var {
+                    if let Some(sub) = diting_css::substitute_vars(raw_v.trim(), &cs.custom, 0) {
+                        let resolved =
+                            match diting_css::props::compute_registered(&k, &sub, &anim_fonts) {
+                                None => Some(sub),
+                                Some(Some(c)) => Some(c),
+                                Some(None) => None,
+                            };
+                        if let Some(rv) = resolved {
+                            cs.custom.insert(k, rv);
+                        }
+                    }
+                }
+            }
+            let inline_ref = inline_cached.unwrap_or_else(|| node.get_attribute("style"));
+            diting_css::reapply_var_decls(
+                &mut cs,
+                ctx.rules,
+                matched_idx,
+                inline_ref,
+                &anim_fonts,
+                parent,
+                &direct_kf_props,
+            );
+        }
+        let (v, h) = match memo.as_mut() {
+            Some(m) => {
+                let (v, h) = m.record_with_view(view, &key, fresh, &cs);
+                (Some(v), h)
+            }
+            None => (None, None),
+        };
+        my_version = v;
+        cached_raw_layout_hash = h;
+        my_share_id = match shared_id_candidate {
+            Some(sid) if !anim_custom_changed && cs.animation.is_none() => sid,
+            _ => share_cache.alloc_unique_id(),
+        };
     }
-    let (my_version, cached_raw_layout_hash) = match memo.as_mut() {
-        Some(m) => {
-            let (v, h) = m.record_with_view(view, &key, fresh, &cs);
-            (Some(v), h)
-        }
-        None => (None, None),
-    };
     let raw_z = zoom_accum * cs.zoom_declared.unwrap_or(1.0);
     let z = if raw_z.is_finite() && raw_z > 0.0 {
         raw_z.clamp(1e-4, 1e4)
@@ -661,9 +913,10 @@ fn cascade_enter(
     {
         apply_counter_modifiers(counters, &cs.counter_reset, &cs.counter_increment, depth);
     }
+    let mut pseudo_cacheable = true;
     let before_pseudo = if ctx.has_pseudo {
         let t_p = ctx.styles_trace.then(std::time::Instant::now);
-        let before = pseudo_styles(
+        let (before, hash_valid, cacheable) = pseudo_styles(
             ctx,
             ctx.buckets.get_pseudo(0, nid.index()),
             nid,
@@ -675,6 +928,10 @@ fn cascade_enter(
             memo,
             my_version.unwrap_or(style_memo::ROOT_PARENT),
         );
+        if !hash_valid {
+            cached_raw_layout_hash = None;
+        }
+        pseudo_cacheable &= cacheable;
         if let Some(t_p) = t_p {
             T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
         }
@@ -730,12 +987,15 @@ fn cascade_enter(
     if let Some(t_ch) = t_ch {
         T_CHILDREN.with(|c| c.set(c.get() + t_ch.elapsed().as_nanos() as u64));
     }
+    let _ = anim_custom_changed;
     Some(WalkFrame {
         nid,
         cs,
         before_pseudo,
         my_version,
+        my_share_id,
         cached_raw_layout_hash,
+        pseudo_cacheable,
         z,
         root_fs,
         child_root_fs,
@@ -744,7 +1004,6 @@ fn cascade_enter(
     })
 }
 
-#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn cascade_leave(
     ctx: &CascadeWalkCtx<'_>,
@@ -755,7 +1014,7 @@ fn cascade_leave(
 ) {
     let after_pseudo = if ctx.has_pseudo {
         let t_p = ctx.styles_trace.then(std::time::Instant::now);
-        let after = pseudo_styles(
+        let (after, hash_valid, cacheable) = pseudo_styles(
             ctx,
             ctx.buckets.get_pseudo(1, frame.nid.index()),
             frame.nid,
@@ -767,6 +1026,10 @@ fn cascade_leave(
             memo,
             frame.my_version.unwrap_or(style_memo::ROOT_PARENT),
         );
+        if !hash_valid {
+            frame.cached_raw_layout_hash = None;
+        }
+        frame.pseudo_cacheable &= cacheable;
         if let Some(t_p) = t_p {
             T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
         }
@@ -798,15 +1061,15 @@ fn cascade_leave(
         frame.cs.zoom_accum = 1.0;
     }
     if let Some(m) = memo.as_mut() {
-        let is_plain_raw = !zoomed
-            && frame.cs.pseudos.is_none()
+        let can_cache_hash = !zoomed
+            && frame.pseudo_cacheable
             && frame.cs.animation.is_none()
             && ctx.anim_custom.is_none();
         m.record_final_layout_hash(
             frame.nid,
             &frame.cs,
             frame.cached_raw_layout_hash,
-            is_plain_raw,
+            can_cache_hash,
         );
     }
     out.insert(frame.nid, frame.cs);
@@ -830,6 +1093,8 @@ pub(crate) fn visit(
         return;
     }
     let view = ctx.tree.read_view();
+    let mut share_cache = StyleShareCache::new();
+    let root_share_id = if parent.is_none() { Some(0) } else { None };
     let Some(root_frame) = cascade_enter(
         ctx,
         &view,
@@ -841,6 +1106,8 @@ pub(crate) fn visit(
         zoom_accum,
         memo,
         parent_version,
+        root_share_id,
+        &mut share_cache,
     ) else {
         return;
     };
@@ -878,27 +1145,36 @@ pub(crate) fn visit(
             }
         };
         if let Some((child_id, alt_inherit)) = next_step {
-            let child_depth = stack.last().expect("non-empty").depth + 1;
+            let (child_depth, child_root_fs, child_z, p_ver, p_share) = {
+                let top = stack.last().expect("non-empty");
+                let (p_ver, p_share) = match alt_inherit {
+                    None => (top.my_version, Some(top.my_share_id)),
+                    Some(_) => (None, None),
+                };
+                (top.depth + 1, top.child_root_fs, top.z, p_ver, p_share)
+            };
             if child_depth > MAX_CASCADE_DEPTH {
                 continue;
             }
             let next_frame = {
                 let top = stack.last().expect("non-empty");
-                let (p_style, p_ver) = match alt_inherit {
-                    None => (Some(&top.cs), top.my_version),
-                    Some(inherit_from) => (Some(out.get(&inherit_from).unwrap_or(&top.cs)), None),
+                let p_style = match alt_inherit {
+                    None => Some(&top.cs),
+                    Some(inherit_from) => Some(out.get(&inherit_from).unwrap_or(&top.cs)),
                 };
                 cascade_enter(
                     ctx,
                     &view,
                     child_id,
                     p_style,
-                    top.child_root_fs,
+                    child_root_fs,
                     counters,
                     child_depth,
-                    top.z,
+                    child_z,
                     memo,
                     p_ver,
+                    p_share,
+                    &mut share_cache,
                 )
             };
             if let Some(frame) = next_frame {
@@ -911,6 +1187,7 @@ pub(crate) fn visit(
     }
 }
 
+/// Returns `(pseudo_style, existing_layout_hash_still_valid, pseudo_cacheable)`.
 #[allow(clippy::too_many_arguments)]
 fn pseudo_styles(
     ctx: &CascadeWalkCtx<'_>,
@@ -923,9 +1200,10 @@ fn pseudo_styles(
     kind: usize,
     memo: &mut Option<style_memo::MemoRun>,
     host_version: u64,
-) -> Option<Box<diting_css::ComputedStyle>> {
+) -> (Option<Box<diting_css::ComputedStyle>>, bool, bool) {
     if bucket.is_empty() {
-        return None;
+        let valid = memo.as_mut().is_none_or(|m| m.confirm_no_pseudo(nid, kind));
+        return (None, valid, true);
     }
     let filtered_idx: Vec<(usize, u32)>;
     let matched_idx: &[(usize, u32)] = match ctx.gated {
@@ -942,7 +1220,8 @@ fn pseudo_styles(
                 })
                 .collect();
             if filtered_idx.is_empty() {
-                return None;
+                let valid = memo.as_mut().is_none_or(|m| m.confirm_no_pseudo(nid, kind));
+                return (None, valid, true);
             }
             &filtered_idx
         }
@@ -952,7 +1231,8 @@ fn pseudo_styles(
         .iter()
         .any(|&(ri, _)| pseudo_content_rule.get(ri).copied().unwrap_or(false))
     {
-        return None;
+        let valid = memo.as_mut().is_none_or(|m| m.confirm_no_pseudo(nid, kind));
+        return (None, valid, true);
     }
     if let Some(cached) = memo
         .as_ref()
@@ -965,8 +1245,8 @@ fn pseudo_styles(
             P_HITS.with(|c| c.set(c.get() + 1));
         }
         return match cached {
-            style_memo::PseudoLookup::Style(style) => Some(style),
-            style_memo::PseudoLookup::NoContent => None,
+            style_memo::PseudoLookup::Style(style) => (Some(style), true, true),
+            style_memo::PseudoLookup::NoContent => (None, true, true),
         };
     }
     if let Some(m) = memo.as_mut() {
@@ -997,7 +1277,7 @@ fn pseudo_styles(
         if let Some(m) = memo.as_mut() {
             m.record_pseudo(nid, kind, matched_idx, host_version, None, cacheable);
         }
-        return None;
+        return (None, false, cacheable);
     };
     let quotes = p.quotes.clone();
     let mut out = String::new();
@@ -1016,5 +1296,5 @@ fn pseudo_styles(
     if let Some(m) = memo.as_mut() {
         m.record_pseudo(nid, kind, matched_idx, host_version, Some(&p), cacheable);
     }
-    Some(Box::new(p))
+    (Some(Box::new(p)), false, cacheable)
 }

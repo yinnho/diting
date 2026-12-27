@@ -352,10 +352,7 @@ fn walk(
     if depth >= MAX_SCROLLBAR_WALK_DEPTH {
         return;
     }
-    let Ok(children) = solved.taffy_tree.children(node) else {
-        return;
-    };
-    for c in children {
+    for &c in solved.taffy_tree.children_slice(node) {
         let Ok(l) = solved.taffy_tree.layout(c) else {
             continue;
         };
@@ -553,9 +550,11 @@ pub(crate) fn pre_check_viewport_vertical(
         {
             return true;
         }
-        if matches!(s.width, Some(Length::Calc { .. }))
-            || matches!(s.min_width, Some(Length::Calc { .. }))
-            || matches!(s.max_width, Some(Length::Calc { .. }))
+        let native_calc = crate::style_map::can_native_calc_width(s);
+        if !native_calc
+            && (matches!(s.width, Some(Length::Calc { .. }))
+                || matches!(s.min_width, Some(Length::Calc { .. }))
+                || matches!(s.max_width, Some(Length::Calc { .. })))
         {
             return true;
         }
@@ -566,7 +565,10 @@ pub(crate) fn pre_check_viewport_vertical(
                 || s.padding.left.is_some()
                 || s.padding.right.is_some()
                 || s.border_style.is_some();
-            if (is_pct(s.width) || is_pct(s.min_width) || is_pct(s.max_width)) && any_pb {
+            if (!native_calc || pct_pad)
+                && (is_pct(s.width) || is_pct(s.min_width) || is_pct(s.max_width))
+                && any_pb
+            {
                 return true;
             }
             if matches!(s.width, Some(Length::Px(_))) && pct_pad {
@@ -633,13 +635,11 @@ impl SolvedGeometry {
             if !has_pseudos {
                 continue;
             }
-            let Ok(children) = self.taffy_tree.children(tnid) else {
-                continue;
-            };
+            let children = self.taffy_tree.children_slice(tnid);
             let mut max_r = 0.0f32;
             let mut max_b = 0.0f32;
             let mut found = false;
-            for c in children {
+            for &c in children {
                 if !matches!(
                     self.taffy_tree.get_node_context(c),
                     Some(crate::text_run::TextLeaf::Pseudo { .. })

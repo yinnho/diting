@@ -121,6 +121,7 @@ pub(crate) fn with_alpha(c: [u8; 4], a: f32) -> [u8; 4] {
 #[derive(Clone, Copy)]
 pub(crate) struct Ctx<'a> {
     pub(crate) tree: &'a DomTree,
+    pub(crate) dom_view: &'a diting_dom::DomReadView<'a>,
     pub(crate) taffy_tree: &'a TaffyTree<TextLeaf>,
     pub(crate) node_map: &'a HashMap<diting_taffy::tree::NodeId, NodeId>,
     pub(crate) styles: &'a HashMap<NodeId, ComputedStyle>,
@@ -132,6 +133,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) viewport_width: f32,
     pub(crate) viewport_height: f32,
     pub(crate) collect_paint: bool,
+    pub(crate) compute_ink: bool,
     pub(crate) record_abs_by_node: bool,
 }
 
@@ -195,7 +197,6 @@ fn collect_depth(
         return;
     }
     let Ctx {
-        tree,
         taffy_tree,
         node_map,
         styles,
@@ -613,7 +614,7 @@ fn collect_depth(
         if out.items.len() > rec {
             out.node_first_item.entry(node).or_insert(rec);
         }
-    } else {
+    } else if cx.compute_ink {
         // Geometry-only collect: fold bare-text ink extent directly without
         // cloning strings, shaping tokens, or allocating PaintItem::Text.
         let fold_ink = |out_ink: &mut (f32, f32), text: &str, fs: f32, lh: f32, wrap: f32| {
@@ -696,149 +697,158 @@ fn collect_depth(
     // App. E step 5: a float paints above the in-flow blocks and text
     // of its own band), positioned z-auto 2 above. Same-z ties keep
     // tree order; text leaves are always in-flow.
-    let children = taffy_tree.children(node).unwrap_or_default().to_vec();
-    // Cross-parent z (the narrow slice): a positioned z>0 child of a
-    // NON-stacking-context parent must hoist past it — in Chrome,
-    // A{relative}>B{absolute z:5} out-paints A's later sibling
-    // C{relative z:1}. This frame is a BARRIER when it consumes such
-    // children locally: a stacking context, a clipper (a hoisted range
-    // would tear its Clip/PopClip pair), or a sticky subtree (its
-    // shift span must stay contiguous). Every bracket producer implies
-    // a barrier condition — xf_bracket needs a transform, clips needs
-    // clips_descendants — so a hoisted subtree can never land inside
-    // someone else's brackets. Negative z stays per-parent: the linear
-    // walk cannot emit before this node's own background, and a neg-z
-    // child already paints above it today (pre-existing inaccuracy,
-    // out of this slice). The synthetic ICB is not in node_map →
-    // always a barrier.
-    // Row-group wrappers hoisted into a z band by their member rows
-    // (look-through below) carry positioned subtrees without being
-    // stacking contexts themselves — they must stop escapes at the
-    // band slot, or their recursion would append back into the
-    // consuming barrier's `below` after it drained.
-    let self_is_group = node_map
-        .get(&node)
-        .and_then(|d| {
-            tree.with_node(*d, |n| {
-                n.as_element()
-                    .map(|e| {
-                        matches!(
-                            e.local.to_ascii_lowercase().as_str(),
-                            "thead" | "tbody" | "tfoot"
-                        )
-                    })
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
-    let barrier = self_is_group
-        || match node_map.get(&node).and_then(|d| styles.get(d)) {
-            None => true,
-            Some(s) => {
-                establishes_stacking_context(s)
-                    || s.clips_descendants()
-                    || s.position == Some(PositionMode::Sticky)
-            }
-        };
-    let mut neg: Vec<(i32, usize)> = Vec::new();
-    let mut mid: Vec<(i32, usize)> = Vec::new();
-    let mut pos: Vec<(i32, usize)> = Vec::new();
-    // z>0 children this non-barrier frame defers up to the barrier.
-    let mut pending: Vec<ZEscape> = Vec::new();
-    band_children(
-        cx,
-        &children,
-        abs,
-        raw_abs,
-        alpha,
-        barrier,
-        child_xf,
-        &text_gradient,
-        &mut neg,
-        &mut mid,
-        &mut pos,
-        &mut pending,
-    );
-    neg.sort_by_key(|(z, _)| *z);
-    mid.sort_by_key(|(lvl, _)| *lvl);
-    pos.sort_by_key(|(z, _)| *z);
-    // Emission, neg → mid → pos as before. `below` catches escapes
-    // bubbled up from non-context mid children — neg/pos children carry
-    // z≠0, are themselves contexts, and consume locally, so only the
-    // mid band can hand escapes up.
-    let mut below: Vec<ZEscape> = Vec::new();
-    macro_rules! emit {
-        ($n:expr, $o:expr, $ro:expr, $x:expr, $a:expr, $g:expr) => {
-            collect_depth(cx, out, &mut below, $n, $o, $ro, $x, $a, $g, depth + 1)
-        };
-    }
-    for (_, i) in neg {
-        emit!(
-            children[i],
+    let children = taffy_tree.children_slice(node);
+    if !children.is_empty() {
+        // Cross-parent z (the narrow slice): a positioned z>0 child of a
+        // NON-stacking-context parent must hoist past it — in Chrome,
+        // A{relative}>B{absolute z:5} out-paints A's later sibling
+        // C{relative z:1}. This frame is a BARRIER when it consumes such
+        // children locally: a stacking context, a clipper (a hoisted range
+        // would tear its Clip/PopClip pair), or a sticky subtree (its
+        // shift span must stay contiguous). Every bracket producer implies
+        // a barrier condition — xf_bracket needs a transform, clips needs
+        // clips_descendants — so a hoisted subtree can never land inside
+        // someone else's brackets. Negative z stays per-parent: the linear
+        // walk cannot emit before this node's own background, and a neg-z
+        // child already paints above it today (pre-existing inaccuracy,
+        // out of this slice). The synthetic ICB is not in node_map →
+        // always a barrier.
+        // Row-group wrappers hoisted into a z band by their member rows
+        // (look-through below) carry positioned subtrees without being
+        // stacking contexts themselves — they must stop escapes at the
+        // band slot, or their recursion would append back into the
+        // consuming barrier's `below` after it drained.
+        let self_is_group = node_map.get(&node).is_some_and(|d| {
+            cx.dom_view
+                .get(*d)
+                .and_then(|n| n.as_element())
+                .is_some_and(|e| {
+                    let l = e.local.as_str();
+                    l.eq_ignore_ascii_case("thead")
+                        || l.eq_ignore_ascii_case("tbody")
+                        || l.eq_ignore_ascii_case("tfoot")
+                })
+        });
+        let barrier = self_is_group
+            || match node_map.get(&node).and_then(|d| styles.get(d)) {
+                None => true,
+                Some(s) => {
+                    establishes_stacking_context(s)
+                        || s.clips_descendants()
+                        || s.position == Some(PositionMode::Sticky)
+                }
+            };
+        let mut neg: Vec<(i32, usize)> = Vec::new();
+        let mut mid: Vec<(i32, usize)> = Vec::with_capacity(children.len());
+        let mut pos: Vec<(i32, usize)> = Vec::new();
+        // z>0 children this non-barrier frame defers up to the barrier.
+        let mut pending: Vec<ZEscape> = Vec::new();
+        band_children(
+            cx,
+            children,
             abs,
             raw_abs,
-            child_xf,
             alpha,
-            text_gradient.as_ref()
-        );
-    }
-    for (_, i) in mid {
-        emit!(
-            children[i],
-            abs,
-            raw_abs,
+            barrier,
             child_xf,
-            alpha,
-            text_gradient.as_ref()
+            &text_gradient,
+            &mut neg,
+            &mut mid,
+            &mut pos,
+            &mut pending,
         );
-    }
-    // Positive band: own z>0 children merged with the bubbled escapes,
-    // stable-sorted by z — own children precede escapes on equal z
-    // (direct children ahead of hoisted descendants). ONLY a barrier
-    // may consume escapes here; a non-barrier frame hands `below` up
-    // untouched with its own pending, or a nephew would settle at this
-    // frame's level instead of the real stacking context.
-    enum PosSlot {
-        Own(usize),
-        Up(ZEscape),
-    }
-    let mut seq: Vec<(i32, PosSlot)> = pos.into_iter().map(|(z, i)| (z, PosSlot::Own(i))).collect();
-    if barrier {
-        seq.extend(below.drain(..).map(|e| (e.z, PosSlot::Up(e))));
-    }
-    seq.sort_by_key(|(z, _)| *z);
-    for (_, slot) in seq {
-        match slot {
-            PosSlot::Own(i) => {
-                emit!(
-                    children[i],
-                    abs,
-                    raw_abs,
-                    child_xf,
-                    alpha,
-                    text_gradient.as_ref()
-                )
-            }
-            PosSlot::Up(e) => emit!(
-                e.child,
-                e.offset,
-                e.raw_offset,
-                e.xf,
-                e.alpha,
-                e.gradient.as_ref()
-            ),
+        if neg.len() > 1 {
+            neg.sort_by_key(|(z, _)| *z);
         }
-    }
-    if barrier {
-        // Pos-band emission targets are all contexts, so `below` is
-        // empty again here — asserted rather than assumed.
-        debug_assert!(below.is_empty());
-    } else {
-        // Hand the deferred band to the parent frame's walk: own
-        // pending children first, then bubbled nephews, matching the
-        // own-before-escapes tie rule above.
-        escaped.append(&mut pending);
-        escaped.append(&mut below);
+        if mid.len() > 1 && mid.iter().any(|(lvl, _)| *lvl != mid[0].0) {
+            mid.sort_by_key(|(lvl, _)| *lvl);
+        }
+        if pos.len() > 1 {
+            pos.sort_by_key(|(z, _)| *z);
+        }
+        // Emission, neg → mid → pos as before. `below` catches escapes
+        // bubbled up from non-context mid children — neg/pos children carry
+        // z≠0, are themselves contexts, and consume locally, so only the
+        // mid band can hand escapes up.
+        let mut below: Vec<ZEscape> = Vec::new();
+        macro_rules! emit {
+            ($n:expr, $o:expr, $ro:expr, $x:expr, $a:expr, $g:expr) => {
+                collect_depth(cx, out, &mut below, $n, $o, $ro, $x, $a, $g, depth + 1)
+            };
+        }
+        for (_, i) in neg {
+            emit!(
+                children[i],
+                abs,
+                raw_abs,
+                child_xf,
+                alpha,
+                text_gradient.as_ref()
+            );
+        }
+        for (_, i) in mid {
+            emit!(
+                children[i],
+                abs,
+                raw_abs,
+                child_xf,
+                alpha,
+                text_gradient.as_ref()
+            );
+        }
+        // Positive band: own z>0 children merged with the bubbled escapes,
+        // stable-sorted by z — own children precede escapes on equal z
+        // (direct children ahead of hoisted descendants). ONLY a barrier
+        // may consume escapes here; a non-barrier frame hands `below` up
+        // untouched with its own pending, or a nephew would settle at this
+        // frame's level instead of the real stacking context.
+        if !pos.is_empty() || (barrier && !below.is_empty()) {
+            enum PosSlot {
+                Own(usize),
+                Up(ZEscape),
+            }
+            let mut seq: Vec<(i32, PosSlot)> =
+                pos.into_iter().map(|(z, i)| (z, PosSlot::Own(i))).collect();
+            if barrier {
+                seq.extend(below.drain(..).map(|e| (e.z, PosSlot::Up(e))));
+            }
+            if seq.len() > 1 {
+                seq.sort_by_key(|(z, _)| *z);
+            }
+            for (_, slot) in seq {
+                match slot {
+                    PosSlot::Own(i) => {
+                        emit!(
+                            children[i],
+                            abs,
+                            raw_abs,
+                            child_xf,
+                            alpha,
+                            text_gradient.as_ref()
+                        )
+                    }
+                    PosSlot::Up(e) => emit!(
+                        e.child,
+                        e.offset,
+                        e.raw_offset,
+                        e.xf,
+                        e.alpha,
+                        e.gradient.as_ref()
+                    ),
+                }
+            }
+        }
+        if barrier {
+            // Pos-band emission targets are all contexts, so `below` is
+            // empty again here — asserted rather than assumed.
+            debug_assert!(below.is_empty());
+        } else {
+            // Hand the deferred band to the parent frame's walk: own
+            // pending children first, then bubbled nephews, matching the
+            // own-before-escapes tie rule above.
+            escaped.append(&mut pending);
+            escaped.append(&mut below);
+        }
     }
     if cx.collect_paint {
         // Sticky v2: the scroller's span closes before the PopClip — the

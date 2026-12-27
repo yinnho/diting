@@ -4,6 +4,7 @@
 //! 1,500-line god-file cap (ARCHITECTURE.md §6 P2) while keeping index
 //! assembly, temporary sub-bucket overlays, and element probing together.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rustc_hash::FxHashMap;
@@ -308,6 +309,53 @@ pub(super) fn compact_hit_maps(
     pseudo_hits.shrink_to_fit();
 }
 
+struct ProbeScratch {
+    caches: diting_selectors::context::SelectorCaches,
+    anc_bloom: AncestorBloom,
+    candidates: Vec<usize>,
+}
+
+impl ProbeScratch {
+    fn new() -> Self {
+        Self {
+            caches: diting_selectors::context::SelectorCaches::default(),
+            anc_bloom: AncestorBloom::new(),
+            candidates: Vec::with_capacity(32),
+        }
+    }
+}
+
+thread_local! {
+    static PROBE_SCRATCH: RefCell<Option<ProbeScratch>> = const { RefCell::new(None) };
+}
+
+struct ScratchGuard(Option<ProbeScratch>);
+
+impl ScratchGuard {
+    fn take() -> Self {
+        let s = PROBE_SCRATCH.with(|cell| cell.borrow_mut().take());
+        Self(Some(s.unwrap_or_else(ProbeScratch::new)))
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            if s.candidates.capacity() > 4096 {
+                s.candidates = Vec::with_capacity(32);
+            } else {
+                s.candidates.clear();
+            }
+            PROBE_SCRATCH.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(s);
+                }
+            });
+        }
+    }
+}
+
 impl DomTree {
     /// Selector-side compilation shared by the full and incremental faces:
     /// parsed selector lists, specificities, pseudo routing, and the
@@ -442,9 +490,13 @@ impl DomTree {
             };
             (qm, isolate_outer_shadow && !inner.shadow_roots.is_empty())
         };
-        let mut caches = diting_selectors::context::SelectorCaches::default();
-        let mut anc_bloom = AncestorBloom::new();
-        let mut candidates: Vec<usize> = Vec::new();
+        let mut guard = ScratchGuard::take();
+        let scratch = guard.0.as_mut().expect("scratch initialized");
+        scratch.caches = diting_selectors::context::SelectorCaches::default();
+        let caches = &mut scratch.caches;
+        let anc_bloom = &mut scratch.anc_bloom;
+        let candidates = &mut scratch.candidates;
+        let mut bloom_needs_seed = true;
         let mut last_shadow_parent: Option<(NodeId, bool)> = None;
         for desc_id in probe_ids {
             candidates.clear();
@@ -495,7 +547,7 @@ impl DomTree {
                                 name.local.as_str(),
                                 index.quirks,
                                 is_root,
-                                &mut candidates,
+                                candidates,
                             );
                             let parent_elem = n.parent.filter(|&p| {
                                 inner.generations.get(p.index()).copied() == Some(p.generation())
@@ -530,17 +582,23 @@ impl DomTree {
                     continue;
                 }
             }
-            anc_bloom.sync_to_parent(self, parent_elem);
+            if bloom_needs_seed {
+                let view = self.read_view();
+                anc_bloom.seed_from_view(&view, parent_elem);
+                bloom_needs_seed = false;
+            } else {
+                anc_bloom.sync_to_parent(self, parent_elem);
+            }
             let mut context = MatchingContext::new(
                 MatchingMode::Normal,
                 Some(anc_bloom.filter()),
-                &mut caches,
+                caches,
                 quirks_mode,
                 NeedsSelectorFlags::No,
                 MatchingForInvalidation::No,
             );
             let element = DomElement::new(self, desc_id);
-            for &ri in &candidates {
+            for &ri in candidates.iter() {
                 let rh = &index.rule_hashes[ri];
                 if let Some(list) = index.rules[ri].plain.as_ref()
                     && let Some(spec) = matched_selector_specificity(

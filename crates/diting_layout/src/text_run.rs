@@ -1117,54 +1117,17 @@ pub(crate) fn run_tokens(
 ) -> std::sync::Arc<[text::Token]> {
     memo.borrow_mut()
         .get_or_insert_with(|| {
-            // #275: a <br> folded into a clamped run rides as U+2028
-            // markers. They must never reach tokenize_ws — under Normal
-            // the marker is Unicode whitespace and would collapse to a
-            // space — so split on it first, tokenize each span under the
-            // run's own white-space, and splice zero-width forced-break
-            // tokens between (the same is_break the pre family rides).
-            if !text.contains('\u{2028}') {
-                text::tokens_of(
-                    text,
-                    font_size,
-                    bold,
-                    fonts,
-                    mono,
-                    word_spacing,
-                    ws,
-                    small_caps,
-                    han,
-                )
-                .into()
-            } else {
-                let mut out: Vec<text::Token> = Vec::new();
-                for (i, piece) in text.split('\u{2028}').enumerate() {
-                    if i > 0 {
-                        out.push(text::Token {
-                            text: "\u{2028}".to_string(),
-                            width: 0.0,
-                            is_space: false,
-                            is_break: true,
-                            scale: 1.0,
-                            is_ellipsis: false,
-                            is_shy: false,
-                            hyphen_width: 0.0,
-                        });
-                    }
-                    out.extend(text::tokens_of(
-                        piece,
-                        font_size,
-                        bold,
-                        fonts,
-                        mono,
-                        word_spacing,
-                        ws,
-                        small_caps,
-                        han,
-                    ));
-                }
-                out.into()
-            }
+            text::cached_run_tokens(
+                text,
+                font_size,
+                bold,
+                fonts,
+                mono,
+                word_spacing,
+                ws,
+                small_caps,
+                han,
+            )
         })
         .clone()
 }
