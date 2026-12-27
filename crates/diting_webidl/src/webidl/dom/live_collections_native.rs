@@ -791,8 +791,11 @@ fn hc_named_query(
         with_hc_holder_realm(scope, holder, |rscope, global| {
             let arr = native_hc_array(rscope, global, holder, packed);
             if lookup_single(rscope, arr, &name).is_some() {
-                // LegacyUnenumerableNamedProperties: READ_ONLY (1) | DONT_ENUM (2) = 3.
-                rv.set_int32(3);
+                // Return DONT_ENUM (2) without READ_ONLY so `Object.create(collection)`
+                // can define shadowing own properties on the receiver per WebIDL §3.9.2,
+                // while `hc_named_definer` + `hc_named_descriptor` enforce read-only
+                // semantics directly on the `HTMLCollection` itself.
+                rv.set_int32(2);
                 return v8::Intercepted::kYes;
             }
             v8::Intercepted::kNo
@@ -877,24 +880,6 @@ fn hc_named_reject_if_supported(
     v8::Intercepted::kNo
 }
 
-fn hc_named_setter(
-    scope: &mut v8::PinScope<'_, '_>,
-    key: Local<'_, v8::Name>,
-    _value: Local<'_, v8::Value>,
-    args: v8::PropertyCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<v8::Boolean>,
-) -> v8::Intercepted {
-    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
-        hc_named_reject_if_supported(
-            scope,
-            key,
-            &args,
-            &mut rv,
-            "Failed to set a named property on 'HTMLCollection': Named property setter is not supported.",
-        )
-    })
-}
-
 fn hc_named_definer(
     scope: &mut v8::PinScope<'_, '_>,
     key: Local<'_, v8::Name>,
@@ -970,7 +955,6 @@ fn get_or_build_live_hc_template<'s>(
     inst.set_named_property_handler(
         v8::NamedPropertyHandlerConfiguration::new()
             .getter(hc_named_getter)
-            .setter(hc_named_setter)
             .query(hc_named_query)
             .deleter(hc_named_deleter)
             .enumerator(hc_named_enumerator)
