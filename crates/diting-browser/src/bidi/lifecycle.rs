@@ -23,7 +23,6 @@ use super::hub::{
 use super::remote_value::{BIDI_CHANNEL_PREFIX, BIDI_EV_PREFIX, bidi_bootstrap_script};
 
 /// Snapshot a browsing context's lock-free handle (`BidiContextRef`).
-#[allow(dead_code)] // Consumed by Wave 2 domain commands.
 pub(crate) async fn resolve_context(
     hub: &BidiHub,
     sid: &str,
@@ -76,7 +75,6 @@ pub(crate) async fn resolve_context(
 }
 
 /// Resolve a W3C BiDi `script.Target` (`{ realm }` or `{ context, sandbox? }`).
-#[allow(dead_code)] // Consumed by Wave 2 `script.rs`.
 pub(crate) async fn resolve_target(
     hub: &BidiHub,
     sid: &str,
@@ -210,7 +208,6 @@ pub(crate) async fn resolve_target(
 }
 
 /// Resolve `(user_context_id, CookieJar, optional_engine_session)` for `storage.*`.
-#[allow(dead_code)] // Consumed by Wave 2 `storage.rs`.
 pub(crate) async fn resolve_user_context_jar(
     hub: &BidiHub,
     sid: &str,
@@ -783,7 +780,6 @@ fn emit_destroyed_context_and_realms_locked(session: &mut BidiSession, slot: &Bi
 
 /// Close one browsing context inside `sid`, emitting `script.realmDestroyed`
 /// and `browsingContext.contextDestroyed`.
-#[allow(dead_code)] // Called by Wave 2 `browsingContext.close` and `browser.removeUserContext`.
 pub(crate) async fn close_bidi_context(
     hub: &BidiHub,
     sid: &str,

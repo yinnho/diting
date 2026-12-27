@@ -29,7 +29,6 @@ pub(crate) struct BidiError {
     pub message: String,
 }
 
-#[allow(dead_code)] // Wave 2 domain modules consume the full W3C BiDi error set.
 impl BidiError {
     pub(crate) fn new(error: &'static str, msg: impl Into<String>) -> Self {
         Self {
@@ -94,6 +93,7 @@ impl BidiError {
         Self::new("unknown error", msg)
     }
 
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(crate) fn unable_to_capture_screen(msg: impl Into<String>) -> Self {
         Self::new("unable to capture screen", msg)
     }
@@ -106,6 +106,7 @@ impl BidiError {
         Self::new("unable to set file input", msg)
     }
 
+    #[allow(dead_code)] // Reserved W3C BiDi standard error constructor.
     pub(crate) fn unable_to_close_driver(msg: impl Into<String>) -> Self {
         Self::new("unable to close driver", msg)
     }

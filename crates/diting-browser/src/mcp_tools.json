@@ -1,0 +1,655 @@
+[
+  {
+    "name": "diting_health",
+    "description": "Report Diting engine version, commit, embedded V8 version, RSS memory, and enabled build capabilities.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Engine Health",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "diting_fetch",
+    "description": "Fetch one web page ('url') or a batch of up to 32 pages concurrently ('urls') with tiered rendering (fast HTTP or built-in V8 SPA execution, zero Chromium) and return clean Markdown, text, or HTML, with optional JS global extraction and XHR capture.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Target HTTP/HTTPS URL to fetch (provide either 'url' or 'urls')."
+        },
+        "urls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Batch of up to 32 HTTP/HTTPS URLs to fetch concurrently in input order (mutually exclusive with 'url')."
+        },
+        "concurrency": {
+          "type": "integer",
+          "description": "Max concurrent fetches when 'urls' is used (default 4, clamped to 1..=8)."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "markdown",
+            "citations",
+            "text",
+            "html"
+          ],
+          "description": "Output format (default: markdown; 'citations' folds inline links into numbered [text][1] references to cut body tokens)."
+        },
+        "selector": {
+          "type": "string",
+          "description": "Optional CSS selector to scope extracted content."
+        },
+        "exclude_selectors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional CSS selectors whose matching subtrees are dropped before Markdown conversion (e.g. [\".sidebar\", \".ads\"])."
+        },
+        "reference_links": {
+          "type": "boolean",
+          "description": "Fold inline Markdown links into numbered [text][1] citations and return a deduplicated 'references' array."
+        },
+        "chunks": {
+          "type": "boolean",
+          "description": "Also split returned Markdown into heading-aware RAG chunks ('chunks' array)."
+        },
+        "chunk_max_chars": {
+          "type": "integer",
+          "description": "Max characters per chunk when chunks=true (default 2000)."
+        },
+        "tables": {
+          "type": "boolean",
+          "description": "Also extract HTML <table> elements as structured JSON ('tables' array)."
+        },
+        "render_tier": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "http",
+            "browser"
+          ],
+          "description": "auto (default) upgrades from HTTP to V8 only if JS rendering is needed."
+        },
+        "wait_until": {
+          "type": "string",
+          "enum": [
+            "domcontentloaded",
+            "load",
+            "networkidle",
+            "domstable",
+            "done"
+          ],
+          "description": "Explicit page readiness condition."
+        },
+        "wait_secs": {
+          "type": "integer",
+          "description": "Optional explicit post-readiness settle wait in seconds (clamped to 60s)."
+        },
+        "wait_ms": {
+          "type": "integer",
+          "description": "Optional explicit post-readiness settle wait in milliseconds (clamped to 60000ms; overrides wait_secs)."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "description": "Overall deadline budget in milliseconds."
+        },
+        "max_chars": {
+          "type": "integer",
+          "description": "Maximum characters returned (default 50000; 0 = unlimited)."
+        },
+        "full_document": {
+          "type": "boolean",
+          "description": "Skip main-content landmark pruning and convert the full document (default false)."
+        },
+        "sanitize": {
+          "type": "boolean",
+          "description": "Strip prompt-injection carriers from content (default true)."
+        },
+        "auto_bypass_challenge": {
+          "type": "boolean",
+          "description": "Automatically wait out in-page JS/WAF interstitials when detected (default true)."
+        },
+        "use_proxy": {
+          "type": "boolean",
+          "description": "Route traffic through DITING_PROXY if configured (default false)."
+        },
+        "layout": {
+          "type": "boolean",
+          "description": "Force a layout pass and include page geometry in 'layout' (default false)."
+        },
+        "disable_css": {
+          "type": "boolean",
+          "description": "Skip external stylesheet network fetches during browser-tier navigation (default false)."
+        },
+        "viewport": {
+          "type": "object",
+          "description": "Optional browser viewport override ({width, height} in CSS px) for IntersectionObserver / virtualized lists.",
+          "properties": {
+            "width": {
+              "type": "integer"
+            },
+            "height": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "width",
+            "height"
+          ]
+        },
+        "resources": {
+          "type": "boolean",
+          "description": "Prefetch page image/media subresource metadata in 'resources' (default false)."
+        },
+        "js_extract": {
+          "type": "object",
+          "description": "Optional JS expression evaluated after page settle.",
+          "properties": {
+            "expression": {
+              "type": "string"
+            },
+            "timeout_ms": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "expression"
+          ]
+        },
+        "capture_xhr": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Capture background XHR/fetch bodies matching these URL substrings (empty array captures all)."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Fetch Page",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "diting_download",
+    "description": "Stream-download an HTTP/HTTPS file (images, videos, archives, documents) to Diting's download directory and return its local path, content_type, size_bytes, and SHA-256.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Target HTTP/HTTPS URL to download."
+        },
+        "filename": {
+          "type": "string",
+          "description": "Optional explicit output filename (default: Content-Disposition or URL tail)."
+        },
+        "dir": {
+          "type": "string",
+          "description": "Optional relative subdirectory under Diting's download directory."
+        },
+        "resume": {
+          "type": "boolean",
+          "description": "Resume an existing partial download via HTTP Range when supported (default false)."
+        },
+        "use_proxy": {
+          "type": "boolean",
+          "description": "Route through DITING_PROXY if configured (default false)."
+        },
+        "cookies": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional Set-Cookie-style strings scoped to the target host."
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "annotations": {
+      "title": "Download File",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "diting_search",
+    "description": "Meta-search the web across 21 built-in engines (Google, Bing, DuckDuckGo, Baidu, GitHub, Reddit, arXiv, Wikipedia, etc.) with zero API keys required.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "q": {
+          "type": "string",
+          "description": "Search query string."
+        },
+        "max_results": {
+          "type": "integer",
+          "description": "Maximum results to return (default 10)."
+        },
+        "fetch_top": {
+          "type": "integer",
+          "description": "Optionally fetch full Markdown for the top N results (default 0)."
+        },
+        "engines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional list of engine names (e.g. [\"duckduckgo\", \"bing\"]). Empty uses all eligible engines."
+        },
+        "language": {
+          "type": "string",
+          "description": "Preferred language tag (e.g. 'en-US' or 'zh-CN')."
+        },
+        "time_range": {
+          "type": "string",
+          "enum": [
+            "day",
+            "week",
+            "month",
+            "year"
+          ],
+          "description": "Optional freshness filter."
+        }
+      },
+      "required": [
+        "q"
+      ]
+    },
+    "annotations": {
+      "title": "Meta-Search Web",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "diting_map",
+    "description": "Discover all URLs on a website via robots.txt, sitemap.xml, and live page link extraction (Firecrawl /v1/map compatible) with optional substring filtering.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Seed HTTP/HTTPS URL of the site to map."
+        },
+        "search": {
+          "type": "string",
+          "description": "Optional case-insensitive substring filter for discovered URLs."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum URLs to return (default 500, max 5000)."
+        },
+        "ignoreSitemap": {
+          "type": "boolean",
+          "description": "Skip robots.txt / sitemap.xml discovery (default false)."
+        },
+        "sitemapOnly": {
+          "type": "boolean",
+          "description": "Only read sitemaps without fetching the seed page (default false)."
+        },
+        "includeSubdomains": {
+          "type": "boolean",
+          "description": "Include subdomains of the seed host (default false)."
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "annotations": {
+      "title": "Map Website URLs",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "diting_session_create",
+    "description": "Create a stateful V8 browser session (persistent cookies, Web Storage, native WebMCP enabled) and optionally navigate to an initial URL.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Optional initial URL to navigate to."
+        },
+        "ttl_secs": {
+          "type": "integer",
+          "description": "Idle TTL in seconds (60..3600, default 480)."
+        },
+        "use_proxy": {
+          "type": "boolean",
+          "description": "Route traffic through DITING_PROXY if configured."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Create Browser Session",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "diting_session_navigate",
+    "description": "Navigate an existing session to a new URL while keeping cookies and session state.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "Session ID returned by diting_session_create."
+        },
+        "url": {
+          "type": "string",
+          "description": "Destination URL."
+        }
+      },
+      "required": [
+        "session_id",
+        "url"
+      ]
+    },
+    "annotations": {
+      "title": "Navigate Session",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "diting_session_snapshot",
+    "description": "Capture a compact, token-efficient interactive snapshot of the session page (visible text + numbered actionable refs like e1, e2 — no screenshots needed).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "Session ID."
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "annotations": {
+      "title": "Snapshot Session DOM",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "diting_session_click",
+    "description": "Click an interactive element in a session using its snapshot ref (e.g. 'e3') or numeric index.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "Session ID."
+        },
+        "ref": {
+          "type": "string",
+          "description": "Actionable element ref from diting_session_snapshot (e.g. 'e1')."
+        },
+        "index": {
+          "type": "integer",
+          "description": "Numeric interactive element index from snapshot."
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "annotations": {
+      "title": "Click Element",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "diting_session_input",
+    "description": "Type text into an input, textarea, or contenteditable element identified by snapshot ref or index.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "Session ID."
+        },
+        "ref": {
+          "type": "string",
+          "description": "Actionable element ref from diting_session_snapshot (e.g. 'e2')."
+        },
+        "index": {
+          "type": "integer",
+          "description": "Numeric interactive element index."
+        },
+        "text": {
+          "type": "string",
+          "description": "Text to enter."
+        },
+        "events": {
+          "type": "string",
+          "enum": [
+            "full"
+          ],
+          "description": "Optional 'full' for per-character keydown/keypress/input/keyup events."
+        }
+      },
+      "required": [
+        "session_id",
+        "text"
+      ]
+    },
+    "annotations": {
+      "title": "Type Input Text",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "diting_session_eval",
+    "description": "Evaluate JavaScript inside a live session's V8 isolate (automatically awaits Promises) and return the JSON result.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "Session ID."
+        },
+        "script": {
+          "type": "string",
+          "description": "JavaScript expression or async IIFE to evaluate."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "description": "Evaluation timeout in milliseconds (default 5000, max 120000)."
+        }
+      },
+      "required": [
+        "session_id",
+        "script"
+      ]
+    },
+    "annotations": {
+      "title": "Evaluate Page JS",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "diting_session_verdict",
+    "description": "Inspect deterministic engine signals for a session (landed / login / captcha / challenge / empty, HTTP status, console errors) without running page scripts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "Session ID."
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "annotations": {
+      "title": "Session Verdict",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "diting_session_close",
+    "description": "Close an active browser session and release its V8 isolate and memory.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "Session ID to close."
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "annotations": {
+      "title": "Close Session",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "diting_webmcp_list",
+    "description": "Discover native W3C WebMCP tools exposed by the current session page (both imperative document.modelContext.registerTool and declarative <form toolname> HTML forms).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "Session ID navigated to a WebMCP-enabled page."
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "annotations": {
+      "title": "List Page WebMCP Tools",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "diting_webmcp_call",
+    "description": "Invoke a discovered native W3C WebMCP tool directly on the current session page with typed JSON arguments and return its structured output.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "Session ID."
+        },
+        "tool_name": {
+          "type": "string",
+          "description": "WebMCP tool name from diting_webmcp_list."
+        },
+        "input": {
+          "type": "object",
+          "description": "JSON arguments matching the tool's inputSchema."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "description": "Invocation timeout in ms (default 15000)."
+        }
+      },
+      "required": [
+        "session_id",
+        "tool_name"
+      ]
+    },
+    "annotations": {
+      "title": "Call Page WebMCP Tool",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "diting_flow_run",
+    "description": "Replay a private local JSON flow deterministically at zero LLM tokens and return structured saved outputs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Saved local flow name from Diting's workflow directory."
+        },
+        "flow": {
+          "type": "object",
+          "description": "Inline flow document JSON (alternative to 'name')."
+        },
+        "vars": {
+          "type": "object",
+          "description": "Template variables substituted into the flow."
+        },
+        "session_id": {
+          "type": "string",
+          "description": "Optional existing session ID to reuse."
+        },
+        "max_steps": {
+          "type": "integer",
+          "description": "Optional step cap (1..100000)."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Run Local Flow",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  }
+]

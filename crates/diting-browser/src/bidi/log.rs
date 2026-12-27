@@ -114,7 +114,7 @@ fn build_source(context_id: &str, realm_id: &str, user_context: Option<&str>) ->
 ///
 /// Returns `None` for non-console internal levels (such as `"dialog"`) and
 /// internal NUL-prefixed engine/CDP/BiDi sentinel frames.
-#[allow(dead_code)] // Compatibility wrapper for callers without `userContext`.
+#[cfg(test)]
 pub(crate) fn console_event_to_log_entry(
     level: &str,
     text: &str,
@@ -126,7 +126,7 @@ pub(crate) fn console_event_to_log_entry(
     console_event_to_log_entry_with_uc(level, text, url, context_id, realm_id, None, timestamp_ms)
 }
 
-/// Full variant of [`console_event_to_log_entry`] that also attaches
+/// Full variant of `console_event_to_log_entry` that also attaches
 /// `source.userContext` when known.
 pub(crate) fn console_event_to_log_entry_with_uc(
     level: &str,
@@ -213,7 +213,7 @@ pub(crate) fn console_event_to_log_entry_with_uc(
 
 /// Build a W3C WebDriver BiDi `log.JavascriptLogEntry` payload (`type: "javascript"`,
 /// `level: "error"`) for uncaught JavaScript exceptions.
-#[allow(dead_code)] // Retained for callers without `userContext` / `stackTrace`.
+#[cfg(test)]
 pub(crate) fn javascript_exception_to_log_entry(
     text: &str,
     context_id: &str,
@@ -223,7 +223,7 @@ pub(crate) fn javascript_exception_to_log_entry(
     javascript_exception_to_log_entry_full(text, context_id, realm_id, None, None, timestamp_ms)
 }
 
-/// Full variant of [`javascript_exception_to_log_entry`] supporting
+/// Full variant of `javascript_exception_to_log_entry` supporting
 /// `source.userContext` and `stackTrace`.
 pub(crate) fn javascript_exception_to_log_entry_full(
     text: &str,

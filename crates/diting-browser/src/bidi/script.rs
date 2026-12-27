@@ -29,15 +29,17 @@ use crate::session::{PageOp, SessionCommand, send_command};
 
 use super::envelope::BidiError;
 use super::hub::{self, BidiHub, BidiInitScript, BidiTargetRef};
-use super::remote_value::{BidiChannelBinding, local_value_to_js_expr_for_realm};
+use super::remote_value::{
+    BidiChannelBinding, js_string_literal, local_value_to_js_expr_for_realm,
+};
 use script_helpers::{
     ENSURE_ISO_PROTO_JS, EvalSerOpts, SERIALIZE_TIMEOUT_MS, build_exception_details,
     build_frame_eval_decl, build_non_main_call_decl, build_sandbox_eval_decl, call_on_cmd,
-    child_realm_info_json, eval_remote, inv, js_string_literal, opt_array_capped, opt_str,
-    parse_eval_ser_opts, parse_opt_non_empty_list, primitive_exception_text,
-    primitive_info_to_remote_value, realm_info_with_uc, release_object_id, req_bool, req_str,
-    resolve_script_target, sandbox_world_id, serialize_outcome_info, sync_child_frames_for_session,
-    target_handle_bucket, user_activation_js,
+    child_realm_info_json, eval_remote, inv, opt_array_capped, opt_str, parse_eval_ser_opts,
+    parse_opt_non_empty_list, primitive_exception_text, primitive_info_to_remote_value,
+    realm_info_with_uc, release_object_id, req_bool, req_str, resolve_script_target,
+    sandbox_world_id, serialize_outcome_info, sync_child_frames_for_session, target_handle_bucket,
+    user_activation_js,
 };
 
 const MAX_CALL_ARGUMENTS: usize = 1024;

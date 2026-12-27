@@ -25,11 +25,10 @@ pub(crate) use super::classic_bridge::{
     parse_unhandled_prompt_behavior, parse_web_socket_url_requested,
 };
 use super::envelope::{BidiError, event_frame};
-#[allow(unused_imports)] // Re-exported facade for Wave 2 domain modules.
 pub(crate) use super::lifecycle::{
     build_armed_context_slot, close_bidi_context, close_bidi_session, create_bidi_context,
     emit_console_calls, install_bidi_init_script_on_context, resolve_context, resolve_target,
-    resolve_user_context_jar, teardown_context_slot, unblock_context_pauses,
+    resolve_user_context_jar, teardown_context_slot,
 };
 
 pub(crate) const MAX_BIDI_SESSIONS: usize = 64;
@@ -43,7 +42,7 @@ pub(crate) type PendingDialogSlot = Arc<StdMutex<Option<BidiPendingDialog>>>;
 /// One subscription registered by a BiDi WebSocket client via `session.subscribe`.
 #[derive(Debug, Clone)]
 pub(crate) struct BidiSubscription {
-    #[allow(dead_code)] // Retained alongside map key for diagnostics / Wave 2 inspection.
+    #[allow(dead_code)] // Retained alongside map key for diagnostics.
     pub id: String,
     pub events: Vec<String>,
     pub contexts: Option<Vec<String>>,
@@ -52,7 +51,7 @@ pub(crate) struct BidiSubscription {
 
 /// One connected WebSocket client attached to a BiDi session.
 pub(crate) struct BidiClient {
-    #[allow(dead_code)] // Useful for client diagnostics and Wave 2 per-client helpers.
+    #[allow(dead_code)] // Retained alongside map key for client diagnostics.
     pub id: u64,
     pub outbox: mpsc::UnboundedSender<String>,
     pub subscriptions: HashMap<String, BidiSubscription>,
@@ -60,7 +59,6 @@ pub(crate) struct BidiClient {
 
 /// W3C BiDi `network.UrlPattern` representation (`string` or structured `pattern`).
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Constructed by Wave 2 `network.addIntercept`.
 pub(crate) enum BidiUrlPattern {
     String(String),
     Pattern {
@@ -74,7 +72,6 @@ pub(crate) enum BidiUrlPattern {
 
 /// Network intercept rule installed via `network.addIntercept`.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Populated by Wave 2 `network.addIntercept` / `removeIntercept`.
 pub(crate) struct BidiNetworkIntercept {
     pub id: String,
     pub phases: Vec<String>,
@@ -86,14 +83,16 @@ pub(crate) struct BidiNetworkIntercept {
 /// Execution is owned by `diting_page::Page` via `PageOp::AddInitScript` /
 /// `PageOp::RemoveInitScript` (Rule R4).
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Managed by Wave 2 `script.addPreloadScript` / `removePreloadScript`.
 pub(crate) struct BidiInitScript {
     pub id: String,
     pub engine_script_ids: HashMap<String, String>,
+    #[allow(dead_code)] // Retained registration metadata for diagnostics.
     pub function_decl: String,
+    #[allow(dead_code)] // Retained registration metadata for diagnostics.
     pub arguments: Vec<Value>,
     pub contexts: Option<Vec<String>>,
     pub user_contexts: Option<Vec<String>>,
+    #[allow(dead_code)] // Retained registration metadata for diagnostics.
     pub sandbox: Option<String>,
     pub compiled_source: String,
     pub needs_priv: bool,
@@ -101,27 +100,28 @@ pub(crate) struct BidiInitScript {
 
 /// Off-actor pending intercepted request waiting for `network.continueRequest` /
 /// `continueResponse` / `provideResponse` / `failRequest` / `continueWithAuth`.
-#[allow(dead_code)] // Fields read by Wave 2 `network.rs` continuation handlers.
 pub(crate) struct BidiPendingFetch {
+    #[allow(dead_code)] // Retained alongside map key for diagnostics.
     pub request_id: String,
     pub context_id: String,
     pub phase: String,
+    #[allow(dead_code)] // Matched intercept ids recorded at pause time.
     pub intercepts: Vec<String>,
     pub request: diting::diting_net::InterceptedRequest,
 }
 
 /// Off-actor pending JavaScript dialog waiting for `browsingContext.handleUserPrompt`.
-#[allow(dead_code)] // Fields read by Wave 2 `browsingContext.handleUserPrompt`.
 pub(crate) struct BidiPendingDialog {
     pub kind: String,
+    #[allow(dead_code)] // Dialog text recorded at pause time.
     pub message: String,
+    #[allow(dead_code)] // Prompt default value recorded at pause time.
     pub default_prompt: String,
     pub resolver: std::sync::mpsc::SyncSender<(bool, Option<String>)>,
 }
 
 /// One discovered child `<iframe>` browsing context registered by `getTree`.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct BidiChildFrame {
     pub frame_id: String,
     pub parent_context_id: String,
@@ -136,7 +136,6 @@ pub(crate) struct BidiChildFrame {
 
 /// Virtual headless client window state for `browser.getClientWindows` / `setClientWindowState`.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct BidiClientWindow {
     pub id: String,
     pub active: bool,
@@ -149,7 +148,6 @@ pub(crate) struct BidiClientWindow {
 
 /// Network body data collector registered via `network.addDataCollector`.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct BidiDataCollector {
     pub id: String,
     pub data_types: Vec<String>,
@@ -160,20 +158,22 @@ pub(crate) struct BidiDataCollector {
 
 /// Collected network payload stored for `network.getData` / `disownData`.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct BidiCollectedBody {
     pub collector_ids: Vec<String>,
+    #[allow(dead_code)] // Retained provenance metadata for diagnostics.
     pub context_id: String,
+    #[allow(dead_code)] // Retained provenance metadata for diagnostics.
     pub user_context: String,
+    #[allow(dead_code)] // Retained alongside map key for diagnostics.
     pub data_type: String,
     pub body: Vec<u8>,
+    #[allow(dead_code)] // Retained encoding classification metadata.
     pub is_utf8: bool,
 }
 
 /// Extensible per-session state for BiDi domains (child frames, client windows,
 /// extra headers, network data collectors, download behavior, event buffers).
 #[derive(Default)]
-#[allow(dead_code)]
 pub(crate) struct BidiSessionExtras {
     pub child_frames: HashMap<String, BidiChildFrame>,
     pub client_windows: HashMap<String, BidiClientWindow>,
@@ -193,7 +193,6 @@ pub(crate) struct BidiSessionExtras {
 
 /// Per-context UI/window metadata.
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub(crate) struct BidiContextMeta {
     pub client_window: String,
     pub active: bool,
@@ -207,7 +206,6 @@ pub(crate) struct BidiContextMeta {
 
 /// One top-level BiDi browsing context mapped 1:1 to a Diting engine session
 /// (and Classic WebDriver window handle when backed by Classic WebDriver).
-#[allow(dead_code)] // Fields consumed across Wave 1 push/hub and Wave 2 domain handlers.
 pub(crate) struct BidiContextSlot {
     pub context_id: String,
     pub engine_session: String,
@@ -231,7 +229,6 @@ pub(crate) struct BidiContextSlot {
 
 /// Cloned lock-free handle to one browsing context for async domain commands.
 #[derive(Clone)]
-#[allow(dead_code)] // Consumed by Wave 2 domain commands without holding `BidiHub`.
 pub(crate) struct BidiContextRef {
     pub context_id: String,
     pub top_context_id: String,
@@ -239,17 +236,19 @@ pub(crate) struct BidiContextRef {
     pub engine_session: String,
     pub user_context: String,
     pub url: String,
+    #[allow(dead_code)] // Snapshot field retained for context handle completeness.
     pub title: String,
+    #[allow(dead_code)] // Snapshot field retained for context handle completeness.
     pub realm_id: String,
     pub nav_commit_in_flight: Arc<watch::Sender<bool>>,
     pub nav_barrier: Arc<Notify>,
+    #[allow(dead_code)] // Snapshot field retained for off-actor fetch access.
     pub pending_fetches: Arc<StdMutex<HashMap<String, BidiPendingFetch>>>,
     pub pending_dialog: Arc<StdMutex<Option<BidiPendingDialog>>>,
 }
 
 /// Resolved `script.Target` (`{ context, sandbox? }` or `{ realm }`).
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Consumed by Wave 2 `script.rs`.
 pub(crate) struct BidiTargetRef {
     pub context_id: String,
     pub top_context_id: String,
@@ -263,7 +262,7 @@ pub(crate) struct BidiTargetRef {
 /// One WebDriver BiDi session (either standalone via `session.new` or upgraded
 /// from Classic `POST /session` with `webSocketUrl: true`).
 pub(crate) struct BidiSession {
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Retained alongside map key for diagnostics.
     pub id: String,
     pub is_standalone: bool,
     pub default_user_context: String,
@@ -286,7 +285,6 @@ pub(crate) struct BidiHubState {
     pub sessions: HashMap<String, BidiSession>,
     pub contexts_reg: BrowserContextRegistry,
     pub next_client_id: u64,
-    pub next_intercept_id: u64,
     pub next_script_id: u64,
     pub next_sub_id: u64,
     pub in_flight_sessions: Arc<AtomicUsize>,
@@ -304,13 +302,6 @@ impl BidiHubState {
         uuid::Uuid::new_v4().to_string()
     }
 
-    #[allow(dead_code)] // Used by Wave 2 `network.addIntercept`.
-    pub(crate) fn alloc_intercept_id(&mut self) -> String {
-        self.next_intercept_id = self.next_intercept_id.wrapping_add(1);
-        format!("intercept-{}", self.next_intercept_id)
-    }
-
-    #[allow(dead_code)] // Used by Wave 2 `script.addPreloadScript`.
     pub(crate) fn alloc_script_id(&mut self) -> String {
         self.next_script_id = self.next_script_id.wrapping_add(1);
         format!("script-{}", self.next_script_id)
@@ -530,28 +521,6 @@ pub(crate) fn subscription_matches_in_session(
     true
 }
 
-/// Return true if `sub` matches `(method, context_opt, user_context_opt)`.
-#[allow(dead_code)]
-pub(crate) fn subscription_matches(
-    sub: &BidiSubscription,
-    method: &str,
-    context_opt: Option<&str>,
-    user_context_opt: Option<&str>,
-) -> bool {
-    let module = method.split('.').next().unwrap_or("");
-    let event_match = sub.events.iter().any(|ev| ev == method || ev == module);
-    if !event_match {
-        return false;
-    }
-    if let Some(ref ctxs) = sub.contexts {
-        return context_opt.is_some_and(|c| ctxs.iter().any(|x| x == c));
-    }
-    if let Some(ref ucs) = sub.user_contexts {
-        return user_context_opt.is_some_and(|u| ucs.iter().any(|x| x == u));
-    }
-    true
-}
-
 /// Return true if at least one client in `session` is subscribed to `method` for
 /// the given context / userContext scope.
 pub(crate) fn has_event_subscriber_locked(
@@ -590,7 +559,6 @@ pub(crate) fn emit_event_locked(
 
 /// Emit a BiDi event and buffer `log.entryAdded` entries for replay upon late
 /// `session.subscribe(["log.entryAdded"])`.
-#[allow(dead_code)]
 pub(crate) fn emit_and_buffer_log_locked(
     session: &mut BidiSession,
     context_id: &str,
@@ -622,7 +590,6 @@ pub(crate) fn emit_and_buffer_log_locked(
 }
 
 /// Lock `hub` briefly and emit a BiDi event for `sid`.
-#[allow(dead_code)] // Called by Wave 2 domain commands (`browsingContext`, `script`, `network`).
 pub(crate) async fn emit_event(
     hub: &BidiHub,
     sid: &str,

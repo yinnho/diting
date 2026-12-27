@@ -35,7 +35,7 @@ const MAX_LOCAL_VALUE_DEPTH: usize = 64;
 
 /// Metadata recorded when a `ChannelValue` appears in `LocalValue` arguments.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Read by `script.rs` when constructing preload/call arguments.
+#[allow(dead_code)] // Populated during LocalValue compilation; fields inspected by tests/diagnostics.
 pub(crate) struct BidiChannelBinding {
     pub channel: String,
     pub max_depth: Option<u64>,
@@ -44,9 +44,10 @@ pub(crate) struct BidiChannelBinding {
     pub ownership: String,
 }
 
-fn js_string_literal(s: &str) -> String {
-    let raw = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
-    raw.replace('\u{2028}', "\\u2028")
+pub(super) fn js_string_literal(s: &str) -> String {
+    serde_json::to_string(s)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
 }
 
@@ -206,37 +207,9 @@ fn parse_channel_depth(
 }
 
 /// Build a JS expression producing a W3C BiDi channel function `function(arg)`
-/// that serializes its first argument to a BiDi `RemoteValue` and emits
-/// `\x00__diting_bidi_ch__:<json>` so `push.rs` / `script.rs` delivers `script.message`.
-#[allow(dead_code)] // Called by `script.rs` and `local_value_to_js_expr`.
-pub(crate) fn channel_value_to_js_fn(
-    channel_id: &str,
-    max_depth: Option<u64>,
-    ownership: &str,
-) -> String {
-    channel_value_to_js_fn_opts(channel_id, max_depth, Some(0), "none", ownership)
-}
-
-/// Full-option variant of [`channel_value_to_js_fn`] supporting `maxDomDepth`,
-/// `includeShadowTree`, and an explicit handle bucket.
-#[allow(dead_code)] // Called by `channel_value_to_js_fn` compatibility wrapper.
-pub(crate) fn channel_value_to_js_fn_opts(
-    channel_id: &str,
-    max_depth: Option<u64>,
-    max_dom_depth: Option<u64>,
-    include_shadow_tree: &str,
-    ownership: &str,
-) -> String {
-    channel_value_to_js_fn_bucket(
-        channel_id,
-        max_depth,
-        max_dom_depth,
-        include_shadow_tree,
-        ownership,
-        "__main__",
-    )
-}
-
+/// that serializes its first argument to a BiDi `RemoteValue` (scoped to
+/// `handle_bucket`) and emits `\x00__diting_bidi_ch__:<json>` so `push.rs` /
+/// `script.rs` delivers `script.message`.
 pub(crate) fn channel_value_to_js_fn_bucket(
     channel_id: &str,
     max_depth: Option<u64>,
@@ -279,7 +252,7 @@ pub(crate) fn channel_value_to_js_fn_bucket(
 
 /// Convert a W3C BiDi `LocalValue` or `RemoteReference` JSON value into a safe
 /// JavaScript expression evaluated inside the main realm.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn local_value_to_js_expr(
     val: &Value,
     channels_out: &mut Vec<BidiChannelBinding>,

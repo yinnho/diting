@@ -11,7 +11,7 @@ use crate::session::{CallOnRequest, HandleParts, SessionCommand, send_command};
 
 use super::super::envelope::BidiError;
 use super::super::hub::{self, BidiChildFrame, BidiContextSlot, BidiHub, BidiTargetRef};
-use super::super::remote_value::BIDI_SERIALIZE_HELPER_JS;
+use super::super::remote_value::{BIDI_SERIALIZE_HELPER_JS, js_string_literal};
 
 pub(super) const MAX_SAFE_JS_UINT: u64 = 9_007_199_254_740_991;
 pub(super) const SERIALIZE_TIMEOUT_MS: u64 = 15_000;
@@ -38,13 +38,6 @@ pub(super) struct EvalSerOpts {
 
 pub(super) fn inv(msg: impl Into<String>) -> BidiError {
     BidiError::invalid_argument(msg)
-}
-
-pub(super) fn js_string_literal(s: &str) -> String {
-    serde_json::to_string(s)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
 }
 
 /// Deterministic positive V8 isolated-world id for a BiDi sandbox key,
