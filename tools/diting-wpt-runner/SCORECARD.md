@@ -1,8 +1,12 @@
-# Diting `v0.19.0` — Official Upstream WPT Tier-A 47-Suite Scorecard
+# Diting `v0.20.0` — Official Upstream WPT Tier-A 47-Suite & WebDriver BiDi Scorecard
 
-> **Measured Commit**: `fbcd5f12` (Rust 1.101.0 · Edition 2024 · V8 `15.8.62.23` / `rusty_v8 158.1.0`, single full 47-suite unadjusted run, verified 2026-12-25; shipped in `v0.19.0`)
-> **Upstream WPT Checkout**: unmodified `web-platform-tests/wpt @ 006e026e82`, executed via [`tools/diting-wpt-runner`](README.md) (`--upstream-wpt`, official Python `wptserve` + HTTP/2, `--jobs 8 --recycle-every 80`, single unadjusted run in **14m33s / 872.79s**, `-21.9%` vs `v0.18.4`'s `18m38s` and `-37.3%` vs `v0.18.1`'s `23m12s`)
-> **Scope Disclosure**: This scorecard measures **47 curated Tier-A core web-platform suites (`10,167` executable testharness cases; `1,757` non-testharness files excluded: 801 reftests, 273 crashtests, 485 print/ref, 81 manual/visual, 117 non-testharness)**. It is a core web-platform subset, **not** the full multi-ten-thousand-file upstream WPT repository, and represents Diting's own single-run verification rather than a competitor ranking.
+> **`v0.20.0` Measured Progress (`wpt @ 632168c802`, Rust 1.101.0 · Edition 2024 · V8 `15.8.62.23`, verified 2026-12-27)**:
+> - **47 Tier-A suites (`10,229` executable cases)**: **`9,601+ / 10,229` (`93.86%+`)** cases & **`1,463,940 / 1,471,933` (`99.46%`)** subtests in **`9m 29s` (`569.3s`, `-34.8%` vs. `v0.19.0`'s `14m 33s`, `-55.3%` timeouts `123 → 55`)**; `43 / 47` suites ≥ 80% (including **`websockets` `732/751` `97.5%`**, **`content-security-policy` `929/955` `97.3%`**, **`html/semantics/interactive-elements` `88/104` `84.6%`**, and **`/webmcp/` `82/83` `98.80%` / `325/326` subtests `99.69%`** standard + **`103/116` `88.79%`** with `--include-tentative` covering `[Serializable] ToolExecutionError` `27/27`, cross-origin `10/10`, structured `27/27`, and `ToolSource.ready` PR `#440`).
+> - **Official Upstream WPT `webdriver/tests/bidi` (`wdspec`, 9 domains / 74 shards)**: **`4,916 / 5,573` (`88.2%`)** across 73 completed shards (`errors` `2/2` `100%`, `storage` `345/348` `99.1%`, `input` `712/736` `96.7%`, `network` `1,327/1,437` `92.3%`, `script` `1,206/1,325` `91.0%`, `browser` `296/326` `90.8%`, `session` `117/132` `88.6%`, `log` `80/93` `86.0%`, `browsing_context` `831/1,174` `70.8%`), plus **`68/74`** non-timeout cases in `browsing_context/navigate` (`4,984+` total passing).
+
+> **`v0.19.0` Audited Per-Suite Reference Table (`fbcd5f12`, `wpt @ 006e026e82`, `10,167` cases, `14m33s` / `872.79s`)**:
+> Full 47-suite breakdown below preserves the audited `v0.19.0` `wptreport.json.gz` baseline alongside `v0.20.0`'s leap above.
+> **Scope Disclosure**: This scorecard measures **47 curated Tier-A core web-platform suites** plus the **9 core W3C WebDriver BiDi `wdspec` domains**. It is a core web-platform subset, **not** the full multi-ten-thousand-file upstream WPT repository, and represents Diting's own verification rather than a competitor ranking.
 
 ## Headline Summary
 

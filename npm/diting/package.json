@@ -1,6 +1,6 @@
 {
   "name": "@yinnho/diting",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "description": "One-binary Rust + V8 browser & information engine for AI agents (zero Chromium). Run HTML/Markdown/screenshots/PDF/search/MCP via npx.",
   "license": "Apache-2.0",
   "homepage": "https://diting.aginx.net",
