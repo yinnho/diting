@@ -777,7 +777,6 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
     }
     let val_arg = args.get(0);
     let val_v8_s = val_arg.to_string(scope)?;
-    let raw_str = val_v8_s.to_rust_string_lossy(scope);
     // Mark as JS-managed so `PARSER_SUBRESOURCE_BOOT_JS` and
     // `boot_iframe_parser_images_in` will not re-check and emit a duplicate
     // CSP report or duplicate `error` event for this image element.
@@ -787,32 +786,40 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
     let _ = this.define_own_property(scope, bk.into(), tv, PropertyAttribute::DONT_ENUM);
     set_prop_bool(scope, this, "_ditingIframeImgBooted", true);
 
-    let trimmed = raw_str.trim();
-    if trimmed.is_empty() {
-        let _ = orig_set.call(scope, this.into(), &[val_v8_s.into()]);
-        return None;
-    }
+    // Fast-path `data:` URLs without copying/parsing/lowercasing large base64 payloads.
+    let is_data_url = val_v8_s.is_onebyte() && val_v8_s.length() >= 5 && {
+        let mut head = [0u8; 32];
+        let n = val_v8_s.length().min(head.len());
+        val_v8_s.write_one_byte_v2(scope, 0, &mut head[..n], v8::WriteFlags::empty());
+        let b = head[..n].trim_ascii_start();
+        b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"data:")
+    };
     let global = scope.get_current_context().global(scope);
     let owner_doc = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
         .and_then(as_obj)
         .or_else(|| prop_obj(scope, this, "ownerDocument"));
     let is_iframe_doc = owner_doc.is_some_and(|d| prop_obj(scope, d, "_iframeEl").is_some());
-    let full_url = if let Some(od) = owner_doc.filter(|_| is_iframe_doc) {
-        let base = crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, od);
-        url::Url::parse(trimmed)
-            .ok()
-            .or_else(|| {
-                url::Url::parse(&base)
-                    .ok()
-                    .and_then(|b| b.join(trimmed).ok())
-            })
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| trimmed.to_string())
+    let full_url = if is_data_url {
+        "data:".to_string()
     } else {
-        call_global(scope, global, "_resolveUrl", &[val_v8_s.into()])
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| trimmed.to_string())
+        let raw_str = val_v8_s.to_rust_string_lossy(scope);
+        let trimmed = raw_str.trim();
+        if trimmed.is_empty() {
+            let _ = orig_set.call(scope, this.into(), &[val_v8_s.into()]);
+            return None;
+        }
+        if let Some(od) = owner_doc.filter(|_| is_iframe_doc) {
+            let base =
+                crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, od);
+            url::Url::parse(trimmed)
+                .ok()
+                .or_else(|| url::Url::parse(&base).ok().and_then(|b| b.join(trimmed).ok()))
+                .map_or_else(|| trimmed.to_string(), |u| u.to_string())
+        } else {
+            call_global(scope, global, "_resolveUrl", &[val_v8_s.into()])
+                .and_then(|v| v.to_string(scope))
+                .map_or_else(|| trimmed.to_string(), |s| s.to_rust_string_lossy(scope))
+        }
     };
 
     // Guard against infinite `<img onerror="this.src='/fallback.jpg'">` loops
@@ -869,11 +876,18 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
     priv_set(scope, this, PRIV_IMG_LAST_FAILED_URL, undef);
     let zero_v: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     priv_set(scope, this, PRIV_IMG_ERR_CHAIN, zero_v);
-    let low = full_url.to_ascii_lowercase();
-    record_prechecked_img_csp(scope, global, &full_url);
-    if !is_iframe_doc && (low.starts_with("http://") || low.starts_with("https://")) {
-        crate::webidl::perf::initiator_url::record_pending_initiator(scope, global, &full_url);
-        record_pending_img_meta(scope, global, this, &full_url);
+    if !is_data_url {
+        record_prechecked_img_csp(scope, global, &full_url);
+        let is_http = full_url
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || full_url
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        if !is_iframe_doc && is_http {
+            crate::webidl::perf::initiator_url::record_pending_initiator(scope, global, &full_url);
+            record_pending_img_meta(scope, global, this, &full_url);
+        }
     }
     let _ = orig_set.call(scope, this.into(), &[val_v8_s.into()]);
 });

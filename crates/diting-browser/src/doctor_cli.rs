@@ -447,6 +447,7 @@ pub async fn bind_conflict_hint(bind_addr: &str) -> String {
 
 /// Complete top-level HTTP endpoints advertised by `GET /doctor`.
 pub fn doctor_endpoints() -> Vec<&'static str> {
+    #[allow(unused_mut)]
     let mut out = vec![
         "/health",
         "/doctor",

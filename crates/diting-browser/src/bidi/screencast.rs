@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+#[cfg(feature = "screenshot")]
 use crate::session::{SessionCommand, send_command};
 
 use super::envelope::BidiError;

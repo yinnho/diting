@@ -27,10 +27,10 @@ use super::super::hub::{
 };
 use super::super::remote_value::BIDI_SERIALIZE_HELPER_JS;
 #[cfg(feature = "screenshot")]
-use super::{MAX_SAFE_UINT, bad_cap, eval_quick, opt_f64};
+use super::{MAX_SAFE_UINT, bad_cap, opt_f64, query_viewport};
 use super::{
-    Res, bad_arg, drive_fragment_nav, effective_cw, emit_ctx, eval_priv, is_same_doc_fragment,
-    js_json, no_frame, no_sess, opt_bool, opt_obj, opt_str, opt_u64, query_viewport, req_str,
+    Res, bad_arg, drive_fragment_nav, effective_cw, emit_ctx, eval_priv, eval_quick,
+    is_same_doc_fragment, js_json, no_frame, no_sess, opt_bool, opt_obj, opt_str, opt_u64, req_str,
     req_str_any, set_doc_vis_focus, uc_viewport_get,
 };
 
