@@ -561,11 +561,227 @@ pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
 
 type NamedItemGroup<'s> = (String, Vec<(Local<'s, v8::Object>, bool)>);
 
+fn dom_node_is_doc_named_candidate(
+    n: &diting_dom::tree::Node,
+    numeric_only: bool,
+) -> Option<(&'static str, bool)> {
+    let name = n.as_element()?;
+    if name.ns != diting_dom::diting_html5ever::ns!(html) {
+        return None;
+    }
+    let tag: &str = name.local.as_ref();
+    if !matches!(tag, "embed" | "form" | "iframe" | "img" | "object") {
+        return None;
+    }
+    let valid = |s: &str| !s.is_empty() && (!numeric_only || s.bytes().all(|b| b.is_ascii_digit()));
+    let has_name = n.get_attribute("name").is_some_and(valid);
+    let has_id =
+        matches!(tag, "img" | "object" | "embed") && n.get_attribute("id").is_some_and(valid);
+    if has_name || has_id {
+        Some((if has_name { "name" } else { "id" }, has_name))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn elem_is_doc_named_tag(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) else {
+        return true;
+    };
+    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        h.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+            n.as_element().is_some_and(|name| {
+                name.ns == diting_dom::diting_html5ever::ns!(html)
+                    && matches!(
+                        name.local.as_ref(),
+                        "embed" | "form" | "iframe" | "img" | "object"
+                    )
+            })
+        })
+        .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
+#[inline]
+fn subtree_has_doc_named_candidate(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+    numeric_only: bool,
+) -> bool {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, node).filter(|&n| n >= 0) else {
+        return true;
+    };
+    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        let dom = &h.0;
+        let root = diting_dom::NodeId::new(nid as u32);
+        let root_hit = dom
+            .with_node(root, |n| {
+                dom_node_is_doc_named_candidate(n, numeric_only).is_some()
+            })
+            .unwrap_or(false);
+        if root_hit {
+            return true;
+        }
+        let first_children = dom.children(root);
+        if first_children.is_empty() {
+            return false;
+        }
+        let mut stack: Vec<diting_dom::NodeId> = Vec::with_capacity(first_children.len());
+        stack.extend(first_children.iter().rev().copied());
+        let mut visited = 1usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 50_000 {
+                return true;
+            }
+            let (hit, skip_kids) = dom
+                .with_node(cur, |n| {
+                    if dom_node_is_doc_named_candidate(n, numeric_only).is_some() {
+                        return (true, true);
+                    }
+                    let is_tpl = n.as_element().is_some_and(|name| {
+                        name.ns == diting_dom::diting_html5ever::ns!(html)
+                            && name.local.as_str() == "template"
+                    });
+                    (false, is_tpl)
+                })
+                .unwrap_or((false, false));
+            if hit {
+                return true;
+            }
+            if !skip_kids {
+                for &c in dom.children(cur).iter().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+fn collect_doc_named_items_dom<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    filter_name: Option<&str>,
+) -> Option<Vec<NamedItemGroup<'s>>> {
+    let root_nid: Option<diting_dom::NodeId> = if let Some(main_doc) =
+        prop_obj(scope, global, "document")
+        && main_doc.strict_equals(doc.into())
+    {
+        crate::dom_direct::with_dom_tree_ref(scope, |h| h.0.document())
+    } else if let Some(root_el) = prop_obj(scope, doc, "_root")
+        && let Some(rnid) = crate::dom_wrapper::dom_node_nid(scope, root_el).filter(|&n| n >= 0)
+    {
+        Some(diting_dom::NodeId::new(rnid as u32))
+    } else {
+        crate::dom_wrapper::dom_node_nid(scope, doc)
+            .filter(|&n| n >= 0)
+            .map(|n| diting_dom::NodeId::new(n as u32))
+    };
+    let root_nid = root_nid?;
+    let hits: Vec<(i32, String, bool)> = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        let dom = &h.0;
+        let mut out: Vec<(i32, String, bool)> = Vec::new();
+        let mut stack: Vec<diting_dom::NodeId> = vec![root_nid];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 50_000 {
+                break;
+            }
+            let skip_kids = dom
+                .with_node(cur, |n| {
+                    let Some(name) = n.as_element() else {
+                        return false;
+                    };
+                    if name.ns != diting_dom::diting_html5ever::ns!(html) {
+                        return false;
+                    }
+                    let tag: &str = name.local.as_ref();
+                    if tag == "template" {
+                        return true;
+                    }
+                    if matches!(tag, "embed" | "form" | "iframe" | "img" | "object") {
+                        let name_val = n.get_attribute("name").unwrap_or("");
+                        let id_val = n.get_attribute("id").unwrap_or("");
+                        let mut emit = |k: &str, is_name: bool| {
+                            if k.is_empty() {
+                                return;
+                            }
+                            if let Some(want) = filter_name
+                                && k != want
+                            {
+                                return;
+                            }
+                            out.push((cur.raw() as i32, k.to_string(), is_name));
+                        };
+                        match tag {
+                            "embed" | "form" | "iframe" => emit(name_val, true),
+                            "img" => {
+                                if !name_val.is_empty() {
+                                    emit(name_val, true);
+                                    if !id_val.is_empty() && id_val != name_val {
+                                        emit(id_val, false);
+                                    }
+                                }
+                            }
+                            "object" => {
+                                emit(name_val, true);
+                                if !id_val.is_empty() && id_val != name_val {
+                                    emit(id_val, false);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    false
+                })
+                .unwrap_or(false);
+            if !skip_kids {
+                for &c in dom.children(cur).iter().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+        out
+    })?;
+    let mut order: Vec<String> = Vec::new();
+    let mut map: std::collections::HashMap<String, Vec<(Local<'s, v8::Object>, bool)>> =
+        std::collections::HashMap::new();
+    for (nid, key, is_name) in hits {
+        let w = super::dom_wrap_sel::wrap_nid_fast(scope, global, nid);
+        let Some(el) = as_obj(w) else {
+            continue;
+        };
+        let entry = map.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            Vec::new()
+        });
+        if !entry.iter().any(|(o, _)| o.strict_equals(el.into())) {
+            entry.push((el, is_name));
+        }
+    }
+    Some(
+        order
+            .into_iter()
+            .filter_map(|k| map.remove(&k).map(|v| (k, v)))
+            .collect(),
+    )
+}
+
 fn collect_doc_named_items<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     doc: Local<'_, v8::Object>,
     filter_name: Option<&str>,
 ) -> Vec<NamedItemGroup<'s>> {
+    let global = scope.get_current_context().global(scope);
+    if let Some(fast) = collect_doc_named_items_dom(scope, global, doc, filter_name) {
+        return fast;
+    }
     let mut order: Vec<String> = Vec::new();
     let mut map: std::collections::HashMap<String, Vec<(Local<'s, v8::Object>, bool)>> =
         std::collections::HashMap::new();
@@ -924,52 +1140,6 @@ fn dom_has_numeric_doc_named_elem(scope: &mut v8::PinScope<'_, '_>) -> bool {
     .unwrap_or(false)
 }
 
-fn node_subtree_maybe_numeric_named(
-    scope: &mut v8::PinScope<'_, '_>,
-    node: Local<'_, v8::Object>,
-) -> bool {
-    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, node).filter(|&n| n >= 0) else {
-        return true;
-    };
-    crate::dom_direct::with_dom_tree_ref(scope, |h| {
-        let dom = &h.0;
-        let mut stack = vec![diting_dom::NodeId(nid as u32)];
-        let mut visited = 0usize;
-        while let Some(cur) = stack.pop() {
-            visited += 1;
-            if visited > 50_000 {
-                return true;
-            }
-            let hit = dom
-                .with_node(cur, |n| {
-                    let Some(name) = n.as_element() else {
-                        return false;
-                    };
-                    if name.ns != diting_dom::diting_html5ever::ns!(html) {
-                        return false;
-                    }
-                    let tag: &str = name.local.as_ref();
-                    if !matches!(tag, "embed" | "form" | "iframe" | "img" | "object") {
-                        return false;
-                    }
-                    let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-                    n.get_attribute("name").is_some_and(is_num)
-                        || (matches!(tag, "img" | "object" | "embed")
-                            && n.get_attribute("id").is_some_and(is_num))
-                })
-                .unwrap_or(false);
-            if hit {
-                return true;
-            }
-            for &c in dom.children(cur).iter().rev() {
-                stack.push(c);
-            }
-        }
-        false
-    })
-    .unwrap_or(false)
-}
-
 fn sync_main_doc_numeric_named(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1055,23 +1225,30 @@ fn sync_main_doc_numeric_named(
     }
 }
 
-/// If `node` belongs to a non-main HTMLDocument (detached or iframe), sync its
-/// document named items. For the main document, syncs numeric-name document
-/// items (e.g. `document["42"]`, which `dom_core::NamedRegistry` intentionally
-/// excludes as array indices).
+/// If any mutated node carries an HTML Document named-item candidate
+/// (`<embed|form|iframe|img|object>` with `name`/`id`), sync the owning
+/// non-main HTMLDocument's named items (or main document numeric-name items).
+/// Leaf/non-candidate mutations return in O(1) without touching V8.
 #[inline]
-pub(crate) fn sync_node_non_main_doc(
+pub(crate) fn sync_node_non_main_doc_for_children(
     scope: &mut v8::PinScope<'_, '_>,
-    node: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    mutated: &[Local<'_, v8::Object>],
 ) {
+    if !mutated
+        .iter()
+        .any(|&m| subtree_has_doc_named_candidate(scope, m, false))
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(main_doc) = prop_obj(scope, global, "document") else {
         return;
     };
-    let doc_opt = if prop_i32(scope, node, "nodeType") == Some(9) {
-        Some(node)
+    let doc_opt = if prop_i32(scope, parent, "nodeType") == Some(9) {
+        Some(parent)
     } else {
-        prop_obj(scope, node, "ownerDocument")
+        prop_obj(scope, parent, "ownerDocument")
     };
     let Some(doc) = doc_opt else {
         return;
@@ -1085,7 +1262,11 @@ pub(crate) fn sync_node_non_main_doc(
             .get_private(scope, pk_set)
             .and_then(|v| Local::<v8::Set>::try_from(v).ok())
             .is_some_and(|s| s.size() > 0);
-        if has_prev || node_subtree_maybe_numeric_named(scope, node) {
+        if has_prev
+            || mutated
+                .iter()
+                .any(|&m| subtree_has_doc_named_candidate(scope, m, true))
+        {
             sync_main_doc_numeric_named(scope, global, main_doc);
         }
         return;
@@ -1095,7 +1276,8 @@ pub(crate) fn sync_node_non_main_doc(
 
 /// Unified post-attribute-mutation hook for `domcore_elem_attr.rs`:
 /// - Invalidates ARIA element-reflection explicit refs on `aria-*` edits.
-/// - Syncs non-main HTMLDocument named items on `name`/`id` edits.
+/// - Syncs non-main HTMLDocument named items on `name`/`id` edits ONLY for the
+///   5 HTML named-item tags (`embed`, `form`, `iframe`, `img`, `object`).
 #[inline]
 pub(crate) fn on_elem_attr_mutated(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1104,7 +1286,28 @@ pub(crate) fn on_elem_attr_mutated(
 ) {
     if attr_lower.starts_with("aria-") {
         crate::webidl::html::html_aria_reflect::on_aria_content_attr_mutated(scope, el, attr_lower);
-    } else if attr_lower == "name" || attr_lower == "id" {
-        sync_node_non_main_doc(scope, el);
+    } else if (attr_lower == "name" || attr_lower == "id") && elem_is_doc_named_tag(scope, el) {
+        let global = scope.get_current_context().global(scope);
+        let Some(main_doc) = prop_obj(scope, global, "document") else {
+            return;
+        };
+        let Some(doc) = prop_obj(scope, el, "ownerDocument") else {
+            return;
+        };
+        if main_doc.strict_equals(doc.into()) {
+            let raw_doc = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, main_doc)
+                .unwrap_or(main_doc);
+            let pk_set_s = v8_str(scope, "diting#mainDocNumNamedSet");
+            let pk_set = v8::Private::for_api(scope, Some(pk_set_s));
+            let has_prev = raw_doc
+                .get_private(scope, pk_set)
+                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                .is_some_and(|s| s.size() > 0);
+            if has_prev || subtree_has_doc_named_candidate(scope, el, true) {
+                sync_main_doc_numeric_named(scope, global, main_doc);
+            }
+        } else {
+            sync_detached_doc_named_items(scope, global, doc);
+        }
     }
 }

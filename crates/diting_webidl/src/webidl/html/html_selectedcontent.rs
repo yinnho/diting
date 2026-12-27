@@ -582,10 +582,28 @@ pub(crate) fn dom_subtree_has_sc_or_option(
 ) -> (bool, bool) {
     crate::dom_direct::with_dom_tree_ref(scope, |h| {
         let dom = &h.0;
+        let root = diting_dom::NodeId::new(root_nid as u32);
         let mut has_sc = false;
         let mut has_opt = false;
-        let mut stack = vec![diting_dom::NodeId(root_nid as u32)];
-        let mut visited = 0usize;
+        dom.with_node(root, |n| {
+            if let Some(name) = n.as_element()
+                && name.ns == diting_dom::diting_html5ever::ns!(html)
+            {
+                let l: &str = name.local.as_ref();
+                if l == "selectedcontent" {
+                    has_sc = true;
+                } else if l == "option" {
+                    has_opt = true;
+                }
+            }
+        });
+        let first_kids = dom.children(root);
+        if first_kids.is_empty() {
+            return (has_sc, has_opt);
+        }
+        let mut stack: Vec<diting_dom::NodeId> = Vec::with_capacity(first_kids.len());
+        stack.extend(first_kids.iter().rev().copied());
+        let mut visited = 1usize;
         while let Some(nid) = stack.pop() {
             visited += 1;
             if visited > 50_000 {

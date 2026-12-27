@@ -1438,7 +1438,7 @@ pub(crate) fn finish_single_insert_native(
     {
         if payload.conn {
             super::domhit_subres::on_connected_fast_insert(scope, global, c, c_is_elem);
-            if c_is_elem {
+            if c_is_elem && payload.has_sc_opt {
                 crate::webidl::html::html_selectedcontent::run_post_connect_subtree_sc(
                     scope, global, c,
                 );

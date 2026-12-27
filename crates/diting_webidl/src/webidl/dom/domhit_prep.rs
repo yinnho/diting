@@ -899,6 +899,9 @@ pub(crate) fn run_shadow_scripts_in_subtree(
     };
     let shadow_script_nids: Vec<i32> = crate::dom_direct::with_dom_tree_ref(scope, |h| {
         let dom = &h.0;
+        if !dom.has_shadow_roots() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut stack: Vec<(diting_dom::NodeId, bool)> =
             vec![(diting_dom::NodeId(root_nid as u32), false)];
@@ -1081,7 +1084,9 @@ pub(crate) fn prepare_inserted_subtree_direct(
                 set_prop(scope, fr, "_ditingIframePending", fl.into());
             }
         }
-    } else if let Some(ro) = as_obj(root) {
+    } else if (bits & 0x20000) != 0
+        && let Some(ro) = as_obj(root)
+    {
         crate::webidl::html::html_selectedcontent::run_post_connect_subtree_sc(scope, global, ro);
     }
     // DOM §4.2.4: post-connection steps also run for descendants inside

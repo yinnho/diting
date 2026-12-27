@@ -243,6 +243,7 @@ pub(crate) fn scan_families(
     let mut all: Vec<i32> = Vec::new();
     let mut has_base = false;
     let mut has_details = false;
+    let mut has_sc_opt = false;
     for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
         dom.with_node(nid, |node| {
             all.push(nid.raw() as i32);
@@ -256,6 +257,7 @@ pub(crate) fn scan_families(
                 "iframe" | "frame" => iframes.push(nid.raw() as i32),
                 "base" => has_base = true,
                 "details" => has_details = true,
+                "selectedcontent" | "option" => has_sc_opt = true,
                 _ => {}
             }
         });
@@ -315,6 +317,7 @@ pub(crate) fn scan_families(
         has_link: false,
         has_details,
         has_csp: false,
+        has_sc_opt,
     }
 }
 

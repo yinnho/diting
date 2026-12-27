@@ -112,6 +112,7 @@ pub struct DomScanPayload {
     pub has_link: bool,
     pub has_details: bool,
     pub has_csp: bool,
+    pub has_sc_opt: bool,
 }
 
 impl DomScanPayload {
@@ -135,6 +136,7 @@ impl DomScanPayload {
             | ((self.has_link as i32) << 14)
             | ((self.has_details as i32) << 15)
             | ((self.has_csp as i32) << 16)
+            | ((self.has_sc_opt as i32) << 17)
     }
 
     /// True if ANY post-mutation JS reaction beyond wrapper promote/demote,

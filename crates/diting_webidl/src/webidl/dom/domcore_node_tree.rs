@@ -710,7 +710,7 @@ pub(crate) fn node_append_child_direct<'s>(
         super::domcore_move_before::finish_fragment_insert_reactions(
             scope, global, sr_arr, this, inserted,
         );
-        super::named_access::sync_node_non_main_doc(scope, this);
+        super::named_access::sync_node_non_main_doc_for_children(scope, this, &kids);
         rv.set(c_v);
         return;
     }
@@ -728,7 +728,7 @@ pub(crate) fn node_append_child_direct<'s>(
     ) {
         return;
     }
-    super::named_access::sync_node_non_main_doc(scope, this);
+    super::named_access::sync_node_non_main_doc_for_children(scope, this, &[c]);
     rv.set(c_v);
 }
 
@@ -873,7 +873,7 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
     if this_kind == ELEM_KIND_STYLE {
         crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, this);
     }
-    super::named_access::sync_node_non_main_doc(scope, this);
+    super::named_access::sync_node_non_main_doc_for_children(scope, this, &[c]);
     rv.set(c_v);
 });
 
@@ -1215,7 +1215,7 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
     if scan_has_bit(scope, out_scan, 0x4000) {
         crate::webidl::cssom::css_state::on_link_removed(scope, global, old_c);
     }
-    super::named_access::sync_node_non_main_doc(scope, this);
+    super::named_access::sync_node_non_main_doc_for_children(scope, this, &[new_c, old_c]);
     rv.set(old_v);
 });
 
@@ -1319,6 +1319,7 @@ pub(crate) fn node_insert_before_direct<'s>(
         super::domcore_move_before::finish_fragment_insert_reactions(
             scope, global, sr_arr, this, inserted,
         );
+        super::named_access::sync_node_non_main_doc_for_children(scope, this, &kids);
         rv.set(n_v);
         return;
     }
@@ -1375,6 +1376,6 @@ pub(crate) fn node_insert_before_direct<'s>(
         notify_element_children_changed(scope, global, this);
     }
     finish_single_insert_native(scope, global, sr_arr, this, n_o, n_is_elem, &payload, 1);
-    super::named_access::sync_node_non_main_doc(scope, this);
+    super::named_access::sync_node_non_main_doc_for_children(scope, this, &[n_o]);
     rv.set(n_v);
 }
