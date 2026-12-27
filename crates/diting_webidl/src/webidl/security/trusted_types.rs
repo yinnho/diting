@@ -568,47 +568,57 @@ pub(crate) fn get_trusted_type_compliant_string_ex<'s>(
     sink_name: &str,
     legacy_null_to_empty: bool,
 ) -> Option<(Local<'s, v8::String>, bool)> {
-    if let Some(obj) = as_obj(input)
+    let res = if let Some(obj) = as_obj(input)
         && read_tt_kind(scope, obj) == Some(expected_kind)
     {
-        return Some((read_tt_val_v8_str(scope, obj), true));
-    }
-    let raw_v8 = if legacy_null_to_empty && input.is_null() {
-        v8::String::empty(scope)
+        Some((read_tt_val_v8_str(scope, obj), true))
     } else {
-        input.to_string(scope)?
-    };
-    if is_skip_attr_tt_check() {
-        return Some((raw_v8, false));
-    }
-    let flags = tt_sink_flags(scope, global);
-    if flags == 0 {
-        return Some((raw_v8, false));
-    }
-    let enforced = (flags & 1) != 0;
-    let raw_str = raw_v8.to_rust_string_lossy(scope);
-    match invoke_default_policy_raw(scope, global, expected_kind, &raw_str, sink_name) {
-        EvalDefaultPolicyResult::Allowed(out) => {
-            let out_s = v8::String::new(scope, &out).unwrap_or_else(|| v8::String::empty(scope));
-            Some((out_s, enforced))
-        }
-        EvalDefaultPolicyResult::Threw => None,
-        EvalDefaultPolicyResult::Rejected => {
-            record_tt_violation_and_flush(scope, global, sink_name, &raw_str);
-            if enforced {
-                throw_type_error(
-                    scope,
-                    &format!(
-                        "This document requires '{}' assignment.",
-                        tt_type_name(expected_kind)
-                    ),
-                );
-                None
-            } else {
+        let raw_v8 = if legacy_null_to_empty && input.is_null() {
+            v8::String::empty(scope)
+        } else {
+            input.to_string(scope)?
+        };
+        if is_skip_attr_tt_check() {
+            Some((raw_v8, false))
+        } else {
+            let flags = tt_sink_flags(scope, global);
+            if flags == 0 {
                 Some((raw_v8, false))
+            } else {
+                let enforced = (flags & 1) != 0;
+                let raw_str = raw_v8.to_rust_string_lossy(scope);
+                match invoke_default_policy_raw(scope, global, expected_kind, &raw_str, sink_name) {
+                    EvalDefaultPolicyResult::Allowed(out) => {
+                        let out_s = v8::String::new(scope, &out)
+                            .unwrap_or_else(|| v8::String::empty(scope));
+                        Some((out_s, enforced))
+                    }
+                    EvalDefaultPolicyResult::Threw => None,
+                    EvalDefaultPolicyResult::Rejected => {
+                        record_tt_violation_and_flush(scope, global, sink_name, &raw_str);
+                        if enforced {
+                            throw_type_error(
+                                scope,
+                                &format!(
+                                    "This document requires '{}' assignment.",
+                                    tt_type_name(expected_kind)
+                                ),
+                            );
+                            None
+                        } else {
+                            Some((raw_v8, false))
+                        }
+                    }
+                }
             }
         }
+    };
+    if sink_name == "Worker constructor"
+        && let Some((url_s, _)) = res
+    {
+        crate::webidl::perf::initiator_url::record_worker_ctor_initiator(scope, global, url_s);
     }
+    res
 }
 
 pub(crate) fn check_element_attribute_tt<'s>(
@@ -892,10 +902,13 @@ pub(crate) fn decode_js_url_body(raw_trimmed: &str) -> Option<String> {
 
 fn read_eval_gate_state(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> i32 {
     v8::tc_scope!(let tc, scope);
-    let st = prop_obj(tc, global, "_OPS")
+    let mut st = prop_obj(tc, global, "_OPS")
         .and_then(|ops| call_method(tc, ops, "op_csp_eval_gate_state", &[]))
         .and_then(|v| v.int32_value(tc))
         .unwrap_or(0);
+    if (st & 1) == 0 && super::csp_eval_hash::doc_has_eval_hash_csp(tc, global) {
+        st |= 1;
+    }
     crate::webidl::core::v8_util::tc_reset_safe!(tc);
     st
 }

@@ -708,10 +708,22 @@ webidl_cb!(fn cb_csp_iframe_src_set(scope, args) -> Option<()> {
     let this = args.this();
     let v = args.get(0);
     let global = scope.get_current_context().global(scope);
+    let mut fwd_v = v;
     if v.boolean_value(scope) {
         ensure_ops_fetch_hooked(scope, global);
+        let vs = v.to_string(scope)?;
+        fwd_v = vs.into();
+        let raw = vs.to_rust_string_lossy(scope);
+        let owner_doc = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+            .and_then(as_obj)
+            .or_else(|| prop_obj(scope, this, "ownerDocument"));
+        if !owner_doc.is_some_and(|d| prop_obj(scope, d, "_iframeEl").is_some()) {
+            crate::webidl::perf::initiator_url::record_pending_relative_initiator(
+                scope, global, &raw,
+            );
+        }
     }
-    let _ = orig_set.call(scope, this.into(), &[v]);
+    let _ = orig_set.call(scope, this.into(), &[fwd_v]);
 });
 
 fn set_blocked_img_src_attr(
@@ -766,11 +778,14 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
     let val_arg = args.get(0);
     let val_v8_s = val_arg.to_string(scope)?;
     let raw_str = val_v8_s.to_rust_string_lossy(scope);
-    // Mark as JS-managed so `PARSER_SUBRESOURCE_BOOT_JS` will not re-check and
-    // emit a duplicate CSP report for this image element.
+    // Mark as JS-managed so `PARSER_SUBRESOURCE_BOOT_JS` and
+    // `boot_iframe_parser_images_in` will not re-check and emit a duplicate
+    // CSP report or duplicate `error` event for this image element.
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    priv_set(scope, this, b"diting#rtBooted", tv);
     let bk = v8_str(scope, "_ditingRtBooted");
-    let tv = v8::Boolean::new(scope, true);
-    let _ = this.define_own_property(scope, bk.into(), tv.into(), PropertyAttribute::DONT_ENUM);
+    let _ = this.define_own_property(scope, bk.into(), tv, PropertyAttribute::DONT_ENUM);
+    set_prop_bool(scope, this, "_ditingIframeImgBooted", true);
 
     let trimmed = raw_str.trim();
     if trimmed.is_empty() {
@@ -857,6 +872,7 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
     let low = full_url.to_ascii_lowercase();
     record_prechecked_img_csp(scope, global, &full_url);
     if !is_iframe_doc && (low.starts_with("http://") || low.starts_with("https://")) {
+        crate::webidl::perf::initiator_url::record_pending_initiator(scope, global, &full_url);
         record_pending_img_meta(scope, global, this, &full_url);
     }
     let _ = orig_set.call(scope, this.into(), &[val_v8_s.into()]);

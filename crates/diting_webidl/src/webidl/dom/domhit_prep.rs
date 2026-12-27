@@ -886,6 +886,74 @@ fn prepare_stylesheet_links_in(
     }
 }
 
+pub(crate) fn run_shadow_scripts_in_subtree(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Value>,
+) {
+    let Some(root_o) = as_obj(root) else {
+        return;
+    };
+    let Some(root_nid) = crate::dom_wrapper::dom_node_nid(scope, root_o).filter(|&n| n >= 0) else {
+        return;
+    };
+    let shadow_script_nids: Vec<i32> = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        let dom = &h.0;
+        let mut out = Vec::new();
+        let mut stack: Vec<(diting_dom::NodeId, bool)> =
+            vec![(diting_dom::NodeId(root_nid as u32), false)];
+        let mut visited = 0usize;
+        while let Some((nid, in_shadow)) = stack.pop() {
+            visited += 1;
+            if visited > 50_000 {
+                break;
+            }
+            if in_shadow {
+                let is_script = dom
+                    .with_node(nid, |n| {
+                        n.as_element().is_some_and(|name| {
+                            str::eq_ignore_ascii_case(&name.local, "script")
+                                && (name.ns == diting_dom::diting_html5ever::ns!(html)
+                                    || name.ns == diting_dom::diting_html5ever::ns!(svg))
+                        })
+                    })
+                    .unwrap_or(false);
+                if is_script {
+                    out.push(nid.0 as i32);
+                }
+            }
+            let kids = dom.children(nid);
+            for &k in kids.iter().rev() {
+                stack.push((k, in_shadow));
+            }
+            if let Some(sr) = dom.shadow_root(nid) {
+                stack.push((sr, true));
+            }
+        }
+        out
+    })
+    .unwrap_or_default();
+    if shadow_script_nids.is_empty() {
+        return;
+    }
+    let no_csp_v: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    for snid in shadow_script_nids {
+        let num_v = v8::Number::new(scope, snid as f64);
+        if let Some(script) =
+            crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, num_v.into())
+            && prop_bool(scope, script, "isConnected")
+        {
+            maybe_hide_inserted_nonce(scope, script);
+            let _ = call_global(
+                scope,
+                global,
+                "__prepareInsertedScript",
+                &[script.into(), no_csp_v],
+            );
+        }
+    }
+}
+
 pub(crate) fn prepare_inserted_subtree_direct(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -978,33 +1046,47 @@ pub(crate) fn prepare_inserted_subtree_direct(
             let fl = v8::Boolean::new(scope, false);
             let no_csp_fast = scripts.len() == 1 && (bits & 0x10000) == 0;
             let no_csp_v: Local<v8::Value> = v8::Boolean::new(scope, no_csp_fast).into();
-            for script in scripts {
-                if !frames.is_empty() {
-                    for &fr in &frames {
-                        let precedes =
-                            call_method(scope, fr, "compareDocumentPosition", &[script.into()])
-                                .and_then(|v| v.int32_value(scope))
-                                .is_some_and(|p| (p & 4) != 0);
-                        if precedes {
-                            set_prop(scope, fr, "_ditingIframePending", fl.into());
+            let interleaved_sc = as_obj(root)
+                .and_then(|ro| crate::dom_wrapper::dom_node_nid(scope, ro).filter(|&n| n >= 0))
+                .is_some_and(|rnid| {
+                    crate::webidl::html::html_selectedcontent::run_interleaved_post_connect(
+                        scope, global, rnid, &scripts, &frames, no_csp_v,
+                    )
+                });
+            if !interleaved_sc {
+                for script in scripts {
+                    if !frames.is_empty() {
+                        for &fr in &frames {
+                            let precedes =
+                                call_method(scope, fr, "compareDocumentPosition", &[script.into()])
+                                    .and_then(|v| v.int32_value(scope))
+                                    .is_some_and(|p| (p & 4) != 0);
+                            if precedes {
+                                set_prop(scope, fr, "_ditingIframePending", fl.into());
+                            }
                         }
                     }
-                }
-                if prop_bool(scope, script, "isConnected") {
-                    maybe_hide_inserted_nonce(scope, script);
-                    let _ = call_global(
-                        scope,
-                        global,
-                        "__prepareInsertedScript",
-                        &[script.into(), no_csp_v],
-                    );
+                    if prop_bool(scope, script, "isConnected") {
+                        maybe_hide_inserted_nonce(scope, script);
+                        let _ = call_global(
+                            scope,
+                            global,
+                            "__prepareInsertedScript",
+                            &[script.into(), no_csp_v],
+                        );
+                    }
                 }
             }
             for fr in frames {
                 set_prop(scope, fr, "_ditingIframePending", fl.into());
             }
         }
+    } else if let Some(ro) = as_obj(root) {
+        crate::webidl::html::html_selectedcontent::run_post_connect_subtree_sc(scope, global, ro);
     }
+    // DOM §4.2.4: post-connection steps also run for descendants inside
+    // shadow trees attached to newly-connected elements (shadow-including tree).
+    run_shadow_scripts_in_subtree(scope, global, root);
     if !pending_links.is_empty() {
         let fl = v8::Boolean::new(scope, false);
         for link in pending_links {

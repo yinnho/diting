@@ -15,7 +15,7 @@ use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_gate_get, cb_gate_has, cb_gate_set, cb_gate_gopd,
-    cb_live_trap, cb_named_delta, cb_named_boot,
+    cb_live_trap, cb_doc_live_trap, cb_named_delta, cb_named_boot,
 );
 
 // Shared state slot layout (Array len 9):
@@ -360,10 +360,34 @@ fn doc_stamp_resolved<'s>(
         };
         named_unbox(scope, el, is_name)
     } else {
-        let Some(col) = named_live_collection(scope, global, name, true) else {
-            return;
+        // HTML §3.1.2: preserve HTMLCollection object identity for a given name
+        // while multiple elements match across mutations/reorders.
+        let col_map = {
+            let pk_s = v8_str(scope, "diting#docNamedCols");
+            let pk = v8::Private::for_api(scope, Some(pk_s));
+            let raw_doc =
+                crate::webidl::core::dispatch::unwrap_platform_proxy(scope, doc).unwrap_or(doc);
+            match raw_doc
+                .get_private(scope, pk)
+                .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            {
+                Some(m) => m,
+                None => {
+                    let m = v8::Map::new(scope);
+                    let _ = raw_doc.set_private(scope, pk, m.into());
+                    m
+                }
+            }
         };
-        col
+        if let Some(existing) = col_map.get(scope, name).filter(|v| !v.is_undefined()) {
+            existing
+        } else {
+            let Some(col) = named_live_collection(scope, global, name, true) else {
+                return;
+            };
+            let _ = col_map.set(scope, name, col);
+            col
+        }
     };
     if !ours
         && let Ok(k) = Local::<v8::Name>::try_from(name)
@@ -409,7 +433,9 @@ fn named_sync_batch(
             continue;
         }
         let s = nv.to_rust_string_lossy(scope);
-        if s.is_empty() || s.bytes().all(|b| b.is_ascii_digit()) || !seen.insert(s.clone()) {
+        // HTML §3.1.2: Document named properties include integer-like strings (e.g. "42");
+        // only Window excludes array-index names (handled by `is_valid_window_named_key`).
+        if s.is_empty() || !seen.insert(s.clone()) {
             continue;
         }
         clean_vals.push(nv);
@@ -466,15 +492,15 @@ webidl_cb!(fn cb_named_boot(scope, args) -> Option<()> {
     st.set_index(scope, 3, tv.into());
     v8::tc_scope!(let tc, scope);
     let d = with_dom_core_and_tree(tc, |c, dom| c.named_prime_document(dom))?;
-    if d.is_empty() {
-        return None;
+    if !d.is_empty() {
+        let all = v8::Array::new(tc, d.len() as i32);
+        for (ai, name) in d.into_iter().enumerate() {
+            let v = v8_str(tc, &name);
+            all.set_index(tc, ai as u32, v.into());
+        }
+        named_sync_batch(tc, global, st, all);
     }
-    let all = v8::Array::new(tc, d.len() as i32);
-    for (ai, name) in d.into_iter().enumerate() {
-        let v = v8_str(tc, &name);
-        all.set_index(tc, ai as u32, v.into());
-    }
-    named_sync_batch(tc, global, st, all);
+    sync_main_doc_numeric_named(tc, global, doc);
 });
 
 pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
@@ -527,4 +553,558 @@ pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     let f_delta = mk_fn(scope, cb_named_delta, "_namedDelta", 1, slot_v);
     install_hidden_val(scope, global, "_namedBoot", f_boot.into());
     install_hidden_val(scope, global, "_namedDelta", f_delta.into());
+}
+
+// ---------------------------------------------------------------------------
+// Detached / iframe HTMLDocument named property synchronization (HTML §3.1.2)
+// ---------------------------------------------------------------------------
+
+type NamedItemGroup<'s> = (String, Vec<(Local<'s, v8::Object>, bool)>);
+
+fn collect_doc_named_items<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: Local<'_, v8::Object>,
+    filter_name: Option<&str>,
+) -> Vec<NamedItemGroup<'s>> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: std::collections::HashMap<String, Vec<(Local<'s, v8::Object>, bool)>> =
+        std::collections::HashMap::new();
+    let mut stack: Vec<Local<'s, v8::Object>> = Vec::new();
+    let fck = v8_str(scope, "firstChild");
+    let nsk = v8_str(scope, "nextSibling");
+    let ntk = v8_str(scope, "nodeType");
+    let lnk = v8_str(scope, "localName");
+    let nsk_uri = v8_str(scope, "namespaceURI");
+    let name_k = v8_str(scope, "name");
+    let id_k = v8_str(scope, "id");
+
+    // Push document's direct children in reverse order for pre-order DFS.
+    let mut top_kids = Vec::new();
+    let mut ch = doc.get(scope, fck.into()).and_then(as_obj);
+    while let Some(c) = ch {
+        top_kids.push(c);
+        ch = c.get(scope, nsk.into()).and_then(as_obj);
+    }
+    for c in top_kids.into_iter().rev() {
+        stack.push(c);
+    }
+
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > 50_000 {
+            break;
+        }
+        let nt = cur
+            .get(scope, ntk.into())
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if nt != 1 {
+            continue;
+        }
+        let is_html = cur.get(scope, nsk_uri.into()).is_none_or(|v| {
+            v.is_null_or_undefined()
+                || v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml"
+        });
+        let ln = cur
+            .get(scope, lnk.into())
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+
+        if is_html && matches!(ln.as_str(), "embed" | "form" | "iframe" | "img" | "object") {
+            let mut push_match = |key: String, is_name: bool| {
+                if key.is_empty() {
+                    return;
+                }
+                if let Some(want) = filter_name
+                    && key != want
+                {
+                    return;
+                }
+                let entry = map.entry(key.clone()).or_insert_with(|| {
+                    order.push(key);
+                    Vec::new()
+                });
+                if !entry.iter().any(|(o, _)| o.strict_equals(cur.into())) {
+                    entry.push((cur, is_name));
+                }
+            };
+            let attr_str = |sc: &mut v8::PinScope<'_, '_>, k: Local<'_, v8::String>| -> String {
+                call_method(sc, cur, "getAttribute", &[k.into()])
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(sc))
+                    .unwrap_or_default()
+            };
+            let name_val = attr_str(scope, name_k);
+            let id_val = attr_str(scope, id_k);
+            match ln.as_str() {
+                "embed" | "form" | "iframe" => {
+                    if !name_val.is_empty() {
+                        push_match(name_val, true);
+                    }
+                }
+                "img" => {
+                    if !name_val.is_empty() {
+                        push_match(name_val, true);
+                        if !id_val.is_empty() {
+                            push_match(id_val, false);
+                        }
+                    }
+                }
+                "object" => {
+                    if !name_val.is_empty() {
+                        push_match(name_val, true);
+                    }
+                    if !id_val.is_empty() {
+                        push_match(id_val, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Do not descend into <template> contents (HTML §3.1.2).
+        if is_html && ln == "template" {
+            continue;
+        }
+        let mut kids = Vec::new();
+        let mut c_opt = cur.get(scope, fck.into()).and_then(as_obj);
+        while let Some(c) = c_opt {
+            kids.push(c);
+            c_opt = c.get(scope, nsk.into()).and_then(as_obj);
+        }
+        for c in kids.into_iter().rev() {
+            stack.push(c);
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|k| map.remove(&k).map(|v| (k, v)))
+        .collect()
+}
+
+fn build_doc_live_fresh<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    name: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let found = collect_doc_named_items(scope, doc, Some(name));
+    let els = v8::Array::new(scope, 0);
+    let mut out_idx = 0u32;
+    if let Some((_, list)) = found.into_iter().next() {
+        for (el, _) in list {
+            els.set_index(scope, out_idx, el.into());
+            out_idx += 1;
+        }
+    }
+    priv_call(scope, global, b"diting#g:mkCollection", &[els.into()]).and_then(as_obj)
+}
+
+fn doc_named_live_collection<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    name_v: Local<'_, v8::Value>,
+    name_s: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let target = build_doc_live_fresh(scope, global, doc, name_s)?;
+    let handler = v8::Object::new(scope);
+    for (trap, kind) in [
+        ("get", 0i32),
+        ("has", 1),
+        ("ownKeys", 2),
+        ("getOwnPropertyDescriptor", 3),
+    ] {
+        let ctx = v8::Array::new(scope, 3);
+        let kv = v8::Integer::new(scope, kind);
+        ctx.set_index(scope, 0, kv.into());
+        ctx.set_index(scope, 1, doc.into());
+        ctx.set_index(scope, 2, name_v);
+        let f = mk_fn(scope, cb_doc_live_trap, trap, 2, ctx.into());
+        set_prop(scope, handler, trap, f.into());
+    }
+    crate::webidl::core::dispatch::new_platform_proxy(scope, target, handler).map(Into::into)
+}
+
+webidl_cb!(fn cb_doc_live_trap(scope, args, mut rv) -> Option<()> {
+    let ctx = as_arr(args.data())?;
+    let kind = idx_i32(scope, ctx, 0).unwrap_or(0);
+    let doc = idx_obj(scope, ctx, 1)?;
+    let name_v = ctx.get_index(scope, 2)?;
+    let name_s = name_v.to_rust_string_lossy(scope);
+    let global = scope.get_current_context().global(scope);
+    let fresh = build_doc_live_fresh(scope, global, doc, &name_s)?;
+    let refl = prop_obj(scope, global, "Reflect")?;
+    match kind {
+        0 => {
+            let k = args.get(1);
+            if let Some(v) = call_method(scope, refl, "get", &[fresh.into(), k]) {
+                let is_ctor = k.is_string() && k.to_rust_string_lossy(scope) == "constructor";
+                if v.is_function()
+                    && !is_ctor
+                    && let Some(fo) = as_obj(v)
+                    && let Some(bound) = call_method(scope, fo, "bind", &[fresh.into()])
+                {
+                    rv.set(bound);
+                    return None;
+                }
+                rv.set(v);
+            }
+        }
+        1 => {
+            rv_opt(
+                &mut rv,
+                call_method(scope, refl, "has", &[fresh.into(), args.get(1)]),
+            );
+        }
+        2 => {
+            rv_opt(&mut rv, call_method(scope, refl, "ownKeys", &[fresh.into()]));
+        }
+        3 => {
+            if let Some(v) = call_method(
+                scope,
+                refl,
+                "getOwnPropertyDescriptor",
+                &[fresh.into(), args.get(1)],
+            ) {
+                if let Some(d) = as_obj(v) {
+                    set_prop_bool(scope, d, "configurable", true);
+                }
+                rv.set(v);
+            }
+        }
+        _ => {}
+    }
+});
+
+/// Synchronize HTML Document named properties onto a non-main HTMLDocument
+/// (e.g., `document.implementation.createHTMLDocument()` or a sandboxed
+/// iframe's `contentDocument`).
+pub(crate) fn sync_detached_doc_named_items(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) {
+    if prop_i32(scope, doc, "nodeType") != Some(9) {
+        return;
+    }
+    if let Some(main_doc) = prop_obj(scope, global, "document")
+        && main_doc.strict_equals(doc.into())
+    {
+        return;
+    }
+    let is_html_doc = get_prop(scope, doc, "contentType")
+        .filter(|v| v.is_string())
+        .is_none_or(|v| v.to_rust_string_lossy(scope) == "text/html");
+    if !is_html_doc {
+        return;
+    }
+    let raw_doc = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, doc).unwrap_or(doc);
+    let pk_set_s = v8_str(scope, "diting#detDocNamedSet");
+    let pk_set = v8::Private::for_api(scope, Some(pk_set_s));
+    let pk_cols_s = v8_str(scope, "diting#detDocNamedCols");
+    let pk_cols = v8::Private::for_api(scope, Some(pk_cols_s));
+    let installed = match raw_doc
+        .get_private(scope, pk_set)
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        Some(s) => s,
+        None => {
+            let s = v8::Set::new(scope);
+            let _ = raw_doc.set_private(scope, pk_set, s.into());
+            s
+        }
+    };
+    let cols = match raw_doc
+        .get_private(scope, pk_cols)
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        Some(m) => m,
+        None => {
+            let m = v8::Map::new(scope);
+            let _ = raw_doc.set_private(scope, pk_cols, m.into());
+            m
+        }
+    };
+
+    let items = collect_doc_named_items(scope, doc, None);
+    let mut next_names: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(items.len());
+    for (k, _) in &items {
+        next_names.insert(k.clone());
+    }
+
+    // Remove stale own properties previously installed by us.
+    let prev_arr = installed.as_array(scope);
+    for i in 0..prev_arr.length() {
+        if let Some(nv) = prev_arr.get_index(scope, i) {
+            let s = nv.to_rust_string_lossy(scope);
+            if !next_names.contains(&s) {
+                let _ = installed.delete(scope, nv);
+                v8::tc_scope!(let tc, scope);
+                let _ = doc.delete(tc, nv);
+            }
+        }
+    }
+
+    // Stamp current matches in tree order.
+    for (name_s, list) in items {
+        let name_v: Local<v8::Value> = v8_str(scope, &name_s).into();
+        let ours = installed.has(scope, name_v).unwrap_or(false);
+        if !ours
+            && let Ok(k) = Local::<v8::Name>::try_from(name_v)
+            && doc.has_own_property(scope, k).unwrap_or(false)
+        {
+            continue;
+        }
+        let val: Local<v8::Value> = if list.len() == 1 {
+            let (el, is_name) = list[0];
+            named_unbox(scope, el, is_name)
+        } else if let Some(existing) = cols.get(scope, name_v).filter(|v| !v.is_undefined()) {
+            existing
+        } else if let Some(col) = doc_named_live_collection(scope, global, doc, name_v, &name_s) {
+            let _ = cols.set(scope, name_v, col);
+            col
+        } else {
+            continue;
+        };
+        if let Ok(name_k) = Local::<v8::Name>::try_from(name_v) {
+            v8::tc_scope!(let tc, scope);
+            let ok = doc.define_own_property(tc, name_k, val, v8::PropertyAttribute::NONE);
+            if !tc.has_caught() && ok == Some(true) {
+                let _ = installed.add(tc, name_v);
+            }
+        }
+    }
+}
+
+fn dom_has_numeric_doc_named_elem(scope: &mut v8::PinScope<'_, '_>) -> bool {
+    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        let dom = &h.0;
+        let mut stack = vec![dom.document()];
+        let mut visited = 0usize;
+        while let Some(nid) = stack.pop() {
+            visited += 1;
+            if visited > 200_000 {
+                break;
+            }
+            let hit = dom
+                .with_node(nid, |n| {
+                    let Some(name) = n.as_element() else {
+                        return false;
+                    };
+                    if name.ns != diting_dom::diting_html5ever::ns!(html) {
+                        return false;
+                    }
+                    let tag: &str = name.local.as_ref();
+                    let eligible = matches!(tag, "embed" | "form" | "iframe" | "img" | "object");
+                    if !eligible {
+                        return false;
+                    }
+                    let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                    if n.get_attribute("name").is_some_and(is_num) {
+                        return true;
+                    }
+                    matches!(tag, "img" | "object" | "embed")
+                        && n.get_attribute("id").is_some_and(is_num)
+                })
+                .unwrap_or(false);
+            if hit {
+                return true;
+            }
+            for &c in dom.children(nid).iter().rev() {
+                stack.push(c);
+            }
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+fn node_subtree_maybe_numeric_named(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+) -> bool {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, node).filter(|&n| n >= 0) else {
+        return true;
+    };
+    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        let dom = &h.0;
+        let mut stack = vec![diting_dom::NodeId(nid as u32)];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 50_000 {
+                return true;
+            }
+            let hit = dom
+                .with_node(cur, |n| {
+                    let Some(name) = n.as_element() else {
+                        return false;
+                    };
+                    if name.ns != diting_dom::diting_html5ever::ns!(html) {
+                        return false;
+                    }
+                    let tag: &str = name.local.as_ref();
+                    if !matches!(tag, "embed" | "form" | "iframe" | "img" | "object") {
+                        return false;
+                    }
+                    let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                    n.get_attribute("name").is_some_and(is_num)
+                        || (matches!(tag, "img" | "object" | "embed")
+                            && n.get_attribute("id").is_some_and(is_num))
+                })
+                .unwrap_or(false);
+            if hit {
+                return true;
+            }
+            for &c in dom.children(cur).iter().rev() {
+                stack.push(c);
+            }
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+fn sync_main_doc_numeric_named(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) {
+    let raw_doc = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, doc).unwrap_or(doc);
+    let pk_set_s = v8_str(scope, "diting#mainDocNumNamedSet");
+    let pk_set = v8::Private::for_api(scope, Some(pk_set_s));
+    let pk_cols_s = v8_str(scope, "diting#mainDocNumNamedCols");
+    let pk_cols = v8::Private::for_api(scope, Some(pk_cols_s));
+    let existing_set = raw_doc
+        .get_private(scope, pk_set)
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+    if existing_set.is_none() && !dom_has_numeric_doc_named_elem(scope) {
+        return;
+    }
+    let groups: Vec<NamedItemGroup<'_>> = collect_doc_named_items(scope, doc, None)
+        .into_iter()
+        .filter(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    if groups.is_empty() && existing_set.is_none() {
+        return;
+    }
+    let installed = match existing_set {
+        Some(s) => s,
+        None => {
+            let s = v8::Set::new(scope);
+            let _ = raw_doc.set_private(scope, pk_set, s.into());
+            s
+        }
+    };
+    let cols = match raw_doc
+        .get_private(scope, pk_cols)
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        Some(m) => m,
+        None => {
+            let m = v8::Map::new(scope);
+            let _ = raw_doc.set_private(scope, pk_cols, m.into());
+            m
+        }
+    };
+    let live_names: std::collections::HashSet<&str> =
+        groups.iter().map(|(k, _)| k.as_str()).collect();
+    let prev_arr = installed.as_array(scope);
+    for i in 0..prev_arr.length() {
+        if let Some(k) = prev_arr.get_index(scope, i) {
+            let ks = k.to_rust_string_lossy(scope);
+            if !live_names.contains(ks.as_str()) {
+                let _ = installed.delete(scope, k);
+                v8::tc_scope!(let tc, scope);
+                let _ = doc.delete(tc, k);
+            }
+        }
+    }
+    for (name_s, list) in groups {
+        let name_v: Local<v8::Value> = v8_str(scope, &name_s).into();
+        let ours = installed.has(scope, name_v).unwrap_or(false);
+        if !ours
+            && let Ok(k) = Local::<v8::Name>::try_from(name_v)
+            && doc.has_own_property(scope, k).unwrap_or(false)
+        {
+            continue;
+        }
+        let val: Local<v8::Value> = if list.len() == 1 {
+            let (el, is_name) = list[0];
+            named_unbox(scope, el, is_name)
+        } else if let Some(existing) = cols.get(scope, name_v).filter(|v| !v.is_undefined()) {
+            existing
+        } else if let Some(col) = doc_named_live_collection(scope, global, doc, name_v, &name_s) {
+            let _ = cols.set(scope, name_v, col);
+            col
+        } else {
+            continue;
+        };
+        if let Ok(name_k) = Local::<v8::Name>::try_from(name_v) {
+            v8::tc_scope!(let tc, scope);
+            let ok = doc.define_own_property(tc, name_k, val, v8::PropertyAttribute::NONE);
+            if !tc.has_caught() && ok == Some(true) {
+                let _ = installed.add(tc, name_v);
+            }
+        }
+    }
+}
+
+/// If `node` belongs to a non-main HTMLDocument (detached or iframe), sync its
+/// document named items. For the main document, syncs numeric-name document
+/// items (e.g. `document["42"]`, which `dom_core::NamedRegistry` intentionally
+/// excludes as array indices).
+#[inline]
+pub(crate) fn sync_node_non_main_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+) {
+    let global = scope.get_current_context().global(scope);
+    let Some(main_doc) = prop_obj(scope, global, "document") else {
+        return;
+    };
+    let doc_opt = if prop_i32(scope, node, "nodeType") == Some(9) {
+        Some(node)
+    } else {
+        prop_obj(scope, node, "ownerDocument")
+    };
+    let Some(doc) = doc_opt else {
+        return;
+    };
+    if main_doc.strict_equals(doc.into()) {
+        let raw_doc = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, main_doc)
+            .unwrap_or(main_doc);
+        let pk_set_s = v8_str(scope, "diting#mainDocNumNamedSet");
+        let pk_set = v8::Private::for_api(scope, Some(pk_set_s));
+        let has_prev = raw_doc
+            .get_private(scope, pk_set)
+            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            .is_some_and(|s| s.size() > 0);
+        if has_prev || node_subtree_maybe_numeric_named(scope, node) {
+            sync_main_doc_numeric_named(scope, global, main_doc);
+        }
+        return;
+    }
+    sync_detached_doc_named_items(scope, global, doc);
+}
+
+/// Unified post-attribute-mutation hook for `domcore_elem_attr.rs`:
+/// - Invalidates ARIA element-reflection explicit refs on `aria-*` edits.
+/// - Syncs non-main HTMLDocument named items on `name`/`id` edits.
+#[inline]
+pub(crate) fn on_elem_attr_mutated(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr_lower: &str,
+) {
+    if attr_lower.starts_with("aria-") {
+        crate::webidl::html::html_aria_reflect::on_aria_content_attr_mutated(scope, el, attr_lower);
+    } else if attr_lower == "name" || attr_lower == "id" {
+        sync_node_non_main_doc(scope, el);
+    }
 }

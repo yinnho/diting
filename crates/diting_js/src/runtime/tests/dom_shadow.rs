@@ -176,11 +176,12 @@ fn shadow_root_identity_get_root_and_connectivity() {
     assert_eq!(out, serde_json::json!("true|true|true|true|true|true|true"));
 }
 
-/// The DocumentFragment-unwrap paths (appendChild/insertBefore/
-/// replaceChild) splice a fragment's children into the parent — a
-/// ShadowRoot shares nodeType/nodeName with a fragment and must NOT be
-/// unwrapped, or appending a root would destructively empty the shadow
-/// tree. Detached hosts: content is connected exactly when the host is.
+/// Per WHATWG DOM §4.2.4 ("pre-insert") and Chrome, `ShadowRoot` inherits from
+/// `DocumentFragment`: inserting a `ShadowRoot` into one of its own shadow
+/// descendants (or inserting a shadow host into its own `ShadowRoot`) throws
+/// `HierarchyRequestError` and leaves the shadow tree intact, while inserting
+/// a `ShadowRoot` into a non-descendant node unwraps its children. Detached
+/// hosts: content is connected exactly when the host is.
 #[test]
 fn shadow_content_is_never_unwrapped_and_follows_host_connectivity() {
     let mut rt = setup_runtime(r#"<div id="host"></div>"#);
@@ -189,19 +190,27 @@ fn shadow_content_is_never_unwrapped_and_follows_host_connectivity() {
             "const host = document.getElementById('host'); \
                  const sr = host.attachShadow({ mode: 'open' }); \
                  sr.innerHTML = '<b>one</b>'; \
-                 try { document.body.appendChild(sr); } catch (_) {} \
-                 const guardHeld = sr.innerHTML === '<b>one</b>' \
-                   && document.body.querySelector('b') === null; \
+                 const b = sr.firstChild; \
+                 let childErr = ''; \
+                 try { b.appendChild(sr); } catch (e) { childErr = e.name; } \
+                 let hostInSrErr = ''; \
+                 try { sr.appendChild(host); } catch (e) { hostInSrErr = e.name; } \
+                 const guardHeld = childErr === 'HierarchyRequestError' \
+                   && hostInSrErr === 'HierarchyRequestError' \
+                   && sr.innerHTML === '<b>one</b>'; \
+                 document.body.appendChild(sr); \
+                 const bodyUnwrapped = sr.innerHTML === '' \
+                   && document.body.querySelector('b')?.textContent === 'one'; \
                  const detached = document.createElement('div'); \
                  const sr2 = detached.attachShadow({ mode: 'open' }); \
                  sr2.innerHTML = '<i>x</i>'; \
                  const inner = sr2.querySelector('i'); \
                  const whileDetached = inner.isConnected === false; \
                  document.body.appendChild(detached); \
-                 [guardHeld, whileDetached, inner.isConnected === true].join('|')",
+                 [guardHeld, bodyUnwrapped, whileDetached, inner.isConnected === true].join('|')",
         )
         .unwrap();
-    assert_eq!(out, serde_json::json!("true|true|true"));
+    assert_eq!(out, serde_json::json!("true|true|true|true"));
 }
 
 /// Slot assignment real values over a native shadow tree: exact name
@@ -1065,7 +1074,8 @@ fn shadow_root_global_override_still_unwraps_document_fragments() {
             const p = document.createElement('p');
             p.textContent = 'stay';
             realSr.appendChild(p);
-            try { host.appendChild(realSr); } catch (_) {}
+            let selfErr = '';
+            try { p.appendChild(realSr); } catch (e) { selfErr = e.name; }
 
             [
               frag instanceof window.ShadowRoot,
@@ -1074,12 +1084,16 @@ fn shadow_root_global_override_still_unwraps_document_fragments() {
               host.firstChild.tagName,
               host.textContent,
               frag.childNodes.length,
+              selfErr,
               realSr.childNodes.length
             ].join('|')
             "#,
         )
         .unwrap();
-    assert_eq!(out, serde_json::json!("true|1|1|SPAN|unwrapped|0|1"));
+    assert_eq!(
+        out,
+        serde_json::json!("true|1|1|SPAN|unwrapped|0|HierarchyRequestError|1")
+    );
 }
 
 /// Per WHATWG DOM §4.4, setting `Node.prototype.textContent` on a

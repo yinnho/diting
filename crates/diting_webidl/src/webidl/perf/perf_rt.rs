@@ -431,36 +431,12 @@ fn extract_scheme_and_origin(
     (scheme, String::new())
 }
 
-fn is_http_url(s: &str) -> bool {
-    s.len() > 7
-        && (s
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-            || s.get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
-}
-
 /// Capture the initiating script/document URL for `PerformanceResourceTiming.initiatorUrl`.
 ///
-/// Follows the bottom-most user JS frame on V8's stack (so library helpers like
-/// `loading-resource-lib.js` attribute to their caller), falling back to
-/// `document.currentScript.src` for `<script src=...>` executed under generic
-/// script names, and finally to `document.URL` / `location.href`.
-/// Strip synthetic `#inline-<nid>` / `#inline-module-<n>` disambiguation suffixes
-/// appended to inline script names in V8 stack frames so `initiatorUrl` matches
-/// the owning document URL.
-fn strip_synthetic_inline_fragment(url: &str) -> &str {
-    for marker in ["#inline-module-", "#inline-"] {
-        if let Some(pos) = url.rfind(marker) {
-            let tail = &url[pos + marker.len()..];
-            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-                return &url[..pos];
-            }
-        }
-    }
-    url
-}
-
+/// Follows any active propagated task initiator (`setTimeout` / `setInterval` /
+/// `scheduler.postTask`), then the bottom-most user JS frame on V8's stack (so
+/// library helpers attribute to their caller), then `document.currentScript.src`,
+/// and finally `document.URL` / `location.href`.
 pub(crate) fn capture_initiator_url(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -471,86 +447,20 @@ pub(crate) fn capture_initiator_url(
             return page_href;
         }
     }
-    if let Some(st) = v8::StackTrace::current_stack_trace(scope, 32) {
-        let count = st.get_frame_count();
-        if count > 0
-            && let Some(bottom) = st.get_frame(scope, count - 1)
-            && let Some(sn) = bottom.get_script_name(scope)
-        {
-            let s = sn.to_rust_string_lossy(scope);
-            let clean = strip_synthetic_inline_fragment(&s);
-            if is_http_url(clean) {
-                return clean.to_string();
-            }
-        }
+    if let Some(live) = super::initiator_url::capture_live_js_initiator_url(scope, global) {
+        return live;
     }
-    if let Some(doc) = prop_obj(scope, global, "document") {
-        if let Some(cs) = prop_obj(scope, doc, "currentScript")
-            && let Some(src) = prop_str(scope, cs, "src").filter(|s| is_http_url(s))
-        {
-            return src;
-        }
-        if let Some(doc_url) =
+    if let Some(doc) = prop_obj(scope, global, "document")
+        && let Some(doc_url) =
             prop_str(scope, doc, "URL").filter(|s| !s.is_empty() && s != "about:blank")
-        {
-            return doc_url;
-        }
+    {
+        return doc_url;
     }
     let (_, page_href) = page_origin_and_href(scope, global);
     if !page_href.is_empty() && page_href != "about:blank" {
         return page_href;
     }
     String::new()
-}
-
-/// For CSS-initiated static resources (`@import`, `@font-face`, `background-image`),
-/// find the owning external stylesheet `href` if any loaded sheet references this URL.
-fn find_css_initiator_href(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    res_url: &str,
-) -> Option<String> {
-    let needle = res_url
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(res_url);
-    let doc = prop_obj(scope, global, "document")?;
-    let sheets = prop_obj(scope, doc, "styleSheets")?;
-    let len = prop_u32(scope, sheets, "length").unwrap_or(0);
-    for i in 0..len.min(64) {
-        let Some(sheet) = idx_obj(scope, sheets, i) else {
-            continue;
-        };
-        let Some(href) = prop_str(scope, sheet, "href").filter(|s| is_http_url(s)) else {
-            continue;
-        };
-        if href == res_url {
-            continue;
-        }
-        v8::tc_scope!(let tc, scope);
-        if let Some(rules) = prop_obj(tc, sheet, "cssRules") {
-            let rlen = prop_u32(tc, rules, "length").unwrap_or(0);
-            for j in 0..rlen.min(256) {
-                if let Some(rule) = idx_obj(tc, rules, j) {
-                    if let Some(txt) = prop_str(tc, rule, "cssText")
-                        && (txt.contains(needle) || txt.contains(res_url))
-                    {
-                        return Some(href);
-                    }
-                    if let Some(rhref) = prop_str(tc, rule, "href")
-                        && (res_url.ends_with(&rhref) || rhref.contains(needle))
-                    {
-                        return Some(href);
-                    }
-                }
-            }
-        }
-        if tc.has_caught() {
-            tc.reset();
-        }
-    }
-    None
 }
 
 fn compute_transfer_size(
@@ -900,6 +810,10 @@ webidl_cb!(
         set_prop(scope, o, "contentType", ctv.into());
         set_prop(scope, o, "contentEncoding", cev.into());
 
+        // Always drain any pending synchronous initiator queued for `url_s` so
+        // `fetch()` / `XHR` (which pass explicit `opts.initiatorUrl`) never
+        // leave stale entries in the per-URL FIFO queue.
+        let pending_init = super::initiator_url::take_pending_initiator(scope, global, &url_s);
         let init_url_s = opts
             .and_then(|op| get_prop(scope, op, "initiatorUrl"))
             .filter(|v| v.is_string())
@@ -911,6 +825,14 @@ webidl_cb!(
                     .filter(|v| v.is_string())
                     .map(|v| v.to_rust_string_lossy(scope))
                     .filter(|s| !s.is_empty())
+            })
+            .or(pending_init)
+            .or_else(|| {
+                if init_s == "css" {
+                    super::initiator_url::find_css_initiator_href(scope, global, &url_s)
+                } else {
+                    None
+                }
             })
             .unwrap_or_else(|| capture_initiator_url(scope, global));
         set_prop_str(scope, o, "initiatorUrl", &init_url_s);
@@ -1164,7 +1086,7 @@ pub(crate) fn build_rust_resource_rec<'s>(
 
     let global = scope.get_current_context().global(scope);
     let init_url_s = if init == "css" {
-        find_css_initiator_href(scope, global, name)
+        super::initiator_url::find_css_initiator_href(scope, global, name)
     } else {
         None
     }

@@ -251,9 +251,14 @@ fn eval_live_spec_uncached<'s>(
                     scope,
                 ));
             }
-            let is_html_doc = owner_node_doc(scope, global, owner)
-                .map(|d| is_html_document(scope, d))
-                .unwrap_or(true);
+            let is_html_doc = get_prop(scope, spec, "htmlDoc")
+                .filter(|v| v.is_boolean())
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or_else(|| {
+                    owner_node_doc(scope, global, owner)
+                        .map(|d| is_html_document(scope, d))
+                        .unwrap_or(true)
+                });
             let qn_ascii_lower = qn.to_ascii_lowercase();
             let elems = if is_html_doc && is_simple_html_tag_selector(&qn) {
                 collect_descendant_elements_sel(scope, global, owner, &qn_ascii_lower)
@@ -419,6 +424,14 @@ pub(crate) fn make_live_html_collection<'s>(
     }
     if let Some(v1) = a1 {
         set_prop(scope, spec, "a1", v1);
+    }
+    if kind == "tagName" {
+        let owner_s = Local::new(scope, owner);
+        let html_doc = owner_node_doc(scope, global, owner_s)
+            .map(|d| is_html_document(scope, d))
+            .unwrap_or(true);
+        let hv = v8::Boolean::new(scope, html_doc);
+        set_prop(scope, spec, "htmlDoc", hv.into());
     }
     let empty = v8::Array::new(scope, 0);
     let hk = v8_str(scope, "html");

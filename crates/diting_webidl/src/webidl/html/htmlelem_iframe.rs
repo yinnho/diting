@@ -1345,6 +1345,7 @@ webidl_cb!(pub(crate) fn cb_iframe_content_doc_get(scope, global, args, mut rv) 
         .and_then(as_obj)
     {
         if crate::webidl::iframe::iframe_nav::is_same_origin_frame(scope, global, this) {
+            crate::webidl::dom::named_access::sync_detached_doc_named_items(scope, global, idoc);
             rv.set(idoc.into());
         } else {
             rv.set_null();
@@ -1357,6 +1358,9 @@ webidl_cb!(pub(crate) fn cb_iframe_content_doc_get(scope, global, args, mut rv) 
         return None;
     }
     if let Some(idoc) = get_prop(scope, this, "_iframeDoc") {
+        if let Some(idoc_o) = as_obj(idoc) {
+            crate::webidl::dom::named_access::sync_detached_doc_named_items(scope, global, idoc_o);
+        }
         rv.set(idoc);
     } else {
         rv.set_null();

@@ -425,7 +425,7 @@ pub(crate) fn enqueue_slotchange_nids(
     }
 }
 
-fn set_sr_html_and_notify(
+pub(crate) fn set_sr_html_and_notify(
     scope: &mut v8::PinScope<'_, '_>,
     cmd_name: &str,
     this: Local<'_, v8::Object>,

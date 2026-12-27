@@ -41,7 +41,8 @@ crate::webidl::core::v8_util::ext_refs!(=>
 webidl_cb!(fn cb_cer_ctor(scope, global, args, mut rv) -> Option<()> {
     let this = args.this();
     let map_ctor = prop_fn(scope, global, "Map")?;
-    if let (Some(m1), Some(m2), Some(m3)) = (
+    if let (Some(m1), Some(m2), Some(m3), Some(m4)) = (
+        map_ctor.new_instance(scope, &[]),
         map_ctor.new_instance(scope, &[]),
         map_ctor.new_instance(scope, &[]),
         map_ctor.new_instance(scope, &[]),
@@ -50,6 +51,7 @@ webidl_cb!(fn cb_cer_ctor(scope, global, args, mut rv) -> Option<()> {
         set_prop(scope, this, "_registry", m1.into());
         set_prop(scope, this, "_byCtor", m2.into());
         set_prop(scope, this, "_whenDefinedResolvers", m3.into());
+        set_prop(scope, this, "_extendsByCtor", m4.into());
         set_prop(scope, this, "_defining", f.into());
     }
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
@@ -175,6 +177,14 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     });
                 }
                 let _ = call_method(tc, by_ctor, "set", &[cls, name_v]);
+                if let Some(opts_o) = as_obj(opts)
+                    && let Some(ext_v) = get_prop(tc, opts_o, "extends")
+                    && !ext_v.is_null_or_undefined()
+                    && let Some(ext_s) = ext_v.to_string(tc)
+                    && let Some(ext_map) = prop_obj(tc, this, "_extendsByCtor")
+                {
+                    let _ = call_method(tc, ext_map, "set", &[cls, ext_s.into()]);
+                }
                 let bt = v8::Boolean::new(tc, true);
                 priv_set(tc, global, b"diting#g:ceEver", bt.into());
                 let _ = call_method(tc, this, "_defineInner", &[name_v, cls, opts]);

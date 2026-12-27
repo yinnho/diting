@@ -21,9 +21,8 @@ use super::domcore_move_before::{
 };
 use super::domcore_node::{
     ELEM_KIND_OTHER, ELEM_KIND_SCRIPT, ELEM_KIND_STYLE, elem_special_kind, has_proto_fast,
-    is_native_shadow_root, is_style_elem_fast, maybe_mark_parser_script_started_before_mutation,
-    nid_i32, nid_val, notify_element_children_changed, sr_slot_arr, throw_dom_in_node_realm,
-    wrap_node,
+    is_style_elem_fast, maybe_mark_parser_script_started_before_mutation, nid_i32, nid_val,
+    notify_element_children_changed, sr_slot_arr, throw_dom_in_node_realm, wrap_node,
 };
 pub(crate) use super::domcore_node_query::{
     cb_node_clone_node, cb_node_compare_doc_pos, cb_node_contains, cb_node_has_child_nodes,
@@ -97,7 +96,7 @@ fn parent_obj_for_range<'s>(
 
 fn is_unwrappable_fragment(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     node: Local<'_, v8::Object>,
     is_elem: bool,
 ) -> bool {
@@ -105,15 +104,9 @@ fn is_unwrappable_fragment(
         return false;
     }
     if let Some(b) = dom_node_brand(scope, node) {
-        return (b & DOM_BRAND_FRAGMENT) != 0 && (b & DOM_BRAND_SHADOW_ROOT) == 0;
-    }
-    if is_native_shadow_root(scope, global, node.into()) {
-        return false;
+        return (b & DOM_BRAND_FRAGMENT) != 0;
     }
     get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(11)
-        && get_prop(scope, node, "nodeName")
-            .and_then(|v| v.to_string(scope))
-            .is_some_and(|s| s.to_rust_string_lossy(scope) == "#document-fragment")
 }
 
 pub(crate) fn collect_array_like<'s>(
@@ -656,6 +649,7 @@ pub(crate) fn node_append_child_direct<'s>(
     }
     if is_unwrappable_fragment(scope, global, c, c_is_elem) {
         if let (Some((p_id, p_b)), Some((c_id, c_b))) = (p_nb, dom_node_nid_and_brand(scope, c))
+            && (c_b & DOM_BRAND_SHADOW_ROOT) == 0
             && try_append_fragment_bulk(scope, global, sr_arr, this, p_id, p_b, c_id, c_b)
         {
             rv.set(c_v);
@@ -716,6 +710,7 @@ pub(crate) fn node_append_child_direct<'s>(
         super::domcore_move_before::finish_fragment_insert_reactions(
             scope, global, sr_arr, this, inserted,
         );
+        super::named_access::sync_node_non_main_doc(scope, this);
         rv.set(c_v);
         return;
     }
@@ -733,6 +728,7 @@ pub(crate) fn node_append_child_direct<'s>(
     ) {
         return;
     }
+    super::named_access::sync_node_non_main_doc(scope, this);
     rv.set(c_v);
 }
 
@@ -877,6 +873,7 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
     if this_kind == ELEM_KIND_STYLE {
         crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, this);
     }
+    super::named_access::sync_node_non_main_doc(scope, this);
     rv.set(c_v);
 });
 
@@ -1218,6 +1215,7 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
     if scan_has_bit(scope, out_scan, 0x4000) {
         crate::webidl::cssom::css_state::on_link_removed(scope, global, old_c);
     }
+    super::named_access::sync_node_non_main_doc(scope, this);
     rv.set(old_v);
 });
 
@@ -1377,5 +1375,6 @@ pub(crate) fn node_insert_before_direct<'s>(
         notify_element_children_changed(scope, global, this);
     }
     finish_single_insert_native(scope, global, sr_arr, this, n_o, n_is_elem, &payload, 1);
+    super::named_access::sync_node_non_main_doc(scope, this);
     rv.set(n_v);
 }

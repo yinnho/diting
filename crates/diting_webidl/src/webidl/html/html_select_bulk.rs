@@ -33,7 +33,7 @@ pub(crate) fn select_option_nids_tree(tree: &DomTree, sel_nid: i32) -> Vec<i32> 
                             match e.local.as_str() {
                                 "option" => 1u8,
                                 "optgroup" => 2u8,
-                                "select" | "hr" => 3u8,
+                                "select" | "hr" | "datalist" => 3u8,
                                 _ => 4u8,
                             }
                         }

@@ -137,6 +137,12 @@ webidl_cb!(fn cb_sched_timer_or_abort(scope, args) -> Option<()> {
         ) else {
             return None;
         };
+        let init_url = cfg
+            .get_index(scope, 7)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let _init_guard = crate::webidl::perf::initiator_url::TaskInitiatorGuard::enter(&init_url);
         let mut caught: Option<Local<v8::Value>> = None;
         let out = {
             v8::tc_scope!(let tc, scope);
@@ -170,6 +176,9 @@ webidl_cb!(fn cb_sched_post_exec(scope, args) -> Option<()> {
     let cb = data_arr.get_index(scope, 0)?;
     let delay = idx_f64(scope, data_arr, 1).unwrap_or(1.0);
     let sig_opt = idx_obj(scope, data_arr, 2);
+    let init_url_v = data_arr
+        .get_index(scope, 3)
+        .unwrap_or_else(|| v8::undefined(scope).into());
     let res_fn = args.get(0);
     let rej_fn = args.get(1);
     let global = scope.get_current_context().global(scope);
@@ -178,14 +187,16 @@ webidl_cb!(fn cb_sched_post_exec(scope, args) -> Option<()> {
     let f = v8::Boolean::new(scope, false);
     shared_done.set_index(scope, 0, f.into());
 
-    // Build shared 7-slot state array so timer & abort share `done` at index 0
-    let st = v8::Array::new(scope, 7);
+    // Build shared 8-slot state array so timer & abort share `done` at index 0
+    // and propagate the task initiator URL at index 7.
+    let st = v8::Array::new(scope, 8);
     st.set_index(scope, 0, f.into());
     let z = v8::Integer::new(scope, 0);
     st.set_index(scope, 1, z.into());
     st.set_index(scope, 2, cb);
     st.set_index(scope, 3, res_fn);
     st.set_index(scope, 4, rej_fn);
+    st.set_index(scope, 7, init_url_v);
 
     let _ = shared_done;
     let dv = v8::Number::new(scope, delay);
@@ -273,7 +284,11 @@ webidl_cb!(fn cb_sched_post_task(scope, global, args, mut rv) {
         })
         .unwrap_or(1.0);
     let delay = base_delay + prio_add;
-    let darr = v8::Array::new(scope, 3);
+    let init_url_v: Local<v8::Value> =
+        crate::webidl::perf::initiator_url::capture_task_schedule_initiator_url(scope, global)
+            .map(|u| v8_str(scope, &u).into())
+            .unwrap_or_else(|| v8::undefined(scope).into());
+    let darr = v8::Array::new(scope, 4);
     darr.set_index(scope, 0, cb);
     let dv = v8::Number::new(scope, delay);
     darr.set_index(scope, 1, dv.into());
@@ -281,6 +296,7 @@ webidl_cb!(fn cb_sched_post_task(scope, global, args, mut rv) {
         .map(Into::into)
         .unwrap_or_else(|| v8::undefined(scope).into());
     darr.set_index(scope, 2, sv);
+    darr.set_index(scope, 3, init_url_v);
     if let (Some(exec), Some(p_ctor)) = (
         make_native_fn(scope, cb_sched_post_exec, "", 2, Some(darr.into())),
         prop_fn(scope, global, "Promise"),

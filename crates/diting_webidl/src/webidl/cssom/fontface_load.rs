@@ -227,6 +227,15 @@ fn record_font_rt(
         let ph = v8_str(scope, &page_href);
         set_prop(scope, opts, "pageHref", ph.into());
     }
+    if get_prop(scope, st, "cssKey").is_some_and(|v| v.boolean_value(scope))
+        && let Some(base_s) = get_prop(scope, st, "baseUrl")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+        && crate::webidl::perf::initiator_url::is_http_url(&base_s)
+    {
+        let iu = v8_str(scope, &base_s);
+        set_prop(scope, opts, "initiatorUrl", iu.into());
+    }
     v8::tc_scope!(let tc, scope);
     let _ = crate::webidl::fetch::blob_form::call_global(
         tc,

@@ -427,8 +427,11 @@ pub(crate) fn navigate_form_submit(
                     && el_get_attr(scope, so, "type")
                         .is_some_and(|t| t.eq_ignore_ascii_case("image"));
                 if is_img {
-                    get_prop(scope, so, "_ditingLastClickXY")
+                    get_prop(scope, so, "_ditingLastDialogClickXY")
                         .filter(|v| v.is_string())
+                        .or_else(|| {
+                            get_prop(scope, so, "_ditingLastClickXY").filter(|v| v.is_string())
+                        })
                         .unwrap_or_else(|| v8_str(scope, "0,0").into())
                 } else if el_has_attr(scope, so, "value") {
                     get_prop(scope, so, "value")

@@ -18,6 +18,21 @@ fn eval_json(rt: &mut JsRuntime, body: &str) -> serde_json::Value {
     serde_json::from_str(s).expect("eval_json valid JSON")
 }
 
+async fn eval_json_async(rt: &mut JsRuntime, body: &str) -> serde_json::Value {
+    let wrapped =
+        format!("async () => {{ const out = {{}};\n{body}\nreturn JSON.stringify(out);\n}}");
+    let info = rt
+        .call_function_on_remote(&wrapped, None, &[], true, true)
+        .await
+        .expect("eval_json_async failed");
+    let s = info
+        .value
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("eval_json_async expected string, got {info:?}"));
+    serde_json::from_str(s).expect("eval_json_async valid JSON")
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn wpt_phase9b_moving_between_documents_and_iframe_uncaught_errors() {
     let mut rt = setup_runtime("<!DOCTYPE html><html><body></body></html>");
@@ -699,4 +714,200 @@ async fn wpt_phase9b_dialog_and_details_interactive_semantics() {
         res2["detFragAfter"], true,
         "fragment hashchange must expand details: {res2}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bf3a_dom_ranges_nodes_cloning_and_shadow_scripts() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body>
+          <div id="host"></div>
+          <iframe id="fr" srcdoc="<!DOCTYPE html><base href='sub/'><p>hi</p>"></iframe>
+        </body></html>"#,
+    );
+    let res = eval_json(
+        &mut rt,
+        r##"
+        // 1. Attr.cloneNode()
+        const el = document.createElement("div");
+        el.setAttribute("data-x", "42");
+        const attr = el.getAttributeNode("data-x");
+        const attrClone = attr.cloneNode(true);
+        out.attrClone = attrClone.nodeType === 2 && attrClone.name === "data-x" && attrClone.value === "42" && attrClone.ownerElement === null;
+
+        // 2. ShadowRoot unwrapping on appendChild
+        const shHost = document.createElement("div");
+        const sr = shHost.attachShadow({ mode: "open" });
+        const p = document.createElement("p");
+        sr.appendChild(p);
+        const dest = document.createElement("div");
+        let srAppendOk = true;
+        try { dest.appendChild(sr); } catch (_) { srAppendOk = false; }
+        out.srAppendUnwrap = srAppendOk && dest.firstChild === p;
+
+        // 3. getElementsByTagName keeps creation-time HTML-ness across adoption
+        const box = document.createElement("div");
+        const span = document.createElement("span");
+        box.appendChild(span);
+        const col = box.getElementsByTagName("SPAN");
+        const xmlDoc = document.implementation.createDocument(null, "root");
+        xmlDoc.adoptNode(box);
+        out.tagHtmlnessPreserved = col.length === 1 && col[0] === span;
+
+        // 4. Document.cloneNode preserves allowDeclarativeShadowRoots & srcdoc baseURI
+        const ifr = document.getElementById("fr");
+        ifr.srcdoc = "<!DOCTYPE html><base href='sub/'><p>hi</p>";
+        const idoc = ifr.contentDocument;
+        const cloned = idoc.cloneNode(true);
+        out.clonedBaseEndsSub = cloned.baseURI.endsWith("/sub/");
+
+        // 5. XMLDocument.querySelector(":root > dict") + :scope > key
+        const plist = new DOMParser().parseFromString(
+            `<plist><dict><key id="k1">A</key><array><dict><key id="k2">B</key></dict></array></dict></plist>`,
+            "application/xml"
+        );
+        const dict = plist.querySelector(":root > dict");
+        const keys = dict ? dict.querySelectorAll(":scope > key") : [];
+        out.xmlRootQuery = Boolean(dict) && keys.length === 1 && keys[0] === plist.getElementById("k1");
+
+        // 6. Shadow-tree <script> runs on post-connection when shadow host connects
+        window.__shadowScriptRan = 0;
+        const sh2 = document.createElement("div");
+        const sr2 = sh2.attachShadow({ mode: "open" });
+        const sc = document.createElement("script");
+        sc.textContent = "window.__shadowScriptRan += 1;";
+        sr2.appendChild(sc);
+        const beforeConnect = window.__shadowScriptRan;
+        document.body.appendChild(sh2);
+        out.shadowScriptPostConnect = beforeConnect === 0 && window.__shadowScriptRan === 1;
+
+        // 7. Customized built-in custom element super() construction
+        class MyDiv extends HTMLDivElement {
+            constructor() { super(); this.dataset.custom = "yes"; }
+        }
+        customElements.define("my-custom-div", MyDiv, { extends: "div" });
+        const md = new MyDiv();
+        out.customBuiltin = md instanceof MyDiv && md instanceof HTMLDivElement && md.dataset.custom === "yes";
+        "##,
+    );
+    assert_eq!(res["attrClone"], true, "res={res}");
+    assert_eq!(res["srAppendUnwrap"], true, "res={res}");
+    assert_eq!(res["tagHtmlnessPreserved"], true, "res={res}");
+    assert_eq!(res["clonedBaseEndsSub"], true, "res={res}");
+    assert_eq!(res["xmlRootQuery"], true, "res={res}");
+    assert_eq!(res["shadowScriptPostConnect"], true, "res={res}");
+    assert_eq!(res["customBuiltin"], true, "res={res}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bf3a_domparsing_positional_and_streaming_html() {
+    let mut rt = setup_runtime(r#"<!DOCTYPE html><html><body><div id="box"></div></body></html>"#);
+    let res = eval_json_async(
+        &mut rt,
+        r##"
+        // 1. Safe sync methods on HTML & SVG <script> are silent no-ops preserving children
+        const sc = document.createElement("script");
+        sc.textContent = "/* keep */";
+        document.body.appendChild(sc);
+        sc.setHTML("<span>x</span>");
+        sc.appendHTML("<span>y</span>");
+        sc.beforeHTML("<span>z</span>");
+        out.safeScriptNoop = sc.textContent === "/* keep */";
+
+        // 2. Streaming into <script> throws NotSupportedError
+        let streamScriptErr = "";
+        try { sc.streamHTML("<p>x</p>"); } catch (e) { streamScriptErr = e.name; }
+        let streamUnsafeScriptErr = "";
+        try { sc.streamHTMLUnsafe("<p>x</p>"); } catch (e) { streamUnsafeScriptErr = e.name; }
+        out.streamScriptErrs = [streamScriptErr, streamUnsafeScriptErr];
+
+        // 3. *HTMLUnsafe with SanitizerConfig + mutual-exclusion TypeError
+        const box = document.getElementById("box");
+        box.setHTMLUnsafe("<div id='a' onclick='x()'><span>ok</span><script>1</script></div>", {
+            sanitizer: { elements: [{ name: "div", attributes: ["id"] }], replaceWithChildrenElements: ["span"] }
+        });
+        out.sanitizedUnsafe = box.innerHTML;
+        let badCfgErr = "";
+        try {
+            box.setHTMLUnsafe("<p>hi</p>", { sanitizer: { elements: ["p"], removeElements: ["b"] } });
+        } catch (e) { badCfgErr = e.name; }
+        out.badCfgErr = badCfgErr;
+
+        // 4. Streaming positional HierarchyRequestError on null parent / Document / DocumentFragment
+        const orphan = document.createElement("div");
+        let orphanErr = "";
+        try { orphan.streamBeforeHTML(); } catch (e) { orphanErr = e.name; }
+        const frag = document.createDocumentFragment();
+        const fchild = document.createElement("span");
+        frag.appendChild(fchild);
+        let fragPosErr = "";
+        try { fchild.beforeHTML("<b>x</b>"); } catch (e) { fragPosErr = e.name; }
+        out.posErrs = [orphanErr, fragPosErr];
+
+        // 5. Interleaved streamHTML writes produce "ABC" + null/undefined text coalescing
+        const target = document.createElement("div");
+        document.body.appendChild(target);
+        const w1 = target.streamHTML().getWriter();
+        await w1.write("A");
+        const w2 = target.streamAppendHTML().getWriter();
+        await w2.write("B");
+        await w1.write("C");
+        await w1.close();
+        await w2.close();
+        out.interleaved = target.textContent;
+
+        const target2 = document.createElement("div");
+        target2.textContent = "start ";
+        document.body.appendChild(target2);
+        const w3 = target2.streamAppendHTML().getWriter();
+        await w3.write(null);
+        await w3.write(" ");
+        await w3.write(undefined);
+        await w3.close();
+        out.nullUndefText = target2.textContent;
+
+        // 6. Unclosed <style> keeps .sheet === null until close()
+        const stHost = document.createElement("div");
+        document.body.appendChild(stHost);
+        const ws = stHost.streamHTMLUnsafe().getWriter();
+        await ws.write("<style>body { color: red; }");
+        const stEl = stHost.querySelector("style");
+        const sheetOpen = stEl ? stEl.sheet : "missing";
+        await ws.close();
+        const sheetClosed = stEl ? Boolean(stEl.sheet) : false;
+        out.styleSheetLifecycle = [sheetOpen === null, sheetClosed];
+
+        // 7. DOMParser inactive doc streamHTMLUnsafe({ runScripts: true }) does not run scripts
+        window.__dpRan = false;
+        const dpDoc = new DOMParser().parseFromString("<div></div>", "text/html");
+        const wd = dpDoc.body.streamHTMLUnsafe({ runScripts: true }).getWriter();
+        await wd.write("<script>window.__dpRan = true;</script>");
+        await wd.close();
+        out.dpNoRunScripts = window.__dpRan === false;
+        "##,
+    )
+    .await;
+    assert_eq!(res["safeScriptNoop"], true, "res={res}");
+    assert_eq!(
+        res["streamScriptErrs"],
+        serde_json::json!(["NotSupportedError", "NotSupportedError"]),
+        "res={res}"
+    );
+    assert_eq!(
+        res["sanitizedUnsafe"], "<div id=\"a\">ok</div>",
+        "res={res}"
+    );
+    assert_eq!(res["badCfgErr"], "TypeError", "res={res}");
+    assert_eq!(
+        res["posErrs"],
+        serde_json::json!(["HierarchyRequestError", "HierarchyRequestError"]),
+        "res={res}"
+    );
+    assert_eq!(res["interleaved"], "ABC", "res={res}");
+    assert_eq!(res["nullUndefText"], "start null undefined", "res={res}");
+    assert_eq!(
+        res["styleSheetLifecycle"],
+        serde_json::json!([true, true]),
+        "res={res}"
+    );
+    assert_eq!(res["dpNoRunScripts"], true, "res={res}");
 }

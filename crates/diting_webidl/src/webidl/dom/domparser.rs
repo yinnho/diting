@@ -452,15 +452,17 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
         }
         // 2: querySelector(s)
         2 => {
-            rv_opt(&mut rv, super::domcore_elem_query::frag_query_selector(scope, global, root, args.get(0)));
+            let sel = super::domcore_elem_query::rewrite_doc_root_pseudo(scope, args.get(0));
+            rv_opt(&mut rv, super::domcore_elem_query::frag_query_selector(scope, global, root, sel));
         }
         // 3: querySelectorAll(s)
         3 => {
+            let sel = super::domcore_elem_query::rewrite_doc_root_pseudo(scope, args.get(0));
             if let Some(v) = super::domcore_elem_query::frag_query_selector_all(
                 scope,
                 global,
                 root,
-                args.get(0),
+                sel,
             ) {
                 rv.set(v);
             }

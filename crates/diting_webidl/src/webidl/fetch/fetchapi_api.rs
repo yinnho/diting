@@ -530,6 +530,14 @@ webidl_cb!(fn cb_body_async_method(scope, args, mut rv) -> Option<()> {
     } else {
         String::new()
     };
+    let empty_fd = kind == 2 && {
+        let bk = istr(&tc, b"body");
+        let efd_k = istr(&tc, b"emptyFormData");
+        rec.get(&tc, bk.into())
+            .and_then(as_obj)
+            .and_then(|b| b.get(&tc, efd_k.into()))
+            .is_some_and(|v| v.is_true())
+    };
     let p_opt = consume_body(&mut tc, rec, method, cls);
     if tc.has_caught() {
         if let Some(exc) = tc.exception() {
@@ -547,7 +555,10 @@ webidl_cb!(fn cb_body_async_method(scope, args, mut rv) -> Option<()> {
             args.this(),
             crate::webidl::iframe::iframe_win_native::PRIV_FN_REALM_WIN,
         );
-        rv_opt(&mut rv, attach_consume_finish(&mut tc, p, kind, &ct, recv_realm));
+        rv_opt(
+            &mut rv,
+            attach_consume_finish(&mut tc, p, kind, &ct, recv_realm, empty_fd),
+        );
     }
 });
 

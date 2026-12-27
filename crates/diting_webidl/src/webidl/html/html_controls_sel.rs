@@ -14,6 +14,7 @@ use v8::Local;
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_select_opt_acc, cb_text_sel_acc, cb_option_factory, cb_fire_select_event,
     cb_fire_text_selchange, cb_queue_text_selchange,
+    super::html_selectedcontent::cb_sc_microtask,
 );
 
 fn strip_collapse_ascii_ws(s: &str) -> String {
@@ -113,18 +114,16 @@ fn is_option_disabled(scope: &mut v8::PinScope<'_, '_>, opt: Local<'_, v8::Objec
         if ln == "select" || ln == "option" || ln == "hr" {
             break;
         }
-        if ln == "optgroup"
-            && call_method(scope, p, "hasAttribute", &[dk.into()])
-                .is_some_and(|v| v.boolean_value(scope))
-        {
-            return true;
+        if ln == "optgroup" {
+            return call_method(scope, p, "hasAttribute", &[dk.into()])
+                .is_some_and(|v| v.boolean_value(scope));
         }
         cur = prop_obj(scope, p, "parentNode");
     }
     false
 }
 
-fn collect_select_options_walk<'s>(
+pub(crate) fn collect_select_options_walk<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     parent: Local<'_, v8::Object>,
     in_optgroup: bool,
@@ -151,7 +150,7 @@ fn collect_select_options_walk<'s>(
             // Do not descend into `<option>`.
             continue;
         }
-        if ln == "select" || ln == "hr" {
+        if ln == "select" || ln == "hr" || ln == "datalist" {
             continue;
         }
         if ln == "optgroup" {
@@ -173,7 +172,10 @@ pub(crate) fn eval_select_options<'s>(
     out
 }
 
-fn option_raw_selected(scope: &mut v8::PinScope<'_, '_>, opt: Local<'_, v8::Object>) -> bool {
+pub(crate) fn option_raw_selected(
+    scope: &mut v8::PinScope<'_, '_>,
+    opt: Local<'_, v8::Object>,
+) -> bool {
     if let Some(s) = get_prop(scope, opt, "_selected")
         && !s.is_undefined()
     {
@@ -220,7 +222,7 @@ pub(crate) fn eval_select_selected_options<'s>(
     sel
 }
 
-fn bump_select_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+pub(crate) fn bump_select_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
 }
 
@@ -266,6 +268,7 @@ pub(crate) fn sync_option_selected_attr(
         }
         let _ = call_global(scope, global, "_mirrorSelectLabel", &[p.into()]);
         bump_select_epoch(scope, global);
+        super::html_selectedcontent::update_select_selectedcontents_sync(scope, p);
     }
 }
 
@@ -283,11 +286,7 @@ fn select_display_size(scope: &mut v8::PinScope<'_, '_>, select_el: Local<'_, v8
         .unwrap_or(1)
 }
 
-/// HTML §4.10.7 "ask for a reset" algorithm for `<select>`:
-/// For a non-multiple `<select>`, ensures at most one option is selected
-/// (keeping the last), and when display size <= 1 with none selected, selects
-/// the first non-disabled option.
-pub(crate) fn select_ask_for_reset(
+pub(crate) fn select_ask_for_reset_no_sc(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     select_el: Local<'_, v8::Object>,
@@ -321,7 +320,7 @@ pub(crate) fn select_ask_for_reset(
                 });
             }
         }
-    } else if sel.is_empty() && select_display_size(scope, select_el) <= 1 {
+    } else if sel.is_empty() && dsz <= 1 {
         let tr = v8::Boolean::new(scope, true);
         let sk = v8_str(scope, "_selected");
         if let Some(&first_en) = opts.iter().find(|&&o| !is_option_disabled(scope, o)) {
@@ -340,6 +339,18 @@ pub(crate) fn select_ask_for_reset(
     }
     let _ = call_global(scope, global, "_mirrorSelectLabel", &[select_el.into()]);
     bump_select_epoch(scope, global);
+}
+
+/// HTML §4.10.7 "ask for a reset" algorithm for `<select>`:
+/// For a non-multiple `<select>`, ensures at most one option is selected
+/// (keeping the last), and when display size <= 1 with none selected, selects
+/// the first non-disabled option.
+pub(crate) fn select_ask_for_reset(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    select_el: Local<'_, v8::Object>,
+) {
+    select_ask_for_reset_no_sc(scope, global, select_el);
 }
 
 pub(crate) fn sync_select_multiple_removed(
@@ -373,9 +384,11 @@ pub(crate) fn sync_select_multiple_removed(
         }
         let _ = call_global(scope, global, "_mirrorSelectLabel", &[el.into()]);
         bump_select_epoch(scope, global);
+        super::html_selectedcontent::update_select_selectedcontents_sync(scope, el);
         return;
     }
-    select_ask_for_reset(scope, global, el);
+    select_ask_for_reset_no_sc(scope, global, el);
+    super::html_selectedcontent::update_select_selectedcontents_sync(scope, el);
 }
 
 /// Fast-path DOM mutation hook called after `appendChild`/`insertBefore`/
@@ -456,34 +469,45 @@ pub(crate) fn maybe_ask_select_reset(
     } else {
         return;
     };
+    let parent_in_og = is_optgroup;
     if let Some(ins) = inserted_node {
-        let iln = prop_str(scope, ins, "localName").unwrap_or_default();
-        if iln == "option" && option_raw_selected(scope, ins) {
+        let ins_s = Local::new(scope, ins);
+        if let Some(win_opt) = super::html_selectedcontent::find_last_selected_opt_in_inserted(
+            scope,
+            ins_s,
+            parent_in_og,
+        ) {
             let mk = v8_str(scope, "multiple");
             let mult = call_method(scope, select_el, "hasAttribute", &[mk.into()])
                 .is_some_and(|v| v.boolean_value(scope));
             if !mult {
-                let fl = v8::Boolean::new(scope, false);
-                let sk = v8_str(scope, "_selected");
-                for o in eval_select_options(scope, select_el) {
-                    if !o.strict_equals(ins.into()) {
-                        let _ =
-                            call_global(scope, global, "__def", &[o.into(), sk.into(), fl.into()]);
-                        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, o) {
-                            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-                                d.set_live_checked(nid, false)
-                            });
-                        }
-                    }
+                super::html_selectedcontent::deselect_other_options(
+                    scope, global, select_el, win_opt,
+                );
+                if super::html_selectedcontent::select_opt_changed_from_last(
+                    scope,
+                    select_el,
+                    Some(win_opt),
+                ) {
+                    super::html_selectedcontent::mark_select_sc_pending(scope, select_el);
                 }
-                set_prop(scope, select_el, "_selEmpty", fl.into());
-                let _ = call_global(scope, global, "_mirrorSelectLabel", &[select_el.into()]);
-                bump_select_epoch(scope, global);
                 return;
             }
         }
     }
-    select_ask_for_reset(scope, global, select_el);
+    select_ask_for_reset_no_sc(scope, global, select_el);
+    let new_sel = eval_select_selected_options(scope, select_el)
+        .first()
+        .copied();
+    if super::html_selectedcontent::select_opt_changed_from_last(scope, select_el, new_sel) {
+        if inserted_node.is_none() {
+            super::html_selectedcontent::queue_select_selectedcontent_update(
+                scope, global, select_el,
+            );
+        } else {
+            super::html_selectedcontent::mark_select_sc_pending(scope, select_el);
+        }
+    }
 }
 
 fn sync_select_after_add(
@@ -683,6 +707,7 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
             set_prop_bool(scope, this, "_selEmpty", !matched);
             let _ = call_global(scope, global, "_mirrorSelectLabel", &[this.into()]);
             bump_select_epoch(scope, global);
+            super::html_selectedcontent::update_select_selectedcontents_sync(scope, this);
         }
         4 => {
             if let Some(cached) =
@@ -738,6 +763,7 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
             set_prop_bool(scope, this, "_selEmpty", !matched);
             let _ = call_global(scope, global, "_mirrorSelectLabel", &[this.into()]);
             bump_select_epoch(scope, global);
+            super::html_selectedcontent::update_select_selectedcontents_sync(scope, this);
         }
         7 => {
             let txt = option_text_content(scope, this);
@@ -837,8 +863,9 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
                     let _ = call_global(scope, global, "_mirrorSelectLabel", &[p.into()]);
                     bump_select_epoch(scope, global);
                 } else {
-                    select_ask_for_reset(scope, global, p);
+                    select_ask_for_reset_no_sc(scope, global, p);
                 }
+                super::html_selectedcontent::update_select_selectedcontents_sync(scope, p);
             }
         }
         13 => {

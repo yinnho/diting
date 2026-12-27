@@ -152,7 +152,11 @@ fn write_to_detached_doc(
         return;
     };
     let hs = v8_str(scope, html);
-    super::domcore_elem::set_element_inner_html_native(scope, global, tmp, hs);
+    if prop_bool(scope, doc, "_allowDeclarativeShadowRoots") {
+        super::domcore_elem::set_element_inner_html_allow_dsd(scope, global, tmp, hs);
+    } else {
+        super::domcore_elem::set_element_inner_html_native(scope, global, tmp, hs);
+    }
     let mut body_has_children =
         get_prop(scope, body, "firstChild").is_some_and(|v| !v.is_null_or_undefined());
     let mut guard = 0;
@@ -567,6 +571,28 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
     };
     let val = args.get(2);
     let global = scope.get_current_context().global(scope);
+    if cmd == "selectall" {
+        let this = args.this();
+        if let Some(el) = prop_obj(scope, this, "activeElement")
+            && call_global(scope, global, "_ns_isTextEntry", &[el.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            let _ = call_method(scope, el, "select", &[]);
+            rv.set_bool(true);
+            return None;
+        }
+        let sel = call_method(scope, this, "getSelection", &[])
+            .or_else(|| call_global(scope, global, "getSelection", &[]))
+            .and_then(as_obj);
+        let root = prop_obj(scope, this, "body").or_else(|| prop_obj(scope, this, "documentElement"));
+        if let (Some(s), Some(r)) = (sel, root) {
+            let _ = call_method(scope, s, "selectAllChildren", &[r.into()]);
+            rv.set_bool(true);
+            return None;
+        }
+        rv.set_bool(false);
+        return None;
+    }
     let mut insert_html_text: Option<String> = None;
     if cmd == "inserthtml" {
         let compliant = crate::webidl::security::trusted_types::get_trusted_type_compliant_string(

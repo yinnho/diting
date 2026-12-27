@@ -846,6 +846,9 @@ pub(crate) fn perform_atomic_move_before<'s>(
     if was_connected && prop_bool(scope, node, "isConnected") {
         invoke_custom_element_move_reactions(scope, global, node);
     }
+    crate::webidl::html::html_selectedcontent::on_move_before_selectedcontent(
+        scope, global, old_parent, parent, node,
+    );
     true
 }
 
@@ -1303,7 +1306,10 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
             set_scan_els_flag(scope, global, *sv, b"f", "_ditingIframePending", true);
         }
     }
-    let (mut need_sel_reset, mut need_base_sync) = (false, false);
+    let prev_sc_batch = crate::webidl::html::html_selectedcontent::begin_multi_insert_select_steps(
+        scope, global, this, &inserted,
+    );
+    let mut need_base_sync = false;
     let mut details_batch: Vec<Local<v8::Object>> = Vec::new();
     for &(k_v, scan_v, k_is_elem) in &inserted {
         if any_script {
@@ -1312,7 +1318,6 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
             }
             set_scan_els_flag(scope, global, scan_v, b"f", "_ditingIframePending", false);
         }
-        need_sel_reset |= scan_has_bit(scope, scan_v, 0x800);
         need_base_sync |= scan_has_bit(scope, scan_v, 0x1000);
         if scan_has_bit(scope, scan_v, 0x8000)
             && let Some(k_o) = as_obj(k_v)
@@ -1333,6 +1338,7 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
         }
         run_post_scan_csp_and_prefetch(scope, global, k_v, scan_v);
     }
+    crate::webidl::html::html_selectedcontent::end_multi_insert_batch(scope, global, prev_sc_batch);
     if !details_batch.is_empty() {
         super::dom_shims_events::on_details_inserted_batch(scope, global, &details_batch, false);
     }
@@ -1343,9 +1349,6 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
             }
             set_scan_els_flag(scope, global, *sv, b"f", "_ditingIframePending", false);
         }
-    }
-    if need_sel_reset {
-        crate::webidl::html::html_controls_sel::maybe_ask_select_reset(scope, global, this, None);
     }
     if need_base_sync {
         sync_doc_base_uri(scope, global);
@@ -1435,6 +1438,11 @@ pub(crate) fn finish_single_insert_native(
     {
         if payload.conn {
             super::domhit_subres::on_connected_fast_insert(scope, global, c, c_is_elem);
+            if c_is_elem {
+                crate::webidl::html::html_selectedcontent::run_post_connect_subtree_sc(
+                    scope, global, c,
+                );
+            }
             let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
             crate::webidl::anim::anim_lifecycle::schedule_anim_insert_direct(
                 scope, global, anim_st, c_v, c_is_elem,
@@ -1451,6 +1459,14 @@ pub(crate) fn finish_single_insert_native(
     }
     let scan_v = super::dom_tokens_life::encode_dom_scan_payload(scope, payload, kind);
     let bits = payload.bits();
+    if (bits & 0x800) != 0 {
+        crate::webidl::html::html_controls_sel::maybe_ask_select_reset(
+            scope,
+            global,
+            this,
+            Some(c),
+        );
+    }
     if (bits & 0x008) != 0 {
         super::domcore_node_tree::run_pre_script_exec_hooks(scope, global, this, c, scan_v);
     }
@@ -1465,14 +1481,6 @@ pub(crate) fn finish_single_insert_native(
     }
     if (bits & 0x001) != 0 && (bits & 0x10010) != 0 {
         super::domcore_node_tree::run_post_scan_csp_and_prefetch(scope, global, c_v, scan_v);
-    }
-    if (bits & 0x800) != 0 {
-        crate::webidl::html::html_controls_sel::maybe_ask_select_reset(
-            scope,
-            global,
-            this,
-            Some(c),
-        );
     }
     if (bits & 0x1000) != 0 {
         super::domcore_node_tree::sync_doc_base_uri(scope, global);

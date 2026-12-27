@@ -801,6 +801,12 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         return;
     };
     let _ = mint_html_iface(scope, global, "HTMLOptGroupElement", "optgroup");
+    let _ = mint_html_iface(
+        scope,
+        global,
+        "HTMLSelectedContentElement",
+        "selectedcontent",
+    );
     let Some((_c_fs, p_fs)) = mint_html_iface(scope, global, "HTMLFieldSetElement", "fieldset")
     else {
         return;

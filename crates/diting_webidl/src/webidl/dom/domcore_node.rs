@@ -51,21 +51,35 @@ fn resolve_node_realm_window<'s>(
         v.filter(|x| x.is_object() && !x.is_null())
             .and_then(|x| Local::<v8::Object>::try_from(x).ok())
     };
-    if let Some(w) = as_obj(get_prop(scope, receiver, "defaultView"))
-        .or_else(|| as_obj(get_prop(scope, receiver, "_win")))
-    {
+    let doc_to_win = |sc: &mut v8::PinScope<'s, '_>, start_doc: Local<'_, v8::Object>| {
+        let mut cur = Some(Local::new(sc, start_doc));
+        for _ in 0..8 {
+            let d = cur?;
+            if let Some(w) = as_obj(get_prop(sc, d, "defaultView"))
+                .or_else(|| as_obj(get_prop(sc, d, "_win")))
+                .or_else(|| {
+                    as_obj(get_prop(sc, d, "_iframeEl"))
+                        .and_then(|el| as_obj(get_prop(sc, el, "_iframeWin")))
+                })
+            {
+                return Some(w);
+            }
+            cur = as_obj(get_prop(sc, d, "_creatorDoc"));
+        }
+        None
+    };
+    if let Some(w) = doc_to_win(scope, receiver) {
         return Some(w);
     }
     if let Some(d) = as_obj(get_prop(scope, receiver, "ownerDocument"))
-        && let Some(w) =
-            as_obj(get_prop(scope, d, "defaultView")).or_else(|| as_obj(get_prop(scope, d, "_win")))
+        && let Some(w) = doc_to_win(scope, d)
     {
         return Some(w);
     }
     None
 }
 
-fn construct_realm_ctor<'s>(
+pub(crate) fn construct_realm_ctor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctor: Local<'_, v8::Value>,
     args: &[Local<'_, v8::Value>],
@@ -735,29 +749,10 @@ pub(crate) fn compute_doc_base_uri<'s>(
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
 ) -> Local<'s, v8::String> {
-    let fallback = get_prop(scope, doc, "_clonedBaseUrl")
+    let cloned_base = get_prop(scope, doc, "_clonedBaseUrl")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            get_prop(scope, doc, "_fallbackBaseUrl")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            get_prop(scope, doc, "URL")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            get_prop(scope, doc, "_url")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "about:blank".to_string());
+        .filter(|s| !s.is_empty());
     let doc_url = get_prop(scope, doc, "URL")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -768,7 +763,20 @@ pub(crate) fn compute_doc_base_uri<'s>(
                 .map(|v| v.to_rust_string_lossy(scope))
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| fallback.clone());
+        .unwrap_or_else(|| "about:blank".to_string());
+    let fallback_base = get_prop(scope, doc, "_fallbackBaseUrl")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if doc_url != "about:blank" && doc_url != "about:srcdoc" {
+                doc_url.clone()
+            } else {
+                cloned_base
+                    .clone()
+                    .unwrap_or_else(|| "about:blank".to_string())
+            }
+        });
     let sel = v8_str(scope, "base[href]");
     if let Some(list) = call_method(scope, doc, "querySelectorAll", &[sel.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -798,7 +806,7 @@ pub(crate) fn compute_doc_base_uri<'s>(
             };
             let trimmed = href.trim();
             let base_ref = if doc_url == "about:blank" || doc_url == "about:srcdoc" {
-                &fallback
+                &fallback_base
             } else {
                 &doc_url
             };
@@ -810,10 +818,13 @@ pub(crate) fn compute_doc_base_uri<'s>(
                     return v8_str(scope, &resolved);
                 }
             }
-            break;
+            return v8_str(scope, &fallback_base);
         }
     }
-    v8_str(scope, &fallback)
+    if let Some(cb) = cloned_base {
+        return v8_str(scope, &cb);
+    }
+    v8_str(scope, &fallback_base)
 }
 
 /// Preserve the cloned document's base URL & fallback URL on `dst` when
@@ -828,8 +839,32 @@ pub(crate) fn copy_cloned_doc_base(
         .filter(|v| v.is_string())
         .unwrap_or_else(|| compute_doc_base_uri(scope, global, src).into());
     def_own_hidden(scope, dst, "_clonedBaseUrl", bu);
-    if let Some(fb) = get_prop(scope, src, "_fallbackBaseUrl").filter(|v| v.is_string()) {
-        def_own_hidden(scope, dst, "_fallbackBaseUrl", fb);
+    let fb = get_prop(scope, src, "_fallbackBaseUrl")
+        .filter(|v| v.is_string() && !v.to_rust_string_lossy(scope).is_empty())
+        .or_else(|| {
+            let u = get_prop(scope, src, "URL")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if u == "about:blank" || u == "about:srcdoc" {
+                get_prop(scope, src, "_iframeEl")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|el| get_prop(scope, el, "ownerDocument"))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|od| get_prop(scope, od, "baseURI"))
+                    .filter(|v| v.is_string())
+                    .or_else(|| {
+                        get_prop(scope, global, "document")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|md| get_prop(scope, md, "baseURI"))
+                            .filter(|v| v.is_string())
+                    })
+            } else {
+                None
+            }
+        });
+    if let Some(fb_v) = fb {
+        def_own_hidden(scope, dst, "_fallbackBaseUrl", fb_v);
     }
 }
 

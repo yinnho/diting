@@ -340,29 +340,22 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             .into();
         define_accessor(scope, &h, el, k, g, s, true, true);
     }
-    for name in [
-        "ariaActiveDescendantElement",
-        "ariaControlsElements",
-        "ariaDescribedByElements",
-        "ariaDetailsElements",
-        "ariaErrorMessageElements",
-        "ariaFlowToElements",
-        "ariaLabelledByElements",
-    ] {
+    for (idx, (name, _, _)) in super::html_aria_reflect::ARIA_ELEM_SPECS.iter().enumerate() {
         if !has_own(scope, el, name) {
+            let slot: Local<v8::Value> = v8::Integer::new(scope, idx as i32).into();
             let g = make_native_fn(
                 scope,
-                crate::webidl::core::v8_util::cb_ret_null,
+                super::html_aria_reflect::cb_aria_elem_get,
                 &format!("get {name}"),
                 0,
-                None,
+                Some(slot),
             );
             let s = make_native_fn(
                 scope,
-                crate::webidl::core::v8_util::cb_noop,
+                super::html_aria_reflect::cb_aria_elem_set,
                 &format!("set {name}"),
                 1,
-                None,
+                Some(slot),
             );
             let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
             define_accessor(scope, &h, el, k, g, s, true, true);

@@ -399,11 +399,10 @@ webidl_cb!(fn cb_dg_body_acc(scope, args, mut rv) {
     ) -> Local<'s, v8::Value> {
         if let Some(orig) = idx_fn(sc, st, 9)
             && let Some(v) = orig.call(sc, this.into(), &[])
-                && v.boolean_value(sc) {
-                    return v;
-                }
-        let fs = v8_str(sc, "frameset");
-        call_method(sc, this, "querySelector", &[fs.into()]).unwrap_or_else(|| v8::null(sc).into())
+        {
+            return v;
+        }
+        v8::null(sc).into()
     }
     if !is_set {
         let cur = get_cur(scope, st, this);

@@ -142,6 +142,28 @@ fn is_node_user_select_none(
     false
 }
 
+fn is_node_inert_for_sel(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur = if node_type(scope, node) == 1 {
+        Some(node)
+    } else {
+        prop_obj(scope, node, "parentNode")
+    };
+    for _ in 0..64 {
+        let Some(o) = cur else {
+            break;
+        };
+        if node_type(scope, o) == 1 {
+            return crate::webidl::html::html_dialog::is_element_inert(scope, global, o);
+        }
+        cur = prop_obj(scope, o, "parentNode");
+    }
+    false
+}
+
 fn elem_is_hidden_for_sel(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -279,6 +301,7 @@ fn walk_sel_segments_depth<'s>(
         }
         if node_name(scope, node) == "BR" {
             if !us_none
+                && !is_node_inert_for_sel(scope, global, node)
                 && computed_style_prop(scope, global, node, "display") != "contents"
                 && rng_cmp(scope, global, node, 0, sc, so) >= 0
                 && rng_cmp(scope, global, node, 1, ec, eo) <= 0
@@ -293,6 +316,7 @@ fn walk_sel_segments_depth<'s>(
         }
     } else if t == 3 || t == 4 {
         if !us_none
+            && !is_node_inert_for_sel(scope, global, node)
             && !rng_same(scope, node.into(), sc.into())
             && !rng_same(scope, node.into(), ec.into())
             && rng_cmp(scope, global, node, 0, sc, so) >= 0
@@ -336,7 +360,7 @@ fn sel_segments<'s>(
     let so = prop_u32(scope, r, "_so").unwrap_or(0);
     let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
     let text_hidden = |s: &mut v8::PinScope<'_, '_>, tn: Local<'_, v8::Object>| -> bool {
-        if is_node_user_select_none(s, global, tn) {
+        if is_node_user_select_none(s, global, tn) || is_node_inert_for_sel(s, global, tn) {
             return true;
         }
         let mut cur = prop_obj(s, tn, "parentNode");

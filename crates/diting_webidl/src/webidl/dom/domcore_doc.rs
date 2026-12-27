@@ -230,9 +230,6 @@ fn find_doc_title_elem<'s>(
         if ns.as_deref() == Some(SVG_NS) && ln == "svg" {
             return find_direct_child_elem(scope, global, de, SVG_NS, &["title"]);
         }
-        if ns.as_deref() != Some(HTML_NS) {
-            return None;
-        }
     }
     let elems =
         super::live_collections::collect_descendant_elements_sel(scope, global, doc, "title");
@@ -277,12 +274,13 @@ pub(crate) fn iframe_doc_title_get<'s>(
     let (ns, ln) = elem_ns_and_local(scope, root);
     let tel_opt = if ns.as_deref() == Some(SVG_NS) && ln == "svg" {
         find_direct_child_elem(scope, global, root, SVG_NS, &["title"])
-    } else if ns.as_deref() == Some(HTML_NS) {
-        let sel = v8_str(scope, "title");
-        call_method(scope, root, "querySelector", &[sel.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     } else {
-        None
+        let elems =
+            super::live_collections::collect_descendant_elements_sel(scope, global, doc, "title");
+        elems.into_iter().find(|el| {
+            let (ens, eln) = elem_ns_and_local(scope, *el);
+            ens.as_deref() == Some(HTML_NS) && eln == "title"
+        })
     };
     let raw = tel_opt
         .and_then(|el| get_prop(scope, el, "textContent"))
@@ -937,6 +935,16 @@ webidl_cb!(pub(crate) fn cb_doc_clone_node(scope, args, mut rv) {
     }
     if let Some(cm) = get_prop(scope, this, "compatMode").filter(|v| v.is_string()) {
         def_own_hidden(scope, cloned, "_compatMode", cm);
+    }
+    // HTML §4.5: cloning a Document copies its "allow declarative shadow roots" flag.
+    let main_doc = get_prop(scope, global, "document");
+    let allow_dsd = main_doc.is_some_and(|md| md.strict_equals(this.into()))
+        || get_prop(scope, this, "_iframeEl").is_some_and(|v| !v.is_undefined())
+        || get_prop(scope, this, "_allowDeclarativeShadowRoots")
+            .is_some_and(|v| v.boolean_value(scope));
+    if allow_dsd {
+        let tv = v8::Boolean::new(scope, true);
+        def_own_hidden(scope, cloned, "_allowDeclarativeShadowRoots", tv.into());
     }
     if deep
         && let Some(kids) =

@@ -460,15 +460,30 @@ fn setup_iframe_csp_on_srcdoc<'s>(
     if let Some(restored) = prop_obj(tc, el, "_ditingRestoredIframeCsp") {
         let undef: Local<v8::Value> = v8::undefined(tc).into();
         set_prop(tc, el, "_ditingRestoredIframeCsp", undef);
-        v8::tc_scope!(let itc, tc);
-        def_hidden_rw(itc, doc, "__diting_iframeCsp", restored.into());
-        def_hidden_rw(itc, win, "__diting_iframeCsp", restored.into());
-        if itc.has_caught() {
-            itc.reset();
-            set_prop(itc, doc, "__diting_iframeCsp", restored.into());
-            set_prop(itc, win, "__diting_iframeCsp", restored.into());
+        if prop_bool(tc, restored, "isLocal") {
+            v8::tc_scope!(let itc, tc);
+            def_hidden_rw(itc, doc, "__diting_iframeCsp", restored.into());
+            def_hidden_rw(itc, win, "__diting_iframeCsp", restored.into());
+            if itc.has_caught() {
+                itc.reset();
+                set_prop(itc, doc, "__diting_iframeCsp", restored.into());
+                set_prop(itc, win, "__diting_iframeCsp", restored.into());
+            }
+            return;
         }
-        return;
+        let r_url = [truthy_str(tc, doc, "_url"), truthy_str(tc, doc, "URL")]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        crate::webidl::security::csp_eval_hash::refresh_network_iframe_cspee_on_history(
+            tc,
+            global,
+            ops,
+            iframe_resp_headers,
+            el,
+            &r_url,
+            restored,
+        );
     }
     let doc_url = [truthy_str(tc, doc, "_url"), truthy_str(tc, doc, "URL")]
         .into_iter()
@@ -679,7 +694,11 @@ fn setup_iframe_csp_on_srcdoc<'s>(
     set_prop_str(tc, iframe_csp, "docUrl", &final_doc_url);
     set_prop_str(tc, iframe_csp, "ownDocUrl", &doc_url);
     set_prop_bool(tc, iframe_csp, "isLocal", is_local);
+    let raw_resp_csp = rec
+        .map(|r| truthy_str(tc, r, "rawRespCsp"))
+        .unwrap_or_default();
     set_prop_str(tc, iframe_csp, "csp", &csp);
+    set_prop_str(tc, iframe_csp, "rawRespCsp", &raw_resp_csp);
     set_prop_str(tc, iframe_csp, "cspRo", &csp_ro);
     set_prop(tc, iframe_csp, "metaPolicies", mp_arr.into());
     set_prop(tc, iframe_csp, "inheritedMetaPolicies", inh_mp_arr.into());
@@ -938,9 +957,10 @@ fn setup_iframe_csp_on_srcdoc<'s>(
                 .unwrap_or_default();
             let (raw_trimmed, nonce) = (raw_src_attr.trim(), nonce_of(tc, s));
             if !raw_trimmed.is_empty() {
+                let target_url = resolve_url_str(raw_trimmed, &base_uri);
                 let p = v8::Object::new(tc);
                 set_prop_str(tc, p, "kind", "script");
-                set_prop_str(tc, p, "targetUrl", &resolve_url_str(raw_trimmed, &base_uri));
+                set_prop_str(tc, p, "targetUrl", &target_url);
                 set_prop_str(tc, p, "rawSrc", &raw_src_attr);
                 set_prop_str(tc, p, "nonce", &nonce);
                 let integ = elem_attr_str(tc, s, "integrity");
@@ -953,6 +973,19 @@ fn setup_iframe_csp_on_srcdoc<'s>(
                     set_prop_bool(tc, s, "_ditingIframeScriptStarted", true);
                     let el_len = deferred_errs.length();
                     deferred_errs.set_index(tc, el_len, s.into());
+                } else {
+                    super::fetch_hook::record_iframe_parser_script_meta(
+                        tc,
+                        global,
+                        &target_url,
+                        doc,
+                        win,
+                        iframe_csp,
+                        s,
+                        &raw_src_attr,
+                        &nonce,
+                        &integ,
+                    );
                 }
             } else {
                 let txt = truthy_str(tc, s, "textContent");

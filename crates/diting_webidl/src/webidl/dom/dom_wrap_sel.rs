@@ -403,8 +403,65 @@ fn resolve_html_ctor_for_tag<'s>(
     {
         return hf;
     }
-    if allow_unknown_upper
-        && ln.bytes().any(|b| b.is_ascii_uppercase())
+    // HTML §4.13.3: standard HTML elements that use the `HTMLElement` interface
+    // directly, plus valid custom element names (containing `-`), instantiate
+    // `HTMLElement`; all other unknown HTML local names instantiate `HTMLUnknownElement`.
+    let is_known_plain_html = matches!(
+        ln,
+        "abbr"
+            | "acronym"
+            | "address"
+            | "article"
+            | "aside"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "big"
+            | "center"
+            | "cite"
+            | "code"
+            | "dd"
+            | "dfn"
+            | "dt"
+            | "em"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "header"
+            | "hgroup"
+            | "i"
+            | "kbd"
+            | "main"
+            | "mark"
+            | "nav"
+            | "nobr"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "plaintext"
+            | "rb"
+            | "rp"
+            | "rt"
+            | "rtc"
+            | "ruby"
+            | "s"
+            | "samp"
+            | "search"
+            | "section"
+            | "small"
+            | "strike"
+            | "strong"
+            | "sub"
+            | "summary"
+            | "sup"
+            | "tt"
+            | "u"
+            | "var"
+            | "wbr"
+    );
+    if !is_known_plain_html
+        && !super::custom_elements_core::is_valid_ce_name(ln)
+        && (allow_unknown_upper || !ln.is_empty())
         && let Some(unk) = get_key(scope, global, b"HTMLUnknownElement")
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
     {
@@ -702,6 +759,17 @@ fn wrap_impl<'s>(
         return v8::undefined(scope).into();
     };
     wrapper_birth(scope, nid_i32, n);
+    if meta.node_type == 1
+        && meta.is_html_ns
+        && (meta.raw_tag == "selectedcontent" || meta.raw_tag == "select")
+    {
+        crate::webidl::html::html_selectedcontent::maybe_hydrate_parser_node(
+            scope,
+            global,
+            n,
+            &meta.raw_tag,
+        );
+    }
     n.into()
 }
 

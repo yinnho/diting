@@ -227,6 +227,8 @@ webidl_cb!(pub(crate) fn cb_attach_shadow(scope, args, mut rv) -> Option<()> {
         crate::webidl::core::v8_util::owner_doc_set(scope, global, shadow.into(), host_doc);
     }
     def_own_hidden(scope, this, "_shadowRoot", shadow.into());
+    let tv = v8::Boolean::new(scope, true);
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:shadowEver", tv.into());
     rv.set(shadow.into());
 });
 

@@ -896,3 +896,278 @@ async fn phase7a_cluster13_forms_submission_and_controls() {
     assert_eq!(res["selBeforeRemove"], -1, "res: {res}");
     assert_eq!(res["selAfterRemove"], 1, "res: {res}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn bf3a_html_dom_accessors_nameditem_aria_reflection() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body>
+          <div id="trRoot" translate="no"><span id="trChild"></span><svg id="trSvg"><foreignObject><div id="trFo"></div></foreignObject></svg></div>
+          <div id="svgBox">A<svg><defs>HIDDEN_DEF</defs><title>HIDDEN_T</title><desc>HIDDEN_D</desc><symbol>HIDDEN_S</symbol><text>VIS</text></svg>B</div>
+          <table><tr><td id="tdCell"></td></tr></table>
+          <link id="lnk" rel="expect">
+          <div id="ariaHost">
+            <div id="ariaA"></div>
+            <div id="ariaB"></div>
+          </div>
+          <img name="42" id="img42">
+          <iframe id="subFrame" name="42"></iframe>
+        </body></html>"#,
+    );
+    let res = eval_json(
+        &mut rt,
+        r##"
+        // 1. Document.body does not fall back to descendant <frameset>
+        const noBodyDoc = document.implementation.createHTMLDocument("");
+        noBodyDoc.body.remove();
+        const nestedDiv = noBodyDoc.createElement("div");
+        nestedDiv.appendChild(noBodyDoc.createElement("frameset"));
+        noBodyDoc.documentElement.appendChild(nestedDiv);
+        out.bodyNotDescFrameset = noBodyDoc.body === null;
+
+        // 2. document.title on non-HTML SVG root
+        const svgDoc = document.implementation.createDocument("http://www.w3.org/2000/svg", "SVG", null);
+        const st = svgDoc.createElementNS("http://www.w3.org/2000/svg", "title");
+        st.textContent = "ignored-upper-SVG";
+        svgDoc.documentElement.appendChild(st);
+        out.svgUpperTitle = svgDoc.title;
+
+        // 3. HTMLElement.translate inheritance
+        out.translateVals = [
+            document.getElementById("trRoot").translate,
+            document.getElementById("trChild").translate,
+            document.getElementById("trFo").translate,
+        ];
+
+        // 4. innerText skips SVG never-rendered containers
+        const svgText = document.getElementById("svgBox").innerText;
+        out.svgInnerHasHidden = /HIDDEN_/.test(svgText);
+        out.svgInnerHasVis = svgText.includes("A") && svgText.includes("B");
+
+        // 5. parse_html_nonneg_uint("-0") === 0
+        const td = document.getElementById("tdCell");
+        td.setAttribute("rowspan", "-0");
+        out.negZeroRowSpan = td.rowSpan;
+
+        // 6. ARIA element / elements reflection + FrozenArray caching + disconnected scope
+        const host = document.getElementById("ariaHost");
+        const a = document.getElementById("ariaA");
+        const b = document.getElementById("ariaB");
+        host.ariaActiveDescendantElement = a;
+        host.ariaControlsElements = [a, b];
+        const firstArr = host.ariaControlsElements;
+        const secondArr = host.ariaControlsElements;
+        out.ariaSingle = host.ariaActiveDescendantElement === a;
+        out.ariaFrozenSame = firstArr === secondArr && Object.isFrozen(firstArr) && firstArr.length === 2;
+        const detached = document.createElement("div");
+        host.ariaActiveDescendantElement = detached;
+        out.ariaDetachedNull = host.ariaActiveDescendantElement === null;
+        host.appendChild(detached);
+        out.ariaReconnected = host.ariaActiveDescendantElement === detached;
+        host.removeAttribute("aria-controls");
+        out.ariaCleared = host.ariaControlsElements === null;
+
+        // 8. Document namedItem numeric "42" + live collection caching + detached createHTMLDocument
+        const dynImg = document.createElement("img");
+        dynImg.setAttribute("name", "42");
+        document.body.appendChild(dynImg);
+        const col1 = document["42"];
+        const col2 = document["42"];
+        out.numNamedLive = col1 === col2 && col1 instanceof HTMLCollection && col1.length >= 2;
+        const detDoc = document.implementation.createHTMLDocument("d");
+        const detImg = detDoc.createElement("img");
+        detImg.name = "pic";
+        detDoc.body.appendChild(detImg);
+        out.detNamed = detDoc.pic === detImg;
+
+        // 9. HTMLUnknownElement for unknown non-custom HTML tag
+        const unk = document.createElement("bgsound");
+        out.unknownIface = unk instanceof HTMLUnknownElement && !(document.createElement("my-el") instanceof HTMLUnknownElement);
+
+        // 10. HTMLBaseElement.prototype.href resolves relative to iframe ownerDocument URL
+        const ifr = document.getElementById("subFrame");
+        const idoc = ifr.contentDocument;
+        Object.defineProperty(idoc, "URL", { value: "http://example.com/nested/page.html", configurable: true });
+        const base = idoc.createElement("base");
+        base.setAttribute("href", "child_dir/");
+        idoc.head.appendChild(base);
+        out.iframeBaseHref = base.href;
+        "##,
+    )
+    .await;
+
+    assert_eq!(res["bodyNotDescFrameset"], true, "res: {res}");
+    assert_eq!(res["svgUpperTitle"], "", "res: {res}");
+    assert_eq!(
+        res["translateVals"],
+        serde_json::json!([false, false, false]),
+        "res: {res}"
+    );
+    assert_eq!(res["svgInnerHasHidden"], false, "res: {res}");
+    assert_eq!(res["svgInnerHasVis"], true, "res: {res}");
+    assert_eq!(res["negZeroRowSpan"], 0, "res: {res}");
+    assert_eq!(res["ariaSingle"], true, "res: {res}");
+    assert_eq!(res["ariaFrozenSame"], true, "res: {res}");
+    assert_eq!(res["ariaDetachedNull"], true, "res: {res}");
+    assert_eq!(res["ariaReconnected"], true, "res: {res}");
+    assert_eq!(res["ariaCleared"], true, "res: {res}");
+    assert_eq!(res["numNamedLive"], true, "res: {res}");
+    assert_eq!(res["detNamed"], true, "res: {res}");
+    assert_eq!(res["unknownIface"], true, "res: {res}");
+    assert_eq!(
+        res["iframeBaseHref"], "http://example.com/nested/child_dir/",
+        "res: {res}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bf3a_selectedcontent_and_select_option_forms() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body>
+          <form id="f">
+            <select id="sel">
+              <button><selectedcontent id="sc"></selectedcontent></button>
+              <option id="o1" value="a"><span>One</span><script>window.__scRan=1;</script><iframe></iframe></option>
+              <option id="o2" value="b" selected><b>Two</b><embed><object></object></option>
+            </select>
+          </form>
+          <select id="selDl">
+            <option id="dlA">A</option>
+          </select>
+          <select id="selWrap">
+            <option id="w1">First</option>
+          </select>
+        </body></html>"#,
+    );
+    let res = eval_json(
+        &mut rt,
+        r##"
+        const sel = document.getElementById("sel");
+        const sc = document.getElementById("sc");
+        const o1 = document.getElementById("o1");
+        const o2 = document.getElementById("o2");
+        out.isScIface = sc instanceof HTMLSelectedContentElement;
+        out.initHtml = sc.innerHTML;
+        out.initNoBlocked = sc.querySelector("script,iframe,embed,object") === null;
+
+        // Sync update on select.value & script/iframe omission
+        sel.value = "a";
+        out.afterValHtml = sc.innerHTML;
+        out.scriptDidNotRun = window.__scRan === undefined;
+
+        // form.reset() restores selectedcontent synchronously
+        document.getElementById("f").reset();
+        out.afterResetHtml = sc.innerHTML;
+
+        // Nested <selectedcontent> is disabled
+        const outerSc = document.createElement("selectedcontent");
+        const innerSc = document.createElement("selectedcontent");
+        outerSc.appendChild(innerSc);
+        sel.appendChild(outerSc);
+        sel.value = "a";
+        out.nestedScDisabled = innerSc.innerHTML === "";
+
+        // Option removal schedules microtask update on <selectedcontent>
+        o1.remove();
+        const syncAfterRemove = sc.innerHTML;
+        await Promise.resolve();
+        await Promise.resolve();
+        out.afterRemoveMicrotask = sc.innerHTML;
+        out.removeDeferred = syncAfterRemove !== out.afterRemoveMicrotask;
+
+        // <datalist> skipped by select.options and option.form
+        const selDl = document.getElementById("selDl");
+        const dl = document.createElement("datalist");
+        const dlHidden = document.createElement("option");
+        dlHidden.textContent = "Hidden";
+        dl.appendChild(dlHidden);
+        selDl.appendChild(dl);
+        out.dlOptionsLen = selDl.options.length;
+        out.dlOptFormNull = dlHidden.form === null;
+
+        // option-selectedness-wrapper: inserting wrapper with selected <option>
+        const selWrap = document.getElementById("selWrap");
+        const wrap = document.createElement("div");
+        const w2 = document.createElement("option");
+        w2.setAttribute("selected", "");
+        w2.textContent = "Wrapped";
+        wrap.appendChild(w2);
+        selWrap.appendChild(wrap);
+        out.wrapSelected = w2.selected && !document.getElementById("w1").selected;
+        "##,
+    )
+    .await;
+
+    assert_eq!(res["isScIface"], true, "res: {res}");
+    assert_eq!(res["initHtml"], "<b>Two</b>", "res: {res}");
+    assert_eq!(res["initNoBlocked"], true, "res: {res}");
+    assert_eq!(res["afterValHtml"], "<span>One</span>", "res: {res}");
+    assert_eq!(res["scriptDidNotRun"], true, "res: {res}");
+    assert_eq!(res["afterResetHtml"], "<b>Two</b>", "res: {res}");
+    assert_eq!(res["nestedScDisabled"], true, "res: {res}");
+    assert_eq!(res["afterRemoveMicrotask"], "<b>Two</b>", "res: {res}");
+    assert_eq!(res["dlOptionsLen"], 1, "res: {res}");
+    assert_eq!(res["dlOptFormNull"], true, "res: {res}");
+    assert_eq!(res["wrapSelected"], true, "res: {res}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bf3a_dialog_selection_and_image_coords() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body>
+          <div id="wrap">
+            OUTER_INERT
+            <dialog id="dlg">DIALOG_SELECTABLE
+              <form id="df" method="dialog">
+                <input id="imgSub" type="image" width="41" height="41" alt="ok">
+              </form>
+            </dialog>
+          </div>
+          <dialog id="shDlg"></dialog>
+        </body></html>"#,
+    );
+    let res = eval_json(
+        &mut rt,
+        r##"
+        const dlg = document.getElementById("dlg");
+        const wrap = document.getElementById("wrap");
+        dlg.showModal();
+
+        // 1. Selection.toString() & execCommand('SelectAll') skip inert outer text
+        const sel = window.getSelection();
+        sel.selectAllChildren(wrap);
+        const s1 = sel.toString().trim();
+        out.inertSkippedManual = s1.includes("DIALOG_SELECTABLE") && !s1.includes("OUTER_INERT");
+
+        sel.removeAllRanges();
+        const okSelAll = document.execCommand("SelectAll");
+        const s2 = sel.toString().trim();
+        out.execSelectAll = okSelAll && s2.includes("DIALOG_SELECTABLE") && !s2.includes("OUTER_INERT");
+
+        // 2. <input type="image"> dialog submission preserves float offsetX,offsetY
+        const img = document.getElementById("imgSub");
+        const ev = new MouseEvent("click", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 });
+        Object.defineProperty(ev, "offsetX", { value: 20.5 });
+        Object.defineProperty(ev, "offsetY", { value: 20.5 });
+        img.dispatchEvent(ev);
+        out.dialogClosed = !dlg.open;
+        out.dialogFloatRet = dlg.returnValue;
+
+        // 3. Dialog with non-delegating shadow tree focuses dialog itself
+        const shDlg = document.getElementById("shDlg");
+        const host = document.createElement("div");
+        const sr = host.attachShadow({ mode: "open", delegatesFocus: false });
+        sr.appendChild(document.createElement("button"));
+        shDlg.appendChild(host);
+        shDlg.showModal();
+        out.shDlgFocused = document.activeElement === shDlg;
+        shDlg.close();
+        "##,
+    )
+    .await;
+
+    assert_eq!(res["inertSkippedManual"], true, "res: {res}");
+    assert_eq!(res["execSelectAll"], true, "res: {res}");
+    assert_eq!(res["dialogClosed"], true, "res: {res}");
+    assert_eq!(res["dialogFloatRet"], "20.5,20.5", "res: {res}");
+    assert_eq!(res["shDlgFocused"], true, "res: {res}");
+}

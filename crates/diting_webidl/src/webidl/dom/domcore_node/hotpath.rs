@@ -845,9 +845,20 @@ pub(super) fn node_parent_node_get_impl_lazy(
     {
         if p >= 0 {
             rv.set(wrap_node_lazy(scope, p));
-        } else {
-            rv.set_null();
+            return;
         }
+        // `_IframeDocument` stores its DocumentType in `_doctype` rather than
+        // a DomTree Document parent; return that owning iframe Document.
+        if !no_foreign
+            && host_or_prop_node_type(scope, this) == 10
+            && let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            && get_prop(scope, od, "_doctype").is_some_and(|d| d.strict_equals(this.into()))
+        {
+            rv.set(od.into());
+            return;
+        }
+        rv.set_null();
         return;
     }
     rv.set_null();
@@ -959,7 +970,54 @@ pub(super) fn node_rel_get_impl_lazy(
     rv: &mut ReturnValue<v8::Value>,
 ) {
     if let Some(nid_i) = nid_i32(scope, this) {
-        node_rel_get_impl_nid(scope, nid_i, mode, rv);
+        if let Some(rn) = crate::dom_direct::with_dom_tree_ref(scope, |h| match mode {
+            0 => h.first_child(nid_i),
+            1 => h.last_child(nid_i),
+            2 => h.next_sibling(nid_i),
+            _ => h.prev_sibling(nid_i),
+        }) {
+            if rn >= 0 {
+                rv.set(wrap_node_lazy(scope, rn));
+                return;
+            }
+            // `_IframeDocument` links `_doctype` <-> `_root` as sibling children.
+            if (mode == 2 || mode == 3)
+                && !matches!(
+                    crate::dom_wrapper::cached_realm_doc_flags(scope),
+                    Some((0, _))
+                )
+            {
+                if mode == 2 && host_or_prop_node_type(scope, this) == 10 {
+                    if let Some(od) =
+                        crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        && get_prop(scope, od, "_doctype")
+                            .is_some_and(|d| d.strict_equals(this.into()))
+                        && let Some(root) =
+                            get_prop(scope, od, "_root").filter(|v| v.is_object() && !v.is_null())
+                    {
+                        rv.set(root);
+                        return;
+                    }
+                } else if mode == 3 && has_own_prop_bytes(scope, this, b"_isIframeDocRoot") {
+                    let k_od = istr(scope, b"_ownerDoc");
+                    if let Some(od) = this
+                        .get(scope, k_od.into())
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        && get_prop(scope, od, "_root")
+                            .is_some_and(|r| r.strict_equals(this.into()))
+                        && let Some(dt) = get_prop(scope, od, "_doctype")
+                            .filter(|v| v.is_object() && !v.is_null())
+                    {
+                        rv.set(dt);
+                        return;
+                    }
+                }
+            }
+            rv.set_null();
+            return;
+        }
+        rv.set_null();
         return;
     }
     rv.set_null();

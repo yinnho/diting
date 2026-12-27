@@ -613,6 +613,8 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
     let script_needs_opaque_sri = is_script_dest
         && !integrity.is_empty()
         && elem_meta.is_some_and(|em| !prop_bool(scope, em, "hasCors"));
+    let has_iframe_csp =
+        elem_meta.is_some_and(|em| prop_obj(scope, em, "iframeCsp").is_some());
     let is_csp_blocked = prop_bool(scope, parsed, "blocked")
         && truthy_str(scope, parsed, "error").contains("Content-Security-Policy");
     let needs_inspect = verify_manual_cors
@@ -621,6 +623,7 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
         || script_needs_opaque_sri
         || (is_script_dest && doc_has_report_hash)
         || has_digest_or_sig
+        || (has_redirect && has_iframe_csp)
         || ((has_redirect || is_csp_blocked) && doc_has_csp);
     if !needs_inspect {
         rv.set(raw);
@@ -717,6 +720,89 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
         }
     }
 
+    // Per-iframe post-redirect CSP enforcement for `<script>` / `<link>` fetches
+    // (preserves `rawSrc` so violation reports include the pre-redirect `urlHash`).
+    if has_redirect
+        && has_iframe_csp
+        && let Some(em) = elem_meta
+        && let Some(ic) = prop_obj(scope, em, "iframeCsp")
+    {
+        let mut hops: Vec<String> = Vec::new();
+        if let Some(chain) = prop_arr(scope, parsed, "redirect_chain") {
+            for idx in 0..chain.length() {
+                if let Some(u) = chain
+                    .get_index(scope, idx)
+                    .filter(|v| v.boolean_value(scope))
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    && !(idx == 0 && u == url_str)
+                {
+                    hops.push(u);
+                }
+            }
+        }
+        if !fin_redir_url.is_empty()
+            && fin_redir_url != url_str
+            && !hops.iter().any(|h| h == &fin_redir_url)
+        {
+            hops.push(fin_redir_url.clone());
+        }
+        if !hops.is_empty() {
+            let em_dest = truthy_str(scope, em, "dest");
+            let redir_kind = if em_dest == "style" {
+                "style:redirect"
+            } else {
+                "script:redirect"
+            };
+            let raw_src = {
+                let r = truthy_str(scope, em, "rawSrc");
+                if !r.is_empty() { r } else { url_str.clone() }
+            };
+            let em_nonce = truthy_str(scope, em, "nonce");
+            let o_doc = prop_obj(scope, em, "ownerDoc");
+            let o_win = prop_obj(scope, em, "ownerWin");
+            let null_v: Local<v8::Value> = v8::null(scope).into();
+            let doc_v = o_doc.map(Into::into).unwrap_or(null_v);
+            let win_v = o_win.map(Into::into).unwrap_or(null_v);
+            let tgt_v = prop_obj(scope, em, "el").map(Into::into).unwrap_or(doc_v);
+            for hop in hops.iter().filter(|h| !h.is_empty()) {
+                let payload = v8::Object::new(scope);
+                set_prop_str(scope, payload, "kind", redir_kind);
+                set_prop_str(scope, payload, "targetUrl", hop);
+                set_prop_str(scope, payload, "rawSrc", &raw_src);
+                set_prop_str(scope, payload, "nonce", &em_nonce);
+                set_prop_str(scope, payload, "integrity", &integrity);
+                set_prop_bool(scope, payload, "isInline", false);
+                let chk = super::eval_iframe_csp_action(
+                    scope,
+                    global,
+                    ops,
+                    Some(ic),
+                    o_doc,
+                    payload.into(),
+                );
+                super::super::iframe_csp::queue_iframe_spvs(
+                    scope,
+                    global,
+                    doc_v,
+                    win_v,
+                    tgt_v,
+                    chk.violations,
+                );
+                if chk.blocked {
+                    rv_opt(
+                        &mut rv,
+                        blocked_resp_json(
+                            scope,
+                            "Blocked redirected fetch by iframe Content-Security-Policy",
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     if prop_bool(scope, parsed, "blocked") || prop_bool(scope, parsed, "corsBlocked") {
         rv.set(raw);
         return;
@@ -770,6 +856,7 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
         let rec = v8::Object::new(scope);
         set_prop_str(scope, rec, "docUrl", &fin_url);
         set_prop_str(scope, rec, "csp", &csp_val);
+        set_prop_str(scope, rec, "rawRespCsp", &csp_val);
         for (prop, hdr) in [
             ("cspRo", "content-security-policy-report-only"),
             ("ep", "reporting-endpoints"),

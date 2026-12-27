@@ -3,6 +3,7 @@
 pub(crate) mod dom_ua;
 pub(crate) mod history_mo;
 pub(crate) mod idle_detector;
+pub(crate) mod initiator_url;
 pub(crate) mod intl_date;
 pub(crate) mod intl_date_helpers;
 pub(crate) mod js_nav;

@@ -451,7 +451,11 @@ pub(crate) fn latch_range_realm_from_doc(
     {
         return;
     }
-    if let Some(d) = as_obj(doc_val) {
+    let mut cur = as_obj(doc_val);
+    for _ in 0..8 {
+        let Some(d) = cur else {
+            break;
+        };
         let win = get_prop(scope, d, "_win")
             .or_else(|| {
                 prop_obj(scope, d, "_iframeEl").and_then(|el| get_prop(scope, el, "_iframeWin"))
@@ -460,7 +464,9 @@ pub(crate) fn latch_range_realm_from_doc(
             .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()));
         if let Some(w) = win {
             let _ = range.set_private(scope, pk, w);
+            break;
         }
+        cur = prop_obj(scope, d, "_creatorDoc");
     }
 }
 

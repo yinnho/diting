@@ -413,6 +413,15 @@ pub(crate) fn set_element_inner_html_native(
     set_element_html_native_with_cmd(scope, global, this, html_s, "set_inner_html");
 }
 
+pub(crate) fn set_element_inner_html_allow_dsd(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    html_s: Local<'_, v8::String>,
+) {
+    set_element_html_native_with_cmd(scope, global, this, html_s, "set_html_unsafe");
+}
+
 fn nids_to_v8_array<'s>(scope: &mut v8::PinScope<'s, '_>, ids: &[i32]) -> Local<'s, v8::Array> {
     let arr = v8::Array::new(scope, ids.len() as i32);
     for (i, &id) in ids.iter().enumerate() {
@@ -648,6 +657,7 @@ pub(crate) fn set_element_html_native_with_cmd(
     }
     super::dom_shims_events::on_details_inserted_subtree(scope, global, this, true);
     crate::webidl::html::forms_act::enforce_radio_group_on_inner_html(scope, this);
+    crate::webidl::html::html_selectedcontent::on_inner_html_select_sync(scope, global, this);
 }
 
 webidl_cb!(fn cb_el_inner_html_set(scope, args) -> Option<()> {
@@ -709,8 +719,16 @@ webidl_cb!(fn cb_el_inner_text_get(scope, args, mut rv) {
             let nid = nid_val(tc, this);
             if !nid.is_null_or_undefined() {
                 let ni = nid.int32_value(tc).unwrap_or(0);
-                if let Some(txt) =
-                    crate::layout_host::with_layout_host_ref(tc, |h| h.inner_text(ni)).flatten()
+                let has_svg = crate::dom_direct::with_dom_tree_ref(tc, |h| {
+                    h.query_selector(ni, "svg").ok().is_some_and(|id| id >= 0)
+                })
+                .unwrap_or(false)
+                    || get_prop(tc, this, "namespaceURI")
+                        .filter(|v| v.is_string())
+                        .is_some_and(|v| v.to_rust_string_lossy(tc) == "http://www.w3.org/2000/svg");
+                if !has_svg
+                    && let Some(txt) =
+                        crate::layout_host::with_layout_host_ref(tc, |h| h.inner_text(ni)).flatten()
                 {
                     return Some(v8_text_str(tc, &txt).into());
                 }

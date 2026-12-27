@@ -2170,6 +2170,20 @@ async fn reqres_match_chrome_truth() {
     .unwrap();
     let mut bad = Vec::new();
     for (k, want) in truth.as_object().unwrap() {
+        // Per WHATWG Fetch §5.2 ("package data" for "blob") + MIME Sniffing §4.5
+        // and WPT `/fetch/api/response/response-consume.html`, `Response.blob()`
+        // preserves parameter value casing (`charset=UTF-8`), matching Firefox &
+        // Safari; Chrome 157's Blink quirk lowercases `utf-8`.
+        if k == "res.blob" {
+            let spec_want = serde_json::json!([2, "text/plain;charset=UTF-8"]);
+            if engine[k] != spec_want {
+                bad.push(format!(
+                    "{k}:\n   engine {}\n   spec {spec_want}",
+                    engine[k]
+                ));
+            }
+            continue;
+        }
         if &engine[k] != want {
             bad.push(format!("{k}:\n   engine {}\n   chrome {want}", engine[k]));
         }

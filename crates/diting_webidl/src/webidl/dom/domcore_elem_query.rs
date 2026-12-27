@@ -169,6 +169,85 @@ fn find_iframe_target_elem<'s>(
     is_desc.then_some(hit)
 }
 
+/// Rewrite standalone `:root` pseudo-classes to `:scope` when querying a
+/// detached `DOMParser` / `XMLDocument` whose `documentElement` has no
+/// `NodeKind::Document` parent in `DomTree`.
+pub(crate) fn rewrite_doc_root_pseudo<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    sel: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    let Some(js_s) = sel.to_string(scope) else {
+        return sel;
+    };
+    let raw = js_s.to_rust_string_lossy(scope);
+    if !raw
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b":root"))
+    {
+        return sel;
+    }
+    let b = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + 4);
+    let mut i = 0usize;
+    let mut quote: u8 = 0;
+    let mut changed = false;
+    while i < b.len() {
+        let c = b[i];
+        if quote != 0 {
+            if c == b'\\' && i + 1 < b.len() {
+                out.push('\\');
+                i += 1;
+                let ch = raw[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+            let ch = raw[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = c;
+            out.push(c as char);
+            i += 1;
+            continue;
+        }
+        if c == b'\\' && i + 1 < b.len() {
+            out.push('\\');
+            i += 1;
+            let ch = raw[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if i + 5 <= b.len()
+            && b[i..i + 5].eq_ignore_ascii_case(b":root")
+            && (i == 0 || b[i - 1] != b':')
+            && b.get(i + 5).is_none_or(|&nc| {
+                !(nc.is_ascii_alphanumeric() || nc == b'-' || nc == b'_' || nc >= 0x80)
+            })
+        {
+            out.push_str(":scope");
+            changed = true;
+            i += 5;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed {
+        v8_str(scope, &out).into()
+    } else {
+        sel
+    }
+}
+
 pub(crate) fn frag_query_selector<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

@@ -415,7 +415,13 @@ pub(crate) fn extract_body<'s>(
     if is_instance_of_global(scope, global, v, "FormData") {
         let fd = as_obj(v)?;
         let (u8a, ct) = form_encode(scope, fd)?;
-        return Some((Some(make_bytes_body(scope, u8a)), Some(ct)));
+        let is_empty = u8a.byte_length() == 0;
+        let body = make_bytes_body(scope, u8a);
+        if is_empty {
+            let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+            set_istr(scope, body, b"emptyFormData", tv);
+        }
+        return Some((Some(body), Some(ct)));
     }
     if is_instance_of_global(scope, global, v, "URLSearchParams") {
         let usp = as_obj(v)?;
@@ -769,12 +775,16 @@ pub(crate) fn attach_consume_finish<'s>(
     tag: i32,
     ct: &str,
     realm_win: Option<Local<'_, v8::Object>>,
+    empty_fd: bool,
 ) -> Option<Local<'s, v8::Value>> {
-    let data = v8::Array::new(scope, 3);
+    let data = v8::Array::new(scope, 4);
     data.set_index(scope, 0, v8::Integer::new(scope, tag).into());
     data.set_index(scope, 1, v8::String::new(scope, ct).unwrap().into());
     if let Some(rw) = realm_win {
         data.set_index(scope, 2, rw.into());
+    }
+    if empty_fd {
+        data.set_index(scope, 3, v8::Boolean::new(scope, true).into());
     }
     let fin = v8::Function::builder_raw(cb_body_consume_finish)
         .length(1)
@@ -828,7 +838,13 @@ pub(crate) fn clone_body<'s>(
         .and_then(|v| read_u8_vec(scope, v))
         .unwrap_or_default();
     let u8a = u8_from_slice(scope, &bytes);
-    Ok(Some(make_bytes_body(scope, u8a)))
+    let cloned = make_bytes_body(scope, u8a);
+    let efd_k = istr(scope, b"emptyFormData");
+    if body.get(scope, efd_k.into()).is_some_and(|v| v.is_true()) {
+        let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+        set_istr(scope, cloned, b"emptyFormData", tv);
+    }
+    Ok(Some(cloned))
 }
 
 pub(crate) fn make_text_stream<'s>(
@@ -1104,6 +1120,7 @@ webidl_cb!(fn cb_body_consume_finish(scope, args, mut rv) -> Option<()> {
     let tag = idx_i32(scope, data, 0).unwrap_or(0);
     let ct = idx_str_lossy(scope, data, 1).unwrap_or_default();
     let realm_win = idx_obj(scope, data, 2);
+    let empty_fd = idx_bool(scope, data, 3);
     let raw_arg = args.get(0);
     let bytes_val = if raw_arg.is_uint8_array() {
         raw_arg
@@ -1149,7 +1166,7 @@ webidl_cb!(fn cb_body_consume_finish(scope, args, mut rv) -> Option<()> {
             rv.set(ab.into());
         }
         1 => {
-            // blob
+            // blob (Fetch §5.2 package data: serialize extracted MIME type verbatim)
             let global = scope.get_current_context().global(scope);
             let bk = istr(scope, b"Blob");
             let bctor_opt = realm_win
@@ -1161,13 +1178,39 @@ webidl_cb!(fn cb_body_consume_finish(scope, args, mut rv) -> Option<()> {
                 parts_a.set_index(scope, 0, u8a.into());
                 let opts = v8::Object::new(scope);
                 let tk = istr(scope, b"type");
-                let tv: Local<v8::Value> = v8::String::new(scope, &ct).unwrap().into();
+                let ser_ct = super::fetch_helpers::extract_and_serialize_mime_type(&ct);
+                let tv: Local<v8::Value> = v8::String::new(scope, &ser_ct).unwrap().into();
                 opts.set(scope, tk.into(), tv);
+                let exact_v: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+                crate::webidl::core::v8_util::priv_set(
+                    scope,
+                    opts,
+                    b"diting#blobExactMime",
+                    exact_v,
+                );
                 rv_opt(&mut rv, bctor.new_instance(scope, &[parts_a.into(), opts.into()]));
             }
         }
         2 => {
             // formData
+            if bytes.is_empty() && empty_fd {
+                let essence = ct
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if essence == "multipart/form-data"
+                    && extract_mime_param(&ct, "boundary").is_some_and(|b| !b.is_empty())
+                {
+                    let global = scope.get_current_context().global(scope);
+                    let fdk = istr(scope, b"FormData");
+                    if let Some(fd_ctor) = global.get(scope, fdk.into()).and_then(as_fn) {
+                        rv_opt(&mut rv, fd_ctor.new_instance(scope, &[]));
+                        return None;
+                    }
+                }
+            }
             rv_opt(&mut rv, form_from_bytes(scope, &bytes, &ct));
         }
         3 => {

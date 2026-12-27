@@ -241,33 +241,39 @@ pub(crate) fn is_element_inert(
         }
         cur = prop_obj(scope, o, "parentNode");
     }
-    let Some(arr) = priv_get_arr(scope, global, b"diting#g:modalDialogs") else {
-        return false;
-    };
-    let len = arr.length();
-    if len == 0 {
-        return false;
-    }
     let el_doc = get_prop(scope, el, "ownerDocument");
-    for i in (0..len).rev() {
-        let Some(dlg) = idx_obj(scope, arr, i) else {
-            continue;
-        };
-        if !el_has_attr(scope, dlg, "open") || !prop_bool(scope, dlg, "isConnected") {
-            continue;
+    let check_arr = |sc: &mut v8::PinScope<'_, '_>, arr: Local<'_, v8::Array>| -> Option<bool> {
+        for i in (0..arr.length()).rev() {
+            let Some(dlg) = idx_obj(sc, arr, i) else {
+                continue;
+            };
+            if !el_has_attr(sc, dlg, "open") || !prop_bool(sc, dlg, "isConnected") {
+                continue;
+            }
+            let dlg_doc = get_prop(sc, dlg, "ownerDocument");
+            let same_doc = match (el_doc, dlg_doc) {
+                (Some(a), Some(b)) => a.strict_equals(b),
+                _ => true,
+            };
+            if !same_doc {
+                continue;
+            }
+            return Some(!(el.strict_equals(dlg.into()) || is_flat_tree_descendant(sc, dlg, el)));
         }
-        let dlg_doc = get_prop(scope, dlg, "ownerDocument");
-        let same_doc = match (el_doc, dlg_doc) {
-            (Some(a), Some(b)) => a.strict_equals(b),
-            _ => true,
-        };
-        if !same_doc {
-            continue;
-        }
-        if el.strict_equals(dlg.into()) || is_flat_tree_descendant(scope, dlg, el) {
-            return false;
-        }
-        return true;
+        None
+    };
+    if let Some(arr) = priv_get_arr(scope, global, b"diting#g:modalDialogs")
+        && let Some(res) = check_arr(scope, arr)
+    {
+        return res;
+    }
+    if let Some(doc_o) = el_doc.and_then(as_obj)
+        && let Some(win) = prop_obj(scope, doc_o, "defaultView")
+        && !win.strict_equals(global.into())
+        && let Some(arr) = priv_get_arr(scope, win, b"diting#g:modalDialogs")
+        && let Some(res) = check_arr(scope, arr)
+    {
+        return res;
     }
     false
 }

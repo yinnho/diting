@@ -683,6 +683,8 @@ pub(crate) fn run_tb_payload(
         .get_index(scope, 5)
         .filter(|v| !v.is_undefined())
         .and_then(as_arr);
+    let init_url = idx_str_lossy(scope, cfg, 7).unwrap_or_default();
+    let _init_guard = super::initiator_url::TaskInitiatorGuard::enter(&init_url);
     let prev = sc_idx_i32(scope, sc, SC_TIMER_NESTING);
     sc_set_idx_i32(scope, sc, SC_TIMER_NESTING, level);
     if let Some(ea) = extra_opt {
@@ -700,8 +702,8 @@ pub(crate) fn run_tb_payload(
 }
 
 // Timer wheel fire tuple:
-// timeout:  [st, false, id, level, handler, extra_args, slot_v]
-// interval: [st, true, id, base_delay, handler, extra_args, fires_box_arr, slot_v]
+// timeout:  [st, false, id, level, handler, extra_args, slot_v, initiator_url]
+// interval: [st, true, id, base_delay, handler, extra_args, fires_box_arr, slot_v, initiator_url]
 pub(crate) fn fire_tb_timer(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -765,7 +767,7 @@ pub(crate) fn fire_tb_timer(
         let fv = v8::Integer::new(scope, fires);
         fbox.set_index(scope, 0, fv.into());
 
-        let pcfg = v8::Array::new(scope, 6);
+        let pcfg = v8::Array::new(scope, 8);
         let tr = v8::Boolean::new(scope, true);
         pcfg.set_index(scope, 0, st.into());
         pcfg.set_index(scope, 1, tr.into());
@@ -773,6 +775,11 @@ pub(crate) fn fire_tb_timer(
         pcfg.set_index(scope, 3, fv.into());
         pcfg.set_index(scope, 4, handler);
         pcfg.set_index(scope, 5, extra);
+        pcfg.set_index(scope, 6, slot_v);
+        let iu = cfg
+            .get_index(scope, 8)
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        pcfg.set_index(scope, 7, iu);
         run_as_macrotask(scope, global, slot_v, st, pcfg.into());
         if let Some(rw) = timer_iframe_win
             && !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, rw)
@@ -920,9 +927,13 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                 }
                 extra.into()
             };
+            let init_url_v: Local<v8::Value> =
+                super::initiator_url::capture_task_schedule_initiator_url(scope, global)
+                    .map(|u| v8_str(scope, &u).into())
+                    .unwrap_or_else(|| v8::undefined(scope).into());
             if op == 0 {
                 let level = (sc_f64(scope, sc, "timerNesting") as i32) + 1;
-                let fcfg = v8::Array::new(scope, 7);
+                let fcfg = v8::Array::new(scope, 8);
                 let fl = v8::Boolean::new(scope, false);
                 let lv = v8::Integer::new(scope, level);
                 fcfg.set_index(scope, 0, st.into());
@@ -932,6 +943,7 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                 fcfg.set_index(scope, 4, h.into());
                 fcfg.set_index(scope, 5, extra_v);
                 fcfg.set_index(scope, 6, slot_v);
+                fcfg.set_index(scope, 7, init_url_v);
                 schedule_after(scope, global, slot_v, st, delay, level, fcfg.into());
             } else {
                 if let Some(ivs) = idx_set(scope, st, ST_INTERVALS) {
@@ -940,7 +952,7 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                 let fbox = v8::Array::new(scope, 1);
                 let z = v8::Integer::new(scope, 0);
                 fbox.set_index(scope, 0, z.into());
-                let fcfg = v8::Array::new(scope, 8);
+                let fcfg = v8::Array::new(scope, 9);
                 let tr = v8::Boolean::new(scope, true);
                 let bv = v8::Number::new(scope, delay);
                 fcfg.set_index(scope, 0, st.into());
@@ -951,6 +963,7 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                 fcfg.set_index(scope, 5, extra_v);
                 fcfg.set_index(scope, 6, fbox.into());
                 fcfg.set_index(scope, 7, slot_v);
+                fcfg.set_index(scope, 8, init_url_v);
                 schedule_after(scope, global, slot_v, st, delay, 1, fcfg.into());
             }
             rv.set(id_v.into());

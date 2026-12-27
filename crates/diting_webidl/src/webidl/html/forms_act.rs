@@ -509,9 +509,24 @@ webidl_cb!(fn cb_dispatch_trusted_click(scope, global, args, mut rv) {
                     })
                     .unwrap_or((0.0, 0.0))
             };
-            let ox = (cx - left).floor() as i64;
-            let oy = (cy - top).floor() as i64;
+            let (ox_f, oy_f) = match (
+                prop_f64(scope, ev_o, "offsetX").filter(|v| v.is_finite()),
+                prop_f64(scope, ev_o, "offsetY").filter(|v| v.is_finite()),
+            ) {
+                (Some(ox), Some(oy)) => (ox, oy),
+                _ => (cx - left, cy - top),
+            };
+            let ox = ox_f.floor() as i64;
+            let oy = oy_f.floor() as i64;
             set_prop_str(scope, target, "_ditingLastClickXY", &format!("{ox},{oy}"));
+            let dx_s = crate::webidl::svg::svg_values::fmt_num(scope, ox_f);
+            let dy_s = crate::webidl::svg::svg_values::fmt_num(scope, oy_f);
+            set_prop_str(
+                scope,
+                target,
+                "_ditingLastDialogClickXY",
+                &format!("{dx_s},{dy_s}"),
+            );
         }
     let triple = args.get(2).boolean_value(scope);
     let mut result = false;
@@ -1267,6 +1282,7 @@ webidl_cb!(
                     }
                 }
                 super::html_controls_sel::select_ask_for_reset(scope, global, f);
+                super::html_selectedcontent::update_select_selectedcontents_sync(scope, f);
                 continue;
             }
             if tag == "input" {

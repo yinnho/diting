@@ -95,6 +95,26 @@ webidl_cb!(pub(crate) fn cb_node_clone_node(scope, args, mut rv) -> Option<()> {
     let t = get_prop(scope, this, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
+    if t == 2 {
+        let name_v = get_prop(scope, this, "name").unwrap_or_else(|| v8_str(scope, "").into());
+        let val_v = get_prop(scope, this, "value").unwrap_or_else(|| v8_str(scope, "").into());
+        let ns_v = get_prop(scope, this, "namespaceURI").unwrap_or_else(|| v8::null(scope).into());
+        let pfx_v = get_prop(scope, this, "prefix").unwrap_or_else(|| v8::null(scope).into());
+        if let Some(attr) = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:mkAttr",
+            &[name_v, val_v, ns_v, pfx_v],
+        ) {
+            if let Some(od) = get_prop(scope, this, "ownerDocument")
+                .filter(|v| v.is_object() && !v.is_null())
+            {
+                crate::webidl::core::v8_util::owner_doc_set(scope, global, attr, od);
+            }
+            rv.set(attr);
+            return None;
+        }
+    }
     if t == 10 {
         let nm = get_prop(scope, this, "name").unwrap_or_else(|| v8_str(scope, "").into());
         let pb = get_prop(scope, this, "publicId").unwrap_or_else(|| v8_str(scope, "").into());

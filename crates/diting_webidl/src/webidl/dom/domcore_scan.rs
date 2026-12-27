@@ -411,6 +411,11 @@ pub(crate) fn post_insert_scan_reactions_ex_opts(
         {
             handle_foreign_doc_ce_insert(scope, global, no);
         }
+        if priv_get_bool(scope, global, b"diting#g:shadowEver")
+            && as_obj(node_w).is_some_and(|no| prop_bool(scope, no, "isConnected"))
+        {
+            super::domhit_prep::run_shadow_scripts_in_subtree(scope, global, node_w);
+        }
         crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, node_w);
         return;
     }

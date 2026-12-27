@@ -724,6 +724,9 @@ pub(crate) fn serialize_multipart_parts(
         }
         salt = salt.wrapping_add(1);
     };
+    if parts.is_empty() {
+        return (Vec::new(), boundary);
+    }
     let mut raw: Vec<u8> = Vec::new();
     for p in parts {
         raw.extend_from_slice(b"--");
@@ -942,4 +945,184 @@ pub(crate) fn filter_fetch_response_headers<'s>(
         set_prop(scope, out, &orig_key, val);
     }
     out
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_http_quoted_string_token_byte(b: u8) -> bool {
+    b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80
+}
+
+fn trim_http_ws(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\r' | ' '))
+}
+
+/// Parse and serialize a single MIME type per WHATWG MIME Sniffing §4.4–4.5.
+/// Lowercases `type`, `subtype`, and parameter names, preserves parameter value
+/// casing (e.g. `charset=UTF-8`, `boundary=----...`), and omits spaces after `;`.
+fn parse_and_serialize_single_mime(input: &str) -> Option<(String, String)> {
+    let s = trim_http_ws(input);
+    let slash = s.find('/')?;
+    let ty = &s[..slash];
+    if ty.is_empty() || !ty.bytes().all(is_http_token_byte) {
+        return None;
+    }
+    let rest = &s[slash + 1..];
+    let (raw_sub, mut tail) = match rest.find(';') {
+        Some(semi) => (&rest[..semi], &rest[semi + 1..]),
+        None => (rest, ""),
+    };
+    let sub = raw_sub.trim_end_matches(['\t', '\n', '\r', ' ']);
+    if sub.is_empty() || !sub.bytes().all(is_http_token_byte) {
+        return None;
+    }
+    let essence = format!("{}/{}", ty.to_ascii_lowercase(), sub.to_ascii_lowercase());
+    let mut out = essence.clone();
+    let mut seen_params: Vec<String> = Vec::new();
+    while !tail.is_empty() {
+        tail = tail.trim_start_matches(['\t', '\n', '\r', ' ']);
+        let mut name_end = 0usize;
+        let bytes = tail.as_bytes();
+        while name_end < bytes.len() && bytes[name_end] != b';' && bytes[name_end] != b'=' {
+            name_end += 1;
+        }
+        let pname = tail[..name_end].to_ascii_lowercase();
+        tail = &tail[name_end..];
+        if let Some(after_semi) = tail.strip_prefix(';') {
+            tail = after_semi;
+            continue;
+        }
+        let Some(after_eq) = tail.strip_prefix('=') else {
+            break;
+        };
+        tail = after_eq;
+        if tail.is_empty() {
+            break;
+        }
+        let pval = if let Some(qrest) = tail.strip_prefix('"') {
+            let mut v = String::new();
+            let mut chars = qrest.char_indices();
+            let mut closed_at = None;
+            while let Some((idx, ch)) = chars.next() {
+                if ch == '\\' {
+                    if let Some((_, next_ch)) = chars.next() {
+                        v.push(next_ch);
+                    } else {
+                        v.push('\\');
+                    }
+                } else if ch == '"' {
+                    closed_at = Some(idx + 1);
+                    break;
+                } else {
+                    v.push(ch);
+                }
+            }
+            let after_quote = match closed_at {
+                Some(pos) => &qrest[pos..],
+                None => "",
+            };
+            tail = match after_quote.find(';') {
+                Some(semi) => &after_quote[semi + 1..],
+                None => "",
+            };
+            v
+        } else {
+            let (raw_v, next_tail) = match tail.find(';') {
+                Some(semi) => (&tail[..semi], &tail[semi + 1..]),
+                None => (tail, ""),
+            };
+            tail = next_tail;
+            let trimmed = raw_v.trim_end_matches(['\t', '\n', '\r', ' ']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            trimmed.to_string()
+        };
+        if !pname.is_empty()
+            && pname.bytes().all(is_http_token_byte)
+            && pval.bytes().all(is_http_quoted_string_token_byte)
+            && !seen_params.contains(&pname)
+        {
+            seen_params.push(pname.clone());
+            out.push(';');
+            out.push_str(&pname);
+            out.push('=');
+            if pval.is_empty() || !pval.bytes().all(is_http_token_byte) {
+                out.push('"');
+                for ch in pval.chars() {
+                    if ch == '"' || ch == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            } else {
+                out.push_str(&pval);
+            }
+        }
+    }
+    Some((essence, out))
+}
+
+/// WHATWG Fetch §2.2.2 ("extract a MIME type") + MIME Sniffing §4.5 serialization
+/// for `Body.prototype.blob()` (`package data` for `"blob"`).
+pub(crate) fn extract_and_serialize_mime_type(raw_ct: &str) -> String {
+    if raw_ct.trim().is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (i, ch) in raw_ct.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            parts.push(&raw_ct[start..i]);
+            start = i + 1;
+        }
+    }
+    parts.push(&raw_ct[start..]);
+
+    let mut chosen: Option<(String, String)> = None;
+    for item in parts {
+        let Some((essence, serialized)) = parse_and_serialize_single_mime(item) else {
+            continue;
+        };
+        if essence == "*/*" {
+            continue;
+        }
+        let same_essence = chosen.as_ref().is_some_and(|(e, _)| *e == essence);
+        if !same_essence {
+            chosen = Some((essence, serialized));
+        }
+    }
+    chosen.map(|(_, s)| s).unwrap_or_default()
 }

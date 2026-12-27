@@ -664,7 +664,7 @@ pub(crate) fn resolve_control_form_owner<'s>(
             if pln == "select" {
                 return resolve_control_form_owner(scope, global, p);
             }
-            if pln == "option" || pln == "hr" {
+            if pln == "option" || pln == "hr" || pln == "datalist" {
                 break;
             }
             if pln == "optgroup" {

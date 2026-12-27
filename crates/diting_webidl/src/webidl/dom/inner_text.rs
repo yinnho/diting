@@ -395,10 +395,35 @@ fn inner_text_collect_rec(
         return;
     }
     let tag = prop_str(scope, node, "localName").unwrap_or_default();
+    let ns_uri = prop_str(scope, node, "namespaceURI");
     if is_skip_tag(&tag)
         && (tag != "noscript"
-            || prop_str(scope, node, "namespaceURI")
+            || ns_uri
+                .as_deref()
                 .is_none_or(|ns| ns.is_empty() || ns == "http://www.w3.org/1999/xhtml"))
+    {
+        return;
+    }
+    // SVG 2 §3.3 / HTML rendered-text-collection-steps: never-rendered SVG
+    // elements and their descendants contribute no rendered text to innerText.
+    if ns_uri.as_deref() == Some("http://www.w3.org/2000/svg")
+        && matches!(
+            tag.as_str(),
+            "defs"
+                | "pattern"
+                | "mask"
+                | "clipPath"
+                | "marker"
+                | "symbol"
+                | "linearGradient"
+                | "radialGradient"
+                | "filter"
+                | "metadata"
+                | "desc"
+                | "title"
+                | "style"
+                | "script"
+        )
     {
         return;
     }

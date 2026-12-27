@@ -608,21 +608,52 @@ match tag {
         }
         3 => {
             let global = scope.get_current_context().global(scope);
+            let od_k = istr(scope, b"ownerDocument");
             let dk = istr(scope, b"document");
             let uk = istr(scope, b"URL");
-            let doc_url = global
-                .get(scope, dk.into())
+            let owner_doc = el
+                .get(scope, od_k.into())
                 .and_then(as_obj)
+                .or_else(|| global.get(scope, dk.into()).and_then(as_obj));
+            let mut doc_url = owner_doc
                 .and_then(|d| d.get(scope, uk.into()))
+                .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
+            if doc_url.is_empty() || doc_url == "about:blank" || doc_url == "about:srcdoc" {
+                let fallback = owner_doc.and_then(|d| {
+                    get_prop(scope, d, "_iframeEl")
+                        .and_then(as_obj)
+                        .and_then(|fe| get_prop(scope, fe, "ownerDocument"))
+                        .and_then(as_obj)
+                        .or_else(|| get_prop(scope, d, "_creatorDoc").and_then(as_obj))
+                        .and_then(|pd| get_prop(scope, pd, "baseURI"))
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .filter(|u| !u.is_empty())
+                });
+                if let Some(fb) = fallback {
+                    doc_url = fb;
+                } else if doc_url.is_empty() {
+                    doc_url = global
+                        .get(scope, dk.into())
+                        .and_then(as_obj)
+                        .and_then(|d| d.get(scope, uk.into()))
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                }
+            }
             let out = match get_attr(scope, el, "href") {
                 None => doc_url,
-                Some(raw) => url::Url::parse(&doc_url)
-                    .and_then(|b| b.join(&raw))
-                    .or_else(|_| url::Url::parse(&raw))
-                    .map(|u| u.to_string())
-                    .unwrap_or(raw),
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    url::Url::parse(&doc_url)
+                        .and_then(|b| b.join(trimmed))
+                        .or_else(|_| url::Url::parse(trimmed))
+                        .map(|u| u.to_string())
+                        .unwrap_or(raw)
+                }
             };
             rv.set(v8::String::new(scope, &out).unwrap().into());
         }

@@ -544,6 +544,7 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
     }
 
     let url_str = val_or_empty_str(scope, url_arg);
+    crate::webidl::perf::initiator_url::record_pending_initiator(scope, global, &url_str);
     let mode_str = val_or_empty_str(scope, mode_arg);
     let hdr_obj =
         crate::webidl::core::v8_util::as_obj_or_parse_json(scope, hdr_arg).unwrap_or_else(|| v8::Object::new(scope));
@@ -574,7 +575,8 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
     let is_script_or_style = em_dest == "script" || em_dest == "style";
 
     // Per-iframe CSP enforcement for dynamically inserted `<script>` / `<link>` subresources.
-    if let Some(em) = elem_meta.filter(|_| is_script_or_style) {
+    let em_prechecked = elem_meta.is_some_and(|em| prop_bool(scope, em, "prechecked"));
+    if let Some(em) = elem_meta.filter(|_| is_script_or_style && !em_prechecked) {
         let (o_doc, o_win) = (prop_obj(scope, em, "ownerDoc"), prop_obj(scope, em, "ownerWin"));
         let o_doc_url = truthy_str(scope, em, "ownerDocUrl");
         let iframe_csp = o_doc
@@ -592,12 +594,24 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
                 || prop_arr(scope, ic, "metaPolicies").is_some_and(|a| a.length() > 0)
                 || prop_arr(scope, ic, "inheritedMetaPolicies").is_some_and(|a| a.length() > 0);
             if has_ic {
+                set_prop(scope, em, "iframeCsp", ic.into());
                 let raw_src = {
                     let r = truthy_str(scope, em, "rawSrc");
                     if !r.is_empty() { r } else { url_str.clone() }
                 };
+                let is_parser_ins = prop_obj(scope, em, "el")
+                    .is_some_and(|el| prop_bool(scope, el, "_ditingParserInserted"));
+                let kind_s = if em_dest == "script" {
+                    if is_parser_ins {
+                        "script"
+                    } else {
+                        "script-dynamic"
+                    }
+                } else {
+                    "style"
+                };
                 let payload = v8::Object::new(scope);
-                set_prop_str(scope, payload, "kind", if em_dest == "script" { "script-dynamic" } else { "style" });
+                set_prop_str(scope, payload, "kind", kind_s);
                 set_prop_str(scope, payload, "targetUrl", &url_str);
                 set_prop_str(scope, payload, "rawSrc", &raw_src);
                 let em_nonce = truthy_str(scope, em, "nonce");
@@ -623,7 +637,7 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
 
     // W3C Integrity-Policy pre-fetch enforcement & reporting for <script> and <link rel="stylesheet">
     // (must run BEFORE `data:`/`blob:` local decode so Integrity-Policy cannot be bypassed via inline data/blob URLs).
-    if let Some(em) = elem_meta.filter(|_| is_script_or_style) {
+    if let Some(em) = elem_meta.filter(|_| is_script_or_style && !em_prechecked) {
         let (mut ip_enf, mut ip_ro, mut ep_hdr) = (String::new(), String::new(), String::new());
         let o_doc_url = truthy_str(scope, em, "ownerDocUrl");
         let mut doc_url = if !o_doc_url.is_empty() {
@@ -972,14 +986,66 @@ pub(super) fn eval_iframe_csp_action<'s>(
     .unwrap_or_default();
     let own_doc_url = truthy_str(scope, ic, "ownDocUrl");
 
+    let payload_obj = as_obj(payload);
+    let kind_s = payload_obj
+        .map(|po| truthy_str(scope, po, "kind"))
+        .unwrap_or_default();
+    let is_inline = payload_obj.is_some_and(|po| prop_bool(scope, po, "isInline"));
+    if kind_s == "eval"
+        && let Some(po) = payload_obj
+    {
+        let mp_vec = crate::webidl::security::csp_eval_hash::read_str_vec(scope, meta_arr);
+        let imp_vec = crate::webidl::security::csp_eval_hash::read_str_vec(scope, inh_meta_arr);
+        if let Some((blocked, violations)) =
+            crate::webidl::security::csp_eval_hash::maybe_eval_iframe_eval_hashes(
+                scope, ops, &csp, &csp_ro, &mp_vec, &imp_vec, &doc_url, po,
+            )
+        {
+            return IframeCspActionRes {
+                blocked,
+                tt_enforced: false,
+                tt_report_only: false,
+                violations,
+            };
+        }
+    }
+
+    let mut rewritten_origs: Vec<(String, String)> = Vec::new();
+    let strip_sdu = kind_s == "script" && !is_inline;
+    let (eff_csp, eff_csp_ro, eff_meta_arr, eff_inh_meta_arr) = if strip_sdu {
+        let (c1, _) =
+            crate::webidl::security::csp_eval_hash::strip_strict_dynamic_url_from_policy_list(
+                &csp,
+                &mut rewritten_origs,
+            );
+        let (c2, _) =
+            crate::webidl::security::csp_eval_hash::strip_strict_dynamic_url_from_policy_list(
+                &csp_ro,
+                &mut rewritten_origs,
+            );
+        let ma = crate::webidl::security::csp_eval_hash::strip_strict_dynamic_url_arr(
+            scope,
+            meta_arr,
+            &mut rewritten_origs,
+        );
+        let ima = crate::webidl::security::csp_eval_hash::strip_strict_dynamic_url_arr(
+            scope,
+            inh_meta_arr,
+            &mut rewritten_origs,
+        );
+        (c1, c2, ma, ima)
+    } else {
+        (csp, csp_ro, meta_arr, inh_meta_arr)
+    };
+
     let req = v8::Object::new(scope);
-    set_prop_str(scope, req, "csp", &csp);
-    set_prop_str(scope, req, "cspRo", &csp_ro);
-    let mp_val: Local<v8::Value> = meta_arr
+    set_prop_str(scope, req, "csp", &eff_csp);
+    set_prop_str(scope, req, "cspRo", &eff_csp_ro);
+    let mp_val: Local<v8::Value> = eff_meta_arr
         .map(Into::into)
         .unwrap_or_else(|| v8::Array::new(scope, 0).into());
     set_prop(scope, req, "metaPolicies", mp_val);
-    if let Some(im) = inh_meta_arr.filter(|a| a.length() > 0) {
+    if let Some(im) = eff_inh_meta_arr.filter(|a| a.length() > 0) {
         set_prop(scope, req, "inheritedMetaPolicies", im.into());
     }
     set_prop_str(scope, req, "docUrl", &doc_url);
@@ -1003,11 +1069,17 @@ pub(super) fn eval_iframe_csp_action<'s>(
     let Some(res) = parse_json_obj(scope, &raw_s) else {
         return empty_res(scope, false);
     };
+    let violations = prop_arr(scope, res, "violations").unwrap_or_else(|| v8::Array::new(scope, 0));
+    crate::webidl::security::csp_eval_hash::restore_stripped_original_policies(
+        scope,
+        violations,
+        &rewritten_origs,
+    );
     IframeCspActionRes {
         blocked: prop_bool(scope, res, "blocked"),
         tt_enforced: prop_bool(scope, res, "ttEnforced"),
         tt_report_only: prop_bool(scope, res, "ttReportOnly"),
-        violations: prop_arr(scope, res, "violations").unwrap_or_else(|| v8::Array::new(scope, 0)),
+        violations,
     }
 }
 
@@ -1235,6 +1307,46 @@ pub(crate) fn record_inserted_subresource_meta(
         global,
         b"diting#g:pendingElemMeta",
         &resolved,
+        meta.into(),
+    );
+}
+
+/// Record pre-checked iframe parser `<script src>` metadata so `cb_fetch_post_resp`
+/// can enforce post-redirect CSP (`script:redirect`) and preserve `rawSrc` for
+/// CSP3 `urlHash` violation reports.
+// Passes V8 handles + raw script attributes directly from `csp_iframe` without extra wrapper allocation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_iframe_parser_script_meta(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    resolved: &str,
+    doc: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    iframe_csp: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    raw_src: &str,
+    nonce: &str,
+    integrity: &str,
+) {
+    if !is_http_url(resolved) {
+        return;
+    }
+    ensure_ops_fetch_hooked(scope, global);
+    let meta = v8::Object::new(scope);
+    set_prop_str(scope, meta, "dest", "script");
+    set_prop_bool(scope, meta, "prechecked", true);
+    set_prop_str(scope, meta, "rawSrc", raw_src);
+    set_prop_str(scope, meta, "nonce", nonce);
+    set_prop_str(scope, meta, "integrity", integrity);
+    set_prop(scope, meta, "el", el.into());
+    set_prop(scope, meta, "ownerDoc", doc.into());
+    set_prop(scope, meta, "ownerWin", win.into());
+    set_prop(scope, meta, "iframeCsp", iframe_csp.into());
+    push_map_queue(
+        scope,
+        global,
+        b"diting#g:pendingElemMeta",
+        resolved,
         meta.into(),
     );
 }

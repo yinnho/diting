@@ -10,25 +10,30 @@ use v8::{self, Local};
 
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_str, idx_arr, idx_bool, idx_obj, idx_str_lossy, prop_arr, prop_bool,
-    prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
+    as_fn, as_obj, as_str, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy,
+    prop_u32, webidl_cb,
 };
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
 use crate::webidl::dom::event_hooks::is_instance_of_ctor;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::RawCb;
 
-crate::webidl::core::v8_util::ext_refs!(=>
-    cb_html_sync_insert, cb_html_stream_open, cb_html_stream_write, cb_doc_parse_html,
-    cb_tt_create, cb_tt_to_string,
-);
+use super::html_insert_ext::{
+    cb_html_stream_close_or_abort, cb_html_stream_write_ex, context_elem_for_target,
+    doc_is_active_for_scripts, is_html_elem, is_html_or_svg_script, is_valid_positional_parent,
+    owner_doc_of, parse_html_nodes_in_ctx_ex, read_san_cfg, resolve_unsafe_html_options,
+    sanitize_children_norm, template_host_of,
+};
 
-const BLOCKED_TAGS: &[&str] = &["script", "iframe", "object", "embed", "base", "frame"];
-const URL_ATTRS: &[&str] = &["href", "cite", "src", "action", "formaction"];
+crate::webidl::core::v8_util::ext_refs!(=>
+    cb_html_sync_insert, cb_html_stream_open, cb_html_stream_write_ex,
+    cb_html_stream_close_or_abort, cb_doc_parse_html, cb_tt_create, cb_tt_to_string,
+);
 
 #[rustfmt::skip]
 const SYNC_ENTRIES: &[(&str, &str, bool)] = &[
-    ("setHTML", "replace", true), ("appendHTML", "append", true),
+    ("setHTML", "replace", true), ("setHTMLUnsafe", "replace", false),
+    ("appendHTML", "append", true),
     ("prependHTML", "prepend", true), ("beforeHTML", "before", true),
     ("afterHTML", "after", true), ("replaceWithHTML", "replaceWith", true),
     ("appendHTMLUnsafe", "append", false), ("prependHTMLUnsafe", "prepend", false),
@@ -57,362 +62,44 @@ const CHARDATA_ORDER: &[&str] = &[
     "streamReplaceWithHTMLUnsafe", "constructor",
 ];
 
-fn extract_san_cfg<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    san: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let g = call_method(scope, san, "get", &[]).and_then(as_obj)?;
-    let out = v8::Object::new(scope);
-    for k in ["elements", "attributes", "comments", "dataAttributes"] {
-        if let Some(v) = get_prop(scope, g, k) {
-            set_prop(scope, out, k, v);
-        }
-    }
-    let pi = get_prop(scope, g, "processingInstructions")
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    let rep = get_prop(scope, g, "replaceWithChildrenElements")
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    set_prop(scope, out, "processingInstructions", pi);
-    set_prop(scope, out, "replaced", rep);
-    Some(out)
-}
-
-fn default_cfg<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+fn check_sync_html_hierarchy(
+    scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    dict: Option<Local<'_, v8::Value>>,
-) -> Option<Local<'s, v8::Object>> {
-    let ctor = prop_fn(scope, global, "Sanitizer")?;
-    let san = match dict {
-        Some(d) => ctor.new_instance(scope, &[d])?,
-        None => ctor.new_instance(scope, &[])?,
-    };
-    extract_san_cfg(scope, san)
-}
-
-fn read_cfg<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    options: Local<'_, v8::Value>,
-    method: &str,
-    iface: &str,
-) -> Option<Local<'s, v8::Object>> {
-    if options.is_null_or_undefined() {
-        return default_cfg(scope, global, None);
-    }
-    let pre = format!("Failed to execute '{method}' on '{iface}': ");
-    let Some(opts) = as_obj(options) else {
-        throw_type_error(
-            scope,
-            &format!("{pre}The provided value is not of type 'SetHTMLOptions'."),
-        );
-        return None;
-    };
-    if opts.is_function() {
-        throw_type_error(
-            scope,
-            &format!("{pre}The provided value is not of type 'SetHTMLOptions'."),
-        );
-        return None;
-    }
-    let sk = v8_str(scope, "sanitizer");
-    if !opts.has(scope, sk.into()).unwrap_or(false) {
-        return default_cfg(scope, global, None);
-    }
-    let san = opts
-        .get(scope, sk.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    if san.is_undefined() {
-        return default_cfg(scope, global, None);
-    }
-    if san.is_string() && san.to_rust_string_lossy(scope) == "default" {
-        return default_cfg(scope, global, None);
-    }
-    let is_san = prop_obj(scope, global, "Sanitizer")
-        .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, san, c));
-    if is_san && let Some(so) = as_obj(san) {
-        return extract_san_cfg(scope, so);
-    }
-    if san.is_object() && !san.is_function() {
-        return default_cfg(scope, global, Some(san));
-    }
-    let shown = san.to_rust_string_lossy(scope);
-    throw_type_error(
-        scope,
-        &format!(
-            "{pre}Failed to read the 'sanitizer' property from 'SetHTMLOptions': The provided value '{shown}' is not a valid enum value of type SanitizerPresets."
-        ),
-    );
-    None
-}
-
-fn list_has_name(
-    scope: &mut v8::PinScope<'_, '_>,
-    list_v: Option<Local<'_, v8::Value>>,
-    want: &str,
-) -> bool {
-    let Some(arr) = list_v.and_then(as_arr) else {
-        return false;
-    };
-    for i in 0..arr.length() {
-        if let Some(item) = idx_obj(scope, arr, i)
-            && get_prop(scope, item, "name").is_some_and(|v| v.to_rust_string_lossy(scope) == want)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_js_url(name: &str, value: &str) -> bool {
-    if !URL_ATTRS.contains(&name) {
-        return false;
-    }
-    // WHATWG URL parser strips leading/trailing ASCII C0 controls + space
-    // (`<= 0x20`) and removes ASCII tab/LF/CR (`\t`, `\n`, `\r`) anywhere in
-    // the input before matching the `javascript:` scheme.
-    let trimmed = value.trim_matches(|c: char| (c as u32) <= 0x20);
-    let mut prefix = [0u8; 11];
-    let mut n = 0usize;
-    for b in trimmed.bytes() {
-        if matches!(b, b'\t' | b'\n' | b'\r') {
-            continue;
-        }
-        prefix[n] = b;
-        n += 1;
-        if n == 11 {
-            break;
-        }
-    }
-    n == 11 && prefix.eq_ignore_ascii_case(b"javascript:")
-}
-
-fn attr_ok(
-    scope: &mut v8::PinScope<'_, '_>,
-    cfg: Local<'_, v8::Object>,
-    el_local: &str,
-    aname: &str,
-    aval: &str,
-) -> bool {
-    if aname.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on")) {
-        return false;
-    }
-    let data_attrs = prop_bool(scope, cfg, "dataAttributes");
-    if data_attrs && aname.len() > 5 && aname.starts_with("data-") {
-        return true;
-    }
-    if let Some(elems) = prop_arr(scope, cfg, "elements") {
-        for i in 0..elems.length() {
-            if let Some(rec) = idx_obj(scope, elems, i)
-                && get_prop(scope, rec, "name")
-                    .is_some_and(|v| v.to_rust_string_lossy(scope) == el_local)
-            {
-                let ea = get_prop(scope, rec, "attributes");
-                if list_has_name(scope, ea, aname) && !is_js_url(aname, aval) {
-                    return true;
-                }
-                break;
-            }
-        }
-    }
-    let ga = get_prop(scope, cfg, "attributes");
-    list_has_name(scope, ga, aname) && !is_js_url(aname, aval)
-}
-
-fn snapshot_child_nodes<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    parent: Local<'_, v8::Object>,
-) -> Vec<Local<'s, v8::Object>> {
-    let mut out = Vec::new();
-    let Some(cn) = prop_obj(scope, parent, "childNodes") else {
-        return out;
-    };
-    let len = prop_u32(scope, cn, "length").unwrap_or(0);
-    for i in 0..len {
-        if let Some(n) = idx_obj(scope, cn, i) {
-            out.push(n);
-        }
-    }
-    out
-}
-
-const MAX_SANITIZE_DEPTH: usize = 256;
-
-fn sanitize_node(
-    scope: &mut v8::PinScope<'_, '_>,
-    node: Local<'_, v8::Object>,
-    cfg: Local<'_, v8::Object>,
-    keep_comments: bool,
-    depth: usize,
-) {
-    if depth >= MAX_SANITIZE_DEPTH || scope.is_execution_terminating() {
-        // Fail closed for untrusted subtrees deeper than MAX_SANITIZE_DEPTH so
-        // unsanitized markup cannot survive beneath the recursion cap.
-        let _ = call_method(scope, node, "remove", &[]);
-        return;
-    }
-    let nt = prop_i32(scope, node, "nodeType").unwrap_or(0);
-    if nt == 8 {
-        let allow_c = prop_bool(scope, cfg, "comments");
-        if !keep_comments && !allow_c {
-            let _ = call_method(scope, node, "remove", &[]);
-        }
-        return;
-    }
-    if nt != 1 {
-        return;
-    }
-    let ln = prop_str_lossy(scope, node, "localName").unwrap_or_default();
-    let blocked = BLOCKED_TAGS.contains(&ln.as_str());
-    let rep_list = get_prop(scope, cfg, "replaced");
-    if !blocked && list_has_name(scope, rep_list, &ln) {
-        let kids = snapshot_child_nodes(scope, node);
-        let kid_vals: Vec<Local<v8::Value>> = kids.iter().map(|&k| k.into()).collect();
-        let _ = call_method(scope, node, "replaceWith", &kid_vals);
-        for kid in kids {
-            sanitize_node(scope, kid, cfg, false, depth + 1);
-        }
-        return;
-    }
-    let elems = get_prop(scope, cfg, "elements");
-    if blocked || !list_has_name(scope, elems, &ln) {
-        let _ = call_method(scope, node, "remove", &[]);
-        return;
-    }
-    if let Some(attrs) = prop_obj(scope, node, "attributes") {
-        let alen = prop_u32(scope, attrs, "length").unwrap_or(0).min(65_536);
-        let mut to_remove = Vec::new();
-        for i in 0..alen {
-            if let Some(attr) = idx_obj(scope, attrs, i) {
-                let aname = prop_str_lossy(scope, attr, "name").unwrap_or_default();
-                let aval = prop_str_lossy(scope, attr, "value").unwrap_or_default();
-                if !attr_ok(scope, cfg, &ln, &aname, &aval) {
-                    to_remove.push(aname);
-                }
-            }
-        }
-        for name in to_remove {
-            let ks = v8_str(scope, &name);
-            let _ = call_method(scope, node, "removeAttribute", &[ks.into()]);
-        }
-    }
-    sanitize_children_depth(scope, node, cfg, false, depth + 1);
-    if ln == "template"
-        && let Some(content) = prop_obj(scope, node, "content")
-    {
-        sanitize_children_depth(scope, content, cfg, false, depth + 1);
-    }
-}
-
-fn sanitize_children(
-    scope: &mut v8::PinScope<'_, '_>,
-    parent: Local<'_, v8::Object>,
-    cfg: Local<'_, v8::Object>,
-    keep_comments: bool,
-) {
-    sanitize_children_depth(scope, parent, cfg, keep_comments, 0);
-}
-
-fn sanitize_children_depth(
-    scope: &mut v8::PinScope<'_, '_>,
-    parent: Local<'_, v8::Object>,
-    cfg: Local<'_, v8::Object>,
-    keep_comments: bool,
-    depth: usize,
-) {
-    for child in snapshot_child_nodes(scope, parent) {
-        if scope.is_execution_terminating() {
-            break;
-        }
-        sanitize_node(scope, child, cfg, keep_comments, depth);
-    }
-}
-
-fn parse_html_nodes_in_ctx<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    ctx_tag: &str,
-    html: &str,
-    safe: bool,
-    cfg: Option<Local<'_, v8::Object>>,
-) -> Vec<Local<'s, v8::Object>> {
-    let Some(doc) = prop_obj(scope, global, "document") else {
-        return Vec::new();
-    };
-    let use_template = ctx_tag.is_empty()
-        || matches!(
-            ctx_tag,
-            "template" | "head" | "body" | "#document" | "#document-fragment"
-        );
-    let host_el = if use_template {
-        let t_tag = v8_str(scope, "template");
-        let Some(tpl) = call_method(scope, doc, "createElement", &[t_tag.into()]).and_then(as_obj)
-        else {
-            return Vec::new();
-        };
-        let Some(content) = prop_obj(scope, tpl, "content") else {
-            return Vec::new();
-        };
-        content
-    } else {
-        let tag_v = v8_str(scope, ctx_tag);
-        let Some(el) = call_method(scope, doc, "createElement", &[tag_v.into()]).and_then(as_obj)
-        else {
-            return Vec::new();
-        };
-        el
-    };
-    if let Some(cnid) = crate::dom_wrapper::dom_node_nid_opt(scope, host_el)
-        && crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, cnid)
-        && let Some(cnid_i) = cnid.int32_value(scope)
-        && let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-            c.set_inner_html(dom, h, cnid_i, html, !safe)
-        })
-        && !hw.detached.is_empty()
-    {
-        crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
-        crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
-    }
-    if safe {
-        let c = cfg.or_else(|| default_cfg(scope, global, None));
-        if let Some(c) = c {
-            sanitize_children(scope, host_el, c, false);
-        }
-    }
-    snapshot_child_nodes(scope, host_el)
-}
-
-fn check_html_hierarchy_precondition(
-    scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
     how: &str,
-) -> bool {
-    let is_html_elem = |s: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>, want: &str| {
-        prop_i32(s, o, "nodeType") == Some(1)
-            && prop_str_lossy(s, o, "localName").as_deref() == Some(want)
-            && get_prop(s, o, "namespaceURI").is_none_or(|v| {
-                v.is_null_or_undefined()
-                    || v.to_rust_string_lossy(s) == "http://www.w3.org/1999/xhtml"
-            })
-    };
-    let bad = match how {
-        "append" | "prepend" => is_html_elem(scope, this, "html"),
-        "before" | "after" | "replaceWith" => prop_obj(scope, this, "parentNode")
-            .is_some_and(|p| is_html_elem(scope, p, "html") || is_html_elem(scope, p, "template")),
-        _ => false,
-    };
-    if bad {
-        crate::webidl::dom::domcore_node::throw_dom_in_node_realm(
-            scope,
-            this,
-            "HTML insertion method cannot modify children of <html> or <template> directly.",
-            "HierarchyRequestError",
-        );
-        return false;
+) -> Option<bool> {
+    // Returns Some(true) to proceed, Some(false) for silent no-op (detached positional),
+    // or None after throwing HierarchyRequestError.
+    match how {
+        "append" | "prepend" => {
+            if is_html_elem(scope, this, "html") {
+                crate::webidl::dom::domcore_node::throw_dom_in_node_realm(
+                    scope,
+                    this,
+                    "HTML insertion method cannot modify children of <html> directly.",
+                    "HierarchyRequestError",
+                );
+                return None;
+            }
+            Some(true)
+        }
+        "before" | "after" | "replaceWith" => {
+            let Some(p) = prop_obj(scope, this, "parentNode") else {
+                return Some(false);
+            };
+            if !is_valid_positional_parent(scope, global, p) {
+                crate::webidl::dom::domcore_node::throw_dom_in_node_realm(
+                    scope,
+                    this,
+                    "HTML insertion method cannot modify children of this parent node.",
+                    "HierarchyRequestError",
+                );
+                return None;
+            }
+            Some(true)
+        }
+        _ => Some(true),
     }
-    true
 }
 
 pub(crate) fn run_inserted_scripts_async(
@@ -495,45 +182,48 @@ fn check_node_this(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>
 }
 
 webidl_cb!(fn cb_html_sync_insert(scope, args) -> Option<()> {
-    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
+    let raw_data = args.data().int32_value(scope).unwrap_or(0);
+    let idx = (raw_data & 0xff) as usize;
+    let iface_tag = (raw_data >> 8) & 0xff;
     let &(name, how, safe) = SYNC_ENTRIES.get(idx)?;
+    let installed_iface = match iface_tag {
+        1 => "CharacterData",
+        2 => "ShadowRoot",
+        _ => "Element",
+    };
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute '{name}' on '{installed_iface}': 1 argument required, but only 0 present."
+            ),
+        );
+        return None;
+    }
     let this = args.this();
     if !check_node_this(scope, this) {
         return None;
     }
     let global = scope.get_current_context().global(scope);
     let iface = iface_of(scope, global, this);
-    if args.length() < 1 {
-        throw_type_error(
-            scope,
-            &format!(
-                "Failed to execute '{name}' on '{iface}': 1 argument required, but only 0 present."
-            ),
-        );
-        return None;
-    }
-    let opt = if args.length() > 1 {
+    let is_positional = matches!(how, "before" | "after" | "replaceWith");
+    let sink_name = if is_positional || iface == "CharacterData" {
+        format!("Node {name}")
+    } else {
+        format!("{iface} {name}")
+    };
+    let raw_opt = if args.length() > 1 {
         args.get(1)
     } else {
         v8::undefined(scope).into()
     };
-    let run_scripts = !safe
-        && as_obj(opt)
-            .and_then(|o| get_prop(scope, o, "runScripts"))
-            .is_some_and(|v| v.boolean_value(scope));
-    let cfg = if safe {
-        let c = read_cfg(scope, global, opt, name, iface)?;
-        Some(c)
+    let (eff_opt, vetted_by_parser_opts) = if !safe {
+        let r = resolve_unsafe_html_options(scope, global, raw_opt, &sink_name, false)?;
+        (r.eff_opt, r.vetted_by_parser_opts)
     } else {
-        None
+        (raw_opt, false)
     };
-    let html_s = if !safe {
-        let is_child_node = matches!(how, "before" | "after" | "replaceWith");
-        let sink_name = if is_child_node || iface == "CharacterData" {
-            format!("Node {name}")
-        } else {
-            format!("{iface} {name}")
-        };
+    let html_s = if !safe && !vetted_by_parser_opts {
         let (ts, _) = crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
             scope,
             global,
@@ -545,19 +235,62 @@ webidl_cb!(fn cb_html_sync_insert(scope, args) -> Option<()> {
     } else {
         args.get(0).to_string(scope)?
     };
-    if !check_html_hierarchy_precondition(scope, this, how) {
+    if !check_sync_html_hierarchy(scope, global, this, how)? {
         return None;
     }
-    let html = html_s.to_rust_string_lossy(scope);
-    let ctx_tag = if matches!(how, "before" | "after" | "replaceWith") {
-        prop_obj(scope, this, "parentNode")
-            .and_then(|p| prop_str_lossy(scope, p, "localName"))
-            .unwrap_or_default()
+    // Safe HTML insertion targeting or relative to an HTML/SVG <script> is a silent no-op.
+    let ctx_target = if is_positional {
+        prop_obj(scope, this, "parentNode")?
     } else {
-        prop_str_lossy(scope, this, "localName").unwrap_or_default()
+        this
     };
-    let list = parse_html_nodes_in_ctx(scope, global, &ctx_tag, &html, safe, cfg);
-    if matches!(how, "before" | "after" | "replaceWith")
+    if safe && is_html_or_svg_script(scope, ctx_target) {
+        return None;
+    }
+    let run_scripts = !safe
+        && as_obj(eff_opt)
+            .and_then(|o| get_prop(scope, o, "runScripts"))
+            .is_some_and(|v| v.boolean_value(scope));
+    let cfg = read_san_cfg(scope, global, eff_opt, safe, name, iface).ok()?;
+    if name == "setHTMLUnsafe" && cfg.is_none() {
+        let is_tpl = is_html_elem(scope, this, "template");
+        if iface == "ShadowRoot" {
+            crate::webidl::dom::domcore_sub::set_sr_html_and_notify(
+                scope,
+                "set_html_unsafe",
+                this,
+                html_s.into(),
+            );
+            if run_scripts {
+                let active_doc = owner_doc_of(scope, global, ctx_target)
+                    .is_some_and(|d| doc_is_active_for_scripts(scope, global, d));
+                if active_doc {
+                    run_inserted_scripts_async(scope, global, &[this]);
+                }
+            }
+            return None;
+        } else if !is_tpl {
+            crate::webidl::dom::domcore_elem::set_element_html_native_with_cmd(
+                scope,
+                global,
+                this,
+                html_s,
+                "set_html_unsafe",
+            );
+            if run_scripts {
+                let active_doc = owner_doc_of(scope, global, this)
+                    .is_some_and(|d| doc_is_active_for_scripts(scope, global, d));
+                if active_doc {
+                    run_inserted_scripts_async(scope, global, &[this]);
+                }
+            }
+            return None;
+        }
+    }
+    let html = html_s.to_rust_string_lossy(scope);
+    let ctx_el = context_elem_for_target(scope, global, ctx_target);
+    let list = parse_html_nodes_in_ctx_ex(scope, global, ctx_el, &html, safe, cfg);
+    if is_positional
         && get_prop(scope, this, "parentNode").is_none_or(|v| !v.boolean_value(scope))
     {
         return None;
@@ -568,76 +301,20 @@ webidl_cb!(fn cb_html_sync_insert(scope, args) -> Option<()> {
     } else {
         how
     };
-    let _ = call_method(scope, this, mname, &vals);
+    let insert_target = if !is_positional && is_html_elem(scope, this, "template") {
+        prop_obj(scope, this, "content").unwrap_or(this)
+    } else {
+        this
+    };
+    let _ = call_method(scope, insert_target, mname, &vals);
     if run_scripts {
-        run_inserted_scripts_async(scope, global, &list);
-    }
-});
-
-webidl_cb!(fn cb_html_stream_write(scope, args) -> Option<()> {
-    let st = as_arr(args.data())?;
-    // st: [buf, nodes_arr, mode_str, parent, marker, safe_bool, cfg_or_null, run_scripts_bool]
-    let global = scope.get_current_context().global(scope);
-    let prev_buf = idx_str_lossy(scope, st, 0).unwrap_or_default();
-    let chunk = args
-        .get(0)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let new_buf = format!("{prev_buf}{chunk}");
-    let bv = v8_str(scope, &new_buf);
-    st.set_index(scope, 0, bv.into());
-
-    let mode = idx_str_lossy(scope, st, 2).unwrap_or_default();
-    let parent = idx_obj(scope, st, 3)?;
-    let mut marker = st
-        .get_index(scope, 4)
-        .unwrap_or_else(|| v8::null(scope).into());
-    if let Some(old_nodes) = idx_arr(scope, st, 1) {
-        let olen = old_nodes.length();
-        if olen > 0 && (mode == "replace" || mode == "append") && marker.is_null_or_undefined()
-            && let Some(last) = idx_obj(scope, old_nodes, olen - 1)
-                && let Some(ns) = get_prop(scope, last, "nextSibling")
-                    && !ns.is_null_or_undefined() {
-                        marker = ns;
-                        st.set_index(scope, 4, marker);
-                    }
-        for i in 0..olen {
-            if let Some(n) = idx_obj(scope, old_nodes, i) {
-                let _ = call_method(scope, n, "remove", &[]);
-            }
+        let in_template = (!is_positional && is_html_elem(scope, this, "template"))
+            || (is_positional && template_host_of(scope, ctx_target).is_some());
+        let active_doc =
+            owner_doc_of(scope, global, ctx_el).is_some_and(|d| doc_is_active_for_scripts(scope, global, d));
+        if !in_template && active_doc {
+            run_inserted_scripts_async(scope, global, &list);
         }
-    }
-    let safe = idx_bool(scope, st, 5);
-    let cfg = idx_obj(scope, st, 6);
-    let ctx_tag = prop_str_lossy(scope, parent, "localName").unwrap_or_default();
-    let mut nodes = parse_html_nodes_in_ctx(scope, global, &ctx_tag, &new_buf, safe, cfg);
-    // Coalesce leading Text node with immediately preceding sibling Text node.
-    if let Some(&first) = nodes.first()
-        && prop_i32(scope, first, "nodeType") == Some(3) {
-            let prev_sib = if marker.is_null_or_undefined() {
-                prop_obj(scope, parent, "lastChild")
-            } else {
-                as_obj(marker).and_then(|m| prop_obj(scope, m, "previousSibling"))
-            };
-            if let Some(ps) = prev_sib.filter(|p| prop_i32(scope, *p, "nodeType") == Some(3)) {
-                let mut combined = prop_str_lossy(scope, ps, "data").unwrap_or_default();
-                combined.push_str(&prop_str_lossy(scope, first, "data").unwrap_or_default());
-                let cv = v8_str(scope, &combined);
-                set_prop(scope, ps, "data", cv.into());
-                nodes.remove(0);
-            }
-        }
-    let new_arr = v8::Array::new(scope, nodes.len() as i32);
-    for (i, &n) in nodes.iter().enumerate() {
-        new_arr.set_index(scope, i as u32, n.into());
-    }
-    st.set_index(scope, 1, new_arr.into());
-    for &n in &nodes {
-        let _ = call_method(scope, parent, "insertBefore", &[n.into(), marker]);
-    }
-    if idx_bool(scope, st, 7) {
-        run_inserted_scripts_async(scope, global, &nodes);
     }
 });
 
@@ -652,67 +329,91 @@ webidl_cb!(fn cb_html_stream_open(scope, args, mut rv) {
     }
     let global = scope.get_current_context().global(scope);
     let iface = iface_of(scope, global, anchor);
-    let opt = if args.length() > 0 {
+    let is_positional = matches!(mode, "before" | "after" | "replaceWith");
+    let sink_name = if is_positional || iface == "CharacterData" {
+        format!("Node {name}")
+    } else {
+        format!("{iface} {name}")
+    };
+    let raw_opt = if args.length() > 0 {
         args.get(0)
     } else {
         v8::undefined(scope).into()
     };
+    // 1. Trusted Types createParserOptions runs BEFORE hierarchy checks, NotSupportedError, and DOM mutation.
     let eff_opt = if !safe {
-        let Some(eo) =
-            crate::webidl::window::tail_chrome157::resolve_stream_parser_options(scope, global, opt)
-        else {
+        let Some(r) = resolve_unsafe_html_options(scope, global, raw_opt, &sink_name, true) else {
             return;
         };
-        eo
+        r.eff_opt
     } else {
-        opt
+        raw_opt
+    };
+
+    // 2. Hierarchy validation (BEFORE sanitizer validation and DOM mutation).
+    let ctx_target = if is_positional {
+        let Some(p) = prop_obj(scope, anchor, "parentNode") else {
+            crate::webidl::dom::domcore_node::throw_dom_in_node_realm(
+                scope,
+                anchor,
+                "Streaming positional HTML method requires a parent node.",
+                "HierarchyRequestError",
+            );
+            return;
+        };
+        if !is_valid_positional_parent(scope, global, p) {
+            crate::webidl::dom::domcore_node::throw_dom_in_node_realm(
+                scope,
+                anchor,
+                "Streaming positional HTML method cannot modify children of this parent node.",
+                "HierarchyRequestError",
+            );
+            return;
+        }
+        p
+    } else {
+        if matches!(mode, "append" | "prepend") && is_html_elem(scope, anchor, "html") {
+            crate::webidl::dom::domcore_node::throw_dom_in_node_realm(
+                scope,
+                anchor,
+                "HTML insertion method cannot modify children of <html> directly.",
+                "HierarchyRequestError",
+            );
+            return;
+        }
+        anchor
+    };
+
+    // 3. Streaming into an HTML or SVG <script> throws NotSupportedError (BEFORE sanitizer validation).
+    if is_html_or_svg_script(scope, ctx_target) {
+        crate::webidl::dom::domcore_node::throw_dom_in_node_realm(
+            scope,
+            anchor,
+            "Streaming HTML into a <script> element is not supported.",
+            "NotSupportedError",
+        );
+        return;
+    }
+
+    // 4. Validate and snapshot sanitizer config BEFORE mutating DOM.
+    let Ok(cfg) = read_san_cfg(scope, global, eff_opt, safe, name, iface) else {
+        return;
     };
     let run_scripts = !safe
         && as_obj(eff_opt)
             .and_then(|o| get_prop(scope, o, "runScripts"))
             .is_some_and(|v| v.boolean_value(scope));
-    let cfg = if safe
-        || as_obj(eff_opt)
-            .and_then(|o| get_prop(scope, o, "sanitizer"))
-            .is_some_and(|v| !v.is_null_or_undefined())
-    {
-        let Some(c) = read_cfg(scope, global, eff_opt, name, iface) else {
-            return;
-        };
-        Some(c)
-    } else {
-        None
-    };
-    if !safe {
-        let is_child_node = matches!(mode, "before" | "after" | "replaceWith");
-        let sink_name = if is_child_node || iface == "CharacterData" {
-            format!("Node {name}")
-        } else {
-            format!("{iface} {name}")
-        };
-        let empty_v = v8_str(scope, "");
-        if crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
-            scope,
-            global,
-            0,
-            empty_v.into(),
-            &sink_name,
-        )
-        .is_none()
-        {
-            return;
-        }
-    }
-    if !check_html_hierarchy_precondition(scope, anchor, mode) {
-        return;
-    }
-    let st = v8::Array::new(scope, 8);
+
+    // 5. Build stream state and perform initial DOM mutation (replace/replaceWith).
+    let st = v8::Array::new(scope, 12);
     let empty_s = v8_str(scope, "");
     let empty_a = v8::Array::new(scope, 0);
     let mode_s = v8_str(scope, mode);
     let nv: Local<v8::Value> = v8::null(scope).into();
     let sb = v8::Boolean::new(scope, safe);
     let rsb = v8::Boolean::new(scope, run_scripts);
+    let ctx_el = context_elem_for_target(scope, global, ctx_target);
+    let init_doc = owner_doc_of(scope, global, ctx_el);
     st.set_index(scope, 0, empty_s.into());
     st.set_index(scope, 1, empty_a.into());
     st.set_index(scope, 2, mode_s.into());
@@ -721,10 +422,12 @@ webidl_cb!(fn cb_html_stream_open(scope, args, mut rv) {
     st.set_index(scope, 5, sb.into());
     st.set_index(scope, 6, cfg.map(Into::into).unwrap_or(nv));
     st.set_index(scope, 7, rsb.into());
+    st.set_index(scope, 8, ctx_el.into());
+    st.set_index(scope, 9, init_doc.map(Into::into).unwrap_or(nv));
+    st.set_index(scope, 10, nv);
+    st.set_index(scope, 11, nv);
 
-    let target = if matches!(mode, "replace" | "append" | "prepend")
-        && prop_str_lossy(scope, anchor, "localName").as_deref() == Some("template")
-    {
+    let target = if !is_positional && is_html_elem(scope, anchor, "template") {
         prop_obj(scope, anchor, "content").unwrap_or(anchor)
     } else {
         anchor
@@ -743,27 +446,32 @@ webidl_cb!(fn cb_html_stream_open(scope, args, mut rv) {
             st.set_index(scope, 4, fc);
         }
         _ => {
-            if let Some(p) =
-                get_prop(scope, anchor, "parentNode").filter(|v| v.boolean_value(scope))
-            {
-                st.set_index(scope, 3, p);
-                let marker = if mode == "before" {
-                    anchor.into()
-                } else {
-                    get_prop(scope, anchor, "nextSibling").unwrap_or(nv)
-                };
-                st.set_index(scope, 4, marker);
-                if mode == "replaceWith" {
-                    let _ = call_method(scope, anchor, "remove", &[]);
-                }
+            st.set_index(scope, 3, ctx_target.into());
+            let marker = if mode == "before" {
+                anchor.into()
+            } else {
+                get_prop(scope, anchor, "nextSibling").unwrap_or(nv)
+            };
+            st.set_index(scope, 4, marker);
+            if mode == "replaceWith" {
+                let _ = call_method(scope, anchor, "remove", &[]);
             }
         }
     }
     let sink = v8::Object::new(scope);
-    let wf = mk_fn(scope, cb_html_stream_write, "write", 1, st.into());
+    let wf = mk_fn(scope, cb_html_stream_write_ex, "write", 1, st.into());
+    // Construct `WritableStream` with only `write` on `sink` so `streams_wt`'s
+    // native synchronous write fast path stays active, then attach `close` and
+    // `abort` onto `sink` (which `streams_wt` looks up via `prop_fn(sink, ...)`
+    // when no cached handler was recorded at construction) for <style> finalization.
     set_prop(scope, sink, "write", wf.into());
-    if let Some(ws_ctor) = prop_fn(scope, global, "WritableStream") {
-        rv_opt(&mut rv, ws_ctor.new_instance(scope, &[sink.into()]));
+    if let Some(ws_ctor) = prop_fn(scope, global, "WritableStream")
+        && let Some(ws_obj) = ws_ctor.new_instance(scope, &[sink.into()])
+    {
+        let cf = mk_fn(scope, cb_html_stream_close_or_abort, "close", 0, st.into());
+        set_prop(scope, sink, "close", cf.into());
+        set_prop(scope, sink, "abort", cf.into());
+        rv.set(ws_obj.into());
     }
 });
 
@@ -784,7 +492,7 @@ webidl_cb!(fn cb_doc_parse_html(scope, args, mut rv) -> Option<()> {
     } else {
         v8::undefined(scope).into()
     };
-    let cfg = read_cfg(scope, global, opt, "parseHTML", "Document")?;
+    let cfg = read_san_cfg(scope, global, opt, true, "parseHTML", "Document").ok()??;
     let html_s = args.get(0).to_string(scope)?;
     let dp_ctor = prop_fn(scope, global, "DOMParser")?;
     let dp = dp_ctor.new_instance(scope, &[])?;
@@ -793,7 +501,7 @@ webidl_cb!(fn cb_doc_parse_html(scope, args, mut rv) -> Option<()> {
     if let Some(dt) = prop_obj(scope, doc, "doctype") {
         let _ = call_method(scope, dt, "remove", &[]);
     }
-    sanitize_children(scope, doc, cfg, true);
+    sanitize_children_norm(scope, doc, cfg, true);
     rv.set(doc.into());
 });
 
@@ -1125,9 +833,10 @@ fn def_method_if_missing(
     len: i32,
     cb: RawCb,
     data: i32,
+    force_override: bool,
 ) {
     let ks = v8_str(scope, name);
-    if proto.has_own_property(scope, ks.into()).unwrap_or(false) {
+    if !force_override && proto.has_own_property(scope, ks.into()).unwrap_or(false) {
         return;
     }
     let dv: Local<v8::Value> = v8::Integer::new(scope, data).into();
@@ -1169,6 +878,7 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
     let sr_p = proto_of(scope, global, "ShadowRoot");
 
     for (idx, &(name, _, _)) in SYNC_ENTRIES.iter().enumerate() {
+        let force = name == "setHTMLUnsafe";
         if let Some(p) = el_p {
             def_method_if_missing(
                 scope,
@@ -1179,6 +889,7 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 1,
                 cb_html_sync_insert,
                 idx as i32,
+                force,
             );
         }
         if let Some(p) = cd_p
@@ -1194,7 +905,8 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 name,
                 1,
                 cb_html_sync_insert,
-                idx as i32,
+                (1 << 8) | (idx as i32),
+                false,
             );
         }
         if let Some(p) = sr_p
@@ -1210,7 +922,8 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 name,
                 1,
                 cb_html_sync_insert,
-                idx as i32,
+                (2 << 8) | (idx as i32),
+                force,
             );
         }
     }
@@ -1227,6 +940,7 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                     0,
                     cb_html_stream_open,
                     idx as i32,
+                    false,
                 );
             }
             if let Some(p) = cd_p
@@ -1241,6 +955,7 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                     0,
                     cb_html_stream_open,
                     idx as i32,
+                    false,
                 );
             }
             if let Some(p) = sr_p
@@ -1258,6 +973,7 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                     0,
                     cb_html_stream_open,
                     idx as i32,
+                    false,
                 );
             }
         }

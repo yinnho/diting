@@ -569,8 +569,14 @@ fn init_blob_instance(
         };
         s.to_rust_string_lossy(scope)
     };
+    let exact_mime =
+        crate::webidl::core::v8_util::priv_get_bool(scope, opts_obj, b"diting#blobExactMime");
     let clean_type = if t_str.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
-        t_str.to_ascii_lowercase()
+        if exact_mime {
+            t_str
+        } else {
+            t_str.to_ascii_lowercase()
+        }
     } else {
         String::new()
     };

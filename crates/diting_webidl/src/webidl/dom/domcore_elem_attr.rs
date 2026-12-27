@@ -497,6 +497,7 @@ fn set_element_attr_impl(
                     crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", n_s, rid);
                 }
             }
+            super::named_access::on_elem_attr_mutated(scope, this, n_s);
             if !w.has_reactions() && !w.sh {
                 return;
             }
@@ -587,6 +588,9 @@ fn set_element_attr_impl(
                 crate::dom_direct::with_dom_tree_ref(scope, |h| h.has_attribute(nid, n_s))
             })
             .unwrap_or(false);
+    let sc_prev_opt = crate::webidl::html::html_selectedcontent::snapshot_select_opt_before_attr(
+        scope, global, this, n_s,
+    );
     let Some(w) = nid_opt.and_then(|nid| {
         let mut val_buf = [MaybeUninit::<u8>::uninit(); 256];
         let dom_val_str = dom_val_s.to_rust_cow_lossy(scope, &mut val_buf);
@@ -608,6 +612,7 @@ fn set_element_attr_impl(
     if w.has_reactions() {
         handle_dom_attr_write(scope, global, this, &w, true);
     }
+    super::named_access::on_elem_attr_mutated(scope, this, n_s);
     let (is_sh, is_conn) = (w.sh, w.conn);
     if n_s == "open" || n_s == "name" {
         super::dom_shims_events::on_details_attr_changed(
@@ -821,6 +826,14 @@ fn set_element_attr_impl(
     if n_s == "selected" {
         crate::webidl::html::html_controls_sel::sync_option_selected_attr(
             scope, global, this, true,
+        );
+    } else if n_s == "size" || n_s == "disabled" {
+        crate::webidl::html::html_selectedcontent::on_select_related_attr_mutated(
+            scope,
+            global,
+            this,
+            n_s,
+            sc_prev_opt,
         );
     }
     if matches!(n_s, "type" | "name" | "form") {
@@ -1186,6 +1199,9 @@ pub(crate) fn remove_element_attr_native(
     } else {
         None
     };
+    let sc_prev_opt = crate::webidl::html::html_selectedcontent::snapshot_select_opt_before_attr(
+        scope, global, this, n_s,
+    );
     let Some(w) = nid_opt.and_then(|nid| {
         crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             c.remove_attribute(dom, h, nid, n_s, false, "")
@@ -1204,6 +1220,7 @@ pub(crate) fn remove_element_attr_native(
     if w.has_reactions() {
         handle_dom_attr_write(scope, global, this, &w, true);
     }
+    super::named_access::on_elem_attr_mutated(scope, this, n_s);
     let is_conn = w.conn;
     if n_s == "open" {
         crate::webidl::html::html_dialog::on_dialog_open_attr_removed(scope, global, this);
@@ -1235,6 +1252,14 @@ pub(crate) fn remove_element_attr_native(
         );
     } else if n_s == "multiple" {
         crate::webidl::html::html_controls_sel::sync_select_multiple_removed(scope, global, this);
+    } else if n_s == "size" || n_s == "disabled" {
+        crate::webidl::html::html_selectedcontent::on_select_related_attr_mutated(
+            scope,
+            global,
+            this,
+            n_s,
+            sc_prev_opt,
+        );
     } else if let Some(old_t) = old_input_type
         && let Some(new_t) = normalized_input_type(scope, this)
     {

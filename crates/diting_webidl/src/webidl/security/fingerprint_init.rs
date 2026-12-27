@@ -1161,6 +1161,10 @@ pub fn run_diting_init(
 
     // V8 installs `WebAssembly` post-deserialization via `InstallConditionalFeatures`.
     let _ = call_global(scope, global, "_installWasmStreamingFallback", &[]);
+    // Eagerly hook `_OPS.op_fetch_url` + `_runSrcdocScripts` so parser-inserted
+    // iframes on pages without parent CSP still enforce response CSP (e.g. `sandbox`)
+    // and subresource fetches capture their Resource Timing `initiatorUrl`.
+    super::csp_report::ensure_ops_fetch_hooked(scope, global);
 
     if !already_baked {
         ensure_hidden_runtime_obj_store(scope, global);

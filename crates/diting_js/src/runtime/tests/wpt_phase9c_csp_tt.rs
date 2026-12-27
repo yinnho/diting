@@ -905,7 +905,7 @@ fn phase10c_tt_sinks_attr_value_doc_write_meta_csp_and_window_brand() {
                 try { document.documentElement.outerHTML = p.createHTML('<p>x</p>'); }
                 catch (e) { outerErr = e.name || ''; }
 
-                // 6. HTMLElement.prototype.innerText drops trust without throwing + script.setHTML empty
+                // 6. HTMLElement.prototype.innerText drops trust without throwing + script.setHTML no-op (WHATWG HTML PR #12753)
                 const sc = document.createElement('script');
                 let innerTextDirectThrew = false;
                 try {
@@ -947,7 +947,7 @@ fn phase10c_tt_sinks_attr_value_doc_write_meta_csp_and_window_brand() {
     assert_eq!(out["w2"], "defghi");
     assert_eq!(out["outerErr"], "NoModificationAllowedError");
     assert_eq!(out["innerTextDirectThrew"], false);
-    assert_eq!(out["setHtmlText"], "");
+    assert_eq!(out["setHtmlText"], "1+1");
     assert_eq!(out["imgBlocked"], true);
 }
 
@@ -1434,5 +1434,570 @@ async fn csp_blocked_img_onerror_fallback_terminates_without_fork_bomb() {
     assert_eq!(
         res["dataLoaded"], true,
         "allowed data: URI fallback set inside onerror must still load: {res}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn battlefront3c_fetch_empty_formdata_and_blob_mime_serialization() {
+    let mut rt = setup_runtime("<!DOCTYPE html><html><body></body></html>");
+    rt.set_url("https://example.test/fetch-test.html");
+    rt.evaluate(
+        r#"(async () => {
+            try {
+                const resFd = new Response(new FormData());
+                const resText = await resFd.text();
+                const reqFd = new Request("https://example.test/post", {
+                    method: "POST",
+                    body: new FormData(),
+                });
+                const reqText = await reqFd.text();
+
+                const resFd2 = new Response(new FormData());
+                const parsedEmptyFd = await resFd2.formData();
+                let emptyFdEntries = 0;
+                for (const _ of parsedEmptyFd) emptyFdEntries++;
+
+                let undefFdRejected = false;
+                try {
+                    await new Response(undefined, {
+                        headers: [["Content-Type", 'multipart/form-data; boundary="boundary"']],
+                    }).formData();
+                } catch (e) {
+                    undefFdRejected = e instanceof TypeError;
+                }
+
+                const uspBlob = await new Response(new URLSearchParams({ a: "1" })).blob();
+                const fd = new FormData();
+                fd.append("k", "v");
+                const fdRes = new Response(fd);
+                const fdCt = fdRes.headers.get("content-type");
+                const fdBlob = await fdRes.blob();
+                const mixedBlob = await new Response("hi", {
+                    headers: { "Content-Type": "Text/PLAIN ; Charset=UTF-8" },
+                }).blob();
+                const directBlob = new Blob(["hi"], { type: "Text/PLAIN; charset=UTF-8" });
+
+                window.__out = {
+                    resTextLen: resText.length,
+                    resBodyUsed: resFd.bodyUsed,
+                    reqTextLen: reqText.length,
+                    reqBodyUsed: reqFd.bodyUsed,
+                    emptyFdEntries,
+                    undefFdRejected,
+                    uspBlobType: uspBlob.type,
+                    fdCt,
+                    fdBlobType: fdBlob.type,
+                    mixedBlobType: mixedBlob.type,
+                    directBlobType: directBlob.type,
+                };
+            } catch (e) {
+                window.__out = { err: String(e) };
+            }
+        })()"#,
+    )
+    .unwrap();
+    rt.run_event_loop_until_idle(2000).await;
+    let out = rt.evaluate("window.__out").unwrap();
+    assert_eq!(
+        out["resTextLen"], 0,
+        "empty FormData Response.text(): {out}"
+    );
+    assert_eq!(out["resBodyUsed"], true, "Response.bodyUsed: {out}");
+    assert_eq!(out["reqTextLen"], 0, "empty FormData Request.text(): {out}");
+    assert_eq!(out["reqBodyUsed"], true, "Request.bodyUsed: {out}");
+    assert_eq!(out["emptyFdEntries"], 0, "empty FormData round-trip: {out}");
+    assert_eq!(
+        out["undefFdRejected"], true,
+        "undefined body with multipart header must reject with TypeError: {out}"
+    );
+    assert_eq!(
+        out["uspBlobType"], "application/x-www-form-urlencoded;charset=UTF-8",
+        "URLSearchParams Blob MIME must preserve uppercase UTF-8 and omit post-semicolon space: {out}"
+    );
+    let fd_ct = out["fdCt"].as_str().unwrap_or("");
+    let fd_blob_type = out["fdBlobType"].as_str().unwrap_or("");
+    assert!(
+        fd_blob_type.starts_with("multipart/form-data;boundary="),
+        "FormData Blob MIME must serialize without space after semicolon: {out}"
+    );
+    let boundary = fd_ct.split("boundary=").nth(1).unwrap_or("");
+    assert!(
+        !boundary.is_empty() && fd_blob_type.ends_with(boundary),
+        "FormData Blob MIME must preserve boundary case ({fd_ct} vs {fd_blob_type})"
+    );
+    assert_eq!(
+        out["mixedBlobType"], "text/plain;charset=UTF-8",
+        "Response.blob() MIME serialization: {out}"
+    );
+    assert_eq!(
+        out["directBlobType"], "text/plain; charset=utf-8",
+        "JS new Blob() must keep ASCII-lowercased type: {out}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn battlefront3c_csp_eval_hashes_and_override_unsafe_eval() {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let short_src = "1 + 1";
+    let long_src = "/* long eval payload exceeding forty characters */ 20 + 22";
+    let short_hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(short_src));
+    let long_hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(long_src));
+    let blocked_src = "2 + 2";
+    let blocked_hash =
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(blocked_src));
+
+    // Policy includes BOTH `'unsafe-eval'` and `'eval-sha256-*'`: per CSP3
+    // eval-hashes proposal, presence of any valid `'eval-sha*'` overrides
+    // `'unsafe-eval'`, allowing only hashed payloads.
+    let policy = format!(
+        "script-src 'unsafe-eval' 'unsafe-inline' 'eval-sha256-{short_hash}' 'eval-sha256-{long_hash}' 'report-sample'"
+    );
+    let mut rt = setup_csp_runtime(
+        "<!DOCTYPE html><html><body></body></html>",
+        "https://example.test/eval-hash.html",
+        &[&policy],
+        &[],
+        "",
+        "",
+    );
+    rt.evaluate(&format!(
+        r#"(() => {{
+            window.__spvs = [];
+            document.addEventListener("securitypolicyviolation", (e) => {{
+                window.__spvs.push({{
+                    violated: e.violatedDirective,
+                    effective: e.effectiveDirective,
+                    blockedURI: e.blockedURI,
+                    evalHash: e.evalHash,
+                    sample: e.sample,
+                }});
+            }});
+            window.__shortVal = eval({short_src:?});
+            window.__longVal = eval({long_src:?});
+            let blockedThrew = false;
+            try {{
+                eval({blocked_src:?});
+            }} catch (e) {{
+                blockedThrew = e instanceof EvalError;
+            }}
+            window.__blockedThrew = blockedThrew;
+        }})()"#
+    ))
+    .unwrap();
+    rt.run_event_loop_until_idle(1000).await;
+    let out = rt
+        .evaluate("({ shortVal: window.__shortVal, longVal: window.__longVal, blockedThrew: window.__blockedThrew, spvs: window.__spvs })")
+        .unwrap();
+    assert_eq!(out["shortVal"], 2, "hashed short eval must run: {out}");
+    assert_eq!(out["longVal"], 42, "hashed long eval must run: {out}");
+    assert_eq!(
+        out["blockedThrew"], true,
+        "unhashed eval must throw EvalError even when 'unsafe-eval' is present: {out}"
+    );
+    let spvs = out["spvs"].as_array().unwrap();
+    assert_eq!(spvs.len(), 1, "expected 1 SPV for blocked eval: {out}");
+    assert_eq!(spvs[0]["blockedURI"], "eval");
+    assert_eq!(spvs[0]["effective"], "script-src");
+    assert_eq!(spvs[0]["evalHash"], format!("eval-sha256-{blocked_hash}"));
+    assert_eq!(spvs[0]["sample"], blocked_src);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn battlefront3c_csp_strict_dynamic_url_sandbox_img_dedup_and_redirect_hash() {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let _guard = AllowPrivateNetGuard::acquire();
+
+    // Second port provides a genuine cross-origin target for redirect CSP testing.
+    let (xo_port, _) = spawn_test_server(|path| {
+        if path.starts_with("/xo.js") {
+            (
+                200,
+                vec![("Content-Type", "application/javascript".to_string())],
+                "window.__xoRan = true;".to_string(),
+            )
+        } else {
+            (404, vec![], "not found".to_string())
+        }
+    });
+
+    let (port, _) = spawn_test_server(move |path| {
+        if path.starts_with("/ok.js") {
+            (
+                200,
+                vec![("Content-Type", "application/javascript".to_string())],
+                "window.__parserRan = (window.__parserRan || 0) + 1;".to_string(),
+            )
+        } else if path.starts_with("/dyn.js") {
+            (
+                200,
+                vec![("Content-Type", "application/javascript".to_string())],
+                "window.__dynRan = true;".to_string(),
+            )
+        } else if path.starts_with("/sdu-frame.html") {
+            (
+                200,
+                vec![
+                    ("Content-Type", "text/html".to_string()),
+                    (
+                        "Content-Security-Policy",
+                        "script-src 'strict-dynamic-url' 'self' 'unsafe-inline'".to_string(),
+                    ),
+                ],
+                r#"<!DOCTYPE html><html><body>
+                    <script src="/ok.js"></script>
+                    <script>window.__inlineRan = true;</script>
+                </body></html>"#
+                    .to_string(),
+            )
+        } else if path.starts_with("/sandbox-frame.html") {
+            (
+                200,
+                vec![
+                    ("Content-Type", "text/html".to_string()),
+                    ("Content-Security-Policy", "sandbox".to_string()),
+                ],
+                "<!DOCTYPE html><html><body><script>window.__sbRan = true;</script></body></html>"
+                    .to_string(),
+            )
+        } else if path.starts_with("/redir-frame.html") {
+            (
+                200,
+                vec![
+                    ("Content-Type", "text/html".to_string()),
+                    (
+                        "Content-Security-Policy",
+                        "script-src 'self' 'nonce-rtest'".to_string(),
+                    ),
+                ],
+                r#"<!DOCTYPE html><html><body>
+                    <script nonce="rtest">
+                        window.__redirSpvs = [];
+                        window.addEventListener("securitypolicyviolation", (e) => {
+                            window.__redirSpvs.push({
+                                dir: e.effectiveDirective,
+                                urlHash: e.urlHash,
+                                blockedURI: e.blockedURI,
+                            });
+                        });
+                    </script>
+                    <script src="/redir-to-xo.js"></script>
+                </body></html>"#
+                    .to_string(),
+            )
+        } else if path.starts_with("/redir-to-xo.js") {
+            (
+                302,
+                vec![("Location", format!("http://127.0.0.1:{xo_port}/xo.js"))],
+                String::new(),
+            )
+        } else {
+            (
+                200,
+                vec![("Content-Type", "text/html".to_string())],
+                "<!DOCTYPE html><html><body>ok</body></html>".to_string(),
+            )
+        }
+    });
+
+    // 1. Parser-inserted <iframe src="/sandbox-frame.html"> on a parent page with NO CSP!
+    let mut rt_sb = setup_runtime(&format!(
+        r#"<!DOCTYPE html><html><body>
+            <iframe id="sb" src="http://127.0.0.1:{port}/sandbox-frame.html"></iframe>
+            <iframe id="sdu" src="http://127.0.0.1:{port}/sdu-frame.html"></iframe>
+            <iframe id="redir" src="http://127.0.0.1:{port}/redir-frame.html"></iframe>
+        </body></html>"#
+    ));
+    rt_sb.set_url(&format!("http://127.0.0.1:{port}/parent.html"));
+    rt_sb.load_iframe_srcs(false);
+    rt_sb.run_event_loop_until_idle(3000).await;
+
+    let res = rt_sb
+        .evaluate(
+            r#"(() => {
+                const sbW = document.getElementById("sb").contentWindow;
+                const sduW = document.getElementById("sdu").contentWindow;
+                const redirW = document.getElementById("redir").contentWindow;
+                return {
+                    sbScriptRan: !!(sbW && sbW.__sbRan),
+                    sduParserRan: sduW && sduW.__parserRan || 0,
+                    sduInlineRan: !!(sduW && sduW.__inlineRan),
+                    redirXoRan: !!(redirW && redirW.__xoRan),
+                    redirSpvs: (redirW && redirW.__redirSpvs) || [],
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        res["sbScriptRan"], false,
+        "CSP: sandbox header on parser iframe must block script execution even when parent has no CSP: {res}"
+    );
+    assert_eq!(
+        res["sduParserRan"], 1,
+        "'strict-dynamic-url' must NOT ignore 'self' for parser-inserted external scripts: {res}"
+    );
+    assert_eq!(
+        res["sduInlineRan"], false,
+        "'strict-dynamic-url' must still ignore 'unsafe-inline' for inline scripts: {res}"
+    );
+    assert_eq!(
+        res["redirXoRan"], false,
+        "redirected cross-origin script in iframe must be blocked by script-src 'self': {res}"
+    );
+    let expected_url_hash = format!(
+        "url-sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest("/redir-to-xo.js"))
+    );
+    let redir_spvs = res["redirSpvs"].as_array().unwrap();
+    assert_eq!(redir_spvs.len(), 1, "expected 1 iframe redirect SPV: {res}");
+    assert_eq!(
+        redir_spvs[0]["urlHash"], expected_url_hash,
+        "redirect SPV must carry urlHash of raw src attribute: {res}"
+    );
+
+    // 2. Single `img.onerror` dispatch when `img.src` is blocked by combined CSP and then appended.
+    let mut rt_img = setup_csp_runtime(
+        r#"<!DOCTYPE html><html><head>
+            <meta http-equiv="Content-Security-Policy" content="img-src 'none'">
+        </head><body></body></html>"#,
+        &format!("http://127.0.0.1:{port}/combine.html"),
+        &[
+            "script-src 'self' 'unsafe-inline'; style-src 'self'",
+            "img-src 'none'",
+        ],
+        &[],
+        "",
+        "",
+    );
+    rt_img
+        .evaluate(&format!(
+            r#"(() => {{
+                window.__imgErrCount = 0;
+                const img = document.createElement("img");
+                img.src = "http://127.0.0.1:{port}/fail.png";
+                img.onerror = () => {{ window.__imgErrCount++; }};
+                document.body.appendChild(img);
+            }})()"#
+        ))
+        .unwrap();
+    rt_img.boot_parser_subresources(false);
+    rt_img.run_event_loop_until_idle(2000).await;
+    assert_eq!(
+        rt_img.evaluate("window.__imgErrCount").unwrap().as_f64(),
+        Some(1.0),
+        "blocked JS-created img must fire onerror exactly once (no parser-boot duplicate)"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn battlefront3c_resource_timing_initiator_url_css_script_posttask_worker() {
+    use base64::Engine as _;
+
+    let _guard = AllowPrivateNetGuard::acquire();
+    let png_1x1 = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        .unwrap();
+    let png_body = String::from_utf8_lossy(&png_1x1).into_owned();
+
+    let (port, _) = spawn_test_server(move |path| {
+        if path.starts_with("/nested.css") {
+            (
+                200,
+                vec![("Content-Type", "text/css".to_string())],
+                r#"@import "imported.css";
+ol { list-style-image: url('bullet.png'); }"#
+                    .to_string(),
+            )
+        } else if path.starts_with("/imported.css") || path.starts_with("/empty.css") {
+            (
+                200,
+                vec![("Content-Type", "text/css".to_string())],
+                "body{}".to_string(),
+            )
+        } else if path.starts_with("/bullet.png")
+            || path.starts_with("/ext.png")
+            || path.starts_with("/pt.png")
+        {
+            (
+                200,
+                vec![("Content-Type", "image/png".to_string())],
+                png_body.clone(),
+            )
+        } else if path.starts_with("/ext.js") {
+            (
+                200,
+                vec![("Content-Type", "application/javascript".to_string())],
+                r#"
+                const link = document.createElement("link");
+                link.rel = "stylesheet";
+                link.href = "/empty.css?from=ext";
+                document.head.appendChild(link);
+
+                const img = document.createElement("img");
+                img.src = "/ext.png?from=ext";
+                document.body.appendChild(img);
+
+                const sc = document.createElement("script");
+                sc.src = "/leaf.js?from=ext";
+                document.body.appendChild(sc);
+
+                const ifr = document.createElement("iframe");
+                ifr.src = "/green.html?from=ext";
+                document.body.appendChild(ifr);
+                "#
+                .to_string(),
+            )
+        } else if path.starts_with("/posttask.js") {
+            (
+                200,
+                vec![("Content-Type", "application/javascript".to_string())],
+                r#"
+                function loadInTask() {
+                    const img = document.createElement("img");
+                    img.src = "/pt.png?from=posttask";
+                    document.body.appendChild(img);
+                    const sc = document.createElement("script");
+                    sc.src = "/leaf.js?from=posttask";
+                    document.body.appendChild(sc);
+                }
+                scheduler.postTask(loadInTask);
+                "#
+                .to_string(),
+            )
+        } else if path.starts_with("/worker-start.js") {
+            (
+                200,
+                vec![("Content-Type", "application/javascript".to_string())],
+                r#"
+                new Worker("/w.js?label=from-js");
+                window.startWorkerFromTimer = function() {
+                    new Worker("/w.js?label=from-timer");
+                };
+                "#
+                .to_string(),
+            )
+        } else if path.starts_with("/leaf.js") || path.starts_with("/w.js") {
+            (
+                200,
+                vec![("Content-Type", "application/javascript".to_string())],
+                "self.__ok = 1;".to_string(),
+            )
+        } else {
+            (
+                200,
+                vec![("Content-Type", "text/html".to_string())],
+                "<!DOCTYPE html><html><body>green</body></html>".to_string(),
+            )
+        }
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let doc_url = format!("{base}/page.html");
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><head></head><body>
+            <ol><li>X</li></ol>
+        </body></html>"#,
+    );
+    rt.set_url(&doc_url);
+    rt.evaluate(&format!(
+        r#"(() => {{
+            const dynCss = document.createElement("link");
+            dynCss.rel = "stylesheet";
+            dynCss.href = "{base}/nested.css";
+            document.head.appendChild(dynCss);
+
+            for (const u of ["{base}/ext.js", "{base}/posttask.js", "{base}/worker-start.js"]) {{
+                const s = document.createElement("script");
+                s.src = u;
+                document.body.appendChild(s);
+            }}
+        }})()"#
+    ))
+    .unwrap();
+    rt.run_event_loop_until_idle(3000).await;
+    // Schedule external function via document-initiated setTimeout.
+    rt.evaluate(
+        "if (typeof startWorkerFromTimer === 'function') setTimeout(startWorkerFromTimer, 0);",
+    )
+    .unwrap();
+    rt.run_event_loop_until_idle(3000).await;
+
+    let map = rt
+        .evaluate(
+            r#"(() => {
+                const out = {};
+                for (const e of performance.getEntriesByType("resource")) {
+                    out[e.name] = e.initiatorUrl;
+                }
+                return out;
+            })()"#,
+        )
+        .unwrap();
+
+    let ext_js = format!("{base}/ext.js");
+    let pt_js = format!("{base}/posttask.js");
+    let ws_js = format!("{base}/worker-start.js");
+    let nested_css = format!("{base}/nested.css");
+
+    assert_eq!(
+        map[format!("{base}/empty.css?from=ext")],
+        ext_js,
+        "link from ext.js: {map}"
+    );
+    assert_eq!(
+        map[format!("{base}/ext.png?from=ext")],
+        ext_js,
+        "img from ext.js: {map}"
+    );
+    assert_eq!(
+        map[format!("{base}/leaf.js?from=ext")],
+        ext_js,
+        "script from ext.js: {map}"
+    );
+    assert_eq!(
+        map[format!("{base}/green.html?from=ext")],
+        ext_js,
+        "iframe from ext.js: {map}"
+    );
+
+    assert_eq!(
+        map[format!("{base}/pt.png?from=posttask")],
+        pt_js,
+        "img from postTask: {map}"
+    );
+    assert_eq!(
+        map[format!("{base}/leaf.js?from=posttask")],
+        pt_js,
+        "script from postTask: {map}"
+    );
+
+    assert_eq!(
+        map[format!("{base}/w.js?label=from-js")],
+        ws_js,
+        "Worker from external script: {map}"
+    );
+    assert_eq!(
+        map[format!("{base}/w.js?label=from-timer")],
+        doc_url,
+        "Worker from document setTimeout(externalFn): {map}"
+    );
+
+    assert_eq!(
+        map[format!("{base}/nested.css")],
+        doc_url,
+        "dynamic stylesheet itself from doc: {map}"
+    );
+    assert_eq!(
+        map[format!("{base}/imported.css")],
+        nested_css,
+        "@import from dynamic stylesheet: {map}"
+    );
+    assert_eq!(
+        map[format!("{base}/bullet.png")],
+        nested_css,
+        "list-style-image from dynamic stylesheet: {map}"
     );
 }

@@ -17,6 +17,8 @@ use v8::{Local, Name};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_on_get, cb_on_set, cb_const_get, cb_ht_get, cb_ht_set, cb_ht_call,
+    super::html_aria_reflect::cb_aria_elem_get,
+    super::html_aria_reflect::cb_aria_elem_set,
 );
 
 // ---- Shared prototype helpers (reused by domsmall_api, htmlmedia_api, htmlreflect_api)
@@ -356,8 +358,41 @@ webidl_cb!(pub(crate) fn cb_ht_get(scope, args, mut rv) -> Option<()> {
     let el = args.this();
 match tag {
         0 => {
-            let a = get_attr_opt(scope, el, "translate")?;
-            rv.set(v8::Boolean::new(scope, a.as_deref() != Some("no")).into());
+            // HTML §3.2.6.2: walk up parentNode across HTML and non-HTML elements.
+            // HTML elements inspect the `translate` attribute ASCII case-insensitively:
+            // "" or "yes" => true, "no" => false, absent/invalid => inherit.
+            // Non-HTML elements always inherit; root defaults to translate-enabled (true).
+            let mut cur_opt = Some(el);
+            let mut result = true;
+            let pnk = istr(scope, b"parentNode");
+            let ntk = istr(scope, b"nodeType");
+            let nsk = istr(scope, b"namespaceURI");
+            for _ in 0..1024 {
+                let Some(cur) = cur_opt else {
+                    break;
+                };
+                if cur.get(scope, ntk.into()).and_then(|v| v.int32_value(scope)) != Some(1) {
+                    break;
+                }
+                let is_html = cur.get(scope, nsk.into()).is_none_or(|v| {
+                    v.is_null_or_undefined()
+                        || v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml"
+                });
+                if is_html
+                    && let Some(a) = get_attr_opt(scope, cur, "translate")?
+                {
+                    if a.is_empty() || a.eq_ignore_ascii_case("yes") {
+                        result = true;
+                        break;
+                    }
+                    if a.eq_ignore_ascii_case("no") {
+                        result = false;
+                        break;
+                    }
+                }
+                cur_opt = cur.get(scope, pnk.into()).and_then(as_obj);
+            }
+            rv.set_bool(result);
         }
         1 => {
             let a = get_attr_opt(scope, el, "spellcheck")?;

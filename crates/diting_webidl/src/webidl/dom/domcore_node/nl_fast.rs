@@ -154,6 +154,13 @@ webidl_cb!(pub(crate) fn cb_nl_next_sibling_get(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(crate) fn cb_nl_prev_sibling_get(scope, args, mut rv) {
+    if !matches!(
+        crate::dom_wrapper::cached_realm_doc_flags(scope),
+        Some((0, _))
+    ) {
+        super::hotpath::node_rel_get_impl_lazy(scope, args.this(), 3, &mut rv);
+        return;
+    }
     cb_nl_rel_fast(scope, &args, &mut rv, 3);
 });
 

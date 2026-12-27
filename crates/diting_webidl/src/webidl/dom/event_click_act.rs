@@ -467,17 +467,36 @@ fn run_single_activation_behavior(
                             })
                             .unwrap_or((0.0, 0.0))
                         };
-                        let xy_s = format!(
-                            "{},{}",
-                            (cx - left).floor() as i64,
-                            (cy - top).floor() as i64
-                        );
+                        let (ox_f, oy_f) = match (
+                            crate::webidl::fetch::blob_form::get_prop(scope, ev, "offsetX")
+                                .and_then(|v| v.number_value(scope))
+                                .filter(|n| n.is_finite()),
+                            crate::webidl::fetch::blob_form::get_prop(scope, ev, "offsetY")
+                                .and_then(|v| v.number_value(scope))
+                                .filter(|n| n.is_finite()),
+                        ) {
+                            (Some(ox), Some(oy)) => (ox, oy),
+                            _ => (cx - left, cy - top),
+                        };
+                        let xy_s = format!("{},{}", ox_f.floor() as i64, oy_f.floor() as i64);
                         let xyv = crate::webidl::fetch::blob_form::v8_str(scope, &xy_s);
                         crate::webidl::fetch::blob_form::set_prop(
                             scope,
                             act_el,
                             "_ditingLastClickXY",
                             xyv.into(),
+                        );
+                        let dx_s = crate::webidl::svg::svg_values::fmt_num(scope, ox_f);
+                        let dy_s = crate::webidl::svg::svg_values::fmt_num(scope, oy_f);
+                        let dxy_v = crate::webidl::fetch::blob_form::v8_str(
+                            scope,
+                            &format!("{dx_s},{dy_s}"),
+                        );
+                        crate::webidl::fetch::blob_form::set_prop(
+                            scope,
+                            act_el,
+                            "_ditingLastDialogClickXY",
+                            dxy_v.into(),
                         );
                     }
                 }
@@ -497,6 +516,12 @@ fn run_single_activation_behavior(
                         tc,
                         act_el,
                         "_ditingLastClickXY",
+                        undef.into(),
+                    );
+                    crate::webidl::fetch::blob_form::set_prop(
+                        tc,
+                        act_el,
+                        "_ditingLastDialogClickXY",
                         undef.into(),
                     );
                 }

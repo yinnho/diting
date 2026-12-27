@@ -225,7 +225,7 @@ webidl_cb!(pub(crate) fn cb_htmlelement_ctor(scope, args, mut rv) {
     );
 });
 
-webidl_cb!(pub(crate) fn cb_html_sub_ctor(scope, args) {
+webidl_cb!(pub(crate) fn cb_html_sub_ctor(scope, args, mut rv) {
     let name = if args.data().is_string() {
         args.data().to_rust_string_lossy(scope)
     } else {
@@ -237,6 +237,80 @@ webidl_cb!(pub(crate) fn cb_html_sub_ctor(scope, args) {
             &format!("Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."),
         );
         return;
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(upg) = get_prop(scope, global, "__ceUpgradeTarget")
+        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+    {
+        rv.set(upg);
+        return;
+    }
+    let nt = args.new_target();
+    let realm_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| {
+            Local::<v8::Object>::try_from(nt).ok().and_then(|nto| {
+                crate::webidl::iframe::iframe_context::object_iframe_win(scope, global, nto)
+            })
+        });
+    let ce_opt = realm_win
+        .and_then(|w| get_prop(scope, w, "customElements"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, global, "customElements")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    if let Some(ce) = ce_opt
+        && let Some(by_ctor) =
+            get_prop(scope, ce, "_byCtor").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        && let Some(ext_map) =
+            get_prop(scope, ce, "_extendsByCtor").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        && let Some(is_v) = by_ctor
+            .get(scope, nt)
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        && let Some(ext_v) = ext_map
+            .get(scope, nt)
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+    {
+        let tag_lc = ext_v
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_default();
+        let tv = v8_str(scope, &tag_lc);
+        if let Some(nid_i) =
+            crate::dom_direct::with_dom_tree(scope, |h| h.create_element(&tag_lc, XHTML_NS))
+        {
+            let fresh_v = crate::webidl::dom::dom_wrap_sel::wrap_new_html_elem_direct(
+                scope, global, nid_i, &tag_lc, tv,
+            );
+            if let Ok(fresh_o) = Local::<v8::Object>::try_from(fresh_v) {
+                if let Some(owner_doc) =
+                    get_prop(scope, ce, "_ownerDoc").filter(|v| v.is_object() && !v.is_null())
+                {
+                    crate::webidl::core::v8_util::owner_doc_set(
+                        scope,
+                        global,
+                        fresh_o.into(),
+                        owner_doc,
+                    );
+                }
+                def_own_hidden(scope, fresh_o, "_ceIs", is_v);
+                if let Ok(nto) = Local::<v8::Object>::try_from(nt) {
+                    if let Some(nt_p) = get_prop(scope, nto, "prototype").filter(|v| v.is_object())
+                    {
+                        let _ = fresh_o.set_prototype(scope, nt_p);
+                    }
+                    crate::webidl::window::face::face_mark_if_needed(scope, global, fresh_o, nto);
+                }
+                let _ = call_global(
+                    scope,
+                    global,
+                    "_ceSetUpgraded",
+                    &[fresh_o.into(), ce.into()],
+                );
+                rv.set(fresh_o.into());
+                return;
+            }
+        }
     }
     svg_throw_type(
         scope,
@@ -321,13 +395,22 @@ webidl_cb!(fn cb_html_has_instance(scope, args, mut rv) {
 // 0 = plain string, 1 = nullEmpty, 2 = boolean,
 // 3 = keywords (`"3\x1fcn\x1fkw1\x1fkw2..."`), 4 = ulong (`"4\x1fcn\x1fumin\x1fumax\x1fudef"`)
 fn parse_html_nonneg_uint(s: &str) -> Option<f64> {
+    // HTML §2.3.4.2: parse as signed integer first; "-0" yields 0 (>= 0), while negative values fail.
     let t = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
-    let rest = t.strip_prefix('+').unwrap_or(t);
+    let (neg, rest) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else {
+        (false, t.strip_prefix('+').unwrap_or(t))
+    };
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         return None;
     }
-    digits.parse::<f64>().ok()
+    let val = digits.parse::<f64>().ok()?;
+    if neg && val != 0.0 {
+        return None;
+    }
+    Some(val)
 }
 
 webidl_cb!(fn cb_html_attr_get(scope, args, mut rv) {
@@ -709,5 +792,11 @@ webidl_cb!(pub(crate) fn cb_script_src_set(scope, args) {
 });
 
 webidl_cb!(pub(crate) fn cb_elem_sheet_get(scope, global, args, mut rv) {
+    if crate::webidl::core::v8_util::priv_get(scope, args.this(), b"diting#streamStyleOpen")
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        rv.set_null();
+        return;
+    }
     rv_opt(&mut rv, call_global(scope, global, "_elementSheet", &[args.this().into()]));
 });

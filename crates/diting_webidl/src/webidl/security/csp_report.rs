@@ -574,6 +574,54 @@ fn sanitize_source_file_for_report(raw: &str) -> String {
     u.to_string()
 }
 
+pub(super) fn capture_lazy_callsite_pub(
+    scope: &mut v8::PinScope<'_, '_>,
+) -> Option<(String, u32, u32)> {
+    capture_lazy_callsite(scope)
+}
+
+pub(super) fn elem_attr_csp_trimmed(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> String {
+    let k = v8_str(scope, "csp");
+    call_method(scope, el, "getAttribute", &[k.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope).trim().to_string())
+        .unwrap_or_default()
+}
+
+pub(super) fn emit_single_csp_violation(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    v: Local<'_, v8::Object>,
+    target_override: Option<Local<'_, v8::Object>>,
+) {
+    v8::tc_scope!(let tc, scope);
+    let spv_target = target_override
+        .or_else(|| prop_obj(tc, global, "document"))
+        .or_else(|| prop_obj(tc, global, "self"))
+        .unwrap_or(global);
+    push_csp_report_to_observers(tc, global, v);
+    let pair = v8::Array::new(tc, 2);
+    pair.set_index(tc, 0, v.into());
+    pair.set_index(tc, 1, spv_target.into());
+    if let Some(cb) = mk_runtime_fn(tc, cb_spv_dispatch_microtask, pair.into(), 0) {
+        let spv_tgt_l = Local::new(tc, spv_target);
+        let use_task = crate::webidl::dom::event_hooks::is_in_shadow_tree(tc, spv_tgt_l)
+            && get_prop(tc, global, "_runAsMacrotask").is_some_and(|f| f.is_function());
+        if use_task {
+            let _ = call_global(tc, global, "_runAsMacrotask", &[cb.into()]);
+        } else {
+            let _ = call_global(tc, global, "queueMicrotask", &[cb.into()]);
+        }
+    }
+    deliver_network_reports(tc, global, v);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
 fn capture_lazy_callsite(scope: &mut v8::PinScope<'_, '_>) -> Option<(String, u32, u32)> {
     let framed = format_callsite_sample(scope, "");
     let after = framed.strip_prefix('\0')?;
@@ -681,21 +729,7 @@ fn flush_csp_violations_inner(
                 }
             }
         }
-        push_csp_report_to_observers(tc, global, v);
-        let pair = v8::Array::new(tc, 2);
-        pair.set_index(tc, 0, v.into());
-        pair.set_index(tc, 1, spv_target.into());
-        if let Some(cb) = mk_runtime_fn(tc, cb_spv_dispatch_microtask, pair.into(), 0) {
-            let spv_tgt_l = Local::new(tc, spv_target);
-            let use_task = crate::webidl::dom::event_hooks::is_in_shadow_tree(tc, spv_tgt_l)
-                && get_prop(tc, global, "_runAsMacrotask").is_some_and(|f| f.is_function());
-            if use_task {
-                let _ = call_global(tc, global, "_runAsMacrotask", &[cb.into()]);
-            } else {
-                let _ = call_global(tc, global, "queueMicrotask", &[cb.into()]);
-            }
-        }
-        deliver_network_reports(tc, global, v);
+        emit_single_csp_violation(tc, global, v, Some(spv_target));
     }
     if tc.has_caught() {
         tc.reset();
@@ -742,6 +776,19 @@ pub(crate) fn check_eval_csp(
             tc.reset();
         }
         return true;
+    }
+    if let Some(eh_allowed) = super::csp_eval_hash::maybe_check_eval_with_hashes(
+        tc,
+        global,
+        ops,
+        is_wasm,
+        is_trusted_script,
+        sample,
+    ) {
+        if tc.has_caught() {
+            tc.reset();
+        }
+        return eh_allowed;
     }
     let s_v = if sample.starts_with('\0') {
         let framed = format_callsite_sample(tc, sample);

@@ -3,7 +3,7 @@
 //! `surroundContents`, `cloneContents`, `extractContents`, `deleteContents`).
 
 use super::domcore_chardata::{replace_character_data_impl, set_character_data_raw};
-use super::domcore_node::throw_dom_in_node_realm;
+use super::domcore_node::{construct_realm_ctor, throw_dom_in_node_realm};
 use super::domcore_node_tree::check_pre_insert_valid;
 use super::range::{
     common_ancestor, node_type, range_realm_priv, register_live_range_node, rng_kid_list,
@@ -13,7 +13,7 @@ use crate::webidl::core::convert::{
     illegal_invocation, req_node_arg, throw_dom_exception, throw_type_error,
 };
 use crate::webidl::core::v8_helpers::rv_opt;
-use crate::webidl::core::v8_util::{as_obj, prop_fn, prop_obj, prop_str, prop_u32, webidl_cb};
+use crate::webidl::core::v8_util::{as_obj, prop_obj, prop_str, prop_u32, webidl_cb};
 use crate::webidl::core::value_families::{call_method, is_instance_of_global};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
@@ -46,16 +46,39 @@ fn throw_dom_in_range_realm(
 ) {
     let pk = range_realm_priv(scope);
     if let Some(w) = range.get_private(scope, pk).and_then(as_obj)
-        && let Some(ctor) = prop_fn(scope, w, "DOMException")
+        && let Some(ctor) = get_prop(scope, w, "DOMException").filter(|v| v.is_object())
     {
         let mv = v8_str(scope, msg);
         let nv = v8_str(scope, name);
-        if let Some(ex) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
-            scope.throw_exception(ex.into());
+        if let Some(ex) = construct_realm_ctor(scope, ctor, &[mv.into(), nv.into()]) {
+            scope.throw_exception(ex);
             return;
         }
     }
     throw_dom_in_node_realm(scope, fallback, msg, name);
+}
+
+fn throw_rewrapped_dom_in_range_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    range: Local<'_, v8::Object>,
+    ex_v: Local<'_, v8::Value>,
+) {
+    if let Some(eo) = as_obj(ex_v) {
+        let pk = range_realm_priv(scope);
+        if let Some(w) = range.get_private(scope, pk).and_then(as_obj)
+            && let Some(n) = prop_str(scope, eo, "name")
+            && let Some(ctor) = get_prop(scope, w, "DOMException").filter(|v| v.is_object())
+        {
+            let ms = prop_str(scope, eo, "message").unwrap_or_default();
+            let mv = v8_str(scope, &ms);
+            let nv = v8_str(scope, &n);
+            if let Some(rex) = construct_realm_ctor(scope, ctor, &[mv.into(), nv.into()]) {
+                scope.throw_exception(rex);
+                return;
+            }
+        }
+    }
+    scope.throw_exception(ex_v);
 }
 
 fn check_pre_insert_in_range_realm(
@@ -67,40 +90,30 @@ fn check_pre_insert_in_range_realm(
     ref_node: Option<Local<'_, v8::Object>>,
     parent_is_elem: bool,
 ) -> bool {
-    v8::tc_scope!(let tc, scope);
-    let ok = check_pre_insert_valid(
-        tc,
-        global,
-        parent,
-        node,
-        ref_node,
-        parent_is_elem,
-        false,
-        "insertNode",
-    );
+    let (ok, caught) = {
+        v8::tc_scope!(let tc, scope);
+        let ok = check_pre_insert_valid(
+            tc,
+            global,
+            parent,
+            node,
+            ref_node,
+            parent_is_elem,
+            false,
+            "insertNode",
+        );
+        let caught = if !ok && tc.has_caught() {
+            tc.exception()
+        } else {
+            None
+        };
+        (ok, caught)
+    };
     if ok {
         return true;
     }
-    if tc.has_caught() {
-        let ex = tc.exception();
-        let pk = range_realm_priv(tc);
-        if let (Some(ex_v), Some(w)) = (ex, range.get_private(tc, pk).and_then(as_obj))
-            && let Some(eo) = as_obj(ex_v)
-        {
-            let nm = prop_str(tc, eo, "name");
-            let ms = prop_str(tc, eo, "message").unwrap_or_default();
-            if let (Some(n), Some(ctor)) = (nm, prop_fn(tc, w, "DOMException")) {
-                tc.reset();
-                let mv = v8_str(tc, &ms);
-                let nv = v8_str(tc, &n);
-                if let Some(rex) = ctor.new_instance(tc, &[mv.into(), nv.into()]) {
-                    tc.throw_exception(rex.into());
-                    tc.rethrow();
-                    return false;
-                }
-            }
-        }
-        tc.rethrow();
+    if let Some(ex_v) = caught {
+        throw_rewrapped_dom_in_range_realm(scope, range, ex_v);
     }
     false
 }
@@ -808,8 +821,23 @@ webidl_cb!(fn cb_range_surround_contents(scope, args) -> Option<()> {
     }
     // Step 5: Insert newParent into range.
     call_method(scope, this, "insertNode", &[new_parent.into()])?;
-    // Step 6: Append extracted fragment into newParent.
-    call_method(scope, new_parent, "appendChild", &[frag.into()])?;
+    // Step 6: Append extracted fragment into newParent (rewrap DOMException into range realm).
+    let (app_ok, app_ex) = {
+        v8::tc_scope!(let tc, scope);
+        let res = call_method(tc, new_parent, "appendChild", &[frag.into()]);
+        if tc.has_caught() {
+            (false, tc.exception())
+        } else {
+            (res.is_some(), None)
+        }
+    };
+    if let Some(ex_v) = app_ex {
+        throw_rewrapped_dom_in_range_realm(scope, this, ex_v);
+        return None;
+    }
+    if !app_ok {
+        return None;
+    }
     // Step 7: Select newParent in range.
     let _ = call_method(scope, this, "selectNode", &[new_parent.into()]);
 });
