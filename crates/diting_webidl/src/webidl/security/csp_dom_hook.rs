@@ -13,8 +13,9 @@
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, as_set, cb_noop, idx_fn, idx_map, idx_obj, idx_set, priv_get,
-    priv_get_fn, priv_get_obj, priv_set, promise_resolve, prop_arr, prop_bool, prop_fn, prop_i32,
-    prop_obj, prop_str, prop_u32, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    priv_get_fn, priv_get_obj, priv_set, priv_set_bool, promise_resolve, prop_arr, prop_bool,
+    prop_fn, prop_i32, prop_obj, prop_str, prop_u32, set_prop_bool, set_prop_i32, set_prop_str,
+    webidl_cb,
 };
 use std::cell::Cell;
 
@@ -32,7 +33,7 @@ use super::fetch_hook::{
     truthy_str, val_or_empty_str,
 };
 
-const PRIV_DOM_HOOK_STATE: &str = "diting:extra_csp_dom_state";
+pub(super) const PRIV_DOM_HOOK_STATE: &str = "diting:extra_csp_dom_state";
 
 const IDX_OPS: u32 = 0;
 const IDX_ORIG_ALLOWS_INLINE: u32 = 1;
@@ -479,6 +480,8 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
     if exc_opt.is_none() && is_style {
         set_prop_bool(scope, this, "_ditingStyleAttrChecked", true);
         if LAST_STYLE_ATTR_BLOCKED.with(|c| c.get()) {
+            CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+            let _cg = CssomStyleGuard;
             v8::tc_scope!(let tc, scope);
             let (sk, emp) = (v8_str(tc, "style"), v8_str(tc, ""));
             let _ = orig_sa.call(tc, this.into(), &[sk.into(), emp.into()]);
@@ -579,6 +582,8 @@ fn check_style_attr_on_el(
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     priv_set(scope, global, b"diting#g:nextSpvTarget", undef);
     if !ok && let Some(orig_sa) = idx_fn(scope, state, IDX_ORIG_SET_ATTR) {
+        CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+        let _cg = CssomStyleGuard;
         v8::tc_scope!(let tc, scope);
         let (sk, emp) = (v8_str(tc, "style"), v8_str(tc, ""));
         let _ = orig_sa.call(tc, el.into(), &[sk.into(), emp.into()]);
@@ -1013,8 +1018,38 @@ webidl_cb!(fn cb_sweep_parser_csp(scope, global, args) {
     }
 });
 
-webidl_cb!(fn cb_dcl_sweep(scope, global, args) {
-    if let Some(state) = as_arr(args.data()) {
+webidl_cb!(pub(super) fn cb_dcl_sweep(scope, global, args) {
+    let Some(cfg) = as_arr(args.data()) else {
+        return;
+    };
+    if cfg.get_index(scope, 4).is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let Some(doc) = prop_obj(scope, global, "document") else {
+        return;
+    };
+    // Ignore synthetic `DOMContentLoaded` dispatched directly on `window`
+    // when registered on `window` in capture phase before `set_dom`.
+    if as_obj(args.get(0))
+        .and_then(|ev| get_prop(scope, ev, "target"))
+        .is_some_and(|t| !t.strict_equals(doc.into()))
+    {
+        return;
+    }
+    cfg.set_index(scope, 4, v8::Boolean::new(scope, true).into());
+    if let (Some(tgt), Some(rem_fn), Some(cb_v)) = (
+        idx_obj(scope, cfg, 1),
+        idx_fn(scope, cfg, 2),
+        cfg.get_index(scope, 3),
+    ) {
+        v8::tc_scope!(let tc, scope);
+        let ev_n = v8_str(tc, "DOMContentLoaded");
+        let cap_v: Local<v8::Value> = v8::Boolean::new(tc, true).into();
+        let _ = rem_fn.call(tc, tgt.into(), &[ev_n.into(), cb_v, cap_v]);
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
+    }
+    cfg.set_index(scope, 3, v8::null(scope).into());
+    if let Some(state) = cfg.get_index(scope, 0).and_then(as_arr) {
         sweep_parser_csp(scope, global, state, None);
     }
 });
@@ -1070,12 +1105,7 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
     state.set_index(scope, IDX_ORIG_SET_ATTR, null_v);
     set_priv(scope, global, PRIV_DOM_HOOK_STATE, state.into());
 
-    crate::webidl::core::v8_util::priv_set_bool(
-        scope,
-        global,
-        b"diting#g:cspMetaHookInstalled",
-        true,
-    );
+    priv_set_bool(scope, global, b"diting#g:cspMetaHookInstalled", true);
 
     if let Some(orig) = prop_fn(scope, global, "_elementSheet")
         .filter(|f| !prop_bool(scope, (*f).into(), "__ditingCspWrapped"))
@@ -1266,21 +1296,7 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
     ) {
         priv_set(scope, global, b"diting#g:sweepParserCsp", f.into());
     }
-    if let Some(doc) = prop_obj(scope, global, "document")
-        .filter(|d| prop_fn(scope, *d, "addEventListener").is_some())
-        && let Some(dcl_cb) = mk_rt_fn(scope, cb_dcl_sweep, state.into(), 0)
-    {
-        let opts = v8::Object::new(scope);
-        set_prop_bool(scope, opts, "capture", true);
-        set_prop_bool(scope, opts, "once", true);
-        let ev_name = v8_str(scope, "DOMContentLoaded");
-        let _ = call_method(
-            scope,
-            doc,
-            "addEventListener",
-            &[ev_name.into(), dcl_cb.into(), opts.into()],
-        );
-    }
+    super::ensure_dcl_csp_sweep_hooked(scope, global);
 }
 
 // ============================================================================

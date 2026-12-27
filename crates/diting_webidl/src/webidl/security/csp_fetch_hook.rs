@@ -1146,6 +1146,7 @@ pub(crate) fn ensure_ops_fetch_hooked(
     global: Local<'_, v8::Object>,
 ) {
     if get_priv(scope, global, PRIV_OPS_FETCH_HOOKED).is_some() {
+        super::ensure_dcl_csp_sweep_hooked(scope, global);
         return;
     }
     let Some(ops) = prop_obj(scope, global, "_OPS") else {

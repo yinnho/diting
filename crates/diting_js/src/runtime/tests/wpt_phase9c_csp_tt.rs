@@ -2001,3 +2001,233 @@ ol { list-style-image: url('bullet.png'); }"#
         "list-style-image from dynamic stylesheet: {map}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn csp_dcl_sweep_blocks_parser_object_no_url_and_inline_style_attr_with_spv() {
+    // Regression guard: `run_diting_init` eagerly hooks `_OPS.op_fetch_url` before
+    // `set_dom(dom)` (while `global.document` is still `null`). The `DOMContentLoaded`
+    // parser CSP sweep must still run on `document` DCL to enforce `object-src`
+    // (no-url `<object>` / `<embed>`) and `style-src` inline `style="..."` attributes.
+
+    // 1. `object-src 'none'` and empty `object-src;` on URL-less `<object>` and `<embed>`.
+    for (policy, tag_html, label) in [
+        (
+            "object-src 'none'; script-src 'self' 'unsafe-inline';",
+            r#"<object type="application/x-webkit-test-netscape"></object>"#,
+            "object-none",
+        ),
+        (
+            "object-src 'none'; script-src 'self' 'unsafe-inline';",
+            r#"<embed type="text/html">"#,
+            "embed-none",
+        ),
+        (
+            "object-src; script-src 'self' 'unsafe-inline';",
+            r#"<object type="text/html"></object>"#,
+            "object-empty",
+        ),
+        (
+            "object-src; script-src 'self' 'unsafe-inline';",
+            r#"<embed type="text/html">"#,
+            "embed-empty",
+        ),
+    ] {
+        let html = format!("<!DOCTYPE html><html><head></head><body>{tag_html}</body></html>");
+        let mut rt = setup_runtime(&html);
+        rt.set_url("https://example.test/object-no-url.html");
+        let mut csp = CspPolicyList::default();
+        csp.add_meta_content(policy);
+        rt.set_csp(csp);
+        rt.evaluate(
+            r#"(() => {
+                window.__spvs = [];
+                window.addEventListener('securitypolicyviolation', (e) => {
+                    window.__spvs.push({
+                        violatedDirective: e.violatedDirective,
+                        effectiveDirective: e.effectiveDirective,
+                    });
+                });
+                // Synthetic DCL directly on `window` must not consume the document DCL sweep.
+                window.dispatchEvent(new Event('DOMContentLoaded'));
+            })()"#,
+        )
+        .unwrap();
+        rt.dispatch_lifecycle_event(
+            crate::LifecycleTarget::Document,
+            "DOMContentLoaded",
+            true,
+            false,
+        );
+        rt.run_event_loop_until_idle(1000).await;
+        let out = rt.evaluate("window.__spvs").unwrap();
+        let arr = out.as_array().expect("spv array");
+        assert_eq!(arr.len(), 1, "{label}: expected 1 SPV, got {out}");
+        assert_eq!(
+            arr[0]["violatedDirective"], "object-src",
+            "{label}: wrong violatedDirective: {out}"
+        );
+    }
+
+    // 2. `style-src 'self'` inline `style="..."` attribute blocking + SPV + CSSOM/cloneNode.
+    let style_html = r#"<!DOCTYPE html><html><head></head><body>
+        <div id="node1">Node 1</div>
+        <div id="content" style="margin-left: 2px">Lorem ipsum</div>
+        <svg id="svg" style="background: rgb(238, 130, 238)"></svg>
+    </body></html>"#;
+    let mut rt_style = setup_runtime(style_html);
+    rt_style.set_url("https://example.test/style-attr.html");
+    let mut csp_style = CspPolicyList::default();
+    csp_style.add_meta_content("script-src 'self' 'unsafe-inline'; style-src 'self';");
+    rt_style.set_csp(csp_style);
+    let styled_nids: Vec<u32> = rt_style
+        .with_dom(|dom| {
+            dom.descendants(dom.document())
+                .into_iter()
+                .filter(|&nid| {
+                    dom.get_node(nid)
+                        .is_some_and(|n| n.get_attribute("style").is_some())
+                })
+                .map(|nid| nid.raw())
+                .collect()
+        })
+        .unwrap_or_default();
+    rt_style.init_parser_style_positions(&[], &styled_nids);
+    rt_style
+        .evaluate(
+            r#"(() => {
+                window.__spvs = [];
+                window.__dclMarginLeft = null;
+                document.addEventListener('securitypolicyviolation', (e) => {
+                    window.__spvs.push({
+                        violatedDirective: e.violatedDirective,
+                        blockedURI: e.blockedURI,
+                        targetId: e.target && e.target.id || '',
+                    });
+                });
+                // Page DCL listener must observe the style already stripped by the sweep.
+                document.addEventListener('DOMContentLoaded', () => {
+                    const el = document.getElementById('content');
+                    window.__dclMarginLeft = getComputedStyle(el).getPropertyValue('margin-left');
+                });
+            })()"#,
+        )
+        .unwrap();
+    rt_style.dispatch_lifecycle_event(
+        crate::LifecycleTarget::Document,
+        "DOMContentLoaded",
+        true,
+        false,
+    );
+    rt_style.run_event_loop_until_idle(1000).await;
+    let style_out = rt_style
+        .evaluate(
+            r#"(() => {
+                const content = document.getElementById('content');
+                const svg = document.getElementById('svg');
+                const node1 = document.getElementById('node1');
+                node1.style.background = 'yellow';
+                const node2 = node1.cloneNode(true);
+                document.body.appendChild(node2);
+                const cdpWinListeners = (globalThis.__diting_cdp && globalThis.__diting_cdp.getEventListeners)
+                    ? globalThis.__diting_cdp.getEventListeners(window, false).length
+                    : 0;
+                return {
+                    spvs: window.__spvs,
+                    dclMarginLeft: window.__dclMarginLeft,
+                    contentAttr: content.getAttribute('style'),
+                    contentMarginLeft: getComputedStyle(content).getPropertyValue('margin-left'),
+                    svgAttr: svg.getAttribute('style'),
+                    node2Bg: node2.style.background,
+                    cdpWinListeners,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        style_out["contentAttr"], "",
+        "blocked div style cleared: {style_out}"
+    );
+    assert_ne!(
+        style_out["dclMarginLeft"], "2px",
+        "DCL listener must not see blocked 2px margin-left: {style_out}"
+    );
+    assert_ne!(
+        style_out["contentMarginLeft"], "2px",
+        "computed margin-left must not be 2px: {style_out}"
+    );
+    assert_eq!(
+        style_out["svgAttr"], "",
+        "blocked svg style cleared: {style_out}"
+    );
+    assert_eq!(
+        style_out["node2Bg"], "yellow",
+        "CSSOM-styled cloneNode must still be allowed: {style_out}"
+    );
+    assert_eq!(
+        style_out["cdpWinListeners"], 0,
+        "internal DCL listener must not leak via CDP getEventListeners: {style_out}"
+    );
+    let style_spvs = style_out["spvs"].as_array().expect("style spvs");
+    assert_eq!(
+        style_spvs.len(),
+        2,
+        "expected 2 style-src-attr SPVs: {style_out}"
+    );
+    assert_eq!(style_spvs[0]["violatedDirective"], "style-src-attr");
+    assert_eq!(style_spvs[0]["blockedURI"], "inline");
+    assert_eq!(style_spvs[1]["violatedDirective"], "style-src-attr");
+
+    // 3. `unsafe-hashes` denied cases: missing `'unsafe-hashes'` and wrong hash.
+    for (policy, label) in [
+        (
+            "img-src *; style-src 'sha256-S0VSqEOmzmyOifPfat2sJ7ELOgkldAEbaXlvi5iMqjc=';",
+            "missing-unsafe-hashes",
+        ),
+        (
+            "img-src *; style-src 'unsafe-hashes' 'sha256-UI8QfroYhb0WX073XBuM+RTPntpjZfkyFLsMw5vQfd0=';",
+            "wrong-hash",
+        ),
+    ] {
+        let mut rt_uh = setup_runtime(
+            r#"<!DOCTYPE html><html><head></head><body><img id="test" style="background: green"></body></html>"#,
+        );
+        rt_uh.set_url("https://example.test/unsafe-hashes.html");
+        let mut csp_uh = CspPolicyList::default();
+        csp_uh.add_meta_content(policy);
+        rt_uh.set_csp(csp_uh);
+        rt_uh
+            .evaluate(
+                r#"(() => {
+                    window.__spvs = [];
+                    window.addEventListener('securitypolicyviolation', (e) => {
+                        window.__spvs.push({
+                            violatedDirective: e.violatedDirective,
+                            blockedURI: e.blockedURI,
+                        });
+                    });
+                })()"#,
+            )
+            .unwrap();
+        rt_uh.dispatch_lifecycle_event(
+            crate::LifecycleTarget::Document,
+            "DOMContentLoaded",
+            true,
+            false,
+        );
+        rt_uh.run_event_loop_until_idle(1000).await;
+        let uh_out = rt_uh
+            .evaluate("({ spvs: window.__spvs, style: document.getElementById('test').getAttribute('style') })")
+            .unwrap();
+        assert_eq!(
+            uh_out["style"], "",
+            "{label}: style attr must be cleared: {uh_out}"
+        );
+        let spvs = uh_out["spvs"].as_array().expect("uh spvs");
+        assert_eq!(spvs.len(), 1, "{label}: expected 1 SPV: {uh_out}");
+        assert_eq!(
+            spvs[0]["violatedDirective"], "style-src-attr",
+            "{label}: {uh_out}"
+        );
+        assert_eq!(spvs[0]["blockedURI"], "inline", "{label}: {uh_out}");
+    }
+}

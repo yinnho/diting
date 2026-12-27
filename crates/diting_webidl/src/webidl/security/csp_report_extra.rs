@@ -1413,3 +1413,62 @@ pub(crate) fn check_iframe_webrtc_csp(
     );
     !chk.blocked
 }
+
+const PRIV_DCL_SWEEP_HOOKED: &[u8] = b"diting#g:cspDclSweepHooked";
+
+/// Register the internal `DOMContentLoaded` parser CSP sweep once per Window
+/// realm. When invoked eagerly from `run_diting_init` before `set_dom(dom)`
+/// (`global.document === null`), attaches in capture phase on `window` so
+/// `DOMContentLoaded` dispatched on `document` still sweeps parser-inserted
+/// `[style]` and `<object>`/`<embed>` elements before any page listener runs.
+pub(super) fn ensure_dcl_csp_sweep_hooked(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    if crate::webidl::core::v8_util::priv_get_bool(scope, global, PRIV_DCL_SWEEP_HOOKED) {
+        return;
+    }
+    let Some(state) = get_priv(scope, global, dom_hook::PRIV_DOM_HOOK_STATE).and_then(as_arr)
+    else {
+        return;
+    };
+    let Some(tgt) = prop_obj(scope, global, "document")
+        .filter(|d| prop_fn(scope, *d, "addEventListener").is_some())
+        .or_else(|| {
+            (prop_obj(scope, global, "Document").is_some()
+                && prop_fn(scope, global, "addEventListener").is_some())
+            .then_some(global)
+        })
+    else {
+        return;
+    };
+    let cfg = v8::Array::new(scope, 5);
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    let rem_v = prop_fn(scope, tgt, "removeEventListener")
+        .map(Into::into)
+        .unwrap_or(null_v);
+    cfg.set_index(scope, 0, state.into());
+    cfg.set_index(scope, 1, tgt.into());
+    cfg.set_index(scope, 2, rem_v);
+    cfg.set_index(scope, 3, null_v);
+    cfg.set_index(scope, 4, v8::Boolean::new(scope, false).into());
+    if let Some(dcl_cb) = fetch_hook::mk_rt_fn(scope, dom_hook::cb_dcl_sweep, cfg.into(), 1) {
+        cfg.set_index(scope, 3, dcl_cb.into());
+        fetch_hook::def_hidden_ro(
+            scope,
+            dcl_cb.into(),
+            "__diting_internal_listener",
+            v8::Boolean::new(scope, true).into(),
+        );
+        let opts = v8::Object::new(scope);
+        set_prop_bool(scope, opts, "capture", true);
+        let ev_n = v8_str(scope, "DOMContentLoaded");
+        let _ = call_method(
+            scope,
+            tgt,
+            "addEventListener",
+            &[ev_n.into(), dcl_cb.into(), opts.into()],
+        );
+        crate::webidl::core::v8_util::priv_set_bool(scope, global, PRIV_DCL_SWEEP_HOOKED, true);
+    }
+}
