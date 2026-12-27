@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::session::{EmulateOp, PageOp, SESSIONS, SessionCommand, send_command};
 
+use super::super::browsing_context_frames::{iframe_blocked_by_coep, sync_child_frames};
 use super::super::envelope::BidiError;
 use super::super::hub::{
     BidiClientWindow, BidiContextRef, BidiEngineCancelGuard, BidiHub, BidiQuotaGuard,
@@ -30,7 +31,7 @@ use super::{MAX_SAFE_UINT, bad_cap, eval_quick, opt_f64};
 use super::{
     Res, bad_arg, drive_fragment_nav, effective_cw, emit_ctx, eval_priv, is_same_doc_fragment,
     js_json, no_frame, no_sess, opt_bool, opt_obj, opt_str, opt_u64, query_viewport, req_str,
-    req_str_any, set_doc_vis_focus, sync_child_frames, uc_viewport_get,
+    req_str_any, set_doc_vis_focus, uc_viewport_get,
 };
 
 /// Minimum print page dimension in centimetres (`1 pt = 2.54 / 72 cm`).
@@ -303,6 +304,21 @@ pub(super) async fn create_bidi_context_ex(
     Ok(context_id)
 }
 
+async fn clear_child_pending_nav(hub: &BidiHub, sid: &str, fid: &str, nav_id: &str) {
+    let mut g = hub.lock().await;
+    if let Some(cf) = g
+        .sessions
+        .get_mut(sid)
+        .and_then(|s| s.extras.child_frames.get_mut(fid))
+        && cf
+            .pending_nav
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == nav_id)
+    {
+        cf.pending_nav = None;
+    }
+}
+
 /// Navigate or reload a child `<iframe>` browsing context and emit navigation
 /// lifecycle events with `context: fid`.
 pub(super) async fn drive_child_nav(
@@ -319,13 +335,48 @@ pub(super) async fn drive_child_nav(
     }
 
     let nav_id = uuid::Uuid::new_v4().to_string();
-    let started = json!({
-        "context": fid, "navigation": nav_id, "timestamp": now_millis(),
-        "url": target_url, "userContext": ctx.user_context,
-    });
-    emit_ctx(hub, sid, ctx, "browsingContext.navigationStarted", started).await;
+    let (top_url, top_coep) = {
+        let mut g = hub.lock().await;
+        if let Some(s) = g.sessions.get_mut(sid) {
+            let old_pending = s.extras.child_frames.get_mut(fid).and_then(|cf| {
+                let prev = cf.pending_nav.take();
+                cf.pending_nav = Some((nav_id.clone(), target_url.clone(), true));
+                prev
+            });
+            if let Some((old_nav, old_url, _)) = old_pending {
+                emit_event_locked(
+                    s,
+                    Some(fid),
+                    Some(&ctx.user_context),
+                    "browsingContext.navigationFailed",
+                    json!({
+                        "context": fid, "navigation": old_nav, "timestamp": now_millis(),
+                        "url": old_url, "userContext": ctx.user_context,
+                    }),
+                );
+            }
+            let started = json!({
+                "context": fid, "navigation": nav_id, "timestamp": now_millis(),
+                "url": target_url, "userContext": ctx.user_context,
+            });
+            emit_event_locked(
+                s,
+                Some(fid),
+                Some(&ctx.user_context),
+                "browsingContext.navigationStarted",
+                started,
+            );
+            s.contexts
+                .get(&ctx.top_context_id)
+                .map(|sl| (sl.url.clone(), sl.meta.coep_require_corp))
+                .unwrap_or_default()
+        } else {
+            return Err(no_sess());
+        }
+    };
 
     let fid_lit = js_json(&Value::String(fid.to_string()));
+    let nav_lit = js_json(&Value::String(nav_id.clone()));
     let url_lit = js_json(&Value::String(target_url.clone()));
     let wait_lit = js_json(&Value::String(wait.to_string()));
     let reload_lit = if is_reload { "true" } else { "false" };
@@ -334,31 +385,61 @@ pub(super) async fn drive_child_nav(
         "(function(){{\
          var c=globalThis.__diting_cdp,f=c&&c.findIframeById&&c.findIframeById({fid_lit});\
          if(!f)return{{__err:'no_such_frame'}};\
+         var h0=c.iframeHandles?c.iframeHandles(f,false):null;\
+         var prevUrl='';try{{if(h0&&h0.doc&&h0.doc.URL)prevUrl=''+h0.doc.URL;}}catch(_){{}}\
          var h=c.iframeHandles?c.iframeHandles(f,true):null,w=(h&&h.win)||f.contentWindow;\
-         var waitMode={wait_lit},isReload={reload_lit},target={url_lit};\
-         var prevSeq=Number(f._iframeLoadSeq||0),done=false;\
+         var waitMode={wait_lit},isReload={reload_lit},target={url_lit},navId={nav_lit},fid={fid_lit};\
+         var isDataTgt=/^\\s*data:/i.test(target),isHttpTgt=/^https?:/i.test(target);\
+         var checkBlocked=function(){{\
+           var hc=c.iframeHandles?c.iframeHandles(f,false):null;\
+           var du='';try{{if(hc&&hc.doc&&hc.doc.URL)du=''+hc.doc.URL;}}catch(_){{}}\
+           if(du==='data:text/html,'&&!isDataTgt)return true;\
+           var cd=null;try{{cd=f.contentDocument;}}catch(_){{cd=null;}}\
+           if(cd===null&&isHttpTgt&&du!==target&&(du===''||du==='about:blank'||(du===prevUrl&&prevUrl!==target)))return true;\
+           return false;\
+         }};\
          var startNav=function(){{\
+           globalThis.__diting_bidi_child_nav_cmd=true;\
            try{{\
              if(isReload){{if(w&&w.location&&typeof w.location.reload==='function')w.location.reload();else f.src=target;}}\
              else if(w&&w.location&&typeof w.location.assign==='function')w.location.assign(target);\
              else f.src=target;\
            }}catch(_){{f.src=target;}}\
+           finally{{globalThis.__diting_bidi_child_nav_cmd=false;}}\
          }};\
-         if(waitMode==='none'){{startNav();return{{ok:true}};}}\
+         if(waitMode==='none'){{\
+           var emitDone=function(failed){{\
+             try{{\
+               var em=c&&c.wdReg&&c.wdReg.__bidiEmit,toJ=(c&&c.wdReg&&c.wdReg.__bidiToJson)||JSON.stringify;\
+               if(typeof em==='function'){{\
+                 var hc=c.iframeHandles?c.iframeHandles(f,false):null;\
+                 var du='';try{{if(hc&&hc.doc&&hc.doc.URL)du=''+hc.doc.URL;}}catch(_){{}}\
+                 em('\\x00__diting_bidi_ev__:'+toJ({{e:'childNavDone',c:fid,n:navId,u:du||target,b:!!(failed||checkBlocked())}}));\
+               }}\
+             }}catch(_){{}}\
+           }};\
+           try{{\
+             f.addEventListener('load',function(){{emitDone(false);}},{{once:true}});\
+             f.addEventListener('error',function(){{emitDone(true);}},{{once:true}});\
+           }}catch(_){{}}\
+           startNav();\
+           return{{ok:true}};\
+         }}\
+         var done=false;\
          return new Promise(function(resolve){{\
            var timer=null;\
            var finish=function(res){{\
              if(done)return;done=true;if(timer)clearTimeout(timer);\
              try{{f.removeEventListener('load',onLoad);f.removeEventListener('error',onErr);}}catch(_){{}}\
              if(!f.isConnected){{resolve({{__err:'aborted'}});return;}}\
+             if(!res||!res.__err){{if(checkBlocked()){{resolve({{__err:'blocked'}});return;}}}}\
              resolve(res||{{ok:true}});\
            }};\
-           var onLoad=function(){{finish({{ok:true}});}};\
+           var onLoad=function(){{setTimeout(function(){{finish({{ok:true}});}},0);}};\
            var onErr=function(){{finish({{__err:'failed'}});}};\
            try{{f.addEventListener('load',onLoad,{{once:true}});f.addEventListener('error',onErr,{{once:true}});}}catch(_){{}}\
            startNav();if(done)return;\
-           if(f._iframeBlocked){{finish({{__err:'blocked'}});return;}}\
-           if(target==='about:blank'&&Number(f._iframeLoadSeq||0)===prevSeq){{setTimeout(function(){{finish({{ok:true}});}},10);return;}}\
+           if(target==='about:blank'){{setTimeout(function(){{finish({{ok:true}});}},10);return;}}\
            timer=setTimeout(function(){{finish({{ok:true}});}},4000);\
          }});}})()"
     );
@@ -384,12 +465,14 @@ pub(super) async fn drive_child_nav(
     let calls = match eval_res {
         Ok((out, _, calls, _)) => {
             if let Some(exc) = out.exception {
+                clear_child_pending_nav(hub, sid, fid, &nav_id).await;
                 emit_console_calls(hub, sid, &ctx.top_context_id, calls).await;
                 emit_ctx(hub, sid, ctx, "browsingContext.navigationFailed", fail_ev()).await;
                 return Err(BidiError::unknown_error(exc.text()));
             }
             let val = out.info.value.unwrap_or(Value::Null);
             if let Some(err) = val.get("__err").and_then(Value::as_str) {
+                clear_child_pending_nav(hub, sid, fid, &nav_id).await;
                 emit_console_calls(hub, sid, &ctx.top_context_id, calls).await;
                 emit_ctx(hub, sid, ctx, "browsingContext.navigationFailed", fail_ev()).await;
                 return Err(if err == "no_such_frame" {
@@ -401,48 +484,60 @@ pub(super) async fn drive_child_nav(
             calls
         }
         Err(e) => {
+            clear_child_pending_nav(hub, sid, fid, &nav_id).await;
             emit_ctx(hub, sid, ctx, "browsingContext.navigationFailed", fail_ev()).await;
             return Err(BidiError::from_session_err(e));
         }
     };
 
-    let landed_url = if wait == "none" {
-        target_url.clone()
-    } else {
-        let probe_js = format!(
-            "(function(){{\
-             var c=globalThis.__diting_cdp,f=c&&c.findIframeById&&c.findIframeById({fid_lit});\
-             if(!f)return{{__err:'aborted'}};\
-             if(f._iframeBlocked)return{{__err:'blocked'}};\
-             var h=c.iframeHandles?c.iframeHandles(f,true):null;\
-             var u=(h&&h.win&&h.win.location&&h.win.location.href)||(h&&h.doc&&h.doc.URL)||'';\
-             return{{url:u}};}})()"
-        );
-        let probe = eval_quick(&ctx.engine_session, probe_js).await;
-        if let Some(err) = probe
-            .as_ref()
-            .and_then(|v| v.get("__err"))
-            .and_then(Value::as_str)
-        {
-            emit_console_calls(hub, sid, &ctx.top_context_id, calls).await;
-            emit_ctx(hub, sid, ctx, "browsingContext.navigationFailed", fail_ev()).await;
-            return Err(BidiError::unknown_error(format!(
-                "child frame navigation {err}"
-            )));
-        }
-        probe
-            .as_ref()
-            .and_then(|v| v.get("url"))
-            .and_then(Value::as_str)
-            .filter(|u| !u.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| target_url.clone())
-    };
+    if wait == "none" {
+        emit_console_calls(hub, sid, &ctx.top_context_id, calls).await;
+        return Ok(json!({ "navigation": nav_id, "url": target_url }));
+    }
+
+    let probe_js = format!(
+        "(function(){{\
+         var c=globalThis.__diting_cdp,f=c&&c.findIframeById&&c.findIframeById({fid_lit});\
+         if(!f)return{{__err:'aborted'}};\
+         var h=c.iframeHandles?c.iframeHandles(f,false):null;\
+         var u=(h&&h.doc&&h.doc.URL)||(h&&h.win&&h.win.location&&h.win.location.href)||'';\
+         if(u==='data:text/html,'&&!/^\\s*data:/i.test({url_lit}))return{{__err:'blocked'}};\
+         return{{url:u}};}})()"
+    );
+    let probe = eval_quick(&ctx.engine_session, probe_js).await;
+    if let Some(err) = probe
+        .as_ref()
+        .and_then(|v| v.get("__err"))
+        .and_then(Value::as_str)
+    {
+        clear_child_pending_nav(hub, sid, fid, &nav_id).await;
+        emit_console_calls(hub, sid, &ctx.top_context_id, calls).await;
+        emit_ctx(hub, sid, ctx, "browsingContext.navigationFailed", fail_ev()).await;
+        return Err(BidiError::unknown_error(format!(
+            "child frame navigation {err}"
+        )));
+    }
+    if top_coep && iframe_blocked_by_coep(&top_url, &target_url, None) {
+        clear_child_pending_nav(hub, sid, fid, &nav_id).await;
+        emit_console_calls(hub, sid, &ctx.top_context_id, calls).await;
+        emit_ctx(hub, sid, ctx, "browsingContext.navigationFailed", fail_ev()).await;
+        return Err(BidiError::unknown_error(
+            "child frame navigation blocked by COEP",
+        ));
+    }
+    let landed_url = probe
+        .as_ref()
+        .and_then(|v| v.get("url"))
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| target_url.clone());
 
     {
         let mut g = hub.lock().await;
         if let Some(s) = g.sessions.get_mut(sid) {
             let (old_r, old_sbs, new_r) = if let Some(cf) = s.extras.child_frames.get_mut(fid) {
+                cf.pending_nav = None;
                 cf.url = landed_url.clone();
                 let old = std::mem::replace(&mut cf.realm_id, new_realm_id());
                 let sbs: Vec<String> = cf.sandbox_realms.drain().map(|(_, r)| r).collect();
@@ -495,7 +590,7 @@ pub(super) async fn drive_child_nav(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_some();
-    if wait != "none" && !has_dialog {
+    if !has_dialog {
         let _ = sync_child_frames(hub, sid, &ctx.top_context_id, &ctx.engine_session, false).await;
     }
     Ok(json!({ "navigation": nav_id, "url": landed_url }))

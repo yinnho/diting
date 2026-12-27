@@ -70,7 +70,14 @@ pub(crate) fn features_request_new_window(features: &str) -> bool {
 /// `browsingContext.contextCreated` (`hasPlannedNavigation`).
 pub(crate) fn has_planned_navigation_for_url(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
-    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("about:blank")
+    if trimmed.is_empty() {
+        return false;
+    }
+    let is_about_blank = trimmed.len() >= 11
+        && trimmed.is_char_boundary(11)
+        && trimmed[..11].eq_ignore_ascii_case("about:blank")
+        && matches!(trimmed.as_bytes().get(11), None | Some(b'?') | Some(b'#'));
+    !is_about_blank
 }
 
 /// Execute any queued [`BidiAsyncAction`] items outside `BidiHub` lock.
@@ -410,14 +417,40 @@ async fn open_popup_context(
                 super::browsing_context::navigate_popup_url(&hub_bg, &sid_bg, &pop_bg, &url_bg)
                     .await;
             if from_target_blank && nav_res.is_ok() {
-                let still_blank = {
+                let dl_wait = {
                     let g = hub_bg.lock().await;
                     g.sessions
                         .get(&sid_bg)
                         .and_then(|s| s.contexts.get(&pop_bg))
-                        .is_some_and(|s| s.url == "about:blank")
+                        .map(|s| {
+                            (
+                                s.url == "about:blank",
+                                s.meta.pending_download_nav.is_some(),
+                                std::sync::Arc::clone(&s.meta.download_done),
+                            )
+                        })
                 };
-                if still_blank && opener_bg != pop_bg {
+                if let Some((still_blank, has_dl, done_notify)) = dl_wait
+                    && still_blank
+                    && opener_bg != pop_bg
+                {
+                    if has_dl {
+                        let wait_fut = done_notify.notified();
+                        tokio::pin!(wait_fut);
+                        wait_fut.as_mut().enable();
+                        let still_pending = {
+                            let g = hub_bg.lock().await;
+                            g.sessions
+                                .get(&sid_bg)
+                                .and_then(|s| s.contexts.get(&pop_bg))
+                                .is_some_and(|s| s.meta.pending_download_nav.is_some())
+                        };
+                        if still_pending {
+                            let _ =
+                                tokio::time::timeout(std::time::Duration::from_secs(2), wait_fut)
+                                    .await;
+                        }
+                    }
                     let _ = super::lifecycle::close_bidi_context(&hub_bg, &sid_bg, &pop_bg).await;
                 }
             }
@@ -471,6 +504,8 @@ mod tests {
         assert!(!has_planned_navigation_for_url(""));
         assert!(!has_planned_navigation_for_url("about:blank"));
         assert!(!has_planned_navigation_for_url("ABOUT:BLANK"));
+        assert!(!has_planned_navigation_for_url("about:blank?test"));
+        assert!(!has_planned_navigation_for_url("about:blank#frag"));
         assert!(has_planned_navigation_for_url("https://example.com/"));
         assert!(has_planned_navigation_for_url("javascript:void(0)"));
     }

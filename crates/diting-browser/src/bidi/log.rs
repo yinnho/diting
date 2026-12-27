@@ -272,8 +272,16 @@ pub(crate) fn handle_bidi_internal_ev_locked(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(context_id);
+    let dedup_flag = payload.get("ps").and_then(Value::as_bool).unwrap_or(false)
+        || payload.get("hc").and_then(Value::as_bool).unwrap_or(false);
     if matches!(ev_name, "historyUpdated" | "fragmentNavigated") && !url.is_empty() {
         if let Some(slot) = session.contexts.get_mut(target_ctx) {
+            if dedup_flag
+                && slot.meta.last_sd_url == url
+                && ts.saturating_sub(slot.meta.last_sd_ts_ms) < 500
+            {
+                return None;
+            }
             slot.url = url.clone();
             slot.meta.last_sd_url = url.clone();
             slot.meta.last_sd_ts_ms = ts;
@@ -311,6 +319,127 @@ pub(crate) fn handle_bidi_internal_ev_locked(
                     "userContext": uc,
                 }),
             );
+            None
+        }
+        "childNavStart" => {
+            if let Some(cf) = session.extras.child_frames.get_mut(target_ctx) {
+                let old_pending = cf.pending_nav.take();
+                let child_nav = uuid::Uuid::new_v4().to_string();
+                cf.pending_nav = Some((child_nav.clone(), url.clone(), false));
+                if let Some((old_nav, old_url, _)) = old_pending {
+                    hub::emit_event_locked(
+                        session,
+                        Some(target_ctx),
+                        Some(uc),
+                        "browsingContext.navigationFailed",
+                        json!({
+                            "context": target_ctx,
+                            "navigation": old_nav,
+                            "timestamp": ts,
+                            "url": old_url,
+                            "userContext": uc,
+                        }),
+                    );
+                }
+                hub::emit_event_locked(
+                    session,
+                    Some(target_ctx),
+                    Some(uc),
+                    "browsingContext.navigationStarted",
+                    json!({
+                        "context": target_ctx,
+                        "navigation": child_nav,
+                        "timestamp": ts,
+                        "url": url,
+                        "userContext": uc,
+                    }),
+                );
+            }
+            None
+        }
+        "childNavDone" => {
+            let req_nav = payload.get("n").and_then(Value::as_str).unwrap_or("");
+            let blocked = payload.get("b").and_then(Value::as_bool).unwrap_or(false);
+            let taken = session
+                .extras
+                .child_frames
+                .get_mut(target_ctx)
+                .and_then(|cf| {
+                    let matches = cf
+                        .pending_nav
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| req_nav.is_empty() || id == req_nav);
+                    if matches { cf.pending_nav.take() } else { None }
+                });
+            if let Some((nav_id, orig_url, _)) = taken {
+                if blocked {
+                    hub::emit_event_locked(
+                        session,
+                        Some(target_ctx),
+                        Some(uc),
+                        "browsingContext.navigationFailed",
+                        json!({
+                            "context": target_ctx,
+                            "navigation": nav_id,
+                            "timestamp": ts,
+                            "url": orig_url,
+                            "userContext": uc,
+                        }),
+                    );
+                } else {
+                    let landed = if url.is_empty() { orig_url } else { url };
+                    let (old_r, old_sbs, new_r) = if let Some(cf) =
+                        session.extras.child_frames.get_mut(target_ctx)
+                    {
+                        cf.url = landed.clone();
+                        let old = std::mem::replace(&mut cf.realm_id, hub::new_realm_id());
+                        let sbs: Vec<String> = cf.sandbox_realms.drain().map(|(_, r)| r).collect();
+                        let rinfo = hub::child_realm_info_json_hub(cf, None);
+                        (Some(old), sbs, Some(rinfo))
+                    } else {
+                        (None, Vec::new(), None)
+                    };
+                    for sb_r in old_sbs {
+                        hub::emit_event_locked(
+                            session,
+                            Some(target_ctx),
+                            Some(uc),
+                            "script.realmDestroyed",
+                            json!({ "realm": sb_r }),
+                        );
+                    }
+                    if let (Some(old), Some(rinfo)) = (old_r, new_r) {
+                        hub::emit_event_locked(
+                            session,
+                            Some(target_ctx),
+                            Some(uc),
+                            "script.realmDestroyed",
+                            json!({ "realm": old }),
+                        );
+                        hub::emit_event_locked(
+                            session,
+                            Some(target_ctx),
+                            Some(uc),
+                            "script.realmCreated",
+                            rinfo,
+                        );
+                    }
+                    let ev = json!({
+                        "context": target_ctx,
+                        "navigation": nav_id,
+                        "timestamp": ts,
+                        "url": landed,
+                        "userContext": uc,
+                    });
+                    for m in [
+                        "browsingContext.navigationCommitted",
+                        "browsingContext.domContentLoaded",
+                        "browsingContext.load",
+                    ] {
+                        hub::emit_event_locked(session, Some(target_ctx), Some(uc), m, ev.clone());
+                    }
+                }
+            }
             None
         }
         "fileDialog" => {
@@ -440,6 +569,58 @@ pub(crate) fn resolve_and_build_log_entry_locked(
     Some((ctx_id, realm_id, entry))
 }
 
+/// Detect an adjacent `(historyUpdated {hp: true}, historyUpdated {ps: true})` pair
+/// for the same URL emitted synchronously by `window_shims.rs` during a same-document
+/// fragment navigation (`location.hash = ...`, `location.href = '#...'`, `<a href="#...">`),
+/// returning the fragment URL so callers collapse it into a single `fragmentNavigated`.
+pub(crate) fn is_hp_ps_fragment_pair(rest1: &str, rest2: &str) -> Option<String> {
+    let v1: Value = serde_json::from_str(rest1).ok()?;
+    if v1.get("e").and_then(Value::as_str) != Some("historyUpdated")
+        || !v1.get("hp").and_then(Value::as_bool).unwrap_or(false)
+    {
+        return None;
+    }
+    let u1 = v1
+        .get("u")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())?;
+    let v2: Value = serde_json::from_str(rest2).ok()?;
+    if v2.get("e").and_then(Value::as_str) != Some("historyUpdated")
+        || !v2.get("ps").and_then(Value::as_bool).unwrap_or(false)
+    {
+        return None;
+    }
+    let u2 = v2.get("u").and_then(Value::as_str)?;
+    (u1 == u2).then(|| u1.to_string())
+}
+
+/// Collapse any adjacent `window_shims.rs` same-document fragment `(pushState, popstate)`
+/// pairs in a drained console batch into single `fragmentNavigated` internal envelopes.
+pub(crate) fn normalize_loc_fragment_calls(
+    calls: Vec<(String, String, String)>,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::with_capacity(calls.len());
+    let mut i = 0;
+    while i < calls.len() {
+        if i + 1 < calls.len()
+            && let Some(r1) = calls[i].1.strip_prefix(BIDI_EV_PREFIX)
+            && let Some(r2) = calls[i + 1].1.strip_prefix(BIDI_EV_PREFIX)
+            && let Some(frag_url) = is_hp_ps_fragment_pair(r1, r2)
+        {
+            let collapsed = format!(
+                "{BIDI_EV_PREFIX}{}",
+                json!({"e": "fragmentNavigated", "u": frag_url, "hc": true})
+            );
+            out.push((calls[i].0.clone(), collapsed, calls[i].2.clone()));
+            i += 2;
+            continue;
+        }
+        out.push(calls[i].clone());
+        i += 1;
+    }
+    out
+}
+
 /// Emit drained console & channel calls for a resolved script target (supporting
 /// top-level contexts, child iframes, and sandboxes), routing `log.entryAdded`
 /// through `hub::emit_and_buffer_log_locked` so late subscribers replay buffered logs.
@@ -452,6 +633,7 @@ pub(crate) async fn emit_script_console_calls(
     if calls.is_empty() {
         return;
     }
+    let calls = normalize_loc_fragment_calls(calls);
     let ts = hub::now_millis();
     let mut async_actions = Vec::new();
     {
@@ -497,6 +679,18 @@ pub(crate) async fn emit_script_console_calls(
                 ) {
                     async_actions.push(act);
                 }
+                continue;
+            }
+            if let Some(rest) =
+                text.strip_prefix(super::browsing_context_frames::ENGINE_FRAME_EVENT_PREFIX)
+            {
+                super::browsing_context_frames::handle_engine_frame_event_locked(
+                    session,
+                    &target.top_context_id,
+                    &target.user_context,
+                    rest,
+                    ts,
+                );
                 continue;
             }
             if text.starts_with('\0') {
@@ -702,6 +896,7 @@ mod tests {
                 url: "https://example.com/frame".to_string(),
                 realm_id: "realm-iframe-1".to_string(),
                 sandbox_realms: Default::default(),
+                pending_nav: None,
             },
         );
 

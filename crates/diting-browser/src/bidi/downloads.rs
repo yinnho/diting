@@ -26,6 +26,29 @@ pub(crate) fn is_attachment_disposition(headers: &HashMap<String, String>) -> bo
         })
 }
 
+/// Extract a suggested filename from a `Content-Disposition` response header.
+pub(crate) fn extract_disposition_filename(headers: &HashMap<String, String>) -> Option<String> {
+    let header = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
+        .map(|(_, v)| v.as_str())?;
+    for part in header.split(';').skip(1) {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("filename=") {
+            let offset = trimmed.len() - rest.len();
+            let raw = trimmed[offset..]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !raw.is_empty() {
+                return Some(raw.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Sanitize a server- or attribute-suggested filename into a single safe
 /// filename component (stripping path separators, control chars, leading/trailing
 /// dots, and capping UTF-8 byte length).
@@ -166,28 +189,36 @@ pub(crate) async fn handle_page_download(
     ts: u64,
 ) -> bool {
     let dl_id = uuid::Uuid::new_v4().to_string();
-    let nav_val = nav_id.map_or(Value::Null, Value::String);
 
-    let (effective_ctx, uc, policy) = {
-        let guard = hub.lock().await;
-        let Some(session) = guard.sessions.get(sid) else {
+    let (effective_ctx, uc, policy, nav_val, download_done) = {
+        let mut guard = hub.lock().await;
+        let Some(session) = guard.sessions.get_mut(sid) else {
             return false;
         };
-        let Some(slot) = session.contexts.get(context_id) else {
-            return false;
+        let (effective_ctx, uc, resolved_nav, download_done) = {
+            let Some(slot) = session.contexts.get_mut(context_id) else {
+                return false;
+            };
+            let pending_nav = slot.meta.pending_download_nav.take();
+            let resolved_nav = nav_id.or(pending_nav);
+            let done_notify = std::sync::Arc::clone(&slot.meta.download_done);
+            let uc = slot.user_context.clone();
+            let is_blank = slot.url == "about:blank";
+            let opener = slot.meta.original_opener.clone();
+            // If a newly opened popup tab (`about:blank`) immediately received a
+            // download response (e.g. `<a target="_blank">` with Content-Disposition:
+            // attachment), attribute the download events to its opener per Chrome/WPT.
+            let eff = if is_blank
+                && let Some(op) = opener
+                && session.contexts.contains_key(&op)
+            {
+                op
+            } else {
+                context_id.to_string()
+            };
+            (eff, uc, resolved_nav, done_notify)
         };
-        // If a newly opened popup tab (`about:blank`) immediately received a
-        // download response (e.g. `<a target="_blank">` with Content-Disposition:
-        // attachment), attribute the download events to its opener per Chrome/WPT.
-        let effective_ctx = if slot.url == "about:blank"
-            && let Some(ref opener) = slot.meta.original_opener
-            && session.contexts.contains_key(opener)
-        {
-            opener.clone()
-        } else {
-            context_id.to_string()
-        };
-        let uc = slot.user_context.clone();
+        let nav_val = resolved_nav.map_or(Value::Null, Value::String);
         let policy = resolve_download_policy(
             session.extras.download_behavior_by_uc.get(&uc),
             session.extras.download_behavior_global.as_ref(),
@@ -223,12 +254,14 @@ pub(crate) async fn handle_page_download(
                     "userContext": uc,
                 }),
             );
+            download_done.notify_waiters();
             return true;
         }
-        (effective_ctx, uc, policy)
+        (effective_ctx, uc, policy, nav_val, download_done)
     };
 
     let EffectiveDownloadPolicy::Allowed(dest_dir) = policy else {
+        download_done.notify_waiters();
         return true;
     };
     let fname = dl.suggested_filename.clone();
@@ -241,10 +274,12 @@ pub(crate) async fn handle_page_download(
 
     let guard = hub.lock().await;
     let Some(session) = guard.sessions.get(sid) else {
+        download_done.notify_waiters();
         return false;
     };
     if !session.contexts.contains_key(&effective_ctx) && !session.contexts.contains_key(context_id)
     {
+        download_done.notify_waiters();
         return false;
     }
     let end_payload = match written {
@@ -275,7 +310,109 @@ pub(crate) async fn handle_page_download(
         "browsingContext.downloadEnd",
         end_payload,
     );
+    download_done.notify_waiters();
     true
+}
+
+/// Emit `browsingContext.downloadWillBegin` and `browsingContext.downloadEnd` for
+/// a `Content-Disposition: attachment` navigation triggered inside a child iframe.
+pub(crate) async fn handle_child_frame_download(
+    hub: &BidiHub,
+    sid: &str,
+    frame_id: &str,
+    uc: &str,
+    dl: PageDownload,
+    nav_id: Option<String>,
+    ts: u64,
+) {
+    let dl_id = uuid::Uuid::new_v4().to_string();
+    let nav_val = nav_id.map_or(Value::Null, Value::String);
+    let policy = {
+        let guard = hub.lock().await;
+        let Some(session) = guard.sessions.get(sid) else {
+            return;
+        };
+        let policy = resolve_download_policy(
+            session.extras.download_behavior_by_uc.get(uc),
+            session.extras.download_behavior_global.as_ref(),
+        );
+        emit_event_locked(
+            session,
+            Some(frame_id),
+            Some(uc),
+            "browsingContext.downloadWillBegin",
+            json!({
+                "context": frame_id,
+                "download": dl_id,
+                "navigation": nav_val,
+                "suggestedFilename": dl.suggested_filename,
+                "timestamp": ts,
+                "url": dl.url,
+                "userContext": uc,
+            }),
+        );
+        if policy == EffectiveDownloadPolicy::Denied {
+            emit_event_locked(
+                session,
+                Some(frame_id),
+                Some(uc),
+                "browsingContext.downloadEnd",
+                json!({
+                    "context": frame_id,
+                    "download": dl_id,
+                    "navigation": nav_val,
+                    "status": "canceled",
+                    "timestamp": now_millis(),
+                    "url": dl.url,
+                    "userContext": uc,
+                }),
+            );
+            return;
+        }
+        policy
+    };
+    let EffectiveDownloadPolicy::Allowed(dest_dir) = policy else {
+        return;
+    };
+    let fname = dl.suggested_filename.clone();
+    let bytes = dl.bytes;
+    let written =
+        tokio::task::spawn_blocking(move || write_download_file(&dest_dir, &fname, &bytes))
+            .await
+            .ok()
+            .and_then(Result::ok);
+    let guard = hub.lock().await;
+    let Some(session) = guard.sessions.get(sid) else {
+        return;
+    };
+    let end_payload = match written {
+        Some(path) => json!({
+            "context": frame_id,
+            "download": dl_id,
+            "filepath": path.to_string_lossy(),
+            "navigation": nav_val,
+            "status": "complete",
+            "timestamp": now_millis(),
+            "url": dl.url,
+            "userContext": uc,
+        }),
+        None => json!({
+            "context": frame_id,
+            "download": dl_id,
+            "navigation": nav_val,
+            "status": "canceled",
+            "timestamp": now_millis(),
+            "url": dl.url,
+            "userContext": uc,
+        }),
+    };
+    emit_event_locked(
+        session,
+        Some(frame_id),
+        Some(uc),
+        "browsingContext.downloadEnd",
+        end_payload,
+    );
 }
 
 #[cfg(test)]
@@ -338,7 +475,17 @@ mod tests {
             "  Attachment; filename=\"a.txt\"".to_string(),
         );
         assert!(is_attachment_disposition(&h));
+        assert_eq!(extract_disposition_filename(&h).as_deref(), Some("a.txt"));
+        h.insert(
+            "Content-Disposition".to_string(),
+            "attachment; filename=bare_name.bin".to_string(),
+        );
+        assert_eq!(
+            extract_disposition_filename(&h).as_deref(),
+            Some("bare_name.bin")
+        );
         h.insert("Content-Disposition".to_string(), "inline".to_string());
         assert!(!is_attachment_disposition(&h));
+        assert_eq!(extract_disposition_filename(&h), None);
     }
 }

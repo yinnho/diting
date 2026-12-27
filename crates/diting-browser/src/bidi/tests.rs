@@ -132,6 +132,30 @@ impl BidiTestClient {
         self.events.len()
     }
 
+    async fn pump_for(&mut self, dur: Duration) {
+        let deadline = Instant::now() + dur;
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, self.ws.next()).await {
+                Ok(Some(Ok(WsMsg::Text(text)))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        if v.get("type").and_then(Value::as_str) == Some("event") {
+                            self.events.push(v);
+                        } else if let Some(id) = v.get("id").and_then(Value::as_u64) {
+                            self.responses.insert(id, v);
+                        }
+                    }
+                }
+                Ok(Some(Ok(WsMsg::Ping(p)))) => {
+                    let _ = self.ws.send(WsMsg::Pong(p)).await;
+                }
+                _ => break,
+            }
+        }
+    }
+
     async fn wait_event_since(
         &mut self,
         since: usize,
@@ -144,14 +168,36 @@ impl BidiTestClient {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !rem.is_zero(),
-                "timed out waiting for BiDi event ({label}); seen since {since}: {:?}",
-                &self.events[since..]
-            );
-            let frame = self.pump_once(rem).await;
-            if frame.get("type").and_then(Value::as_str) == Some("event") && pred(&frame) {
-                return frame;
+            if rem.is_zero() {
+                panic!(
+                    "timed out waiting for BiDi event ({label}); seen since {since}: {:?}",
+                    &self.events[since..]
+                );
+            }
+            match tokio::time::timeout(rem, self.ws.next()).await {
+                Ok(Some(Ok(WsMsg::Text(text)))) => {
+                    let v: Value =
+                        serde_json::from_str(&text).expect("BiDi WS frame must be valid JSON");
+                    if v.get("type").and_then(Value::as_str) == Some("event") {
+                        self.events.push(v.clone());
+                        if pred(&v) {
+                            return v;
+                        }
+                    } else if let Some(id) = v.get("id").and_then(Value::as_u64) {
+                        self.responses.insert(id, v);
+                    }
+                }
+                Ok(Some(Ok(WsMsg::Ping(payload)))) => {
+                    let _ = self.ws.send(WsMsg::Pong(payload)).await;
+                }
+                Ok(Some(Ok(WsMsg::Pong(_)))) => {}
+                Ok(other) => {
+                    panic!("unexpected BiDi WS frame while waiting for {label}: {other:?}")
+                }
+                Err(_) => panic!(
+                    "timed out waiting for BiDi event ({label}); seen since {since}: {:?}",
+                    &self.events[since..]
+                ),
             }
         }
     }
@@ -1053,5 +1099,679 @@ async fn bidi_e2e_fast_lane_network_intercept_dialog_storage_and_security() {
     client.call_ok("session.end", json!({})).await;
     client.close().await;
     fixture_server.abort();
+    server.abort();
+}
+
+async fn spawn_nav_events_fixture_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    diting::diting_net::client::set_allow_private_network(true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let app = Router::new()
+        .route(
+            "/empty",
+            get(|| async { Html("<!doctype html><html><body>empty</body></html>") }),
+        )
+        .route(
+            "/dest",
+            get(|| async { Html("<!doctype html><html><body>dest</body></html>") }),
+        )
+        .route(
+            "/beforeunload",
+            get(|| async {
+                Html(
+                    "<!doctype html><html><body><script>\
+                     window.addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = ''; });\
+                     </script>bu</body></html>",
+                )
+            }),
+        )
+        .route(
+            "/redir-script",
+            get(move || async move {
+                Html(format!(
+                    "<!doctype html><html><body><script>window.location='http://127.0.0.1:{port}/dest';</script></body></html>"
+                ))
+            }),
+        )
+        .route(
+            "/redir-meta",
+            get(move || async move {
+                Html(format!(
+                    "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url=http://127.0.0.1:{port}/dest\"></head><body></body></html>"
+                ))
+            }),
+        )
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Html("<!doctype html><html><body>slow</body></html>")
+            }),
+        )
+        .route(
+            "/csp-meta-iframe",
+            get(move || async move {
+                Html(format!(
+                    "<!doctype html><html><head>\
+                     <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'\" />\
+                     </head><body><iframe src=\"http://localhost:{port}/dest\"></iframe></body></html>"
+                ))
+            }),
+        )
+        .route(
+            "/xfo-deny",
+            get(|| async {
+                (
+                    [("x-frame-options", "DENY")],
+                    Html("<!doctype html><html><body>denied</body></html>"),
+                )
+            }),
+        )
+        .route(
+            "/xfo-parent",
+            get(move || async move {
+                Html(format!(
+                    "<!doctype html><html><body><iframe src=\"http://127.0.0.1:{port}/xfo-deny\"></iframe></body></html>"
+                ))
+            }),
+        )
+        .route(
+            "/coep-parent",
+            get(move || async move {
+                (
+                    [("cross-origin-embedder-policy", "require-corp")],
+                    Html(format!(
+                        "<!doctype html><html><body><iframe src=\"http://localhost:{port}/dest\"></iframe></body></html>"
+                    )),
+                )
+            }),
+        )
+        .route(
+            "/with-iframe",
+            get(move || async move {
+                Html(format!(
+                    "<!doctype html><html><body><iframe src=\"http://127.0.0.1:{port}/dest\"></iframe></body></html>"
+                ))
+            }),
+        )
+        .route(
+            "/dl-attach",
+            get(|| async {
+                (
+                    [
+                        ("content-type", "text/plain"),
+                        ("content-disposition", "attachment; filename=other.txt"),
+                    ],
+                    "hello-download",
+                )
+            }),
+        )
+        .route(
+            "/dl-blank-page",
+            get(move || async move {
+                Html(format!(
+                    "<!doctype html><html><body>\
+                     <a id=\"lnk\" target=\"_blank\" href=\"http://127.0.0.1:{port}/dl-attach\">dl</a>\
+                     </body></html>"
+                ))
+            }),
+        );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn bidi_e2e_navigation_events_history_blocking_and_downloads() {
+    let (_app, addr, server) = spawn_bidi_server().await;
+    let (faddr, fserver) = spawn_nav_events_fixture_server().await;
+    let base = format!("http://{faddr}");
+    let alt_base = format!("http://localhost:{}", faddr.port());
+
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    client
+        .call_ok(
+            "session.new",
+            json!({"capabilities": {"alwaysMatch": {"unhandledPromptBehavior": {"beforeUnload": "ignore"}}}}),
+        )
+        .await;
+    client
+        .call_ok("session.subscribe", json!({"events": ["browsingContext"]}))
+        .await;
+    let tree = client.call_ok("browsingContext.getTree", json!({})).await;
+    let cid = tree["contexts"][0]["context"]
+        .as_str()
+        .expect("context id")
+        .to_string();
+
+    // 1. beforeunload prompt: navigationStarted BEFORE userPromptOpened, dismiss -> navigationFailed, accept -> ok, close -> no deadlock.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/beforeunload"), "wait": "complete"}),
+        )
+        .await;
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({"expression": "1", "target": {"context": cid}, "awaitPromise": false, "userActivation": true}),
+        )
+        .await;
+    let m1 = client.event_mark();
+    let nav_dismiss_id = client
+        .send(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/dest"), "wait": "none"}),
+        )
+        .await;
+    let started_bu = client
+        .wait_event_since(m1, "beforeunload navigationStarted", |e| {
+            e["method"] == "browsingContext.navigationStarted" && e["params"]["context"] == cid
+        })
+        .await;
+    let prompt_bu = client
+        .wait_event_since(m1, "beforeunload userPromptOpened", |e| {
+            e["method"] == "browsingContext.userPromptOpened"
+                && e["params"]["type"] == "beforeunload"
+        })
+        .await;
+    assert_eq!(prompt_bu["params"]["handler"], "ignore");
+    client
+        .call_ok(
+            "browsingContext.handleUserPrompt",
+            json!({"context": cid, "accept": false}),
+        )
+        .await;
+    let failed_bu = client
+        .wait_event_since(m1, "beforeunload navigationFailed", |e| {
+            e["method"] == "browsingContext.navigationFailed"
+                && e["params"]["navigation"] == started_bu["params"]["navigation"]
+        })
+        .await;
+    assert_eq!(failed_bu["params"]["url"], format!("{base}/dest"));
+    let _ = client.wait_response(nav_dismiss_id).await;
+
+    // Closing a tab with an open beforeunload prompt must not deadlock on Context lane.
+    let tab2 = client
+        .call_ok("browsingContext.create", json!({"type": "tab"}))
+        .await;
+    let cid2 = tab2["context"].as_str().unwrap().to_string();
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid2, "url": format!("{base}/beforeunload"), "wait": "complete"}),
+        )
+        .await;
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({"expression": "1", "target": {"context": cid2}, "awaitPromise": false, "userActivation": true}),
+        )
+        .await;
+    let m_close = client.event_mark();
+    let _nav_hang_id = client
+        .send(
+            "browsingContext.navigate",
+            json!({"context": cid2, "url": format!("{base}/dest"), "wait": "none"}),
+        )
+        .await;
+    client
+        .wait_event_since(m_close, "tab2 beforeunload opened", |e| {
+            e["method"] == "browsingContext.userPromptOpened" && e["params"]["context"] == cid2
+        })
+        .await;
+    client
+        .call_ok("browsingContext.close", json!({"context": cid2}))
+        .await;
+
+    // Accept beforeunload on cid so we can proceed cleanly.
+    let m1b = client.event_mark();
+    let nav_acc_id = client
+        .send(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/empty"), "wait": "complete"}),
+        )
+        .await;
+    let started_acc = client
+        .wait_event_since(m1b, "accept navigationStarted", |e| {
+            e["method"] == "browsingContext.navigationStarted" && e["params"]["context"] == cid
+        })
+        .await;
+    client
+        .wait_event_since(m1b, "accept userPromptOpened", |e| {
+            e["method"] == "browsingContext.userPromptOpened" && e["params"]["context"] == cid
+        })
+        .await;
+    client
+        .call_ok(
+            "browsingContext.handleUserPrompt",
+            json!({"context": cid, "accept": true}),
+        )
+        .await;
+    let acc_resp = client.wait_response(nav_acc_id).await;
+    assert_eq!(acc_resp["type"], "success", "{acc_resp}");
+    assert_eq!(
+        acc_resp["result"]["navigation"],
+        started_acc["params"]["navigation"]
+    );
+
+    // 2. Client-side redirect chain (script + meta http-equiv): 2 navigationStarted + navigationAborted.
+    let m2 = client.event_mark();
+    let r_script = client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/redir-script"), "wait": "none"}),
+        )
+        .await;
+    client
+        .wait_event_since(m2, "script redirect hop2 navigationStarted", |e| {
+            e["method"] == "browsingContext.navigationStarted"
+                && e["params"]["url"] == format!("{base}/dest")
+        })
+        .await;
+    let aborted = client
+        .wait_event_since(m2, "script redirect hop1 navigationAborted", |e| {
+            e["method"] == "browsingContext.navigationAborted"
+                && e["params"]["navigation"] == r_script["navigation"]
+        })
+        .await;
+    assert_eq!(aborted["params"]["url"], format!("{base}/redir-script"));
+
+    let m2b = client.event_mark();
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/redir-meta"), "wait": "complete"}),
+        )
+        .await;
+    client
+        .wait_event_since(m2b, "meta redirect hop1", |e| {
+            e["method"] == "browsingContext.navigationStarted"
+                && e["params"]["url"] == format!("{base}/redir-meta")
+        })
+        .await;
+    client
+        .wait_event_since(m2b, "meta redirect hop2", |e| {
+            e["method"] == "browsingContext.navigationStarted"
+                && e["params"]["url"] == format!("{base}/dest")
+        })
+        .await;
+
+    // 3. Preempted slow navigation (test_with_new_navigation).
+    let m3 = client.event_mark();
+    let slow_nav = client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/slow"), "wait": "none"}),
+        )
+        .await;
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/empty"), "wait": "none"}),
+        )
+        .await;
+    let preempted = client
+        .wait_event_since(m3, "preempted slow navigationFailed", |e| {
+            e["method"] == "browsingContext.navigationFailed"
+                && e["params"]["navigation"] == slow_nav["navigation"]
+        })
+        .await;
+    assert_eq!(preempted["params"]["url"], format!("{base}/slow"));
+
+    // 4. Blocked iframes: CSP meta, X-Frame-Options DENY, COEP require-corp.
+    for (path, expected_iframe_url) in [
+        ("/csp-meta-iframe", format!("{alt_base}/dest")),
+        ("/xfo-parent", format!("{base}/xfo-deny")),
+        ("/coep-parent", format!("{alt_base}/dest")),
+    ] {
+        let mf = client.event_mark();
+        client
+            .call_ok(
+                "browsingContext.navigate",
+                json!({"context": cid, "url": format!("{base}{path}"), "wait": "complete"}),
+            )
+            .await;
+        let failed = client
+            .wait_event_since(mf, &format!("blocked iframe {path}"), |e| {
+                e["method"] == "browsingContext.navigationFailed"
+                    && e["params"]["url"] == expected_iframe_url
+            })
+            .await;
+        let started = client
+            .wait_event_since(mf, &format!("blocked iframe started {path}"), |e| {
+                e["method"] == "browsingContext.navigationStarted"
+                    && e["params"]["navigation"] == failed["params"]["navigation"]
+            })
+            .await;
+        assert_eq!(started["params"]["context"], failed["params"]["context"]);
+        assert_ne!(failed["params"]["context"], cid);
+    }
+
+    // 5. test_close_iframe: navigate(iframe, /slow, wait="none") then reload(top, wait="none").
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/with-iframe"), "wait": "complete"}),
+        )
+        .await;
+    let t_ifr = client
+        .call_ok("browsingContext.getTree", json!({"root": cid}))
+        .await;
+    let ifid = t_ifr["contexts"][0]["children"][0]["context"]
+        .as_str()
+        .expect("iframe context")
+        .to_string();
+    let m5 = client.event_mark();
+    let if_slow = client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": ifid, "url": format!("{base}/slow"), "wait": "none"}),
+        )
+        .await;
+    client
+        .call_ok(
+            "browsingContext.reload",
+            json!({"context": cid, "wait": "none"}),
+        )
+        .await;
+    let if_fail = client
+        .wait_event_since(m5, "iframe reload navigationFailed", |e| {
+            e["method"] == "browsingContext.navigationFailed"
+                && e["params"]["context"] == ifid
+                && e["params"]["navigation"] == if_slow["navigation"]
+        })
+        .await;
+    assert_eq!(if_fail["params"]["url"], format!("{base}/slow"));
+
+    // 6. historyUpdated (pushState/replaceState/back/forward + document.open in iframe).
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/empty"), "wait": "complete"}),
+        )
+        .await;
+    let m6 = client.event_mark();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "history.pushState(null, null, '#foo'); history.pushState(null, null, '#foo'); history.replaceState({}, null);",
+                "target": {"context": cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    client.pump_for(Duration::from_millis(60)).await;
+    let hist_evs: Vec<&Value> = client.events[m6..]
+        .iter()
+        .filter(|e| e["method"] == "browsingContext.historyUpdated")
+        .collect();
+    let frag_evs: Vec<&Value> = client.events[m6..]
+        .iter()
+        .filter(|e| e["method"] == "browsingContext.fragmentNavigated")
+        .collect();
+    assert_eq!(hist_evs.len(), 3, "expected 3 historyUpdated: {hist_evs:?}");
+    assert!(
+        frag_evs.is_empty(),
+        "expected 0 fragmentNavigated on pushState/replaceState: {frag_evs:?}"
+    );
+
+    // history.pushState x2 + back + forward -> 4 historyUpdated, 0 fragmentNavigated.
+    let m6_bf = client.event_mark();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "history.pushState({}, '', 't1.html'); history.pushState({}, '', 't2.html');",
+                "target": {"context": cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    client.pump_for(Duration::from_millis(40)).await;
+    let bf_h1: Vec<&Value> = client.events[m6_bf..]
+        .iter()
+        .filter(|e| e["method"] == "browsingContext.historyUpdated")
+        .collect();
+    assert_eq!(
+        bf_h1.len(),
+        2,
+        "expected 2 historyUpdated for pushState x2: {bf_h1:?}"
+    );
+    let m6_back = client.event_mark();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({"expression": "history.back();", "target": {"context": cid}, "awaitPromise": false}),
+        )
+        .await;
+    client
+        .wait_event_since(m6_back, "history.back historyUpdated", |e| {
+            e["method"] == "browsingContext.historyUpdated"
+                && e["params"]["url"] == format!("{base}/t1.html")
+        })
+        .await;
+    let m6_fwd = client.event_mark();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({"expression": "history.forward();", "target": {"context": cid}, "awaitPromise": false}),
+        )
+        .await;
+    client
+        .wait_event_since(m6_fwd, "history.forward historyUpdated", |e| {
+            e["method"] == "browsingContext.historyUpdated"
+                && e["params"]["url"] == format!("{base}/t2.html")
+        })
+        .await;
+    client.pump_for(Duration::from_millis(60)).await;
+    let bf_h_all: Vec<&Value> = client.events[m6_bf..]
+        .iter()
+        .filter(|e| e["method"] == "browsingContext.historyUpdated")
+        .collect();
+    let bf_f_all: Vec<&Value> = client.events[m6_bf..]
+        .iter()
+        .filter(|e| e["method"] == "browsingContext.fragmentNavigated")
+        .collect();
+    assert_eq!(
+        bf_h_all.len(),
+        4,
+        "expected 4 historyUpdated across push/back/forward: {bf_h_all:?}"
+    );
+    assert!(
+        bf_f_all.is_empty(),
+        "expected 0 fragmentNavigated: {bf_f_all:?}"
+    );
+
+    // document.open in dynamically created iframe.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/empty"), "wait": "complete"}),
+        )
+        .await;
+    let m6b = client.event_mark();
+    client
+        .call_ok(
+            "script.callFunction",
+            json!({
+                "functionDeclaration": "() => { const f = document.createElement('iframe'); document.body.append(f); f.contentDocument.open(); return new Promise(r => { window.onhashchange = () => { f.contentDocument.open(); r(); }; window.location.hash = 'heya'; }); }",
+                "target": {"context": cid},
+                "awaitPromise": true
+            }),
+        )
+        .await;
+    let created_if = client
+        .wait_event_since(m6b, "dynamic iframe contextCreated", |e| {
+            e["method"] == "browsingContext.contextCreated" && e["params"]["parent"] == cid
+        })
+        .await;
+    let dyn_ifid = created_if["params"]["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.pump_for(Duration::from_millis(60)).await;
+    let all_open_hists: Vec<&Value> = client.events[m6b..]
+        .iter()
+        .filter(|e| e["method"] == "browsingContext.historyUpdated")
+        .collect();
+    let hash_frags: Vec<&Value> = client.events[m6b..]
+        .iter()
+        .filter(|e| {
+            e["method"] == "browsingContext.fragmentNavigated" && e["params"]["context"] == cid
+        })
+        .collect();
+    assert_eq!(
+        all_open_hists.len(),
+        2,
+        "expected exactly 2 historyUpdated (iframe only, no spurious top): {:?}",
+        &client.events[m6b..]
+    );
+    assert_eq!(all_open_hists[0]["params"]["context"], dyn_ifid);
+    assert_eq!(all_open_hists[0]["params"]["url"], format!("{base}/empty"));
+    assert_eq!(all_open_hists[1]["params"]["context"], dyn_ifid);
+    assert_eq!(all_open_hists[1]["params"]["url"], format!("{base}/empty"));
+    assert_eq!(
+        hash_frags.len(),
+        1,
+        "expected 1 fragmentNavigated: {hash_frags:?}"
+    );
+    assert_eq!(hash_frags[0]["params"]["url"], format!("{base}/empty#heya"));
+
+    // 7a. download_will_begin: target="_blank" Content-Disposition: attachment.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/dl-blank-page"), "wait": "complete"}),
+        )
+        .await;
+    let m7a = client.event_mark();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "document.getElementById('lnk').click()",
+                "target": {"context": cid},
+                "awaitPromise": true,
+                "userActivation": true
+            }),
+        )
+        .await;
+    let dl_begin = client
+        .wait_event_since(m7a, "blank downloadWillBegin", |e| {
+            e["method"] == "browsingContext.downloadWillBegin" && e["params"]["context"] == cid
+        })
+        .await;
+    let dl_nav = client
+        .wait_event_since(m7a, "blank download navigationStarted", |e| {
+            e["method"] == "browsingContext.navigationStarted"
+                && e["params"]["context"] == cid
+                && e["params"]["navigation"] == dl_begin["params"]["navigation"]
+        })
+        .await;
+    assert_eq!(dl_begin["params"]["suggestedFilename"], "other.txt");
+    assert_eq!(dl_nav["params"]["url"], format!("{base}/dl-attach"));
+    client
+        .wait_event_since(m7a, "blank downloadEnd", |e| {
+            e["method"] == "browsingContext.downloadEnd"
+                && e["params"]["download"] == dl_begin["params"]["download"]
+        })
+        .await;
+
+    // 7b. download_will_begin: iframe.src = Content-Disposition: attachment.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/with-iframe"), "wait": "complete"}),
+        )
+        .await;
+    let t_dl_if = client
+        .call_ok("browsingContext.getTree", json!({"root": cid}))
+        .await;
+    let dl_ifid = t_dl_if["contexts"][0]["children"][0]["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let m7b = client.event_mark();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": format!("document.querySelector('iframe').src = '{base}/dl-attach';"),
+                "target": {"context": cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    let if_dl_nav = client
+        .wait_event_since(m7b, "iframe download navigationStarted", |e| {
+            e["method"] == "browsingContext.navigationStarted" && e["params"]["context"] == dl_ifid
+        })
+        .await;
+    let if_dl_begin = client
+        .wait_event_since(m7b, "iframe downloadWillBegin", |e| {
+            e["method"] == "browsingContext.downloadWillBegin" && e["params"]["context"] == dl_ifid
+        })
+        .await;
+    assert_eq!(if_dl_begin["params"]["suggestedFilename"], "other.txt");
+    assert_eq!(
+        if_dl_begin["params"]["navigation"],
+        if_dl_nav["params"]["navigation"]
+    );
+    assert_eq!(if_dl_begin["params"]["url"], format!("{base}/dl-attach"));
+    client
+        .wait_event_since(m7b, "iframe downloadEnd", |e| {
+            e["method"] == "browsingContext.downloadEnd"
+                && e["params"]["download"] == if_dl_begin["params"]["download"]
+        })
+        .await;
+
+    // 8. window.open with URL emits navigationStarted; about:blank?test does NOT.
+    let m8 = client.event_mark();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": format!("window.open('{base}/dest');"),
+                "target": {"context": cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    let pop_nav = client
+        .wait_event_since(m8, "window.open URL navigationStarted", |e| {
+            e["method"] == "browsingContext.navigationStarted"
+                && e["params"]["url"] == format!("{base}/dest")
+        })
+        .await;
+    assert_ne!(pop_nav["params"]["context"], cid);
+
+    let m8b = client.event_mark();
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "window.open('about:blank?test');",
+                "target": {"context": cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    client.pump_for(Duration::from_millis(80)).await;
+    let blank_pop_navs: Vec<&Value> = client.events[m8b..]
+        .iter()
+        .filter(|e| e["method"] == "browsingContext.navigationStarted")
+        .collect();
+    assert!(
+        blank_pop_navs.is_empty(),
+        "window.open('about:blank?test') must not emit navigationStarted: {blank_pop_navs:?}"
+    );
+
+    client.call_ok("session.end", json!({})).await;
+    client.close().await;
+    fserver.abort();
     server.abort();
 }

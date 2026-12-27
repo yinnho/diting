@@ -12,9 +12,30 @@ pub(crate) const BIDI_DOM_HOOKS_BODY_JS: &str = r#"
 // ---- BiDi DOM hooks (historyUpdated, fragmentNavigated, fileDialog, popups, userActivation) ----
 var _EV_PFX = '\x00__diting_bidi_ev__:';
 var _markTrusted = (__c && typeof __c.markTrusted === 'function') ? __c.markTrusted : null;
+var _evEmit = (__wd && typeof __wd.__bidiEmit === 'function') ? __wd.__bidiEmit : _origConLog;
+var _getNodeId = typeof globalThis._nodeId === 'function' ? globalThis._nodeId : null;
+function _frameIdOf(el) {
+  if (!el) return '';
+  if (_getNodeId) {
+    try {
+      var nid = _getNodeId(el);
+      if (nid !== null && nid !== undefined && nid !== '') return 'iframe-' + nid;
+    } catch (e) {}
+  }
+  try {
+    if (__c && typeof __c.listFrames === 'function' && typeof __c.findIframeById === 'function') {
+      var fs = __c.listFrames();
+      for (var i = 0; i < fs.length; i++) {
+        var id = fs[i] && fs[i].frameId;
+        if (id && __c.findIframeById(id) === el) return id;
+      }
+    }
+  } catch (e) {}
+  return '';
+}
 function _emitBidiEv(obj) {
-  if (!_origConLog) return;
-  try { _origConLog(_EV_PFX + __toJson(obj)); } catch (e) {}
+  if (!_evEmit) return;
+  try { _evEmit(_EV_PFX + __toJson(obj)); } catch (e) {}
 }
 function _hasAct(w) {
   try { if (w && w.navigator && w.navigator.userActivation && w.navigator.userActivation.isActive) return true; } catch (e) {}
@@ -143,42 +164,55 @@ function _resolveUrlStr(raw) {
     return '' + new URL('' + raw, base || undefined);
   } catch (e) { return '' + raw; }
 }
+var _inLocFrag = false;
 try {
+  var _inHistWrap = false;
+  function _wrapHistMethod(target, name) {
+    if (!target) return;
+    var orig = target[name];
+    if (typeof orig !== 'function' || orig.__bidiHistWrapped) return;
+    var wrapped = function() {
+      if (_inHistWrap || _inLocFrag) return _FnCall.call(_FnApply, orig, this, arguments);
+      _inHistWrap = true;
+      var r;
+      try {
+        r = _FnCall.call(_FnApply, orig, this, arguments);
+      } finally {
+        _inHistWrap = false;
+      }
+      if (!globalThis.__diting_bidi_frag_cmd) {
+        try {
+          var ev = _OCreate(null);
+          ev.e = 'historyUpdated';
+          ev.u = globalThis.location ? ('' + globalThis.location.href) : '';
+          ev.hp = true;
+          _emitBidiEv(ev);
+        } catch (e) {}
+      }
+      return r;
+    };
+    try { wrapped.__bidiHistWrapped = true; } catch (e) {}
+    try { target[name] = wrapped; } catch (e) {
+      try { _ODef(target, name, { value: wrapped, configurable: true, writable: true, enumerable: true }); } catch (e2) {}
+    }
+  }
+  if (globalThis.history) {
+    _wrapHistMethod(globalThis.history, 'pushState');
+    _wrapHistMethod(globalThis.history, 'replaceState');
+  }
   if (typeof History === 'function' && History.prototype) {
-    var _origPush = History.prototype.pushState;
-    if (typeof _origPush === 'function') {
-      History.prototype.pushState = function pushState() {
-        var r = _FnCall.call(_FnApply, _origPush, this, arguments);
-        try {
-          var ev = _OCreate(null);
-          ev.e = 'historyUpdated';
-          ev.u = globalThis.location ? ('' + globalThis.location.href) : '';
-          _emitBidiEv(ev);
-        } catch (e) {}
-        return r;
-      };
-    }
-    var _origReplace = History.prototype.replaceState;
-    if (typeof _origReplace === 'function') {
-      History.prototype.replaceState = function replaceState() {
-        var r = _FnCall.call(_FnApply, _origReplace, this, arguments);
-        try {
-          var ev = _OCreate(null);
-          ev.e = 'historyUpdated';
-          ev.u = globalThis.location ? ('' + globalThis.location.href) : '';
-          _emitBidiEv(ev);
-        } catch (e) {}
-        return r;
-      };
-    }
+    _wrapHistMethod(History.prototype, 'pushState');
+    _wrapHistMethod(History.prototype, 'replaceState');
   }
 } catch (e) {}
 try {
   if (typeof globalThis.addEventListener === 'function') {
     globalThis.addEventListener('popstate', function() {
+      if (globalThis.__diting_bidi_frag_cmd || _inLocFrag) return;
       var ev = _OCreate(null);
       ev.e = 'historyUpdated';
       ev.u = globalThis.location ? ('' + globalThis.location.href) : '';
+      ev.ps = true;
       _emitBidiEv(ev);
     }, true);
     globalThis.addEventListener('hashchange', function() {
@@ -186,8 +220,77 @@ try {
       var ev = _OCreate(null);
       ev.e = 'fragmentNavigated';
       ev.u = globalThis.location ? ('' + globalThis.location.href) : '';
+      ev.hc = true;
       _emitBidiEv(ev);
     }, true);
+  }
+} catch (e) {}
+try {
+  if (typeof HTMLIFrameElement === 'function' && HTMLIFrameElement.prototype) {
+    var _openWrapped = new _WSet();
+    var _cdDesc = _OGopd(HTMLIFrameElement.prototype, 'contentDocument');
+    if (_cdDesc && typeof _cdDesc.get === 'function' && _cdDesc.configurable) {
+      _ODef(HTMLIFrameElement.prototype, 'contentDocument', {
+        get: function() {
+          var doc = _FnCall.call(_cdDesc.get, this);
+          if (doc && typeof doc === 'object' && !_FnCall.call(_WSetHas, _openWrapped, doc)) {
+            _FnCall.call(_WSetAdd, _openWrapped, doc);
+            var origOpen = doc.open;
+            if (typeof origOpen === 'function') {
+              var frameEl = this;
+              try {
+                _ODef(doc, 'open', {
+                  value: function open() {
+                    var res = _FnCall.call(_FnApply, origOpen, this, arguments);
+                    try {
+                      var fid = _frameIdOf(frameEl);
+                      if (fid) {
+                        var ev = _OCreate(null);
+                        ev.e = 'historyUpdated';
+                        ev.c = fid;
+                        ev.u = _baseNoHash(globalThis.location ? ('' + globalThis.location.href) : '');
+                        _emitBidiEv(ev);
+                      }
+                    } catch (e) {}
+                    return res;
+                  },
+                  configurable: true, writable: true, enumerable: true
+                });
+              } catch (e) {}
+            }
+          }
+          return doc;
+        },
+        configurable: true, enumerable: true
+      });
+    }
+    var _ifSrcD = _OGopd(HTMLIFrameElement.prototype, 'src');
+    if (_ifSrcD && typeof _ifSrcD.set === 'function' && _ifSrcD.configurable) {
+      _ODef(HTMLIFrameElement.prototype, 'src', {
+        get: _ifSrcD.get,
+        set: function(v) {
+          try {
+            if (this && this.isConnected && !globalThis.__diting_bidi_child_nav_cmd) {
+              var raw = (v === undefined || v === null) ? '' : ('' + v);
+              var resolved = raw ? _resolveUrlStr(raw) : '';
+              var prevRaw = typeof this.getAttribute === 'function' ? (this.getAttribute('src') || '') : '';
+              var prevRes = prevRaw ? _resolveUrlStr(prevRaw) : '';
+              var sameFrag = resolved && _FnCall.call(_StrIndexOf, resolved, '#') !== -1 && prevRes && _baseNoHash(prevRes) === _baseNoHash(resolved);
+              var fid = _frameIdOf(this);
+              if (fid && resolved && resolved !== 'about:blank' && !sameFrag) {
+                var ev = _OCreate(null);
+                ev.e = 'childNavStart';
+                ev.c = fid;
+                ev.u = resolved;
+                _emitBidiEv(ev);
+              }
+            }
+          } catch (e) {}
+          _FnCall.call(_ifSrcD.set, this, v);
+        },
+        configurable: true, enumerable: true
+      });
+    }
   }
 } catch (e) {}
 try {
@@ -203,7 +306,9 @@ try {
           var before = globalThis.location ? ('' + globalThis.location.href) : '';
           var resolved = _resolveUrlStr(u);
           var sameFrag = _FnCall.call(_StrIndexOf, resolved, '#') !== -1 && _baseNoHash(before) === _baseNoHash(resolved) && _baseNoHash(before) !== '' && _baseNoHash(before) !== 'about:blank';
-          var r = _FnCall.call(_FnApply, orig, this, arguments);
+          _inLocFrag = true;
+          var r;
+          try { r = _FnCall.call(_FnApply, orig, this, arguments); } finally { _inLocFrag = false; }
           if (sameFrag && !globalThis.__diting_bidi_frag_cmd) {
             var ev = _OCreate(null);
             ev.e = 'fragmentNavigated';
@@ -227,11 +332,32 @@ try {
         var before = globalThis.location ? ('' + globalThis.location.href) : '';
         var resolved = _resolveUrlStr(v);
         var sameFrag = _FnCall.call(_StrIndexOf, resolved, '#') !== -1 && _baseNoHash(before) === _baseNoHash(resolved) && _baseNoHash(before) !== '' && _baseNoHash(before) !== 'about:blank';
-        _FnCall.call(_locHrefD.set, this, v);
+        _inLocFrag = true;
+        try { _FnCall.call(_locHrefD.set, this, v); } finally { _inLocFrag = false; }
         if (sameFrag && !globalThis.__diting_bidi_frag_cmd) {
           var ev = _OCreate(null);
           ev.e = 'fragmentNavigated';
           ev.u = resolved;
+          _emitBidiEv(ev);
+        }
+      },
+      configurable: true, enumerable: true
+    });
+  }
+  var _locHashD = _OGopd(_locProto, 'hash') || (_locObj && _OGopd(_locObj, 'hash'));
+  if (_locHashD && typeof _locHashD.set === 'function' && _locHashD.configurable) {
+    var _hashHost = _OGopd(_locProto, 'hash') ? _locProto : _locObj;
+    _ODef(_hashHost, 'hash', {
+      get: _locHashD.get,
+      set: function(v) {
+        var before = globalThis.location ? ('' + globalThis.location.href) : '';
+        _inLocFrag = true;
+        try { _FnCall.call(_locHashD.set, this, v); } finally { _inLocFrag = false; }
+        var after = globalThis.location ? ('' + globalThis.location.href) : '';
+        if (after && after !== before && !globalThis.__diting_bidi_frag_cmd) {
+          var ev = _OCreate(null);
+          ev.e = 'fragmentNavigated';
+          ev.u = after;
           _emitBidiEv(ev);
         }
       },
@@ -246,7 +372,8 @@ try {
         var before = globalThis.location ? ('' + globalThis.location.href) : '';
         var resolved = _resolveUrlStr(v);
         var sameFrag = _FnCall.call(_StrIndexOf, resolved, '#') !== -1 && _baseNoHash(before) === _baseNoHash(resolved) && _baseNoHash(before) !== '' && _baseNoHash(before) !== 'about:blank';
-        _FnCall.call(_docLocD.set, this, v);
+        _inLocFrag = true;
+        try { _FnCall.call(_docLocD.set, this, v); } finally { _inLocFrag = false; }
         if (sameFrag && !globalThis.__diting_bidi_frag_cmd) {
           var ev = _OCreate(null);
           ev.e = 'fragmentNavigated';

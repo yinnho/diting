@@ -98,7 +98,15 @@ async fn handle_push_network_event(
     row: NetworkEvent,
     ts: u64,
 ) -> bool {
-    let (uc, need_resp_body) = {
+    let is_attachment = super::downloads::is_attachment_disposition(&row.response_headers);
+    let final_url = if !row.final_url.is_empty() {
+        row.final_url.as_str()
+    } else if let Some(last) = row.redirects.last() {
+        last.url.as_str()
+    } else {
+        row.url.as_str()
+    };
+    let (uc, need_resp_body, child_dl_match) = {
         let mut guard = hub.lock().await;
         let Some(session) = guard.sessions.get_mut(sid) else {
             return false;
@@ -121,9 +129,44 @@ async fn handle_push_network_event(
                 pd.as_bytes().to_vec(),
             );
         }
+        let child_dl = if is_attachment && (200..=399).contains(&row.status) {
+            let mut matched: Option<(String, String)> = None;
+            for cf in session.extras.child_frames.values_mut() {
+                if cf.top_context_id != context_id {
+                    continue;
+                }
+                let url_hit = cf.pending_nav.as_ref().is_some_and(|(_, pu, _)| {
+                    pu == &row.url || pu == final_url || row.redirects.iter().any(|h| &h.url == pu)
+                });
+                if url_hit && let Some((nav_id, _, _)) = cf.pending_nav.take() {
+                    matched = Some((cf.frame_id.clone(), nav_id));
+                    break;
+                }
+            }
+            matched
+        } else {
+            if row.status > 0 {
+                for cf in session.extras.child_frames.values_mut() {
+                    if cf.top_context_id != context_id {
+                        continue;
+                    }
+                    let done_src_nav = cf.pending_nav.as_ref().is_some_and(|(_, pu, from_cmd)| {
+                        !from_cmd
+                            && (pu == &row.url
+                                || pu == final_url
+                                || row.redirects.iter().any(|h| &h.url == pu))
+                    });
+                    if done_src_nav {
+                        cf.pending_nav = None;
+                    }
+                }
+            }
+            None
+        };
         let want_resp = row.status > 0
-            && super::network::has_matching_collector(session, context_id, &uc, "response");
-        (uc, want_resp)
+            && (child_dl.is_some()
+                || super::network::has_matching_collector(session, context_id, &uc, "response"));
+        (uc, want_resp, child_dl)
     };
 
     let resp_bytes = if need_resp_body {
@@ -137,37 +180,73 @@ async fn handle_push_network_event(
         None
     };
 
-    let mut guard = hub.lock().await;
-    let state = &mut *guard;
-    let Some(session) = state.sessions.get_mut(sid) else {
-        return false;
-    };
-    if !session.contexts.contains_key(context_id) {
-        return false;
-    }
-    if let Some(bytes) = resp_bytes {
-        super::network::store_collected_data_locked(
-            session,
-            &row.request_id,
+    let dl_bytes = child_dl_match
+        .as_ref()
+        .map(|_| resp_bytes.clone().unwrap_or_default());
+
+    {
+        let mut guard = hub.lock().await;
+        let state = &mut *guard;
+        let Some(session) = state.sessions.get_mut(sid) else {
+            return false;
+        };
+        if !session.contexts.contains_key(context_id) {
+            return false;
+        }
+        if let Some(bytes) = resp_bytes
+            && super::network::has_matching_collector(session, context_id, &uc, "response")
+        {
+            super::network::store_collected_data_locked(
+                session,
+                &row.request_id,
+                context_id,
+                &uc,
+                "response",
+                bytes,
+            );
+        }
+        let jar = session
+            .user_contexts
+            .get(&uc)
+            .and_then(|rk| state.contexts_reg.jar(rk));
+        for (method, params) in super::network::project_network_event_with_ctx(
+            &row,
             context_id,
-            &uc,
-            "response",
-            bytes,
-        );
+            Some(&uc),
+            None,
+            ts,
+            jar.as_deref(),
+        ) {
+            emit_event_locked(session, Some(context_id), Some(&uc), method, params);
+        }
     }
-    let jar = session
-        .user_contexts
-        .get(&uc)
-        .and_then(|rk| state.contexts_reg.jar(rk));
-    for (method, params) in super::network::project_network_event_with_ctx(
-        &row,
-        context_id,
-        Some(&uc),
-        None,
-        ts,
-        jar.as_deref(),
-    ) {
-        emit_event_locked(session, Some(context_id), Some(&uc), method, params);
+    if let Some((frame_id, child_nav_id)) = child_dl_match {
+        let suggested_filename =
+            super::downloads::extract_disposition_filename(&row.response_headers)
+                .or_else(|| {
+                    url::Url::parse(final_url).ok().and_then(|u| {
+                        u.path_segments()
+                            .and_then(|mut s| s.next_back())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                })
+                .unwrap_or_else(|| "download".to_string());
+        let dl = diting::diting_browser::page::PageDownload {
+            url: final_url.to_string(),
+            suggested_filename,
+            bytes: dl_bytes.unwrap_or_default(),
+        };
+        super::downloads::handle_child_frame_download(
+            hub,
+            sid,
+            &frame_id,
+            &uc,
+            dl,
+            Some(child_nav_id),
+            ts,
+        )
+        .await;
     }
     true
 }
@@ -396,7 +475,11 @@ pub(crate) async fn spawn_context_push(
 
     let handle = tokio::spawn(async move {
         let mut last_attachment_nav: Option<String> = None;
-        while let Some(event) = events.recv().await {
+        let mut peeked: Option<SessionEvent> = None;
+        while let Some(event) = match peeked.take() {
+            Some(ev) => Some(ev),
+            None => events.recv().await,
+        } {
             if let SessionEvent::Barrier(slot) = event {
                 if let Ok(mut g) = slot.lock()
                     && let Some(tx) = g.take()
@@ -457,6 +540,66 @@ pub(crate) async fn spawn_context_push(
                     }
                     continue;
                 }
+                SessionEvent::SameDocument { url, kind } => {
+                    // Brief yield so any concurrent `script.evaluate`/`callFunction`
+                    // reply carrying the exact `BIDI_EV_PREFIX` `historyUpdated` /
+                    // `fragmentNavigated` envelope stamps `last_sd_url` first.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let ts_now = now_millis();
+                    let mut guard = hub.lock().await;
+                    let Some(session) = guard.sessions.get_mut(&sid) else {
+                        break;
+                    };
+                    if !session.contexts.contains_key(&context_id) {
+                        break;
+                    }
+                    let (uc, dup) = {
+                        let slot = session.contexts.get_mut(&context_id).expect("checked");
+                        let is_dup = slot.meta.last_sd_url == url
+                            && ts_now.saturating_sub(slot.meta.last_sd_ts_ms) < 500;
+                        slot.url = url.clone();
+                        if !is_dup {
+                            slot.meta.last_sd_url = url.clone();
+                            slot.meta.last_sd_ts_ms = ts_now;
+                        }
+                        (slot.user_context.clone(), is_dup)
+                    };
+                    if dup {
+                        continue;
+                    }
+                    match kind {
+                        SameDocumentKind::Fragment => {
+                            emit_event_locked(
+                                session,
+                                Some(&context_id),
+                                Some(&uc),
+                                "browsingContext.fragmentNavigated",
+                                json!({
+                                    "context": context_id,
+                                    "navigation": Value::Null,
+                                    "timestamp": ts_now,
+                                    "url": url,
+                                    "userContext": uc,
+                                }),
+                            );
+                        }
+                        SameDocumentKind::History => {
+                            emit_event_locked(
+                                session,
+                                Some(&context_id),
+                                Some(&uc),
+                                "browsingContext.historyUpdated",
+                                json!({
+                                    "context": context_id,
+                                    "timestamp": ts_now,
+                                    "url": url,
+                                    "userContext": uc,
+                                }),
+                            );
+                        }
+                    }
+                    continue;
+                }
                 other => {
                     let mut pending_action = None;
                     {
@@ -501,7 +644,50 @@ pub(crate) async fn spawn_context_push(
                                     continue;
                                 }
                                 if let Some(rest) = text.strip_prefix(BIDI_EV_PREFIX) {
+                                    let effective_rest: std::borrow::Cow<'_, str> = if rest
+                                        .contains("\"hp\":true")
+                                    {
+                                        match events.try_recv() {
+                                            Ok(SessionEvent::Console {
+                                                text: next_text, ..
+                                            }) if next_text
+                                                .strip_prefix(BIDI_EV_PREFIX)
+                                                .and_then(|r2| {
+                                                    super::log::is_hp_ps_fragment_pair(rest, r2)
+                                                })
+                                                .is_some() =>
+                                            {
+                                                let frag_url = next_text
+                                                    .strip_prefix(BIDI_EV_PREFIX)
+                                                    .and_then(|r2| {
+                                                        super::log::is_hp_ps_fragment_pair(rest, r2)
+                                                    })
+                                                    .unwrap_or_default();
+                                                std::borrow::Cow::Owned(
+                                                        json!({"e": "fragmentNavigated", "u": frag_url, "hc": true})
+                                                            .to_string(),
+                                                    )
+                                            }
+                                            Ok(other_ev) => {
+                                                peeked = Some(other_ev);
+                                                std::borrow::Cow::Borrowed(rest)
+                                            }
+                                            Err(_) => std::borrow::Cow::Borrowed(rest),
+                                        }
+                                    } else {
+                                        std::borrow::Cow::Borrowed(rest)
+                                    };
                                     pending_action = super::log::handle_bidi_internal_ev_locked(
+                                        session,
+                                        &context_id,
+                                        &uc,
+                                        &effective_rest,
+                                        ts,
+                                    );
+                                } else if let Some(rest) = text.strip_prefix(
+                                    super::browsing_context_frames::ENGINE_FRAME_EVENT_PREFIX,
+                                ) {
+                                    super::browsing_context_frames::handle_engine_frame_event_locked(
                                         session,
                                         &context_id,
                                         &uc,
@@ -527,54 +713,6 @@ pub(crate) async fn spawn_context_push(
                                         &uc,
                                         entry,
                                     );
-                                }
-                            }
-                            SessionEvent::SameDocument { url, kind } => {
-                                let (uc, dup) = {
-                                    let slot =
-                                        session.contexts.get_mut(&context_id).expect("checked");
-                                    let is_dup = slot.meta.last_sd_url == url
-                                        && ts.saturating_sub(slot.meta.last_sd_ts_ms) < 500;
-                                    slot.url = url.clone();
-                                    if !is_dup {
-                                        slot.meta.last_sd_url = url.clone();
-                                        slot.meta.last_sd_ts_ms = ts;
-                                    }
-                                    (slot.user_context.clone(), is_dup)
-                                };
-                                if dup {
-                                    continue;
-                                }
-                                match kind {
-                                    SameDocumentKind::Fragment => {
-                                        emit_event_locked(
-                                            session,
-                                            Some(&context_id),
-                                            Some(&uc),
-                                            "browsingContext.fragmentNavigated",
-                                            json!({
-                                                "context": context_id,
-                                                "navigation": Value::Null,
-                                                "timestamp": ts,
-                                                "url": url,
-                                                "userContext": uc,
-                                            }),
-                                        );
-                                    }
-                                    SameDocumentKind::History => {
-                                        emit_event_locked(
-                                            session,
-                                            Some(&context_id),
-                                            Some(&uc),
-                                            "browsingContext.historyUpdated",
-                                            json!({
-                                                "context": context_id,
-                                                "timestamp": ts,
-                                                "url": url,
-                                                "userContext": uc,
-                                            }),
-                                        );
-                                    }
                                 }
                             }
                             SessionEvent::WriteNav => {
@@ -685,7 +823,8 @@ pub(crate) async fn spawn_context_push(
                             SessionEvent::Barrier(_)
                             | SessionEvent::Network(_)
                             | SessionEvent::Navigated(_)
-                            | SessionEvent::Download(_) => {}
+                            | SessionEvent::Download(_)
+                            | SessionEvent::SameDocument { .. } => {}
                         }
                     }
                     if let Some(act) = pending_action {

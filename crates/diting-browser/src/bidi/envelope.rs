@@ -290,6 +290,7 @@ pub(crate) fn routing_hint(text: &str) -> (Option<String>, BidiDispatchLane) {
             | "network.failRequest"
             | "network.continueWithAuth"
             | "browsingContext.handleUserPrompt"
+            | "browsingContext.close"
             | "browser.close"
     );
     if immediate {
@@ -467,6 +468,10 @@ mod tests {
             routing_hint(
                 r#"{"id":2,"method":"browsingContext.handleUserPrompt","params":{"context":"c1","accept":true}}"#
             ),
+            (None, BidiDispatchLane::Immediate)
+        );
+        assert_eq!(
+            routing_hint(r#"{"id":5,"method":"browsingContext.close","params":{"context":"c1"}}"#),
             (None, BidiDispatchLane::Immediate)
         );
         assert_eq!(

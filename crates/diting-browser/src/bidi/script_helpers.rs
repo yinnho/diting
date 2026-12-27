@@ -388,6 +388,7 @@ pub(super) async fn sync_child_frames_for_session(
                         url,
                         realm_id: hub::new_realm_id(),
                         sandbox_realms: Default::default(),
+                        pending_nav: None,
                     },
                 );
             }

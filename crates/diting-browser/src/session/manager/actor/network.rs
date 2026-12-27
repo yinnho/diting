@@ -126,6 +126,15 @@ impl SessionActor {
                                     Some(SessionCommand::Url { reply }) => {
                                         let _ = reply.send(Ok(nav_shared.live_url()));
                                     }
+                                    Some(
+                                        cmd @ (SessionCommand::NavigateCdp { .. }
+                                        | SessionCommand::NavigateCdpOpts { .. }),
+                                    ) => {
+                                        nav_deferred.push(cmd);
+                                        break Err(crate::error::Error::Navigation(
+                                            "navigation aborted by new navigation".into(),
+                                        ));
+                                    }
                                     Some(other) => nav_deferred.push(other),
                                 }
                             }

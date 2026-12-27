@@ -1064,6 +1064,7 @@ mod tests {
                     url: "https://other.test/frame".to_string(),
                     realm_id: "realm-iframe-1".to_string(),
                     sandbox_realms: HashMap::new(),
+                    pending_nav: None,
                 },
             );
         }

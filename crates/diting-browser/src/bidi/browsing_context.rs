@@ -20,15 +20,18 @@ use self::browsing_context_extra::{
     create_bidi_context_ex, drive_child_nav, handle_capture_screenshot, handle_locate_nodes,
     handle_print,
 };
+use super::browsing_context_frames::{
+    build_kids, ctx_info_root, drain_old_child_frames_locked, has_coep_require_corp,
+    sync_child_frames, sync_child_frames_with_resp,
+};
 use super::envelope::BidiError;
 use super::hub::{
-    BidiChildFrame, BidiContextRef, BidiContextSlot, BidiHub, BidiSession, DEFAULT_USER_CONTEXT,
+    BidiContextRef, BidiContextSlot, BidiHub, BidiSession, DEFAULT_USER_CONTEXT,
     close_bidi_context, emit_console_calls, emit_event, emit_event_locked, new_realm_id,
     now_millis, realm_info_json, resolve_context,
 };
 
 type Res = Result<Value, BidiError>;
-type FrameTriple = (String, String, String);
 type NetEvents = Vec<diting::diting_browser::page::NetworkEvent>;
 type ConsoleCalls = Vec<(String, String, String)>;
 const MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
@@ -78,7 +81,7 @@ fn uc_viewport_update(
     }
 }
 
-fn effective_cw(slot: &BidiContextSlot) -> String {
+pub(crate) fn effective_cw(slot: &BidiContextSlot) -> String {
     if slot.meta.client_window.is_empty() {
         slot.context_id.clone()
     } else {
@@ -242,7 +245,14 @@ async fn eval_quick(eng: &str, script: String) -> Option<Value> {
     cmd.await.ok()
 }
 
-async fn eval_priv(hub: &BidiHub, sid: &str, cid: &str, eng: &str, script: String, ms: u64) -> Res {
+pub(crate) async fn eval_priv(
+    hub: &BidiHub,
+    sid: &str,
+    cid: &str,
+    eng: &str,
+    script: String,
+    ms: u64,
+) -> Res {
     let cmd = send_command(eng, |reply| SessionCommand::EvalRemotePrivileged {
         script,
         await_promise: false,
@@ -268,227 +278,6 @@ async fn query_viewport(eng: &str) -> (f32, f32, f64) {
             .unwrap_or(d)
     };
     (n(0, 1280.0) as f32, n(1, 720.0) as f32, n(2, 1.0))
-}
-
-/// Build a root-level `browsingContext.Info` entry (always includes `parent`).
-fn ctx_info_root(
-    cid: &str,
-    url: &str,
-    uc: &str,
-    parent: Option<&str>,
-    kids: Value,
-    win: &str,
-) -> Value {
-    let par = parent.map(Value::from).unwrap_or(Value::Null);
-    json!({"context": cid, "url": url, "userContext": uc, "parent": par, "children": kids, "originalOpener": Value::Null, "clientWindow": win})
-}
-
-/// Build a nested child `browsingContext.Info` entry (omits `parent` per spec).
-fn ctx_info_child(cid: &str, url: &str, uc: &str, kids: Value, win: &str) -> Value {
-    json!({"context": cid, "url": url, "userContext": uc, "children": kids, "originalOpener": Value::Null, "clientWindow": win})
-}
-
-fn build_kids<'a>(
-    pid: &'a str,
-    wu: (&str, &str),
-    all: &'a [FrameTriple],
-    max_d: Option<u64>,
-    vis: &mut HashSet<&'a str>,
-) -> Value {
-    if max_d == Some(0) {
-        return Value::Null;
-    }
-    if vis.len() > 32 {
-        return Value::Array(Vec::new());
-    }
-    let nd = max_d.map(|m| m.saturating_sub(1));
-    let mut out = Vec::new();
-    for (fid, fpid, url) in all {
-        if fpid != pid || !vis.insert(fid.as_str()) {
-            continue;
-        }
-        let kids = build_kids(fid, wu, all, nd, vis);
-        vis.remove(fid.as_str());
-        out.push(ctx_info_child(fid, url, wu.1, kids, wu.0));
-    }
-    Value::Array(out)
-}
-
-async fn list_child_frames(hub: &BidiHub, sid: &str, cid: &str, eng: &str) -> Vec<FrameTriple> {
-    let js = "(function(){var c=globalThis.__diting_cdp;var a=c&&typeof c.listFrames==='function'?c.listFrames():[];var fh=c&&c.wdReg&&c.wdReg.__bidiInstallFrameHooks;if(typeof fh==='function'&&c.findIframeById&&c.iframeHandles){for(var i=0;i<a.length;i++){var id=a[i]&&a[i].frameId;if(!id)continue;try{var fe=c.findIframeById(id),h=fe?c.iframeHandles(fe,true):null;if(h&&h.win)fh(h.win,id);}catch(e){}}}return a;})()";
-    let Ok(Value::Array(arr)) = eval_priv(hub, sid, cid, eng, js.into(), 1500).await else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::from([cid.to_string()]);
-    let mut out = Vec::new();
-    for item in arr.into_iter().take(256) {
-        let gs = |k| item.get(k).and_then(Value::as_str).unwrap_or_default();
-        let fid = gs("frameId");
-        if fid.is_empty() || !seen.insert(fid.to_string()) {
-            continue;
-        }
-        let rp = gs("parentFrameId");
-        let pid = if rp.is_empty() || rp == fid { cid } else { rp };
-        let url = Some(gs("url"))
-            .filter(|u| !u.is_empty())
-            .unwrap_or("about:blank");
-        out.push((fid.to_string(), pid.to_string(), url.to_string()));
-    }
-    out
-}
-
-/// Discover child iframes in `top_cid`, upsert into `session.extras.child_frames`
-/// (preserving existing `realm_id`/`sandbox_realms` and pruning stale entries),
-/// and optionally emit `contextCreated` + navigation lifecycle events.
-async fn sync_child_frames(
-    hub: &BidiHub,
-    sid: &str,
-    top_cid: &str,
-    eng: &str,
-    emit_events: bool,
-) -> Vec<FrameTriple> {
-    let frames = list_child_frames(hub, sid, top_cid, eng).await;
-    let live_ids: HashSet<&str> = frames.iter().map(|(fid, _, _)| fid.as_str()).collect();
-    let ts = now_millis();
-
-    let mut g = hub.lock().await;
-    let Some(session) = g.sessions.get_mut(sid) else {
-        return frames;
-    };
-    let Some(slot) = session.contexts.get(top_cid) else {
-        return frames;
-    };
-    let (uc, cw) = (slot.user_context.clone(), effective_cw(slot));
-
-    session
-        .extras
-        .child_frames
-        .retain(|fid, cf| cf.top_context_id != top_cid || live_ids.contains(fid.as_str()));
-
-    let mut newly_created: Vec<FrameTriple> = Vec::new();
-    for (fid, pid, url) in &frames {
-        if let Some(existing) = session.extras.child_frames.get_mut(fid) {
-            existing.parent_context_id = pid.clone();
-            existing.top_context_id = top_cid.to_string();
-            existing.user_context = uc.clone();
-            existing.url = url.clone();
-        } else {
-            session.extras.child_frames.insert(
-                fid.clone(),
-                BidiChildFrame {
-                    frame_id: fid.clone(),
-                    parent_context_id: pid.clone(),
-                    top_context_id: top_cid.to_string(),
-                    user_context: uc.clone(),
-                    url: url.clone(),
-                    realm_id: new_realm_id(),
-                    sandbox_realms: HashMap::new(),
-                },
-            );
-            newly_created.push((fid.clone(), pid.clone(), url.clone()));
-        }
-    }
-
-    if emit_events && !newly_created.is_empty() {
-        for (fid, pid, url) in &newly_created {
-            let planned = url != "about:blank";
-            let created = json!({
-                "context": fid, "url": "about:blank", "userContext": uc, "parent": pid,
-                "children": Value::Null, "originalOpener": Value::Null,
-                "clientWindow": cw, "hasPlannedNavigation": planned,
-            });
-            emit_event_locked(
-                session,
-                Some(fid),
-                Some(&uc),
-                "browsingContext.contextCreated",
-                created,
-            );
-            if planned {
-                let child_nav = uuid::Uuid::new_v4().to_string();
-                let ev = json!({
-                    "context": fid, "navigation": child_nav, "timestamp": ts,
-                    "url": url, "userContext": uc,
-                });
-                for m in [
-                    "browsingContext.navigationStarted",
-                    "browsingContext.navigationCommitted",
-                    "browsingContext.domContentLoaded",
-                    "browsingContext.load",
-                ] {
-                    emit_event_locked(session, Some(fid), Some(&uc), m, ev.clone());
-                }
-            }
-        }
-    }
-    frames
-}
-
-/// Remove all previously registered child frames of `top_cid` on cross-document
-/// navigation, emitting `browsingContext.contextDestroyed` and `script.realmDestroyed`.
-fn drain_old_child_frames_locked(
-    session: &mut BidiSession,
-    top_cid: &str,
-    uc: &str,
-    cw: &str,
-) -> Vec<String> {
-    let old: Vec<BidiChildFrame> = session
-        .extras
-        .child_frames
-        .values()
-        .filter(|cf| cf.top_context_id == top_cid)
-        .cloned()
-        .collect();
-    if old.is_empty() {
-        return Vec::new();
-    }
-    session
-        .extras
-        .child_frames
-        .retain(|_, cf| cf.top_context_id != top_cid);
-    let triples: Vec<FrameTriple> = old
-        .iter()
-        .map(|cf| {
-            (
-                cf.frame_id.clone(),
-                cf.parent_context_id.clone(),
-                cf.url.clone(),
-            )
-        })
-        .collect();
-    for cf in &old {
-        for sb_r in cf.sandbox_realms.values() {
-            emit_event_locked(
-                session,
-                Some(&cf.frame_id),
-                Some(uc),
-                "script.realmDestroyed",
-                json!({ "realm": sb_r }),
-            );
-        }
-        emit_event_locked(
-            session,
-            Some(&cf.frame_id),
-            Some(uc),
-            "script.realmDestroyed",
-            json!({ "realm": cf.realm_id }),
-        );
-    }
-    for cf in &old {
-        if cf.parent_context_id == top_cid {
-            let mut vis = HashSet::from([cf.frame_id.as_str()]);
-            let kids = build_kids(&cf.frame_id, (cw, uc), &triples, None, &mut vis);
-            let info = ctx_info_root(&cf.frame_id, &cf.url, uc, Some(top_cid), kids, cw);
-            emit_event_locked(
-                session,
-                Some(&cf.frame_id),
-                Some(uc),
-                "browsingContext.contextDestroyed",
-                info,
-            );
-        }
-    }
-    old.into_iter().map(|cf| cf.frame_id).collect()
 }
 
 struct TopSnap {
@@ -864,6 +653,8 @@ async fn drive_fragment_nav(
                 }
             } else if let Some(slot) = s.contexts.get_mut(&ctx.context_id) {
                 slot.url = target_url.clone();
+                slot.meta.last_sd_url = target_url.clone();
+                slot.meta.last_sd_ts_ms = ts;
             }
             let ev = json!({
                 "context": ctx.context_id, "navigation": nav_id, "timestamp": ts,
@@ -887,7 +678,45 @@ struct NavLanded {
     same_doc: bool,
     dcl: bool,
     load: bool,
+    has_inflight_iframes: bool,
     post_same_doc: Option<(String, SameDocumentKind)>,
+}
+
+/// Extract distinct top-level `Document` navigation hops (`(epoch, request_url, final_url)`)
+/// from the network rows collected during a single `NavigateCdp` call.
+fn collect_doc_hops(rows: &NetEvents, target_url: &str) -> Vec<(u64, String, String)> {
+    let mut seen_epochs: HashSet<u64> = HashSet::new();
+    let start_idx = rows
+        .iter()
+        .position(|r| r.resource_type == "Document" && r.url == target_url)
+        .unwrap_or(0);
+    let mut hops = Vec::new();
+    for r in &rows[start_idx..] {
+        if r.resource_type == "Document" && seen_epochs.insert(r.nav) {
+            let fin = if !r.final_url.is_empty() {
+                r.final_url.clone()
+            } else if let Some(last_redir) = r.redirects.last() {
+                last_redir.url.clone()
+            } else {
+                r.url.clone()
+            };
+            hops.push((r.nav, r.url.clone(), fin));
+        }
+    }
+    hops
+}
+
+fn calls_have_same_doc_ev(calls: &ConsoleCalls, url: &str) -> bool {
+    calls.iter().any(|(_, text, _)| {
+        text.strip_prefix(super::remote_value::BIDI_EV_PREFIX)
+            .and_then(|rest| serde_json::from_str::<Value>(rest).ok())
+            .is_some_and(|v| {
+                matches!(
+                    v.get("e").and_then(Value::as_str),
+                    Some("historyUpdated" | "fragmentNavigated")
+                ) && v.get("u").and_then(Value::as_str) == Some(url)
+            })
+    })
 }
 
 async fn finish_nav(
@@ -904,7 +733,35 @@ async fn finish_nav(
     let emit = |s: &BidiSession, m: &str, p: Value| {
         emit_event_locked(s, Some(cid), Some(uc), m, p);
     };
+    let doc_hops = if is_hist {
+        Vec::new()
+    } else {
+        collect_doc_hops(&rows, &target_url)
+    };
+    let mut hop_nav_ids: Vec<String> = Vec::with_capacity(doc_hops.len().max(1));
+    hop_nav_ids.push(nav.clone());
+    for _ in 1..doc_hops.len() {
+        hop_nav_ids.push(uuid::Uuid::new_v4().to_string());
+    }
+    let nav_by_epoch: HashMap<u64, &str> = doc_hops
+        .iter()
+        .zip(hop_nav_ids.iter())
+        .map(|((epoch, _, _), nid)| (*epoch, nid.as_str()))
+        .collect();
+    let resp_hdr_pairs: Vec<(String, Arc<HashMap<String, String>>)> = rows
+        .iter()
+        .filter(|r| !r.response_headers.is_empty())
+        .map(|r| {
+            let u = if !r.final_url.is_empty() {
+                r.final_url.clone()
+            } else {
+                r.url.clone()
+            };
+            (u, Arc::clone(&r.response_headers))
+        })
+        .collect();
     let mut should_sync_children = false;
+    let mut children_settled = true;
     let out = {
         let mut g = hub.lock().await;
         let jar = g
@@ -915,11 +772,12 @@ async fn finish_nav(
         let res = if let Some(s) = g.sessions.get_mut(sid) {
             if !is_hist {
                 for row in &rows {
+                    let row_nav = nav_by_epoch.get(&row.nav).copied().unwrap_or(nav.as_str());
                     for (m, p) in super::network::project_network_event_with_ctx(
                         row,
                         cid,
                         Some(uc),
-                        Some(&nav),
+                        Some(row_nav),
                         ts,
                         jar.as_deref(),
                     ) {
@@ -927,81 +785,184 @@ async fn finish_nav(
                     }
                 }
             }
-            match nav_res {
-                Ok(landed) => {
-                    let mut url = Some(landed.url)
-                        .filter(|u| !u.is_empty())
-                        .unwrap_or(target_url);
-                    let (mut old_r, mut old_sbs, mut new_r) = (None, Vec::new(), None);
-                    if !landed.same_doc {
-                        let cw = s
-                            .contexts
-                            .get(cid)
-                            .map(effective_cw)
-                            .unwrap_or_else(|| cid.clone());
-                        let mut cleared = drain_old_child_frames_locked(s, cid, uc, &cw);
-                        cleared.push(cid.clone());
-                        super::input::clear_input_state_for_contexts(sid, &cleared);
-                    }
-                    if let Some(slot) = s.contexts.get_mut(cid) {
-                        slot.url = url.clone();
-                        slot.title = landed.title;
-                        if !landed.same_doc {
-                            old_r = Some(std::mem::replace(&mut slot.realm_id, new_realm_id()));
-                            old_sbs = slot.sandbox_realms.drain().map(|(_, r)| r).collect();
-                            new_r = Some(realm_info_json(slot, None));
-                        }
-                    }
-                    if landed.same_doc {
-                        let ev =
-                            json!({"context": cid, "timestamp": ts, "url": url, "userContext": uc});
-                        emit(s, "browsingContext.historyUpdated", ev);
-                    } else {
-                        for sb_r in old_sbs {
-                            emit(s, "script.realmDestroyed", json!({"realm": sb_r}));
-                        }
-                        if let (Some(old), Some(rinfo)) = (old_r, new_r) {
-                            emit(s, "script.realmDestroyed", json!({"realm": old}));
-                            emit(s, "script.realmCreated", rinfo);
-                        }
-                        let b = json!({"context": cid, "navigation": nav, "timestamp": ts, "url": url, "userContext": uc});
-                        emit(s, "browsingContext.navigationCommitted", b.clone());
-                        if landed.dcl {
-                            emit(s, "browsingContext.domContentLoaded", b.clone());
-                            should_sync_children = true;
-                        }
-                        if landed.load {
-                            emit(s, "browsingContext.load", b);
-                        }
-                    }
-                    if let Some((sd, kind)) = landed.post_same_doc {
-                        if let Some(slot) = s.contexts.get_mut(cid) {
-                            slot.url = sd.clone();
-                        }
-                        let (ev, p) = match kind {
-                            SameDocumentKind::Fragment => (
-                                "browsingContext.fragmentNavigated",
-                                json!({"context": cid, "navigation": Value::Null, "timestamp": ts, "url": sd, "userContext": uc}),
-                            ),
-                            SameDocumentKind::History => (
-                                "browsingContext.historyUpdated",
-                                json!({"context": cid, "timestamp": ts, "url": sd, "userContext": uc}),
-                            ),
-                        };
-                        emit(s, ev, p);
-                        url = sd;
-                    }
-                    let res = if is_hist {
-                        json!({})
-                    } else {
-                        json!({"navigation": nav, "url": url})
-                    };
-                    Ok(res)
+            let att_row = (!is_hist && nav_res.is_ok()).then(|| {
+                rows.iter().rev().find(|r| {
+                    r.resource_type == "Document"
+                        && super::downloads::is_attachment_disposition(&r.response_headers)
+                })
+            });
+            if let Some(Some(att)) = att_row {
+                let opener_ctx = s.contexts.get(cid).and_then(|slot| {
+                    (slot.url == "about:blank")
+                        .then_some(slot.meta.original_opener.as_deref())
+                        .flatten()
+                        .filter(|op| s.contexts.contains_key(*op))
+                        .map(str::to_string)
+                });
+                if let Some(slot) = s.contexts.get_mut(cid) {
+                    slot.meta.pending_download_nav = Some(nav.clone());
                 }
-                Err(msg) => {
-                    let ev = json!({"context": cid, "navigation": nav, "timestamp": ts, "url": target_url, "userContext": uc});
-                    emit(s, "browsingContext.navigationFailed", ev);
-                    Err(BidiError::unknown_error(msg))
+                if let Some(ref opener_id) = opener_ctx {
+                    let started_url = if !target_url.is_empty() {
+                        target_url.as_str()
+                    } else {
+                        att.url.as_str()
+                    };
+                    emit_event_locked(
+                        s,
+                        Some(opener_id),
+                        Some(uc),
+                        "browsingContext.navigationStarted",
+                        json!({
+                            "context": opener_id,
+                            "navigation": nav,
+                            "timestamp": ts,
+                            "url": started_url,
+                            "userContext": uc,
+                        }),
+                    );
+                }
+                Ok(json!({ "navigation": nav, "url": target_url }))
+            } else {
+                match nav_res {
+                    Ok(landed) => {
+                        children_settled = !landed.has_inflight_iframes;
+                        let mut url = Some(landed.url)
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or(target_url.clone());
+                        let top_coep = !landed.same_doc
+                            && rows
+                                .iter()
+                                .rev()
+                                .find(|r| r.resource_type == "Document")
+                                .is_some_and(|r| has_coep_require_corp(&r.response_headers));
+                        let (mut old_r, mut old_sbs, mut new_r) = (None, Vec::new(), None);
+                        if !landed.same_doc {
+                            let cw = s
+                                .contexts
+                                .get(cid)
+                                .map(effective_cw)
+                                .unwrap_or_else(|| cid.clone());
+                            let mut cleared = drain_old_child_frames_locked(s, cid, uc, &cw);
+                            cleared.push(cid.clone());
+                            super::input::clear_input_state_for_contexts(sid, &cleared);
+                        }
+                        if let Some(slot) = s.contexts.get_mut(cid) {
+                            slot.url = url.clone();
+                            slot.title = landed.title;
+                            if !landed.same_doc {
+                                slot.meta.coep_require_corp = top_coep;
+                                old_r = Some(std::mem::replace(&mut slot.realm_id, new_realm_id()));
+                                old_sbs = slot.sandbox_realms.drain().map(|(_, r)| r).collect();
+                                new_r = Some(realm_info_json(slot, None));
+                            }
+                        }
+                        if landed.same_doc {
+                            let ev = json!({
+                                "context": cid, "timestamp": ts, "url": url, "userContext": uc,
+                            });
+                            emit(s, "browsingContext.historyUpdated", ev);
+                        } else {
+                            for sb_r in old_sbs {
+                                emit(s, "script.realmDestroyed", json!({"realm": sb_r}));
+                            }
+                            if let (Some(old), Some(rinfo)) = (old_r, new_r) {
+                                emit(s, "script.realmDestroyed", json!({"realm": old}));
+                                emit(s, "script.realmCreated", rinfo);
+                            }
+                            if doc_hops.len() >= 2 {
+                                let last_idx = doc_hops.len() - 1;
+                                // Hop 0 already emitted `navigationStarted` before fetch;
+                                // emit its commit + abort before starting subsequent client hops.
+                                let hop0_url = &doc_hops[0].2;
+                                emit(
+                                    s,
+                                    "browsingContext.navigationCommitted",
+                                    json!({"context": cid, "navigation": hop_nav_ids[0], "timestamp": ts, "url": hop0_url, "userContext": uc}),
+                                );
+                                emit(
+                                    s,
+                                    "browsingContext.navigationAborted",
+                                    json!({"context": cid, "navigation": hop_nav_ids[0], "timestamp": ts, "url": target_url, "userContext": uc}),
+                                );
+                                for idx in 1..last_idx {
+                                    let (_, ref req_u, ref fin_u) = doc_hops[idx];
+                                    let hid = &hop_nav_ids[idx];
+                                    emit(
+                                        s,
+                                        "browsingContext.navigationStarted",
+                                        json!({"context": cid, "navigation": hid, "timestamp": ts, "url": req_u, "userContext": uc}),
+                                    );
+                                    emit(
+                                        s,
+                                        "browsingContext.navigationCommitted",
+                                        json!({"context": cid, "navigation": hid, "timestamp": ts, "url": fin_u, "userContext": uc}),
+                                    );
+                                    emit(
+                                        s,
+                                        "browsingContext.navigationAborted",
+                                        json!({"context": cid, "navigation": hid, "timestamp": ts, "url": req_u, "userContext": uc}),
+                                    );
+                                }
+                                let final_id = &hop_nav_ids[last_idx];
+                                let final_req_url = &doc_hops[last_idx].1;
+                                emit(
+                                    s,
+                                    "browsingContext.navigationStarted",
+                                    json!({"context": cid, "navigation": final_id, "timestamp": ts, "url": final_req_url, "userContext": uc}),
+                                );
+                                let b = json!({"context": cid, "navigation": final_id, "timestamp": ts, "url": url, "userContext": uc});
+                                emit(s, "browsingContext.navigationCommitted", b.clone());
+                                if landed.dcl {
+                                    emit(s, "browsingContext.domContentLoaded", b.clone());
+                                    should_sync_children = true;
+                                }
+                                if landed.load {
+                                    emit(s, "browsingContext.load", b);
+                                }
+                            } else {
+                                let b = json!({"context": cid, "navigation": nav, "timestamp": ts, "url": url, "userContext": uc});
+                                emit(s, "browsingContext.navigationCommitted", b.clone());
+                                if landed.dcl {
+                                    emit(s, "browsingContext.domContentLoaded", b.clone());
+                                    should_sync_children = true;
+                                }
+                                if landed.load {
+                                    emit(s, "browsingContext.load", b);
+                                }
+                            }
+                        }
+                        if let Some((sd, kind)) = landed.post_same_doc {
+                            if let Some(slot) = s.contexts.get_mut(cid) {
+                                slot.url = sd.clone();
+                            }
+                            if !calls_have_same_doc_ev(&calls, &sd) {
+                                let (ev, p) = match kind {
+                                    SameDocumentKind::Fragment => (
+                                        "browsingContext.fragmentNavigated",
+                                        json!({"context": cid, "navigation": Value::Null, "timestamp": ts, "url": sd, "userContext": uc}),
+                                    ),
+                                    SameDocumentKind::History => (
+                                        "browsingContext.historyUpdated",
+                                        json!({"context": cid, "timestamp": ts, "url": sd, "userContext": uc}),
+                                    ),
+                                };
+                                emit(s, ev, p);
+                            }
+                            url = sd;
+                        }
+                        let res = if is_hist {
+                            json!({})
+                        } else {
+                            json!({"navigation": nav, "url": url})
+                        };
+                        Ok(res)
+                    }
+                    Err(msg) => {
+                        let ev = json!({"context": cid, "navigation": nav, "timestamp": ts, "url": target_url, "userContext": uc});
+                        emit(s, "browsingContext.navigationFailed", ev);
+                        Err(BidiError::unknown_error(msg))
+                    }
                 }
             }
         } else {
@@ -1010,15 +971,24 @@ async fn finish_nav(
         drop(guard);
         res
     };
-    emit_console_calls(hub, sid, cid, calls).await;
     let has_dialog = ctx
         .pending_dialog
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_some();
     if should_sync_children && !has_dialog {
-        let _ = sync_child_frames(hub, sid, cid, &ctx.engine_session, !is_hist).await;
+        let _ = sync_child_frames_with_resp(
+            hub,
+            sid,
+            cid,
+            &ctx.engine_session,
+            !is_hist,
+            children_settled,
+            Some(&resp_hdr_pairs),
+        )
+        .await;
     }
+    emit_console_calls(hub, sid, cid, calls).await;
     out
 }
 
@@ -1029,7 +999,10 @@ async fn check_beforeunload_prompt(
     sid: &str,
     ctx: &BidiContextRef,
 ) -> Result<bool, BidiError> {
-    if ctx.url.is_empty() || ctx.url.eq_ignore_ascii_case("about:blank") {
+    if ctx.url.is_empty()
+        || ctx.url.eq_ignore_ascii_case("about:blank")
+        || *ctx.nav_commit_in_flight.borrow()
+    {
         return Ok(true);
     }
     let probe_js = "(function(){try{\
@@ -1132,6 +1105,7 @@ async fn run_top_nav_cdp(
                     same_doc: resp.same_document,
                     dcl,
                     load: dcl && !resp.has_inflight_iframes && !resp.has_pending_parser_media,
+                    has_inflight_iframes: resp.has_inflight_iframes,
                     post_same_doc: resp.post_load_same_doc,
                 }
             }),
@@ -1154,7 +1128,18 @@ async fn drive_nav(
     wait: &str,
     reset_cache_after: bool,
 ) -> Res {
+    let nav_id = uuid::Uuid::new_v4().to_string();
+    let started = json!({
+        "context": ctx.context_id, "navigation": nav_id, "timestamp": now_millis(),
+        "url": url, "userContext": ctx.user_context,
+    });
+    emit_ctx(hub, sid, ctx, "browsingContext.navigationStarted", started).await;
     if !check_beforeunload_prompt(hub, sid, ctx).await? {
+        let failed = json!({
+            "context": ctx.context_id, "navigation": nav_id, "timestamp": now_millis(),
+            "url": url, "userContext": ctx.user_context,
+        });
+        emit_ctx(hub, sid, ctx, "browsingContext.navigationFailed", failed).await;
         if reset_cache_after {
             set_cache_disabled(&ctx.engine_session, false).await;
         }
@@ -1162,12 +1147,6 @@ async fn drive_nav(
             "navigation canceled by beforeunload prompt",
         ));
     }
-    let nav_id = uuid::Uuid::new_v4().to_string();
-    let started = json!({
-        "context": ctx.context_id, "navigation": nav_id, "timestamp": now_millis(),
-        "url": url, "userContext": ctx.user_context,
-    });
-    emit_ctx(hub, sid, ctx, "browsingContext.navigationStarted", started).await;
     if wait == "none" {
         let guard = NavGuard::arm(Arc::clone(&ctx.nav_commit_in_flight));
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1359,6 +1338,7 @@ pub(crate) async fn handle_traverse_history(hub: &BidiHub, sid: &str, p: &Value)
                 same_doc: resp.same_document,
                 dcl: true,
                 load: true,
+                has_inflight_iframes: false,
                 post_same_doc: None,
             }),
             Vec::new(),

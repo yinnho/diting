@@ -710,6 +710,25 @@ fn emit_destroyed_context_and_realms_locked(session: &mut BidiSession, slot: &Bi
         .extras
         .child_frames
         .retain(|_, cf| cf.top_context_id != cid);
+    let ts_now = now_millis();
+    for cf in &kids {
+        if let Some((ref nav_id, ref nav_url, _)) = cf.pending_nav {
+            emit_event_locked(
+                session,
+                Some(&cf.frame_id),
+                Some(&uc),
+                "browsingContext.navigationFailed",
+                json!({
+                    "context": cf.frame_id,
+                    "navigation": nav_id,
+                    "timestamp": ts_now,
+                    "url": nav_url,
+                    "userContext": uc,
+                }),
+            );
+        }
+    }
+    slot.meta.download_done.notify_waiters();
     for cf in &kids {
         for sb_r in cf.sandbox_realms.values() {
             emit_event_locked(
@@ -848,6 +867,7 @@ pub(crate) async fn emit_console_calls(
     if calls.is_empty() {
         return;
     }
+    let calls = super::log::normalize_loc_fragment_calls(calls);
     let ts = now_millis();
     let mut async_actions = Vec::new();
     {

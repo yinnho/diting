@@ -4,6 +4,7 @@
 
 pub(crate) mod browser_domain;
 pub(crate) mod browsing_context;
+pub(crate) mod browsing_context_frames;
 pub(crate) mod classic_bridge;
 pub(crate) mod dom_hooks_js;
 pub(crate) mod downloads;

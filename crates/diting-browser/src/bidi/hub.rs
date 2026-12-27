@@ -130,6 +130,8 @@ pub(crate) struct BidiChildFrame {
     pub url: String,
     pub realm_id: String,
     pub sandbox_realms: HashMap<String, String>,
+    /// In-flight child iframe navigation `(nav_id, target_url, from_cmd)`.
+    pub pending_nav: Option<(String, String, bool)>,
 }
 
 /// Virtual headless client window state for `browser.getClientWindows` / `setClientWindowState`.
@@ -198,6 +200,9 @@ pub(crate) struct BidiContextMeta {
     pub original_opener: Option<String>,
     pub last_sd_url: String,
     pub last_sd_ts_ms: u64,
+    pub coep_require_corp: bool,
+    pub pending_download_nav: Option<String>,
+    pub download_done: Arc<Notify>,
 }
 
 /// One top-level BiDi browsing context mapped 1:1 to a Diting engine session
