@@ -73,7 +73,7 @@ libc = "0.2"
 # segments back to the OS promptly (`mi_collect(true)` + 50ms purge delay).
 # On macOS (target section below) we also enable `override` so V8 C++, BoringSSL,
 # ICU, and SQLite bypass `xzone_malloc` dead slabs too.
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 
 # --- tracing ---
 tracing = "0.1"
