@@ -1063,58 +1063,83 @@ fn solve_pass(
     //   across up to 8 worker threads (#112) and reuses cached Arcs on hits.
     let mut images: HashMap<NodeId, DecodedImage> = HashMap::new();
     let mut img_srcs: Vec<(NodeId, String)> = Vec::new();
-    fn collect_img_nodes(
+    fn collect_img_nodes_shadow(
         tree: &DomTree,
         id: NodeId,
         out: &mut Vec<(NodeId, String)>,
         viewport_width: f32,
         base_url: Option<&str>,
-        has_shadows: bool,
         depth: usize,
     ) {
         if depth >= MAX_SOLVE_WALK_DEPTH {
             return;
         }
-        let (is_img, first_child) = tree
+        let is_img = tree
             .with_node(id, |n| {
-                let is_img_el = n.as_element().is_some_and(|e| {
+                n.as_element().is_some_and(|e| {
                     e.local.as_str() == "img"
                         || (e.local.as_str() == "input"
                             && n.get_attribute("type")
                                 .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")))
-                });
-                (is_img_el, n.first_child)
+                })
             })
-            .unwrap_or((false, None));
+            .unwrap_or(false);
         if is_img && let Some(src) = resolve_img_source(tree, id, viewport_width, base_url) {
             out.push((id, src));
         }
-        if !has_shadows {
-            let mut cur = first_child;
-            while let Some(child) = cur {
-                let next = tree.with_node(child, |n| n.next_sibling).flatten();
-                collect_img_nodes(tree, child, out, viewport_width, base_url, false, depth + 1);
-                cur = next;
-            }
-        } else {
-            for child in render_children(tree, id) {
-                collect_img_nodes(tree, child, out, viewport_width, base_url, true, depth + 1);
-            }
+        for child in render_children(tree, id) {
+            collect_img_nodes_shadow(tree, child, out, viewport_width, base_url, depth + 1);
         }
     }
     let images_dims_only = decode_mode == ImageDecodeMode::DimensionsOnly;
     let has_shadows = root.is_some_and(|r| tree.subtree_has_shadow_roots(r));
     let mut had_imgs = false;
     if let Some(root_id) = &root {
-        collect_img_nodes(
-            tree,
-            *root_id,
-            &mut img_srcs,
-            viewport_width,
-            base_url,
-            has_shadows,
-            0,
-        );
+        if has_shadows {
+            collect_img_nodes_shadow(tree, *root_id, &mut img_srcs, viewport_width, base_url, 0);
+        } else {
+            let mut candidate_imgs: Vec<NodeId> = Vec::new();
+            {
+                let view = tree.read_view();
+                let cap = view.node_slot_count();
+                let mut stack = Vec::with_capacity(64);
+                stack.push((*root_id, 0usize));
+                let mut steps = 0usize;
+                while let Some((id, depth)) = stack.pop() {
+                    steps += 1;
+                    if steps > cap || depth >= MAX_SOLVE_WALK_DEPTH {
+                        continue;
+                    }
+                    let Some(node) = view.get(id) else {
+                        continue;
+                    };
+                    if let Some(e) = node.as_element()
+                        && (e.local.as_str() == "img"
+                            || (e.local.as_str() == "input"
+                                && node
+                                    .get_attribute("type")
+                                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("image"))))
+                    {
+                        candidate_imgs.push(id);
+                    }
+                    let mut c = node.last_child;
+                    let mut csteps = 0usize;
+                    while let Some(cid) = c {
+                        csteps += 1;
+                        if csteps > cap {
+                            break;
+                        }
+                        stack.push((cid, depth + 1));
+                        c = view.get(cid).and_then(|cn| cn.prev_sibling);
+                    }
+                }
+            }
+            for id in candidate_imgs {
+                if let Some(src) = resolve_img_source(tree, id, viewport_width, base_url) {
+                    img_srcs.push((id, src));
+                }
+            }
+        }
         had_imgs = !img_srcs.is_empty();
         if had_imgs {
             if images_dims_only {

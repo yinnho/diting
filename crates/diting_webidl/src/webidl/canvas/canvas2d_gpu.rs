@@ -253,7 +253,7 @@ pub(crate) fn reset_gpu_canvas(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v
 /// before any non-fast-path path op, `stroke`, `clip`, or hit-test reads `p2d`.
 pub(crate) fn materialize_deferred_p2d(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
 ) {
     let Some(id) = gpu_id_of(scope, st) else {
@@ -271,48 +271,22 @@ pub(crate) fn materialize_deferred_p2d(
     let Some(shape) = deferred else {
         return;
     };
-    let Some(ctor) = crate::webidl::core::v8_util::prop_fn(scope, global, "Path2D") else {
+    let Some(c2d_id) = super::canvas2d_raster::c2d_id_of_st(scope, st) else {
         return;
     };
-    let Some(p2d) = ctor.new_instance(scope, &[]) else {
-        return;
-    };
-    crate::webidl::fetch::blob_form::set_prop(scope, st, "p2d", p2d.into());
-    match shape {
-        FastPathShape::Empty => {}
-        FastPathShape::Ellipse { cx, cy, rx, ry } => {
-            if (rx - ry).abs() < 1e-9 {
-                let a = [
-                    v8::Number::new(scope, cx).into(),
-                    v8::Number::new(scope, cy).into(),
-                    v8::Number::new(scope, rx).into(),
-                    v8::Number::new(scope, 0.0).into(),
-                    v8::Number::new(scope, std::f64::consts::TAU).into(),
-                ];
-                let _ = crate::webidl::fetch::blob_form::call_method(scope, p2d, "arc", &a);
-            } else {
-                let a = [
-                    v8::Number::new(scope, cx).into(),
-                    v8::Number::new(scope, cy).into(),
-                    v8::Number::new(scope, rx).into(),
-                    v8::Number::new(scope, ry).into(),
-                    v8::Number::new(scope, 0.0).into(),
-                    v8::Number::new(scope, 0.0).into(),
-                    v8::Number::new(scope, std::f64::consts::TAU).into(),
-                ];
-                let _ = crate::webidl::fetch::blob_form::call_method(scope, p2d, "ellipse", &a);
+    let _ = super::canvas2d_raster::with_c2d_native_mut(c2d_id, |ns| {
+        ns.path.clear();
+        match shape {
+            FastPathShape::Empty => {}
+            FastPathShape::Ellipse { cx, cy, rx, ry } => {
+                ns.path
+                    .ellipse(cx, cy, rx, ry, 0.0, 0.0, std::f64::consts::TAU, false);
+            }
+            FastPathShape::Rect { x, y, w, h } => {
+                ns.path.rect(x, y, w, h);
             }
         }
-        FastPathShape::Rect { x, y, w, h } => {
-            let a = [
-                v8::Number::new(scope, x).into(),
-                v8::Number::new(scope, y).into(),
-                v8::Number::new(scope, w).into(),
-                v8::Number::new(scope, h).into(),
-            ];
-            let _ = crate::webidl::fetch::blob_form::call_method(scope, p2d, "rect", &a);
-        }
-    }
+    });
 }
 
 /// Try capturing a simple path op (`beginPath`, full-circle `arc`/`ellipse`,
@@ -801,6 +775,53 @@ pub(crate) fn try_gpu_blit_rgba(
             alpha: alpha.clamp(0.0, 1.0) as f32,
             premul: false,
             rgba,
+        },
+        false,
+    ) {
+        mark_c2d_dirty(scope, st);
+        true
+    } else {
+        false
+    }
+}
+
+/// Pure-byte variant of `try_gpu_blit_rgba` for cached glyph tiles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_gpu_blit_rgba_u8(
+    scope: &mut v8::PinScope<'_, '_>,
+    ctx: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+    x0: i64,
+    y0: i64,
+    tw: i32,
+    th: i32,
+    alpha: f64,
+    td: &[u8],
+) -> bool {
+    let Some(id) = gpu_id_of(scope, st) else {
+        return false;
+    };
+    if has_clip(scope, st) || !is_source_over(scope, ctx) || tw <= 0 || th <= 0 {
+        return false;
+    }
+    let is_active = GPU_CANVASES.with(|map| map.borrow().get(&id).is_some_and(|e| e.gpu_active));
+    if !is_active {
+        return false;
+    }
+    let expected = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+    if td.len() < expected {
+        return false;
+    }
+    if push_op_and_maybe_flush(
+        id,
+        Canvas2dGpuOp::BlitRgba {
+            x: x0 as f32,
+            y: y0 as f32,
+            w: tw as u32,
+            h: th as u32,
+            alpha: alpha.clamp(0.0, 1.0) as f32,
+            premul: false,
+            rgba: td[..expected].to_vec(),
         },
         false,
     ) {

@@ -484,62 +484,82 @@ impl DomTree {
     ) -> Arc<RuleMatchSets> {
         let trace = std::env::var("DITING_MATCH_TRACE").is_ok();
         let dirty = self.take_within_match_dirty();
-        let incoming_fp = selectors_fingerprint(rule_selectors);
         let current_quirks = self.is_quirks();
+        let existing = self.take_within_match_cache();
+        let fast_hit = existing.as_ref().is_some_and(|c| {
+            sheet_sig != 0
+                && c.root == root
+                && c.cache.index.quirks == current_quirks
+                && c.cache.css_key == Some(sheet_sig)
+                && c.cache.selectors_fp.0 == rule_selectors.len()
+                && (rule_selectors.is_empty()
+                    || (c.cache.selector_hashes.first().copied()
+                        == rule_selectors.first().map(|s| super::hash_selector_pair(s))
+                        && c.cache.selector_hashes.last().copied()
+                            == rule_selectors.last().map(|s| super::hash_selector_pair(s))))
+        });
 
-        let mut cached = match self.take_within_match_cache() {
-            Some(c)
-                if c.root == root
-                    && c.cache.selectors_fp == incoming_fp
-                    && c.cache.index.quirks == current_quirks =>
-            {
-                c
-            }
-            Some(_) | None => {
-                let index = self.compile_rule_index(rule_selectors);
-                let mut probe_ids = Vec::new();
-                let mut cached_nodes = FxHashSet::default();
+        let mut cached = if fast_hit {
+            existing.expect("checked Some above")
+        } else {
+            let incoming_fp = selectors_fingerprint(rule_selectors);
+            match existing {
+                Some(mut c)
+                    if c.root == root
+                        && c.cache.selectors_fp == incoming_fp
+                        && c.cache.index.quirks == current_quirks =>
                 {
-                    let inner = self.borrow_inner();
-                    collect_within_probe_ids_inner(
-                        &inner,
+                    c.cache.css_key = (sheet_sig != 0).then_some(sheet_sig);
+                    c
+                }
+                Some(_) | None => {
+                    let index = self.compile_rule_index(rule_selectors);
+                    let mut probe_ids = Vec::new();
+                    let mut cached_nodes = FxHashSet::default();
+                    {
+                        let inner = self.borrow_inner();
+                        collect_within_probe_ids_inner(
+                            &inner,
+                            root,
+                            &mut probe_ids,
+                            Some(&mut cached_nodes),
+                        );
+                    }
+                    let subtree_count = cached_nodes.len();
+                    let mut hits = HashMap::new();
+                    let mut pseudo_hits = HashMap::new();
+                    self.probe_elements_into(&index, probe_ids, &mut hits, &mut pseudo_hits);
+                    compact_hit_maps(&mut hits, &mut pseudo_hits);
+                    let sets = Arc::new(RuleMatchSets {
+                        hits,
+                        specificity: index.specificity.clone(),
+                        pseudo_hits,
+                    });
+                    self.set_within_match_cache(Box::new(WithinMatchCache {
                         root,
-                        &mut probe_ids,
-                        Some(&mut cached_nodes),
-                    );
+                        subtree_count,
+                        cached_nodes,
+                        cache: MatchCacheBox {
+                            css_key: (sheet_sig != 0).then_some(sheet_sig),
+                            rev: super::next_match_set_rev(),
+                            selectors_fp: incoming_fp,
+                            selector_hashes: selector_hashes_box(rule_selectors),
+                            isolate_outer_shadow: false,
+                            index,
+                            sets: sets.clone(),
+                        },
+                    }));
+                    #[cfg(test)]
+                    LAST_WITHIN_PATH.with(|c| c.set(Some(WithinSyncPath::ColdBuild)));
+                    if trace {
+                        eprintln!(
+                            "[match-trace] WITHIN-COLD root={} sig={sheet_sig:#x} rules={} nodes={subtree_count}",
+                            root.index(),
+                            rule_selectors.len()
+                        );
+                    }
+                    return sets;
                 }
-                let subtree_count = cached_nodes.len();
-                let mut hits = HashMap::new();
-                let mut pseudo_hits = HashMap::new();
-                self.probe_elements_into(&index, probe_ids, &mut hits, &mut pseudo_hits);
-                compact_hit_maps(&mut hits, &mut pseudo_hits);
-                let sets = Arc::new(RuleMatchSets {
-                    hits,
-                    specificity: index.specificity.clone(),
-                    pseudo_hits,
-                });
-                self.set_within_match_cache(Box::new(WithinMatchCache {
-                    root,
-                    subtree_count,
-                    cached_nodes,
-                    cache: MatchCacheBox {
-                        selectors_fp: incoming_fp,
-                        selector_hashes: selector_hashes_box(rule_selectors),
-                        isolate_outer_shadow: false,
-                        index,
-                        sets: sets.clone(),
-                    },
-                }));
-                #[cfg(test)]
-                LAST_WITHIN_PATH.with(|c| c.set(Some(WithinSyncPath::ColdBuild)));
-                if trace {
-                    eprintln!(
-                        "[match-trace] WITHIN-COLD root={} sig={sheet_sig:#x} rules={} nodes={subtree_count}",
-                        root.index(),
-                        rule_selectors.len()
-                    );
-                }
-                return sets;
             }
         };
 

@@ -166,17 +166,85 @@ fn rule_declares_content_or_counter(rule: &diting_css::ParsedRule) -> bool {
     })
 }
 
+pub(crate) enum CascadeBucketStorage {
+    Csr {
+        node_rules: RuleBuckets,
+        node_pseudo: [RuleBuckets; 2],
+        pseudo_content_rule: Vec<bool>,
+        has_pseudo: bool,
+        matched_rule_sets_len: usize,
+    },
+    Cached(style_memo::CachedNodeBuckets),
+}
+
+impl CascadeBucketStorage {
+    #[inline]
+    pub(crate) fn get_normal(&self, slot: usize) -> &[(usize, u32)] {
+        match self {
+            Self::Csr { node_rules, .. } => node_rules.get(slot),
+            Self::Cached(c) => c.get_normal(slot),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_pseudo(&self, kind: usize, slot: usize) -> &[(usize, u32)] {
+        match self {
+            Self::Csr { node_pseudo, .. } => node_pseudo[kind].get(slot),
+            Self::Cached(c) => c.get_pseudo(kind, slot),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pseudo_content_rule(&self) -> &[bool] {
+        match self {
+            Self::Csr {
+                pseudo_content_rule,
+                ..
+            } => pseudo_content_rule,
+            Self::Cached(c) => &c.pseudo_content_rule,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_pseudo(&self) -> bool {
+        match self {
+            Self::Csr { has_pseudo, .. } => *has_pseudo,
+            Self::Cached(c) => c.has_pseudo,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matched_rule_sets_len(&self) -> usize {
+        match self {
+            Self::Csr {
+                matched_rule_sets_len,
+                ..
+            } => *matched_rule_sets_len,
+            Self::Cached(c) => c.matched_rule_sets_len,
+        }
+    }
+
+    pub(crate) fn total_matched_entries(&self) -> usize {
+        match self {
+            Self::Csr { node_rules, .. } => node_rules.entries.len(),
+            Self::Cached(c) => c.node_rules.iter().map(Vec::len).sum(),
+        }
+    }
+
+    pub(crate) fn return_to_memo(self, tree: &DomTree) {
+        if let Self::Cached(c) = self {
+            style_memo::put_cached_buckets(tree, c);
+        }
+    }
+}
+
 pub(crate) struct BuiltCascadeBuckets {
-    pub(crate) node_rules: RuleBuckets,
-    pub(crate) node_pseudo: [RuleBuckets; 2],
-    pub(crate) pseudo_content_rule: Vec<bool>,
-    pub(crate) has_pseudo: bool,
-    pub(crate) matched_rule_sets_len: usize,
+    pub(crate) storage: CascadeBucketStorage,
     pub(crate) t_match: std::time::Duration,
 }
 
-/// Match all rules (document, shadow-scoped, or subtree-rooted) and build flat
-/// CSR buckets for the cascade walk.
+/// Match all rules (document, shadow-scoped, or subtree-rooted) and build or
+/// incrementally patch per-node rule buckets for the cascade walk.
 pub(crate) fn build_cascade_buckets(
     tree: &DomTree,
     rules: &[diting_css::ParsedRule],
@@ -187,6 +255,41 @@ pub(crate) fn build_cascade_buckets(
     t_styles: Option<std::time::Instant>,
 ) -> BuiltCascadeBuckets {
     let rule_selectors: Vec<&str> = rules.iter().map(|r| r.selector.as_str()).collect();
+    // Persistent O(dirty) patched buckets for the main document's incremental
+    // cascade path: skips iterating all rules & rebuilding CSR arrays on every flush.
+    if within_root.is_none()
+        && gated.is_none()
+        && shadow_ranges.is_empty()
+        && !tree.has_connected_shadow_roots()
+        && let Some(key) = css_key
+        && key != 0
+    {
+        let mut cached = style_memo::take_cached_buckets(tree)
+            .filter(|b| b.css_key == key && b.rules_len == rules.len());
+        let expected_rev = cached.as_ref().map(|b| b.match_rev);
+        let (sets, prev_rev, new_rev, mode) = tree.rule_match_sets_incremental_patched(
+            &rule_selectors,
+            key,
+            false,
+            |op, a1, a2, triples| {
+                if let Some(b) = cached.as_mut() {
+                    b.apply_patch_op(op, a1, a2, triples, rules);
+                }
+            },
+        );
+        let t_match = t_styles.map(|t| t.elapsed()).unwrap_or_default();
+        let storage = match (mode, cached, expected_rev) {
+            (0, Some(b), Some(exp)) if exp == new_rev => CascadeBucketStorage::Cached(b),
+            (1, Some(mut b), Some(exp)) if exp == prev_rev => {
+                b.finalize_patched(new_rev, sets.hits.len());
+                CascadeBucketStorage::Cached(b)
+            }
+            _ => CascadeBucketStorage::Cached(style_memo::CachedNodeBuckets::build_from_sets(
+                key, rules, new_rev, &sets,
+            )),
+        };
+        return BuiltCascadeBuckets { storage, t_match };
+    }
     let mut normal_rows = Vec::new();
     let mut pseudo_rows = [Vec::new(), Vec::new()];
     let matched_rule_sets_len: usize;
@@ -342,11 +445,13 @@ pub(crate) fn build_cascade_buckets(
         RuleBuckets::build(&pseudo_rows[1]),
     ];
     BuiltCascadeBuckets {
-        node_rules,
-        node_pseudo,
-        pseudo_content_rule,
-        has_pseudo,
-        matched_rule_sets_len,
+        storage: CascadeBucketStorage::Csr {
+            node_rules,
+            node_pseudo,
+            pseudo_content_rule,
+            has_pseudo,
+            matched_rule_sets_len,
+        },
         t_match,
     }
 }
@@ -364,6 +469,7 @@ struct WalkFrame {
     cs: diting_css::ComputedStyle,
     before_pseudo: Option<Box<diting_css::ComputedStyle>>,
     my_version: Option<u64>,
+    cached_raw_layout_hash: Option<u64>,
     z: f32,
     root_fs: f32,
     child_root_fs: f32,
@@ -375,9 +481,7 @@ struct WalkFrame {
 pub(crate) struct CascadeWalkCtx<'a> {
     pub(crate) tree: &'a DomTree,
     pub(crate) rules: &'a [diting_css::ParsedRule],
-    pub(crate) node_rules: &'a RuleBuckets,
-    pub(crate) node_pseudo: &'a [RuleBuckets; 2],
-    pub(crate) pseudo_content_rule: &'a [bool],
+    pub(crate) buckets: &'a CascadeBucketStorage,
     pub(crate) has_pseudo: bool,
     pub(crate) has_shadows: bool,
     pub(crate) keyframes: &'a diting_css::KeyframesMap,
@@ -407,11 +511,11 @@ fn cascade_enter(
     let tag_str = el.local.as_str();
     let filtered_idx: Vec<(usize, u32)>;
     let matched_idx: &[(usize, u32)] = match ctx.gated {
-        None => ctx.node_rules.get(nid.index()),
+        None => ctx.buckets.get_normal(nid.index()),
         Some((base, gates)) => {
             filtered_idx = ctx
-                .node_rules
-                .get(nid.index())
+                .buckets
+                .get_normal(nid.index())
                 .iter()
                 .copied()
                 .filter(|&(ri, _)| {
@@ -539,9 +643,13 @@ fn cascade_enter(
             &direct_kf_props,
         );
     }
-    let my_version = memo
-        .as_mut()
-        .map(|m| m.record_with_view(view, &key, fresh, &cs));
+    let (my_version, cached_raw_layout_hash) = match memo.as_mut() {
+        Some(m) => {
+            let (v, h) = m.record_with_view(view, &key, fresh, &cs);
+            (Some(v), h)
+        }
+        None => (None, None),
+    };
     let raw_z = zoom_accum * cs.zoom_declared.unwrap_or(1.0);
     let z = if raw_z.is_finite() && raw_z > 0.0 {
         raw_z.clamp(1e-4, 1e4)
@@ -557,7 +665,7 @@ fn cascade_enter(
         let t_p = ctx.styles_trace.then(std::time::Instant::now);
         let before = pseudo_styles(
             ctx,
-            ctx.node_pseudo[0].get(nid.index()),
+            ctx.buckets.get_pseudo(0, nid.index()),
             nid,
             &cs,
             root_fs,
@@ -627,6 +735,7 @@ fn cascade_enter(
         cs,
         before_pseudo,
         my_version,
+        cached_raw_layout_hash,
         z,
         root_fs,
         child_root_fs,
@@ -648,7 +757,7 @@ fn cascade_leave(
         let t_p = ctx.styles_trace.then(std::time::Instant::now);
         let after = pseudo_styles(
             ctx,
-            ctx.node_pseudo[1].get(frame.nid.index()),
+            ctx.buckets.get_pseudo(1, frame.nid.index()),
             frame.nid,
             &frame.cs,
             frame.root_fs,
@@ -673,7 +782,8 @@ fn cascade_leave(
         }));
     }
     pop_out_of_scope(counters, frame.depth);
-    if (frame.z - 1.0).abs() > f32::EPSILON {
+    let zoomed = (frame.z - 1.0).abs() > f32::EPSILON;
+    if zoomed {
         diting_css::scale_computed_px(&mut frame.cs, frame.z);
         if let Some(pp) = frame.cs.pseudos.as_mut() {
             if let Some(before) = pp.before.as_mut() {
@@ -686,6 +796,18 @@ fn cascade_leave(
         frame.cs.zoom_accum = frame.z;
     } else {
         frame.cs.zoom_accum = 1.0;
+    }
+    if let Some(m) = memo.as_mut() {
+        let is_plain_raw = !zoomed
+            && frame.cs.pseudos.is_none()
+            && frame.cs.animation.is_none()
+            && ctx.anim_custom.is_none();
+        m.record_final_layout_hash(
+            frame.nid,
+            &frame.cs,
+            frame.cached_raw_layout_hash,
+            is_plain_raw,
+        );
     }
     out.insert(frame.nid, frame.cs);
 }
@@ -825,9 +947,10 @@ fn pseudo_styles(
             &filtered_idx
         }
     };
+    let pseudo_content_rule = ctx.buckets.pseudo_content_rule();
     if !matched_idx
         .iter()
-        .any(|&(ri, _)| ctx.pseudo_content_rule[ri])
+        .any(|&(ri, _)| pseudo_content_rule.get(ri).copied().unwrap_or(false))
     {
         return None;
     }

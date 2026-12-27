@@ -310,19 +310,14 @@ pub(crate) fn finish_class_name_write(
         && let Some(doc) = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .or_else(|| {
-                get_prop(scope, global, "document")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                crate::dom_wrapper::cached_main_doc_fast(scope).or_else(|| {
+                    get_prop(scope, global, "document")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                })
             })
+        && super::domcore_elem::doc_has_csp_cached(scope, global, doc)
     {
-        let has_csp = crate::webidl::core::v8_util::prop_obj(scope, doc, "_iframeEl").is_some()
-            || get_prop(scope, global, "_OPS")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .is_some_and(|ops| {
-                    crate::webidl::security::csp_report::doc_has_csp_fast(scope, ops)
-                });
-        if has_csp {
-            super::domhit_subres::schedule_doc_css_resources_microtask(scope, global, doc);
-        }
+        super::domhit_subres::schedule_doc_css_resources_microtask(scope, global, doc);
     }
 }
 

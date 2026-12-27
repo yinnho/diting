@@ -84,11 +84,10 @@ fn make_static_nodelist<'s>(
 fn eval_matches_selector(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
-    nid: Local<'_, v8::Value>,
+    id: i32,
     sel_str: &str,
 ) -> Option<bool> {
-    let id = nid.int32_value(scope)?;
-    let res = crate::dom_direct::with_dom_tree(scope, |h| h.matches_selector(id, sel_str))?;
+    let res = crate::dom_direct::with_dom_tree_ref(scope, |h| h.matches_selector(id, sel_str))?;
     match res {
         Ok(m) => Some(m),
         Err(msg) => {
@@ -332,7 +331,8 @@ pub(crate) fn query_selector_on<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let sel_s = sel.to_string(scope)?;
     let sel_trim = sel_s.to_rust_string_lossy(scope);
-    if sel_trim.trim() == ":target"
+    if sel_trim.as_bytes().contains(&b':')
+        && sel_trim.trim() == ":target"
         && let Some(idoc) = iframe_doc_for_node(scope, this)
     {
         return Some(
@@ -345,7 +345,7 @@ pub(crate) fn query_selector_on<'s>(
         return Some(v8::null(scope).into());
     };
     let Some(res) =
-        crate::dom_direct::with_dom_tree(scope, |h| h.query_selector(root_i32, &sel_trim))
+        crate::dom_direct::with_dom_tree_ref(scope, |h| h.query_selector(root_i32, &sel_trim))
     else {
         return Some(v8::null(scope).into());
     };
@@ -383,7 +383,8 @@ pub(crate) fn query_selector_all_on<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let sel_s = sel.to_string(scope)?;
     let sel_trim = sel_s.to_rust_string_lossy(scope);
-    if sel_trim.trim() == ":target"
+    if sel_trim.as_bytes().contains(&b':')
+        && sel_trim.trim() == ":target"
         && let Some(idoc) = iframe_doc_for_node(scope, this)
     {
         let out = v8::Array::new(scope, 0);
@@ -397,7 +398,7 @@ pub(crate) fn query_selector_all_on<'s>(
         return make_static_nodelist(scope, global, this, empty);
     };
     let Some(res) =
-        crate::dom_direct::with_dom_tree(scope, |h| h.query_selector_all(root_i32, &sel_trim))
+        crate::dom_direct::with_dom_tree_ref(scope, |h| h.query_selector_all(root_i32, &sel_trim))
     else {
         let empty = v8::Array::new(scope, 0);
         return make_static_nodelist(scope, global, this, empty);
@@ -440,9 +441,24 @@ pub(crate) fn query_selector_all_on<'s>(
 
 #[inline]
 fn receiver_node_type_fast(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> i32 {
+    if let Some((_, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+        if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+            return 1;
+        }
+        if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0 {
+            return 9;
+        }
+        if (brand
+            & (crate::dom_wrapper::DOM_BRAND_FRAGMENT | crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT))
+            != 0
+        {
+            return 11;
+        }
+        return 0;
+    }
     if let Some(id) = nid_i32(scope, this).filter(|&n| n >= 0)
         && let Some(t) =
-            crate::dom_direct::with_dom_tree(scope, |h| h.node_type(id)).filter(|&t| t > 0)
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_type(id)).filter(|&t| t > 0)
     {
         return t;
     }
@@ -587,7 +603,7 @@ webidl_cb!(pub(crate) fn cb_el_by_tag_name_ns(scope, args, mut rv) -> Option<()>
     }
 });
 
-webidl_cb!(pub(crate) fn cb_el_by_class_name(scope, args, mut rv) {
+webidl_cb!(pub(crate) fn cb_el_by_class_name(scope, args, mut rv) -> Option<()> {
     let iface = if args.data().int32_value(scope) == Some(1) {
         "Document"
     } else {
@@ -600,14 +616,17 @@ webidl_cb!(pub(crate) fn cb_el_by_class_name(scope, args, mut rv) {
         iface,
         "getElementsByClassName",
     ) {
-        return;
+        return None;
     }
+    let class_js = args.get(0).to_string(scope)?;
     let global = scope.get_current_context().global(scope);
-    if let Some(col) = call_global(
+    if let Some(col) = super::live_collections::make_live_html_collection(
         scope,
         global,
-        "_getElementsByClassName",
-        &[args.this().into(), args.get(0)],
+        args.this(),
+        "className",
+        Some(class_js.into()),
+        None,
     ) {
         rv.set(col);
     }
@@ -630,16 +649,24 @@ pub(crate) fn el_matches_entry(
         );
         return;
     }
-    if !check_elem_receiver(scope, this) {
-        return;
-    }
+    let fast_id = if let Some((id, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+        if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+            svg_throw_type(scope, "Illegal invocation");
+            return;
+        }
+        Some(id)
+    } else {
+        if !check_elem_receiver(scope, this) {
+            return;
+        }
+        nid_i32(scope, this)
+    };
     let s_arg = args.get(0);
-    let nid = nid_val(scope, this);
-    let mut cached_str: Option<(Local<v8::String>, String)> = None;
-    if s_arg.is_string()
-        && let Some(s_v8) = s_arg.to_string(scope)
-    {
-        let s_rust = s_v8.to_rust_string_lossy(scope);
+    let Some(s_v8) = s_arg.to_string(scope) else {
+        return;
+    };
+    let s_rust = s_v8.to_rust_string_lossy(scope);
+    if s_arg.is_string() && s_rust.as_bytes().contains(&b':') {
         let st = s_rust.trim();
         if st == ":root"
             && get_prop(scope, this, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope))
@@ -675,24 +702,17 @@ pub(crate) fn el_matches_entry(
                 rv.set_bool(showing);
                 return;
             }
-            if let Some(r) = eval_matches_selector(scope, this, nid, trimmed) {
+            if let Some(id) = fast_id
+                && let Some(r) = eval_matches_selector(scope, this, id, trimmed)
+            {
                 rv.set_bool(showing && r);
             }
             return;
         }
-        cached_str = Some((s_v8, s_rust));
     }
-    let (_, s_rust) = match cached_str {
-        Some(pair) => pair,
-        None => {
-            let Some(s_v8) = s_arg.to_string(scope) else {
-                return;
-            };
-            let s_r = s_v8.to_rust_string_lossy(scope);
-            (s_v8, s_r)
-        }
-    };
-    if let Some(matched) = eval_matches_selector(scope, this, nid, &s_rust) {
+    if let Some(id) = fast_id
+        && let Some(matched) = eval_matches_selector(scope, this, id, &s_rust)
+    {
         rv.set_bool(matched);
     }
 }
@@ -706,65 +726,64 @@ webidl_cb!(fn cb_el_closest(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let this = args.this();
-    if !check_elem_receiver(scope, this) {
-        return None;
-    }
-    let s_arg = args.get(0);
-    let mut cached_str: Option<(Local<v8::String>, String)> = None;
-    if s_arg.is_string()
-        && let Some(s_v8) = s_arg.to_string(scope) {
-            let s_rust = s_v8.to_rust_string_lossy(scope);
-            let st = s_rust.trim();
-            if s_rust.contains(":popover-open")
-                || s_rust.contains(":modal")
-                || st == ":valid"
-                || st == ":invalid"
-            {
-                let mut cur = Some(this);
-                let mut steps = 0usize;
-                while let Some(el) = cur {
-                    if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
-                    {
-                        break;
-                    }
-                    steps += 1;
-                    if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
-                        && get_prop(scope, el, "matches").is_some_and(|v| v.is_function())
-                    {
-                        let m = call_method(scope, el, "matches", &[s_arg])?;
-                        if m.boolean_value(scope) {
-                            rv.set(el.into());
-                            return None;
-                        }
-                    }
-                    cur = get_prop(scope, el, "parentNode")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .filter(|next| !next.strict_equals(el.into()));
-                }
-                rv.set_null();
-                return None;
-            }
-            cached_str = Some((s_v8, s_rust));
-        }
-    let (_, s_rust) = match cached_str {
-        Some(pair) => pair,
-        None => {
-            let s_v8 = s_arg.to_string(scope)?;
-            let s_r = s_v8.to_rust_string_lossy(scope);
-            (s_v8, s_r)
-        }
-    };
-    let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, this);
-    if let Some(id) = nid.int32_value(scope)
-        && let Some(res) = crate::dom_direct::with_dom_tree(scope, |h| h.closest_selector(id, &s_rust)) {
-            match res {
-                Ok(hit) if hit >= 0 => rv.set(wrap_nid_fast(scope, global, hit)),
-                Ok(_) => rv.set_null(),
-                Err(msg) => throw_dom_in_node_realm(scope, this, &msg, "SyntaxError"),
-            }
+    let fast_id = if let Some((id, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+        if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+            svg_throw_type(scope, "Illegal invocation");
             return None;
         }
+        Some(id)
+    } else {
+        if !check_elem_receiver(scope, this) {
+            return None;
+        }
+        nid_i32(scope, this)
+    };
+    let s_arg = args.get(0);
+    let s_v8 = s_arg.to_string(scope)?;
+    let s_rust = s_v8.to_rust_string_lossy(scope);
+    if s_arg.is_string() && s_rust.as_bytes().contains(&b':') {
+        let st = s_rust.trim();
+        if s_rust.contains(":popover-open")
+            || s_rust.contains(":modal")
+            || st == ":valid"
+            || st == ":invalid"
+        {
+            let mut cur = Some(this);
+            let mut steps = 0usize;
+            while let Some(el) = cur {
+                if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+                    break;
+                }
+                steps += 1;
+                if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
+                    && get_prop(scope, el, "matches").is_some_and(|v| v.is_function())
+                {
+                    let m = call_method(scope, el, "matches", &[s_arg])?;
+                    if m.boolean_value(scope) {
+                        rv.set(el.into());
+                        return None;
+                    }
+                }
+                cur = get_prop(scope, el, "parentNode")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .filter(|next| !next.strict_equals(el.into()));
+            }
+            rv.set_null();
+            return None;
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(id) = fast_id
+        && let Some(res) =
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.closest_selector(id, &s_rust))
+    {
+        match res {
+            Ok(hit) if hit >= 0 => rv.set(wrap_nid_fast(scope, global, hit)),
+            Ok(_) => rv.set_null(),
+            Err(msg) => throw_dom_in_node_realm(scope, this, &msg, "SyntaxError"),
+        }
+        return None;
+    }
     rv.set_null();
 });
 

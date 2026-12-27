@@ -5,8 +5,9 @@
 //! - `wrap_lifetime.js`
 
 use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt};
-use crate::webidl::core::v8_util::{istr, webidl_cb};
-use std::collections::HashSet;
+use crate::webidl::core::v8_util::{as_obj, istr, priv_get, priv_set, prop_obj, webidl_cb};
+use std::borrow::Cow;
+use std::mem::MaybeUninit;
 use v8::{self, Local, Name};
 
 use super::dom_shims_core::install_hidden_val;
@@ -74,12 +75,23 @@ fn dtl_el_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     v8::Private::for_api(scope, Some(k))
 }
 
+const PRIV_DTL_ALLOC_FN: &[u8] = b"diting#g:dtlAllocFn";
+
+#[inline]
 fn dtl_resolve<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    this: Local<'s, v8::Object>,
+    this: Local<'_, v8::Object>,
 ) -> Option<(ArenaHandle, Local<'s, v8::Object>)> {
-    let raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this)?;
     let hp = dtl_handle_priv(scope);
+    let raw = if let Some(h) = get_arena_handle(scope, this, hp) {
+        let ep = dtl_el_priv(scope);
+        let el = this
+            .get_private(scope, ep)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        return Some((h, el));
+    } else {
+        crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this)?
+    };
     let h = get_arena_handle(scope, raw, hp)?;
     let ep = dtl_el_priv(scope);
     let el = raw
@@ -98,38 +110,63 @@ fn with_dtl<R>(
     arena.get(h).map(f)
 }
 
-fn dtl_read_raw_attr(
+#[inline]
+fn dtl_elem_nid(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Option<i32> {
+    crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+        .filter(|&n| n >= 0)
+}
+
+/// Borrow the raw attribute string directly from `DomReadView` without allocating
+/// a `String` whenever `el` is a live DOM node; falls back to JS `getAttribute`.
+fn with_dtl_raw_attr<R>(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
     attr: &str,
-) -> String {
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el)
-        && let Some(opt) =
-            crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_attribute(nid, attr))
-    {
-        return opt.unwrap_or_default();
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    if let Some(nid) = dtl_elem_nid(scope, el) {
+        let mut f_opt = Some(f);
+        let res = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+            let rv = d.0.read_view();
+            let raw = rv
+                .get(diting_dom::NodeId::new(nid as u32))
+                .and_then(|n| match &n.data {
+                    diting_dom::NodeData::Element { attrs, .. } => attrs
+                        .iter()
+                        .find(|a| a.name.ns.is_empty() && &*a.name.local == attr)
+                        .map(|a| a.value.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("");
+            f_opt.take().unwrap()(raw)
+        });
+        if let Some(r) = res {
+            return r;
+        }
+        let f = f_opt.unwrap();
+        return f("");
     }
     let attr_v = v8_str(scope, attr);
-    call_method(scope, el, "getAttribute", &[attr_v.into()])
+    let raw = call_method(scope, el, "getAttribute", &[attr_v.into()])
         .filter(|v| v.boolean_value(scope))
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    f(&raw)
 }
 
-fn dtl_read_tokens(
-    scope: &mut v8::PinScope<'_, '_>,
-    el: Local<'_, v8::Object>,
-    attr: &str,
-) -> Vec<String> {
-    let raw = dtl_read_raw_attr(scope, el, attr);
+#[inline]
+fn for_each_unique_token<'a>(raw: &'a str, mut cb: impl FnMut(&'a str) -> bool) {
     if raw.is_empty() {
-        return Vec::new();
+        return;
     }
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<String> = Vec::new();
+    let mut stack: [&'a str; 16] = [""; 16];
+    let mut stack_len = 0usize;
+    let mut heap: Vec<&'a str> = Vec::new();
     let bytes = raw.as_bytes();
-    let mut i = 0;
+    let mut i = 0usize;
     while i < bytes.len() {
         while i < bytes.len() && is_html_space(bytes[i]) {
             i += 1;
@@ -139,13 +176,162 @@ fn dtl_read_tokens(
             i += 1;
         }
         if start < i {
-            let tok = raw[start..i].to_string();
-            if seen.insert(tok.clone()) {
-                out.push(tok);
+            let tok = &raw[start..i];
+            let dup = if heap.is_empty() {
+                stack[..stack_len].contains(&tok)
+            } else {
+                heap.contains(&tok)
+            };
+            if !dup {
+                if !heap.is_empty() {
+                    heap.push(tok);
+                } else if stack_len < stack.len() {
+                    stack[stack_len] = tok;
+                    stack_len += 1;
+                } else {
+                    heap.reserve(24);
+                    heap.extend_from_slice(&stack);
+                    heap.push(tok);
+                }
+                if !cb(tok) {
+                    return;
+                }
             }
         }
     }
-    out
+}
+
+fn dtl_read_raw_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+) -> String {
+    with_dtl_raw_attr(scope, el, attr, str::to_owned)
+}
+
+fn dtl_read_tokens(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+) -> Vec<String> {
+    with_dtl_raw_attr(scope, el, attr, |raw| {
+        let mut out = Vec::new();
+        for_each_unique_token(raw, |t| {
+            out.push(t.to_owned());
+            true
+        });
+        out
+    })
+}
+
+fn dtl_token_count(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, attr: &str) -> u32 {
+    with_dtl_raw_attr(scope, el, attr, |raw| {
+        let mut n = 0u32;
+        for_each_unique_token(raw, |_| {
+            n += 1;
+            true
+        });
+        n
+    })
+}
+
+fn dtl_token_at(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+    target: usize,
+) -> Option<String> {
+    with_dtl_raw_attr(scope, el, attr, |raw| {
+        let mut idx = 0usize;
+        let mut found = None;
+        for_each_unique_token(raw, |t| {
+            if idx == target {
+                found = Some(t.to_owned());
+                return false;
+            }
+            idx += 1;
+            true
+        });
+        found
+    })
+}
+
+fn dtl_contains_token(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+    tok: &str,
+) -> bool {
+    if tok.is_empty() || tok.bytes().any(is_html_space) {
+        return false;
+    }
+    with_dtl_raw_attr(scope, el, attr, |raw| {
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && is_html_space(bytes[i]) {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && !is_html_space(bytes[i]) {
+                i += 1;
+            }
+            if start < i && &raw[start..i] == tok {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Write a serialized `DOMTokenList` value directly into `DomCore` for `"class"`
+/// (bypassing JS `el.setAttribute` + V8 string allocs), falling back to
+/// `set_element_attr_native` / `call_method` for other attributes or JS objects.
+fn dtl_write_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+    val: &str,
+) {
+    if attr == "class"
+        && let Some(nid) = dtl_elem_nid(scope, el)
+    {
+        if crate::dom_wrapper::has_surrogate_attrs(scope) {
+            super::domcore_elem_attr::clear_raw_attr_surrogate(scope, el, "class");
+        }
+        let check_realm = crate::dom_wrapper::has_creation_realms(scope);
+        let existed = check_realm
+            && crate::dom_direct::with_dom_tree_ref(scope, |h| h.has_attribute(nid, "class"))
+                .unwrap_or(false);
+        if let Some(w) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_attribute(dom, h, nid, "class", val, "")
+        }) {
+            if check_realm && !existed {
+                let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, el);
+                if rid != 0 {
+                    crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", "class", rid);
+                }
+            }
+            if w.has_reactions() || w.conn || w.sh {
+                super::domcore_elem_attr::finish_class_name_write(scope, el, &w);
+            }
+            return;
+        }
+    }
+    let attr_v = v8_str(scope, attr);
+    let jv = v8_str(scope, val);
+    let global = scope.get_current_context().global(scope);
+    if dtl_elem_nid(scope, el).is_some() {
+        super::domcore_elem_attr::set_element_attr_native(
+            scope,
+            global,
+            el,
+            attr_v.into(),
+            jv.into(),
+        );
+    } else {
+        let _ = call_method(scope, el, "setAttribute", &[attr_v.into(), jv.into()]);
+    }
 }
 
 fn dtl_write_tokens(
@@ -155,9 +341,190 @@ fn dtl_write_tokens(
     tokens: &[String],
 ) {
     let joined = tokens.join(" ");
-    let attr_v = v8_str(scope, attr);
-    let jv = v8_str(scope, &joined);
-    let _ = call_method(scope, el, "setAttribute", &[attr_v.into(), jv.into()]);
+    dtl_write_str(scope, el, attr, &joined);
+}
+
+#[inline]
+fn with_dtl_holder_realm<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    holder: Local<'_, v8::Object>,
+    f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R,
+) -> R {
+    let cur_ctx = scope.get_current_context();
+    if let Some(owner_ctx) = holder.get_creation_context(scope)
+        && owner_ctx != cur_ctx
+    {
+        let cscope = &mut v8::ContextScope::new(scope, owner_ctx);
+        return f(cscope);
+    }
+    f(scope)
+}
+
+fn dtl_native_alloc_cb(
+    _scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_, v8::Value>,
+) {
+}
+
+fn dtl_idx_getter(
+    scope: &mut v8::PinScope<'_, '_>,
+    index: u32,
+    args: v8::PropertyCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<v8::Value>,
+) -> v8::Intercepted {
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        let holder = args.holder();
+        with_dtl_holder_realm(scope, holder, |rscope| {
+            let Some((h, el)) = dtl_resolve(rscope, holder) else {
+                return v8::Intercepted::kNo;
+            };
+            let Some(attr) = with_dtl(rscope, h, |s| s.attr.clone()) else {
+                return v8::Intercepted::kNo;
+            };
+            if let Some(tok) = dtl_token_at(rscope, el, &attr, index as usize) {
+                rv.set(v8_str(rscope, &tok).into());
+                return v8::Intercepted::kYes;
+            }
+            v8::Intercepted::kNo
+        })
+    })
+}
+
+fn dtl_idx_query(
+    scope: &mut v8::PinScope<'_, '_>,
+    index: u32,
+    args: v8::PropertyCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<v8::Integer>,
+) -> v8::Intercepted {
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        let holder = args.holder();
+        with_dtl_holder_realm(scope, holder, |rscope| {
+            let Some((h, el)) = dtl_resolve(rscope, holder) else {
+                return v8::Intercepted::kNo;
+            };
+            let Some(attr) = with_dtl(rscope, h, |s| s.attr.clone()) else {
+                return v8::Intercepted::kNo;
+            };
+            if index < dtl_token_count(rscope, el, &attr) {
+                rv.set_int32(1);
+                return v8::Intercepted::kYes;
+            }
+            v8::Intercepted::kNo
+        })
+    })
+}
+
+fn dtl_idx_descriptor(
+    scope: &mut v8::PinScope<'_, '_>,
+    index: u32,
+    args: v8::PropertyCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<v8::Value>,
+) -> v8::Intercepted {
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        let holder = args.holder();
+        with_dtl_holder_realm(scope, holder, |rscope| {
+            let Some((h, el)) = dtl_resolve(rscope, holder) else {
+                return v8::Intercepted::kNo;
+            };
+            let Some(attr) = with_dtl(rscope, h, |s| s.attr.clone()) else {
+                return v8::Intercepted::kNo;
+            };
+            if let Some(tok) = dtl_token_at(rscope, el, &attr, index as usize) {
+                let d = v8::Object::new(rscope);
+                let val: Local<v8::Value> = v8_str(rscope, &tok).into();
+                let f = v8::Boolean::new(rscope, false);
+                let t = v8::Boolean::new(rscope, true);
+                set_prop(rscope, d, "value", val);
+                set_prop(rscope, d, "writable", f.into());
+                set_prop(rscope, d, "enumerable", t.into());
+                set_prop(rscope, d, "configurable", t.into());
+                rv.set(d.into());
+                return v8::Intercepted::kYes;
+            }
+            v8::Intercepted::kNo
+        })
+    })
+}
+
+fn dtl_idx_enumerator(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::PropertyCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<v8::Array>,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        let holder = args.holder();
+        with_dtl_holder_realm(scope, holder, |rscope| {
+            let Some((h, el)) = dtl_resolve(rscope, holder) else {
+                return;
+            };
+            let Some(attr) = with_dtl(rscope, h, |s| s.attr.clone()) else {
+                return;
+            };
+            let len = dtl_token_count(rscope, el, &attr);
+            let out = v8::Array::new(rscope, len as i32);
+            for i in 0..len {
+                let iv = v8::Integer::new_from_unsigned(rscope, i);
+                out.set_index(rscope, i, iv.into());
+            }
+            rv.set(out);
+        });
+    });
+}
+
+fn get_or_build_dtl_alloc_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Function>> {
+    if let Some(f) = priv_get(scope, global, PRIV_DTL_ALLOC_FN)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        return Some(f);
+    }
+    if !crate::layout_host::has_layout_host(scope) {
+        return None;
+    }
+    let dtl_proto = prop_obj(scope, global, "DOMTokenList")
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(as_obj)?;
+    let tmpl = v8::FunctionTemplate::builder(dtl_native_alloc_cb).build(scope);
+    let inst = tmpl.instance_template(scope);
+    let cfg = v8::IndexedPropertyHandlerConfiguration::new()
+        .getter(dtl_idx_getter)
+        .query(dtl_idx_query)
+        .enumerator(dtl_idx_enumerator)
+        .descriptor(dtl_idx_descriptor);
+    inst.set_indexed_property_handler(cfg);
+    let alloc_fn = tmpl.get_function(scope)?;
+    let pk = istr(scope, b"prototype");
+    alloc_fn.set(scope, pk.into(), dtl_proto.into());
+    priv_set(scope, global, PRIV_DTL_ALLOC_FN, alloc_fn.into());
+    Some(alloc_fn)
+}
+
+/// Fast Rust-direct constructor for `el.classList` bypassing JS `new DOMTokenList`
+/// and JS `Proxy` wrapping via V8's C++ `IndexedPropertyHandler`.
+pub(crate) fn make_class_list_native<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let alloc_fn = get_or_build_dtl_alloc_fn(scope, global)?;
+    let inst = alloc_fn.new_instance(scope, &[])?;
+    let realm = ensure_realm_from_scope(scope)?;
+    let h = realm.dom_token_lists.borrow_mut().alloc(
+        scope,
+        inst,
+        DomTokenListState {
+            attr: "class".to_string(),
+            supported: None,
+        },
+    );
+    let hp = dtl_handle_priv(scope);
+    set_arena_handle(scope, inst, hp, h);
+    let ep = dtl_el_priv(scope);
+    let _ = inst.set_private(scope, ep, el.into());
+    Some(inst)
 }
 
 fn validate_token(scope: &mut v8::PinScope<'_, '_>, tok: &str) -> bool {
@@ -269,6 +636,26 @@ webidl_cb!(fn cb_dtl_ctor(scope, args, mut rv) {
         None
     };
 
+    let is_direct_ctor = get_prop(scope, global, "DOMTokenList")
+        .is_some_and(|c| args.new_target().strict_equals(c));
+    if is_direct_ctor
+        && let Some(alloc_fn) = get_or_build_dtl_alloc_fn(scope, global)
+        && let Some(inst) = alloc_fn.new_instance(scope, &[])
+    {
+        if let Some(realm) = ensure_realm_from_scope(scope) {
+            let h = realm
+                .dom_token_lists
+                .borrow_mut()
+                .alloc(scope, inst, DomTokenListState { attr, supported });
+            let hp = dtl_handle_priv(scope);
+            set_arena_handle(scope, inst, hp, h);
+            let ep = dtl_el_priv(scope);
+            let _ = inst.set_private(scope, ep, el_val);
+        }
+        rv.set(inst.into());
+        return;
+    }
+
     if let Some(realm) = ensure_realm_from_scope(scope) {
         let h = realm
             .dom_token_lists
@@ -281,10 +668,11 @@ webidl_cb!(fn cb_dtl_ctor(scope, args, mut rv) {
     }
     if let Some(handler) = read_patch_slot(scope, global, handler_slot)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        && let Some(proxy) = crate::webidl::core::dispatch::new_platform_proxy(scope, this, handler) {
-            rv.set(proxy.into());
-            return;
-        }
+        && let Some(proxy) = crate::webidl::core::dispatch::new_platform_proxy(scope, this, handler)
+    {
+        rv.set(proxy.into());
+        return;
+    }
     rv.set(this.into());
 });
 
@@ -331,8 +719,7 @@ webidl_cb!(fn cb_dtl_length_get(scope, args, mut rv) {
         crate::webidl::core::convert::illegal_invocation(scope);
         return;
     };
-    let n = dtl_read_tokens(scope, el, &attr).len() as u32;
-    rv.set_uint32(n);
+    rv.set_uint32(dtl_token_count(scope, el, &attr));
 });
 
 webidl_cb!(fn cb_dtl_value_get(scope, args, mut rv) {
@@ -357,9 +744,18 @@ webidl_cb!(fn cb_dtl_value_set(scope, args) {
         crate::webidl::core::convert::illegal_invocation(scope);
         return;
     };
+    if attr == "class" {
+        super::domcore_elem::el_class_name_set_impl(scope, el, args.get(0));
+        return;
+    }
     if let Some(vs) = args.get(0).to_string(scope) {
         let ak = v8_str(scope, &attr);
-        let _ = call_method(scope, el, "setAttribute", &[ak.into(), vs.into()]);
+        let global = scope.get_current_context().global(scope);
+        if dtl_elem_nid(scope, el).is_some() {
+            super::domcore_elem_attr::set_element_attr_native(scope, global, el, ak.into(), vs.into());
+        } else {
+            let _ = call_method(scope, el, "setAttribute", &[ak.into(), vs.into()]);
+        }
     }
 });
 
@@ -379,10 +775,8 @@ webidl_cb!(fn cb_dtl_item(scope, args, mut rv) {
     let Some(idx_f) = crate::webidl::core::convert::unsigned_long(scope, args.get(0), pre) else {
         return;
     };
-    let i = idx_f as usize;
-    let toks = dtl_read_tokens(scope, el, &attr);
-    if let Some(t) = toks.get(i) {
-        rv.set(v8_str(scope, t).into());
+    if let Some(t) = dtl_token_at(scope, el, &attr, idx_f as usize) {
+        rv.set(v8_str(scope, &t).into());
         return;
     }
     rv.set_null();
@@ -404,9 +798,14 @@ webidl_cb!(fn cb_dtl_contains(scope, args, mut rv) {
     let Some(ts) = args.get(0).to_string(scope) else {
         return;
     };
-    let tok = ts.to_rust_string_lossy(scope);
-    let has = dtl_read_tokens(scope, el, &attr).iter().any(|t| t == &tok);
-    rv.set_bool(has);
+    let mut ascii_buf = [0u8; 128];
+    let mut cow_buf = [MaybeUninit::<u8>::uninit(); 128];
+    let tok = if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, ts, &mut ascii_buf) {
+        Cow::Borrowed(a)
+    } else {
+        ts.to_rust_cow_lossy(scope, &mut cow_buf)
+    };
+    rv.set_bool(dtl_contains_token(scope, el, &attr, &tok));
 });
 
 webidl_cb!(fn cb_dtl_add(scope, args) {
@@ -459,7 +858,10 @@ webidl_cb!(fn cb_dtl_remove(scope, args) {
     let _ = any_valid;
     // DOM §4.2.1: if the associated attribute is not present, `remove()` does
     // not create an empty attribute.
-    let has_attr = {
+    let has_attr = if let Some(nid) = dtl_elem_nid(scope, el) {
+        crate::dom_direct::with_dom_tree_ref(scope, |d| d.has_attribute(nid, &attr))
+            .unwrap_or(true)
+    } else {
         let ak = v8_str(scope, &attr);
         call_method(scope, el, "hasAttribute", &[ak.into()])
             .is_none_or(|v| v.boolean_value(scope))

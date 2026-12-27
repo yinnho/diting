@@ -7,12 +7,141 @@ use crate::webidl::core::v8_util::{
 };
 use v8::Local;
 
+use super::dom_wrap_sel::wrap_nid_fast;
 use super::domcore_node::{nid_val, wrap_elem};
 use super::live_collections::{
     is_html_document, is_html_ns, live_cache_stamp, live_children_of, owner_node_doc,
     read_cached_array, store_cached_array, vec_to_v8_array,
 };
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
+
+/// Returns `Some(root_nid)` when `root` is directly backed by the main `DomTree`
+/// (not a JS-fabricated `_IframeDocument` / `DOMParser` document carrying `_root`).
+#[inline]
+fn direct_dom_root_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    root: Local<'_, v8::Object>,
+) -> Option<i32> {
+    let root_nid = if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(root)
+    {
+        if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0
+            && get_prop(scope, root, "_root").is_some_and(|v| !v.is_undefined())
+        {
+            return None;
+        }
+        nid
+    } else {
+        let nid = nid_val(scope, root);
+        let root_nid = nid.is_number().then(|| nid.int32_value(scope)).flatten()?;
+        if prop_i32(scope, root, "nodeType") == Some(9)
+            && get_prop(scope, root, "_root").is_some_and(|v| !v.is_undefined())
+        {
+            return None;
+        }
+        root_nid
+    };
+    (root_nid >= 0).then_some(root_nid)
+}
+
+/// Walk strict element descendants of `root_nid` inside a single `DomReadView`
+/// borrow, pushing matching raw node IDs with zero V8 re-entry.
+fn filter_descendant_elements_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    root_nid: i32,
+    mut pred: impl FnMut(&diting_dom::tree::Node, &diting_dom::diting_html5ever::QualName) -> bool,
+) -> Option<Vec<i32>> {
+    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        let tree = h.tree();
+        let view = tree.read_view();
+        let max_nodes = view.node_slot_count();
+        let root = diting_dom::NodeId::new(root_nid as u32);
+        let mut results = Vec::new();
+        let Some(root_node) = view.get(root) else {
+            return results;
+        };
+        let mut stack = Vec::with_capacity(64);
+        let mut child = root_node.last_child;
+        let mut ksteps = 0usize;
+        while let Some(cid) = child {
+            ksteps += 1;
+            if ksteps > max_nodes {
+                break;
+            }
+            stack.push(cid);
+            child = view.get(cid).and_then(|c| c.prev_sibling);
+        }
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > max_nodes {
+                break;
+            }
+            let Some(node) = view.get(cur) else {
+                continue;
+            };
+            if let Some(el) = node.as_element()
+                && pred(node, el)
+            {
+                results.push(cur.raw() as i32);
+            }
+            let mut c = node.last_child;
+            let mut csteps = 0usize;
+            while let Some(cid) = c {
+                csteps += 1;
+                if csteps > max_nodes {
+                    break;
+                }
+                stack.push(cid);
+                c = view.get(cid).and_then(|cn| cn.prev_sibling);
+            }
+        }
+        results
+    })
+}
+
+/// Wrap matched node IDs into a V8 Array while honouring `__parserScriptCeiling`.
+fn wrap_nids_to_v8_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ids: Vec<i32>,
+) -> Option<Local<'s, v8::Array>> {
+    if ids.is_empty() {
+        return Some(v8::Array::new(scope, 0));
+    }
+    let filter = super::domcore_elem_query::parser_script_filter(scope, global);
+    let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
+    for id in ids {
+        if scope.is_execution_terminating() {
+            return None;
+        }
+        if let Some((ceil, map_v)) = filter {
+            let iv: Local<v8::Value> = v8::Integer::new(scope, id).into();
+            if super::domcore_elem_query::parser_map_idx(scope, map_v, iv)
+                .is_some_and(|idx| idx > ceil)
+            {
+                continue;
+            }
+        }
+        let w = wrap_nid_fast(scope, global, id);
+        if w.is_object() {
+            elems.push(w);
+        }
+    }
+    Some(v8::Array::new_with_elements(scope, &elems))
+}
+
+#[inline]
+fn qualname_eq_str(name: &diting_dom::diting_html5ever::QualName, target: &str) -> bool {
+    match name.prefix.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) => {
+            target.len() == p.len() + 1 + name.local.len()
+                && target.as_bytes().get(p.len()) == Some(&b':')
+                && &target[..p.len()] == p
+                && &target[p.len() + 1..] == name.local.as_str()
+        }
+        None => name.local.as_str() == target,
+    }
+}
 
 pub(crate) fn collect_descendant_elements_sel<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -223,15 +352,14 @@ fn eval_live_spec_uncached<'s>(
                 && let Some(ids) =
                     crate::dom_direct::with_dom_tree_ref(scope, |h| h.element_children(nid_i))
             {
+                let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
                 for id in ids {
-                    let id_v: Local<v8::Value> = v8::Integer::new(scope, id).into();
-                    let w = wrap_elem(scope, global, id_v);
+                    let w = wrap_nid_fast(scope, global, id);
                     if w.boolean_value(scope) {
-                        out.set_index(scope, oi, w);
-                        oi += 1;
+                        elems.push(w);
                     }
                 }
-                return Some(out);
+                return Some(v8::Array::new_with_elements(scope, &elems));
             }
             for child in live_children_of(scope, global, owner) {
                 if let Some(co) = as_obj(child)
@@ -246,6 +374,12 @@ fn eval_live_spec_uncached<'s>(
         "tagName" => {
             let qn = prop_str_lossy(scope, spec, "a0").unwrap_or_default();
             if qn == "*" {
+                if let Some(root_nid) = direct_dom_root_nid(scope, owner)
+                    && let Some(ids) =
+                        filter_descendant_elements_direct(scope, root_nid, |_, _| true)
+                {
+                    return wrap_nids_to_v8_array(scope, global, ids);
+                }
                 return Some(vec_to_v8_array(
                     collect_descendant_elements(scope, global, owner),
                     scope,
@@ -260,6 +394,17 @@ fn eval_live_spec_uncached<'s>(
                         .unwrap_or(true)
                 });
             let qn_ascii_lower = qn.to_ascii_lowercase();
+            if let Some(root_nid) = direct_dom_root_nid(scope, owner)
+                && let Some(ids) = filter_descendant_elements_direct(scope, root_nid, |_, el| {
+                    if is_html_doc && el.ns == diting_dom::diting_html5ever::ns!(html) {
+                        qualname_eq_str(el, &qn_ascii_lower)
+                    } else {
+                        qualname_eq_str(el, &qn)
+                    }
+                })
+            {
+                return wrap_nids_to_v8_array(scope, global, ids);
+            }
             let elems = if is_html_doc && is_simple_html_tag_selector(&qn) {
                 collect_descendant_elements_sel(scope, global, owner, &qn_ascii_lower)
             } else {
@@ -298,6 +443,19 @@ fn eval_live_spec_uncached<'s>(
             let want_ln = prop_str_lossy(scope, spec, "a1").unwrap_or_default();
             let ns_wild = want_ns.as_deref() == Some("*");
             let ln_wild = want_ln == "*";
+            if let Some(root_nid) = direct_dom_root_nid(scope, owner)
+                && let Some(ids) = filter_descendant_elements_direct(scope, root_nid, |_, el| {
+                    let el_ns = el.ns.as_str();
+                    let ns_ok = ns_wild
+                        || match want_ns.as_deref() {
+                            None => el_ns.is_empty(),
+                            Some(w) => el_ns == w,
+                        };
+                    ns_ok && (ln_wild || el.local.as_str() == want_ln.as_str())
+                })
+            {
+                return wrap_nids_to_v8_array(scope, global, ids);
+            }
             let elems = collect_descendant_elements(scope, global, owner);
             for el in elems {
                 if scope.is_execution_terminating() {
@@ -328,6 +486,36 @@ fn eval_live_spec_uncached<'s>(
             let quirks = owner_node_doc(scope, global, owner)
                 .and_then(|d| get_prop(scope, d, "compatMode"))
                 .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat");
+            if let Some(root_nid) = direct_dom_root_nid(scope, owner)
+                && let Some(ids) = filter_descendant_elements_direct(scope, root_nid, |node, _| {
+                    let Some(cls_str) = node.get_attribute("class") else {
+                        return false;
+                    };
+                    if tokens.len() == 1 {
+                        let want = tokens[0];
+                        return cls_str.split(['\t', '\n', '\x0C', '\r', ' ']).any(|et| {
+                            !et.is_empty()
+                                && if quirks {
+                                    et.eq_ignore_ascii_case(want)
+                                } else {
+                                    et == want
+                                }
+                        });
+                    }
+                    tokens.iter().all(|&want| {
+                        cls_str.split(['\t', '\n', '\x0C', '\r', ' ']).any(|et| {
+                            !et.is_empty()
+                                && if quirks {
+                                    et.eq_ignore_ascii_case(want)
+                                } else {
+                                    et == want
+                                }
+                        })
+                    })
+                })
+            {
+                return wrap_nids_to_v8_array(scope, global, ids);
+            }
             let elems = if !quirks && tokens.iter().all(|t| is_simple_css_class_token(t)) {
                 let mut sel = String::new();
                 for t in &tokens {
@@ -369,6 +557,13 @@ fn eval_live_spec_uncached<'s>(
                 "docImages" => "img",
                 _ => "script",
             };
+            if let Some(root_nid) = direct_dom_root_nid(scope, owner)
+                && let Some(ids) = filter_descendant_elements_direct(scope, root_nid, |_, el| {
+                    el.ns == diting_dom::diting_html5ever::ns!(html) && el.local.as_str() == tag
+                })
+            {
+                return wrap_nids_to_v8_array(scope, global, ids);
+            }
             let elems = collect_descendant_elements_sel(scope, global, owner, tag);
             for el in elems {
                 if scope.is_execution_terminating() {
@@ -385,6 +580,15 @@ fn eval_live_spec_uncached<'s>(
             Some(out)
         }
         "docLinks" => {
+            if let Some(root_nid) = direct_dom_root_nid(scope, owner)
+                && let Some(ids) = filter_descendant_elements_direct(scope, root_nid, |node, el| {
+                    el.ns == diting_dom::diting_html5ever::ns!(html)
+                        && matches!(el.local.as_str(), "a" | "area")
+                        && node.get_attribute("href").is_some()
+                })
+            {
+                return wrap_nids_to_v8_array(scope, global, ids);
+            }
             let elems =
                 collect_descendant_elements_sel(scope, global, owner, "a[href], area[href]");
             let hk = v8_str(scope, "href");

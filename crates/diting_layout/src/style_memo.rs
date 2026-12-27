@@ -34,6 +34,290 @@ pub(crate) const ROOT_PARENT: u64 = 0;
 /// version ever equals it.
 const UNTRACKED_PARENT: u64 = u64::MAX;
 
+/// Persistent per-node rule buckets cached on [`StyleMemo`] so incremental
+/// cascades patch only the mutated node slots instead of iterating all
+/// matched rules and rebuilding CSR buckets from scratch on every flush.
+pub(crate) struct CachedNodeBuckets {
+    pub(crate) css_key: u64,
+    pub(crate) rules_len: usize,
+    pub(crate) match_rev: u64,
+    pub(crate) node_rules: Vec<Vec<(usize, u32)>>,
+    pub(crate) node_pseudo: [FxHashMap<u32, Vec<(usize, u32)>>; 2],
+    pub(crate) pseudo_content_rule: Vec<bool>,
+    pub(crate) has_pseudo: bool,
+    pub(crate) matched_rule_sets_len: usize,
+    touched_normal: Vec<usize>,
+    touched_pseudo: [Vec<u32>; 2],
+}
+
+fn rule_declares_content_or_counter_memo(rule: &ParsedRule) -> bool {
+    rule.parsed_decls().iter().any(|d| {
+        !d.is_custom
+            && matches!(
+                d.name.as_str(),
+                "content" | "counter-reset" | "counter-increment"
+            )
+    })
+}
+
+impl CachedNodeBuckets {
+    pub(crate) fn build_from_sets(
+        css_key: u64,
+        rules: &[ParsedRule],
+        match_rev: u64,
+        sets: &diting_dom::selector::RuleMatchSets,
+    ) -> Self {
+        let mut max_slot = 0usize;
+        let mut has_any_normal = false;
+        for hits in sets.hits.values() {
+            for &(slot, _) in hits {
+                has_any_normal = true;
+                if slot > max_slot {
+                    max_slot = slot;
+                }
+            }
+        }
+        let mut node_rules: Vec<Vec<(usize, u32)>> = if has_any_normal {
+            vec![Vec::new(); max_slot + 1]
+        } else {
+            Vec::new()
+        };
+        let mut node_pseudo: [FxHashMap<u32, Vec<(usize, u32)>>; 2] =
+            [FxHashMap::default(), FxHashMap::default()];
+        let mut pseudo_content_rule = Vec::new();
+        let mut has_any_pseudo_hit = false;
+
+        // Iterate rules in strictly ascending index order so each slot's vec
+        // is already in exact cascade order with zero per-slot sorting.
+        for ri in 0..rules.len() {
+            if let Some(hits) = sets.hits.get(&ri) {
+                for &(slot, spec) in hits {
+                    node_rules[slot].push((ri, spec));
+                }
+            }
+            if let Some(slots) = sets.pseudo_hits.get(&ri) {
+                for (kind, hits) in slots.iter().enumerate() {
+                    if !hits.is_empty() {
+                        has_any_pseudo_hit = true;
+                        for &(slot, spec) in hits {
+                            node_pseudo[kind]
+                                .entry(slot as u32)
+                                .or_default()
+                                .push((ri, spec));
+                        }
+                    }
+                }
+            }
+        }
+        let mut has_pseudo = false;
+        if has_any_pseudo_hit {
+            let mut checked = vec![0u8; rules.len()];
+            let mut any_content = false;
+            for map in &mut node_pseudo {
+                map.retain(|_, vec| {
+                    let mut elem_has = false;
+                    for &(ri, _) in vec.iter() {
+                        let h = match checked[ri] {
+                            0 => {
+                                let v = rule_declares_content_or_counter_memo(&rules[ri]);
+                                checked[ri] = if v { 2 } else { 1 };
+                                v
+                            }
+                            s => s == 2,
+                        };
+                        if h {
+                            elem_has = true;
+                        }
+                    }
+                    if elem_has {
+                        any_content = true;
+                    }
+                    elem_has
+                });
+            }
+            if any_content {
+                has_pseudo = true;
+                pseudo_content_rule = checked.into_iter().map(|s| s == 2).collect();
+            }
+        }
+        Self {
+            css_key,
+            rules_len: rules.len(),
+            match_rev,
+            node_rules,
+            node_pseudo,
+            pseudo_content_rule,
+            has_pseudo,
+            matched_rule_sets_len: sets.hits.len(),
+            touched_normal: Vec::new(),
+            touched_pseudo: [Vec::new(), Vec::new()],
+        }
+    }
+
+    pub(crate) fn apply_patch_op(
+        &mut self,
+        opcode: u8,
+        arg1: &[usize],
+        arg2: &[usize],
+        triples: &[(usize, usize, u32)],
+        rules: &[ParsedRule],
+    ) {
+        match opcode {
+            // 0: PurgeAll(slots)
+            0 => {
+                for &slot in arg1 {
+                    if let Some(v) = self.node_rules.get_mut(slot) {
+                        v.clear();
+                    }
+                    let k = slot as u32;
+                    self.node_pseudo[0].remove(&k);
+                    self.node_pseudo[1].remove(&k);
+                }
+            }
+            // 1: PurgeRules(sorted_rules, slots)
+            1 => {
+                for &slot in arg2 {
+                    if let Some(v) = self.node_rules.get_mut(slot) {
+                        v.retain(|&(ri, _)| arg1.binary_search(&ri).is_err());
+                    }
+                    let k = slot as u32;
+                    for map in &mut self.node_pseudo {
+                        if let Some(v) = map.get_mut(&k) {
+                            v.retain(|&(ri, _)| arg1.binary_search(&ri).is_err());
+                            if v.is_empty() {
+                                map.remove(&k);
+                            }
+                        }
+                    }
+                }
+            }
+            // 2: AddNormal((slot, ri, spec))
+            2 => {
+                for &(slot, ri, spec) in triples {
+                    if slot >= self.node_rules.len() {
+                        self.node_rules.resize_with(slot + 1, Vec::new);
+                    }
+                    let v = &mut self.node_rules[slot];
+                    if v.last().is_some_and(|&(prev, _)| prev >= ri) {
+                        self.touched_normal.push(slot);
+                    }
+                    v.push((ri, spec));
+                }
+            }
+            // 3 / 4: AddPseudoBefore / AddPseudoAfter
+            3 | 4 => {
+                let kind = usize::from(opcode == 4);
+                for &(slot, ri, spec) in triples {
+                    if self.pseudo_content_rule.is_empty() {
+                        self.pseudo_content_rule = vec![false; rules.len()];
+                    }
+                    if ri < rules.len() && !self.pseudo_content_rule[ri] {
+                        self.pseudo_content_rule[ri] =
+                            rule_declares_content_or_counter_memo(&rules[ri]);
+                    }
+                    let k = slot as u32;
+                    let v = self.node_pseudo[kind].entry(k).or_default();
+                    if v.last().is_some_and(|&(prev, _)| prev >= ri) {
+                        self.touched_pseudo[kind].push(k);
+                    }
+                    v.push((ri, spec));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finalize_patched(&mut self, new_rev: u64, matched_rule_sets_len: usize) {
+        self.match_rev = new_rev;
+        self.matched_rule_sets_len = matched_rule_sets_len;
+        if !self.touched_normal.is_empty() {
+            self.touched_normal.sort_unstable();
+            self.touched_normal.dedup();
+            for slot in self.touched_normal.drain(..) {
+                if let Some(v) = self.node_rules.get_mut(slot) {
+                    v.sort_unstable_by_key(|&(ri, _)| ri);
+                    v.dedup_by_key(|(ri, _)| *ri);
+                }
+            }
+        }
+        for kind in 0..2 {
+            if !self.touched_pseudo[kind].is_empty() {
+                self.touched_pseudo[kind].sort_unstable();
+                self.touched_pseudo[kind].dedup();
+                for k in self.touched_pseudo[kind].drain(..) {
+                    if let Some(v) = self.node_pseudo[kind].get_mut(&k) {
+                        v.sort_unstable_by_key(|&(ri, _)| ri);
+                        v.dedup_by_key(|(ri, _)| *ri);
+                    }
+                }
+            }
+        }
+        self.has_pseudo = !self.node_pseudo[0].is_empty() || !self.node_pseudo[1].is_empty();
+    }
+
+    #[inline]
+    pub(crate) fn get_normal(&self, slot: usize) -> &[(usize, u32)] {
+        self.node_rules.get(slot).map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn get_pseudo(&self, kind: usize, slot: usize) -> &[(usize, u32)] {
+        self.node_pseudo[kind]
+            .get(&(slot as u32))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// SplitMix64 finalizer for order-independent 128-bit layout digests.
+#[inline]
+pub(crate) fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+pub(crate) fn style_layout_fields_hash(style: &ComputedStyle) -> u64 {
+    use std::hash::Hasher;
+    let mut h = FxHasher::with_seed(0x6c61_796f_7574_3131usize);
+    style.hash_layout_fields(&mut h);
+    h.finish()
+}
+
+#[inline]
+pub(crate) fn layout_identity_contrib(id_raw: u32, fields_hash: u64) -> (u64, u64) {
+    let k1 = mix64(fields_hash ^ (u64::from(id_raw).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+    let k2 = mix64(
+        fields_hash.rotate_left(29) ^ (u64::from(id_raw).wrapping_mul(0xd6e8_feb8_6659_fd93)),
+    );
+    (k1, k2)
+}
+
+/// Zero-sort O(N) deterministic 128-bit digest of the paint-stripped cascade,
+/// matching the incremental accumulator inside [`MemoRun`] bit-for-bit.
+pub fn compute_layout_identity(
+    styles: &std::collections::HashMap<NodeId, ComputedStyle>,
+) -> (usize, u64, u64) {
+    let mut acc1 = 0u64;
+    let mut acc2 = 0u64;
+    for (&id, style) in styles {
+        let fh = style_layout_fields_hash(style);
+        let (k1, k2) = layout_identity_contrib(id.0, fh);
+        acc1 = acc1.wrapping_add(k1);
+        acc2 ^= k2;
+    }
+    (styles.len(), acc1, acc2)
+}
+
+#[derive(Default)]
+struct StyleMemoExtra {
+    cached_buckets: Option<CachedNodeBuckets>,
+    last_layout_identity: Option<(usize, u64, u64)>,
+    last_has_animation: Option<bool>,
+}
+
 #[derive(Default)]
 struct StyleMemo {
     /// Single active memo face for the main document. Rule-table shifts
@@ -45,6 +329,9 @@ struct StyleMemo {
     /// iframe cascades never evict or collide with main-document entries.
     /// Boxed so documents without iframes pay only 1 pointer in `StyleMemo`.
     iframe_face: Option<Box<(NodeId, FaceMemo)>>,
+    /// Boxed auxiliary cache (persistent rule buckets + O(1) layout digest)
+    /// keeping `size_of::<StyleMemo>()` compact.
+    extra: Option<Box<StyleMemoExtra>>,
     next_version: u64,
     /// Monotonic generation stamped onto visited entries so removed/detached
     /// DOM nodes are pruned at [`MemoRun::finish`].
@@ -235,6 +522,10 @@ struct Entry {
     last_seen: u32,
     cacheable: bool,
     raw: ComputedStyle,
+    /// Cached `style_layout_fields_hash(&raw)` when `zoom_accum == 1.0`,
+    /// `pseudos.is_none()`, and `animation.is_none()`, avoiding re-hashing
+    /// unchanged `ComputedStyle`s on memo hits.
+    raw_layout_hash: Option<u64>,
     /// The face when the animation sample changed it; `None` = same as raw.
     face: Option<Box<ComputedStyle>>,
     version: u64,
@@ -260,6 +551,10 @@ pub(crate) struct MemoRun {
     pub(crate) misses: usize,
     pub(crate) pseudo_hits: usize,
     pub(crate) pseudo_misses: usize,
+    pub(crate) layout_count: usize,
+    pub(crate) layout_acc1: u64,
+    pub(crate) layout_acc2: u64,
+    pub(crate) has_animation: bool,
 }
 
 /// Element-level inputs gathered by the visit before it cascades.
@@ -301,13 +596,10 @@ impl MemoRun {
         };
         let face = match prev_face {
             Some(mut f) if f.viewport == viewport && f.registry == registry => {
-                let ranks_match = layer_ranks_match(&f.layer_ranks, rules);
-                let fast_same = css_key.is_some()
-                    && f.css_key == css_key
-                    && f.rule_hashes.len() == rules.len()
-                    && ranks_match;
+                let fast_same =
+                    css_key.is_some() && f.css_key == css_key && f.rule_hashes.len() == rules.len();
                 let same_rules = fast_same
-                    || (ranks_match
+                    || (layer_ranks_match(&f.layer_ranks, rules)
                         && f.rule_hashes.len() == rules.len()
                         && f.rule_hashes
                             .iter()
@@ -342,13 +634,17 @@ impl MemoRun {
             misses: 0,
             pseudo_hits: 0,
             pseudo_misses: 0,
+            layout_count: 0,
+            layout_acc1: 0,
+            layout_acc2: 0,
+            has_animation: false,
         };
         memo.run_gen = run_gen;
         tree.set_style_memo(Box::new(memo));
         run
     }
 
-    pub(crate) fn finish(mut self, tree: &DomTree) {
+    pub(crate) fn finish(mut self, tree: &DomTree, record_layout_summary: bool) {
         let run_gen = self.run_gen;
         self.face.entries.retain(|_, e| e.last_seen == run_gen);
         // Only shrink after major DOM contractions so steady-state updates do
@@ -369,7 +665,18 @@ impl MemoRun {
             .map(|b| *b)
             .unwrap_or_default();
         match self.within_root {
-            None => memo.face = Some(self.face),
+            None => {
+                memo.face = Some(self.face);
+                if record_layout_summary {
+                    let ex = memo.extra.get_or_insert_with(Default::default);
+                    ex.last_layout_identity =
+                        Some((self.layout_count, self.layout_acc1, self.layout_acc2));
+                    ex.last_has_animation = Some(self.has_animation);
+                } else if let Some(ex) = memo.extra.as_deref_mut() {
+                    ex.last_layout_identity = None;
+                    ex.last_has_animation = None;
+                }
+            }
             Some(root) => memo.iframe_face = Some(Box::new((root, self.face))),
         }
         memo.next_version = self.next_version;
@@ -411,20 +718,17 @@ impl MemoRun {
         attrs_same.then(|| e.raw.clone())
     }
 
-    /// Record this run's result and return the element's face version for
-    /// its children. `raw` is `Some` on a miss (the fresh cascade output),
-    /// `None` on a hit (the entry already holds it).
+    /// Record this run's result and return `(version, cached_raw_layout_hash)`.
+    /// `raw` is `Some` on a miss (the fresh cascade output), `None` on a hit.
     pub(crate) fn record_with_view(
         &mut self,
         view: &diting_dom::DomReadView<'_>,
         k: &ElemKey,
         raw: Option<ComputedStyle>,
         face: &ComputedStyle,
-    ) -> u64 {
+    ) -> (u64, Option<u64>) {
         let idx = k.nid.index() as u32;
-        let old_version = self.face.entries.get(&idx).map(|e| e.version);
         let live_attr_rev = view.attr_rev(k.nid);
-        let stable;
         match raw {
             None => {
                 self.hits += 1;
@@ -435,8 +739,7 @@ impl MemoRun {
                     .expect("memo hit without an entry");
                 e.nid_raw = k.nid.raw();
                 e.attr_rev = live_attr_rev;
-                stable = if face.animation.is_none() && e.face.is_none() {
-                    // No sampler on either side: face == raw == last face.
+                let stable = if face.animation.is_none() && e.face.is_none() {
                     true
                 } else {
                     face == e.face()
@@ -446,14 +749,20 @@ impl MemoRun {
                 } else {
                     None
                 };
+                if !stable {
+                    let v = self.next_version;
+                    self.next_version += 1;
+                    e.version = v;
+                }
+                e.last_seen = self.run_gen;
+                (e.version, e.raw_layout_hash)
             }
             Some(raw) => {
                 self.misses += 1;
-                stable = self
-                    .face
-                    .entries
-                    .get(&idx)
-                    .is_some_and(|e| e.face() == face);
+                let (old_version, stable) = match self.face.entries.get(&idx) {
+                    Some(e) => (Some(e.version), e.face() == face),
+                    None => (None, false),
+                };
                 let (attrs_hash, cacheable) = view
                     .get(k.nid)
                     .map(|n| {
@@ -472,6 +781,14 @@ impl MemoRun {
                     .unwrap_or_default();
                 let face_copy =
                     (face.animation.is_some() && *face != raw).then(|| Box::new(face.clone()));
+                let version = match (stable, old_version) {
+                    (true, Some(v)) => v,
+                    _ => {
+                        let v = self.next_version;
+                        self.next_version += 1;
+                        v
+                    }
+                };
                 self.face.entries.insert(
                     idx,
                     Entry {
@@ -486,26 +803,48 @@ impl MemoRun {
                         last_seen: self.run_gen,
                         cacheable,
                         raw,
+                        raw_layout_hash: None,
                         face: face_copy,
-                        version: 0,
+                        version,
                         pseudos: None,
                     },
                 );
+                (version, None)
             }
         }
-        let version = match (stable, old_version) {
-            (true, Some(v)) => v,
-            _ => {
-                let v = self.next_version;
-                self.next_version += 1;
-                v
+    }
+
+    /// Accumulate one finalized element style into the run's incremental
+    /// 128-bit `LayoutIdentity`, caching `style_layout_fields_hash` on the
+    /// `StyleMemo` entry so untouched elements skip re-hashing on subsequent runs.
+    #[inline]
+    pub(crate) fn record_final_layout_hash(
+        &mut self,
+        nid: NodeId,
+        cs: &ComputedStyle,
+        cached_raw_hash: Option<u64>,
+        is_plain_raw: bool,
+    ) {
+        if cs.animation.is_some() {
+            self.has_animation = true;
+        }
+        let fh = if is_plain_raw {
+            if let Some(h) = cached_raw_hash {
+                h
+            } else {
+                let h = style_layout_fields_hash(cs);
+                if let Some(e) = self.face.entries.get_mut(&(nid.index() as u32)) {
+                    e.raw_layout_hash = Some(h);
+                }
+                h
             }
+        } else {
+            style_layout_fields_hash(cs)
         };
-        if let Some(e) = self.face.entries.get_mut(&idx) {
-            e.version = version;
-            e.last_seen = self.run_gen;
-        }
-        version
+        let (k1, k2) = layout_identity_contrib(nid.0, fh);
+        self.layout_count += 1;
+        self.layout_acc1 = self.layout_acc1.wrapping_add(k1);
+        self.layout_acc2 ^= k2;
     }
 
     /// Previous pseudo-element cascade when the host face version and the
@@ -580,9 +919,76 @@ impl MemoRun {
     }
 }
 
+/// Take the persistent main-document rule buckets out of `DomTree`'s `StyleMemo`.
+pub(crate) fn take_cached_buckets(tree: &DomTree) -> Option<CachedNodeBuckets> {
+    let mut memo = tree
+        .take_style_memo()
+        .and_then(|b| b.downcast::<StyleMemo>().ok())
+        .map(|b| *b)?;
+    let buckets = memo
+        .extra
+        .as_deref_mut()
+        .and_then(|e| e.cached_buckets.take());
+    tree.set_style_memo(Box::new(memo));
+    buckets
+}
+
+/// Store the persistent main-document rule buckets back into `DomTree`'s `StyleMemo`.
+pub(crate) fn put_cached_buckets(tree: &DomTree, buckets: CachedNodeBuckets) {
+    let mut memo = tree
+        .take_style_memo()
+        .and_then(|b| b.downcast::<StyleMemo>().ok())
+        .map(|b| *b)
+        .unwrap_or_default();
+    memo.extra
+        .get_or_insert_with(Default::default)
+        .cached_buckets = Some(buckets);
+    tree.set_style_memo(Box::new(memo));
+}
+
 /// Drop the tree's cascade memo (the next run recomputes every element).
 pub fn clear_style_memo(tree: &DomTree) {
     drop(tree.take_style_memo());
+}
+
+/// Clear any cached layout summary on `StyleMemo` (used when a cascade ran
+/// without `MemoRun`, e.g. with animations/transitions or unkeyed rules).
+pub(crate) fn clear_last_layout_summary(tree: &DomTree) {
+    if let Some(mut memo) = tree
+        .take_style_memo()
+        .and_then(|b| b.downcast::<StyleMemo>().ok())
+        .map(|b| *b)
+    {
+        if let Some(ex) = memo.extra.as_deref_mut() {
+            ex.last_layout_identity = None;
+            ex.last_has_animation = None;
+        }
+        tree.set_style_memo(Box::new(memo));
+    }
+}
+
+/// Return the O(1) incremental 128-bit layout digest recorded by the last
+/// main-document `compute_styles*` call, if valid.
+pub fn last_cascade_layout_identity(tree: &DomTree) -> Option<(usize, u64, u64)> {
+    let memo = tree.take_style_memo()?;
+    let val = memo
+        .downcast_ref::<StyleMemo>()
+        .and_then(|m| m.extra.as_deref())
+        .and_then(|e| e.last_layout_identity);
+    tree.set_style_memo(memo);
+    val
+}
+
+/// Return whether the last main-document `compute_styles*` saw any element
+/// carrying an active CSS `animation`.
+pub fn last_cascade_has_animation(tree: &DomTree) -> Option<bool> {
+    let memo = tree.take_style_memo()?;
+    let val = memo
+        .downcast_ref::<StyleMemo>()
+        .and_then(|m| m.extra.as_deref())
+        .and_then(|e| e.last_has_animation);
+    tree.set_style_memo(memo);
+    val
 }
 
 /// (hits, misses) of the tree's last memoized cascade run.
@@ -814,7 +1220,7 @@ mod tests {
             run.face.entries[&(deco.index() as u32)].pseudos.is_none(),
             "clearing all pseudo slots must drop the boxed pair"
         );
-        run.finish(&tree);
+        run.finish(&tree, false);
     }
 
     #[test]

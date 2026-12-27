@@ -124,19 +124,45 @@ webidl_cb!(fn cb_c2d_parse_color(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_c2d_font_acc(scope, global, args, mut rv) {
+    let this = args.this();
     if args.data().int32_value(scope).unwrap_or(0) == 0 {
         // get font
-        let s = priv_get_obj(scope, args.this(), PRIV_C2D_FONT)
+        let s = priv_get_obj(scope, this, PRIV_C2D_FONT)
             .and_then(|sp| get_prop(scope, sp, "serial"))
             .unwrap_or_else(|| v8_str(scope, "10px sans-serif").into());
         rv.set(s);
     } else {
-        // set font(v)
+        // set font(v): fast-path repeated identical font strings (Chart.js ticks/labels)
         let v = args.get(0);
+        let c2d_id = super::canvas2d_raster::c2d_id_of(scope, this);
+        let raw_opt = if v.is_string() {
+            let s = v.to_rust_string_lossy(scope);
+            if let Some(id) = c2d_id
+                && super::canvas2d_raster::with_c2d_native(id, |ns| {
+                    ns.font.as_ref().is_some_and(|f| f.raw_input == s)
+                })
+                .unwrap_or(false)
+            {
+                return;
+            }
+            Some(s)
+        } else {
+            None
+        };
         if let Some(sp) = call_global(scope, global, "_ditingParseFont", &[v])
             .filter(|x| !x.is_null_or_undefined())
         {
-            priv_set(scope, args.this(), PRIV_C2D_FONT, sp);
+            priv_set(scope, this, PRIV_C2D_FONT, sp);
+            if let (Some(id), Some(sp_obj)) = (c2d_id, as_obj(sp)) {
+                super::canvas2d_text::cache_parsed_font_slot(
+                    scope,
+                    id,
+                    raw_opt.unwrap_or_default(),
+                    sp_obj,
+                );
+            } else {
+                super::canvas2d_raster::c2d_invalidate_font(scope, this);
+            }
         }
     }
 });

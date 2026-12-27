@@ -249,6 +249,9 @@ pub fn registry_snapshot() -> RegistrySnapshot {
 pub fn restore_snapshot(snap: &RegistrySnapshot) {
     ACTIVE.with(|r| {
         let mut r = r.borrow_mut();
+        if snap.0.is_empty() && r.map.is_empty() {
+            return;
+        }
         r.map = snap.0.iter().cloned().collect();
         rebuild(&mut r);
     });
@@ -272,6 +275,9 @@ pub fn merge_snapshots(base: &RegistrySnapshot, extras: &[&RegistrySnapshot]) ->
 /// stylesheets or restoring a cached `@property` snapshot, isolating runtimes
 /// that share a thread.
 pub fn sync_js_entries(entries: &[(String, String, bool, Option<String>)]) {
+    if entries.is_empty() && JS.with(|j| j.borrow().is_empty()) {
+        return;
+    }
     let mut map = HashMap::with_capacity(entries.len());
     for (name, syntax, inherits, initial) in entries {
         if let Some(p) = build_cached(syntax, *inherits, initial.as_deref()) {

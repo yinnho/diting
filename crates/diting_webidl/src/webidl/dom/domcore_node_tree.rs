@@ -732,6 +732,61 @@ pub(crate) fn node_append_child_direct<'s>(
     rv.set(c_v);
 }
 
+/// Pure-Rust single-`DomReadView` probe checking whether a removed subtree
+/// contains any `<input form=...>` element (skipping JS `querySelectorAll`
+/// `"input[type=radio][form]"` on 99.99% of `removeChild` calls).
+#[inline]
+fn subtree_has_radio_form_input(scope: &mut v8::PinScope<'_, '_>, cnid: i32) -> bool {
+    if cnid < 0 {
+        return true;
+    }
+    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        let rv = h.0.read_view();
+        let root = diting_dom::NodeId::new(cnid as u32);
+        let Some(rn) = rv.get(root) else {
+            return false;
+        };
+        if let diting_dom::NodeData::Element { name, attrs, .. } = &rn.data
+            && str::eq_ignore_ascii_case(&name.local, "input")
+            && attrs
+                .iter()
+                .any(|a| str::eq_ignore_ascii_case(&a.name.local, "form"))
+        {
+            return true;
+        }
+        if rn.first_child.is_none() {
+            return false;
+        }
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if let Some(n) = rv.get(id) {
+                let mut ch = n.first_child;
+                while let Some(cid) = ch {
+                    if let Some(cn) = rv.get(cid) {
+                        if let diting_dom::NodeData::Element { name, attrs, .. } = &cn.data {
+                            if str::eq_ignore_ascii_case(&name.local, "input")
+                                && attrs
+                                    .iter()
+                                    .any(|a| str::eq_ignore_ascii_case(&a.name.local, "form"))
+                            {
+                                return true;
+                            }
+                            if cn.first_child.is_some() {
+                                stack.push(cid);
+                            }
+                        }
+                        ch = cn.next_sibling;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        false
+    })
+    .unwrap_or(true)
+}
+
 webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Option<()> {
     let sr_arr = sr_slot_arr(scope, global);
     let ep = sr_arr
@@ -740,7 +795,17 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
     let (c, c_is_elem) = req_dom_node_arg_fast(scope, global, &args, ep, "removeChild")?;
     let c_v: Local<v8::Value> = c.into();
     let this = args.this();
-    let pnid = nid_val(scope, this);
+    let (this_nid_fast, this_brand) =
+        match crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+            .or_else(|| dom_node_nid_and_brand(scope, this))
+        {
+            Some((n, b)) if n >= 0 => (Some(n), b),
+            _ => (None, 0),
+        };
+    let pnid: Local<v8::Value> = match this_nid_fast {
+        Some(n) => v8::Integer::new(scope, n).into(),
+        None => nid_val(scope, this),
+    };
     if !pnid.is_number() && is_iframe_doc_obj(scope, this) {
         if detach_iframe_doc_child(scope, this, c) {
             rv.set(c_v);
@@ -754,7 +819,17 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
         );
         return None;
     }
-    let cnid = nid_val(scope, c);
+    let (c_nid_fast, c_brand) =
+        match crate::dom_wrapper::dom_node_nid_and_brand_fast(c)
+            .or_else(|| dom_node_nid_and_brand(scope, c))
+        {
+            Some((n, b)) if n >= 0 => (Some(n), b),
+            _ => (None, 0),
+        };
+    let cnid: Local<v8::Value> = match c_nid_fast {
+        Some(n) => v8::Integer::new(scope, n).into(),
+        None => nid_val(scope, c),
+    };
     let has_iters = priv_get_arr(scope, global, b"diting#g:activeNodeIters")
         .is_some_and(|a| a.length() > 0);
     let has_ranges = super::selection_text::has_live_ranges(scope, global);
@@ -775,7 +850,20 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
             }
             v8::Integer::new(scope, -1).into()
         };
-    let this_kind = elem_special_kind(scope, global, sr_arr, this);
+    let this_tag_id = if this_brand != 0 {
+        crate::dom_wrapper::dom_brand_tag_id(this_brand)
+    } else {
+        0
+    };
+    let this_kind = if this_tag_id != 0 {
+        match this_tag_id {
+            crate::dom_wrapper::HTML_TAG_SCRIPT => ELEM_KIND_SCRIPT,
+            crate::dom_wrapper::HTML_TAG_STYLE => ELEM_KIND_STYLE,
+            _ => ELEM_KIND_OTHER,
+        }
+    } else {
+        elem_special_kind(scope, global, sr_arr, this)
+    };
     if this_kind == ELEM_KIND_SCRIPT {
         maybe_mark_parser_script_started_before_mutation(scope, global, this);
     }
@@ -803,18 +891,42 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
             let nv: Local<v8::Value> = v8::null(scope).into();
             let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[c_v, nv]);
         }
-        crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, c_v);
-        crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
-        if c_is_elem && elem_special_kind(scope, global, sr_arr, c) == ELEM_KIND_STYLE {
+        if c_is_elem {
+            crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, c_v);
+        }
+        let has_fs = crate::dom_wrapper::cached_main_doc_fast(scope).is_none_or(|d| {
+            crate::webidl::core::v8_util::priv_get(scope, d, b"diting#d:fullscreenEl")
+                .is_some_and(|v| v.is_object())
+        });
+        if has_fs
+            || priv_get_arr(scope, global, b"diting#g:openCloseables")
+                .is_some_and(|a| a.length() > 0)
+            || priv_get_arr(scope, global, b"diting#g:modalDialogs")
+                .is_some_and(|a| a.length() > 0)
+        {
+            crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
+        }
+        let c_tag_id = if c_brand != 0 {
+            crate::dom_wrapper::dom_brand_tag_id(c_brand)
+        } else {
+            0
+        };
+        if c_is_elem
+            && (c_tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+                || (c_tag_id == 0 && elem_special_kind(scope, global, sr_arr, c) == ELEM_KIND_STYLE))
+        {
             crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, c);
         }
         if this_kind == ELEM_KIND_STYLE {
             crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, this);
         }
-        crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
-            scope, this, false,
-        );
-        if c_is_elem {
+        // HTML §4.10.10: only `<textarea>` (tag_id 15) needs selection clamping.
+        if this_tag_id == 0 || this_tag_id == 15 {
+            crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
+                scope, this, false,
+            );
+        }
+        if c_is_elem && subtree_has_radio_form_input(scope, c_nid_fast.unwrap_or(-1)) {
             crate::webidl::html::forms_act::enforce_radio_group_on_subtree_remove(scope, c);
         }
         rv.set(c_v);

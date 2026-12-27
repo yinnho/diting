@@ -111,7 +111,10 @@ pub use layout_solve::{
 pub use replaced::{media_matches_width, object_paint_rect, resolve_img_source};
 pub use scrollbar_paint::{ScrollbarGeom, scrollbar_items};
 pub use scrollbars::{with_scrollbars_hidden, without_classic_scrollbars};
-pub use style_memo::clear_style_memo;
+pub use style_memo::{
+    clear_style_memo, compute_layout_identity, last_cascade_has_animation,
+    last_cascade_layout_identity,
+};
 #[cfg(test)]
 use text_run::{
     TextLeaf, build_word_leaves, leaf_descent, measure_text_leaf, run_tokens, shift_pad,

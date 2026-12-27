@@ -336,14 +336,7 @@ fn compute_styles_impl(
         reset_styles_trace_counters();
     }
     let t_styles = styles_trace.then(std::time::Instant::now);
-    let BuiltCascadeBuckets {
-        node_rules,
-        node_pseudo,
-        pseudo_content_rule,
-        has_pseudo,
-        matched_rule_sets_len,
-        t_match,
-    } = build_cascade_buckets(
+    let BuiltCascadeBuckets { storage, t_match } = build_cascade_buckets(
         tree,
         rules,
         within_root,
@@ -373,10 +366,8 @@ fn compute_styles_impl(
     let walk_ctx = CascadeWalkCtx {
         tree,
         rules,
-        node_rules: &node_rules,
-        node_pseudo: &node_pseudo,
-        pseudo_content_rule: &pseudo_content_rule,
-        has_pseudo,
+        buckets: &storage,
+        has_pseudo: storage.has_pseudo(),
         has_shadows: match within_root {
             Some(root) => tree.subtree_has_shadow_roots(root),
             None => tree.has_connected_shadow_roots(),
@@ -416,11 +407,23 @@ fn compute_styles_impl(
         diting_css::sample_css_transitions(transitions, css_time, &mut out);
     }
     let (memo_hits, memo_misses) = memo.as_ref().map_or((0, 0), |m| (m.hits, m.misses));
+    let record_layout_summary = within_root.is_none()
+        && transitions.is_empty()
+        && anim_custom.is_none()
+        && memo.as_ref().is_some_and(|m| m.layout_count == out.len());
     if let Some(m) = memo {
-        m.finish(tree);
+        m.finish(tree, record_layout_summary);
+    } else if within_root.is_none() {
+        style_memo::clear_last_layout_summary(tree);
     }
+    let matched_rule_sets_len = storage.matched_rule_sets_len();
+    let total_matched = if t_styles.is_some() {
+        storage.total_matched_entries()
+    } else {
+        0
+    };
+    storage.return_to_memo(tree);
     if let Some(t_styles) = t_styles {
-        let total_matched: usize = node_rules.entries.len();
         let (a_cascade, a_pseudo, a_children, p_hits, p_misses) = read_styles_trace_counters();
         let _ = std::io::Write::write_fmt(
             &mut std::io::stderr(),

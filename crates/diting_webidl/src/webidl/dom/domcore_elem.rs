@@ -216,8 +216,40 @@ pub(crate) static FAST_EL_CLASS_NAME_SET: SyncCFunction = SyncCFunction::new(
     &FAST_EL_CLASS_NAME_SET_INFO,
 );
 
+/// 1-slot per-thread cache for `doc_has_csp_fast` keyed by `(tree_id, struct_epoch)`,
+/// eliminating V8 `_OPS.op_csp_doc_report_only_check` round-trips on connected
+/// `className` / `classList` mutations when no `<meta>` CSP has been added.
+pub(crate) fn doc_has_csp_cached(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> bool {
+    if crate::webidl::core::v8_util::prop_obj(scope, doc, "_iframeEl").is_some() {
+        return true;
+    }
+    let key_opt =
+        crate::dom_direct::with_dom_tree_ref(scope, |h| (h.0.tree_id(), h.0.structure_epoch()));
+    thread_local! {
+        static CSP_FLAG_CACHE: std::cell::Cell<(u64, u64, u8)> =
+            const { std::cell::Cell::new((0, 0, 0)) };
+    }
+    if let Some((tid, se)) = key_opt {
+        let (ctid, cse, val) = CSP_FLAG_CACHE.with(std::cell::Cell::get);
+        if ctid == tid && cse == se && val != 0 {
+            return val == 2;
+        }
+    }
+    let has = get_prop(scope, global, "_OPS")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .is_some_and(|ops| crate::webidl::security::csp_report::doc_has_csp_fast(scope, ops));
+    if let Some((tid, se)) = key_opt {
+        CSP_FLAG_CACHE.with(|c| c.set((tid, se, if has { 2 } else { 1 })));
+    }
+    has
+}
+
 #[inline]
-fn el_class_name_set_impl(
+pub(crate) fn el_class_name_set_impl(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
     val_arg: Local<'_, v8::Value>,
@@ -431,6 +463,74 @@ fn nids_to_v8_array<'s>(scope: &mut v8::PinScope<'s, '_>, ids: &[i32]) -> Local<
     arr
 }
 
+const HTML_HAS_IMG: u16 = 1 << 0;
+const HTML_HAS_IFRAME: u16 = 1 << 1;
+const HTML_HAS_LINK: u16 = 1 << 2;
+const HTML_HAS_STYLE: u16 = 1 << 3;
+const HTML_HAS_SCRIPT: u16 = 1 << 4;
+const HTML_HAS_DETAILS: u16 = 1 << 5;
+const HTML_HAS_INPUT: u16 = 1 << 6;
+const HTML_HAS_SELECT_OPT: u16 = 1 << 7;
+const HTML_HAS_TEMPLATE: u16 = 1 << 8;
+const HTML_HAS_ANY_TAG: u16 = 1 << 9;
+
+/// Single-pass zero-allocation ASCII-CI tag scanner over raw `innerHTML` bytes
+/// so plain markup (`<div>`, `<span>`, `<a>`, `<li>`, `<p>`, ...) skips all
+/// specialized post-parse JS global hooks and `querySelectorAll` sweeps.
+fn scan_inner_html_flags(bytes: &[u8]) -> u16 {
+    let mut flags = 0u16;
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if !b.is_ascii_alphabetic() {
+            continue;
+        }
+        flags |= HTML_HAS_ANY_TAG;
+        let start = i;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+            i += 1;
+        }
+        let tag = &bytes[start..i];
+        match tag.len() {
+            3 if tag.eq_ignore_ascii_case(b"img") => flags |= HTML_HAS_IMG,
+            4 if tag.eq_ignore_ascii_case(b"link") => flags |= HTML_HAS_LINK,
+            5 => {
+                if tag.eq_ignore_ascii_case(b"style") {
+                    flags |= HTML_HAS_STYLE;
+                } else if tag.eq_ignore_ascii_case(b"input") {
+                    flags |= HTML_HAS_INPUT;
+                } else if tag.eq_ignore_ascii_case(b"frame") {
+                    flags |= HTML_HAS_IFRAME;
+                }
+            }
+            6 => {
+                if tag.eq_ignore_ascii_case(b"iframe") {
+                    flags |= HTML_HAS_IFRAME;
+                } else if tag.eq_ignore_ascii_case(b"script") {
+                    flags |= HTML_HAS_SCRIPT;
+                } else if tag.eq_ignore_ascii_case(b"select") || tag.eq_ignore_ascii_case(b"option")
+                {
+                    flags |= HTML_HAS_SELECT_OPT;
+                }
+            }
+            7 if tag.eq_ignore_ascii_case(b"details") => flags |= HTML_HAS_DETAILS,
+            8 if tag.eq_ignore_ascii_case(b"template") => flags |= HTML_HAS_TEMPLATE,
+            15 if tag.eq_ignore_ascii_case(b"selectedcontent") => flags |= HTML_HAS_SELECT_OPT,
+            _ => {}
+        }
+    }
+    flags
+}
+
 pub(crate) fn set_element_html_native_with_cmd(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -445,10 +545,34 @@ pub(crate) fn set_element_html_native_with_cmd(
     let nid: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
     let allow_dsd = cmd_name == "set_html_unsafe";
     let html_rust = html_s.to_rust_string_lossy(scope);
-    let is_tpl = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-        h.tag_name_for_doc(nid_i, true) == "TEMPLATE"
-    })
-    .unwrap_or(false);
+    let (is_tpl, this_is_style, this_in_select, in_light_doc) =
+        crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            let tag = h.raw_tag_name(nid_i);
+            let is_tpl = tag.eq_ignore_ascii_case("template") && h.wrap_meta(nid_i).is_html_ns;
+            let is_style = tag.eq_ignore_ascii_case("style");
+            let in_select = tag.eq_ignore_ascii_case("select")
+                || tag.eq_ignore_ascii_case("optgroup")
+                || h.ancestor_local_name(nid_i, "select") >= 0;
+            // Light-DOM walk up `parent` edges only (matching `_nodeInDocument`).
+            let rv = h.0.read_view();
+            let mut cur = diting_dom::NodeId::new(nid_i as u32);
+            let mut light_conn = false;
+            for _ in 0..200 {
+                let Some(n) = rv.get(cur) else {
+                    break;
+                };
+                if matches!(n.data, diting_dom::NodeData::Document) {
+                    light_conn = true;
+                    break;
+                }
+                let Some(p) = n.parent else {
+                    break;
+                };
+                cur = p;
+            }
+            (is_tpl, is_style, in_select, light_conn)
+        })
+        .unwrap_or((false, false, false, false));
     if is_tpl {
         if let Some(cnt) =
             get_prop(scope, this, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -477,9 +601,9 @@ pub(crate) fn set_element_html_native_with_cmd(
     let old_children = if has_mo {
         let ids = crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(nid_i))
             .unwrap_or_default();
-        nids_to_v8_array(scope, &ids)
+        Some(nids_to_v8_array(scope, &ids))
     } else {
-        v8::Array::new(scope, 0)
+        None
     };
     let had_frames = get_prop(scope, global, "length")
         .and_then(|v| v.int32_value(scope))
@@ -496,6 +620,7 @@ pub(crate) fn set_element_html_native_with_cmd(
         None
     };
 
+    let flags = scan_inner_html_flags(html_rust.as_bytes());
     let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
         c.set_inner_html(dom, h, nid_i, &html_rust, allow_dsd)
     }) else {
@@ -548,34 +673,50 @@ pub(crate) fn set_element_html_native_with_cmd(
         }
     }
 
-    let scan_ok = call_global(scope, global, "_scanSubtree", &[nid])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|o| get_prop(scope, *o, "s").is_some_and(|v| v.is_array()));
+    let ce_ever = super::domcore_scan::ce_ever_fast(scope, global);
+    let has_tags = (flags & HTML_HAS_ANY_TAG) != 0;
+    let has_dsd_tpl = allow_dsd && (flags & HTML_HAS_TEMPLATE) != 0;
+    let need_scan = this_is_style
+        || has_dsd_tpl
+        || (flags & (HTML_HAS_IFRAME | HTML_HAS_LINK | HTML_HAS_STYLE | HTML_HAS_SCRIPT)) != 0
+        || (ce_ever && has_tags);
+    let scan_ok = if need_scan {
+        call_global(scope, global, "_scanSubtree", &[nid])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|o| get_prop(scope, *o, "s").is_some_and(|v| v.is_array()))
+    } else {
+        None
+    };
+    let in_doc = if had_frames && !in_light_doc {
+        call_global(scope, global, "_nodeInDocument", &[this.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+    } else {
+        in_light_doc
+    };
+    if (flags & HTML_HAS_IMG) != 0 {
+        let has_browsing_ctx = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(scope, this, "ownerDocument")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            })
+            .is_some_and(|od| {
+                crate::webidl::core::v8_util::priv_has(scope, od, b"diting#iframeEl")
+                    || get_prop(scope, global, "document").is_some_and(|d| od.strict_equals(d))
+            });
+        if has_browsing_ctx {
+            crate::webidl::iframe::iframe_runner::boot_iframe_parser_images_in(scope, global, this);
+        }
+    }
     let sc_arg: Local<v8::Value> = scan_ok
         .map(|s| s.into())
         .unwrap_or_else(|| v8::null(scope).into());
-    let in_doc = call_global(scope, global, "_nodeInDocument", &[this.into()])
-        .is_some_and(|v| v.boolean_value(scope));
-    let bf = v8::Boolean::new(scope, false);
-    let bt = v8::Boolean::new(scope, true);
-    let has_browsing_ctx = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, this, "ownerDocument")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        })
-        .is_some_and(|od| {
-            crate::webidl::core::v8_util::priv_has(scope, od, b"diting#iframeEl")
-                || get_prop(scope, global, "document").is_some_and(|d| od.strict_equals(d))
-        });
-    if has_browsing_ctx && html_rust.to_ascii_lowercase().contains("<img") {
-        crate::webidl::iframe::iframe_runner::boot_iframe_parser_images_in(scope, global, this);
-    }
     if !in_doc {
         if let Some(sc) = scan_ok {
-            if get_prop(scope, sc, "f")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .is_some_and(|a| a.length() > 0)
+            if (flags & HTML_HAS_IFRAME) != 0
+                && get_prop(scope, sc, "f")
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .is_some_and(|a| a.length() > 0)
             {
                 super::domcore_scan::register_iframes_in_host(
                     scope,
@@ -584,63 +725,91 @@ pub(crate) fn set_element_html_native_with_cmd(
                     sc.into(),
                 );
             }
-            if super::domcore_scan::in_iframe_doc_root(scope, this.into()) {
-                let l_arg = get_prop(scope, sc, "l").unwrap_or_else(|| v8::undefined(scope).into());
-                let y_arg = get_prop(scope, sc, "y").unwrap_or_else(|| v8::undefined(scope).into());
-                let _ = call_global(
-                    scope,
-                    global,
-                    "__prepareInsertedStylesheetLinksIn",
-                    &[this.into(), bt.into(), l_arg],
-                );
-                let _ = call_global(
-                    scope,
-                    global,
-                    "__prepareInsertedStylesIn",
-                    &[this.into(), bt.into(), y_arg],
-                );
+            if ((flags & (HTML_HAS_LINK | HTML_HAS_STYLE)) != 0 || this_is_style || has_dsd_tpl)
+                && super::domcore_scan::in_iframe_doc_root(scope, this.into())
+            {
+                let bt = v8::Boolean::new(scope, true);
+                if (flags & HTML_HAS_LINK) != 0 || has_dsd_tpl {
+                    let l_arg =
+                        get_prop(scope, sc, "l").unwrap_or_else(|| v8::undefined(scope).into());
+                    let _ = call_global(
+                        scope,
+                        global,
+                        "__prepareInsertedStylesheetLinksIn",
+                        &[this.into(), bt.into(), l_arg],
+                    );
+                }
+                if (flags & HTML_HAS_STYLE) != 0 || this_is_style || has_dsd_tpl {
+                    let y_arg =
+                        get_prop(scope, sc, "y").unwrap_or_else(|| v8::undefined(scope).into());
+                    let _ = call_global(
+                        scope,
+                        global,
+                        "__prepareInsertedStylesIn",
+                        &[this.into(), bt.into(), y_arg],
+                    );
+                }
             }
         }
-        let _ = call_global(
-            scope,
-            global,
-            "__upgradeCustomElementsIn",
-            &[this.into(), bf.into(), sc_arg],
-        );
+        if ce_ever && has_tags {
+            let bf = v8::Boolean::new(scope, false);
+            let _ = call_global(
+                scope,
+                global,
+                "__upgradeCustomElementsIn",
+                &[this.into(), bf.into(), sc_arg],
+            );
+        }
     } else {
-        super::domcore_scan::register_iframes_in_host(scope, global, this.into(), sc_arg);
-        let _ = call_global(
-            scope,
-            global,
-            "__upgradeCustomElementsIn",
-            &[this.into(), bf.into(), sc_arg],
-        );
-        let l_arg = scan_ok
-            .and_then(|s| get_prop(scope, s, "l"))
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        let y_arg = scan_ok
-            .and_then(|s| get_prop(scope, s, "y"))
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        let _ = call_global(
-            scope,
-            global,
-            "__prepareInsertedStylesheetLinksIn",
-            &[this.into(), bt.into(), l_arg],
-        );
-        let _ = call_global(
-            scope,
-            global,
-            "__prepareInsertedStylesIn",
-            &[this.into(), bt.into(), y_arg],
-        );
-        let _ = call_global(
-            scope,
-            global,
-            "_scheduleAnimationCheck",
-            &[this.into(), bt.into()],
-        );
+        if (flags & HTML_HAS_IFRAME) != 0 || has_dsd_tpl {
+            super::domcore_scan::register_iframes_in_host(scope, global, this.into(), sc_arg);
+        }
+        if ce_ever && has_tags {
+            let bf = v8::Boolean::new(scope, false);
+            let _ = call_global(
+                scope,
+                global,
+                "__upgradeCustomElementsIn",
+                &[this.into(), bf.into(), sc_arg],
+            );
+        }
+        let bt = v8::Boolean::new(scope, true);
+        if (flags & HTML_HAS_LINK) != 0 || has_dsd_tpl {
+            let l_arg = scan_ok
+                .and_then(|s| get_prop(scope, s, "l"))
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let _ = call_global(
+                scope,
+                global,
+                "__prepareInsertedStylesheetLinksIn",
+                &[this.into(), bt.into(), l_arg],
+            );
+        }
+        if (flags & HTML_HAS_STYLE) != 0 || this_is_style || has_dsd_tpl {
+            let y_arg = scan_ok
+                .and_then(|s| get_prop(scope, s, "y"))
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let _ = call_global(
+                scope,
+                global,
+                "__prepareInsertedStylesIn",
+                &[this.into(), bt.into(), y_arg],
+            );
+        }
+        if has_tags
+            && crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(
+                scope, global,
+            )
+        {
+            let _ = call_global(
+                scope,
+                global,
+                "_scheduleAnimationCheck",
+                &[this.into(), bt.into()],
+            );
+        }
     }
-    if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+    if let Some(old_ch) = old_children {
         let new_ids = crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(nid_i))
             .unwrap_or_default();
         let new_children = nids_to_v8_array(scope, &new_ids);
@@ -649,15 +818,21 @@ pub(crate) fn set_element_html_native_with_cmd(
             scope,
             global,
             "__notifyMutation",
-            &[cl.into(), nid, new_children.into(), old_children.into()],
+            &[cl.into(), nid, new_children.into(), old_ch.into()],
         );
     }
     if !hw.detached_roots.is_empty() {
         crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
     }
-    super::dom_shims_events::on_details_inserted_subtree(scope, global, this, true);
-    crate::webidl::html::forms_act::enforce_radio_group_on_inner_html(scope, this);
-    crate::webidl::html::html_selectedcontent::on_inner_html_select_sync(scope, global, this);
+    if (flags & HTML_HAS_DETAILS) != 0 {
+        super::dom_shims_events::on_details_inserted_subtree(scope, global, this, true);
+    }
+    if (flags & HTML_HAS_INPUT) != 0 {
+        crate::webidl::html::forms_act::enforce_radio_group_on_inner_html(scope, this);
+    }
+    if this_in_select || (flags & HTML_HAS_SELECT_OPT) != 0 {
+        crate::webidl::html::html_selectedcontent::on_inner_html_select_sync(scope, global, this);
+    }
 }
 
 webidl_cb!(fn cb_el_inner_html_set(scope, args) -> Option<()> {
@@ -1022,6 +1197,11 @@ webidl_cb!(fn cb_el_class_list_get(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
+    if let Some(inst) = super::dom_tokens_life::make_class_list_native(scope, global, this) {
+        def_own_hidden(scope, this, "_classList", inst.into());
+        rv.set(inst.into());
+        return;
+    }
     if let Some(dtl) = get_prop(scope, global, "DOMTokenList")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {

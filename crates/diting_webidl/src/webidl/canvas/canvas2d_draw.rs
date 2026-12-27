@@ -8,17 +8,19 @@ use v8::{Local, PropertyAttribute};
 
 use super::canvas_api::PRIV_C2D_ATTR;
 use super::canvas_font::PRIV_C2D_FONT;
-use super::canvas2d_elem::parse_css_color;
 use super::canvas2d_gpu::{
-    ensure_cpu_synced, try_defer_path_op, try_gpu_clear_rect, try_gpu_fill_fast_path,
-    try_gpu_fill_rect, try_gpu_stroke_rect,
+    ensure_cpu_synced, materialize_deferred_p2d, try_defer_path_op, try_gpu_clear_rect,
+    try_gpu_fill_fast_path, try_gpu_fill_rect, try_gpu_stroke_rect,
 };
 use super::canvas2d_raster::{
-    BlendStyle, MAX_C2D_BYTES, c2d_clear_rect_unclipped, c2d_draw_image_blit,
-    c2d_fill_rect_unclipped, c2d_put_image_data, each_span, ensure_p2d, extract_subs, inv_pt,
-    mark_c2d_dirty, mk_mat_arr, mul_mat, read_mat, stamp_seg, tp_pt, write_mat,
+    BlendStyle, MAX_C2D_BYTES, SubPath, c2d_clear_rect_unclipped, c2d_draw_image_blit,
+    c2d_fill_rect_unclipped, c2d_id_of, c2d_invalidate_font, c2d_put_image_data, each_span,
+    extract_subs, inv_pt, mark_c2d_dirty, mul_mat, parse_color_cached_fill,
+    parse_color_cached_stroke, read_mat_native, stamp_seg, tp_pt, with_c2d_native,
+    with_c2d_native_mut, write_mat_native,
 };
 pub(crate) use super::canvas2d_raster::{c2d_state, init_c2d_state, js_round};
+use super::path2d::{hit_test_path, hit_test_stroke, is_path2d_like, parse_c2d_path_cmd};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_util::{
     as_obj, priv_get, priv_get_obj, priv_set, prop_arr, prop_bool, prop_f64, prop_fn, prop_i32,
@@ -184,6 +186,52 @@ fn decode_html_image_rgba(
     Some((w, h, src))
 }
 
+#[inline]
+fn collect_transformed_polys(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+    c2d_id: u64,
+    path_opt: Option<Local<'_, v8::Object>>,
+    m: [f64; 6],
+) -> Vec<Vec<[f64; 2]>> {
+    if let Some(owner) = path_opt {
+        extract_subs(scope, owner)
+            .into_iter()
+            .filter(|s| s.pts.len() >= 2)
+            .map(|s| s.pts.into_iter().map(|p| tp_pt(m, p[0], p[1])).collect())
+            .collect()
+    } else {
+        materialize_deferred_p2d(scope, global, st);
+        with_c2d_native(c2d_id, |ns| {
+            ns.path
+                .subs
+                .iter()
+                .filter(|s| s.pts.len() >= 2)
+                .map(|s| s.pts.iter().map(|p| tp_pt(m, p[0], p[1])).collect())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+}
+
+fn clone_line_dash_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ld: Local<'_, v8::Array>,
+) -> Local<'s, v8::Array> {
+    let n = ld.length().min(16_384);
+    let copy = v8::Array::new(scope, n as i32);
+    for i in 0..n {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
+        if let Some(item) = ld.get_index(scope, i) {
+            copy.set_index(scope, i, item);
+        }
+    }
+    copy
+}
+
 webidl_cb!(fn cb_c2d_buf_get(scope, global, args, mut rv) {
     if let Some(st) = c2d_state(scope, global, args.this()) {
         ensure_cpu_synced(scope, st);
@@ -223,22 +271,14 @@ webidl_cb!(fn cb_c2d_path_fwd(scope, args) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    let st = c2d_state(scope, global, args.this())?;
+    let this = args.this();
+    let st = c2d_state(scope, global, this)?;
     if try_defer_path_op(scope, global, st, op, &args) {
         return None;
     }
-    if op == 0 {
-        // beginPath()
-        if let Some(ctor) = prop_fn(scope, global, "Path2D")
-            && let Some(p) = ctor.new_instance(scope, &[]) {
-                set_prop(scope, st, "p2d", p.into());
-            }
-        return None;
-    }
-    let p2d = ensure_p2d(scope, global, st)?;
-    if let Some(f) = prop_fn(scope, p2d, mname) {
-        let _ = crate::webidl::finalize::finalize_ladders::call_forwarded(scope, f, p2d.into(), &args);
-    }
+    let c2d_id = c2d_id_of(scope, this)?;
+    let cmd = parse_c2d_path_cmd(scope, iface, op, &args)?;
+    let _ = with_c2d_native_mut(c2d_id, |ns| ns.path.exec_cmd(cmd));
 });
 
 webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
@@ -344,20 +384,18 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
     }
 
     let st = c2d_state(scope, global, this)?;
-    let w = prop_i32(scope, st, "w").unwrap_or(300);
-    let h = prop_i32(scope, st, "h").unwrap_or(150);
-    let m = read_mat(scope, st);
+    let c2d_id = c2d_id_of(scope, this).unwrap_or(0);
+    let (w, h, m) = with_c2d_native(c2d_id, |ns| (ns.w, ns.h, ns.mat)).unwrap_or_else(|| {
+        (
+            prop_i32(scope, st, "w").unwrap_or(300),
+            prop_i32(scope, st, "h").unwrap_or(150),
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        )
+    });
 
     match op {
         0 => {
             // fillRect(x, y, rw, rh)
-            if args.length() < 4 {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'fillRect' on 'CanvasRenderingContext2D': 4 arguments required.",
-                );
-                return None;
-            }
             let (Some(x), Some(y), Some(rw), Some(rh)) = (
                 args.get(0).number_value(scope),
                 args.get(1).number_value(scope),
@@ -370,7 +408,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 return None;
             }
             let fs = prop_str_lossy(scope, this, "fillStyle").unwrap_or_default();
-            let rgba = parse_css_color(&fs);
+            let rgba = parse_color_cached_fill(c2d_id, &fs);
             let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
             if rgba[3] == 0 || ga <= 0.0 {
                 return None;
@@ -445,13 +483,6 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         }
         1 => {
             // clearRect(x, y, rw, rh)
-            if args.length() < 4 {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'clearRect' on 'CanvasRenderingContext2D': 4 arguments required.",
-                );
-                return None;
-            }
             let (Some(x), Some(y), Some(rw), Some(rh)) = (
                 args.get(0).number_value(scope),
                 args.get(1).number_value(scope),
@@ -550,13 +581,6 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         }
         2 => {
             // strokeRect(x, y, rw, rh)
-            if args.length() < 4 {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'strokeRect' on 'CanvasRenderingContext2D': 4 arguments required.",
-                );
-                return None;
-            }
             let (Some(x), Some(y), Some(rw), Some(rh)) = (
                 args.get(0).number_value(scope),
                 args.get(1).number_value(scope),
@@ -569,7 +593,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 return None;
             }
             let ss = prop_str_lossy(scope, this, "strokeStyle").unwrap_or_default();
-            let rgba = parse_css_color(&ss);
+            let rgba = parse_color_cached_stroke(c2d_id, &ss);
             let lw = prop_f64(scope, this, "lineWidth").unwrap_or(1.0);
             let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
             let style = BlendStyle::new(rgba, ga);
@@ -876,13 +900,6 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         }
         7 => {
             // translate(x, y)
-            if args.length() < 2 {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'translate' on 'CanvasRenderingContext2D': 2 arguments required.",
-                );
-                return None;
-            }
             let (Some(x), Some(y)) = (
                 args.get(0).number_value(scope),
                 args.get(1).number_value(scope),
@@ -892,17 +909,10 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if !x.is_finite() || !y.is_finite() {
                 return None;
             }
-            write_mat(scope, st, mul_mat(m, [1.0, 0.0, 0.0, 1.0, x, y]));
+            write_mat_native(c2d_id, mul_mat(m, [1.0, 0.0, 0.0, 1.0, x, y]));
         }
         8 => {
             // scale(x, y)
-            if args.length() < 2 {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'scale' on 'CanvasRenderingContext2D': 2 arguments required.",
-                );
-                return None;
-            }
             let (Some(x), Some(y)) = (
                 args.get(0).number_value(scope),
                 args.get(1).number_value(scope),
@@ -912,33 +922,19 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if !x.is_finite() || !y.is_finite() {
                 return None;
             }
-            write_mat(scope, st, mul_mat(m, [x, 0.0, 0.0, y, 0.0, 0.0]));
+            write_mat_native(c2d_id, mul_mat(m, [x, 0.0, 0.0, y, 0.0, 0.0]));
         }
         9 => {
             // rotate(a)
-            if args.length() < 1 {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'rotate' on 'CanvasRenderingContext2D': 1 argument required.",
-                );
-                return None;
-            }
             let a = args.get(0).number_value(scope)?;
             if !a.is_finite() {
                 return None;
             }
             let (s, c) = a.sin_cos();
-            write_mat(scope, st, mul_mat(m, [c, s, -s, c, 0.0, 0.0]));
+            write_mat_native(c2d_id, mul_mat(m, [c, s, -s, c, 0.0, 0.0]));
         }
         10 => {
             // transform(a, b, c, d, e, f)
-            if args.length() < 6 {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'transform' on 'CanvasRenderingContext2D': 6 arguments required.",
-                );
-                return None;
-            }
             let mut o = [0.0; 6];
             for (i, slot) in o.iter_mut().enumerate() {
                 let n = (args.get(i as i32).number_value(scope))?;
@@ -947,7 +943,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if !o.iter().all(|v| v.is_finite()) {
                 return None;
             }
-            write_mat(scope, st, mul_mat(m, o));
+            write_mat_native(c2d_id, mul_mat(m, o));
         }
         11 => {
             // setTransform(a, b, c, d, e, f) or setTransform(matrixInit?)
@@ -960,9 +956,9 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 if !o.iter().all(|v| v.is_finite()) {
                     return None;
                 }
-                write_mat(scope, st, o);
+                write_mat_native(c2d_id, o);
             } else if args.length() == 0 || (args.length() == 1 && args.get(0).is_undefined()) {
-                write_mat(scope, st, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                write_mat_native(c2d_id, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
             } else if args.length() == 1 {
                 let Some(mo) = as_obj(args.get(0)) else {
                     throw_type_error(
@@ -987,17 +983,14 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                     let v2 = get_prop(scope, mo, k2).filter(|v| !v.is_undefined());
                     let chosen = v1.or(v2);
                     o[idx] = match chosen {
-                        Some(v) => {
-
-                            v.number_value(scope)?
-                        }
+                        Some(v) => v.number_value(scope)?,
                         None => def,
                     };
                 }
                 if !o.iter().all(|v| v.is_finite()) {
                     return None;
                 }
-                write_mat(scope, st, o);
+                write_mat_native(c2d_id, o);
             } else {
                 throw_type_error(
                     scope,
@@ -1007,10 +1000,11 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         }
         12 => {
             // resetTransform()
-            write_mat(scope, st, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            write_mat_native(c2d_id, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         }
         13 => {
             // getTransform()
+            let m = read_mat_native(c2d_id);
             let out = v8::Object::new(scope);
             for (k, v) in [
                 ("a", m[0]),
@@ -1030,12 +1024,12 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let (path_opt, rule_val) = if a0.is_string() {
                 (None, a0)
             } else {
-                let po = as_obj(a0).filter(|o| get_prop(scope, *o, "_subs").is_some());
+                let po = as_obj(a0).filter(|o| is_path2d_like(scope, *o));
                 (po, args.get(1))
             };
             let evenodd = rule_val.is_string() && rule_val.to_rust_string_lossy(scope) == "evenodd";
             let fs = prop_str_lossy(scope, this, "fillStyle").unwrap_or_default();
-            let rgba = parse_css_color(&fs);
+            let rgba = parse_color_cached_fill(c2d_id, &fs);
             let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
             let style = BlendStyle::new(rgba, ga);
             if style.is_transparent() {
@@ -1044,14 +1038,11 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if path_opt.is_none() && try_gpu_fill_fast_path(scope, this, st, m, rgba, ga) {
                 return None;
             }
-            let owner = path_opt.or_else(|| ensure_p2d(scope, global, st))?;
             ensure_cpu_synced(scope, st);
-            let subs = extract_subs(scope, owner);
-            let polys: Vec<Vec<[f64; 2]>> = subs
-                .into_iter()
-                .filter(|s| s.pts.len() >= 2)
-                .map(|s| s.pts.into_iter().map(|p| tp_pt(m, p[0], p[1])).collect())
-                .collect();
+            let polys = collect_transformed_polys(scope, global, st, c2d_id, path_opt, m);
+            if polys.is_empty() {
+                return None;
+            }
             let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
                 .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
@@ -1081,16 +1072,14 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         }
         15 => {
             // stroke(path?)
-            let path_opt = as_obj(args.get(0)).filter(|o| get_prop(scope, *o, "_subs").is_some());
-            let owner = path_opt.or_else(|| ensure_p2d(scope, global, st))?;
+            let path_opt = as_obj(args.get(0)).filter(|o| is_path2d_like(scope, *o));
             let ss = prop_str_lossy(scope, this, "strokeStyle").unwrap_or_default();
-            let rgba = parse_css_color(&ss);
+            let rgba = parse_color_cached_stroke(c2d_id, &ss);
             let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
             let style = BlendStyle::new(rgba, ga);
             if style.is_transparent() {
                 return None;
             }
-            let subs = extract_subs(scope, owner);
             let lw = prop_f64(scope, this, "lineWidth").unwrap_or(1.0);
             let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
             ensure_cpu_synced(scope, st);
@@ -1101,20 +1090,33 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let store = ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
             let cm = cstore.as_deref().map(|v| &**v);
-            let mut touched = false;
-            for s in subs {
-                if s.pts.len() < 2 {
-                    continue;
+            let stroke_subs = |subs: &[SubPath]| -> bool {
+                let mut touched = false;
+                for s in subs {
+                    if s.pts.len() < 2 {
+                        continue;
+                    }
+                    touched = true;
+                    let mut prev = tp_pt(m, s.pts[0][0], s.pts[0][1]);
+                    let first = prev;
+                    for p in &s.pts[1..] {
+                        let cur = tp_pt(m, p[0], p[1]);
+                        stamp_seg(&store, cm, w, h, prev, cur, rad, &style);
+                        prev = cur;
+                    }
+                    if s.closed {
+                        stamp_seg(&store, cm, w, h, prev, first, rad, &style);
+                    }
                 }
-                touched = true;
-                let tpts: Vec<[f64; 2]> = s.pts.iter().map(|p| tp_pt(m, p[0], p[1])).collect();
-                for i in 0..tpts.len() - 1 {
-                    stamp_seg(&store, cm, w, h, tpts[i], tpts[i + 1], rad, &style);
-                }
-                if s.closed {
-                    stamp_seg(&store, cm, w, h, *tpts.last().unwrap(), tpts[0], rad, &style);
-                }
-            }
+                touched
+            };
+            let touched = if let Some(owner) = path_opt {
+                let subs = extract_subs(scope, owner);
+                stroke_subs(&subs)
+            } else {
+                materialize_deferred_p2d(scope, global, st);
+                with_c2d_native(c2d_id, |ns| stroke_subs(&ns.path.subs)).unwrap_or(false)
+            };
             if touched {
                 mark_c2d_dirty(scope, st);
             }
@@ -1125,17 +1127,11 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let (path_opt, rule_val) = if a0.is_string() {
                 (None, a0)
             } else {
-                let po = as_obj(a0).filter(|o| get_prop(scope, *o, "_subs").is_some());
+                let po = as_obj(a0).filter(|o| is_path2d_like(scope, *o));
                 (po, args.get(1))
             };
             let evenodd = rule_val.is_string() && rule_val.to_rust_string_lossy(scope) == "evenodd";
-            let owner = path_opt.or_else(|| ensure_p2d(scope, global, st))?;
-            let subs = extract_subs(scope, owner);
-            let polys: Vec<Vec<[f64; 2]>> = subs
-                .into_iter()
-                .filter(|s| s.pts.len() >= 2)
-                .map(|s| s.pts.into_iter().map(|p| tp_pt(m, p[0], p[1])).collect())
-                .collect();
+            let polys = collect_transformed_polys(scope, global, st, c2d_id, path_opt, m);
             let mask_len = (w as usize).saturating_mul(h as usize);
             let nm_ab = v8::ArrayBuffer::new(scope, mask_len);
             {
@@ -1166,7 +1162,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         17 => {
             // isPointInPath(a, b, c)
             let a0 = args.get(0);
-            let path_opt = as_obj(a0).filter(|o| get_prop(scope, *o, "_subs").is_some());
+            let path_opt = as_obj(a0).filter(|o| is_path2d_like(scope, *o));
             let (xv, yv, rule_v) = if path_opt.is_some() {
                 (
                     args.get(1),
@@ -1185,38 +1181,20 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 return None;
             };
             let [ux, uy] = inv_pt(m, x, y);
-            let Some(owner) = path_opt.or_else(|| ensure_p2d(scope, global, st)) else {
-                rv.set_bool(false);
-                return None;
-            };
-            let subs = extract_subs(scope, owner);
             let evenodd = rule_v.is_string() && rule_v.to_rust_string_lossy(scope) == "evenodd";
-            let mut wind = 0i32;
-            for s in subs {
-                if s.pts.len() < 2 {
-                    continue;
-                }
-                let mut j = s.pts.len() - 1;
-                for i in 0..s.pts.len() {
-                    let yi = s.pts[i][1];
-                    let yj = s.pts[j][1];
-                    if (yi > uy) != (yj > uy) {
-                        let xint =
-                            s.pts[j][0] + (uy - yj) * (s.pts[i][0] - s.pts[j][0]) / (yi - yj);
-                        if ux < xint {
-                            wind += if evenodd || yi > yj { 1 } else { -1 };
-                        }
-                    }
-                    j = i;
-                }
-            }
-            let hit = if evenodd { wind % 2 != 0 } else { wind != 0 };
+            let hit = if let Some(owner) = path_opt {
+                hit_test_path(&extract_subs(scope, owner), ux, uy, evenodd)
+            } else {
+                materialize_deferred_p2d(scope, global, st);
+                with_c2d_native(c2d_id, |ns| hit_test_path(&ns.path.subs, ux, uy, evenodd))
+                    .unwrap_or(false)
+            };
             rv.set_bool(hit);
         }
         18 => {
             // isPointInStroke(a, b, c?)
             let a0 = args.get(0);
-            let path_opt = as_obj(a0).filter(|o| get_prop(scope, *o, "_subs").is_some());
+            let path_opt = as_obj(a0).filter(|o| is_path2d_like(scope, *o));
             let (xv, yv) = if path_opt.is_some() {
                 (args.get(1), args.get(2))
             } else {
@@ -1231,155 +1209,143 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 return None;
             };
             let [ux, uy] = inv_pt(m, x, y);
-            let Some(owner) = path_opt.or_else(|| ensure_p2d(scope, global, st)) else {
-                rv.set_bool(false);
-                return None;
-            };
-            let subs = extract_subs(scope, owner);
             let lw = prop_f64(scope, this, "lineWidth").unwrap_or(1.0);
             let tol = (lw / 2.0).max(0.5);
-            let mut hit = false;
-            'outer: for s in subs {
-                if s.pts.len() < 2 {
-                    continue;
-                }
-                let n = if s.closed {
-                    s.pts.len()
-                } else {
-                    s.pts.len() - 1
-                };
-                for i in 0..n {
-                    let p1 = s.pts[i];
-                    let p2 = s.pts[(i + 1) % s.pts.len()];
-                    let dx = p2[0] - p1[0];
-                    let dy = p2[1] - p1[1];
-                    let len2 = dx * dx + dy * dy;
-                    let t = if len2 != 0.0 {
-                        (((ux - p1[0]) * dx + (uy - p1[1]) * dy) / len2).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let px = p1[0] + dx * t;
-                    let py = p1[1] + dy * t;
-                    if (ux - px).hypot(uy - py) <= tol {
-                        hit = true;
-                        break 'outer;
-                    }
-                }
-            }
+            let hit = if let Some(owner) = path_opt {
+                hit_test_stroke(&extract_subs(scope, owner), ux, uy, tol)
+            } else {
+                materialize_deferred_p2d(scope, global, st);
+                with_c2d_native(c2d_id, |ns| hit_test_stroke(&ns.path.subs, ux, uy, tol))
+                    .unwrap_or(false)
+            };
             rv.set_bool(hit);
         }
         19 => {
-            // save()
+            // save(): push transform in pure Rust; pack JS props in flat 10-slot Array
             let stack = prop_arr(scope, st, "stack")?;
-            let snap = v8::Object::new(scope);
-            for prop in [
+            let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat_stack.push(ns.mat));
+            const SAVE_PROPS: [&str; 7] = [
                 "fillStyle",
                 "strokeStyle",
                 "globalAlpha",
                 "globalCompositeOperation",
-                "font",
                 "lineWidth",
                 "textAlign",
                 "textBaseline",
-            ] {
+            ];
+            let snap = v8::Array::new(scope, 10);
+            for (i, prop) in SAVE_PROPS.iter().enumerate() {
                 if let Some(v) = get_prop(scope, this, prop) {
-                    set_prop(scope, snap, prop, v);
+                    snap.set_index(scope, i as u32, v);
                 }
             }
-            let fs = priv_get(scope, this, PRIV_C2D_FONT)
-                .unwrap_or_else(|| v8::null(scope).into());
-            set_prop(scope, snap, "_fontSlot", fs);
+            let fs = priv_get(scope, this, PRIV_C2D_FONT).unwrap_or_else(|| v8::null(scope).into());
+            snap.set_index(scope, 7, fs);
             if let Some(attr_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
-                let cloned_attrs = v8::Object::new(scope);
-                for &attr in super::canvas_api::STATE_ATTRS {
+                let n_attrs = super::canvas_api::STATE_ATTRS.len();
+                let attr_arr = v8::Array::new(scope, (n_attrs + 1) as i32);
+                for (i, &attr) in super::canvas_api::STATE_ATTRS.iter().enumerate() {
                     if let Some(v) = get_prop(scope, attr_st, attr) {
-                        set_prop(scope, cloned_attrs, attr, v);
+                        attr_arr.set_index(scope, i as u32, v);
                     }
                 }
                 if let Some(ld) = prop_arr(scope, attr_st, "lineDash") {
-                    let n = ld.length().min(16_384);
-                    let copy_ld = v8::Array::new(scope, n as i32);
-                    for i in 0..n {
-                        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
-                            break;
-                        }
-                        if let Some(item) = ld.get_index(scope, i) {
-                            copy_ld.set_index(scope, i, item);
-                        }
-                    }
-                    set_prop(scope, cloned_attrs, "lineDash", copy_ld.into());
+                    let copy_ld = clone_line_dash_arr(scope, ld);
+                    attr_arr.set_index(scope, n_attrs as u32, copy_ld.into());
                 }
-                set_prop(scope, snap, "_attrs", cloned_attrs.into());
+                snap.set_index(scope, 8, attr_arr.into());
             } else {
                 let null_v: Local<v8::Value> = v8::null(scope).into();
-                set_prop(scope, snap, "_attrs", null_v);
+                snap.set_index(scope, 8, null_v);
             }
-            let ma = mk_mat_arr(scope, m);
-            set_prop(scope, snap, "_m", ma.into());
             let clip_v = get_prop(scope, st, "clip").unwrap_or_else(|| v8::null(scope).into());
-            set_prop(scope, snap, "_clip", clip_v);
+            snap.set_index(scope, 9, clip_v);
             let l = stack.length();
             stack.set_index(scope, l, snap.into());
         }
         20 => {
-            // restore()
+            // restore(): pop native transform & only write changed JS properties
             let stack = prop_arr(scope, st, "stack")?;
-            let snap = call_method(scope, stack.into(), "pop", &[]).and_then(as_obj)?;
-            for prop in [
+            let len = stack.length();
+            if len == 0 {
+                return None;
+            }
+            let snap = stack
+                .get_index(scope, len - 1)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+            let new_len = v8::Integer::new_from_unsigned(scope, len - 1);
+            set_prop(scope, stack.into(), "length", new_len.into());
+            let _ = with_c2d_native_mut(c2d_id, |ns| {
+                if let Some(saved_m) = ns.mat_stack.pop() {
+                    ns.mat = saved_m;
+                }
+            });
+            const SAVE_PROPS: [&str; 7] = [
                 "fillStyle",
                 "strokeStyle",
                 "globalAlpha",
                 "globalCompositeOperation",
-                "font",
                 "lineWidth",
                 "textAlign",
                 "textBaseline",
-            ] {
-                if let Some(v) = get_prop(scope, snap, prop) {
+            ];
+            for (i, prop) in SAVE_PROPS.iter().enumerate() {
+                if let Some(v) = snap.get_index(scope, i as u32)
+                    && !v.is_undefined()
+                    && !get_prop(scope, this, prop).is_some_and(|cur| cur.strict_equals(v))
+                {
                     set_prop(scope, this, prop, v);
                 }
             }
-            if let Some(fs) = get_prop(scope, snap, "_fontSlot") {
-                if fs.is_null_or_undefined() {
-                    let undef = v8::undefined(scope);
-                    priv_set(scope, this, PRIV_C2D_FONT, undef.into());
+            if let Some(fs) = snap.get_index(scope, 7) {
+                let cur_fs = priv_get(scope, this, PRIV_C2D_FONT);
+                let unchanged = if fs.is_null_or_undefined() {
+                    cur_fs.is_none_or(|c| c.is_null_or_undefined())
                 } else {
-                    priv_set(scope, this, PRIV_C2D_FONT, fs);
+                    cur_fs.is_some_and(|c| c.strict_equals(fs))
+                };
+                if !unchanged {
+                    if fs.is_null_or_undefined() {
+                        let undef = v8::undefined(scope);
+                        priv_set(scope, this, PRIV_C2D_FONT, undef.into());
+                    } else {
+                        priv_set(scope, this, PRIV_C2D_FONT, fs);
+                    }
+                    c2d_invalidate_font(scope, this);
                 }
             }
-            if let Some(saved_attrs) = get_prop(scope, snap, "_attrs") {
+            if let Some(saved_attrs) = snap.get_index(scope, 8) {
                 if saved_attrs.is_null_or_undefined() {
                     if let Some(cur_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
                         super::canvas_api::fill_state_defaults(scope, cur_st);
                     }
-                } else if let Some(saved_obj) = as_obj(saved_attrs) {
-                    let restored = v8::Object::new(scope);
-                    for &attr in super::canvas_api::STATE_ATTRS {
-                        if let Some(v) = get_prop(scope, saved_obj, attr) {
-                            set_prop(scope, restored, attr, v);
+                } else if let Ok(attr_arr) = Local::<v8::Array>::try_from(saved_attrs) {
+                    let target_st = match priv_get_obj(scope, this, PRIV_C2D_ATTR) {
+                        Some(o) => o,
+                        None => {
+                            let o = v8::Object::new(scope);
+                            priv_set(scope, this, PRIV_C2D_ATTR, o.into());
+                            o
+                        }
+                    };
+                    let n_attrs = super::canvas_api::STATE_ATTRS.len();
+                    for (i, &attr) in super::canvas_api::STATE_ATTRS.iter().enumerate() {
+                        if let Some(v) = attr_arr.get_index(scope, i as u32)
+                            && !v.is_undefined()
+                        {
+                            set_prop(scope, target_st, attr, v);
                         }
                     }
-                    if let Some(ld) = prop_arr(scope, saved_obj, "lineDash") {
-                        let n = ld.length().min(16_384);
-                        let copy_ld = v8::Array::new(scope, n as i32);
-                        for i in 0..n {
-                            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
-                                break;
-                            }
-                            if let Some(item) = ld.get_index(scope, i) {
-                                copy_ld.set_index(scope, i, item);
-                            }
-                        }
-                        set_prop(scope, restored, "lineDash", copy_ld.into());
+                    if let Some(ld) = attr_arr
+                        .get_index(scope, n_attrs as u32)
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    {
+                        let copy_ld = clone_line_dash_arr(scope, ld);
+                        set_prop(scope, target_st, "lineDash", copy_ld.into());
                     }
-                    priv_set(scope, this, PRIV_C2D_ATTR, restored.into());
                 }
             }
-            if let Some(ma) = get_prop(scope, snap, "_m") {
-                set_prop(scope, st, "m", ma);
-            }
-            if let Some(cv) = get_prop(scope, snap, "_clip") {
+            if let Some(cv) = snap.get_index(scope, 9) {
                 set_prop(scope, st, "clip", cv);
             }
         }

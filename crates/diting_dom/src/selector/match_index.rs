@@ -10,6 +10,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MATCH_SET_REV: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(super) fn next_match_set_rev() -> u64 {
+    NEXT_MATCH_SET_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 mod probe;
 mod within;
@@ -194,7 +202,8 @@ impl DomTree {
         rule_selectors: &[&str],
         css_key: u64,
     ) -> Arc<RuleMatchSets> {
-        self.rule_match_sets_incremental_scoped(rule_selectors, css_key, false)
+        self.rule_match_sets_incremental_patched(rule_selectors, css_key, false, |_, _, _, _| {})
+            .0
     }
 
     /// Incremental outer-document stylesheet matching (W3C CSS Scoping L1 §3.1):
@@ -206,94 +215,135 @@ impl DomTree {
         rule_selectors: &[&str],
         css_key: u64,
     ) -> Arc<RuleMatchSets> {
-        self.rule_match_sets_incremental_scoped(rule_selectors, css_key, true)
+        self.rule_match_sets_incremental_patched(rule_selectors, css_key, true, |_, _, _, _| {})
+            .0
     }
 
-    fn rule_match_sets_incremental_scoped(
+    /// Delta-reporting incremental match sync for `diting_layout`'s persistent
+    /// per-node rule buckets.
+    ///
+    /// Returns `(sets, rev, mode)`:
+    /// - `mode == 0`: no rule matches changed (`rev` unchanged; `on_patch` not called).
+    /// - `mode == 1`: scoped incremental patch emitted in exact application order via
+    ///   `on_patch(opcode, arg1, arg2, triples)`:
+    ///   - `0`: purge all rules on slots `arg1`
+    ///   - `1`: purge rules `arg1` (sorted) on slots `arg2`
+    ///   - `2`: add normal `(slot, ri, spec)` hits in `triples`
+    ///   - `3`: add `::before` `(slot, ri, spec)` hits in `triples`
+    ///   - `4`: add `::after` `(slot, ri, spec)` hits in `triples`
+    /// - `mode == 2`: full build / remap / document-wide reprobe (rebuild buckets from `sets`).
+    pub fn rule_match_sets_incremental_patched<F>(
         &self,
         rule_selectors: &[&str],
         css_key: u64,
         isolate_outer_shadow: bool,
-    ) -> Arc<RuleMatchSets> {
+        mut on_patch: F,
+    ) -> (Arc<RuleMatchSets>, u64, u64, u8)
+    where
+        F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
+    {
         let trace = std::env::var("DITING_MATCH_TRACE").is_ok();
         let dirty = self.take_match_dirty();
         let will_rebuild = dirty.full
             || dirty.freed
             || (dirty.roots.len() + dirty.purge_roots.len()).saturating_mul(4)
                 > self.node_slot_count();
-        let incoming_fp = selectors_fingerprint(rule_selectors);
-        let cache = match self.take_match_cache() {
-            // Same rule list & isolation posture: reuse as-is.
-            Some(cache)
-                if cache.isolate_outer_shadow == isolate_outer_shadow
-                    && cache.selectors_fp == incoming_fp =>
-            {
-                cache
-            }
-            // The css changed (insertRule, a new <style>): carry over every
-            // rule whose selector text is unchanged — a hit set is a pure
-            // function of selector text and tree — and probe only the
-            // rest. The dirty sync below then brings the carried sets up
-            // to the current tree like any other run. A quirks flip needs no
-            // guard here: the remap compiles under the current mode and
-            // set_quirks stamps a full re-probe. When the dirty flags already
-            // guarantee a full rebuild immediately below, skip the fresh-rule
-            // probe so we do not match the whole document twice.
-            Some(cache) if cache.isolate_outer_shadow == isolate_outer_shadow => self
-                .remap_match_cache(
-                    cache,
-                    rule_selectors,
-                    css_key,
-                    trace,
-                    will_rebuild,
-                    isolate_outer_shadow,
-                ),
-            Some(_) | None => {
-                // First run (or isolation-posture switch): full build against
-                // fresh buckets, then park the result for the next sync.
-                let index = self.compile_rule_index(rule_selectors);
-                let mut hits = HashMap::new();
-                let mut pseudo_hits = HashMap::new();
-                let probe_ids = if isolate_outer_shadow && !index.has_part_rules {
-                    self.descendants(self.document())
-                } else {
-                    self.match_probe_all_ids()
-                };
-                self.probe_elements_into_scoped(
-                    &index,
-                    probe_ids,
-                    isolate_outer_shadow,
-                    &mut hits,
-                    &mut pseudo_hits,
-                );
-                compact_hit_maps(&mut hits, &mut pseudo_hits);
-                let sets = Arc::new(RuleMatchSets {
-                    hits,
-                    specificity: index.specificity.clone(),
-                    pseudo_hits,
-                });
-                self.set_match_cache(MatchCacheBox {
-                    selectors_fp: incoming_fp,
-                    selector_hashes: selector_hashes_box(rule_selectors),
-                    isolate_outer_shadow,
-                    index,
-                    sets: sets.clone(),
-                });
-                if trace {
-                    let _ = std::io::Write::write_fmt(
-                        &mut std::io::stderr(),
-                        format_args!(
-                            "[match-trace] FULL-BUILD key={css_key:#x} rules={} elements={}\n",
-                            rule_selectors.len(),
-                            sets.hits.values().map(Vec::len).sum::<usize>(),
-                        ),
-                    );
+
+        let existing = self.take_match_cache();
+        // O(1) css_key fast path: when the caller supplies the same non-zero
+        // stylesheet hash, rule count, isolation posture, and boundary selector
+        // hashes, skip the O(total_selector_bytes) double SipHash fingerprint.
+        let fast_hit = existing.as_ref().is_some_and(|c| {
+            css_key != 0
+                && c.isolate_outer_shadow == isolate_outer_shadow
+                && c.css_key == Some(css_key)
+                && c.selectors_fp.0 == rule_selectors.len()
+                && (rule_selectors.is_empty()
+                    || (c.selector_hashes.first().copied()
+                        == rule_selectors.first().map(|s| hash_selector_pair(s))
+                        && c.selector_hashes.last().copied()
+                            == rule_selectors.last().map(|s| hash_selector_pair(s))))
+        });
+
+        let mut remapped = false;
+        let cache = if fast_hit {
+            existing.expect("checked Some above")
+        } else {
+            let incoming_fp = selectors_fingerprint(rule_selectors);
+            match existing {
+                // Same rule list & isolation posture under a new key: reuse as-is.
+                Some(mut cache)
+                    if cache.isolate_outer_shadow == isolate_outer_shadow
+                        && cache.selectors_fp == incoming_fp =>
+                {
+                    cache.css_key = (css_key != 0).then_some(css_key);
+                    cache
                 }
-                return sets;
+                // The css changed (insertRule, a new <style>): carry over every
+                // rule whose selector text is unchanged and probe only the rest.
+                Some(cache) if cache.isolate_outer_shadow == isolate_outer_shadow => {
+                    remapped = true;
+                    let mut mapped = self.remap_match_cache(
+                        cache,
+                        rule_selectors,
+                        css_key,
+                        trace,
+                        will_rebuild,
+                        isolate_outer_shadow,
+                    );
+                    mapped.css_key = (css_key != 0).then_some(css_key);
+                    mapped.rev = next_match_set_rev();
+                    mapped
+                }
+                Some(_) | None => {
+                    let index = self.compile_rule_index(rule_selectors);
+                    let mut hits = HashMap::new();
+                    let mut pseudo_hits = HashMap::new();
+                    let probe_ids = if isolate_outer_shadow && !index.has_part_rules {
+                        self.descendants(self.document())
+                    } else {
+                        self.match_probe_all_ids()
+                    };
+                    self.probe_elements_into_scoped(
+                        &index,
+                        probe_ids,
+                        isolate_outer_shadow,
+                        &mut hits,
+                        &mut pseudo_hits,
+                    );
+                    compact_hit_maps(&mut hits, &mut pseudo_hits);
+                    let sets = Arc::new(RuleMatchSets {
+                        hits,
+                        specificity: index.specificity.clone(),
+                        pseudo_hits,
+                    });
+                    let rev = next_match_set_rev();
+                    self.set_match_cache(MatchCacheBox {
+                        css_key: (css_key != 0).then_some(css_key),
+                        rev,
+                        selectors_fp: incoming_fp,
+                        selector_hashes: selector_hashes_box(rule_selectors),
+                        isolate_outer_shadow,
+                        index,
+                        sets: sets.clone(),
+                    });
+                    if trace {
+                        let _ = std::io::Write::write_fmt(
+                            &mut std::io::stderr(),
+                            format_args!(
+                                "[match-trace] FULL-BUILD key={css_key:#x} rules={} elements={}\n",
+                                rule_selectors.len(),
+                                sets.hits.values().map(Vec::len).sum::<usize>(),
+                            ),
+                        );
+                    }
+                    return (sets, 0, rev, 2);
+                }
             }
         };
+        let prev_rev = cache.rev;
 
-        let rebuild = |tree: &Self, cache: MatchCacheBox| -> Arc<RuleMatchSets> {
+        let rebuild = |tree: &Self, cache: MatchCacheBox| -> (Arc<RuleMatchSets>, u64, u64, u8) {
             #[cfg(test)]
             LAST_SYNC_AFFECTED.with(|c| c.set(None));
             #[cfg(test)]
@@ -318,11 +368,13 @@ impl DomTree {
                 specificity: cache.index.specificity.clone(),
                 pseudo_hits,
             });
+            let rev = next_match_set_rev();
             tree.set_match_cache(MatchCacheBox {
+                rev,
                 sets: sets.clone(),
                 ..cache
             });
-            sets
+            (sets, prev_rev, rev, 2)
         };
 
         if dirty.full || dirty.freed {
@@ -388,6 +440,7 @@ impl DomTree {
             }
         }
         let mut purge_seen = SlotSeen::Empty;
+        let mut purged_slots: Vec<usize> = Vec::new();
         let mut purge_count = 0usize;
         let mut attached: Vec<NodeId> = Vec::new();
         if stamp_count > 0 {
@@ -409,8 +462,10 @@ impl DomTree {
                     && inner.nodes.get(i).is_some_and(Option::is_some)
             };
             let mut mark_purge = |nid: NodeId| {
-                if purge_seen.insert(nid.index(), slots) {
+                let idx = nid.index();
+                if purge_seen.insert(idx, slots) {
                     purge_count += 1;
+                    purged_slots.push(idx);
                 }
             };
             for root in dirty
@@ -552,8 +607,9 @@ impl DomTree {
             #[cfg(test)]
             LAST_SYNC_AFFECTED.with(|c| c.set(Some(0)));
             let out = cache.sets.clone();
+            let rev = cache.rev;
             self.set_match_cache(cache);
-            return out;
+            return (out, prev_rev, rev, if remapped { 2 } else { 0 });
         }
 
         // The hit sets hand out and park behind a shared Arc: the style run
@@ -564,12 +620,16 @@ impl DomTree {
         // exactly the old behavior.
         let mut sets = Arc::unwrap_or_clone(cache.sets);
         let cache_index = &cache.index;
+        let mut emit_scoped = !remapped;
 
         // Purge every touched slot from the hit sets, then re-probe the
         // attached live nodes. Detached and freed slots stay purged, and
         // pure attr/state updates (`purge_count == 0`) skip scanning every
         // rule's hit vector altogether.
         if purge_count > 0 {
+            if emit_scoped {
+                on_patch(0, &purged_slots, &[], &[]);
+            }
             for rule_hits in sets
                 .hits
                 .values_mut()
@@ -597,6 +657,33 @@ impl DomTree {
                 &mut new_hits,
                 &mut new_pseudo,
             );
+            if emit_scoped {
+                let mut add_norm: Vec<(usize, usize, u32)> = Vec::new();
+                for (&ri, v) in &new_hits {
+                    for &(hi, spec) in v {
+                        add_norm.push((hi, ri, spec));
+                    }
+                }
+                if !add_norm.is_empty() {
+                    on_patch(2, &[], &[], &add_norm);
+                }
+                let mut add_p0: Vec<(usize, usize, u32)> = Vec::new();
+                let mut add_p1: Vec<(usize, usize, u32)> = Vec::new();
+                for (&ri, [a, b]) in &new_pseudo {
+                    for &(hi, spec) in a {
+                        add_p0.push((hi, ri, spec));
+                    }
+                    for &(hi, spec) in b {
+                        add_p1.push((hi, ri, spec));
+                    }
+                }
+                if !add_p0.is_empty() {
+                    on_patch(3, &[], &[], &add_p0);
+                }
+                if !add_p1.is_empty() {
+                    on_patch(4, &[], &[], &add_p1);
+                }
+            }
             for (ri, v) in new_hits {
                 let dst = sets.hits.entry(ri).or_default();
                 let need_sort = !dst.is_empty();
@@ -630,7 +717,7 @@ impl DomTree {
             // and state/live windows, re-match document-wide, as does any
             // zone that grew to the document.
             #[allow(clippy::too_many_arguments)]
-            fn reprobe_rules(
+            fn reprobe_rules<F>(
                 tree: &DomTree,
                 cache_index: &RuleIndex,
                 sets: &mut RuleMatchSets,
@@ -639,7 +726,11 @@ impl DomTree {
                 zone_seen: &[bool],
                 zone_ids: &[NodeId],
                 isolate_outer_shadow: bool,
-            ) {
+                emit_scoped: bool,
+                on_patch: &mut F,
+            ) where
+                F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
+            {
                 if rules.is_empty() || (!document_wide && zone_ids.is_empty()) {
                     return;
                 }
@@ -649,6 +740,10 @@ impl DomTree {
                         sets.pseudo_hits.remove(r);
                     }
                 } else {
+                    if emit_scoped {
+                        let zslots: Vec<usize> = zone_ids.iter().map(|id| id.index()).collect();
+                        on_patch(1, rules, &zslots, &[]);
+                    }
                     // Outside the zone the affected rules' hits cannot have
                     // moved (that is the zone invariant) — keep them;
                     // inside, purge and re-probe.
@@ -699,6 +794,33 @@ impl DomTree {
                         &mut sub_hits,
                         &mut sub_pseudo,
                     );
+                }
+                if !document_wide && emit_scoped {
+                    let mut add_norm: Vec<(usize, usize, u32)> = Vec::new();
+                    for (&ri, v) in &sub_hits {
+                        for &(hi, spec) in v {
+                            add_norm.push((hi, ri, spec));
+                        }
+                    }
+                    if !add_norm.is_empty() {
+                        on_patch(2, &[], &[], &add_norm);
+                    }
+                    let mut add_p0: Vec<(usize, usize, u32)> = Vec::new();
+                    let mut add_p1: Vec<(usize, usize, u32)> = Vec::new();
+                    for (&ri, [a, b]) in &sub_pseudo {
+                        for &(hi, spec) in a {
+                            add_p0.push((hi, ri, spec));
+                        }
+                        for &(hi, spec) in b {
+                            add_p1.push((hi, ri, spec));
+                        }
+                    }
+                    if !add_p0.is_empty() {
+                        on_patch(3, &[], &[], &add_p0);
+                    }
+                    if !add_p1.is_empty() {
+                        on_patch(4, &[], &[], &add_p1);
+                    }
                 }
                 for (ri, v) in sub_hits {
                     sets.hits.entry(ri).or_default().extend(v);
@@ -883,6 +1005,7 @@ impl DomTree {
             }
             if !wide.is_empty() {
                 wide.sort_unstable();
+                emit_scoped = false;
             }
             #[cfg(test)]
             let scoped_rules = elem.len() + subtree.len() + parent.len() + parent_sub.len();
@@ -912,6 +1035,8 @@ impl DomTree {
                 &[],
                 &[],
                 isolate_outer_shadow,
+                false,
+                &mut on_patch,
             );
             reprobe_rules(
                 self,
@@ -922,6 +1047,8 @@ impl DomTree {
                 &elem_seen,
                 &elem_ids,
                 isolate_outer_shadow,
+                emit_scoped,
+                &mut on_patch,
             );
             reprobe_rules(
                 self,
@@ -932,6 +1059,8 @@ impl DomTree {
                 &subtree_seen,
                 &subtree_ids,
                 isolate_outer_shadow,
+                emit_scoped,
+                &mut on_patch,
             );
             reprobe_rules(
                 self,
@@ -942,6 +1071,8 @@ impl DomTree {
                 &parent_seen,
                 &parent_ids,
                 isolate_outer_shadow,
+                emit_scoped,
+                &mut on_patch,
             );
             reprobe_rules(
                 self,
@@ -952,6 +1083,8 @@ impl DomTree {
                 &parent_sub_seen,
                 &parent_sub_ids,
                 isolate_outer_shadow,
+                emit_scoped,
+                &mut on_patch,
             );
             #[cfg(test)]
             LAST_SYNC_SCOPED.with(|c| {
@@ -994,12 +1127,14 @@ impl DomTree {
         }
         #[cfg(test)]
         LAST_SYNC_AFFECTED.with(|c| c.set(Some(affected.len())));
+        let rev = next_match_set_rev();
         let out = Arc::new(sets);
         self.set_match_cache(MatchCacheBox {
+            rev,
             sets: out.clone(),
             ..cache
         });
-        out
+        (out, prev_rev, rev, if emit_scoped { 1 } else { 2 })
     }
 }
 
@@ -1122,6 +1257,8 @@ impl DomTree {
             );
         }
         MatchCacheBox {
+            css_key: (css_key != 0).then_some(css_key),
+            rev: next_match_set_rev(),
             selectors_fp: selectors_fingerprint(rule_selectors),
             selector_hashes: new_hashes,
             isolate_outer_shadow,
@@ -1140,6 +1277,10 @@ impl DomTree {
 /// as every tree mutation since the last sync carried a [`MatchDirty`]
 /// stamp.
 pub(crate) struct MatchCacheBox {
+    /// Non-zero stylesheet hash that validated `selectors_fp` on the previous sync.
+    pub(super) css_key: Option<u64>,
+    /// Monotonic revision bumped whenever `sets` changes, unchanged on 0-dirty hits.
+    pub(super) rev: u64,
     /// Deterministic 128-bit fingerprint `(count, h1, h2)` of the selector
     /// texts `index` was compiled from (with per-selector length separators).
     selectors_fp: (usize, u64, u64),

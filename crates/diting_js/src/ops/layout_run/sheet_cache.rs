@@ -99,6 +99,9 @@ pub(in crate::ops) fn push_sheet<'a>(
 /// matching and per-node `RefCell` churn on every layout run.
 #[cfg(feature = "screenshot")]
 pub(in crate::ops) fn collect_style_and_link_elements(dom: &DomTree) -> Vec<NodeId> {
+    if dom.stylesheet_elem_count() == 0 {
+        return Vec::new();
+    }
     let view = dom.read_view();
     let cap = view.node_slot_count();
     let mut out = Vec::new();
@@ -150,6 +153,144 @@ pub(in crate::ops) struct CollectedLightSheets<'a> {
     pub font_meta_h: std::collections::hash_map::DefaultHasher,
     pub font_hint_exact: bool,
     pub doc_base: Option<Option<Url>>,
+}
+
+#[cfg(feature = "screenshot")]
+pub(in crate::ops) fn env_hash(gs: &JsState) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    gs.viewport.0.to_bits().hash(&mut h);
+    gs.viewport.1.to_bits().hash(&mut h);
+    std::mem::discriminant(&gs.media_type).hash(&mut h);
+    gs.media_overrides.features.hash(&mut h);
+    h.finish()
+}
+
+#[cfg(feature = "screenshot")]
+fn ext_sheets_fingerprint(ext_map: &HashMap<String, String>) -> (usize, usize, u64) {
+    let mut total_bytes = 0usize;
+    let mut acc = 0u64;
+    for (k, v) in ext_map {
+        total_bytes = total_bytes.saturating_add(v.len());
+        let mut h = rustc_hash::FxHasher::default();
+        k.hash(&mut h);
+        v.len().hash(&mut h);
+        let b = v.as_bytes();
+        // CSSOM-mutated inline/link/adopted entries (`\0style:`, `\0link:`,
+        // `\0adopted`, etc.) can change in the middle of the sheet; hash all
+        // bytes for them. Immutable fetched external sheets (`https://...` /
+        // `\0expanded:...`) hash pointer + length + 4 boundary/interior windows.
+        let is_mutable_cssom = k.starts_with('\u{0}') && !k.starts_with("\u{0}expanded:");
+        if b.len() <= 512 || is_mutable_cssom {
+            b.hash(&mut h);
+        } else {
+            (v.as_ptr() as usize).hash(&mut h);
+            b[..64].hash(&mut h);
+            let third = b.len() / 3;
+            b[third - 32..third + 32].hash(&mut h);
+            let two_thirds = (b.len() * 2) / 3;
+            b[two_thirds - 32..two_thirds + 32].hash(&mut h);
+            b[b.len() - 64..].hash(&mut h);
+        }
+        acc ^= h.finish();
+    }
+    (ext_map.len(), total_bytes, acc)
+}
+
+#[cfg(feature = "screenshot")]
+fn doc_pi_fingerprint(dom: &DomTree) -> u64 {
+    let view = dom.read_view();
+    let doc = view.document();
+    let mut h = rustc_hash::FxHasher::default();
+    let mut cur = view.get(doc).and_then(|n| n.first_child);
+    let mut steps = 0usize;
+    let cap = view.node_slot_count();
+    while let Some(cid) = cur {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        let Some(n) = view.get(cid) else { break };
+        if let diting_dom::NodeData::ProcessingInstruction { target, data } = &n.data
+            && target == "xml-stylesheet"
+        {
+            cid.raw().hash(&mut h);
+            data.hash(&mut h);
+        }
+        cur = n.next_sibling;
+    }
+    h.finish()
+}
+
+#[cfg(feature = "screenshot")]
+#[derive(PartialEq, Eq)]
+pub(in crate::ops) struct LightSheetFastKey {
+    tree_id: u64,
+    stylesheet_epoch: u64,
+    doc_pi_hash: u64,
+    doc_url: String,
+    env_hash: u64,
+    ext_fp: (usize, usize, u64),
+    reg_props_hash: u64,
+}
+
+#[cfg(feature = "screenshot")]
+#[derive(Clone, Copy)]
+pub(in crate::ops) struct LightSheetFastVal {
+    pub css_key: u64,
+    pub light_css_key: u64,
+    pub font_hint_key: Option<u64>,
+    pub css_bytes: usize,
+}
+
+#[cfg(feature = "screenshot")]
+thread_local! {
+    static LIGHT_SHEET_FAST_CACHE: RefCell<Vec<(LightSheetFastKey, LightSheetFastVal)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "screenshot")]
+pub(in crate::ops) fn build_light_sheet_fast_key(
+    gs: &JsState,
+    dom: &DomTree,
+    ext_map: &HashMap<String, String>,
+    reg_props: &[RegisteredPropEntry],
+) -> Option<LightSheetFastKey> {
+    if dom.has_shadow_roots() || dom.may_have_base() || !gs.csp.borrow().is_empty() {
+        return None;
+    }
+    let mut rh = rustc_hash::FxHasher::default();
+    reg_props.hash(&mut rh);
+    Some(LightSheetFastKey {
+        tree_id: dom.tree_id(),
+        stylesheet_epoch: dom.stylesheet_epoch(),
+        doc_pi_hash: doc_pi_fingerprint(dom),
+        doc_url: gs.document.url(),
+        env_hash: env_hash(gs),
+        ext_fp: ext_sheets_fingerprint(ext_map),
+        reg_props_hash: rh.finish(),
+    })
+}
+
+#[cfg(feature = "screenshot")]
+pub(in crate::ops) fn lookup_light_sheet_fast(
+    key: &LightSheetFastKey,
+) -> Option<LightSheetFastVal> {
+    LIGHT_SHEET_FAST_CACHE.with(|c| c.borrow().iter().find(|(k, _)| k == key).map(|(_, v)| *v))
+}
+
+#[cfg(feature = "screenshot")]
+pub(in crate::ops) fn store_light_sheet_fast(key: LightSheetFastKey, val: LightSheetFastVal) {
+    LIGHT_SHEET_FAST_CACHE.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some(pos) = v.iter().position(|(k, _)| k == &key) {
+            v[pos].1 = val;
+            return;
+        }
+        if v.len() >= 4 {
+            v.remove(0);
+        }
+        v.push((key, val));
+    });
 }
 
 #[cfg(feature = "screenshot")]
@@ -695,6 +836,12 @@ pub(crate) fn clear_thread_piece_cache() {
             cache.total_rules = 0;
         }
     });
+    LIGHT_SHEET_FAST_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.clear();
+            cache.shrink_to_fit();
+        }
+    });
 }
 
 #[cfg(all(test, feature = "screenshot"))]
@@ -1078,6 +1225,9 @@ pub(in crate::ops) fn collect_shadow_groups(
     dom: &DomTree,
     ext_map: &HashMap<String, String>,
 ) -> Vec<(String, Vec<NodeId>)> {
+    if !dom.has_shadow_roots() {
+        return Vec::new();
+    }
     let mut adopted_shadow_by_host: HashMap<u32, String> = HashMap::new();
     let mut edited_styles: HashMap<u32, String> = HashMap::new();
     for (k, v) in ext_map.iter() {

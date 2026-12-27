@@ -163,92 +163,132 @@ pub(super) fn layout_run_all(
     );
     let t0 = std::time::Instant::now();
     let (viewport_width, viewport_height) = gs.viewport;
-    let env_sig = sheet_cache::env_signature(gs);
+    let mut env_sig_lazy: Option<String> = None;
     let (css_key, light_css_key, font_hint_key, css_bytes, shadow_groups, cache_hit, t_css, parsed) = {
         use std::hash::{Hash, Hasher};
         let ext = gs.ext_sheets.borrow();
         let ext_map: &HashMap<String, String> = &ext;
-        let sheet_cache::CollectedLightSheets {
-            pieces,
-            css_bytes,
-            mut font_meta_h,
-            font_hint_exact,
-            mut doc_base,
-        } = sheet_cache::collect_light_sheets(gs, dom, ext_map);
-        let shadow_groups = sheet_cache::collect_shadow_groups(dom, ext_map);
         let reg_props_snap = gs.registered_props.borrow().clone();
+        let fast_key = sheet_cache::build_light_sheet_fast_key(gs, dom, ext_map, &reg_props_snap);
+        let fast_hit_parsed = fast_key
+            .as_ref()
+            .and_then(sheet_cache::lookup_light_sheet_fast)
+            .and_then(|fv| {
+                let mut cache = gs.sheet_parse_cache.borrow_mut();
+                if cache.as_ref().is_some_and(|(k, _)| *k == fv.light_css_key) {
+                    cache.take().map(|(_, p)| (fv, p))
+                } else {
+                    None
+                }
+            });
+        if let Some((fv, parsed)) = fast_hit_parsed {
+            let t_css = t0.elapsed();
+            diting_css::props::restore_snapshot(&parsed.3);
+            diting_css::props::sync_js_entries(&reg_props_snap);
+            (
+                fv.css_key,
+                fv.light_css_key,
+                fv.font_hint_key,
+                fv.css_bytes,
+                Vec::new(),
+                true,
+                t_css,
+                parsed,
+            )
+        } else {
+            let env_sig = env_sig_lazy.get_or_insert_with(|| sheet_cache::env_signature(gs));
+            let sheet_cache::CollectedLightSheets {
+                pieces,
+                css_bytes,
+                mut font_meta_h,
+                font_hint_exact,
+                mut doc_base,
+            } = sheet_cache::collect_light_sheets(gs, dom, ext_map);
+            let shadow_groups = sheet_cache::collect_shadow_groups(dom, ext_map);
 
-        // Hash the sheet slices once in exact concatenated byte order.
-        let css_content_hash = sheet_cache::hash_css_pieces(&pieces, css_bytes);
-        let css_key = {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            css_content_hash.hash(&mut hasher);
-            css_bytes.hash(&mut hasher);
-            shadow_groups.hash(&mut hasher);
-            reg_props_snap.hash(&mut hasher);
-            env_sig.hash(&mut hasher);
-            hasher.finish()
-        };
-        let light_css_key = sheet_cache::light_css_cache_key(
-            css_content_hash,
-            css_bytes,
-            &reg_props_snap,
-            &env_sig,
-        );
-        let cached: Option<super::state::ParsedSheets> = {
-            let mut cache = gs.sheet_parse_cache.borrow_mut();
-            if cache.as_ref().is_some_and(|(k, _)| *k == light_css_key) {
-                cache.take().map(|(_, parsed)| parsed)
-            } else {
-                None
-            }
-        };
-        let t_css = t0.elapsed();
-        let (cache_hit, parsed) = match cached {
-            Some(parsed) => {
-                diting_css::props::restore_snapshot(&parsed.3);
-                diting_css::props::sync_js_entries(&reg_props_snap);
-                (true, parsed)
-            }
-            None => {
-                // Drop any stale parsed sheet & var-rules cache BEFORE parsing the
-                // replacement stylesheet so two multi-MB rule pools never coexist.
-                *gs.sheet_parse_cache.borrow_mut() = None;
-                *gs.var_rules_cache.borrow_mut() = None;
-                let parsed = sheet_cache::parse_css_pieces(
-                    &pieces,
-                    css_bytes,
-                    (viewport_width, viewport_height),
-                    gs.media_type,
-                    &gs.media_overrides,
-                    &env_sig,
-                    &reg_props_snap,
+            // Hash the sheet slices once in exact concatenated byte order.
+            let css_content_hash = sheet_cache::hash_css_pieces(&pieces, css_bytes);
+            let css_key = {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                css_content_hash.hash(&mut hasher);
+                css_bytes.hash(&mut hasher);
+                shadow_groups.hash(&mut hasher);
+                reg_props_snap.hash(&mut hasher);
+                env_sig.hash(&mut hasher);
+                hasher.finish()
+            };
+            let light_css_key = sheet_cache::light_css_cache_key(
+                css_content_hash,
+                css_bytes,
+                &reg_props_snap,
+                env_sig,
+            );
+            let cached: Option<super::state::ParsedSheets> = {
+                let mut cache = gs.sheet_parse_cache.borrow_mut();
+                if cache.as_ref().is_some_and(|(k, _)| *k == light_css_key) {
+                    cache.take().map(|(_, parsed)| parsed)
+                } else {
+                    None
+                }
+            };
+            let t_css = t0.elapsed();
+            let (cache_hit, parsed) = match cached {
+                Some(parsed) => {
+                    diting_css::props::restore_snapshot(&parsed.3);
+                    diting_css::props::sync_js_entries(&reg_props_snap);
+                    (true, parsed)
+                }
+                None => {
+                    // Drop any stale parsed sheet & var-rules cache BEFORE parsing the
+                    // replacement stylesheet so two multi-MB rule pools never coexist.
+                    *gs.sheet_parse_cache.borrow_mut() = None;
+                    *gs.var_rules_cache.borrow_mut() = None;
+                    let parsed = sheet_cache::parse_css_pieces(
+                        &pieces,
+                        css_bytes,
+                        (viewport_width, viewport_height),
+                        gs.media_type,
+                        &gs.media_overrides,
+                        env_sig,
+                        &reg_props_snap,
+                    );
+                    (false, parsed)
+                }
+            };
+            let font_hint_key = font_hint_exact.then(|| {
+                let doc_url = gs.document.url();
+                let base = doc_base
+                    .get_or_insert_with(|| sheet_base_url(dom, &doc_url))
+                    .as_ref();
+                base.map(Url::as_str)
+                    .unwrap_or(&doc_url)
+                    .hash(&mut font_meta_h);
+                css_content_hash.hash(&mut font_meta_h);
+                css_bytes.hash(&mut font_meta_h);
+                font_meta_h.finish()
+            });
+            if let Some(fk) = fast_key {
+                sheet_cache::store_light_sheet_fast(
+                    fk,
+                    sheet_cache::LightSheetFastVal {
+                        css_key,
+                        light_css_key,
+                        font_hint_key,
+                        css_bytes,
+                    },
                 );
-                (false, parsed)
             }
-        };
-        let font_hint_key = font_hint_exact.then(|| {
-            let doc_url = gs.document.url();
-            let base = doc_base
-                .get_or_insert_with(|| sheet_base_url(dom, &doc_url))
-                .as_ref();
-            base.map(Url::as_str)
-                .unwrap_or(&doc_url)
-                .hash(&mut font_meta_h);
-            css_content_hash.hash(&mut font_meta_h);
-            css_bytes.hash(&mut font_meta_h);
-            font_meta_h.finish()
-        });
-        (
-            css_key,
-            light_css_key,
-            font_hint_key,
-            css_bytes,
-            shadow_groups,
-            cache_hit,
-            t_css,
-            parsed,
-        )
+            (
+                css_key,
+                light_css_key,
+                font_hint_key,
+                css_bytes,
+                shadow_groups,
+                cache_hit,
+                t_css,
+                parsed,
+            )
+        }
     };
     let base_rules_len = parsed.0.len();
     let mut lease = SheetRulesLease {
@@ -268,6 +308,7 @@ pub(super) fn layout_run_all(
     };
     let mut shadow_ranges: Vec<(usize, usize, Vec<NodeId>)> = Vec::new();
     let anim_custom_ov = gs.anim_custom_overrides.borrow().clone();
+    let used_precomputed = shadow_groups.is_empty() && precomputed_styles.is_some();
     let mut styles_map = diting_css::with_doc_base_url(doc_base_str.as_deref(), || {
         diting_layout::with_anim_custom_overrides(anim_custom_ov.clone(), || {
             if shadow_groups.is_empty() {
@@ -287,6 +328,7 @@ pub(super) fn layout_run_all(
                     )
                 }
             } else {
+                let env_sig = env_sig_lazy.get_or_insert_with(|| sheet_cache::env_signature(gs));
                 shadow_ranges.reserve(shadow_groups.len());
                 let reg_props_snap = gs.registered_props.borrow().clone();
                 let mut shadow_prop_snaps: Vec<diting_css::props::RegistrySnapshot> = Vec::new();
@@ -370,9 +412,13 @@ pub(super) fn layout_run_all(
             }
         })
     });
-    let mut cached_ident = None;
+    let mut cached_ident = if !used_precomputed {
+        diting_layout::last_cascade_layout_identity(dom)
+    } else {
+        None
+    };
     if solve {
-        let pass1 = layout_identity(&styles_map);
+        let pass1 = cached_ident.unwrap_or_else(|| layout_identity(&styles_map));
         let struct_epoch = dom.structure_epoch();
         let pass1_matches = gs
             .geometry_cache
@@ -499,11 +545,16 @@ pub(super) fn layout_run_all(
     // to show them finish.
     let mut css_extent = 0.0f64;
     let mut endless_cycle = 0.0f64;
-    for a in styles_map.values().filter_map(|cs| cs.animation.as_ref()) {
-        if a.iterations.is_finite() {
-            css_extent = css_extent.max((a.delay + a.duration * a.iterations) as f64);
-        } else {
-            endless_cycle = endless_cycle.max((a.delay + a.duration) as f64);
+    let skip_anim_scan = !used_precomputed
+        && !container_extended
+        && diting_layout::last_cascade_has_animation(dom) == Some(false);
+    if !skip_anim_scan {
+        for a in styles_map.values().filter_map(|cs| cs.animation.as_ref()) {
+            if a.iterations.is_finite() {
+                css_extent = css_extent.max((a.delay + a.duration * a.iterations) as f64);
+            } else {
+                endless_cycle = endless_cycle.max((a.delay + a.duration) as f64);
+            }
         }
     }
     for tr in gs.css_transitions.borrow().iter() {
@@ -697,18 +748,20 @@ fn pack_layout_run(
     sticky_spans: Vec<diting_layout::StickySpan>,
     scroller_spans: Vec<diting_layout::StickySpan>,
 ) -> LayoutRun {
+    let mut packed_rects = HashMap::with_capacity(rects.len());
+    for (id, r) in rects {
+        packed_rects.insert(id, [r.x, r.y, r.width, r.height]);
+    }
+    let mut packed_local = HashMap::with_capacity(local_geom.len());
+    for (id, (r, m)) in local_geom {
+        packed_local.insert(id, ([r.x, r.y, r.width, r.height], m));
+    }
     (
-        rects
-            .into_iter()
-            .map(|(id, r)| (id, [r.x, r.y, r.width, r.height]))
-            .collect(),
+        packed_rects,
         paint_order,
         styles_map,
         items,
-        local_geom
-            .into_iter()
-            .map(|(id, (r, m))| (id, ([r.x, r.y, r.width, r.height], m)))
-            .collect(),
+        packed_local,
         sticky_spans,
         scroller_spans,
     )
@@ -760,21 +813,7 @@ fn clear_layout_cache_slot(gs: &JsState) {
 pub(super) fn layout_identity(
     styles: &HashMap<NodeId, diting_css::ComputedStyle>,
 ) -> LayoutIdentity {
-    use std::hash::{Hash, Hasher};
-    let mut entries: Vec<(u32, &diting_css::ComputedStyle)> =
-        styles.iter().map(|(id, style)| (id.0, style)).collect();
-    entries.sort_unstable_by_key(|(id, _)| *id);
-    let mut h1 = rustc_hash::FxHasher::with_seed(0x6c61_796f_7574_3131usize);
-    let mut h2 = rustc_hash::FxHasher::with_seed(0x9e37_79b9_7f4a_7c15usize);
-    entries.len().hash(&mut h1);
-    entries.len().hash(&mut h2);
-    for (id, style) in &entries {
-        id.hash(&mut h1);
-        style.hash_layout_fields(&mut h1);
-        id.rotate_left(13).hash(&mut h2);
-        style.hash_layout_fields(&mut h2);
-    }
-    (entries.len(), h1.finish(), h2.finish())
+    diting_layout::compute_layout_identity(styles)
 }
 
 /// Run one layout pass only when the memoized run is stale for the tree's
