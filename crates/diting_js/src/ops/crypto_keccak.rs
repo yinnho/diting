@@ -416,7 +416,7 @@ pub(crate) fn op_subtle_xof_digest(
     #[buffer] param2: &[u8],
     domain_sep: u32,
     out_bits: u32,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if !out_bits.is_multiple_of(8) {
         return Err(crypto_err("outputLength must be a multiple of 8 bits"));
     }
@@ -450,7 +450,7 @@ pub(crate) fn op_subtle_kmac(
     #[buffer] data: &[u8],
     #[buffer] customization: &[u8],
     out_bits: u32,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let bits = match alg {
         "KMAC128" => 128,
         "KMAC256" => 256,

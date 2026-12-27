@@ -437,7 +437,7 @@ pub(crate) async fn cors_preflight(
     credentials: FetchCredentials,
     req_method: &diting_net::wire::Method,
     unsafe_header_names: &[String],
-) -> Result<(), deno_error::JsErrorBox> {
+) -> Result<(), diting_runtime::JsErrorBox> {
     let credentialed = credentials == FetchCredentials::Include;
     if !deps.cache_disabled
         && let Ok(cache) = deps.preflight_cache.lock()
@@ -544,7 +544,7 @@ pub(crate) async fn cors_preflight(
                     redirects: fr.redirect_hops.clone(),
                     started: deps.started_unix,
                 });
-                return Err(deno_error::JsErrorBox::generic(error));
+                return Err(diting_runtime::JsErrorBox::generic(error));
             }
             buffered_preflight_parts(fr)
         }
@@ -559,7 +559,7 @@ pub(crate) async fn cors_preflight(
                 redirects: Vec::new(),
                 started: deps.started_unix,
             });
-            return Err(deno_error::JsErrorBox::generic(error));
+            return Err(diting_runtime::JsErrorBox::generic(error));
         }
         None => match preflight_request.send().await {
             Ok(p) => (
@@ -579,12 +579,12 @@ pub(crate) async fn cors_preflight(
                     redirects: Vec::new(),
                     started: deps.started_unix,
                 });
-                return Err(deno_error::JsErrorBox::generic(error));
+                return Err(diting_runtime::JsErrorBox::generic(error));
             }
         },
     };
 
-    let mut reject_preflight = |message: String| -> deno_error::JsErrorBox {
+    let mut reject_preflight = |message: String| -> diting_runtime::JsErrorBox {
         deps.failures.push(super::fetch_walk::FetchFailure {
             url: url.clone(),
             method: method.clone(),
@@ -594,7 +594,7 @@ pub(crate) async fn cors_preflight(
             redirects: Vec::new(),
             started: deps.started_unix,
         });
-        deno_error::JsErrorBox::generic(message)
+        diting_runtime::JsErrorBox::generic(message)
     };
 
     if !(200..300).contains(&preflight_status) {

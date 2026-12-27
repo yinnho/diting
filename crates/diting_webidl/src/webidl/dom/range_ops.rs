@@ -4,7 +4,7 @@
 use super::range::{
     common_ancestor, latch_range_realm_from_doc, node_type, register_live_range_node,
     rng_check_offset, rng_cmp, rng_cmp_same_tree, rng_node_index, rng_node_length, rng_order,
-    rng_root_nid, rng_same, slice_utf16, walk_range_text,
+    rng_root_nid, rng_same, walk_range_text,
 };
 use super::selection::PRIV_SEL_RAW;
 use crate::webidl::core::convert::{
@@ -13,7 +13,7 @@ use crate::webidl::core::convert::{
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_obj, priv_get, prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32,
-    webidl_cb,
+    slice_utf16, webidl_cb,
 };
 use crate::webidl::core::value_families::{call_method, require_args};
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};

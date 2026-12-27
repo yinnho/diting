@@ -508,12 +508,6 @@ pub(crate) fn rng_kid_list<'s>(
     out
 }
 
-use super::selection_text::slice_utf16 as slice_utf16_raw;
-
-pub(crate) fn slice_utf16(s: &str, start: usize, end: Option<usize>) -> String {
-    slice_utf16_raw(s, start as i32, end.map(|e| e as i32).unwrap_or(-1))
-}
-
 pub(crate) fn common_ancestor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     sc: Local<'_, v8::Object>,

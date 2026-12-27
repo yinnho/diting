@@ -44,7 +44,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_window_has_instance, cb_report_error_or_reorder,
 );
 
-pub(super) fn json_escape_str(s: &str) -> String {
+pub(crate) fn json_escape_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {

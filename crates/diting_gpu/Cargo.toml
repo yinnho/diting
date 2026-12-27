@@ -13,19 +13,22 @@ diting_css = { path = "../diting_css" }
 diting_layout = { path = "../diting_layout" }
 # Safe cross-platform GPU API: Metal (macOS), Vulkan (Linux / Pixel 5 Turnip /
 # Windows), GLES 3.1 (RK3566 Mali-G52 Panfrost / headless EGL), DX12 (Windows).
-# Disable default wasm/webgpu features so native builds stay lean.
-wgpu = { version = "31", default-features = false, features = [
-    "std",
-    "wgsl",
-    "metal",
-    "vulkan",
-    "gles",
-    "dx12",
-] }
+# Disable default wasm/webgpu features and OS-gate backend features so native
+# builds only compile the target OS's backends.
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
 rustc-hash = "2"
 tracing = "0.1"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["metal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["vulkan", "gles"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["dx12", "vulkan"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

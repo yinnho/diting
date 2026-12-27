@@ -8,6 +8,7 @@ use v8::{Local, PropertyDescriptor};
 
 pub(crate) use super::service_worker_boot::dispatch_wself_event;
 use super::service_worker_boot::{boot_service_worker, dispose_sw_context};
+use crate::webidl::core::convert::new_dom_exception;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_map, idx_obj, idx_set, idx_str_lossy,
     istr, prop_fn, prop_obj, prop_str, set_prop_str, webidl_cb,
@@ -15,7 +16,7 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
-use crate::webidl::perf::navigator_subs::{dir_scope, make_sw_registration, new_dom_exception};
+use crate::webidl::perf::navigator_subs::{dir_scope, make_sw_registration};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_sw_promise_exec, cb_sw_wself_fn, cb_sw_clients_fn, cb_sw_wait_until, cb_sw_reg_method,
@@ -436,9 +437,8 @@ pub(crate) fn sw_get_registration_for_base<'s>(
         if url_origin(scope, global, &u) != doc_origin {
             let err = new_dom_exception(
                 scope,
-                global,
                 "Failed to get a ServiceWorkerRegistration: The origin of the provided documentURL does not match the current origin.",
-                Some("SecurityError"),
+                "SecurityError",
             );
             let resolver = v8::PromiseResolver::new(scope)?;
             let _ = resolver.reject(scope, err);

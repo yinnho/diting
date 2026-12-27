@@ -1,7 +1,7 @@
 //! Sub-object methods and async callbacks for `navigator_persona.rs`.
 
 use super::navigator_persona::mk_fn;
-use crate::webidl::core::convert::throw_type_error;
+use crate::webidl::core::convert::{new_dom_exception, throw_type_error};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, idx_fn, idx_str_lossy, priv_call, prop_bool, prop_fn, prop_i32,
@@ -14,28 +14,6 @@ use v8::Local;
 pub(crate) use crate::webidl::core::v8_util::promise_resolve;
 
 pub(crate) use crate::webidl::core::v8_util::promise_reject;
-
-pub(crate) fn new_dom_exception<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    msg: &str,
-    name: Option<&str>,
-) -> Local<'s, v8::Value> {
-    if let Some(ctor) = prop_fn(scope, global, "DOMException") {
-        let m = v8_str(scope, msg);
-        let inst = if let Some(n) = name {
-            let nv = v8_str(scope, n);
-            ctor.new_instance(scope, &[m.into(), nv.into()])
-        } else {
-            ctor.new_instance(scope, &[m.into()])
-        };
-        if let Some(o) = inst {
-            return o.into();
-        }
-    }
-    let m = v8_str(scope, msg);
-    v8::Exception::error(scope, m)
-}
 
 pub(crate) fn new_type_error<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -163,12 +141,11 @@ webidl_cb!(pub(crate) fn cb_sub_method(scope, args, mut rv) {
             rv_opt(&mut rv, promise_resolve(scope, global, a.into()));
         }
         9 => {
-            let err =
-                new_dom_exception(scope, global, "Permission denied.", Some("NotAllowedError"));
+            let err = new_dom_exception(scope, "Permission denied.", "NotAllowedError");
             rv_opt(&mut rv, promise_reject(scope, global, err));
         }
         10 => {
-            let err = new_dom_exception(scope, global, "NotAllowedError", None);
+            let err = new_dom_exception(scope, "NotAllowedError", "Error");
             rv_opt(&mut rv, promise_reject(scope, global, err));
         }
         11 => {
@@ -391,11 +368,10 @@ pub(crate) fn sw_register_with_base<'s>(
     if su_origin != base_origin {
         let err = new_dom_exception(
             scope,
-            global,
             &format!(
                 "Failed to register a ServiceWorker: The origin of the provided scriptURL ('{su_origin}') does not match the current origin ('{base_origin}')."
             ),
-            Some("SecurityError"),
+            "SecurityError",
         );
         return promise_reject(scope, global, err);
     }
@@ -475,11 +451,10 @@ webidl_cb!(pub(crate) fn cb_sw_reg_then(scope, global, args, mut rv) -> Option<(
         crate::webidl::worker::service_worker::clear_inflight_register(scope, global, &scope_str);
         let err = new_dom_exception(
             scope,
-            global,
             &format!(
                 "Failed to register a ServiceWorker for scope ('{scope_str}') with script ('{su_href}'): The script has an unsupported MIME type ('{ct_base}')."
             ),
-            Some("SecurityError"),
+            "SecurityError",
         );
         scope.throw_exception(err);
         return None;
@@ -893,9 +868,8 @@ fn lock_manager_request<'s>(
     {
         let err = new_dom_exception(
             scope,
-            global,
             "Failed to execute 'request' on 'LockManager': invalid lock request options.",
-            Some("NotSupportedError"),
+            "NotSupportedError",
         );
         reject_with(scope, rv, err);
         return;
@@ -904,12 +878,7 @@ fn lock_manager_request<'s>(
         && prop_bool(scope, sig, "aborted")
     {
         let reason = get_prop(scope, sig, "reason").unwrap_or_else(|| {
-            new_dom_exception(
-                scope,
-                global,
-                "The lock request is aborted.",
-                Some("AbortError"),
-            )
+            new_dom_exception(scope, "The lock request is aborted.", "AbortError")
         });
         reject_with(scope, rv, reason);
         return;
@@ -1080,9 +1049,8 @@ webidl_cb!(pub(crate) fn cb_locks_then(scope, global, args, mut rv) -> Option<()
                             .unwrap_or_else(|| {
                                 new_dom_exception(
                                     scope,
-                                    global,
                                     "The lock request is aborted.",
-                                    Some("AbortError"),
+                                    "AbortError",
                                 )
                             });
                         let _ = rej_fn.call(scope, global.into(), &[reason]);

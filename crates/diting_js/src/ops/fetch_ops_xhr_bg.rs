@@ -53,7 +53,7 @@ pub(crate) fn acquire_sync_xhr_permit() -> Result<tokio::sync::OwnedSemaphorePer
 }
 
 pub(crate) type TimedXhrWalkResult = (
-    Result<FetchWalkOutcome, deno_error::JsErrorBox>,
+    Result<FetchWalkOutcome, diting_runtime::JsErrorBox>,
     FetchWalkDeps,
 );
 
@@ -109,7 +109,7 @@ pub(crate) fn spawn_bg_fetch_walk(
                 let budget = std::time::Duration::from_millis(ms.max(1));
                 match tokio::time::timeout(budget, fetch_url_walk(&mut deps)).await {
                     Ok(r) => r,
-                    Err(_) => Err(deno_error::JsErrorBox::generic(format!(
+                    Err(_) => Err(diting_runtime::JsErrorBox::generic(format!(
                         "XHR_TIMEOUT: request timed out after {ms}ms"
                     ))),
                 }
@@ -120,7 +120,7 @@ pub(crate) fn spawn_bg_fetch_walk(
         let res = match cancel_rx {
             Some(cr) => tokio::select! {
                 r = run_walk => r,
-                _ = cr => Err(deno_error::JsErrorBox::generic("fetch cancelled")),
+                _ = cr => Err(diting_runtime::JsErrorBox::generic("fetch cancelled")),
             },
             None => run_walk.await,
         };
@@ -160,10 +160,10 @@ pub(crate) async fn finish_timed_xhr_walk(
     intercept_row_id: Option<String>,
     rt_sec_fetch_dest: Option<&'static str>,
     is_image_dest: bool,
-) -> Result<FetchOpPayload, deno_error::JsErrorBox> {
-    let (rx, _cancel_guard) = spawned.map_err(deno_error::JsErrorBox::generic)?;
+) -> Result<FetchOpPayload, diting_runtime::JsErrorBox> {
+    let (rx, _cancel_guard) = spawned.map_err(diting_runtime::JsErrorBox::generic)?;
     let (walk_res, mut deps) = rx.await.map_err(|_| {
-        deno_error::JsErrorBox::generic("XHR_TIMEOUT: background transport cancelled")
+        diting_runtime::JsErrorBox::generic("XHR_TIMEOUT: background transport cancelled")
     })?;
     let mut outcome = match walk_res {
         Ok(o) => o,
@@ -241,7 +241,7 @@ pub(crate) fn run_sync_xhr_driver(
     timeout_ms: u64,
     worker_wid: Option<String>,
     intercept_row_id: Option<String>,
-) -> Result<FetchOpResponse, deno_error::JsErrorBox> {
+) -> Result<FetchOpResponse, diting_runtime::JsErrorBox> {
     let (tx, rx) = std::sync::mpsc::channel();
     let abandon_url = deps.url.clone();
     let abandon_method = deps.method.clone();
@@ -250,8 +250,8 @@ pub(crate) fn run_sync_xhr_driver(
     let watchdog_fired = state
         .try_borrow::<crate::runtime::StaleTerminationFlag>()
         .map(|flag| flag.0.clone());
-    let permit = acquire_sync_xhr_permit().map_err(deno_error::JsErrorBox::generic)?;
-    let rt = shared_xhr_bg_runtime().map_err(deno_error::JsErrorBox::generic)?;
+    let permit = acquire_sync_xhr_permit().map_err(diting_runtime::JsErrorBox::generic)?;
+    let rt = shared_xhr_bg_runtime().map_err(diting_runtime::JsErrorBox::generic)?;
 
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let walk_budget = std::time::Duration::from_millis(timeout_ms.saturating_add(1_000));
@@ -259,10 +259,10 @@ pub(crate) fn run_sync_xhr_driver(
         let _permit = permit;
         let result = tokio::select! {
             r = run_sync_walk_with_intercept(&mut deps) => r,
-            _ = cancel_rx => Err(deno_error::JsErrorBox::generic(
+            _ = cancel_rx => Err(diting_runtime::JsErrorBox::generic(
                 "sync XHR abandoned by the page thread",
             )),
-            _ = tokio::time::sleep(walk_budget) => Err(deno_error::JsErrorBox::generic(
+            _ = tokio::time::sleep(walk_budget) => Err(diting_runtime::JsErrorBox::generic(
                 "sync XHR walk timed out",
             )),
         };
@@ -298,7 +298,7 @@ pub(crate) fn run_sync_xhr_driver(
             if let Some(pre) = &intercept_row_id {
                 rekey_js_network_row(state, &recorded, pre);
             }
-            return Err(deno_error::JsErrorBox::generic(
+            return Err(diting_runtime::JsErrorBox::generic(
                 "Synchronous XMLHttpRequest aborted: script execution was terminated",
             ));
         }
@@ -323,7 +323,7 @@ pub(crate) fn run_sync_xhr_driver(
             if let Some(pre) = &intercept_row_id {
                 rekey_js_network_row(state, &recorded, pre);
             }
-            return Err(deno_error::JsErrorBox::generic(
+            return Err(diting_runtime::JsErrorBox::generic(
                 "Synchronous XMLHttpRequest timed out or its worker died",
             ));
         }
@@ -355,7 +355,7 @@ pub(crate) fn run_sync_xhr_driver(
                 if let Some(pre) = &intercept_row_id {
                     rekey_js_network_row(state, &recorded, pre);
                 }
-                return Err(deno_error::JsErrorBox::generic(
+                return Err(diting_runtime::JsErrorBox::generic(
                     "Synchronous XMLHttpRequest timed out or its worker died",
                 ));
             }

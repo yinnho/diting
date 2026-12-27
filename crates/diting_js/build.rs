@@ -117,8 +117,10 @@ fn incbin_items(sym: &str, path: &std::path::Path, len: usize, digest: u64) -> S
     let file = path.display().to_string().replace('\\', "/");
     let asm = if os == "macos" || os == "ios" {
         // Mach-O: C symbols carry a leading underscore.
+        // Non-pointer static blobs belong in pure read-only `__TEXT,__const`
+        // rather than `__DATA,__const` (which folds into `__DATA_CONST`).
         format!(
-            "/* {sym}:{digest:016x} */\n.section __DATA,__const\n.p2align 4\n.private_extern _{sym}\n.globl _{sym}\n_{sym}:\n.incbin \"{file}\"\n"
+            "/* {sym}:{digest:016x} */\n.section __TEXT,__const\n.p2align 4\n.private_extern _{sym}\n.globl _{sym}\n_{sym}:\n.incbin \"{file}\"\n"
         )
     } else if family == "windows" {
         format!(

@@ -462,7 +462,10 @@ struct ExpandedSk {
     pk: Vec<u8>,
 }
 
-fn expand_sk_from_seed(p: MldsaParams, seed: &[u8]) -> Result<ExpandedSk, deno_error::JsErrorBox> {
+fn expand_sk_from_seed(
+    p: MldsaParams,
+    seed: &[u8],
+) -> Result<ExpandedSk, diting_runtime::JsErrorBox> {
     if seed.len() != 32 {
         return Err(crypto_err("ML-DSA seed must be 32 bytes"));
     }
@@ -524,7 +527,11 @@ fn expand_sk_from_seed(p: MldsaParams, seed: &[u8]) -> Result<ExpandedSk, deno_e
     })
 }
 
-fn compute_mu(tr: &[u8; 64], msg: &[u8], ctx: &[u8]) -> Result<[u8; 64], deno_error::JsErrorBox> {
+fn compute_mu(
+    tr: &[u8; 64],
+    msg: &[u8],
+    ctx: &[u8],
+) -> Result<[u8; 64], diting_runtime::JsErrorBox> {
     if ctx.len() > 255 {
         return Err(crypto_err("ML-DSA context must be at most 255 bytes"));
     }
@@ -540,7 +547,7 @@ fn compute_mu(tr: &[u8; 64], msg: &[u8], ctx: &[u8]) -> Result<[u8; 64], deno_er
     Ok(mu)
 }
 
-pub(crate) fn mldsa_generate(name: &str) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+pub(crate) fn mldsa_generate(name: &str) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let p = MldsaParams::from_name(name).ok_or_else(|| crypto_err("unsupported ML-DSA variant"))?;
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(crypto_err)?;
@@ -551,7 +558,7 @@ pub(crate) fn mldsa_generate(name: &str) -> Result<Vec<u8>, deno_error::JsErrorB
     Ok(out)
 }
 
-pub(crate) fn mldsa_public(name: &str, seed: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+pub(crate) fn mldsa_public(name: &str, seed: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let p = MldsaParams::from_name(name).ok_or_else(|| crypto_err("unsupported ML-DSA variant"))?;
     let sk = expand_sk_from_seed(p, seed)?;
     Ok(sk.pk)
@@ -562,7 +569,7 @@ pub(crate) fn mldsa_sign(
     seed: &[u8],
     msg: &[u8],
     ctx: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let p = MldsaParams::from_name(name).ok_or_else(|| crypto_err("unsupported ML-DSA variant"))?;
     let sk = expand_sk_from_seed(p, seed)?;
     let _ = sk.rho;
@@ -667,7 +674,7 @@ pub(crate) fn mldsa_verify(
     sig: &[u8],
     msg: &[u8],
     ctx: &[u8],
-) -> Result<bool, deno_error::JsErrorBox> {
+) -> Result<bool, diting_runtime::JsErrorBox> {
     let p = MldsaParams::from_name(name).ok_or_else(|| crypto_err("unsupported ML-DSA variant"))?;
     if ctx.len() > 255 {
         return Err(crypto_err("ML-DSA context must be at most 255 bytes"));
@@ -735,7 +742,7 @@ pub(crate) fn mldsa_verify(
 #[buffer]
 pub(crate) fn op_subtle_mldsa_generate(
     #[string] name: &str,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     mldsa_generate(name)
 }
 
@@ -744,7 +751,7 @@ pub(crate) fn op_subtle_mldsa_generate(
 pub(crate) fn op_subtle_mldsa_public(
     #[string] name: &str,
     #[buffer] seed: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     mldsa_public(name, seed)
 }
 
@@ -755,7 +762,7 @@ pub(crate) fn op_subtle_mldsa_sign(
     #[buffer] seed: &[u8],
     #[buffer] msg: &[u8],
     #[buffer] ctx: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     mldsa_sign(name, seed, msg, ctx)
 }
 
@@ -766,7 +773,7 @@ pub(crate) fn op_subtle_mldsa_verify(
     #[buffer] sig: &[u8],
     #[buffer] msg: &[u8],
     #[buffer] ctx: &[u8],
-) -> Result<bool, deno_error::JsErrorBox> {
+) -> Result<bool, diting_runtime::JsErrorBox> {
     mldsa_verify(name, pk, sig, msg, ctx)
 }
 

@@ -30,7 +30,7 @@ pub(crate) fn rsa_flat(parts: [&[u8]; 10]) -> Vec<u8> {
     out
 }
 
-fn rsa_key_flat(sk: &rsa::RsaPrivateKey) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn rsa_key_flat(sk: &rsa::RsaPrivateKey) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
     use rsa::traits::{PrivateKeyParts, PublicKeyParts};
     let pkcs8 = sk.to_pkcs8_der().map_err(crypto_err)?.as_bytes().to_vec();
@@ -73,7 +73,7 @@ fn rsa_key_flat(sk: &rsa::RsaPrivateKey) -> Result<Vec<u8>, deno_error::JsErrorB
     ]))
 }
 
-fn public_flat(pk: &rsa::RsaPublicKey) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn public_flat(pk: &rsa::RsaPublicKey) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     use rsa::pkcs8::EncodePublicKey;
     use rsa::traits::PublicKeyParts;
     let spki = pk
@@ -122,7 +122,7 @@ const MAX_RSA_INT_SIG_BYTES: usize = RSA_MAX_BITS / 8;
 /// Construct a `BoxedUint` from big-endian bytes only after verifying both
 /// the raw slice and the zero-trimmed integer fit within `RSA_MAX_BITS`,
 /// preventing multi-MB BigUint allocations from page-controlled JWK/DER inputs.
-fn bounded_uint(raw: &[u8]) -> Result<rsa::BoxedUint, deno_error::JsErrorBox> {
+fn bounded_uint(raw: &[u8]) -> Result<rsa::BoxedUint, diting_runtime::JsErrorBox> {
     if raw.len() > MAX_RSA_INT_RAW_BYTES {
         return Err(crypto_err(RSA_KEY_INVALID));
     }
@@ -137,7 +137,7 @@ fn bounded_uint(raw: &[u8]) -> Result<rsa::BoxedUint, deno_error::JsErrorBox> {
 fn rsa_public(
     n: rsa::BoxedUint,
     e: rsa::BoxedUint,
-) -> Result<rsa::RsaPublicKey, deno_error::JsErrorBox> {
+) -> Result<rsa::RsaPublicKey, diting_runtime::JsErrorBox> {
     let n_bits = n.bits_vartime() as usize;
     if n_bits < RSA_MIN_BITS {
         return Err(crypto_err(RSA_TOO_SMALL));
@@ -155,7 +155,7 @@ fn private_from_components(
     d: rsa::BoxedUint,
     p: rsa::BoxedUint,
     q: rsa::BoxedUint,
-) -> Result<rsa::RsaPrivateKey, deno_error::JsErrorBox> {
+) -> Result<rsa::RsaPrivateKey, diting_runtime::JsErrorBox> {
     let n_bits = n.bits_vartime() as usize;
     if n_bits < RSA_MIN_BITS {
         return Err(crypto_err(RSA_TOO_SMALL));
@@ -216,7 +216,7 @@ pub(crate) fn rsa_generate_flat(bits: u32, e: u32) -> Result<Vec<u8>, String> {
 pub(crate) fn op_subtle_rsa_import_public(
     #[buffer] n: &[u8],
     #[buffer] e: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let pk = rsa_public(
         bounded_uint(n).map_err(|_| crypto_err(""))?,
         bounded_uint(e).map_err(|_| crypto_err(""))?,
@@ -236,11 +236,11 @@ pub(crate) fn op_subtle_rsa_import_public(
 #[buffer]
 pub(crate) fn op_subtle_rsa_import_spki(
     #[buffer] spki: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     rsa_import_spki(spki)
 }
 
-fn rsa_import_spki(spki: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn rsa_import_spki(spki: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     // Decoded by hand (rsa's own SPKI decode ends in RsaPublicKey::new, i.e.
     // the 1024-bit floor); same steps: rsaEncryption OID, then the PKCS#1
     // RSAPublicKey inside the bit string.
@@ -249,7 +249,7 @@ fn rsa_import_spki(spki: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     // OID, parameters other than exactly NULL (absent too), unused bits,
     // non-canonical integers, an invalid n/e — with one empty DataError.
     use rsa::pkcs8::der::Decode as _;
-    fn invalid<E>(_: E) -> deno_error::JsErrorBox {
+    fn invalid<E>(_: E) -> diting_runtime::JsErrorBox {
         crypto_err(RSA_KEY_INVALID)
     }
     if spki.len() > MAX_RSA_DER_BYTES {
@@ -291,7 +291,7 @@ pub(crate) fn op_subtle_rsa_import_private(
     #[buffer] d: &[u8],
     #[buffer] p: &[u8],
     #[buffer] q: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let sk = private_from_components(
         bounded_uint(n)?,
         bounded_uint(e)?,
@@ -307,11 +307,11 @@ pub(crate) fn op_subtle_rsa_import_private(
 #[buffer]
 pub(crate) fn op_subtle_rsa_import_pkcs8(
     #[buffer] pkcs8: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     rsa_import_pkcs8(pkcs8)
 }
 
-fn rsa_import_pkcs8(pkcs8: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn rsa_import_pkcs8(pkcs8: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     // Decoded by hand: rsa's own PKCS#8 decode keeps only (n, e, d, p, q) and
     // recomputes the CRT members, so a key whose stored dp/dq/qi are wrong
     // (or merely unreduced, dp + (p-1)) imported fine here and Chrome refuses
@@ -319,7 +319,7 @@ fn rsa_import_pkcs8(pkcs8: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     // the stored CRT members to be byte-identical to the rebuilt ones.
     use rsa::pkcs8::der::Decode as _;
     use rsa::traits::PrivateKeyParts;
-    fn invalid<E>(_: E) -> deno_error::JsErrorBox {
+    fn invalid<E>(_: E) -> diting_runtime::JsErrorBox {
         crypto_err(RSA_KEY_INVALID)
     }
     if pkcs8.len() > MAX_RSA_DER_BYTES {
@@ -383,7 +383,7 @@ pub(crate) fn rsa_oaep(
     p: &[u8],
     q: &[u8],
     data: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let pk = rsa_public(bounded_uint(n)?, bounded_uint(e)?)?;
     // rc takes the label as raw bytes — arbitrary WebCrypto labels now pass
     // through exactly (the 0.9 lossy-utf8 bend is gone).
@@ -425,7 +425,7 @@ pub(crate) fn rsa_oaep(
 // `sha1` — AssociatedOid lives there), while the prehash is computed
 // with the same crates: identical output bytes, and the scheme only
 // reads D's constants.
-fn rsassa_prehash(hash: &str, data: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn rsassa_prehash(hash: &str, data: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     use sha2::Digest as _;
     Ok(match hash {
         "SHA-1" => sha1::Sha1::digest(data).to_vec(),
@@ -449,7 +449,7 @@ pub(crate) fn rsa_pkcs1v15_sign(
     p: &[u8],
     q: &[u8],
     data: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let prehash = rsassa_prehash(hash, data)?;
     let sk = private_from_components(
         bounded_uint(n)?,
@@ -483,7 +483,7 @@ pub(crate) fn op_subtle_rsa_pkcs1v15_verify(
     #[buffer] e: &[u8],
     #[buffer] signature: &[u8],
     #[buffer] data: &[u8],
-) -> Result<bool, deno_error::JsErrorBox> {
+) -> Result<bool, diting_runtime::JsErrorBox> {
     let prehash = rsassa_prehash(hash, data)?;
     let pk = rsa_public(bounded_uint(n)?, bounded_uint(e)?)?;
     macro_rules! run {
@@ -516,7 +516,7 @@ pub(crate) fn rsa_pss_sign(
     q: &[u8],
     data: &[u8],
     salt_len: u32,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let prehash = rsassa_prehash(hash, data)?;
     let salt = salt_len as usize;
     if salt > MAX_RSA_INT_SIG_BYTES {
@@ -559,7 +559,7 @@ pub(crate) fn op_subtle_rsa_pss_verify(
     #[buffer] signature: &[u8],
     #[buffer] data: &[u8],
     salt_len: u32,
-) -> Result<bool, deno_error::JsErrorBox> {
+) -> Result<bool, diting_runtime::JsErrorBox> {
     rsa_pss_verify(hash, n, e, signature, data, salt_len)
 }
 
@@ -570,7 +570,7 @@ fn rsa_pss_verify(
     signature: &[u8],
     data: &[u8],
     salt_len: u32,
-) -> Result<bool, deno_error::JsErrorBox> {
+) -> Result<bool, diting_runtime::JsErrorBox> {
     let prehash = rsassa_prehash(hash, data)?;
     let salt = salt_len as usize;
     if salt > MAX_RSA_INT_SIG_BYTES {

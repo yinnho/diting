@@ -28,7 +28,7 @@ fn zeroed_box<T>() -> Box<T> {
     unsafe { Box::new_zeroed().assume_init() }
 }
 
-fn cbb_marshal_fixed<F>(out_len: usize, marshal: F) -> Result<Vec<u8>, deno_error::JsErrorBox>
+fn cbb_marshal_fixed<F>(out_len: usize, marshal: F) -> Result<Vec<u8>, diting_runtime::JsErrorBox>
 where
     F: FnOnce(*mut btls_sys::CBB) -> std::ffi::c_int,
 {
@@ -48,7 +48,7 @@ where
     Ok(buf)
 }
 
-fn bad() -> deno_error::JsErrorBox {
+fn bad() -> diting_runtime::JsErrorBox {
     crypto_err("ML-KEM operation failed")
 }
 
@@ -149,7 +149,7 @@ macro_rules! kem_decap {
     }};
 }
 
-pub(crate) fn mlkem_generate(name: &str) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+pub(crate) fn mlkem_generate(name: &str) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     ensure_init();
     Ok(match name {
         "ML-KEM-768" => kem_generate!(
@@ -166,7 +166,7 @@ pub(crate) fn mlkem_generate(name: &str) -> Result<Vec<u8>, deno_error::JsErrorB
     })
 }
 
-pub(crate) fn mlkem_public(name: &str, seed: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+pub(crate) fn mlkem_public(name: &str, seed: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     ensure_init();
     Ok(match name {
         "ML-KEM-768" => kem_public!(
@@ -195,7 +195,7 @@ pub(crate) fn mlkem_public(name: &str, seed: &[u8]) -> Result<Vec<u8>, deno_erro
 pub(crate) fn mlkem_encap(
     name: &str,
     public_key: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     ensure_init();
     Ok(match name {
         "ML-KEM-768" => kem_encap!(
@@ -222,7 +222,7 @@ pub(crate) fn mlkem_decap(
     name: &str,
     seed: &[u8],
     ciphertext: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     ensure_init();
     Ok(match name {
         "ML-KEM-768" => kem_decap!(

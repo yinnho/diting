@@ -20,7 +20,7 @@ pub(crate) fn ecdsa_flat(parts: [&[u8]; 4]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn ecdsa_digest(hash: &str, data: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+pub(crate) fn ecdsa_digest(hash: &str, data: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     use sha1::Digest as _;
     Ok(match hash {
         "SHA-1" => sha1::Sha1::digest(data).to_vec(),
@@ -75,7 +75,7 @@ macro_rules! ecdsa_key_flat {
 #[buffer]
 pub(crate) fn op_subtle_ecdsa_generate(
     #[string] curve: &str,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     ecdsa_curves!(curve, {
         use ec::ecdsa::SigningKey;
         use ec::elliptic_curve::Generate;
@@ -96,7 +96,7 @@ pub(crate) const EC_CURVE_MISMATCH: &str = "EC curve mismatch";
 pub(crate) const EC_SCALAR_INVALID: &str = "EC scalar invalid";
 pub(crate) const EC_PAIR_MISMATCH: &str = "EC pair mismatch";
 
-fn ec_invalid<E>(_: E) -> deno_error::JsErrorBox {
+fn ec_invalid<E>(_: E) -> diting_runtime::JsErrorBox {
     crypto_err(EC_INVALID)
 }
 
@@ -113,7 +113,7 @@ fn curve_of_oid(oid: &sec1::der::asn1::ObjectIdentifier) -> Option<&'static str>
 
 /// The uncompressed SEC1 form of `point` (compressed or uncompressed) on
 /// `curve`, or EC_INVALID — identity, off-curve, x >= p, wrong length.
-fn ec_point(curve: &str, point: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn ec_point(curve: &str, point: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     ecdsa_curves!(curve, {
         use ec::elliptic_curve::sec1::ToSec1Point;
         let pk = ec::PublicKey::from_sec1_bytes(point).map_err(ec_invalid)?;
@@ -123,7 +123,7 @@ fn ec_point(curve: &str, point: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox
 
 /// A key of another curve than the one requested: Chrome names the curve
 /// clash only for a key that is valid on the curve it says it is on.
-fn ec_other_curve(check: impl FnOnce() -> bool) -> deno_error::JsErrorBox {
+fn ec_other_curve(check: impl FnOnce() -> bool) -> diting_runtime::JsErrorBox {
     if check() {
         crypto_err(EC_CURVE_MISMATCH)
     } else {
@@ -144,7 +144,7 @@ pub(crate) fn op_subtle_ecdsa_import_private(
     is_scalar: bool,
     #[buffer] material: &[u8],
     #[buffer] expect_sec1: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if material.len() > MAX_EC_KEY_BYTES || expect_sec1.len() > MAX_EC_KEY_BYTES {
         return Err(crypto_err(EC_INVALID));
     }
@@ -189,7 +189,7 @@ pub(crate) fn op_subtle_ecdsa_import_private(
         .copied()
         .collect();
     let embedded = k.public_key;
-    let build = |want: &str| -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    let build = |want: &str| -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
         ecdsa_curves!(want, {
             use ec::ecdsa::SigningKey;
             use ec::elliptic_curve::pkcs8::{EncodePrivateKey, EncodePublicKey};
@@ -222,7 +222,7 @@ pub(crate) fn op_subtle_ecdsa_import_private(
 pub(crate) fn op_subtle_ecdsa_import_public(
     #[string] curve: &str,
     #[buffer] material: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if material.len() > MAX_EC_KEY_BYTES {
         return Err(crypto_err(EC_INVALID));
     }
@@ -283,7 +283,7 @@ pub(crate) fn op_subtle_ecdsa_sign(
     #[string] hash: &str,
     #[buffer] pkcs8: &[u8],
     #[buffer] data: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let prehash = ecdsa_digest(hash, data)?;
     ecdsa_curves!(curve, {
         use ::ecdsa::signature::hazmat::PrehashSigner;
@@ -305,7 +305,7 @@ pub(crate) fn op_subtle_ecdsa_verify(
     #[buffer] sec1: &[u8],
     #[buffer] signature: &[u8],
     #[buffer] data: &[u8],
-) -> Result<bool, deno_error::JsErrorBox> {
+) -> Result<bool, diting_runtime::JsErrorBox> {
     let prehash = ecdsa_digest(hash, data)?;
     ecdsa_curves!(curve, {
         use ::ecdsa::signature::hazmat::PrehashVerifier;
@@ -332,7 +332,7 @@ pub(crate) fn op_subtle_ecdh_derive_bits(
     #[string] curve: &str,
     #[buffer] scalar: &[u8],
     #[buffer] peer_sec1: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     ecdsa_curves!(curve, {
         use ec::elliptic_curve::{NonZeroScalar, ecdh};
         let d = NonZeroScalar::from(&ec::SecretKey::from_slice(scalar).map_err(crypto_err)?);

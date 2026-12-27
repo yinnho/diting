@@ -1271,7 +1271,7 @@ pub(super) async fn fetch_classic_script_wave(
     async_grace: tokio::time::Duration,
     arrivals_counter: Arc<super::NavProgress>,
 ) -> (Vec<ClassicFetchEntry>, bool) {
-    use futures::StreamExt as _;
+    use futures_util::StreamExt as _;
     let total = tasks.len();
     if total == 0 {
         return (Vec::new(), false);
@@ -1397,7 +1397,7 @@ pub(super) async fn fetch_classic_script_wave(
     // decompression ringbuffers and spike Tokio blocking threads, while 12
     // saturates HTTP/2 multiplexing with 4× lower peak RAM.
     const CLASSIC_SCRIPT_FETCH_CONCURRENCY: usize = 12;
-    let fetch_stream = futures::stream::iter(fetch_futures)
+    let fetch_stream = futures_util::stream::iter(fetch_futures)
         .buffer_unordered(CLASSIC_SCRIPT_FETCH_CONCURRENCY)
         .inspect(move |(_, result)| {
             if result.is_some() {

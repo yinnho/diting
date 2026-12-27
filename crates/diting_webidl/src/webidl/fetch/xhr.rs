@@ -14,6 +14,7 @@ use super::xhr_resp::{
     cb_xhr_body_then, cb_xhr_hdr_foreach, cb_xhr_resp_catch, cb_xhr_resp_then, cb_xhr_stream_step,
     cb_xhr_timeout_timer, schedule_xhr_timeout_timer,
 };
+use crate::webidl::core::convert::throw_dom_exception;
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::value_families::{build_sub_iface, seal_iface};
 use crate::webidl::finalize::finalize_window::make_native_fn;
@@ -90,25 +91,6 @@ pub(crate) fn xhr_bag<'s>(
     xhr: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     priv_get_obj(scope, xhr, PRIV_XHR_BAG)
-}
-
-pub(crate) fn throw_dom_exception(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    msg: &str,
-    name: &str,
-) {
-    if let Some(ctor) = prop_fn(scope, global, "DOMException") {
-        let mv = v8_str(scope, msg);
-        let nv = v8_str(scope, name);
-        if let Some(err) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
-            scope.throw_exception(err.into());
-            return;
-        }
-    }
-    let s = v8_str(scope, msg);
-    let e = v8::Exception::error(scope, s);
-    scope.throw_exception(e);
 }
 
 pub(crate) fn perf_now(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
@@ -340,7 +322,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             if rs == 3 || rs == 4 {
                 throw_dom_exception(
                     scope,
-                    global,
                     "Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MimeType cannot be overridden when the state is LOADING or DONE.",
                     "InvalidStateError",
                 );
@@ -374,7 +355,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             if rs != 1 || sent {
                 throw_dom_exception(
                     scope,
-                    global,
                     "Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.",
                     "InvalidStateError",
                 );
@@ -391,7 +371,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             let Some(url_v) = get_prop(scope, bag, "url").filter(|v| v.is_string()) else {
                 throw_dom_exception(
                     scope,
-                    global,
                     "Failed to execute 'send' on 'XMLHttpRequest': The object may not be sent yet.",
                     "InvalidStateError",
                 );
@@ -493,7 +472,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
                     fire_xhr_event(scope, global, this, "loadend");
                     throw_dom_exception(
                         scope,
-                        global,
                         "Failed to execute 'send' on 'XMLHttpRequest': Refused to connect because it violates Content Security Policy.",
                         "NetworkError",
                     );
@@ -687,7 +665,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             if rs >= 3 {
                 throw_dom_exception(
                     scope,
-                    global,
                     "Failed to set the 'responseType' property on 'XMLHttpRequest': The object's state must not be LOADING or DONE.",
                     "InvalidStateError",
                 );
@@ -702,7 +679,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             {
                 throw_dom_exception(
                     scope,
-                    global,
                     "Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be changed for synchronous requests made from a document.",
                     "InvalidAccessError",
                 );
@@ -733,7 +709,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             {
                 throw_dom_exception(
                     scope,
-                    global,
                     "Failed to set the 'timeout' property on 'XMLHttpRequest': Timeouts cannot be set for synchronous requests made from a document.",
                     "InvalidAccessError",
                 );
@@ -777,7 +752,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             if !rtype.is_empty() && rtype != "text" {
                 throw_dom_exception(
                     scope,
-                    global,
                     "Failed to read the 'responseText' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'text'.",
                     "InvalidStateError",
                 );
@@ -793,7 +767,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             if !rtype.is_empty() && rtype != "document" {
                 throw_dom_exception(
                     scope,
-                    global,
                     "Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document'.",
                     "InvalidStateError",
                 );

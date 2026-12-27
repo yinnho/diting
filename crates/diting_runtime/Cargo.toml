@@ -17,11 +17,6 @@ publish = false
 # variants would clobber each other on every alternation.
 [dependencies]
 v8 = { version = "=158.1.0", default-features = false, features = ["simdutf"] }
-# deno_error: op error classification (JsErrorBox/JsErrorClass); the
-# crypto/fetch op bodies spell it in ~60 signatures. serde_v8 (and serde for
-# its return face) was absorbed into op_glue on the v8 152 bump — it pinned
-# v8 ^150 through deno_v8 and would have put two engines in the graph.
-deno_error = "0.7"
 # The module machinery's specifier type — deno_core aliases it the same way
 # (`pub type ModuleSpecifier = Url`); after the retirement url remains ours.
 url = "2"

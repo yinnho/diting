@@ -6,8 +6,8 @@
 use super::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::xhr::{
     clear_timeout_timer, fire_xhr_event, fire_xhr_progress_event, lift_slot, set_ready_state,
-    throw_dom_exception,
 };
+use crate::webidl::core::convert::throw_dom_exception;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, as_str, idx_i32, idx_obj, priv_get_set, priv_set, prop_bool, prop_f64, prop_fn,
     prop_i32, prop_obj, prop_str_lossy, prop_u32, set_prop_bool, set_prop_i32, set_prop_str,
@@ -613,7 +613,6 @@ pub(crate) fn xhr_validate_open_url(
     if !ok {
         throw_dom_exception(
             scope,
-            global,
             &format!("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL '{url_s}'."),
             "SyntaxError",
         );
@@ -1007,7 +1006,7 @@ pub(crate) fn xhr_check_doc_fully_active(
             return false;
         }
     }
-    throw_dom_exception(scope, global, &msg, "InvalidStateError");
+    throw_dom_exception(scope, &msg, "InvalidStateError");
     false
 }
 
@@ -1107,7 +1106,6 @@ pub(crate) fn xhr_open_impl(
     if !super::headers_api::is_http_token(&m_raw) {
         throw_dom_exception(
             scope,
-            global,
             &format!(
                 "Failed to execute 'open' on 'XMLHttpRequest': '{m_raw}' is not a valid HTTP method."
             ),
@@ -1119,7 +1117,6 @@ pub(crate) fn xhr_open_impl(
     if matches!(up.as_str(), "CONNECT" | "TRACE" | "TRACK") {
         throw_dom_exception(
             scope,
-            global,
             &format!(
                 "Failed to execute 'open' on 'XMLHttpRequest': '{m_raw}' HTTP method is insecure."
             ),
@@ -1180,7 +1177,6 @@ pub(crate) fn xhr_open_impl(
         if !rtype.is_empty() {
             throw_dom_exception(
                 scope,
-                global,
                 "Failed to execute 'open' on 'XMLHttpRequest': Synchronous requests from a document must not set a response type.",
                 "InvalidAccessError",
             );
@@ -1193,7 +1189,6 @@ pub(crate) fn xhr_open_impl(
         if timeout != 0.0 {
             throw_dom_exception(
                 scope,
-                global,
                 "Failed to execute 'open' on 'XMLHttpRequest': Synchronous requests must not set a timeout.",
                 "InvalidAccessError",
             );
@@ -1356,7 +1351,7 @@ fn extract_xhr_basic_auth(
 
 pub(crate) fn xhr_set_request_header_impl(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
     bag: Local<'_, v8::Object>,
     args: &FunctionCallbackArguments<'_>,
@@ -1376,7 +1371,6 @@ pub(crate) fn xhr_set_request_header_impl(
     if rs != 1 || sent {
         throw_dom_exception(
             scope,
-            global,
             "Failed to execute 'setRequestHeader' on 'XMLHttpRequest': The object's state must be OPENED.",
             "InvalidStateError",
         );
@@ -1403,7 +1397,6 @@ pub(crate) fn xhr_set_request_header_impl(
     {
         throw_dom_exception(
             scope,
-            global,
             "Failed to execute 'setRequestHeader' on 'XMLHttpRequest': Invalid header name or value.",
             "SyntaxError",
         );

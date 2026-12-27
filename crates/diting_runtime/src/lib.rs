@@ -53,6 +53,7 @@
 //!   poll 自动重投，无需特殊处理。
 
 pub mod driver;
+pub mod error;
 pub mod foreground;
 pub mod hooks;
 pub mod inspector;
@@ -66,6 +67,7 @@ pub use v8;
 pub mod vm;
 
 pub use driver::{AfterTicks, OpDriver};
+pub use error::{JsErrorBox, JsErrorClass};
 pub use hooks::{
     RuntimeHooks, is_known_public_suffix, register_public_suffix_checker,
     register_registrable_domain_resolver, register_runtime_hooks, registrable_domain,

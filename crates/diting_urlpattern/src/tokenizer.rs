@@ -284,13 +284,16 @@ pub fn tokenize(input: &str, policy: TokenizePolicy) -> Result<Vec<Token>, Error
     Ok(tokenizer.token_list)
 }
 
+use icu_properties::props::{IdContinue, IdStart};
+use icu_properties::CodePointSetData;
+
 // Ref: https://wicg.github.io/urlpattern/#is-a-valid-name-code-point
 #[inline]
 pub(crate) fn is_valid_name_codepoint(code_point: char, first: bool) -> bool {
     if first {
-        unic_ucd_ident::is_id_start(code_point) || matches!(code_point, '$' | '_')
+        CodePointSetData::new::<IdStart>().contains(code_point) || matches!(code_point, '$' | '_')
     } else {
-        unic_ucd_ident::is_id_continue(code_point)
+        CodePointSetData::new::<IdContinue>().contains(code_point)
             || matches!(code_point, '$' | '\u{200C}' | '\u{200D}')
     }
 }

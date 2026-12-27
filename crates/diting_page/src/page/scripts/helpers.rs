@@ -480,14 +480,14 @@ impl Page {
         nav_deadline: tokio::time::Instant,
         post_parse_deadline: tokio::time::Instant,
     ) {
-        use futures::stream::StreamExt as _;
+        use futures_util::stream::StreamExt as _;
         if async_mods.is_empty() {
             return;
         }
         let transport = self.subresource_transport();
         let doc_url = self.url.clone();
         let referrer = self.url.as_ref().map(|u| u.to_string());
-        let mut futs = futures::stream::FuturesUnordered::new();
+        let mut futs = futures_util::stream::FuturesUnordered::new();
 
         for (idx, ms) in async_mods.iter().enumerate() {
             let transport = transport.clone();

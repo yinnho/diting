@@ -235,7 +235,7 @@ pub(crate) fn argon2_derive(
     parallelism: u32,
     version: u32,
     out_len: usize,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if variant > 2
         || passes == 0
         || parallelism == 0
@@ -398,7 +398,7 @@ pub(crate) fn op_subtle_argon2(
     parallelism: u32,
     version: u32,
     out_bytes: u32,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let variant = match alg {
         "Argon2d" => 0,
         "Argon2i" => 1,

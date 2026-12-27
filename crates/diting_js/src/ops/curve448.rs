@@ -740,7 +740,7 @@ fn ed448_verify_raw(public: &[u8], signature: &[u8], data: &[u8], context: &[u8]
 #[buffer]
 pub(crate) fn op_subtle_ed448_public(
     #[buffer] seed: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let seed: [u8; 57] = seed
         .try_into()
         .map_err(|_| crypto_err("Ed448 seed must be 57 bytes"))?;
@@ -750,7 +750,7 @@ pub(crate) fn op_subtle_ed448_public(
 #[diting_op]
 pub(crate) fn op_subtle_ed448_check(
     #[buffer] public: &[u8],
-) -> Result<bool, deno_error::JsErrorBox> {
+) -> Result<bool, diting_runtime::JsErrorBox> {
     Ok(Point::decode(public).is_some())
 }
 
@@ -760,7 +760,7 @@ pub(crate) fn op_subtle_ed448_sign(
     #[buffer] seed: &[u8],
     #[buffer] data: &[u8],
     #[buffer] context: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let seed: [u8; 57] = seed
         .try_into()
         .map_err(|_| crypto_err("Ed448 seed must be 57 bytes"))?;
@@ -776,7 +776,7 @@ pub(crate) fn op_subtle_ed448_verify(
     #[buffer] signature: &[u8],
     #[buffer] data: &[u8],
     #[buffer] context: &[u8],
-) -> Result<bool, deno_error::JsErrorBox> {
+) -> Result<bool, diting_runtime::JsErrorBox> {
     Ok(ed448_verify_raw(public, signature, data, context))
 }
 
@@ -784,7 +784,7 @@ pub(crate) fn op_subtle_ed448_verify(
 #[buffer]
 pub(crate) fn op_subtle_x448_public(
     #[buffer] secret: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let sk: [u8; 56] = secret
         .try_into()
         .map_err(|_| crypto_err("X448 secret must be 56 bytes"))?;
@@ -798,7 +798,7 @@ pub(crate) fn op_subtle_x448_public(
 pub(crate) fn op_subtle_x448_derive(
     #[buffer] secret: &[u8],
     #[buffer] peer_public: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let sk: [u8; 56] = secret
         .try_into()
         .map_err(|_| crypto_err("X448 secret must be 56 bytes"))?;

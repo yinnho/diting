@@ -234,7 +234,7 @@ pub fn throw_encode_error<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>, err: &Encode
 /// error types set none).
 pub fn to_v8_error<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
-    error: &dyn deno_error::JsErrorClass,
+    error: &dyn crate::JsErrorClass,
 ) -> v8::Local<'s, v8::Value> {
     let class = error.get_class();
     let message = v8::String::new(scope, &error.get_message()).unwrap_or_else(|| {

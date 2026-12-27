@@ -170,7 +170,7 @@ pub(super) fn op_hit_test_point(
     x: f64,
     y: f64,
     plural: bool,
-) -> Result<NullableNodeIdList, deno_error::JsErrorBox> {
+) -> Result<NullableNodeIdList, diting_runtime::JsErrorBox> {
     #[cfg(feature = "screenshot")]
     {
         let gs = state.borrow::<SharedState>().clone();

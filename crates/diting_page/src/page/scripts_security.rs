@@ -458,7 +458,7 @@ pub(super) async fn fetch_module_sources_wave(
     HashMap<String, Result<PrefetchedModule, String>>,
     HashMap<String, diting_js::module_loader::PreloadedModuleHandle>,
 ) {
-    use futures::StreamExt as _;
+    use futures_util::StreamExt as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -600,7 +600,8 @@ pub(super) async fn fetch_module_sources_wave(
     let mut cut = false;
     let mut async_only_since: Option<tokio::time::Instant> = None;
     {
-        let mut stream = std::pin::pin!(futures::stream::iter(fetch_futures).buffer_unordered(48));
+        let mut stream =
+            std::pin::pin!(futures_util::stream::iter(fetch_futures).buffer_unordered(48));
         loop {
             let now = tokio::time::Instant::now();
             let any_blocking_pending = (0..total).any(|k| blocking[k] && !settled[k]);

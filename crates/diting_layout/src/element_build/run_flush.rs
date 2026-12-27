@@ -1,0 +1,354 @@
+//! Inline run partitioning types (`RunSeg`, `RunOwner`) and `flush_run_into`
+//! (split out of `element_build.rs`).
+
+use std::collections::HashMap;
+
+use diting_css::{
+    ComputedStyle, Display as CssDisplay, TextAlign, TextDecorations, TextOverflow, WhiteSpace,
+};
+use diting_dom::tree::{DomTree, NodeId};
+use diting_taffy::prelude::JustifyContent;
+
+use crate::float_flow;
+use crate::flow_tree::FlowTree as TaffyTree;
+use crate::text::{self, FontBook};
+use crate::text_ctx::ResolvedTextCtx;
+use crate::text_run::{
+    TextLeaf, build_word_leaves, pin_leaf_widths, run_wrapper_style_dir, ws_rank,
+};
+use crate::text_src::{self, collapse_run_whitespace, trim_run_edge_whitespace};
+
+// Partition children into block-level elements (direct taffy children)
+// and inline runs (text + inline elements). A PURE-text run (only text
+// nodes) becomes ONE measured leaf — the same shape blitz gives its
+// parley text nodes, whose observable behavior (edge-whitespace collapse,
+// greedy wrap, ceiled width) we reproduce in measure_text_leaf. Mixed
+// runs fall back to the batch-2b wrapping flex row of word leaves.
+pub(crate) enum RunSeg {
+    Text(
+        String,
+        f32,
+        bool,
+        [u8; 4],
+        f32,
+        TextDecorations,
+        f32,
+        bool,
+        f32,
+        WhiteSpace,
+        bool,
+        Option<text::HanSlot>,
+    ),
+    Nodes(Vec<diting_taffy::tree::NodeId>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RunOwner<'a> {
+    Element {
+        id: NodeId,
+        style: &'a ComputedStyle,
+        elem_ctx: ResolvedTextCtx,
+        atomic_container: bool,
+        float_host: bool,
+        wrap_v2: bool,
+    },
+    AnonymousColumn {
+        font_size: f32,
+        lh_elem: f32,
+        container_ws: WhiteSpace,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flush_run_into(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    owner: RunOwner<'_>,
+    run_frame: u32,
+    run: &mut Vec<RunSeg>,
+    direct: &mut Vec<diting_taffy::tree::NodeId>,
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    clip: Option<NodeId>,
+) {
+    if run.is_empty() {
+        return;
+    }
+    let mut segs = std::mem::take(run);
+    let pending = text_src::drain_pending(run_frame);
+    let mut pending_it = pending.iter().copied();
+    let is_inline_owner = matches!(
+        owner,
+        RunOwner::Element { style, .. } if style.display == Some(CssDisplay::Inline)
+    );
+    let all_text = segs.iter().all(|s| matches!(s, RunSeg::Text(..)));
+    let inline_edge_ws = is_inline_owner
+        && all_text
+        && !segs.iter().any(|s| matches!(s, RunSeg::Text(.., w, _, _) if w.preserves_spaces() || w.preserves_newlines() || w.no_soft_wrap()))
+        && segs.iter().any(|s| matches!(s, RunSeg::Text(t, ..) if !t.trim().is_empty()))
+        && (segs.first().is_some_and(|s| matches!(s, RunSeg::Text(t, ..) if t.starts_with(char::is_whitespace)))
+            || segs.last().is_some_and(|s| matches!(s, RunSeg::Text(t, ..) if t.ends_with(char::is_whitespace))));
+    if all_text && !inline_edge_ws {
+        let (
+            seg_lens,
+            text,
+            fs,
+            bold,
+            color,
+            lh,
+            deco,
+            vs,
+            mono,
+            wsp,
+            sc,
+            han,
+            run_ws,
+            preserves_ws,
+        ) = if segs.len() == 1 {
+            let RunSeg::Text(t, fs, bold, color, lh, deco, vs, mono, wsp, w, sc, han) =
+                segs.pop().unwrap()
+            else {
+                unreachable!()
+            };
+            let len = t.chars().count() as u32;
+            let pres = w.preserves_spaces() || w.preserves_newlines();
+            (
+                vec![len],
+                t,
+                fs,
+                bold,
+                color,
+                lh,
+                deco,
+                vs,
+                mono,
+                wsp,
+                sc,
+                han,
+                w,
+                pres,
+            )
+        } else {
+            let seg_lens: Vec<u32> = segs
+                .iter()
+                .filter_map(|s| match s {
+                    RunSeg::Text(t, ..) => Some(t.chars().count() as u32),
+                    _ => None,
+                })
+                .collect();
+            let text = segs
+                .iter()
+                .map(|s| match s {
+                    RunSeg::Text(t, ..) => t.as_str(),
+                    _ => "",
+                })
+                .collect::<String>();
+            let RunSeg::Text(_, fs, bold, color, lh, deco, vs, mono, wsp, _, sc, han) = &segs[0]
+            else {
+                unreachable!()
+            };
+            let run_ws = segs.iter().fold(WhiteSpace::Normal, |acc, s| match s {
+                RunSeg::Text(.., w, _, _) if ws_rank(*w) > ws_rank(acc) => *w,
+                _ => acc,
+            });
+            let pres = segs.iter().any(|s| {
+                matches!(s, RunSeg::Text(.., w, _, _) if w.preserves_spaces() || w.preserves_newlines())
+            });
+            (
+                seg_lens, text, *fs, *bold, *color, *lh, *deco, *vs, *mono, *wsp, *sc, *han,
+                run_ws, pres,
+            )
+        };
+        let has_break_marker =
+            matches!(owner, RunOwner::Element { .. }) && text.contains('\u{2028}');
+        if text.trim().is_empty() && !has_break_marker && !preserves_ws {
+            return;
+        }
+        let (fs, bold, color, lh, deco, vs, mono, wsp, sc, han) =
+            (&fs, &bold, &color, &lh, &deco, &vs, &mono, &wsp, &sc, &han);
+        let (run_ellipsis, run_clamp, run_align, atomic) = match owner {
+            RunOwner::Element { id, style, .. } => {
+                // text-overflow / line-clamp act on the OWNING block (#271/#275);
+                // text-align is inherited and bakes band-relative alignment (#313).
+                let ellipsis = styles.get(&id).is_some_and(|s| {
+                    s.clips_descendants() && s.text_overflow == Some(TextOverflow::Ellipsis)
+                });
+                let clamp = styles.get(&id).and_then(|s| s.clamp_lines());
+                let align = styles
+                    .get(&id)
+                    .and_then(|s| s.physical_text_align())
+                    .unwrap_or(TextAlign::Left);
+                // An inline ELEMENT's run is the element's box (#313).
+                (
+                    ellipsis,
+                    clamp,
+                    align,
+                    style.display == Some(CssDisplay::Inline),
+                )
+            }
+            RunOwner::AnonymousColumn { .. } => (false, None, TextAlign::Left, false),
+        };
+        let tokens = std::cell::RefCell::new(None);
+        if crate::web_fonts::has_active_web_fonts() {
+            match owner {
+                RunOwner::Element { style, .. } => {
+                    let cs = clip.and_then(|c| styles.get(&c)).or(Some(style));
+                    crate::web_fonts::with_style_web_font(cs, || {
+                        let _ = crate::text_run::run_tokens(
+                            &text, *fs, *bold, fonts, *mono, *wsp, run_ws, &tokens, *sc, *han,
+                        );
+                    });
+                }
+                RunOwner::AnonymousColumn { .. } => {
+                    if let Some(target_node) = clip.or_else(|| pending.first().copied()) {
+                        crate::web_fonts::with_node_web_font(tree, target_node, styles, || {
+                            let _ = crate::text_run::run_tokens(
+                                &text, *fs, *bold, fonts, *mono, *wsp, run_ws, &tokens, *sc, *han,
+                            );
+                        });
+                    }
+                }
+            }
+        }
+        if let Ok(leaf) = taffy_tree.new_leaf_with_context(
+            float_flow::run_style(),
+            TextLeaf::Run {
+                text,
+                font_size: *fs,
+                bold: *bold,
+                color: *color,
+                line_height: *lh,
+                decorations: *deco,
+                baseline_shift: *vs,
+                mono: *mono,
+                word_spacing: *wsp,
+                ws: run_ws,
+                atomic,
+                align: run_align,
+                ellipsis: run_ellipsis,
+                line_clamp: run_clamp,
+                tokens,
+                small_caps: *sc,
+                han: *han,
+                clip_src: clip,
+            },
+        ) {
+            text_src::register(leaf, text_src::seg_ranges(&pending, &seg_lens));
+            direct.push(leaf);
+        }
+        return;
+    }
+    // A lone plain inline element around the whole run (#314, float
+    // hosts only): mount its Run leaf directly instead of wrapping it.
+    if let RunOwner::Element { float_host, .. } = owner {
+        let content_segs: Vec<&RunSeg> = segs
+            .iter()
+            .filter(|s| {
+                !matches!(s, RunSeg::Text(t, .., w, _, _) if t.trim().is_empty() && !w.preserves_spaces() && !w.preserves_newlines())
+            })
+            .collect();
+        if (float_host || float_flow::in_env())
+            && let [RunSeg::Nodes(children)] = &content_segs[..]
+            && children.len() == 1
+            && matches!(
+                taffy_tree.get_node_context(children[0]),
+                Some(TextLeaf::Run { ws, .. })
+                    if float_host || ws.no_soft_wrap() || ws.preserves_newlines()
+            )
+        {
+            direct.push(children[0]);
+            return;
+        }
+    }
+    // #158: the container's own white-space seeds the fold; segment values
+    // only pin further (the ranked "any nowrap pins the run" precedent).
+    let container_ws = match owner {
+        RunOwner::Element { id, .. } => styles
+            .get(&id)
+            .and_then(|s| s.white_space)
+            .unwrap_or(WhiteSpace::Normal),
+        RunOwner::AnonymousColumn { container_ws, .. } => container_ws,
+    };
+    let ws = segs.iter().fold(container_ws, |acc, s| match s {
+        RunSeg::Text(.., w, _, _) if ws_rank(*w) > ws_rank(acc) => *w,
+        _ => acc,
+    });
+    if ws.preserves_newlines()
+        && segs
+            .iter()
+            .any(|s| matches!(s, RunSeg::Text(t, ..) if t.contains('\n') || t.contains('\r')))
+    {
+        crate::pre_run::flush_pre_multiline_run(
+            segs,
+            pending_it,
+            ws,
+            fonts,
+            direct,
+            taffy_tree,
+            run_wrappers,
+        );
+        return;
+    }
+    let mut leaves: Vec<diting_taffy::tree::NodeId> = Vec::new();
+    for seg in segs {
+        match seg {
+            RunSeg::Text(text, fs, bold, color, lh, deco, vs, mono, wsp, _, sc, han) => {
+                let node_opt = pending_it.next();
+                text_src::set_cur(node_opt);
+                let mut emit_words = || {
+                    leaves.extend(build_word_leaves(
+                        &text, fs, bold, color, lh, deco, vs, mono, wsp, sc, han, fonts, taffy_tree,
+                    ));
+                };
+                match owner {
+                    RunOwner::Element { style, .. } => {
+                        let cs = node_opt.and_then(|n| styles.get(&n)).or(Some(style));
+                        crate::web_fonts::with_style_web_font(cs, emit_words);
+                    }
+                    RunOwner::AnonymousColumn { .. } => {
+                        if let Some(target_node) = node_opt {
+                            crate::web_fonts::with_node_web_font(
+                                tree,
+                                target_node,
+                                styles,
+                                emit_words,
+                            );
+                        } else {
+                            emit_words();
+                        }
+                    }
+                }
+                text_src::set_cur(None);
+            }
+            RunSeg::Nodes(nodes) => leaves.extend(nodes),
+        }
+    }
+    collapse_run_whitespace(taffy_tree, &mut leaves);
+    if !is_inline_owner {
+        trim_run_edge_whitespace(taffy_tree, &mut leaves);
+    }
+    if !leaves.is_empty() {
+        if ws.no_soft_wrap() {
+            pin_leaf_widths(taffy_tree, &leaves);
+        }
+        let is_vert_owner = matches!(
+            owner,
+            RunOwner::Element { style, .. }
+                if crate::style_map::is_vertical_writing_mode(style)
+        );
+        let mut wstyle = run_wrapper_style_dir(ws, is_vert_owner);
+        // #313: the host's center/right text-align rides the wrapper's justify.
+        if let RunOwner::Element { id, .. } = owner {
+            match styles.get(&id).and_then(|s| s.physical_text_align()) {
+                Some(TextAlign::Center) => wstyle.justify_content = JustifyContent::CENTER,
+                Some(TextAlign::Right) => wstyle.justify_content = JustifyContent::FLEX_END,
+                _ => {}
+            }
+        }
+        if let Ok(wrapper) = taffy_tree.new_with_children(wstyle, &leaves) {
+            run_wrappers.insert(wrapper);
+            direct.push(wrapper);
+        }
+    }
+}

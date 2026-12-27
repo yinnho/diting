@@ -44,6 +44,7 @@ pub use watchdog::{
 // Native V8 remote-object inspection, serialization, and eval/call helpers.
 mod remote_inspect;
 // Expression evaluation and the V8-value-to-JSON conversion.
+mod dom_sweep;
 mod eval;
 pub use eval::{RuntimeReadiness, SettleTimerProbe};
 

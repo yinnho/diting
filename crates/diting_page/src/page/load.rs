@@ -849,7 +849,7 @@ pub(super) fn expand_css_imports<'a>(
             .await;
             Some(wrap_imported_css(&expanded, modifiers))
         });
-        let expanded_imports = futures::future::join_all(import_futs).await;
+        let expanded_imports = futures_util::future::join_all(import_futs).await;
         let mut out = String::with_capacity(css.len());
         for (seg, expanded_opt) in segments.into_iter().zip(expanded_imports) {
             match seg {

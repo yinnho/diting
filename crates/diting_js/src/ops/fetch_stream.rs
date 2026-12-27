@@ -422,7 +422,7 @@ pub(crate) async fn handle_stream_op(
     state: &Rc<RefCell<OpState>>,
     stream_id_str: &str,
     method: &str,
-) -> Result<FetchStreamReply, deno_error::JsErrorBox> {
+) -> Result<FetchStreamReply, diting_runtime::JsErrorBox> {
     let done_reply = || FetchStreamReply {
         done: Some(true),
         ..FetchStreamReply::default()

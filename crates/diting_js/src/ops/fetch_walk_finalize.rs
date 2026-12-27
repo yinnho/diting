@@ -53,7 +53,7 @@ pub(super) struct TerminalWalkState {
 pub(super) async fn finalize_fetch_walk_response(
     deps: &mut FetchWalkDeps,
     st: TerminalWalkState,
-) -> Result<FetchWalkOutcome, deno_error::JsErrorBox> {
+) -> Result<FetchWalkOutcome, diting_runtime::JsErrorBox> {
     let TerminalWalkState {
         mut response,
         url,
@@ -428,7 +428,7 @@ pub(super) async fn finalize_fetch_walk_response(
         .and_then(|v| diting_net::parse_content_length_all_str(v))
         && len > body_limit
     {
-        return Err(deno_error::JsErrorBox::generic(format!(
+        return Err(diting_runtime::JsErrorBox::generic(format!(
             "fetch response body too large: content-length {} exceeds limit {} bytes",
             len, body_limit
         )));
@@ -436,7 +436,7 @@ pub(super) async fn finalize_fetch_walk_response(
     let raw_bytes: Vec<u8> = match buffered_body {
         Some(bytes) => {
             if bytes.len() > body_limit {
-                return Err(deno_error::JsErrorBox::generic(format!(
+                return Err(diting_runtime::JsErrorBox::generic(format!(
                     "fetch response body exceeded limit of {} bytes",
                     body_limit
                 )));
@@ -452,7 +452,7 @@ pub(super) async fn finalize_fetch_walk_response(
             };
             match read_live_response_body(live, body_limit).await {
                 Ok(bytes) => bytes,
-                Err(Ok(msg)) => return Err(deno_error::JsErrorBox::generic(msg)),
+                Err(Ok(msg)) => return Err(diting_runtime::JsErrorBox::generic(msg)),
                 Err(Err(e)) => {
                     deps.push_failure(
                         current_method.as_str(),
@@ -461,7 +461,7 @@ pub(super) async fn finalize_fetch_walk_response(
                         &current_url,
                         &redirect_hops,
                     );
-                    return Err(deno_error::JsErrorBox::generic(e.to_string()));
+                    return Err(diting_runtime::JsErrorBox::generic(e.to_string()));
                 }
             }
         }
@@ -485,7 +485,7 @@ pub(super) async fn finalize_fetch_walk_response(
                 &current_url,
                 &redirect_hops,
             );
-            return Err(deno_error::JsErrorBox::generic(reason));
+            return Err(diting_runtime::JsErrorBox::generic(reason));
         }
     };
     if !deps.cache_disabled

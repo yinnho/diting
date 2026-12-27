@@ -20,12 +20,12 @@ pub(crate) use super::service_worker_clients::{
     attach_iframe_sw_controller, find_active_sw_entry_for_url, is_sw_entry_active, sw_clients_get,
     sw_clients_match_all, sw_entry_for_element_or_incumbent,
 };
-use crate::webidl::core::convert::throw_type_error;
+use crate::webidl::core::convert::{new_dom_exception, throw_type_error};
 use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::dom::event_hooks::is_instance_of_ctor;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
-use crate::webidl::perf::navigator_subs::{new_dom_exception, promise_reject, promise_resolve};
+use crate::webidl::perf::navigator_subs::{promise_reject, promise_resolve};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_sw_body_ok, cb_sw_body_err, cb_sw_install_task, cb_sw_installed_ok, cb_sw_installed_err,
@@ -352,14 +352,13 @@ pub(crate) fn complete_sw_register_from_response<'s>(
     )
 }
 
-webidl_cb!(fn cb_sw_respond_with(scope, global, args) -> Option<()> {
+webidl_cb!(fn cb_sw_respond_with(scope, args) -> Option<()> {
     let rbox = as_arr(args.data())?;
     if idx_bool(scope, rbox, 0) {
         let err = new_dom_exception(
             scope,
-            global,
             "Failed to execute 'respondWith' on 'FetchEvent': The event has already been responded to.",
-            Some("InvalidStateError"),
+            "InvalidStateError",
         );
         scope.throw_exception(err);
         return None;
@@ -615,7 +614,7 @@ webidl_cb!(fn cb_sw_abort_bridge(scope, global, args) -> Option<()> {
                     .is_some_and(|c| c.is_function() && is_instance_of_ctor(tc, raw_reason, c))
                     || get_prop(tc, ro, "code").is_some_and(|v| v.is_number());
                 if is_dom_ex {
-                    new_dom_exception(tc, tc_global, &msg_s, Some(&name_s))
+                    new_dom_exception(tc, &msg_s, &name_s)
                 } else {
                     let mv = v8_str(tc, &msg_s);
                     let err_o = prop_fn(tc, tc_global, "Error")
@@ -1100,9 +1099,8 @@ webidl_cb!(fn cb_sw_mgr_method(scope, global, args, mut rv) -> Option<()> {
         2 => {
             let err = new_dom_exception(
                 scope,
-                global,
                 "Registration failed - permission denied",
-                Some("NotAllowedError"),
+                "NotAllowedError",
             );
             promise_reject(scope, global, err)
         }

@@ -55,7 +55,7 @@ pub(crate) use super::fetch_types::{FetchOpResponse, FetchWalkDeps};
 #[optimize(size)]
 pub(crate) async fn fetch_url_walk(
     deps: &mut FetchWalkDeps,
-) -> Result<FetchWalkOutcome, deno_error::JsErrorBox> {
+) -> Result<FetchWalkOutcome, diting_runtime::JsErrorBox> {
     let mut url = deps.url.clone();
     if deps.upgrade_insecure_requests
         && url.len() >= 7
@@ -268,7 +268,7 @@ pub(crate) async fn fetch_url_walk(
             Ok(c) => c,
             Err((msg, kind)) => {
                 deps.push_failure(&method, msg.clone(), kind, &url, &[]);
-                return Err(deno_error::JsErrorBox::generic(msg));
+                return Err(diting_runtime::JsErrorBox::generic(msg));
             }
         };
         cors_preflight(
@@ -500,7 +500,7 @@ pub(crate) async fn fetch_url_walk(
                         &current_url,
                         &redirect_hops,
                     );
-                    return Err(deno_error::JsErrorBox::generic(msg));
+                    return Err(diting_runtime::JsErrorBox::generic(msg));
                 }
             };
             let mut req = client
@@ -639,7 +639,7 @@ pub(crate) async fn fetch_url_walk(
                         &current_url,
                         &redirect_hops,
                     );
-                    return Err(deno_error::JsErrorBox::generic(e.to_string()));
+                    return Err(diting_runtime::JsErrorBox::generic(e.to_string()));
                 }
                 None => {
                     let live_interim_slot: Arc<std::sync::Mutex<Option<std::time::Instant>>> =
@@ -777,7 +777,7 @@ pub(crate) async fn fetch_url_walk(
                                 &current_url,
                                 &redirect_hops,
                             );
-                            return Err(deno_error::JsErrorBox::generic(e.to_string()));
+                            return Err(diting_runtime::JsErrorBox::generic(e.to_string()));
                         }
                     };
                     drop(_in_flight);
@@ -1248,7 +1248,7 @@ pub(crate) async fn fetch_url_walk(
                             &current_url,
                             &redirect_hops,
                         );
-                        return Err(deno_error::JsErrorBox::generic(msg));
+                        return Err(diting_runtime::JsErrorBox::generic(msg));
                     }
                 };
                 cors_preflight(

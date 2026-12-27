@@ -4,6 +4,7 @@
 //!
 //! Split partner of `ws_stream_d2.rs` to stay under the 1,500-line cap.
 
+use crate::webidl::core::bootstrap::json_escape_str;
 use crate::webidl::core::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_obj, priv_key, prop_bool, prop_fn, prop_obj, prop_str, prop_u32, webidl_cb,
@@ -51,27 +52,6 @@ pub(crate) fn mk_rt_fn<'s>(
 }
 
 pub(crate) use crate::webidl::core::b64::encode_std as encode_base64_std;
-
-fn json_escape_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
 
 /// Validates the optional `targetAddressSpace` enum (`"loopback" | "local" | "public"`).
 pub(crate) fn validate_ws_target_address_space(

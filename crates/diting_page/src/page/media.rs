@@ -252,7 +252,7 @@ impl Page {
                     }
                 }
             });
-            let outcomes = futures::future::join_all(futs).await;
+            let outcomes = futures_util::future::join_all(futs).await;
             let _ = tx.send(Some(outcomes));
         });
         self.deferred_parser_media = Some(DeferredParserMedia {

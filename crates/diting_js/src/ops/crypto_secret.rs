@@ -41,8 +41,8 @@ pub(crate) fn op_subtle_digest(#[string] algorithm: &str, #[buffer] data: &[u8])
 // appropriate DOMException (OperationError for a bad tag or padding, etc.).
 // ---------------------------------------------------------------------------
 
-pub(crate) fn crypto_err(msg: impl std::fmt::Display) -> deno_error::JsErrorBox {
-    deno_error::JsErrorBox::generic(msg.to_string())
+pub(crate) fn crypto_err(msg: impl std::fmt::Display) -> diting_runtime::JsErrorBox {
+    diting_runtime::JsErrorBox::generic(msg.to_string())
 }
 
 /// HMAC sign. `hash` is a normalized SubtleCrypto hash name; any key length is
@@ -54,7 +54,7 @@ pub(crate) fn op_subtle_hmac(
     #[string] hash: &str,
     #[buffer] key: &[u8],
     #[buffer] data: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     use hmac::{Hmac, KeyInit, Mac};
     macro_rules! run {
         ($d:ty) => {{
@@ -78,7 +78,7 @@ pub(crate) const AES_CTR_OVERFLOW: &str = "AES-CTR counter overflow";
 
 /// One AES block encryption for the key's size — the core GCM/CTR are built on.
 type AesBlockFn = Box<dyn Fn([u8; 16]) -> [u8; 16]>;
-fn aes_block(key: &[u8]) -> Result<AesBlockFn, deno_error::JsErrorBox> {
+fn aes_block(key: &[u8]) -> Result<AesBlockFn, diting_runtime::JsErrorBox> {
     use aes::cipher::{BlockCipherEncrypt, KeyInit};
     macro_rules! with {
         ($c:ty) => {{
@@ -113,7 +113,7 @@ pub(crate) fn op_subtle_aes_gcm(
     #[buffer] aad: &[u8],
     #[buffer] data: &[u8],
     tag_len: u32,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     use ghash::universal_hash::UniversalHash;
     let t = tag_len as usize;
     if iv.is_empty() || !(4..=16).contains(&t) {
@@ -192,7 +192,7 @@ pub(crate) fn op_subtle_aes_cbc(
     #[buffer] key: &[u8],
     #[buffer] iv: &[u8],
     #[buffer] data: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     use cbc::cipher::block_padding::Pkcs7;
     use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
     use cbc::{Decryptor, Encryptor};
@@ -234,7 +234,7 @@ pub(crate) fn op_subtle_aes_ctr(
     #[buffer] counter: &[u8],
     counter_length: u32,
     #[buffer] data: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let block: [u8; 16] = counter.try_into().map_err(|_| crypto_err(""))?;
     if !(1..=128).contains(&counter_length) {
         return Err(crypto_err(""));
@@ -272,7 +272,7 @@ pub(crate) fn op_subtle_aes_kw(
     encrypt: bool,
     #[buffer] key: &[u8],
     #[buffer] data: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 
     const IV: [u8; 8] = [0xA6; 8];
@@ -371,7 +371,7 @@ pub(crate) fn pbkdf2_derive(
     salt: &[u8],
     iterations: u32,
     length: u32,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     // Chrome 157 (probed): checked before the length, so length 0 with zero
     // iterations still fails this way.
     if iterations == 0 {
@@ -424,7 +424,7 @@ pub(crate) fn op_subtle_hkdf(
     #[buffer] salt: &[u8],
     #[buffer] info: &[u8],
     length: u32,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     use hkdf::Hkdf;
     // Cap before allocating (obscura #910 family): RFC 5869 bounds output at
     // 255*HashLen anyway, but the old shape allocated `length` bytes BEFORE
@@ -459,7 +459,7 @@ pub(crate) fn op_subtle_hkdf(
 /// random, and was a fingerprinting tell).
 #[diting_op]
 #[buffer]
-pub(crate) fn op_random_bytes(len: u32) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+pub(crate) fn op_random_bytes(len: u32) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     // Output-length cap (obscura #910 family): the HMAC generateKey path
     // forwards a page-chosen key length here unclamped, and `vec![0u8; len]`
     // with a multi-hundred-MB len is an instant OOM abort rather than a

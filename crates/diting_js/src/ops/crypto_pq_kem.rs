@@ -213,7 +213,11 @@ fn byte_encode(f: &Poly, d: usize) -> Vec<u8> {
     out
 }
 
-fn byte_decode(bytes: &[u8], d: usize, check_mod_q: bool) -> Result<Poly, deno_error::JsErrorBox> {
+fn byte_decode(
+    bytes: &[u8],
+    d: usize,
+    check_mod_q: bool,
+) -> Result<Poly, diting_runtime::JsErrorBox> {
     if bytes.len() != 32 * d {
         return Err(crypto_err("ML-KEM-512 invalid encoded polynomial length"));
     }
@@ -285,7 +289,7 @@ fn kpke512_encrypt(
     ek: &[u8],
     m: &[u8; 32],
     r: &[u8; 32],
-) -> Result<[u8; 768], deno_error::JsErrorBox> {
+) -> Result<[u8; 768], diting_runtime::JsErrorBox> {
     if ek.len() != 800 {
         return Err(crypto_err("ML-KEM-512 public key must be 800 bytes"));
     }
@@ -342,7 +346,7 @@ fn kpke512_encrypt(
     Ok(ct)
 }
 
-fn kpke512_decrypt(dk_pke: &[u8; 768], ct: &[u8]) -> Result<[u8; 32], deno_error::JsErrorBox> {
+fn kpke512_decrypt(dk_pke: &[u8; 768], ct: &[u8]) -> Result<[u8; 32], diting_runtime::JsErrorBox> {
     if ct.len() != 768 {
         return Err(crypto_err("ML-KEM-512 ciphertext must be 768 bytes"));
     }
@@ -369,7 +373,7 @@ fn kpke512_decrypt(dk_pke: &[u8; 768], ct: &[u8]) -> Result<[u8; 32], deno_error
     Ok(m.try_into().unwrap())
 }
 
-fn mlkem512_public(seed: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn mlkem512_public(seed: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if seed.len() != 64 {
         return Err(crypto_err("ML-KEM-512 seed must be 64 bytes"));
     }
@@ -378,7 +382,7 @@ fn mlkem512_public(seed: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     Ok(ek.to_vec())
 }
 
-fn mlkem512_generate() -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn mlkem512_generate() -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let mut seed = [0u8; 64];
     getrandom::fill(&mut seed).map_err(crypto_err)?;
     let ek = mlkem512_public(&seed)?;
@@ -388,7 +392,7 @@ fn mlkem512_generate() -> Result<Vec<u8>, deno_error::JsErrorBox> {
     Ok(out)
 }
 
-fn mlkem512_encap_det(ek: &[u8], m: &[u8; 32]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn mlkem512_encap_det(ek: &[u8], m: &[u8; 32]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if ek.len() != 800 {
         return Err(crypto_err("ML-KEM-512 public key must be 800 bytes"));
     }
@@ -410,13 +414,13 @@ fn mlkem512_encap_det(ek: &[u8], m: &[u8; 32]) -> Result<Vec<u8>, deno_error::Js
     Ok(out)
 }
 
-fn mlkem512_encap(ek: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn mlkem512_encap(ek: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let mut m = [0u8; 32];
     getrandom::fill(&mut m).map_err(crypto_err)?;
     mlkem512_encap_det(ek, &m)
 }
 
-fn mlkem512_decap(seed: &[u8], ct: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn mlkem512_decap(seed: &[u8], ct: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if seed.len() != 64 || ct.len() != 768 {
         return Err(crypto_err("ML-KEM-512 invalid seed or ciphertext length"));
     }
@@ -515,7 +519,7 @@ type HybridExpandedSeed = ([u8; 64], Vec<u8>, Vec<u8>);
 fn hybrid_expand_seed(
     kind: HybridKind,
     seed: &[u8],
-) -> Result<HybridExpandedSeed, deno_error::JsErrorBox> {
+) -> Result<HybridExpandedSeed, diting_runtime::JsErrorBox> {
     if seed.len() != 32 {
         return Err(crypto_err("Hybrid KEM seed must be 32 bytes"));
     }
@@ -573,7 +577,7 @@ fn hybrid_combine(
     sha3_256(&buf)
 }
 
-fn hybrid_public(kind: HybridKind, seed: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn hybrid_public(kind: HybridKind, seed: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let (seed_pq, _, ek_t) = hybrid_expand_seed(kind, seed)?;
     let ek_pq = mlkem_public(kind.pq_name(), &seed_pq)?;
     let mut out = Vec::with_capacity(ek_pq.len() + ek_t.len());
@@ -582,7 +586,7 @@ fn hybrid_public(kind: HybridKind, seed: &[u8]) -> Result<Vec<u8>, deno_error::J
     Ok(out)
 }
 
-fn hybrid_generate(kind: HybridKind) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn hybrid_generate(kind: HybridKind) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(crypto_err)?;
     let ek = hybrid_public(kind, &seed)?;
@@ -592,7 +596,7 @@ fn hybrid_generate(kind: HybridKind) -> Result<Vec<u8>, deno_error::JsErrorBox> 
     Ok(out)
 }
 
-fn hybrid_encap(kind: HybridKind, ek: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+fn hybrid_encap(kind: HybridKind, ek: &[u8]) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let pq_len = kind.pq_pub_len();
     let t_len = kind.t_pub_len();
     if ek.len() != pq_len + t_len {
@@ -672,7 +676,7 @@ fn hybrid_decap(
     kind: HybridKind,
     seed: &[u8],
     ct: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let pq_ct_len = kind.pq_ct_len();
     let t_len = kind.t_pub_len();
     if ct.len() != pq_ct_len + t_len {
@@ -727,7 +731,7 @@ fn hybrid_decap(
 #[buffer]
 pub(crate) fn op_subtle_kem_generate(
     #[string] name: &str,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if name == "ML-KEM-512" {
         return mlkem512_generate();
     }
@@ -742,7 +746,7 @@ pub(crate) fn op_subtle_kem_generate(
 pub(crate) fn op_subtle_kem_public(
     #[string] name: &str,
     #[buffer] seed: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if name == "ML-KEM-512" {
         return mlkem512_public(seed);
     }
@@ -757,7 +761,7 @@ pub(crate) fn op_subtle_kem_public(
 pub(crate) fn op_subtle_kem_encap(
     #[string] name: &str,
     #[buffer] public_key: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if name == "ML-KEM-512" {
         return mlkem512_encap(public_key);
     }
@@ -773,7 +777,7 @@ pub(crate) fn op_subtle_kem_decap(
     #[string] name: &str,
     #[buffer] seed: &[u8],
     #[buffer] ciphertext: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if name == "ML-KEM-512" {
         return mlkem512_decap(seed, ciphertext);
     }

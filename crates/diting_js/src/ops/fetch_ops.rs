@@ -539,7 +539,10 @@ pub(crate) fn op_fetch_url_body(
     // "policy\0init" — bundled to stay under async op arg limit.
     referrer: String,
 ) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<FetchOpPayload, deno_error::JsErrorBox>> + 'static>,
+    Box<
+        dyn std::future::Future<Output = Result<FetchOpPayload, diting_runtime::JsErrorBox>>
+            + 'static,
+    >,
 > {
     if method == "__DITING_STREAM_READ"
         || method == "__DITING_STREAM_ABORT"
@@ -1297,13 +1300,15 @@ pub(super) fn op_fetch_url_sync(
     #[string] origin: String,
     #[string] mode: String,
     #[string] credentials: String,
-) -> Result<FetchOpResponse, deno_error::JsErrorBox> {
+) -> Result<FetchOpResponse, diting_runtime::JsErrorBox> {
     // Same #229 entry stamp as the async driver — gather's short-circuit
     // rows and the walk's deps both read the dispatch time.
     let started_unix = now_unix();
     let (init, body_is_base64) = gather_fetch_parts(state, &url, &method, &headers, started_unix)
         .map_err(|resp| {
-        deno_error::JsErrorBox::generic(resp.error.unwrap_or_else(|| "request blocked".to_string()))
+        diting_runtime::JsErrorBox::generic(
+            resp.error.unwrap_or_else(|| "request blocked".to_string()),
+        )
     })?;
     let FetchRequestInit {
         cookie_jar,

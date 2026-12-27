@@ -536,7 +536,7 @@ impl Page {
                 Some((u, resp.body))
             }
         });
-        let got: Vec<(String, Vec<u8>)> = futures::future::join_all(futs)
+        let got: Vec<(String, Vec<u8>)> = futures_util::future::join_all(futs)
             .await
             .into_iter()
             .flatten()

@@ -78,9 +78,9 @@ impl diting_runtime::op_glue::ToV8Object for Tile {
 
 #[diting_op]
 #[object]
-fn __t_tile(#[buffer] b: &[u8]) -> Result<Tile, deno_error::JsErrorBox> {
+fn __t_tile(#[buffer] b: &[u8]) -> Result<Tile, diting_runtime::JsErrorBox> {
     if b.is_empty() {
-        return Err(deno_error::JsErrorBox::type_error("empty tile"));
+        return Err(diting_runtime::JsErrorBox::type_error("empty tile"));
     }
     Ok(Tile {
         w: b.len(),

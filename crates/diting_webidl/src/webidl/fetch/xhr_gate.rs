@@ -3,8 +3,8 @@
 use super::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::xhr::{
     fire_xhr_event, fire_xhr_progress_event, header_ci, lift_slot, perf_now, set_ready_state,
-    throw_dom_exception,
 };
+use crate::webidl::core::convert::throw_dom_exception;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_bool, prop_f64, prop_fn,
     prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32, set_prop_bool, set_prop_f64,
@@ -135,7 +135,6 @@ pub(crate) fn apply_local_xhr(
             set_prop_i32(scope, xs, "readyState", 4);
             throw_dom_exception(
                 scope,
-                global,
                 &format!("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{url}'."),
                 "NetworkError",
             );
@@ -181,7 +180,6 @@ pub(crate) fn apply_local_xhr(
                     set_prop_i32(scope, xs, "readyState", 4);
                     throw_dom_exception(
                         scope,
-                        global,
                         &format!(
                             "Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{url}'."
                         ),
@@ -320,7 +318,6 @@ pub(crate) fn send_sync_xhr(
     {
         throw_dom_exception(
             scope,
-            global,
             "Failed to execute 'send' on 'XMLHttpRequest': Synchronous requests should not set a timeout.",
             "InvalidAccessError",
         );
@@ -632,7 +629,6 @@ pub(crate) fn send_sync_xhr(
         if is_timeout {
             throw_dom_exception(
                 scope,
-                global,
                 &format!(
                     "Failed to execute 'send' on 'XMLHttpRequest': Timed out loading '{url}'."
                 ),
@@ -641,7 +637,6 @@ pub(crate) fn send_sync_xhr(
         } else {
             throw_dom_exception(
                 scope,
-                global,
                 &format!("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{url}'."),
                 "NetworkError",
             );
@@ -906,9 +901,8 @@ pub(crate) fn xhr_set_with_credentials(
     let rs = prop_i32(scope, xhr, "readyState").unwrap_or(0);
     let sent = prop_bool(scope, bag, "sent");
     if (rs != 0 && rs != 1) || sent {
-        super::xhr::throw_dom_exception(
+        throw_dom_exception(
             scope,
-            global,
             "Failed to set the 'withCredentials' property on 'XMLHttpRequest': The value may only be set if the object's state is UNSENT or OPENED.",
             "InvalidStateError",
         );

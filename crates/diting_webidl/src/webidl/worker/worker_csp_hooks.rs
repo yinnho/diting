@@ -909,13 +909,12 @@ webidl_cb!(fn cb_sw_swc_register(scope, global, args, mut rv) -> Option<()> {
         };
         let resolved = resolve_url_against(&url_str, &base).unwrap_or_else(|| url_str.clone());
         if !check_worker_csp_impl(scope, global, ctx, "worker", &resolved, None) {
-            let exc = crate::webidl::perf::navigator_subs::new_dom_exception(
+            let exc = crate::webidl::core::convert::new_dom_exception(
                 scope,
-                global,
                 &format!(
                     "Failed to register a ServiceWorker: Refused to load the script '{resolved}' because it violates Content Security Policy."
                 ),
-                Some("SecurityError"),
+                "SecurityError",
             );
             rv_opt(
                 &mut rv,

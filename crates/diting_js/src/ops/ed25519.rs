@@ -8,7 +8,7 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 
 use super::crypto_secret::crypto_err;
 
-fn seed_of(seed: &[u8]) -> Result<SigningKey, deno_error::JsErrorBox> {
+fn seed_of(seed: &[u8]) -> Result<SigningKey, diting_runtime::JsErrorBox> {
     let seed: [u8; 32] = seed
         .try_into()
         .map_err(|_| crypto_err("Ed25519 seed must be 32 bytes"))?;
@@ -20,7 +20,7 @@ fn seed_of(seed: &[u8]) -> Result<SigningKey, deno_error::JsErrorBox> {
 #[buffer]
 pub(crate) fn op_subtle_ed25519_public(
     #[buffer] seed: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     Ok(seed_of(seed)?.verifying_key().to_bytes().to_vec())
 }
 
@@ -28,7 +28,7 @@ pub(crate) fn op_subtle_ed25519_public(
 #[diting_op]
 pub(crate) fn op_subtle_ed25519_check(
     #[buffer] public: &[u8],
-) -> Result<bool, deno_error::JsErrorBox> {
+) -> Result<bool, diting_runtime::JsErrorBox> {
     Ok(<[u8; 32]>::try_from(public)
         .ok()
         .is_some_and(|b| VerifyingKey::from_bytes(&b).is_ok()))
@@ -40,7 +40,7 @@ pub(crate) fn op_subtle_ed25519_check(
 pub(crate) fn op_subtle_ed25519_sign(
     #[buffer] seed: &[u8],
     #[buffer] data: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     Ok(seed_of(seed)?.sign(data).to_bytes().to_vec())
 }
 
@@ -66,7 +66,7 @@ pub(crate) fn op_subtle_ed25519_verify(
     #[buffer] public: &[u8],
     #[buffer] signature: &[u8],
     #[buffer] data: &[u8],
-) -> Result<bool, deno_error::JsErrorBox> {
+) -> Result<bool, diting_runtime::JsErrorBox> {
     Ok(verify_ed25519(public, signature, data))
 }
 
@@ -75,7 +75,7 @@ pub(crate) fn op_subtle_ed25519_verify(
 #[buffer]
 pub(crate) fn op_subtle_x25519_public(
     #[buffer] secret: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let sk: [u8; 32] = secret
         .try_into()
         .map_err(|_| crypto_err("X25519 secret must be 32 bytes"))?;
@@ -89,7 +89,7 @@ pub(crate) fn op_subtle_x25519_public(
 pub(crate) fn op_subtle_x25519_derive(
     #[buffer] secret: &[u8],
     #[buffer] peer_public: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let sk: [u8; 32] = secret
         .try_into()
         .map_err(|_| crypto_err("X25519 secret must be 32 bytes"))?;

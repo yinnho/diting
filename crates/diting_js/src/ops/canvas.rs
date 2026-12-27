@@ -65,8 +65,8 @@ pub(crate) fn op_canvas_png(
     width: u32,
     height: u32,
     #[buffer] rgba: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
-    canvas_png_encode(width, height, rgba).map_err(deno_error::JsErrorBox::generic)
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
+    canvas_png_encode(width, height, rgba).map_err(diting_runtime::JsErrorBox::generic)
 }
 
 /// Encode a `width × height` RGBA8 buffer as a baseline 4:2:0 JPEG via the
@@ -95,8 +95,8 @@ pub(crate) fn op_canvas_jpeg(
     height: u32,
     #[buffer] rgba: &[u8],
     quality: f64,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
-    canvas_jpeg_encode(width, height, rgba, quality).map_err(deno_error::JsErrorBox::generic)
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
+    canvas_jpeg_encode(width, height, rgba, quality).map_err(diting_runtime::JsErrorBox::generic)
 }
 
 /// Snapshot one canvas's 2D buffer into the page's canvas bitmap table
@@ -487,7 +487,7 @@ pub(crate) fn op_canvas_text(
     bold: bool,
     mono: bool,
     #[buffer] color: &[u8],
-) -> Result<CanvasTextTile, deno_error::JsErrorBox> {
+) -> Result<CanvasTextTile, diting_runtime::JsErrorBox> {
     let rgba = [
         color.first().copied().unwrap_or(0),
         color.get(1).copied().unwrap_or(0),

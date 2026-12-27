@@ -455,7 +455,7 @@ pub(crate) async fn pause_initial_hop(
 /// on the sync-XHR worker thread.
 pub(crate) async fn run_sync_walk_with_intercept(
     deps: &mut super::fetch_walk::FetchWalkDeps,
-) -> Result<FetchWalkOutcome, deno_error::JsErrorBox> {
+) -> Result<FetchWalkOutcome, diting_runtime::JsErrorBox> {
     if let Some(tx) = deps.intercept_tx.clone() {
         let row_id = deps.intercept_row_id.clone().unwrap_or_default();
         let origin_s = deps.page_origin.clone();

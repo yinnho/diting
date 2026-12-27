@@ -4,7 +4,7 @@
 use super::range::{node_nid, rng_ancestor_nids, rng_cmp, rng_node_length, rng_root_nid, rng_same};
 use crate::webidl::core::v8_util::{
     as_arr, as_map, as_obj, as_set, idx_fn, idx_map, idx_obj, istr, priv_get_bool, prop_bool,
-    prop_i32, prop_obj, prop_str_lossy, prop_u32,
+    prop_i32, prop_obj, prop_str_lossy, prop_u32, slice_utf16,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
@@ -444,23 +444,6 @@ fn lca_nid(
     None
 }
 
-pub(crate) fn slice_utf16(s: &str, from: i32, to: i32) -> String {
-    if from < 0 {
-        return s.to_string();
-    }
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let s_idx = (from as usize).min(units.len());
-    let e_idx = if to < 0 {
-        units.len()
-    } else {
-        (to as usize).min(units.len())
-    };
-    if s_idx >= e_idx {
-        return String::new();
-    }
-    String::from_utf16_lossy(&units[s_idx..e_idx])
-}
-
 pub(crate) fn sel_plain_text(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -480,7 +463,15 @@ pub(crate) fn sel_plain_text(
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let piece = slice_utf16(&raw, seg.from, seg.to);
+            let piece = if seg.from < 0 {
+                raw
+            } else {
+                slice_utf16(
+                    &raw,
+                    seg.from as usize,
+                    (seg.to >= 0).then_some(seg.to as usize),
+                )
+            };
             let pre = node_preserves_ws(scope, global, seg.node);
             let txt = if pre { piece } else { collapse_html_ws(&piece) };
             if let Some(prev) = prev_text_node {

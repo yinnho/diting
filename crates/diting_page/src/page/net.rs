@@ -1220,7 +1220,7 @@ impl Page {
                 (u, outcome)
             }
         });
-        let results = futures::future::join_all(futs).await;
+        let results = futures_util::future::join_all(futs).await;
         for (u, outcome) in results {
             match outcome {
                 Ok((Ok(resp), minted)) => {

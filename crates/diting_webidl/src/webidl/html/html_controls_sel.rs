@@ -5,7 +5,7 @@ use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_fn, as_obj, idx_obj, priv_call, priv_get, priv_set, prop_bool, prop_i32, prop_obj, prop_str,
-    prop_str_lossy, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+    prop_str_lossy, prop_u32, set_prop_bool, set_prop_str, slice_utf16, webidl_cb,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
@@ -957,17 +957,6 @@ fn throw_sel_type_err(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object
         "Failed to execute '{method}' on 'HTMLInputElement': The input element's type ('{ty}') does not support selection."
     );
     throw_dom_exception(scope, &msg, "InvalidStateError");
-}
-
-fn slice_utf16(s: &str, start: usize, end: Option<usize>) -> String {
-    let u: Vec<u16> = s.encode_utf16().collect();
-    let a = start.min(u.len());
-    let b = end.map(|e| e.min(u.len())).unwrap_or(u.len());
-    if a >= b {
-        String::new()
-    } else {
-        String::from_utf16_lossy(&u[a..b])
-    }
 }
 
 fn is_text_entry(

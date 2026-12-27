@@ -36,7 +36,7 @@ pub type ModuleId = usize;
 pub type ModuleLoadId = i32;
 
 /// The error face loaders speak. deno_core 0.411 aliases this to
-/// deno_error's `JsErrorBox`; our embedder only ever constructs
+/// `JsErrorBox`; our embedder only ever constructs
 /// `ModuleLoaderError::generic(msg)` and our machinery only ever renders a
 /// message (string) or a Chrome-shaped TypeError — so the class machinery
 /// would be dead weight. Our own 30-line type; deliberate divergence, the

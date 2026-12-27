@@ -9,10 +9,10 @@
 //! - `Symbol.toStringTag` on `Navigator.prototype` (`'Navigator'`) and `globalThis` (`'Window'`)
 
 use super::navigator_subs::{
-    cb_locks_then, cb_sub_method, cb_sw_reg_catch, cb_sw_reg_then, fp_rand, new_dom_exception,
-    promise_reject, promise_resolve,
+    cb_locks_then, cb_sub_method, cb_sw_reg_catch, cb_sw_reg_then, fp_rand, promise_reject,
+    promise_resolve,
 };
-use crate::webidl::core::convert::throw_type_error;
+use crate::webidl::core::convert::{new_dom_exception, throw_type_error};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, idx_obj, idx_str, idx_str_lossy, pack_data, priv_get, priv_set, prop_fn,
@@ -439,8 +439,7 @@ webidl_cb!(fn cb_nav_method(scope, args, mut rv) {
             rv.set_bool(true);
         }
         3 | 11 => {
-            let err =
-                new_dom_exception(scope, global, "Permission denied.", Some("NotAllowedError"));
+            let err = new_dom_exception(scope, "Permission denied.", "NotAllowedError");
             rv_opt(&mut rv, promise_reject(scope, global, err));
         }
         4 => {
@@ -474,18 +473,12 @@ webidl_cb!(fn cb_nav_method(scope, args, mut rv) {
             rv_opt(&mut rv, promise_resolve(scope, global, bm.into()));
         }
         6 => {
-            let err = new_dom_exception(
-                scope,
-                global,
-                "Unsupported key system",
-                Some("NotSupportedError"),
-            );
+            let err = new_dom_exception(scope, "Unsupported key system", "NotSupportedError");
             rv_opt(&mut rv, promise_reject(scope, global, err));
         }
         7 => {
             if let Some(err_cb) = as_fn(args.get(1)) {
-                let err =
-                    new_dom_exception(scope, global, "Permission denied.", Some("NotAllowedError"));
+                let err = new_dom_exception(scope, "Permission denied.", "NotAllowedError");
                 let _ = err_cb.call(scope, global.into(), &[err]);
             }
         }

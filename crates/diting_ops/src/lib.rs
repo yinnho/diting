@@ -768,7 +768,7 @@ fn classify_return(
     None
 }
 
-/// The error type spelled `deno_error::JsErrorBox` or imported bare.
+/// The error type spelled `diting_runtime::JsErrorBox` or imported bare.
 fn js_error_box(ty: &Type) -> bool {
     let Type::Path(p) = ty else { return false };
     p.path

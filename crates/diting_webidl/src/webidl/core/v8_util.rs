@@ -1384,6 +1384,19 @@ webidl_cb!(pub(crate) fn cb_priv_handler_set(scope, args) {
     }
 });
 
+/// Slice `s` by UTF-16 code-unit offsets `[start, end)` (clamped to `s`'s
+/// UTF-16 length; `end = None` slices to the end).
+pub(crate) fn slice_utf16(s: &str, start: usize, end: Option<usize>) -> String {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let a = start.min(units.len());
+    let b = end.map_or(units.len(), |e| e.min(units.len()));
+    if a >= b {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&units[a..b])
+    }
+}
+
 /// Reset a `v8::TryCatch` scope only when it caught an ordinary JS exception,
 /// never swallowing V8 Watchdog / `terminate_execution` termination.
 macro_rules! tc_reset_safe {

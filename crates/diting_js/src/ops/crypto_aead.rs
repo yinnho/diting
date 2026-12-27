@@ -286,7 +286,7 @@ pub(crate) fn chacha20_poly1305(
     iv: &[u8],
     aad: &[u8],
     data: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     let key: &[u8; 32] = key.try_into().map_err(|_| crypto_err(""))?;
     let nonce: &[u8; 12] = iv.try_into().map_err(|_| crypto_err(""))?;
     if encrypt {
@@ -319,7 +319,7 @@ pub(crate) fn op_subtle_chacha20_poly1305(
     #[buffer] iv: &[u8],
     #[buffer] aad: &[u8],
     #[buffer] data: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     chacha20_poly1305(encrypt, key, iv, aad, data)
 }
 
@@ -350,7 +350,7 @@ enum AesCodec {
 }
 
 impl AesCodec {
-    fn new(key: &[u8]) -> Result<Self, deno_error::JsErrorBox> {
+    fn new(key: &[u8]) -> Result<Self, diting_runtime::JsErrorBox> {
         use aes::cipher::KeyInit;
         Ok(match key.len() {
             16 => Self::A128(Box::new(
@@ -432,7 +432,7 @@ pub(crate) fn aes_ocb(
     aad: &[u8],
     data: &[u8],
     tag_bits: u32,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     if iv.is_empty() || iv.len() > 15 || !matches!(tag_bits, 64 | 96 | 128) {
         return Err(crypto_err(""));
     }
@@ -553,7 +553,7 @@ pub(crate) fn op_subtle_aes_ocb(
     #[buffer] aad: &[u8],
     #[buffer] data: &[u8],
     tag_bits: u32,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
     aes_ocb(encrypt, key, iv, aad, data, tag_bits)
 }
 

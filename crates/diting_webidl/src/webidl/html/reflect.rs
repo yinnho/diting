@@ -7,10 +7,11 @@
 //! reverse-registration bridges.
 
 use super::reflect_elem_specs::{ELEM_REFLECT_SPECS, find_elem_spec};
+use crate::webidl::core::convert::fail as throw_decorated_type_error;
 use crate::webidl::core::v8_util::{as_obj, as_str, istr, webidl_cb};
 use crate::webidl::finalize::finalize_core::ObjHelpers;
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
-use v8::{Local, Name, PropertyAttribute};
+use v8::{Local, Name};
 
 #[derive(Clone, Copy)]
 pub enum ReflectKind {
@@ -181,18 +182,8 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_reflect_get, cb_reflect_set, cb_elem_reflect_get, cb_elem_reflect_set,
 );
 
-fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let m = v8::String::new(scope, msg).unwrap();
-    let e = v8::Exception::type_error(scope, m);
-    if let Some(obj) = as_obj(e) {
-        let key = istr(scope, b"message");
-        obj.define_own_property(scope, key.into(), m.into(), PropertyAttribute::NONE);
-    }
-    scope.throw_exception(e);
-}
-
 fn illegal(scope: &mut v8::PinScope<'_, '_>) {
-    throw_type_error(scope, "Illegal invocation");
+    throw_decorated_type_error(scope, "Illegal invocation", Some(""));
 }
 
 fn read_nid(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> Option<u32> {
@@ -491,9 +482,10 @@ fn reflect_eval_set(
     macro_rules! dom_string {
         () => {{
             if v.is_symbol() {
-                throw_type_error(
+                throw_decorated_type_error(
                     scope,
-                    &format!("{prefix}: Cannot convert a Symbol value to a string"),
+                    "Cannot convert a Symbol value to a string",
+                    Some(&prefix),
                 );
                 return;
             }
@@ -506,9 +498,10 @@ fn reflect_eval_set(
     macro_rules! number {
         () => {{
             if v.is_symbol() {
-                throw_type_error(
+                throw_decorated_type_error(
                     scope,
-                    &format!("{prefix}: Cannot convert a Symbol value to a number"),
+                    "Cannot convert a Symbol value to a number",
+                    Some(&prefix),
                 );
                 return;
             }
