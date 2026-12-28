@@ -66,6 +66,7 @@ jobs:
           sudo apt-get install -yq --no-install-suggests --no-install-recommends \
             clang-21 lld-21 libclang-21-dev
           echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
+          echo "CLANG_PATH=/usr/bin/clang-21" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         if: steps.v8-cache.outputs.cache-hit != 'true'
@@ -121,10 +122,26 @@ jobs:
         run: |
           NDK_SYSROOT="/tmp/rusty_v8/third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           CLANG_RES="$(clang-21 -print-resource-dir)"
-          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=${NDK_SYSROOT} -isystem${CLANG_RES}/include -isystem${NDK_SYSROOT}/usr/include/aarch64-linux-android -D__ANDROID_API__=29"
-          # Fast pre-flight header check with the exact libc++/sysroot args bindgen uses,
-          # so any header/sysroot issue fails in 2s instead of after 58m of Ninja.
-          clang++-21 -fsyntax-only -x c++ -std=c++20 -nostdinc++ \
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=${NDK_SYSROOT} -resource-dir=${CLANG_RES} -isystem${CLANG_RES}/include -isystem${NDK_SYSROOT}/usr/include -isystem${NDK_SYSROOT}/usr/include/aarch64-linux-android -D__ANDROID_API__=29"
+          # Run real `build_binding()` immediately after `run_gn_gen` and BEFORE
+          # `build("rusty_v8", None)` so any libclang/bindgen mismatch with
+          # `gn_out/project.json` fails in ~2 minutes instead of after ~60-90m
+          # of Ninja compilation. `src/binding.hpp` only includes static headers.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build.rs")
+          src = p.read_text()
+          old_main = "    build_v8(is_asan);\n    build_binding();"
+          new_main = "    build_v8(is_asan);"
+          old_ninja = '  build("rusty_v8", None);'
+          new_ninja = '  build_binding();\n  build("rusty_v8", None);'
+          assert old_main in src, "expected build_v8/build_binding sequence in build.rs"
+          assert old_ninja in src, "expected build(\"rusty_v8\", None) in build.rs"
+          p.write_text(src.replace(old_main, new_main, 1).replace(old_ninja, new_ninja, 1))
+          PY
+          # Fast pre-flight header check with `-nostdinc` so include order is
+          # tested explicitly without clang driver implicit sysroot injection.
+          clang++-21 -fsyntax-only -x c++ -std=c++20 -nostdinc -nostdinc++ \
             -Iv8/include -I. \
             -isystembuildtools/third_party/libc++ \
             -isystemthird_party/libc++/src/include \
@@ -135,7 +152,7 @@ jobs:
             --target=aarch64-linux-android \
             ${BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android} \
             src/binding.hpp
-          cargo build --lib --release --locked \
+          RUST_LOG=bindgen=debug cargo build --lib --release --locked \
             --no-default-features --features simdutf,use_custom_libcxx \
             --target aarch64-linux-android
           mkdir -p /tmp/rusty-v8-android-out
@@ -146,6 +163,25 @@ jobs:
           gzip -c "$LIB_PATH" > /tmp/rusty-v8-android-out/librusty_v8_release_aarch64-linux-android.a.gz
           cp "$BIND_PATH" /tmp/rusty-v8-android-out/src_binding_release_aarch64-linux-android.rs
           ls -lh /tmp/rusty-v8-android-out
+
+      - name: Preserve librusty_v8.a on partial failure
+        if: failure()
+        run: |
+          LIB_PATH=$(find /tmp/rusty_v8/target/aarch64-linux-android/release -maxdepth 4 -name 'librusty_v8.a' 2>/dev/null | head -n 1 || true)
+          if [ -n "$LIB_PATH" ] && [ -f "$LIB_PATH" ]; then
+            mkdir -p /tmp/rusty-v8-android-partial
+            gzip -c "$LIB_PATH" > /tmp/rusty-v8-android-partial/librusty_v8_release_aarch64-linux-android.a.gz
+            ls -lh /tmp/rusty-v8-android-partial
+          fi
+
+      - name: Upload partial librusty_v8.a if Ninja finished before failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rusty-v8-${{ env.RUSTY_V8_TAG }}-aarch64-linux-android-partial
+          path: /tmp/rusty-v8-android-partial/*
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: Verify cached rusty_v8 Android files
         run: |
@@ -263,7 +299,7 @@ jobs:
             echo "CXX_aarch64_linux_android=${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang++"
             echo "AR_aarch64_linux_android=${TOOLCHAIN}/bin/llvm-ar"
             echo "RANLIB_aarch64_linux_android=${TOOLCHAIN}/bin/llvm-ranlib"
-            echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--sysroot=${SYSROOT} -isystem${CLANG_RES}/include -isystem${SYSROOT}/usr/include/aarch64-linux-android -D__ANDROID_API__=${API_LEVEL}"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--sysroot=${SYSROOT} -resource-dir=${CLANG_RES} -isystem${CLANG_RES}/include -isystem${SYSROOT}/usr/include -isystem${SYSROOT}/usr/include/aarch64-linux-android -D__ANDROID_API__=${API_LEVEL}"
             echo "BORING_BSSL_RUST_CPPLIB=c++_static"
             echo "RUSTY_V8_ARCHIVE=/tmp/rusty-v8-dir"
             echo "HOST_CC=/usr/bin/clang-18"
