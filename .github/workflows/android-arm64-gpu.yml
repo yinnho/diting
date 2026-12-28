@@ -216,6 +216,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -yq --no-install-suggests --no-install-recommends \
             clang-18 lld-18 llvm-18 libclang-18-dev cmake ninja-build pkg-config unzip curl binutils
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld
+          sudo ln -sf /usr/bin/llvm-ar-18 /usr/bin/llvm-ar
+          sudo ln -sf /usr/bin/llvm-ranlib-18 /usr/bin/llvm-ranlib
+          sudo ln -sf /usr/bin/llvm-strip-18 /usr/bin/llvm-strip
           echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
 
       - name: Prepare dual-target RUSTY_V8_ARCHIVE directory (host linux-gnu + target android)
