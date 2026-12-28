@@ -91,8 +91,12 @@ jobs:
           # builtins (`libclang_rt.builtins-aarch64-android.a`) from the NDK so
           # Ninja can archive `obj/librusty_v8.a` cleanly.
           python3 ./tools/clang/scripts/update.py --output-dir /tmp/rusty_v8_clang
-          CLANG_LIB_LINUX=$(find /tmp/rusty_v8_clang/lib/clang -maxdepth 3 -type d -name linux | head -n 1)
+          CLANG_VER_DIR=$(find /tmp/rusty_v8_clang/lib/clang -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          test -n "${CLANG_VER_DIR}"
+          CLANG_LIB_LINUX="${CLANG_VER_DIR}/lib/linux"
+          mkdir -p "${CLANG_LIB_LINUX}"
           NDK_LIB_LINUX=$(find third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/lib/clang -maxdepth 3 -type d -name linux | head -n 1)
+          test -n "${NDK_LIB_LINUX}"
           cp -a "${NDK_LIB_LINUX}/"*aarch64-android* "${CLANG_LIB_LINUX}/"
           if [ -d "${NDK_LIB_LINUX}/aarch64" ]; then
             cp -a "${NDK_LIB_LINUX}/aarch64" "${CLANG_LIB_LINUX}/"
