@@ -87,12 +87,24 @@ jobs:
           rm -f /tmp/ndk.zip
           printf 'android_ndk_version = "%s"\n' "${{ env.ANDROID_NDK_VER }}" >> build/config/gclient_args.gni
           python3 build/linux/sysroot_scripts/install-sysroot.py --arch=amd64
+          # Pre-fetch Chromium's pinned clang and add Android aarch64 compiler-rt
+          # builtins (`libclang_rt.builtins-aarch64-android.a`) from the NDK so
+          # Ninja can archive `obj/librusty_v8.a` cleanly.
+          python3 ./tools/clang/scripts/update.py --output-dir /tmp/rusty_v8_clang
+          CLANG_LIB_LINUX=$(find /tmp/rusty_v8_clang/lib/clang -maxdepth 3 -type d -name linux | head -n 1)
+          NDK_LIB_LINUX=$(find third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/lib/clang -maxdepth 3 -type d -name linux | head -n 1)
+          cp -a "${NDK_LIB_LINUX}/"*aarch64-android* "${CLANG_LIB_LINUX}/"
+          if [ -d "${NDK_LIB_LINUX}/aarch64" ]; then
+            cp -a "${NDK_LIB_LINUX}/aarch64" "${CLANG_LIB_LINUX}/"
+          fi
+          ls -lh "${CLANG_LIB_LINUX}/libclang_rt.builtins-aarch64-android.a"
 
       - name: Build librusty_v8_release_aarch64-linux-android.a from source
         if: steps.v8-cache.outputs.cache-hit != 'true'
         working-directory: /tmp/rusty_v8
         env:
           V8_FROM_SOURCE: "1"
+          CLANG_BASE_PATH: /tmp/rusty_v8_clang
           EXTRA_GN_ARGS: 'android_static_analysis="off" use_clang_modules=false'
         run: |
           cargo build --lib --release --locked \
