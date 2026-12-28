@@ -1084,7 +1084,7 @@ async fn run_surface_worker(
     let (sink, format): (Box<dyn FrameSink>, &'static str) = match sink_kind {
         #[cfg(unix)]
         SinkKind::Shm => {
-            #[cfg(all(target_os = "linux", feature = "gpu"))]
+            #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "gpu"))]
             let dmabuf_attempt = if params.dmabuf {
                 match super::dmabuf_sink::DmaBufFrameSink::create(
                     cfg.width,
@@ -1111,7 +1111,7 @@ async fn run_surface_worker(
             } else {
                 None
             };
-            #[cfg(not(all(target_os = "linux", feature = "gpu")))]
+            #[cfg(not(all(any(target_os = "linux", target_os = "android"), feature = "gpu")))]
             let dmabuf_attempt: Option<Box<dyn FrameSink>> = {
                 if params.dmabuf {
                     tracing::debug!(

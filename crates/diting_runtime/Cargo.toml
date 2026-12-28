@@ -32,6 +32,11 @@ serde_json = "1"
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))'.dependencies]
 v8 = { version = "=158.1.0", default-features = false, features = ["simdutf", "v8_enable_pointer_compression"] }
 
+# Android links against Bionic (`/system/bin/linker64`) without shipping NDK
+# `libc++_shared.so`; compile/link V8 against its static bundled `use_custom_libcxx`.
+[target.'cfg(target_os = "android")'.dependencies]
+v8 = { version = "=158.1.0", default-features = false, features = ["simdutf", "use_custom_libcxx"] }
+
 [dev-dependencies]
 # Integration tests define #[diting_op] ops and install them into a bare Vm.
 # No deno_core here on purpose: the macro's remaining deno_core faces (state

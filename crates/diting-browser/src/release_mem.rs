@@ -363,8 +363,8 @@ pub fn current_rss_bytes() -> Option<u64> {
     }
 }
 
-/// Report the current process resident set size (RSS) in bytes on Linux.
-#[cfg(target_os = "linux")]
+/// Report the current process resident set size (RSS) in bytes on Linux/Android.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn current_rss_bytes() -> Option<u64> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
@@ -430,7 +430,12 @@ pub fn current_rss_bytes() -> Option<u64> {
 }
 
 /// Fallback on platforms without direct self-RSS introspection.
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+)))]
 pub fn current_rss_bytes() -> Option<u64> {
     None
 }
@@ -530,7 +535,12 @@ mod tests {
         release_to_os();
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "windows"
+    ))]
     #[test]
     fn current_rss_bytes_reports_nonzero_footprint() {
         let rss = current_rss_bytes().expect("kernel RSS must be readable");

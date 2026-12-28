@@ -116,9 +116,9 @@ pub fn recv_raw_fd_with_fds(
     msg.msg_control = ctrl.as_mut_ptr() as *mut libc::c_void;
     msg.msg_controllen = cmsg_space as _;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let flags = libc::MSG_CMSG_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let flags = 0;
 
     let n = loop {
@@ -154,7 +154,7 @@ pub fn recv_raw_fd_with_fds(
                             std::mem::size_of::<RawFd>(),
                         );
                         if raw >= 0 {
-                            #[cfg(not(target_os = "linux"))]
+                            #[cfg(not(any(target_os = "linux", target_os = "android")))]
                             {
                                 let _ = libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
                             }
@@ -169,7 +169,7 @@ pub fn recv_raw_fd_with_fds(
     Ok((n, received))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux_prime {
     use super::*;
     use std::fs::{File, OpenOptions};
@@ -180,17 +180,17 @@ mod linux_prime {
     const _IOC_READ: u32 = 2;
     const _IOC_WRITE: u32 = 1;
 
-    const fn iowr<T>(nr: u32) -> libc::c_ulong {
+    const fn iowr<T>(nr: u32) -> libc::Ioctl {
         (((_IOC_READ | _IOC_WRITE) << 30)
             | ((std::mem::size_of::<T>() as u32) << 16)
             | (DRM_IOCTL_BASE << 8)
-            | nr) as libc::c_ulong
+            | nr) as libc::Ioctl
     }
 
-    const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::c_ulong = iowr::<DrmPrimeHandle>(0x2d);
-    const DRM_IOCTL_MODE_CREATE_DUMB: libc::c_ulong = iowr::<DrmModeCreateDumb>(0xb2);
-    const DRM_IOCTL_MODE_MAP_DUMB: libc::c_ulong = iowr::<DrmModeMapDumb>(0xb3);
-    const DRM_IOCTL_MODE_DESTROY_DUMB: libc::c_ulong = iowr::<DrmModeDestroyDumb>(0xb4);
+    const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::Ioctl = iowr::<DrmPrimeHandle>(0x2d);
+    const DRM_IOCTL_MODE_CREATE_DUMB: libc::Ioctl = iowr::<DrmModeCreateDumb>(0xb2);
+    const DRM_IOCTL_MODE_MAP_DUMB: libc::Ioctl = iowr::<DrmModeMapDumb>(0xb3);
+    const DRM_IOCTL_MODE_DESTROY_DUMB: libc::Ioctl = iowr::<DrmModeDestroyDumb>(0xb4);
 
     const DRM_CLOEXEC: u32 = libc::O_CLOEXEC as u32;
     const DRM_RDWR: u32 = libc::O_RDWR as u32;
@@ -434,13 +434,13 @@ mod linux_prime {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux_prime::DmaBufSurface;
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub struct DmaBufSurface;
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 impl DmaBufSurface {
     pub fn create(_width: u32, _height: u32, _double_buffer: bool) -> io::Result<Self> {
         Err(io::Error::new(

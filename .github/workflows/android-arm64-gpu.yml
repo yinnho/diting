@@ -1,0 +1,261 @@
+name: android-arm64-gpu
+
+# On-demand builder for Android ARM64 (`aarch64-linux-android`, NDK API 29/30)
+# with hardware Vulkan/GLES (`--features stealth,screenshot,gpu`), dynamic Bionic
+# `/system/bin/linker64`, and zero bundled `.so` dependencies (e.g. Pixel 5
+# stock Adreno 620 Vulkan via `/system/lib64/libvulkan.so` + `/vendor/lib64`).
+#
+# Two-stage pipeline:
+# 1. `build-rusty-v8-android` (`ubuntu-24.04` x86_64, cached by V8 tag):
+#    denoland/rusty_v8 v158.1.0 does not publish a prebuilt Android archive, so
+#    we build `librusty_v8_release_aarch64-linux-android.a.gz` +
+#    `src_binding_release_aarch64-linux-android.rs` once from tag `v158.1.0`
+#    with `simdutf,use_custom_libcxx` (non-ptrcomp, static custom libc++).
+# 2. `build-diting-android` (`ubuntu-24.04-arm`, native ARM64 host):
+#    bakes a matching native non-ptrcomp aarch64 `DITING_SNAPSHOT.bin` in
+#    `diting_js/build.rs`, then cross-links `diting-browser` against the Android
+#    NDK r27c sysroot (API 29/30) using native ARM64 clang-18 + lld.
+on:
+  workflow_dispatch:
+    inputs:
+      diting_ref:
+        description: "ref to build (branch/tag/sha); empty = main"
+        required: false
+        default: "main"
+      api_level:
+        description: "Android NDK API level (29 or 30)"
+        type: choice
+        options:
+          - "29"
+          - "30"
+        required: false
+        default: "29"
+
+permissions:
+  contents: read
+
+env:
+  RUSTY_V8_TAG: v158.1.0
+  ANDROID_NDK_VER: r27c
+
+jobs:
+  build-rusty-v8-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Restore cached rusty_v8 Android archive
+        id: v8-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/rusty-v8-android-out
+          key: rusty-v8-${{ env.RUSTY_V8_TAG }}-aarch64-linux-android-customlibcxx-v1
+
+      - name: Install V8 build toolchain (cache miss only)
+        if: steps.v8-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq --no-install-suggests --no-install-recommends \
+            ninja-build pkg-config libglib2.0-dev python3 git unzip curl \
+            clang lld libclang-dev ca-certificates
+          echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        if: steps.v8-cache.outputs.cache-hit != 'true'
+        with:
+          toolchain: "1.101.0"
+          targets: aarch64-linux-android
+
+      - name: Clone denoland/rusty_v8 at ${{ env.RUSTY_V8_TAG }}
+        if: steps.v8-cache.outputs.cache-hit != 'true'
+        run: |
+          git config --global core.symlinks true
+          git clone --depth 1 --branch "${{ env.RUSTY_V8_TAG }}" https://github.com/denoland/rusty_v8.git /tmp/rusty_v8
+          cd /tmp/rusty_v8
+          ./tools/clone_submodules.sh
+
+      - name: Build librusty_v8_release_aarch64-linux-android.a from source
+        if: steps.v8-cache.outputs.cache-hit != 'true'
+        working-directory: /tmp/rusty_v8
+        env:
+          V8_FROM_SOURCE: "1"
+        run: |
+          cargo build --lib --release --locked \
+            --no-default-features --features simdutf,use_custom_libcxx \
+            --target aarch64-linux-android
+          mkdir -p /tmp/rusty-v8-android-out
+          LIB_PATH=$(find target/aarch64-linux-android/release -maxdepth 4 -name 'librusty_v8.a' | head -n 1)
+          BIND_PATH=$(find target/aarch64-linux-android/release -maxdepth 4 -name 'src_binding.rs' | head -n 1)
+          test -f "$LIB_PATH"
+          test -f "$BIND_PATH"
+          gzip -c "$LIB_PATH" > /tmp/rusty-v8-android-out/librusty_v8_release_aarch64-linux-android.a.gz
+          cp "$BIND_PATH" /tmp/rusty-v8-android-out/src_binding_release_aarch64-linux-android.rs
+          ls -lh /tmp/rusty-v8-android-out
+
+      - name: Verify cached rusty_v8 Android files
+        run: |
+          ls -lh /tmp/rusty-v8-android-out
+          test -f /tmp/rusty-v8-android-out/librusty_v8_release_aarch64-linux-android.a.gz
+          test -f /tmp/rusty-v8-android-out/src_binding_release_aarch64-linux-android.rs
+
+      - name: Upload rusty_v8 Android archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rusty-v8-${{ env.RUSTY_V8_TAG }}-aarch64-linux-android
+          path: /tmp/rusty-v8-android-out/*
+          retention-days: 14
+
+  build-diting-android:
+    needs: build-rusty-v8-android
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Checkout diting
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.diting_ref || 'main' }}
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: "1.101.0"
+          targets: aarch64-linux-android
+
+      - name: Install native ARM64 clang-18, lld, cmake, and libclang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq --no-install-suggests --no-install-recommends \
+            clang-18 lld-18 llvm-18 libclang-18-dev cmake ninja-build pkg-config unzip curl binutils
+          echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+
+      - name: Prepare dual-target RUSTY_V8_ARCHIVE directory (host linux-gnu + target android)
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rusty-v8-${{ env.RUSTY_V8_TAG }}-aarch64-linux-android
+          path: /tmp/rusty-v8-dir
+
+      - name: Fetch matching host aarch64-unknown-linux-gnu rusty_v8 for snapshot baking
+        run: |
+          BASE="https://github.com/denoland/rusty_v8/releases/download/${{ env.RUSTY_V8_TAG }}"
+          curl -fL --retry 5 -o /tmp/rusty-v8-dir/librusty_v8_release_aarch64-unknown-linux-gnu.a.gz \
+            "${BASE}/librusty_v8_release_aarch64-unknown-linux-gnu.a.gz"
+          curl -fL --retry 5 -o /tmp/rusty-v8-dir/src_binding_release_aarch64-unknown-linux-gnu.rs \
+            "${BASE}/src_binding_release_aarch64-unknown-linux-gnu.rs"
+          ls -lh /tmp/rusty-v8-dir
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VER }} sysroot with native ARM64 clang-18 wrappers
+        env:
+          API_LEVEL: ${{ inputs.api_level || '29' }}
+        run: |
+          NDK_ROOT="/tmp/android-ndk-${{ env.ANDROID_NDK_VER }}"
+          curl -fL --retry 5 -o /tmp/ndk.zip \
+            "https://dl.google.com/android/repository/android-ndk-${{ env.ANDROID_NDK_VER }}-linux.zip"
+          unzip -q /tmp/ndk.zip -d /tmp \
+            "android-ndk-${{ env.ANDROID_NDK_VER }}/build/cmake/*" \
+            "android-ndk-${{ env.ANDROID_NDK_VER }}/source.properties" \
+            "android-ndk-${{ env.ANDROID_NDK_VER }}/meta/*" \
+            "android-ndk-${{ env.ANDROID_NDK_VER }}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/*" \
+            "android-ndk-${{ env.ANDROID_NDK_VER }}/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/*" \
+            "android-ndk-${{ env.ANDROID_NDK_VER }}/toolchains/llvm/prebuilt/linux-x86_64/AndroidVersion.txt"
+          rm -f /tmp/ndk.zip
+
+          TOOLCHAIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64"
+          SYSROOT="${TOOLCHAIN}/sysroot"
+          CLANG_RES=$(find "${TOOLCHAIN}/lib/clang" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          echo "NDK clang resource dir: ${CLANG_RES}"
+          mkdir -p "${TOOLCHAIN}/bin"
+
+          # Native ARM64 clang-18 wrappers inside NDK's bin dir so CMake
+          # (`android.toolchain.cmake` used by BoringSSL), cc-rs, and rustc all
+          # compile and link natively on ARM64 against the NDK Bionic sysroot.
+          cat > "${TOOLCHAIN}/bin/clang" <<EOF
+          #!/usr/bin/env bash
+          exec /usr/bin/clang-18 --resource-dir="${CLANG_RES}" "\$@"
+          EOF
+          cat > "${TOOLCHAIN}/bin/clang++" <<EOF
+          #!/usr/bin/env bash
+          exec /usr/bin/clang++-18 --resource-dir="${CLANG_RES}" "\$@"
+          EOF
+          cat > "${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang" <<EOF
+          #!/usr/bin/env bash
+          exec /usr/bin/clang-18 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" --resource-dir="${CLANG_RES}" -fuse-ld=/usr/bin/ld.lld-18 "\$@"
+          EOF
+          cat > "${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang++" <<EOF
+          #!/usr/bin/env bash
+          exec /usr/bin/clang++-18 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" --resource-dir="${CLANG_RES}" -fuse-ld=/usr/bin/ld.lld-18 "\$@"
+          EOF
+          # Dedicated rustc linker wrapper: links BoringSSL's static NDK C++
+          # runtime (`libc++_static.a` + `libc++abi.a`) with zero `libc++_shared.so`.
+          cat > "${TOOLCHAIN}/bin/diting-android-linker" <<EOF
+          #!/usr/bin/env bash
+          exec /usr/bin/clang-18 --target=aarch64-linux-android${API_LEVEL} \
+            --sysroot="${SYSROOT}" --resource-dir="${CLANG_RES}" -fuse-ld=/usr/bin/ld.lld-18 \
+            -L"${SYSROOT}/usr/lib/aarch64-linux-android" "\$@" \
+            -Wl,-Bstatic -lc++_static -lc++abi -Wl,-Bdynamic
+          EOF
+          chmod +x "${TOOLCHAIN}/bin/"*
+          ln -sf /usr/bin/llvm-ar-18 "${TOOLCHAIN}/bin/llvm-ar"
+          ln -sf /usr/bin/llvm-ranlib-18 "${TOOLCHAIN}/bin/llvm-ranlib"
+          ln -sf /usr/bin/llvm-strip-18 "${TOOLCHAIN}/bin/llvm-strip"
+          ln -sf /usr/bin/llvm-objcopy-18 "${TOOLCHAIN}/bin/llvm-objcopy"
+          ln -sf /usr/bin/llvm-readelf-18 "${TOOLCHAIN}/bin/llvm-readelf"
+          ln -sf /usr/bin/ld.lld-18 "${TOOLCHAIN}/bin/ld.lld"
+          ln -sf /usr/bin/ld.lld-18 "${TOOLCHAIN}/bin/ld"
+
+          {
+            echo "ANDROID_NDK_HOME=${NDK_ROOT}"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${TOOLCHAIN}/bin/diting-android-linker"
+            echo "CC_aarch64_linux_android=${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang"
+            echo "CXX_aarch64_linux_android=${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang++"
+            echo "AR_aarch64_linux_android=${TOOLCHAIN}/bin/llvm-ar"
+            echo "RANLIB_aarch64_linux_android=${TOOLCHAIN}/bin/llvm-ranlib"
+            echo "BORING_BSSL_RUST_CPPLIB=c++_static"
+            echo "RUSTY_V8_ARCHIVE=/tmp/rusty-v8-dir"
+            echo "HOST_CC=/usr/bin/clang-18"
+            echo "HOST_CXX=/usr/bin/clang++-18"
+          } >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: android-arm64-gpu-api${{ inputs.api_level || '29' }}-v1
+
+      - name: Build diting-browser for aarch64-linux-android (Vulkan + GLES + DMA-BUF)
+        run: |
+          cargo build --release --locked -p diting-browser \
+            --features stealth,screenshot,gpu \
+            --target aarch64-linux-android
+
+      - name: Verify ELF interpreter, Bionic-only NEEDED libs, and Vulkan symbols
+        run: |
+          BIN="target/aarch64-linux-android/release/diting"
+          ls -lh "$BIN"
+          file "$BIN"
+          readelf -l "$BIN" | grep -E 'INTERP|Requesting program interpreter'
+          readelf -d "$BIN" | grep NEEDED
+          # Must use Android Bionic dynamic linker and zero NDK/glibc `.so` deps.
+          readelf -l "$BIN" | grep -q '/system/bin/linker64'
+          if readelf -d "$BIN" | grep NEEDED | grep -Eq 'libc\+\+_shared|libstdc\+\+|glibc|ld-linux'; then
+            echo "ERROR: unexpected non-Bionic shared library dependency" >&2
+            exit 1
+          fi
+
+      - name: Package Android ARM64 GPU binary
+        env:
+          API_LEVEL: ${{ inputs.api_level || '29' }}
+        run: |
+          SHA=$(git rev-parse --short=8 HEAD)
+          OUT="diting-${SHA}-aarch64-linux-android-api${API_LEVEL}-gpu"
+          mkdir -p "${OUT}"
+          cp target/aarch64-linux-android/release/diting "${OUT}/diting"
+          chmod +x "${OUT}/diting"
+          tar -czf "${OUT}.tar.gz" "${OUT}"
+          sha256sum "${OUT}.tar.gz" > "${OUT}.tar.gz.sha256"
+          ls -lh "${OUT}.tar.gz" "${OUT}.tar.gz.sha256"
+          cat "${OUT}.tar.gz.sha256"
+
+      - name: Upload Android ARM64 GPU artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: diting-aarch64-linux-android-api${{ inputs.api_level || '29' }}-gpu
+          path: |
+            diting-*-aarch64-linux-android-*.tar.gz
+            diting-*-aarch64-linux-android-*.tar.gz.sha256
+          retention-days: 14

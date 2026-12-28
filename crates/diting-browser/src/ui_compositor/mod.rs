@@ -13,7 +13,7 @@ pub const DEFAULT_UI_SOCKET: &str = "/run/diting-ui.sock";
 /// Environment variable overriding [`DEFAULT_UI_SOCKET`].
 pub const UI_SOCKET_ENV: &str = "DITING_UI_SOCKET";
 
-#[cfg(all(target_os = "linux", feature = "gpu"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "gpu"))]
 pub(crate) mod dmabuf_sink;
 #[cfg(feature = "screenshot")]
 mod host_bridge;
