@@ -72,12 +72,28 @@ jobs:
           git clone --depth 1 --branch "${{ env.RUSTY_V8_TAG }}" https://github.com/denoland/rusty_v8.git /tmp/rusty_v8
           cd /tmp/rusty_v8
           ./tools/clone_submodules.sh
+          # Chromium 158 build/config/android expects the NDK at
+          # `third_party/android_toolchain/ndk` and `android_ndk_version` in
+          # `build/config/gclient_args.gni`, while rusty_v8/build.rs checks
+          # `third_party/android_ndk` and skips host amd64 sysroot when
+          # target_arch == aarch64. Provision both paths cleanly up front.
+          mkdir -p third_party/android_toolchain
+          curl -fL --retry 5 -o /tmp/ndk.zip \
+            "https://dl.google.com/android/repository/android-ndk-${{ env.ANDROID_NDK_VER }}-linux.zip"
+          unzip -q /tmp/ndk.zip -d third_party/android_toolchain
+          mv "third_party/android_toolchain/android-ndk-${{ env.ANDROID_NDK_VER }}" \
+            third_party/android_toolchain/ndk
+          ln -s android_toolchain/ndk third_party/android_ndk
+          rm -f /tmp/ndk.zip
+          printf 'android_ndk_version = "%s"\n' "${{ env.ANDROID_NDK_VER }}" >> build/config/gclient_args.gni
+          python3 build/linux/sysroot_scripts/install-sysroot.py --arch=amd64
 
       - name: Build librusty_v8_release_aarch64-linux-android.a from source
         if: steps.v8-cache.outputs.cache-hit != 'true'
         working-directory: /tmp/rusty_v8
         env:
           V8_FROM_SOURCE: "1"
+          EXTRA_GN_ARGS: 'android_static_analysis="off" use_clang_modules=false'
         run: |
           cargo build --lib --release --locked \
             --no-default-features --features simdutf,use_custom_libcxx \
