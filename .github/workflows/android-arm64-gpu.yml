@@ -55,9 +55,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -yq --no-install-suggests --no-install-recommends \
-            ninja-build pkg-config libglib2.0-dev python3 git unzip curl \
-            clang lld libclang-dev ca-certificates
-          echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+            ninja-build pkg-config libglib2.0-dev python3 git unzip curl gnupg \
+            ca-certificates
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor \
+            | sudo tee /etc/apt/trusted.gpg.d/llvm-snapshot.gpg >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-21.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -yq --no-install-suggests --no-install-recommends \
+            clang-21 lld-21 libclang-21-dev
+          echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         if: steps.v8-cache.outputs.cache-hit != 'true'
@@ -111,6 +119,20 @@ jobs:
           CLANG_BASE_PATH: /tmp/rusty_v8_clang
           EXTRA_GN_ARGS: 'android_static_analysis="off" use_clang_modules=false'
         run: |
+          NDK_SYSROOT="/tmp/rusty_v8/third_party/android_toolchain/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          CLANG_RES="$(clang-21 -print-resource-dir)"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=${NDK_SYSROOT} -isystem${CLANG_RES}/include -isystem${NDK_SYSROOT}/usr/include/aarch64-linux-android -D__ANDROID_API__=29"
+          # Fast pre-flight header check with the exact libc++/sysroot args bindgen uses,
+          # so any header/sysroot issue fails in 2s instead of after 58m of Ninja.
+          clang++-21 -fsyntax-only -x c++ -std=c++20 -nostdinc++ \
+            -Iv8/include -I. \
+            -isystembuildtools/third_party/libc++ \
+            -isystemthird_party/libc++/src/include \
+            -isystemthird_party/libc++abi/src/include \
+            -D_LIBCPP___TYPE_TRAITS_ALIGNED_UNION_H \
+            --target=aarch64-linux-android \
+            ${BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android} \
+            src/binding.hpp
           cargo build --lib --release --locked \
             --no-default-features --features simdutf,use_custom_libcxx \
             --target aarch64-linux-android
@@ -239,6 +261,7 @@ jobs:
             echo "CXX_aarch64_linux_android=${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang++"
             echo "AR_aarch64_linux_android=${TOOLCHAIN}/bin/llvm-ar"
             echo "RANLIB_aarch64_linux_android=${TOOLCHAIN}/bin/llvm-ranlib"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--sysroot=${SYSROOT} -isystem${CLANG_RES}/include -isystem${SYSROOT}/usr/include/aarch64-linux-android -D__ANDROID_API__=${API_LEVEL}"
             echo "BORING_BSSL_RUST_CPPLIB=c++_static"
             echo "RUSTY_V8_ARCHIVE=/tmp/rusty-v8-dir"
             echo "HOST_CC=/usr/bin/clang-18"
