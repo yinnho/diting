@@ -32,18 +32,35 @@ fn resolve_doc_win<'s>(
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    if let Some(fe) = priv_get_obj(scope, doc, b"diting#iframeEl")
-        && !priv_get_bool(scope, fe, b"diting#isAuxPopup")
-        && let Some(iw) = priv_get_obj(scope, fe, b"diting#iframeWin")
+    if let Some(md) = crate::dom_wrapper::cached_main_doc_fast(scope)
+        && md.strict_equals(doc.into())
     {
-        return iw;
+        return top_win_for(scope, global);
+    }
+    if crate::dom_wrapper::has_child_iframes(scope)
+        && let Some(fe) = priv_get_obj(scope, doc, b"diting#iframeEl")
+    {
+        if !priv_get_bool(scope, fe, b"diting#isAuxPopup")
+            && let Some(iw) = priv_get_obj(scope, fe, b"diting#iframeWin")
+        {
+            return iw;
+        }
+        return iget(scope, doc, b"defaultView")
+            .and_then(as_obj)
+            .or_else(|| priv_get_obj(scope, fe, b"diting#iframeWin"))
+            .unwrap_or_else(|| Local::new(scope, global));
+    }
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, doc)
+        && (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0
+    {
+        if crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.is_main_document(nid)) == Some(true)
+        {
+            return top_win_for(scope, global);
+        }
+        return Local::new(scope, global);
     }
     iget(scope, doc, b"defaultView")
         .and_then(as_obj)
-        .or_else(|| {
-            priv_get_obj(scope, doc, b"diting#iframeEl")
-                .and_then(|el| priv_get_obj(scope, el, b"diting#iframeWin"))
-        })
         .unwrap_or_else(|| Local::new(scope, global))
 }
 
@@ -81,12 +98,18 @@ fn resolve_packed_node_win<'s>(
             return (true, -1i32, 0i32);
         }
         let view = h.0.read_view();
+        let has_shadow = view.has_shadow_roots();
         let mut cur = diting_dom::NodeId::new(nid as u32);
         for _ in 0..256 {
-            let Some(p) = view.get(cur).and_then(|n| n.parent) else {
-                break;
-            };
-            cur = p;
+            if let Some(p) = view.get(cur).and_then(|n| n.parent) {
+                cur = p;
+                continue;
+            }
+            if has_shadow && let Some(host) = view.shadow_host(cur) {
+                cur = host;
+                continue;
+            }
+            break;
         }
         let top_nid = cur.raw() as i32;
         let top_nt = view.get(cur).map_or(0, |n| match &n.data {
@@ -103,6 +126,11 @@ fn resolve_packed_node_win<'s>(
             return Local::new(scope, global);
         }
         if walk.1 >= 0 && crate::dom_wrapper::is_doc_root_nid(scope, walk.1) {
+            if let Some(rid) = crate::dom_wrapper::iframe_root_realm_fast(scope, walk.1)
+                && let Some((_, Some(w))) = crate::dom_wrapper::lookup_creation_realm(scope, rid)
+            {
+                return w;
+            }
             if let Some(root_el) = crate::dom_wrapper::wrapper_get_fast(scope, walk.1)
                 && let Some(od) = iget(scope, root_el, b"_ownerDoc").and_then(as_obj)
             {
@@ -167,14 +195,17 @@ pub(crate) fn owner_rt_context<'s>(
     global: Local<'_, v8::Object>,
     node_or_doc_or_win: Local<'_, v8::Object>,
 ) -> (Option<Local<'s, v8::Object>>, String, String) {
+    let has_iframes = crate::dom_wrapper::has_child_iframes(scope);
     let mut known_perf: Option<Local<'s, v8::Object>> = None;
     let win = if node_or_doc_or_win.strict_equals(global.into()) {
         Local::new(scope, global)
-    } else if let Some(bp) = priv_get_obj(
-        scope,
-        node_or_doc_or_win,
-        crate::webidl::iframe::iframe_runner::PRIV_IFRAME_BACKING_PERF,
-    ) {
+    } else if has_iframes
+        && let Some(bp) = priv_get_obj(
+            scope,
+            node_or_doc_or_win,
+            crate::webidl::iframe::iframe_runner::PRIV_IFRAME_BACKING_PERF,
+        )
+    {
         known_perf = Some(bp);
         Local::new(scope, node_or_doc_or_win)
     // fast-path: non-packed/proxy objects fall back to `dom_node_nid_and_brand` and Window/Document checks below
@@ -183,7 +214,7 @@ pub(crate) fn owner_rt_context<'s>(
             .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, node_or_doc_or_win))
     {
         resolve_packed_node_win(scope, global, node_or_doc_or_win, nid, brand)
-    } else if priv_get_obj(scope, node_or_doc_or_win, b"diting#iframeEl").is_some() {
+    } else if has_iframes && priv_get_obj(scope, node_or_doc_or_win, b"diting#iframeEl").is_some() {
         resolve_doc_win(scope, global, node_or_doc_or_win)
     } else if iget(scope, node_or_doc_or_win, b"document")
         .is_some_and(|v| v.is_object() && !v.is_null())
@@ -214,22 +245,30 @@ pub(crate) fn owner_rt_context<'s>(
     };
     let target_perf = known_perf
         .or_else(|| {
-            priv_get_obj(
-                scope,
-                win,
-                crate::webidl::iframe::iframe_runner::PRIV_IFRAME_BACKING_PERF,
-            )
+            if has_iframes {
+                priv_get_obj(
+                    scope,
+                    win,
+                    crate::webidl::iframe::iframe_runner::PRIV_IFRAME_BACKING_PERF,
+                )
+            } else {
+                None
+            }
         })
         .or_else(|| {
             iget(scope, win, b"performance")
                 .and_then(as_obj)
                 .map(|p| priv_get_obj(scope, p, b"diting#rawPerf").unwrap_or(p))
         });
-    if let Some((page_href, page_origin)) = fast_iframe_href_origin(scope, win) {
+    if has_iframes && let Some((page_href, page_origin)) = fast_iframe_href_origin(scope, win) {
         return (target_perf, page_origin, page_href);
     }
-    let loc = priv_get_obj(scope, win, b"diting#iframeLoc")
-        .or_else(|| iget(scope, win, b"location").and_then(as_obj));
+    let loc = if has_iframes {
+        priv_get_obj(scope, win, b"diting#iframeLoc")
+    } else {
+        None
+    }
+    .or_else(|| iget(scope, win, b"location").and_then(as_obj));
     let mut page_href = loc
         .and_then(|l| iget(scope, l, b"href"))
         .filter(|v| v.boolean_value(scope))

@@ -610,12 +610,16 @@ impl DomTree {
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            if old_has_id || new_has_id {
+                inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            }
         }
         if !prior_parents.is_empty() && anc.connected {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            if new_has_id {
+                inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            }
         }
         if has_match_cache {
             inner.stamp_match_dirty(|d| {
@@ -778,7 +782,7 @@ impl DomTree {
         new_inline_styles: usize,
         new_has_id: bool,
         detach_existing: bool,
-        old_style_summary: Option<(usize, usize)>,
+        old_style_summary: Option<(usize, usize, bool)>,
     ) -> bool {
         let mut inner = self.inner.borrow_mut();
         if !inner.parser_form_owners.is_empty()
@@ -870,7 +874,8 @@ impl DomTree {
 
         // Collect and unlink existing direct children of `target` (if any).
         let mut old_children: Vec<NodeId> = Vec::new();
-        let (old_inline_styles, old_stylesheet_elems) = if target_first_child.is_some() {
+        let (old_inline_styles, old_stylesheet_elems, old_has_id) = if target_first_child.is_some()
+        {
             let mut cur = target_first_child;
             let cap = inner.nodes.len();
             while let Some(oid) = cur {
@@ -884,22 +889,22 @@ impl DomTree {
                 old_children.push(oid);
                 cur = next;
             }
-            let stats = if let Some(s) = old_style_summary
-                && inner.shadow_roots_by_host.is_empty()
-            {
+            let stats = if let Some(s) = old_style_summary {
                 s
             } else if anc.connected
                 && inner.inline_style_count == 0
                 && inner.stylesheet_elem_count == 0
             {
-                (0, 0)
+                (0, 0, true)
             } else {
                 let mut o_inline = 0usize;
                 let mut o_ss = 0usize;
+                let mut o_has_id = false;
                 let has_shadow = !inner.shadow_roots_by_host.is_empty();
                 let count_inline = anc.connected && inner.inline_style_count > 0;
                 let count_ss = !anc.connected || inner.stylesheet_elem_count > 0;
-                if count_inline || count_ss {
+                let check_id = !anc.connected;
+                if count_inline || count_ss || check_id {
                     if !has_shadow {
                         let walk_cap = inner.nodes.len().saturating_add(16);
                         let mut steps = 0usize;
@@ -908,6 +913,7 @@ impl DomTree {
                             loop {
                                 steps += 1;
                                 if steps > walk_cap {
+                                    o_has_id = true;
                                     break;
                                 }
                                 let Some(nd) = inner.nodes.get(c.index()).and_then(Option::as_ref)
@@ -923,14 +929,34 @@ impl DomTree {
                                     {
                                         o_ss += 1;
                                     }
-                                    if count_inline
-                                        && attrs.iter().any(|a| {
-                                            a.name.ns.is_empty()
+                                    if count_inline || (check_id && !o_has_id) {
+                                        let mut elem_has_style = false;
+                                        for a in attrs {
+                                            if !a.name.ns.is_empty() {
+                                                continue;
+                                            }
+                                            if count_inline
+                                                && !elem_has_style
                                                 && a.name.local
                                                     == diting_html5ever::local_name!("style")
-                                        })
-                                    {
-                                        o_inline += 1;
+                                            {
+                                                elem_has_style = true;
+                                                o_inline += 1;
+                                                if !check_id || o_has_id {
+                                                    break;
+                                                }
+                                            } else if check_id
+                                                && !o_has_id
+                                                && a.name.local
+                                                    == diting_html5ever::local_name!("id")
+                                                && !a.value.is_empty()
+                                            {
+                                                o_has_id = true;
+                                                if !count_inline || elem_has_style {
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 if let Some(fc) = nd.first_child
@@ -978,14 +1004,17 @@ impl DomTree {
                             }
                         }
                     } else {
-                        for &root in &old_children {
-                            let st = super::style_epoch::subtree_style_stats(&inner, root);
-                            o_inline += st.inline_style_count;
-                            o_ss += st.stylesheet_elem_count;
+                        o_has_id = true;
+                        if count_inline || count_ss {
+                            for &root in &old_children {
+                                let st = super::style_epoch::subtree_style_stats(&inner, root);
+                                o_inline += st.inline_style_count;
+                                o_ss += st.stylesheet_elem_count;
+                            }
                         }
                     }
                 }
-                (o_inline, o_ss)
+                (o_inline, o_ss, o_has_id)
             };
             for &oid in &old_children {
                 let idx = oid.index();
@@ -1000,7 +1029,7 @@ impl DomTree {
             }
             stats
         } else {
-            (0, 0)
+            (0, 0, false)
         };
 
         // Pass 1: bulk allocate `n` arena slots into `ids_out`.
@@ -1109,7 +1138,9 @@ impl DomTree {
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            if old_has_id || new_has_id {
+                inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            }
             if old_stylesheet_elems > 0 {
                 inner.within_stylesheet_epoch_gen =
                     inner.within_stylesheet_epoch_gen.wrapping_add(1);
@@ -1541,5 +1572,116 @@ mod tests {
         assert!(inner.cdata_nodes.is_empty());
         assert!(inner.focused_node.is_none());
         assert!(inner.within_id_cache.is_none());
+    }
+
+    #[test]
+    fn iframe_inner_html_without_ids_preserves_within_id_cache_even_with_unrelated_shadow_root() {
+        let tree = parse_html("<html><body><div id='shadow-host'></div></body></html>");
+        let host = tree.get_element_by_id("shadow-host").unwrap();
+        let _sr = tree
+            .attach_shadow_root(host, crate::ShadowRootMode::Open)
+            .unwrap();
+
+        let iframe_root = make_el(&tree, "html", &[]);
+        let body = make_el(&tree, "body", &[]);
+        let ul = make_el(&tree, "ul", &[("id", "todo-list")]);
+        let old_li = make_el(&tree, "li", &[("class", "item")]);
+        tree.append_child(iframe_root, body);
+        tree.append_child(body, ul);
+        tree.append_child(ul, old_li);
+
+        assert_eq!(
+            tree.get_element_by_id_within(iframe_root, "todo-list"),
+            Some(ul)
+        );
+        let gen0 = tree.inner.borrow().within_id_struct_gen;
+
+        let mk_li = |id: Option<&str>| -> BatchNode {
+            let mut attrs = Vec::new();
+            if let Some(v) = id {
+                attrs.push(crate::tree::Attribute {
+                    name: QualName::new(None, ns!(), LocalName::from("id")),
+                    value: v.to_string(),
+                });
+            }
+            BatchNode {
+                data: NodeData::Element {
+                    name: QualName::new(None, ns!(html), LocalName::from("li")),
+                    attrs,
+                    template_contents: None,
+                    mathml_annotation_xml_integration_point: false,
+                    live_value: None,
+                    live_checked: None,
+                    live_indeterminate: false,
+                },
+                parent: usize::MAX,
+                first_child: usize::MAX,
+                last_child: usize::MAX,
+                prev_sibling: usize::MAX,
+                next_sibling: usize::MAX,
+                child_count: 0,
+            }
+        };
+
+        // 1. Replacing ID-less children with ID-less children via pre-scanned summary
+        // must NOT bump `within_id_struct_gen` even though an unrelated shadow root exists.
+        let mut specs = vec![mk_li(None)];
+        let mut ids = Vec::new();
+        let mut roots = Vec::new();
+        assert!(tree.materialize_and_replace_children_fast(
+            ul,
+            &mut specs,
+            &mut ids,
+            &mut roots,
+            0,
+            false,
+            true,
+            Some((0, 0, false)),
+        ));
+        assert_eq!(tree.inner.borrow().within_id_struct_gen, gen0);
+        assert_eq!(
+            tree.get_element_by_id_within(iframe_root, "todo-list"),
+            Some(ul)
+        );
+
+        // 2. Inserting a child WITH an `id` MUST bump `within_id_struct_gen`.
+        let mut specs2 = vec![mk_li(Some("item-1"))];
+        assert!(tree.materialize_and_replace_children_fast(
+            ul,
+            &mut specs2,
+            &mut ids,
+            &mut roots,
+            0,
+            true,
+            true,
+            Some((0, 0, false)),
+        ));
+        let gen1 = tree.inner.borrow().within_id_struct_gen;
+        assert_ne!(gen1, gen0);
+        assert_eq!(
+            tree.get_element_by_id_within(iframe_root, "item-1"),
+            Some(ids[0])
+        );
+
+        // 3. Removing a child WITH an `id` (replaced by ID-less child) MUST bump it too.
+        let mut specs3 = vec![mk_li(None)];
+        assert!(tree.materialize_and_replace_children_fast(
+            ul,
+            &mut specs3,
+            &mut ids,
+            &mut roots,
+            0,
+            false,
+            true,
+            Some((0, 0, true)),
+        ));
+        let gen2 = tree.inner.borrow().within_id_struct_gen;
+        assert_ne!(gen2, gen1);
+        assert_eq!(tree.get_element_by_id_within(iframe_root, "item-1"), None);
+
+        // 4. `replace_children_fast` with ID-less children also preserves `within_id_struct_gen`.
+        let plain_li = make_el(&tree, "li", &[]);
+        assert!(tree.replace_children_fast(ul, &[plain_li]).is_some());
+        assert_eq!(tree.inner.borrow().within_id_struct_gen, gen2);
     }
 }

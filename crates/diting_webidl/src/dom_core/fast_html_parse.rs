@@ -19,25 +19,37 @@ use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
 use diting_dom::tree::{Attribute, BatchNode};
 use diting_dom::{DomTree, NodeData, NodeId};
 
+use crate::dom_wrapper::{
+    HTML_HAS_ANY_TAG, HTML_HAS_CUSTOM_ELEM, HTML_HAS_DETAILS, HTML_HAS_IMG, HTML_HAS_INPUT,
+    HTML_HAS_RADIO_INPUT, HTML_HAS_SELECT_OPT, HTML_HAS_STYLE_ATTR,
+};
 use crate::layout_host::DomDetachedHtmlResult;
 
 const HTML_NS_STR: &str = "http://www.w3.org/1999/xhtml";
 const MAX_NESTING_DEPTH: usize = 128;
 
-const TAG_FLAG_P: u8 = 1 << 0;
-const TAG_FLAG_A: u8 = 1 << 1;
-const TAG_FLAG_BTN: u8 = 1 << 2;
-const TAG_FLAG_HEADING: u8 = 1 << 3;
-const TAG_FLAG_CLOSES_P: u8 = 1 << 4;
-const TAG_FLAG_LI: u8 = 1 << 5;
-const TAG_FLAG_DD_DT: u8 = 1 << 6;
+const TAG_FLAG_P: u16 = 1 << 0;
+const TAG_FLAG_A: u16 = 1 << 1;
+const TAG_FLAG_BTN: u16 = 1 << 2;
+const TAG_FLAG_HEADING: u16 = 1 << 3;
+const TAG_FLAG_CLOSES_P: u16 = 1 << 4;
+const TAG_FLAG_LI: u16 = 1 << 5;
+const TAG_FLAG_DD_DT: u16 = 1 << 6;
+const TAG_FLAG_IMG: u16 = 1 << 8;
+const TAG_FLAG_INPUT: u16 = 1 << 9;
+const TAG_FLAG_DETAILS: u16 = 1 << 10;
+const TAG_FLAG_SELECT_OPT: u16 = 1 << 11;
+const TAG_HTML_FLAG_MASK: u16 =
+    TAG_FLAG_IMG | TAG_FLAG_INPUT | TAG_FLAG_DETAILS | TAG_FLAG_SELECT_OPT;
 
 const ATTR_FLAG_NAMED: u8 = 1 << 0;
 const ATTR_FLAG_STYLE: u8 = 1 << 1;
 const ATTR_FLAG_ID: u8 = 1 << 2;
+const ATTR_FLAG_IS: u8 = 1 << 3;
+const ATTR_FLAG_TYPE: u8 = 1 << 4;
 
 /// 256-byte lookup table for tag-name characters:
-/// `0` = stop, `1` = lowercase/digit/hyphen, `2` = ASCII uppercase.
+/// `0` = stop, `1` = lowercase/digit, `2` = ASCII uppercase, `3` = hyphen.
 const TAG_CHAR_TABLE: [u8; 256] = {
     let mut t = [0u8; 256];
     let mut b = b'a';
@@ -50,7 +62,7 @@ const TAG_CHAR_TABLE: [u8; 256] = {
         t[b as usize] = 1;
         b += 1;
     }
-    t[b'-' as usize] = 1;
+    t[b'-' as usize] = 3;
     let mut b = b'A';
     while b <= b'Z' {
         t[b as usize] = 2;
@@ -118,7 +130,7 @@ impl InlineTag {
 /// HTML5 implicit-close flag bitmask (replaces 4 separate string matches per
 /// start tag and eliminates string matching on close tags).
 #[inline]
-fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u8) {
+fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u16) {
     match tag {
         "div" => (TagClass::Normal, local_name!("div"), TAG_FLAG_CLOSES_P),
         "span" => (TagClass::Normal, local_name!("span"), 0),
@@ -131,7 +143,7 @@ fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u8) {
             TAG_FLAG_P | TAG_FLAG_CLOSES_P,
         ),
         "a" => (TagClass::Normal, local_name!("a"), TAG_FLAG_A),
-        "input" => (TagClass::Void, local_name!("input"), 0),
+        "input" => (TagClass::Void, local_name!("input"), TAG_FLAG_INPUT),
         "label" => (TagClass::Normal, local_name!("label"), 0),
         "button" => (TagClass::Normal, local_name!("button"), TAG_FLAG_BTN),
         "section" => (TagClass::Normal, local_name!("section"), TAG_FLAG_CLOSES_P),
@@ -179,7 +191,7 @@ fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u8) {
         "code" => (TagClass::Normal, local_name!("code"), 0),
         "br" => (TagClass::Void, local_name!("br"), 0),
         "hr" => (TagClass::Void, local_name!("hr"), TAG_FLAG_CLOSES_P),
-        "img" => (TagClass::Void, local_name!("img"), 0),
+        "img" => (TagClass::Void, local_name!("img"), TAG_FLAG_IMG),
         "area" => (TagClass::Void, local_name!("area"), 0),
         "param" => (TagClass::Void, local_name!("param"), 0),
         "source" => (TagClass::Void, local_name!("source"), 0),
@@ -199,7 +211,11 @@ fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u8) {
             local_name!("blockquote"),
             TAG_FLAG_CLOSES_P,
         ),
-        "details" => (TagClass::Normal, local_name!("details"), TAG_FLAG_CLOSES_P),
+        "details" => (
+            TagClass::Normal,
+            local_name!("details"),
+            TAG_FLAG_CLOSES_P | TAG_FLAG_DETAILS,
+        ),
         "summary" => (TagClass::Normal, local_name!("summary"), TAG_FLAG_CLOSES_P),
         "dialog" => (TagClass::Normal, local_name!("dialog"), TAG_FLAG_CLOSES_P),
         "fieldset" => (TagClass::Normal, local_name!("fieldset"), TAG_FLAG_CLOSES_P),
@@ -226,6 +242,14 @@ fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u8) {
         "picture" => (TagClass::Normal, local_name!("picture"), 0),
         "video" => (TagClass::Normal, local_name!("video"), 0),
         "audio" => (TagClass::Normal, local_name!("audio"), 0),
+        "selectedcontent" => (
+            TagClass::Normal,
+            {
+                static A: OnceLock<LocalName> = OnceLock::new();
+                A.get_or_init(|| LocalName::from("selectedcontent")).clone()
+            },
+            TAG_FLAG_SELECT_OPT,
+        ),
         // Special HTML5 tree-builder / rawtext / foreign / active tags: defer to html5ever.
         "html" | "head" | "body" | "frameset" | "frame" | "noframes" | "iframe" | "script"
         | "style" | "template" | "svg" | "math" | "table" | "caption" | "colgroup" | "col"
@@ -244,7 +268,7 @@ fn lookup_attr_name(s: &str) -> (LocalName, u8) {
     match s {
         "class" => (local_name!("class"), 0),
         "id" => (local_name!("id"), ATTR_FLAG_NAMED | ATTR_FLAG_ID),
-        "type" => (local_name!("type"), 0),
+        "type" => (local_name!("type"), ATTR_FLAG_TYPE),
         "value" => (local_name!("value"), 0),
         "name" => (local_name!("name"), ATTR_FLAG_NAMED),
         "href" => (local_name!("href"), 0),
@@ -271,7 +295,10 @@ fn lookup_attr_name(s: &str) -> (LocalName, u8) {
         "slot" => (local_name!("slot"), 0),
         "is" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("is")).clone(), 0)
+            (
+                A.get_or_init(|| LocalName::from("is")).clone(),
+                ATTR_FLAG_IS,
+            )
         }
         "action" => (local_name!("action"), 0),
         "method" => (local_name!("method"), 0),
@@ -395,6 +422,8 @@ pub(crate) struct FastParseStats {
     pub(crate) inline_style_count: usize,
     #[allow(dead_code)]
     pub(crate) has_style_attr: bool,
+    pub(crate) html_flags: u16,
+    pub(crate) has_is_attr: bool,
 }
 
 /// SIMD/SWAR scan from `start` for the first byte in `{stop, b'&', b'\r', 0}`.
@@ -600,13 +629,13 @@ enum TagClass {
 #[inline]
 fn has_implicit_close_conflict(
     open_tags: &[InlineTag],
-    tag_flags: u8,
+    tag_flags: u16,
     open_p: u32,
     open_a: u32,
     open_btn: u32,
     open_heading: u32,
 ) -> bool {
-    if open_tags.is_empty() || tag_flags == 0 {
+    if open_tags.is_empty() || (tag_flags & 0xFF) == 0 {
         return false;
     }
     if open_p > 0 && (tag_flags & TAG_FLAG_CLOSES_P) != 0 {
@@ -948,7 +977,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             if open_tag.as_str() != close_tag {
                 return None;
             }
-            let of = open_tag.flags;
+            let of = u16::from(open_tag.flags);
             if (of & (TAG_FLAG_P | TAG_FLAG_A | TAG_FLAG_BTN | TAG_FLAG_HEADING)) != 0 {
                 if (of & TAG_FLAG_P) != 0 {
                     open_p = open_p.saturating_sub(1);
@@ -971,6 +1000,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
         }
         let start = after_lt;
         let mut has_upper = b1.is_ascii_uppercase();
+        let mut has_hyphen = false;
         let mut i = start + 1;
         while i < len {
             let c = TAG_CHAR_TABLE[bytes[i] as usize];
@@ -979,6 +1009,8 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             }
             if c == 2 {
                 has_upper = true;
+            } else if c == 3 {
+                has_hyphen = true;
             }
             i += 1;
         }
@@ -1012,11 +1044,27 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
         ) {
             return None;
         }
+        stats.html_flags |= HTML_HAS_ANY_TAG;
+        if has_hyphen {
+            stats.html_flags |= HTML_HAS_CUSTOM_ELEM;
+        }
+        let is_input_tag = (tag_flags & TAG_FLAG_INPUT) != 0;
+        if (tag_flags & TAG_HTML_FLAG_MASK) != 0 {
+            if is_input_tag {
+                stats.html_flags |= HTML_HAS_INPUT;
+            } else if (tag_flags & TAG_FLAG_IMG) != 0 {
+                stats.html_flags |= HTML_HAS_IMG;
+            } else if (tag_flags & TAG_FLAG_DETAILS) != 0 {
+                stats.html_flags |= HTML_HAS_DETAILS;
+            } else if (tag_flags & TAG_FLAG_SELECT_OPT) != 0 {
+                stats.html_flags |= HTML_HAS_SELECT_OPT;
+            }
+        }
         let tag_owned = if cls == TagClass::Normal {
             if scratch.idx_stack.len() >= MAX_NESTING_DEPTH {
                 return None;
             }
-            Some(InlineTag::from_bytes(tag_str.as_bytes(), tag_flags))
+            Some(InlineTag::from_bytes(tag_str.as_bytes(), tag_flags as u8))
         } else {
             None
         };
@@ -1074,13 +1122,17 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             if !attrs.is_empty() && attrs.iter().any(|a| a.name.local == attr_local) {
                 return None;
             }
-            if attr_flags != 0 {
+            if (attr_flags & (ATTR_FLAG_NAMED | ATTR_FLAG_STYLE | ATTR_FLAG_IS)) != 0 {
                 if (attr_flags & ATTR_FLAG_NAMED) != 0 {
                     stats.has_named_attr = true;
                 }
                 if (attr_flags & ATTR_FLAG_STYLE) != 0 {
                     stats.has_style_attr = true;
                     stats.inline_style_count += 1;
+                    stats.html_flags |= HTML_HAS_STYLE_ATTR;
+                }
+                if (attr_flags & ATTR_FLAG_IS) != 0 {
+                    stats.has_is_attr = true;
                 }
             }
 
@@ -1150,8 +1202,16 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             } else {
                 String::new()
             };
-            if (attr_flags & ATTR_FLAG_ID) != 0 && !val.is_empty() {
-                stats.has_id_attr = true;
+            if (attr_flags & (ATTR_FLAG_ID | ATTR_FLAG_TYPE)) != 0 {
+                if (attr_flags & ATTR_FLAG_ID) != 0 && !val.is_empty() {
+                    stats.has_id_attr = true;
+                }
+                if is_input_tag
+                    && (attr_flags & ATTR_FLAG_TYPE) != 0
+                    && val.eq_ignore_ascii_case("radio")
+                {
+                    stats.html_flags |= HTML_HAS_RADIO_INPUT;
+                }
             }
             if attrs.is_empty() {
                 attrs.reserve(3);
@@ -1233,14 +1293,14 @@ fn attach_top_roots(dom: &DomTree, target: NodeId, roots: &[NodeId], detach_exis
 
 /// Fast single-pass HTML fragment parser & optional combined child replacement
 /// into `target` in `dom`, accepting an optional pre-scanned `(old_inline_styles,
-/// old_stylesheet_elems)` summary from `mutate_html.rs` so the fused single-borrow
-/// replacement skips scanning both old and new subtrees.
+/// old_stylesheet_elems, old_has_id)` summary from `mutate_html.rs` so the fused
+/// single-borrow replacement skips scanning both old and new subtrees.
 pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
     dom: &DomTree,
     target: NodeId,
     html: &str,
     detach_existing: bool,
-    old_style_summary: Option<(usize, usize)>,
+    old_style_summary: Option<(usize, usize, bool)>,
 ) -> Option<FastParseStats> {
     if dom.is_xml_document() {
         return None;
@@ -1372,7 +1432,7 @@ pub(crate) fn try_fast_parse_detached_html(
                 stats.inline_style_count,
                 stats.has_id_attr,
                 false,
-                Some((0, 0)),
+                Some((0, 0, false)),
             )
         {
             materialize_parsed_into_dom(dom, scratch);
@@ -1619,5 +1679,51 @@ mod tests {
             serialize_children(&ref_dom, ref_ul),
             "jQuery 100-item Handlebars HTML must match html5ever byte-for-byte"
         );
+    }
+
+    #[test]
+    fn fast_parse_fused_html_flags_and_is_attr_parity() {
+        let dom = DomTree::new();
+        let host = dom.new_plain_html_element(local_name!("div"), false);
+
+        // Plain text -> zero flags, no `is` attr.
+        let plain = try_fast_replace_fragment_into(&dom, host, "hello world", true).unwrap();
+        assert_eq!(plain.html_flags, 0);
+        assert!(!plain.has_is_attr);
+
+        // TodoMVC checkbox item -> ANY_TAG | INPUT, no radio/style/is/custom/img/details/select.
+        let todo = try_fast_replace_fragment_into(
+            &dom,
+            host,
+            r#"<li><div class="view"><input class="toggle" type="checkbox"><label>radio style is=x</label></div></li>"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(todo.html_flags, HTML_HAS_ANY_TAG | HTML_HAS_INPUT);
+        assert!(!todo.has_is_attr);
+        assert!(!todo.has_id_attr);
+
+        // Uppercase radio input + inline style + img + details + selectedcontent + custom elem + `is`.
+        let rich = try_fast_replace_fragment_into(
+            &dom,
+            host,
+            r#"<INPUT TYPE="RADIO"><img src="a.png"><details><summary>s</summary></details><selectedcontent></selectedcontent><my-widget IS="x-btn" STYLE="opacity:0" ID="w1"></my-widget>"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            rich.html_flags,
+            HTML_HAS_ANY_TAG
+                | HTML_HAS_INPUT
+                | HTML_HAS_RADIO_INPUT
+                | HTML_HAS_IMG
+                | HTML_HAS_DETAILS
+                | HTML_HAS_SELECT_OPT
+                | HTML_HAS_CUSTOM_ELEM
+                | HTML_HAS_STYLE_ATTR
+        );
+        assert!(rich.has_is_attr);
+        assert!(rich.has_id_attr);
+        assert_eq!(rich.inline_style_count, 1);
     }
 }

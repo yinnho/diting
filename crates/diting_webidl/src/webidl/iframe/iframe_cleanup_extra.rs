@@ -1489,6 +1489,7 @@ mod tests {
         crate::set_layout_host(&mut vm, Rc::new(DummyLayoutHost));
         vm.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
+            crate::native::install(scope, g);
             crate::webidl::install_core_bootstrap(scope, g);
             crate::webidl::install_dom_core(scope, g);
             crate::webidl::install_html_core(scope, g);
@@ -1915,5 +1916,347 @@ mod tests {
         })()
         "#;
         assert_eq!(vm.eval_string(js2).unwrap(), "suite2-ok");
+    }
+
+    #[test]
+    fn evict_sw_iframe_client_reclaims_immediately_on_iframe_unload() {
+        let (mut vm, _dom, _core) = boot_iframe_vm();
+        let setup = r#"
+        (() => {
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            void f.contentWindow;
+            globalThis.__swFrame = f;
+            return 'ok';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(setup).unwrap(), "ok");
+
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let el = super::prop_obj(scope, g, "__swFrame").expect("iframe element");
+            let iwin = super::prop_obj(scope, el, "_iframeWin").expect("_iframeWin");
+            crate::webidl::worker::service_worker_clients::attach_iframe_sw_controller(
+                scope,
+                g,
+                el,
+                iwin,
+                "https://speedometer.test/sub/index.html",
+                None,
+            );
+            let before = super::priv_get_arr(scope, g, b"diting#swIframeClients")
+                .map(|a| a.length())
+                .unwrap_or(0);
+            assert_eq!(
+                before, 1,
+                "HTTP iframe should register one entry in diting#swIframeClients"
+            );
+            // Also seed incumbentWindow with the iframe's WindowProxy to verify unload clears it.
+            let proxy = super::priv_get_obj(scope, el, b"diting#iframeWinProxy")
+                .or_else(|| super::prop_obj(scope, el, "_iframeWinProxy"))
+                .unwrap_or(iwin);
+            super::priv_set(scope, g, b"diting#g:incumbentWindow", proxy.into());
+        });
+
+        vm.eval_string(
+            "(() => { const f = globalThis.__swFrame; delete globalThis.__swFrame; f.remove(); })()",
+        )
+        .expect("iframe removal must succeed");
+
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let after = super::priv_get_arr(scope, g, b"diting#swIframeClients")
+                .map(|a| a.length())
+                .unwrap_or(0);
+            assert_eq!(
+                after, 0,
+                "removing iframe must immediately evict its diting#swIframeClients entry without waiting for 32"
+            );
+            assert!(
+                super::priv_get_obj(scope, g, b"diting#g:incumbentWindow").is_none(),
+                "unloading iframe must clear stale diting#g:incumbentWindow pointing to its window/proxy"
+            );
+            assert!(
+                crate::webidl::core::v8_util::priv_get_fn(scope, g, b"diting#g:hitTarget")
+                    .is_some(),
+                "diting#g:hitTarget CDP helper function must remain intact"
+            );
+        });
+    }
+
+    #[test]
+    fn detached_shadow_and_template_coexistence_preserves_stamping_gc_and_events() {
+        let (mut vm, dom, _core) = boot_iframe_vm();
+
+        // Keep an unrelated detached shadow host and detached <template> alive so
+        // `has_shadow_roots() && has_template_hosts()` stay true globally.
+        let seed = r#"
+        (() => {
+            const shHost = document.createElement('div');
+            const sr = shHost.attachShadow({ mode: 'open' });
+            sr.appendChild(document.createElement('span'));
+            globalThis.__unrelatedShadowHost = shHost;
+
+            const tpl = document.createElement('template');
+            tpl.innerHTML = '<i>seed</i>';
+            globalThis.__unrelatedTmpl = tpl;
+            return 'seeded';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(seed).unwrap(), "seeded");
+        {
+            let rv = dom.read_view();
+            assert!(
+                rv.has_shadow_roots(),
+                "precondition: unrelated shadow root must exist"
+            );
+            assert!(
+                rv.has_template_hosts(),
+                "precondition: unrelated template host must exist"
+            );
+        }
+
+        // 1. Creation-realm stamping on plain, shadow, and <template> subtrees
+        //    under global has_shadow && has_tmpl (including include_root=false).
+        let stamp_js = r#"
+        (() => {
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const fw = f.contentWindow;
+            const ok = fw.eval(`
+                const plain = document.createElement('div');
+                plain.innerHTML = '<section><span class="p">hi</span><b>ok</b></section>';
+                const tplWrap = document.createElement('div');
+                tplWrap.innerHTML = '<template><p class="in-tpl">t</p></template>';
+                const tpl = tplWrap.firstChild;
+                const tplP = tpl.content.querySelector('p');
+                const shHost = document.createElement('div');
+                const sr = shHost.attachShadow({ mode: 'open' });
+                sr.innerHTML = '<em class="in-sr">s</em>';
+                const srEm = sr.querySelector('em');
+                plain.querySelector('span') instanceof HTMLSpanElement
+                    && tpl instanceof HTMLTemplateElement
+                    && tpl.content instanceof DocumentFragment
+                    && tplP instanceof HTMLParagraphElement
+                    && srEm instanceof HTMLElement
+            `);
+            globalThis.__stampIframe = f;
+            // Build a host with both a shadow root and a <template> child on the
+            // main document to verify stamp_subtree_creation_realm(..., false).
+            const probe = document.createElement('div');
+            const probeSr = probe.attachShadow({ mode: 'open' });
+            const probeSrChild = document.createElement('span');
+            probeSr.appendChild(probeSrChild);
+            const probeTpl = document.createElement('template');
+            const probeTplChild = document.createElement('p');
+            probeTpl.content.appendChild(probeTplChild);
+            probe.appendChild(probeTpl);
+            globalThis.__probeHost = probe;
+            globalThis.__probeSr = probeSr;
+            globalThis.__probeSrChild = probeSrChild;
+            globalThis.__probeTpl = probeTpl;
+            globalThis.__probeTplContent = probeTpl.content;
+            globalThis.__probeTplChild = probeTplChild;
+            return ok ? 'stamp-ok' : 'stamp-bad';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(stamp_js).unwrap(), "stamp-ok");
+
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let f = super::prop_obj(scope, g, "__stampIframe").expect("iframe");
+            let iwin = super::prop_obj(scope, f, "_iframeWin").expect("_iframeWin");
+            let rid = crate::webidl::iframe::iframe_proto::win_realm_id(scope, iwin);
+            assert_ne!(rid, 0, "iframe must have a nonzero creation-realm ID");
+            let nid_of = |sc: &mut v8::PinScope<'_, '_>, key: &str| -> i32 {
+                let o = super::prop_obj(sc, g, key).expect(key);
+                crate::dom_wrapper::dom_node_nid(sc, o).expect("nid")
+            };
+            let host_nid = nid_of(scope, "__probeHost");
+            let sr_nid = nid_of(scope, "__probeSr");
+            let sr_child_nid = nid_of(scope, "__probeSrChild");
+            let tpl_nid = nid_of(scope, "__probeTpl");
+            let tpl_content_nid = nid_of(scope, "__probeTplContent");
+            let tpl_child_nid = nid_of(scope, "__probeTplChild");
+            crate::dom_wrapper::stamp_subtree_creation_realm(scope, host_nid, rid, false);
+            assert_eq!(
+                crate::dom_wrapper::node_creation_realm(scope, host_nid),
+                0,
+                "include_root=false must leave root_nid unstamped"
+            );
+            for (label, nid) in [
+                ("shadowRoot", sr_nid),
+                ("shadowChild", sr_child_nid),
+                ("template", tpl_nid),
+                ("templateContent", tpl_content_nid),
+                ("templateChild", tpl_child_nid),
+            ] {
+                assert_eq!(
+                    crate::dom_wrapper::node_creation_realm(scope, nid),
+                    rid,
+                    "stamp_subtree_creation_realm must stamp {label}"
+                );
+            }
+        });
+        vm.eval_string(
+            "(() => { \
+                const f = globalThis.__stampIframe; \
+                for (const k of ['__stampIframe','__probeHost','__probeSr','__probeSrChild','__probeTpl','__probeTplContent','__probeTplChild']) delete globalThis[k]; \
+                f.remove(); \
+            })()",
+        )
+        .unwrap();
+        for _ in 0..3 {
+            vm.with_scope(|scope| {
+                scope.low_memory_notification();
+                crate::dom_wrapper::drain_pending_gc(scope);
+            });
+        }
+
+        // 2. Plain detached leaves & subtrees reclaim under global has_shadow && has_tmpl,
+        //    while detached shadow/template subtrees with a live descendant stay retained.
+        let nodes_before_churn = dom.len();
+        let gc_setup = r#"
+        (() => {
+            const churn = [];
+            for (let i = 0; i < 200; i++) {
+                churn.push(document.createElement('div'));
+            }
+            for (let i = 0; i < 50; i++) {
+                const d = document.createElement('div');
+                d.innerHTML = '<ul><li>a</li><li>b</li><li>c</li></ul>';
+                churn.push(d);
+            }
+            globalThis.__churn = churn;
+            // Keep ONLY inner descendants of a detached shadow host and detached <template>.
+            const pinHost = document.createElement('div');
+            const pinSr = pinHost.attachShadow({ mode: 'open' });
+            const pinSrSpan = document.createElement('span');
+            pinSr.appendChild(pinSrSpan);
+            globalThis.__pinSrSpan = pinSrSpan;
+
+            const pinTpl = document.createElement('template');
+            const pinTplP = document.createElement('p');
+            pinTpl.content.appendChild(pinTplP);
+            globalThis.__pinTplP = pinTplP;
+            return 'churn-done';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(gc_setup).unwrap(), "churn-done");
+        let nodes_after_churn = dom.len();
+        assert!(
+            nodes_after_churn >= nodes_before_churn + 500,
+            "expected detached churn nodes before GC"
+        );
+        vm.eval_string("delete globalThis.__churn").unwrap();
+        for _ in 0..3 {
+            vm.with_scope(|scope| {
+                scope.low_memory_notification();
+                crate::dom_wrapper::drain_pending_gc(scope);
+            });
+        }
+        let nodes_after_gc = dom.len();
+        assert!(
+            nodes_after_gc <= nodes_before_churn + 24,
+            "plain detached leaves/subtrees must reclaim under global shadow+template: before={nodes_before_churn}, after_gc={nodes_after_gc}"
+        );
+        let pin_check = r#"
+        (() => {
+            const okSr = globalThis.__pinSrSpan.getRootNode().host.tagName === 'DIV';
+            const okTpl = globalThis.__pinTplP.parentNode && globalThis.__pinTplP.parentNode.nodeType === 11;
+            delete globalThis.__pinSrSpan;
+            delete globalThis.__pinTplP;
+            return (okSr && okTpl) ? 'retained-ok' : 'retained-bad';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(pin_check).unwrap(), "retained-ok");
+        for _ in 0..3 {
+            vm.with_scope(|scope| {
+                scope.low_memory_notification();
+                crate::dom_wrapper::drain_pending_gc(scope);
+            });
+        }
+        assert_eq!(
+            dom.shadow_root_count(),
+            1,
+            "dropped detached shadow subtree must reclaim leaving only the unrelated shadow root"
+        );
+
+        // 3. Plain light-DOM and Shadow DOM event dispatch (composed, non-composed,
+        //    slotted, direct ShadowRoot target, and closed shadow root) under global has_any_sr.
+        let ev_js = r#"
+        (() => {
+            // (a) Plain light-DOM dispatch (path never touches shadow)
+            const lp = document.createElement('div');
+            const lc = document.createElement('button');
+            lp.appendChild(lc);
+            document.body.appendChild(lp);
+            const lightLog = [];
+            lc.addEventListener('plain-ev', e => lightLog.push('c:' + (e.target === lc) + ':' + (e.composedPath()[0] === lc && e.composedPath()[1] === lp)));
+            lp.addEventListener('plain-ev', e => lightLog.push('p:' + (e.target === lc)));
+            lc.dispatchEvent(new CustomEvent('plain-ev', { bubbles: true }));
+
+            // (b) Open shadow DOM: composed retargeting, non-composed containment,
+            //     slotted light child, and direct ShadowRoot dispatch.
+            const host = document.createElement('div');
+            const sr = host.attachShadow({ mode: 'open' });
+            const slot = document.createElement('slot');
+            const inner = document.createElement('span');
+            sr.appendChild(slot);
+            sr.appendChild(inner);
+            const slotted = document.createElement('b');
+            host.appendChild(slotted);
+            document.body.appendChild(host);
+
+            const compLog = [];
+            inner.addEventListener('c-ev', e => compLog.push('in:' + (e.target === inner)));
+            host.addEventListener('c-ev', e => compLog.push('host:' + (e.target === host)));
+            inner.dispatchEvent(new CustomEvent('c-ev', { bubbles: true, composed: true }));
+
+            const nonCompLog = [];
+            inner.addEventListener('nc-ev', () => nonCompLog.push('in'));
+            sr.addEventListener('nc-ev', () => nonCompLog.push('sr'));
+            host.addEventListener('nc-ev', () => nonCompLog.push('host'));
+            inner.dispatchEvent(new CustomEvent('nc-ev', { bubbles: true, composed: false }));
+
+            const slotLog = [];
+            slot.addEventListener('sl-ev', () => slotLog.push('slot'));
+            host.addEventListener('sl-ev', () => slotLog.push('host'));
+            slotted.dispatchEvent(new CustomEvent('sl-ev', { bubbles: true, composed: true }));
+
+            const directSrLog = [];
+            sr.addEventListener('sr-ev', e => directSrLog.push('sr:' + (e.target === sr)));
+            host.addEventListener('sr-ev', e => directSrLog.push('host:' + (e.target === host)));
+            sr.dispatchEvent(new CustomEvent('sr-ev', { bubbles: true, composed: true }));
+
+            // (c) Closed shadow root hides internal nodes from host's composedPath()
+            const chost = document.createElement('div');
+            const csr = chost.attachShadow({ mode: 'closed' });
+            const cinner = document.createElement('span');
+            csr.appendChild(cinner);
+            document.body.appendChild(chost);
+            let closedOk = false;
+            chost.addEventListener('cl-ev', e => {
+                const p = e.composedPath();
+                closedOk = e.target === chost && !p.includes(csr) && !p.includes(cinner);
+            });
+            cinner.dispatchEvent(new CustomEvent('cl-ev', { bubbles: true, composed: true }));
+
+            lp.remove();
+            host.remove();
+            chost.remove();
+            delete globalThis.__unrelatedShadowHost;
+            delete globalThis.__unrelatedTmpl;
+
+            return JSON.stringify({ lightLog, compLog, nonCompLog, slotLog, directSrLog, closedOk });
+        })()
+        "#;
+        let ev_out = vm
+            .eval_string(ev_js)
+            .expect("event dispatch test must succeed");
+        assert_eq!(
+            ev_out,
+            r#"{"lightLog":["c:true:true","p:true"],"compLog":["in:true","host:true"],"nonCompLog":["in","sr"],"slotLog":["slot","host"],"directSrLog":["sr:true","host:true"],"closedOk":true}"#
+        );
     }
 }

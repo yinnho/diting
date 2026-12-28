@@ -997,14 +997,27 @@ pub fn write_dom_fields(
     if (brand_flags & DOM_BRAND_DOCUMENT) != 0 {
         table_gc::mark_non_html_doc_present(scope);
     }
+    write_dom_fields_unchecked(scope, obj, nid, brand_flags);
+}
+
+/// Stamp `nid` and `brand_flags` without latching `has_non_html_doc` (for HTML
+/// `text/html` inert `<template>` documents).
+#[inline]
+pub(crate) fn write_dom_fields_unchecked(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    nid: i32,
+    brand_flags: i32,
+) {
     if obj.internal_field_count() == DOM_PACKED_FIELD_COUNT {
         stamp_dom_packed(obj, (nid >= 0).then_some(nid), brand_flags);
         return;
     }
-    let nid_v = v8::Integer::new(scope, nid);
-    let brand_v = v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand_flags);
-    obj.set_internal_field(0, nid_v.into());
-    obj.set_internal_field(1, brand_v.into());
+    obj.set_internal_field(0, v8::Integer::new(scope, nid).into());
+    obj.set_internal_field(
+        1,
+        v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand_flags).into(),
+    );
 }
 
 #[inline]

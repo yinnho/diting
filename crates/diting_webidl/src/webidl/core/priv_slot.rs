@@ -2,6 +2,11 @@
 //! V8 152 snapshot-serializable, zero ephemeron `WeakMap` overhead, zero
 //! `globalThis.__diting_*` property pollution).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::{Rc, Weak};
+
 use v8::{self, Local};
 
 use super::{as_arr, as_fn, as_map, as_obj, as_set, istr};
@@ -9,15 +14,175 @@ use crate::webidl::finalize::finalize_window::{
     RawCb, alloc_patch_slot, make_native_fn, read_patch_slot,
 };
 
+#[derive(Default)]
+pub(crate) struct FxByteHasher(u64);
+
+impl Hasher for FxByteHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u64::from(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
+    }
+}
+
+pub(crate) type PrivKeyMap =
+    HashMap<Box<[u8]>, v8::Global<v8::Private>, BuildHasherDefault<FxByteHasher>>;
+
+const PRIV_KEY_CACHE_CAP: usize = 512;
+
+/// Isolate-slot owner for cached `v8::Global<v8::Private>` handles.
+///
+/// Safety invariant: `v8::Global<v8::Private>` handles live exclusively inside
+/// an Isolate slot (`scope.set_slot`), never in `WebidlRealmState` or
+/// `IsolateFastPtrs`, so `v8::Isolate::drop` drops them before V8 heap
+/// teardown. On drop, every linked `IsolateFastPtrs::priv_keys` pointer is
+/// nulled out so no dangling pointer can ever be observed.
+struct PrivKeyCacheOwner {
+    map: Box<RefCell<PrivKeyMap>>,
+    linked_fps: RefCell<Vec<Weak<crate::dom_wrapper::IsolateFastPtrs>>>,
+}
+
+impl Drop for PrivKeyCacheOwner {
+    fn drop(&mut self) {
+        for w in self.linked_fps.get_mut().drain(..) {
+            if let Some(fp) = w.upgrade() {
+                fp.priv_keys.set(std::ptr::null());
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn priv_key_bytes_cold<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &[u8],
+) -> Local<'s, v8::Private> {
+    let k = istr(scope, name);
+    let pk = v8::Private::for_api(scope, Some(k));
+    // Only populate the Isolate slot cache when `IsolateFastPtrs` is active
+    // (automatically skipped during snapshot bake where `dom_tree` is `None`
+    // and `SnapshotCreator::create_blob` requires zero live `v8::Global`s).
+    let link_info = crate::dom_wrapper::fast_ptrs_from_iso(scope).map(|fp| {
+        let existing_ptr = fp.priv_keys.get();
+        let st_ptr = fp.realm_state.get();
+        let fp_weak = if !st_ptr.is_null() {
+            // SAFETY: `fp.alive && fp.active` guarantees `realm_state` is live.
+            Some(Rc::downgrade(&unsafe { &*st_ptr }.fast_ptrs))
+        } else {
+            None
+        };
+        (existing_ptr, fp_weak)
+    });
+    let Some((existing_ptr, fp_weak)) = link_info else {
+        return pk;
+    };
+    let map_ptr: *const RefCell<PrivKeyMap> = if !existing_ptr.is_null() {
+        existing_ptr
+    } else {
+        let Some(weak) = fp_weak else {
+            return pk;
+        };
+        let mut weak_opt = Some(weak);
+        let existing_owner_ptr: Option<*const RefCell<PrivKeyMap>> =
+            scope.get_slot::<PrivKeyCacheOwner>().map(|owner| {
+                if let Ok(mut fps) = owner.linked_fps.try_borrow_mut() {
+                    fps.retain(|w| w.strong_count() > 0);
+                    if let Some(w) = weak_opt.take() {
+                        fps.push(w);
+                    }
+                    std::ptr::from_ref(owner.map.as_ref())
+                } else {
+                    std::ptr::null()
+                }
+            });
+        let ptr = match existing_owner_ptr {
+            Some(p) if !p.is_null() => p,
+            Some(_) => return pk,
+            None => {
+                let map = Box::new(RefCell::new(PrivKeyMap::default()));
+                let p = std::ptr::from_ref(map.as_ref());
+                let owner = PrivKeyCacheOwner {
+                    map,
+                    linked_fps: RefCell::new(weak_opt.into_iter().collect()),
+                };
+                scope.set_slot(owner);
+                p
+            }
+        };
+        if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+            fp.priv_keys.set(ptr);
+        }
+        ptr
+    };
+    // SAFETY: `map_ptr` points to the heap-boxed `RefCell<PrivKeyMap>` owned
+    // by `PrivKeyCacheOwner` in `scope`'s live Isolate slot table.
+    let map_cell = unsafe { &*map_ptr };
+    let need_insert = map_cell
+        .try_borrow()
+        .is_ok_and(|m| m.len() < PRIV_KEY_CACHE_CAP && !m.contains_key(name));
+    if need_insert {
+        let g = v8::Global::new(scope, pk);
+        if let Ok(mut m) = map_cell.try_borrow_mut()
+            && m.len() < PRIV_KEY_CACHE_CAP
+        {
+            m.insert(Box::<[u8]>::from(name), g);
+        }
+    }
+    pk
+}
+
 /// Internalized `v8::Private` key for hidden per-object slots (invisible to JS,
-/// zero ephemeron WeakMap overhead, zero `alloc_patch_slot`).
+/// zero ephemeron WeakMap overhead, zero `alloc_patch_slot`). Cached per-Isolate
+/// via `IsolateFastPtrs::priv_keys` to avoid repeated `StringTable` +
+/// `v8::Private::for_api` FFI crossings on hot DOM/WebIDL paths.
 #[inline]
 pub(crate) fn priv_key_bytes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &[u8],
 ) -> Local<'s, v8::Private> {
-    let k = istr(scope, name);
-    v8::Private::for_api(scope, Some(k))
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let ptr = fp.priv_keys.get();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` is nulled by both `PrivKeyCacheOwner::drop` and
+            // `IsolateFastPtrs::invalidate`, so it always points to a live
+            // heap-boxed `RefCell<PrivKeyMap>` belonging to this Isolate.
+            let map_cell = unsafe { &*ptr };
+            if let Ok(map) = map_cell.try_borrow()
+                && let Some(g) = map.get(name)
+            {
+                return Local::new(scope, g);
+            }
+        }
+    }
+    priv_key_bytes_cold(scope, name)
 }
 
 #[inline]

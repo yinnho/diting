@@ -500,6 +500,8 @@ fn walk_dom_event_path_raw(
     let mut inline_attr_overflow: Vec<bool> = Vec::new();
     let mut tail_nid = start_nid;
     let mut tail_is_doc = false;
+    let mut path_touched_shadow = false;
+    let mut broke_early = false;
 
     let mut cur_id = start_id;
     for idx in 0..4096usize {
@@ -522,6 +524,7 @@ fn walk_dom_event_path_raw(
                     (Some(p), false)
                 }
             } else if has_any_sr && let Some(host_id) = view.shadow_host(cur_id) {
+                path_touched_shadow = true;
                 if composed || light_tree_contains_nid(&view, host_id, start_id) {
                     (Some(host_id), false)
                 } else {
@@ -544,6 +547,7 @@ fn walk_dom_event_path_raw(
         }
         match step {
             (Some(p), true) => {
+                path_touched_shadow = true;
                 if let Some(slot_id) = d.0.assigned_slot(cur_id) {
                     cur_id = slot_id;
                 } else {
@@ -553,8 +557,14 @@ fn walk_dom_event_path_raw(
             (Some(next_id), false) => {
                 cur_id = next_id;
             }
-            (None, _) => break,
+            (None, _) => {
+                broke_early = true;
+                break;
+            }
         }
+    }
+    if has_any_sr && !broke_early {
+        path_touched_shadow = true;
     }
 
     let connected_main = d.is_connected(start_nid);
@@ -563,7 +573,7 @@ fn walk_dom_event_path_raw(
     let mut has_closed_shadow = false;
     let mut orig_in_shadow = false;
 
-    if has_any_sr {
+    if path_touched_shadow {
         let view = d.0.read_view();
         let len = nids.len();
         meta.resize(

@@ -27,6 +27,40 @@ pub(crate) use oof::{
     run_incremental_taffy_solve,
 };
 
+/// Parent-applied Taffy child style fields carried across an in-place splice
+/// when the splice root's own `ComputedStyle` did not change (`collapse_adjacent_sibling_margins`,
+/// `stretch_block_children_in_aligned_parent`, `fix_flex_basis_carry`, `float_flow::mark`).
+#[derive(Clone, Copy)]
+pub(crate) struct PreservedChildStyle {
+    pub(crate) margin: diting_taffy::geometry::Rect<diting_taffy::style::LengthPercentageAuto>,
+    align_self: Option<diting_taffy::style::AlignSelf>,
+    flex_basis: diting_taffy::style::Dimension,
+    flex_shrink: f32,
+    clear: diting_taffy::style::Clear,
+}
+
+impl PreservedChildStyle {
+    #[inline]
+    pub(crate) fn capture(st: &diting_taffy::Style) -> Self {
+        Self {
+            margin: st.margin,
+            align_self: st.align_self,
+            flex_basis: st.flex_basis,
+            flex_shrink: st.flex_shrink,
+            clear: st.clear,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply_to(self, st: &mut diting_taffy::Style) {
+        st.margin = self.margin;
+        st.align_self = self.align_self;
+        st.flex_basis = self.flex_basis;
+        st.flex_shrink = self.flex_shrink;
+        st.clear = self.clear;
+    }
+}
+
 pub(crate) fn taffy_ancestor_matches(
     taffy_tree: &FlowTree<TextLeaf>,
     mut cur: Option<diting_taffy::tree::NodeId>,
@@ -768,6 +802,7 @@ pub(crate) fn choose_splice_root(
     dirty_dom: NodeId,
     root_id: NodeId,
     structural_change: bool,
+    own_style_dirty: bool,
 ) -> Option<NodeId> {
     if dirty_dom == root_id {
         return None;
@@ -787,10 +822,27 @@ pub(crate) fn choose_splice_root(
     });
     let abs_needs_cb_lift = !can_direct_oof_splice
         && dirty_st.is_some_and(|s| s.position == Some(PositionMode::Absolute));
+    let can_keep_self_in_block = !own_style_dirty
+        && dirty_st.is_some_and(|s| {
+            matches!(
+                s.display,
+                None | Some(CssDisplay::Block | CssDisplay::Flex | CssDisplay::Grid)
+            ) && s.float_side.is_none()
+                && !is_oof_pos(s)
+        })
+        && dom_to_taffy.contains_key(&dirty_dom)
+        && !solved.flattened.contains_key(&dirty_dom)
+        && !tree
+            .with_node(dirty_dom, |n| {
+                n.as_element().is_some_and(|e| e.local.as_str() == "br")
+            })
+            .unwrap_or(false);
     let mut cur = if can_direct_oof_splice {
         dirty_dom
     } else if abs_needs_cb_lift {
         find_oof_cb_dom(tree, styles, dirty_dom, root_id)?
+    } else if can_keep_self_in_block {
+        dirty_dom
     } else if dirty_st
         .is_some_and(|s| s.display == Some(CssDisplay::None) || s.float_side.is_some())
         || !dom_to_taffy.contains_key(&dirty_dom)

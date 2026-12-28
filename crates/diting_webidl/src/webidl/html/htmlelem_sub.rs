@@ -38,23 +38,33 @@ pub(crate) fn appropriate_template_owner_doc<'s>(
     {
         return inert;
     }
-    if let Some(doc_ctor) = prop_fn(scope, global, "Document")
-        && let Some(inert) = doc_ctor.new_instance(scope, &[])
-    {
+    if let Some(doc_ctor) = prop_fn(scope, global, "Document") {
         let src_ct = prop_str(scope, doc, "contentType").unwrap_or_else(|| "text/html".to_string());
         let ct_s = if src_ct.is_empty() {
             "text/html"
         } else {
             src_ct.as_str()
         };
-        let ct = v8_str(scope, ct_s);
-        let bt = v8::Boolean::new(scope, true);
-        def_own_hidden(scope, inert, "_contentType", ct.into());
-        def_own_hidden(scope, inert, "_isInertTemplateDoc", bt.into());
-        def_own_hidden(scope, inert, "_templateParentDoc", doc.into());
-        def_own_hidden(scope, doc, "_inertTemplateDoc", inert.into());
-        crate::webidl::dom::domcore_node_tree::mark_foreign_doc_active(scope, global);
-        return inert;
+        let is_html = ct_s.eq_ignore_ascii_case("text/html");
+        let inert_opt = if is_html {
+            crate::webidl::dom::domcore_doc::with_inert_html_tpl_doc(|| {
+                doc_ctor.new_instance(scope, &[])
+            })
+        } else {
+            doc_ctor.new_instance(scope, &[])
+        };
+        if let Some(inert) = inert_opt {
+            if !is_html {
+                let ct = v8_str(scope, ct_s);
+                def_own_hidden(scope, inert, "_contentType", ct.into());
+            }
+            let bt = v8::Boolean::new(scope, true);
+            def_own_hidden(scope, inert, "_isInertTemplateDoc", bt.into());
+            def_own_hidden(scope, inert, "_templateParentDoc", doc.into());
+            def_own_hidden(scope, doc, "_inertTemplateDoc", inert.into());
+            crate::webidl::dom::domcore_node_tree::mark_foreign_doc_active(scope, global);
+            return inert;
+        }
     }
     doc
 }

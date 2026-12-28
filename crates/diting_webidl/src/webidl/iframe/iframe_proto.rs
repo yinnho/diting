@@ -1178,6 +1178,7 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
         b"diting#g:tiFocused",
         b"diting#g:clickTarget",
         b"diting#g:spaceActiveEl",
+        b"diting#g:nextSpvTarget",
     ] {
         if let Some(el) = priv_get_obj(scope, top_global, slot) {
             let matches_doc = prop_obj(scope, el, "_ownerDoc")
@@ -1190,6 +1191,20 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
             if matches_doc || matches_rid {
                 priv_set(scope, top_global, slot, nl);
             }
+        }
+    }
+    if let Some(w) = win_opt
+        && let Some(inc) = priv_get_obj(scope, top_global, b"diting#g:incumbentWindow")
+    {
+        let unwrapped = super::iframe_context::unwrap_iframe_win(scope, inc);
+        let matches_proxy = super::iframe_nav::frame_el_of_win(scope, w)
+            .and_then(|fe| {
+                priv_get_obj(scope, fe, b"diting#iframeWinProxy")
+                    .or_else(|| prop_obj(scope, fe, "_iframeWinProxy"))
+            })
+            .is_some_and(|p| p.strict_equals(inc.into()));
+        if inc.strict_equals(w.into()) || unwrapped.strict_equals(w.into()) || matches_proxy {
+            priv_set(scope, top_global, b"diting#g:incumbentWindow", nl);
         }
     }
     crate::webidl::dom::events_handlers::release_pointer_capture_for_doc(

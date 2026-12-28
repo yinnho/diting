@@ -193,7 +193,8 @@ impl DomWrapperTable {
     }
 
     /// Stackless preorder live-wrapper scan over an already-borrowed `DomReadView`
-    /// (zero `Vec` allocation when `!has_shadow && !has_tmpl`), indexing `dense`
+    /// (zero heap allocation on plain subtrees even when unrelated shadow roots
+    /// or `<template>` hosts exist elsewhere in `DomTree`), indexing `dense`
     /// directly so unmaterialized nodes (`None`) skip in one branch.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn has_live_in_subtree_view(
@@ -212,10 +213,12 @@ impl DomWrapperTable {
         let root_id = diting_dom::NodeId::new(root as u32);
         let dense_len = self.dense.len();
         let has_overflow = !self.overflow.is_empty();
-        if !has_shadow && !has_tmpl {
-            let cap = view.node_slot_count().min(200_000);
-            let mut steps = 0usize;
-            let mut cur = root_id;
+        let cap = view.node_slot_count().min(200_000);
+        let mut steps = 0usize;
+        let mut extra_roots: Vec<diting_dom::NodeId> = Vec::new();
+        let mut next_sub_root = Some(root_id);
+        while let Some(sub_root) = next_sub_root {
+            let mut cur = sub_root;
             loop {
                 steps += 1;
                 if steps > cap {
@@ -242,13 +245,24 @@ impl DomWrapperTable {
                 let Some(cur_node) = view.get(cur) else {
                     break;
                 };
+                if has_shadow && let Some(sr) = view.shadow_root(cur) {
+                    extra_roots.push(sr);
+                }
+                if has_tmpl
+                    && let diting_dom::NodeData::Element {
+                        template_contents: Some(tc),
+                        ..
+                    } = &cur_node.data
+                {
+                    extra_roots.push(*tc);
+                }
                 if let Some(child) = cur_node.first_child
                     && child != cur
                 {
                     cur = child;
                     continue;
                 }
-                if cur == root_id {
+                if cur == sub_root {
                     break;
                 }
                 if let Some(next) = cur_node.next_sibling
@@ -260,15 +274,15 @@ impl DomWrapperTable {
                 let mut parent = cur_node.parent;
                 loop {
                     let Some(p) = parent else {
-                        cur = root_id;
+                        cur = sub_root;
                         break;
                     };
-                    if p == root_id {
-                        cur = root_id;
+                    if p == sub_root {
+                        cur = sub_root;
                         break;
                     }
                     let Some(pnode) = view.get(p) else {
-                        cur = root_id;
+                        cur = sub_root;
                         break;
                     };
                     if let Some(next) = pnode.next_sibling
@@ -279,46 +293,14 @@ impl DomWrapperTable {
                     }
                     parent = pnode.parent.filter(|&gp| gp != p);
                 }
-                if cur == root_id {
+                if cur == sub_root {
                     break;
                 }
             }
-            return false;
-        }
-        let mut stack = vec![root_id];
-        let mut seen = HashSet::new();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) || seen.len() > 200_000 {
-                continue;
+            if steps > cap {
+                break;
             }
-            let n = id.raw() as i32;
-            if self.is_live_or_arm(n, arm_survivors) || pinned.is_some_and(|p| p.contains(&n)) {
-                return true;
-            }
-            if let Some(ref mut out) = visited_out {
-                out.push(n);
-            }
-            let Some(node) = view.get(id) else {
-                continue;
-            };
-            let mut child = node.first_child;
-            while let Some(cid) = child {
-                if cid == id {
-                    break;
-                }
-                stack.push(cid);
-                child = view.get(cid).and_then(|cn| cn.next_sibling);
-            }
-            if has_shadow && let Some(sr) = view.shadow_root(id) {
-                stack.push(sr);
-            }
-            if let diting_dom::NodeData::Element {
-                template_contents: Some(tc),
-                ..
-            } = &node.data
-            {
-                stack.push(*tc);
-            }
+            next_sub_root = extra_roots.pop();
         }
         false
     }
@@ -393,65 +375,77 @@ fn collect_subtrees_nids_inner(dom: DirectDom<'_>, roots: &[i32]) -> Vec<i32> {
     let view = dom.0.read_view();
     let has_shadow = view.has_shadow_roots();
     let has_tmpl = view.has_template_hosts();
+    let cap = view.node_slot_count().min(200_000);
     let mut out = Vec::with_capacity(roots.len().saturating_mul(4));
-    let mut stack = Vec::with_capacity(roots.len().saturating_mul(2));
-    if !has_shadow && !has_tmpl {
-        let cap = view.node_slot_count().min(200_000);
-        for &r in roots {
-            if r >= 0 {
-                stack.push(diting_dom::NodeId::new(r as u32));
-            }
+    let mut extra_roots: Vec<diting_dom::NodeId> = Vec::new();
+    for &r in roots {
+        if r < 0 {
+            continue;
         }
-        while let Some(id) = stack.pop() {
-            if out.len() >= cap {
-                break;
-            }
-            out.push(id.raw() as i32);
-            let Some(node) = view.get(id) else {
-                continue;
-            };
-            let mut child = node.first_child;
-            while let Some(cid) = child {
-                if cid == id {
+        let mut next_sub_root = Some(diting_dom::NodeId::new(r as u32));
+        while let Some(sub_root) = next_sub_root {
+            let mut cur = sub_root;
+            loop {
+                if out.len() >= cap {
+                    return out;
+                }
+                out.push(cur.raw() as i32);
+                let Some(cur_node) = view.get(cur) else {
+                    break;
+                };
+                if has_shadow && let Some(sr) = view.shadow_root(cur) {
+                    extra_roots.push(sr);
+                }
+                if has_tmpl
+                    && let diting_dom::NodeData::Element {
+                        template_contents: Some(tc),
+                        ..
+                    } = &cur_node.data
+                {
+                    extra_roots.push(*tc);
+                }
+                if let Some(child) = cur_node.first_child
+                    && child != cur
+                {
+                    cur = child;
+                    continue;
+                }
+                if cur == sub_root {
                     break;
                 }
-                stack.push(cid);
-                child = view.get(cid).and_then(|n| n.next_sibling);
+                if let Some(next) = cur_node.next_sibling
+                    && next != cur
+                {
+                    cur = next;
+                    continue;
+                }
+                let mut parent = cur_node.parent;
+                loop {
+                    let Some(p) = parent else {
+                        cur = sub_root;
+                        break;
+                    };
+                    if p == sub_root {
+                        cur = sub_root;
+                        break;
+                    }
+                    let Some(pnode) = view.get(p) else {
+                        cur = sub_root;
+                        break;
+                    };
+                    if let Some(next) = pnode.next_sibling
+                        && next != p
+                    {
+                        cur = next;
+                        break;
+                    }
+                    parent = pnode.parent.filter(|&gp| gp != p);
+                }
+                if cur == sub_root {
+                    break;
+                }
             }
-        }
-        return out;
-    }
-    let mut seen = HashSet::with_capacity(roots.len().saturating_mul(4));
-    for &r in roots {
-        if r >= 0 {
-            stack.push(diting_dom::NodeId::new(r as u32));
-        }
-    }
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) || seen.len() > 200_000 {
-            continue;
-        }
-        out.push(id.raw() as i32);
-        let Some(node) = view.get(id) else {
-            continue;
-        };
-        let mut child = node.first_child;
-        while let Some(cid) = child {
-            if cid == id {
-                break;
-            }
-            stack.push(cid);
-            child = view.get(cid).and_then(|n| n.next_sibling);
-        }
-        if has_shadow && let Some(sr) = view.shadow_root(id) {
-            stack.push(sr);
-        }
-        if let diting_dom::NodeData::Element {
-            template_contents: Some(tc),
-            ..
-        } = &node.data
-        {
-            stack.push(*tc);
+            next_sub_root = extra_roots.pop();
         }
     }
     out
@@ -669,17 +663,15 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
             if nid < 0 {
                 continue;
             }
-            let Some(node) = view.get(diting_dom::NodeId::new(nid as u32)) else {
+            let id = diting_dom::NodeId::new(nid as u32);
+            let Some(node) = view.get(id) else {
                 // Node already freed: clear any stale dead weak slot without arming.
                 tbl.clear_dead_weak(nid);
                 continue;
             };
             // Fast short-circuit for siblings/children of a root already checked
             // in this pass (skipping `is_live_or_arm`, ancestor walk, and hashing).
-            if !has_shadow
-                && !has_tmpl
-                && let Some(p) = node.parent
-            {
+            if let Some(p) = node.parent {
                 let p_raw = p.raw() as i32;
                 if p_raw == last_parent || p_raw == last_root {
                     continue;
@@ -688,40 +680,44 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
             if tbl.is_live_or_arm(nid, arm_survivors) {
                 continue;
             }
-            // Fast path for unnested detached leaves & sibling-leaf dedup.
-            let root = if !has_shadow && !has_tmpl {
-                if node.parent.is_none() && node.first_child.is_none() {
-                    if !checked_roots.insert(nid) || nid == doc_nid || tbl.is_iframe_root(nid) {
-                        continue;
-                    }
-                    if mo_pinned.as_ref().is_some_and(|p| p.contains(&nid)) {
-                        deferred_mo.push(nid);
-                        continue;
-                    }
-                    tbl.remove_doc_root_nid(nid);
-                    if has_cr {
-                        tbl.creation_realms.purge_single_nid(nid);
-                    }
-                    roots_to_free.push(diting_dom::NodeId::new(nid as u32));
+            // Fast path for unnested detached leaves (works even when unrelated
+            // shadow roots or `<template>` hosts exist elsewhere in `DomTree`).
+            let plain_leaf = node.parent.is_none()
+                && node.first_child.is_none()
+                && (!has_shadow
+                    || (view.shadow_root(id).is_none() && view.shadow_host(id).is_none()))
+                && (!has_tmpl
+                    || (view.template_host(id).is_none()
+                        && !matches!(
+                            node.data,
+                            diting_dom::NodeData::Element {
+                                template_contents: Some(_),
+                                ..
+                            }
+                        )));
+            if plain_leaf {
+                if !checked_roots.insert(nid) || nid == doc_nid || tbl.is_iframe_root(nid) {
                     continue;
                 }
-                match node.parent {
-                    None => nid,
-                    Some(p) => {
-                        let p_raw = p.raw() as i32;
-                        last_parent = p_raw;
-                        dom_subtree_root_view(&view, p_raw, false, false)
-                    }
+                if mo_pinned.as_ref().is_some_and(|p| p.contains(&nid)) {
+                    deferred_mo.push(nid);
+                    continue;
                 }
-            } else {
-                if let Some(p) = node.parent {
+                tbl.remove_doc_root_nid(nid);
+                if has_cr {
+                    tbl.creation_realms.purge_single_nid(nid);
+                }
+                roots_to_free.push(id);
+                continue;
+            }
+            let root = match node.parent {
+                None if !has_shadow && !has_tmpl => nid,
+                None => dom_subtree_root_view(&view, nid, has_shadow, has_tmpl),
+                Some(p) => {
                     let p_raw = p.raw() as i32;
-                    if p_raw == last_parent {
-                        continue;
-                    }
                     last_parent = p_raw;
+                    dom_subtree_root_view(&view, p_raw, has_shadow, has_tmpl)
                 }
-                dom_subtree_root_view(&view, nid, has_shadow, has_tmpl)
             };
             last_root = root;
             if !checked_roots.insert(root) || root == doc_nid || tbl.is_iframe_root(root) {

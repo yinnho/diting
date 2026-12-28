@@ -336,6 +336,53 @@ pub(crate) fn attach_iframe_sw_controller(
     }
 }
 
+/// Immediately evict an unloaded iframe (and any other dead entries) from
+/// `diting#swIframeClients` so disposed `<iframe>`, `_IframeWindow`,
+/// `_IframeDocument`, DOM subtrees, and shadow roots are never pinned waiting
+/// for `SW_CLIENTS_COMPACT_THRESHOLD`.
+pub(crate) fn evict_sw_iframe_client(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    win_opt: Option<Local<'_, v8::Object>>,
+) {
+    let Some(list) = priv_get(scope, top_global, SW_CLIENTS_PRIV).and_then(as_arr) else {
+        return;
+    };
+    let len = list.length();
+    if len == 0 {
+        return;
+    }
+    let mut kept_recs: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
+    let mut removed_any = false;
+    for i in 0..len {
+        let Some(rec) = idx_arr(scope, list, i) else {
+            removed_any = true;
+            continue;
+        };
+        let (Some(rec_el), Some(rec_win)) = (idx_obj(scope, rec, 1), idx_obj(scope, rec, 2)) else {
+            removed_any = true;
+            continue;
+        };
+        let matches_unloaded = win_opt.is_some_and(|w| rec_win.strict_equals(w.into()));
+        if matches_unloaded
+            || !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, rec_win)
+            || !prop_obj(scope, rec_el, "_iframeWin")
+                .is_some_and(|w| w.strict_equals(rec_win.into()))
+        {
+            removed_any = true;
+            continue;
+        }
+        kept_recs.push(rec.into());
+    }
+    if removed_any {
+        let kept = v8::Array::new(scope, kept_recs.len() as i32);
+        for (idx, rec) in kept_recs.into_iter().enumerate() {
+            kept.set_index(scope, idx as u32, rec);
+        }
+        priv_set(scope, top_global, SW_CLIENTS_PRIV, kept.into());
+    }
+}
+
 pub(crate) fn sw_clients_match_all<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,

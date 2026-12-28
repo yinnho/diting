@@ -196,6 +196,52 @@ pub fn cache_mode_change_evictions() -> usize {
     MODE_CHANGE_EVICTIONS.with(|count| count.get())
 }
 
+/// Cached result of a `RunMode::ComputeSize` measurement, including block/leaf
+/// margin-collapse metadata so blocks with vertical margins or self-collapsing
+/// heights remain cacheable across incremental and nested Flex/Grid solves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MeasureOutput {
+    /// Measured outer border-box dimensions.
+    size: Size<f32>,
+    /// Collapsible top margin propagated out of the measured box.
+    top_margin: CollapsibleMarginSet,
+    /// Collapsible bottom margin propagated out of the measured box.
+    bottom_margin: CollapsibleMarginSet,
+    /// Whether vertical margins can collapse through this box.
+    margins_can_collapse_through: bool,
+}
+
+impl MeasureOutput {
+    /// Extract a compact cached `MeasureOutput` from a `LayoutOutput`.
+    #[inline(always)]
+    fn from_layout_output(out: &LayoutOutput) -> Self {
+        Self {
+            size: out.size,
+            top_margin: out.top_margin,
+            bottom_margin: out.bottom_margin,
+            margins_can_collapse_through: out.margins_can_collapse_through,
+        }
+    }
+
+    /// Returns `true` when this measurement carries non-trivial vertical margin-collapse metadata.
+    #[inline(always)]
+    fn has_margin_meta(&self) -> bool {
+        self.margins_can_collapse_through
+            || self.top_margin != CollapsibleMarginSet::ZERO
+            || self.bottom_margin != CollapsibleMarginSet::ZERO
+    }
+
+    /// Reconstruct a `LayoutOutput` from this cached measurement.
+    #[inline(always)]
+    fn into_layout_output(self) -> LayoutOutput {
+        let mut out = LayoutOutput::from_outer_size(self.size);
+        out.top_margin = self.top_margin;
+        out.bottom_margin = self.bottom_margin;
+        out.margins_can_collapse_through = self.margins_can_collapse_through;
+        out
+    }
+}
+
 /// Cached intermediate layout results
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CacheEntry<T> {
@@ -211,7 +257,7 @@ pub struct Cache {
     /// The cache entry for the node's final layout
     final_layout_entry: Option<CacheEntry<LayoutOutput>>,
     /// The cache entries for the node's preliminary size measurements
-    measure_entries: [Option<CacheEntry<Size<f32>>>; CACHE_SIZE],
+    measure_entries: [Option<CacheEntry<MeasureOutput>>; CACHE_SIZE],
     /// Tracks which measure entries have been used since the eviction cursor last passed them
     recently_used_entries: u16,
     /// The next measure entry to consider replacing
@@ -234,7 +280,7 @@ impl Cache {
     /// Create a new empty cache
     pub const fn new() -> Self {
         /// Workaround for `Option<CacheEntry<_>>` not being `Copy` (required for array repeat expressions)
-        const NONE_MEASURE_ENTRY: Option<CacheEntry<Size<f32>>> = None;
+        const NONE_MEASURE_ENTRY: Option<CacheEntry<MeasureOutput>> = None;
         Self {
             final_layout_entry: None,
             measure_entries: [NONE_MEASURE_ENTRY; CACHE_SIZE],
@@ -243,6 +289,15 @@ impl Cache {
             is_empty: true,
             mode: CacheMode::INITIAL,
         }
+    }
+
+    /// Cached `(top_margin, bottom_margin, margins_can_collapse_through)` from the
+    /// most recent `RunMode::PerformLayout` pass, if still present.
+    #[inline]
+    pub fn final_layout_margins(&self) -> Option<(CollapsibleMarginSet, CollapsibleMarginSet, bool)> {
+        self.final_layout_entry.as_ref().map(|e| {
+            (e.content.top_margin, e.content.bottom_margin, e.content.margins_can_collapse_through)
+        })
     }
 
     /// Try to retrieve a cached result from the cache
@@ -259,13 +314,18 @@ impl Cache {
             RunMode::ComputeSize => {
                 for (index, entry) in self.measure_entries.iter().enumerate() {
                     let Some(entry) = entry else { continue };
+                    let parent_ok = if entry.content.has_margin_meta() && input.axis != RequestedAxis::Horizontal {
+                        entry.key.parent_size() == key.parent_size()
+                    } else {
+                        entry.key.x_axis_parent_size() == key.x_axis_parent_size()
+                    };
                     if entry.key.kd_available_space == key.kd_available_space
                         && entry.key.known_dimensions_are_definite == key.known_dimensions_are_definite
-                        && (entry.key.x_axis_parent_size() == key.x_axis_parent_size())
+                        && parent_ok
                         && entry.key.size_is_valid_for(&key)
                     {
                         self.recently_used_entries |= 1 << index;
-                        return Some(LayoutOutput::from_outer_size(entry.content));
+                        return Some(entry.content.into_layout_output());
                     }
                 }
 
@@ -296,21 +356,12 @@ impl Cache {
                 self.final_layout_entry = Some(CacheEntry { key, content: layout_output })
             }
             RunMode::ComputeSize => {
-                // Measure entries only store the size, and cache hits are reconstructed with
-                // `LayoutOutput::from_outer_size`, which resets the margin-collapse metadata
-                // (`top_margin`, `bottom_margin`, `margins_can_collapse_through`). Results that
-                // carry such metadata cannot be reconstructed from their size, so don't cache them.
-                if layout_output.margins_can_collapse_through
-                    || layout_output.top_margin != CollapsibleMarginSet::ZERO
-                    || layout_output.bottom_margin != CollapsibleMarginSet::ZERO
-                {
-                    return;
-                }
+                let measured = MeasureOutput::from_layout_output(&layout_output);
                 self.is_empty = false;
                 if let Some(index) =
                     self.measure_entries.iter().position(|entry| entry.as_ref().is_some_and(|entry| entry.key == key))
                 {
-                    self.measure_entries[index].as_mut().unwrap().content = layout_output.size;
+                    self.measure_entries[index].as_mut().unwrap().content = measured;
                     self.recently_used_entries |= 1 << index;
                     return;
                 }
@@ -322,7 +373,7 @@ impl Cache {
                     }
                 }
                 let entry_index = self.next_measure_entry as usize;
-                self.measure_entries[entry_index] = Some(CacheEntry { key, content: layout_output.size });
+                self.measure_entries[entry_index] = Some(CacheEntry { key, content: measured });
                 self.recently_used_entries |= 1 << entry_index;
                 self.next_measure_entry += 1;
                 if self.next_measure_entry == CACHE_SIZE as u8 {
@@ -341,7 +392,7 @@ impl Cache {
         self.is_empty = true;
         self.final_layout_entry = None;
         /// Workaround for `Option<CacheEntry<_>>` not being `Copy` (required for array repeat expressions)
-        const NONE_MEASURE_ENTRY: Option<CacheEntry<Size<f32>>> = None;
+        const NONE_MEASURE_ENTRY: Option<CacheEntry<MeasureOutput>> = None;
         self.measure_entries = [NONE_MEASURE_ENTRY; CACHE_SIZE];
         self.recently_used_entries = 0;
         self.next_measure_entry = 0;

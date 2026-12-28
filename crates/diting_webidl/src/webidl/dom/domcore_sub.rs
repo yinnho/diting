@@ -70,13 +70,47 @@ webidl_cb!(fn cb_frag_by_id(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let ns = args.get(0).to_string(scope)?;
-    let needle = ns.to_rust_string_lossy(scope);
-    if needle.is_empty() {
+    if ns.length() == 0 {
         rv.set_null();
         return None;
     }
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 128];
+    let needle = ns.to_rust_cow_lossy(scope, &mut buf);
+    let raw_this = args.this();
+    if let Some((frag_nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, raw_this)
+        && frag_nid >= 0
+        && (brand
+            & (crate::dom_wrapper::DOM_BRAND_FRAGMENT | crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT))
+            != 0
+        && (!needle.contains('\u{FFFD}') || !crate::dom_wrapper::has_surrogate_attrs(scope))
+        && let Some(found) = crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+            d.0.get_element_by_id_within(diting_dom::NodeId::new(frag_nid as u32), needle.as_ref())
+        })
+    {
+        if let Some(found_nid) = found {
+            let global = scope.get_current_context().global(scope);
+            let top_g = if crate::dom_wrapper::has_child_iframes(scope) {
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                    .unwrap_or(global)
+            } else {
+                global
+            };
+            let res = wrap_nid_fast(scope, top_g, found_nid.raw() as i32);
+            let final_v = if raw_this.is_proxy() {
+                crate::webidl::core::world_membrane::wrap_if_receiver_is_membrane(
+                    scope, global, raw_this, res,
+                )
+            } else {
+                res
+            };
+            rv.set(final_v);
+        } else {
+            rv.set_null();
+        }
+        return None;
+    }
     let mut stack: Vec<Local<v8::Object>> = Vec::new();
-    if let Some(cn) = get_prop(scope, args.this(), "childNodes")
+    if let Some(cn) = get_prop(scope, raw_this, "childNodes")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         let len = get_prop(scope, cn, "length")
@@ -95,7 +129,7 @@ webidl_cb!(fn cb_frag_by_id(scope, args, mut rv) -> Option<()> {
         let raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, node).unwrap_or(node);
         if get_prop(scope, raw, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
             && crate::webidl::svg::svg_values::el_get_attr(scope, raw, "id").as_deref()
-                == Some(needle.as_str())
+                == Some(needle.as_ref())
         {
             rv.set(node.into());
             return None;
@@ -497,6 +531,15 @@ pub(crate) fn set_sr_html_and_notify(
                 (hw, removed_frames, inserted_frames)
             })
         {
+            if crate::dom_wrapper::has_creation_realms(scope) {
+                let mut rid = crate::dom_wrapper::node_creation_realm(scope, nid_i);
+                if rid == 0 {
+                    rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
+                }
+                if rid != 0 {
+                    crate::dom_wrapper::stamp_subtree_creation_realm(scope, nid_i, rid, false);
+                }
+            }
             if !hw.detached.is_empty() {
                 crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
                 crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);

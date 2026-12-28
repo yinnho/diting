@@ -51,6 +51,7 @@ pub(crate) struct IsolateFastPtrs {
     pub(crate) flags: Cell<u8>,
     pub(crate) realm_state: Cell<*const crate::realm_state::WebidlRealmState>,
     pub(crate) wrappers: Cell<*const RefCell<DomWrapperTable>>,
+    pub(crate) priv_keys: Cell<*const RefCell<crate::webidl::core::v8_util::PrivKeyMap>>,
     pub(crate) in_click_nids: RefCell<Vec<i32>>,
 }
 impl IsolateFastPtrs {
@@ -64,6 +65,7 @@ impl IsolateFastPtrs {
             flags: Cell::new(0),
             realm_state: Cell::new(std::ptr::null()),
             wrappers: Cell::new(std::ptr::null()),
+            priv_keys: Cell::new(std::ptr::null()),
             in_click_nids: RefCell::new(Vec::new()),
         }
     }
@@ -83,6 +85,7 @@ impl IsolateFastPtrs {
         self.alive.set(false);
         self.realm_state.set(std::ptr::null());
         self.wrappers.set(std::ptr::null());
+        self.priv_keys.set(std::ptr::null());
         self.foreign_doc_state.set(-1);
         self.main_doc_is_html.set(-1);
         self.flags.set(0);
@@ -1339,6 +1342,33 @@ pub(crate) fn set_cached_ce_binds_ever(scope: &v8::PinScope<'_, '_>) {
         t.ce_binds_ever = true;
         t.fast_ptrs.set_flag(FP_CE_BINDS);
     });
+}
+
+#[inline]
+pub(crate) fn iframe_root_realm_fast(scope: &v8::PinScope<'_, '_>, root_nid: i32) -> Option<u32> {
+    if root_nid < 0 {
+        return None;
+    }
+    with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        if !t.is_iframe_root(root_nid) {
+            return None;
+        }
+        t.iframe_root_realms.get(&root_nid).copied().or_else(|| {
+            let r = t.creation_realms.node_realm(root_nid);
+            (r != 0).then_some(r)
+        })
+    })
+    .flatten()
+}
+
+#[inline]
+pub(crate) fn single_iframe_root_nid(scope: &v8::PinScope<'_, '_>) -> Option<i32> {
+    with_wrappers_ref(scope, |tbl| {
+        let s = tbl.borrow().single_iframe_root;
+        (s >= 0).then_some(s)
+    })
+    .flatten()
 }
 
 pub(crate) fn wrapper_birth(

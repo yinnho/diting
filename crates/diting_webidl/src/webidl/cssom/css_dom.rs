@@ -7,7 +7,7 @@
 use crate::webidl::core::convert::throw_type_error as fail;
 use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_set, istr, priv_get, priv_set, webidl_cb,
+    as_arr, as_fn, as_obj, as_set, istr, priv_get, priv_key_bytes, priv_set, webidl_cb,
 };
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::finalize::finalize_core::obj_helpers;
@@ -19,7 +19,10 @@ use crate::webidl::window::tail_dom_canvas::{
 };
 use regex::Regex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use v8::{Local, Name};
+
+static ANY_PAGE_RULE: AtomicBool = AtomicBool::new(false);
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_dom_string_map_ctor, cb_sp_get, cb_sp_set, cb_sp_has, cb_sp_own_keys, cb_sp_gopd,
@@ -502,7 +505,11 @@ fn get_prop_str(
     obj: Local<v8::Object>,
     name: &str,
 ) -> Option<String> {
-    let k = v8::String::new(scope, name)?;
+    let k = if name.is_ascii() {
+        istr(scope, name.as_bytes())
+    } else {
+        v8::String::new(scope, name)?
+    };
     obj.get(scope, k.into())
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -516,7 +523,9 @@ webidl_cb!(fn cb_sp_get(scope, args, mut rv) -> Option<()> {
         rv_opt(&mut rv, t.get(scope, p));
         return None;
     }
-    let is_page = get_prop_str(scope, t, "_ruleKind").as_deref() == Some("page");
+    let is_page = ANY_PAGE_RULE.load(Ordering::Relaxed)
+        && t.has_own_property(scope, istr(scope, b"_ruleKind").into()) == Some(true)
+        && get_prop_str(scope, t, "_ruleKind").as_deref() == Some("page");
     if let Ok(p_str) = Local::<v8::String>::try_from(p) {
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 128];
         let ps = p_str.to_rust_cow_lossy(scope, &mut buf);
@@ -868,8 +877,7 @@ pub(crate) fn wrap_style_proxy_direct<'s>(
     global: Local<'_, v8::Object>,
     decl: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let k = istr(scope, PRIV_STYLE_PROXY_HANDLER.as_bytes());
-    let pk = v8::Private::for_api(scope, Some(k));
+    let pk = priv_key_bytes(scope, PRIV_STYLE_PROXY_HANDLER.as_bytes());
     let handler = global.get_private(scope, pk).and_then(as_obj)?;
     crate::webidl::core::dispatch::new_platform_proxy(scope, decl, handler).map(Into::into)
 }
@@ -922,10 +930,7 @@ pub fn install_dataset_style(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             handler.set(scope, k.into(), f.into());
         }
     }
-    let pk_h = {
-        let k = istr(scope, PRIV_STYLE_PROXY_HANDLER.as_bytes());
-        v8::Private::for_api(scope, Some(k))
-    };
+    let pk_h = priv_key_bytes(scope, PRIV_STYLE_PROXY_HANDLER.as_bytes());
     let _ = global.set_private(scope, pk_h, handler.into());
 }
 
@@ -955,10 +960,8 @@ pub(crate) fn apply_page_descriptors_proto(
     global: Local<'_, v8::Object>,
     raw: Local<'_, v8::Object>,
 ) {
-    let pk = {
-        let k = istr(scope, PRIV_PAGE_DESC_PROTO.as_bytes());
-        v8::Private::for_api(scope, Some(k))
-    };
+    ANY_PAGE_RULE.store(true, Ordering::Relaxed);
+    let pk = priv_key_bytes(scope, PRIV_PAGE_DESC_PROTO.as_bytes());
     let proto = if let Some(existing) = global.get_private(scope, pk).and_then(as_obj) {
         existing
     } else {
@@ -1005,10 +1008,82 @@ pub(crate) fn apply_page_descriptors_proto(
     let _ = raw.set_prototype(scope, proto.into());
 }
 
+fn fast_iframe_base_uri(scope: &mut v8::PinScope<'_, '_>, rid: u32) -> Option<String> {
+    if rid == 0 {
+        return None;
+    }
+    let (_, Some(iwin)) = crate::dom_wrapper::lookup_creation_realm(scope, rid)? else {
+        return None;
+    };
+    priv_get(scope, iwin, b"diting#iframeUrl")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty() && s != "about:srcdoc" && s != "about:blank" && s.contains("://"))
+}
+
 pub(crate) fn decl_owner_base_uri(
     scope: &mut v8::PinScope<'_, '_>,
     owner: Local<'_, v8::Object>,
 ) -> Option<String> {
+    // Fast path: when no `<base>` element exists in `DomTree`, resolve the
+    // owning document's URL directly in Rust for main-document and live-iframe
+    // elements (avoiding JS `owner.ownerDocument` + `doc.baseURI` getters on
+    // every `el.style.<prop> = ...` mutation).
+    if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner)
+        && nid >= 0
+        && let Some(walk) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            if h.0.may_have_base() {
+                return None;
+            }
+            if h.is_connected(nid) {
+                return Some((true, -1i32));
+            }
+            let view = h.0.read_view();
+            let has_shadow = view.has_shadow_roots();
+            let mut cur = diting_dom::NodeId::new(nid as u32);
+            for _ in 0..256 {
+                if let Some(p) = view.get(cur).and_then(|n| n.parent) {
+                    cur = p;
+                    continue;
+                }
+                if has_shadow && let Some(host) = view.shadow_host(cur) {
+                    cur = host;
+                    continue;
+                }
+                break;
+            }
+            Some((false, cur.raw() as i32))
+        })
+        .flatten()
+    {
+        if walk.0 {
+            if let Some(u) = crate::document::document_url(scope).filter(|s| !s.is_empty()) {
+                return Some(u);
+            }
+        } else if crate::webidl::core::v8_util::owner_doc_get(scope, owner.into()).is_none() {
+            if walk.1 >= 0 && crate::dom_wrapper::is_doc_root_nid(scope, walk.1) {
+                if let Some(rid) = crate::dom_wrapper::iframe_root_realm_fast(scope, walk.1)
+                    && let Some(u) = fast_iframe_base_uri(scope, rid)
+                {
+                    return Some(u);
+                }
+            } else {
+                let rid = crate::dom_wrapper::node_creation_realm(scope, nid);
+                if rid != 0 {
+                    if let Some(u) = fast_iframe_base_uri(scope, rid) {
+                        return Some(u);
+                    }
+                } else if matches!(
+                    crate::dom_wrapper::cached_realm_doc_flags(scope),
+                    Some((0, _))
+                ) && let Some(u) =
+                    crate::document::document_url(scope).filter(|s| !s.is_empty())
+                {
+                    return Some(u);
+                }
+            }
+        }
+    }
     let odk = istr(scope, b"ownerDocument");
     let doc = owner.get(scope, odk.into()).and_then(as_obj).or_else(|| {
         let global = scope.get_current_context().global(scope);

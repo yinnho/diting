@@ -415,6 +415,36 @@ struct BlockItem {
     oof_candidates: OofCandidates,
 }
 
+/// Pre-resolved block container style metrics shared between `compute_block_layout`
+/// and `compute_inner` to avoid duplicate box-model resolution.
+struct PreResolvedBlock {
+    /// Computed overflow behavior along each axis.
+    overflow: Point<Overflow>,
+    /// Whether either axis establishes a scroll container.
+    is_scroll_container: bool,
+    /// Whether this box establishes a new block formatting context.
+    establishes_new_bfc: bool,
+    /// Resolved CSS `aspect-ratio`, if any.
+    aspect_ratio: Option<f32>,
+    /// Resolved padding edges in pixels.
+    padding: Rect<f32>,
+    /// Resolved border widths in pixels.
+    border: Rect<f32>,
+    /// Sum of resolved padding and border per edge.
+    padding_border: Rect<f32>,
+    /// Combined horizontal and vertical padding + border totals.
+    padding_border_size: Size<f32>,
+    /// Content-box to border-box size adjustment.
+    box_sizing_adjustment: Size<f32>,
+    /// Resolved minimum outer dimensions.
+    min_size: Size<Option<f32>>,
+    /// Resolved maximum outer dimensions.
+    max_size: Size<Option<f32>>,
+    /// Already resolved when `inputs.sizing_mode == SizingMode::InherentSize`;
+    /// `None` in `ContentSize` mode (resolved lazily only if needed for margin collapse).
+    style_size: Option<Size<Option<f32>>>,
+}
+
 /// Computes the layout of [`LayoutPartialTree`] according to the block layout algorithm
 pub fn compute_block_layout(
     tree: &mut impl LayoutBlockContainer,
@@ -439,7 +469,8 @@ pub fn compute_block_layout(
     let aspect_ratio = style.aspect_ratio();
     let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-    let padding_border_size = (padding + border).sum_axes();
+    let padding_border = padding + border;
+    let padding_border_size = padding_border.sum_axes();
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
 
@@ -453,15 +484,15 @@ pub fn compute_block_layout(
         .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
         .maybe_apply_aspect_ratio(aspect_ratio)
         .maybe_add(box_sizing_adjustment);
-    let clamped_style_size = if inputs.sizing_mode == SizingMode::InherentSize {
-        style
+    let (style_size, clamped_style_size) = if inputs.sizing_mode == SizingMode::InherentSize {
+        let resolved = style
             .size()
             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
             .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment)
-            .maybe_clamp(min_size, max_size)
+            .maybe_add(box_sizing_adjustment);
+        (Some(resolved), resolved.maybe_clamp(min_size, max_size))
     } else {
-        Size::NONE
+        (None, Size::NONE)
     };
 
     drop(style);
@@ -490,6 +521,21 @@ pub fn compute_block_layout(
         }
     }
 
+    let pre = PreResolvedBlock {
+        overflow,
+        is_scroll_container,
+        establishes_new_bfc,
+        aspect_ratio,
+        padding,
+        border,
+        padding_border,
+        padding_border_size,
+        box_sizing_adjustment,
+        min_size,
+        max_size,
+        style_size,
+    };
+
     // Unwrap the block formatting context if one was passed, or else create a new one
     debug_log!("BLOCK");
     let mut output = match block_ctx {
@@ -497,6 +543,7 @@ pub fn compute_block_layout(
             tree,
             node_id,
             LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
+            pre,
             inherited_bfc,
         ),
         _ => {
@@ -506,6 +553,7 @@ pub fn compute_block_layout(
                 tree,
                 node_id,
                 LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
+                pre,
                 &mut root_ctx,
             )
         }
@@ -524,26 +572,39 @@ fn compute_inner(
     tree: &mut impl LayoutBlockContainer,
     node_id: NodeId,
     inputs: LayoutInput,
+    pre: PreResolvedBlock,
     #[allow(unused_mut)] mut block_ctx: &mut BlockContext<'_>,
 ) -> LayoutOutput {
     let LayoutInput {
         known_dimensions, parent_size, available_space, run_mode, vertical_margins_are_collapsible, ..
     } = inputs;
+    let PreResolvedBlock {
+        overflow,
+        #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
+        is_scroll_container,
+        establishes_new_bfc,
+        aspect_ratio,
+        padding,
+        border,
+        padding_border,
+        padding_border_size,
+        box_sizing_adjustment,
+        min_size,
+        max_size,
+        style_size,
+    } = pre;
 
     let style = tree.get_block_container_style(node_id);
     let raw_padding = style.padding();
     let raw_border = style.border();
     let raw_margin = style.margin();
-    let aspect_ratio = style.aspect_ratio();
-    let padding = raw_padding.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-    let border = raw_border.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let direction = style.direction();
 
     // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
     // However, the axis are switched (transposed) because a node that scrolls vertically needs
     // *horizontal* space to be reserved for a scrollbar
     let scrollbar_gutter = {
-        let offsets = style.overflow().transpose().map(|overflow| match overflow {
+        let offsets = overflow.transpose().map(|overflow| match overflow {
             Overflow::Scroll => style.scrollbar_width(),
             _ => 0.0,
         });
@@ -552,31 +613,11 @@ fn compute_inner(
             Direction::Rtl => Rect { top: 0.0, left: offsets.x, right: 0.0, bottom: offsets.y },
         }
     };
-    let padding_border = padding + border;
-    let padding_border_size = padding_border.sum_axes();
     let content_box_inset = padding_border + scrollbar_gutter;
 
     // Apply content box inset
     #[cfg(feature = "float_layout")]
     block_ctx.apply_content_box_inset(FloatInsets::new(content_box_inset.left, content_box_inset.right));
-
-    let box_sizing_adjustment =
-        if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
-    let size = style
-        .size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
-    let min_size = style
-        .min_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
-    let max_size = style
-        .max_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
 
     // css-sizing-4: a definite size in one axis transfers through `aspect-ratio`
     // to make the other definite. Deriving it from `known_dimensions` self-gates
@@ -595,12 +636,6 @@ fn compute_inner(
     };
     let container_content_box_size = percentage_basis_dimensions.maybe_sub(content_box_inset.sum_axes());
 
-    let overflow = style.overflow();
-    let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
-    let establishes_new_bfc = is_scroll_container
-        || style.align_content().keyword != AlignContentKeyword::Normal
-        || style.contain().establishes_independent_formatting_context();
-
     // Determine margin collapsing behaviour
     //
     // Whether a child's margins could collapse through each of this box's block-axis edges: the
@@ -617,9 +652,19 @@ fn compute_inner(
             && padding.bottom == 0.0
             && border.bottom == 0.0,
     };
+    let size_height = match style_size {
+        Some(s) => s.height,
+        None if children_margins_adjoin_own_edges.end => style
+            .size()
+            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+            .maybe_apply_aspect_ratio(aspect_ratio)
+            .maybe_add(box_sizing_adjustment)
+            .height,
+        None => None,
+    };
     let own_margins_collapse_with_children = Line {
         start: children_margins_adjoin_own_edges.start,
-        end: children_margins_adjoin_own_edges.end && size.height.is_none(),
+        end: children_margins_adjoin_own_edges.end && size_height.is_none(),
     };
     let has_styles_preventing_being_collapsed_through = !style.is_block()
         || block_ctx.is_bfc_root()
@@ -662,7 +707,7 @@ fn compute_inner(
     // must not be influenced by the item's specified height).
     let container_percentage_resolution_height = percentage_basis_dimensions
         .height
-        .or(if inputs.sizing_mode == SizingMode::InherentSize { size.height.maybe_max(min_size.height) } else { None });
+        .or(if inputs.sizing_mode == SizingMode::InherentSize { size_height.maybe_max(min_size.height) } else { None });
 
     // 3. Perform final item layout and return content height
     //
@@ -670,11 +715,14 @@ fn compute_inner(
     // (`parent_size`), not the box's own width. These only differ when the box has a
     // non-stretch width. Fall back to the box's own width when the parent size is
     // unknown (e.g. at the root of the layout tree).
-    let percentage_resolution_width = parent_size.width.unwrap_or(container_outer_width);
-    let resolved_padding =
-        raw_padding.resolve_or_zero(Some(percentage_resolution_width), |val, basis| tree.calc(val, basis));
-    let resolved_border =
-        raw_border.resolve_or_zero(Some(percentage_resolution_width), |val, basis| tree.calc(val, basis));
+    let (resolved_padding, resolved_border) = if parent_size.width.is_some() {
+        (padding, border)
+    } else {
+        (
+            raw_padding.resolve_or_zero(Some(container_outer_width), |val, basis| tree.calc(val, basis)),
+            raw_border.resolve_or_zero(Some(container_outer_width), |val, basis| tree.calc(val, basis)),
+        )
+    };
     let resolved_content_box_inset = resolved_padding + resolved_border + scrollbar_gutter;
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
     let (

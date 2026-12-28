@@ -648,7 +648,6 @@ pub(crate) fn set_element_html_native_with_cmd(
         Vec::new()
     };
 
-    let flags = scan_inner_html_flags(html_rust.as_bytes());
     let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
         c.set_inner_html(dom, h, nid_i, &html_rust, allow_dsd)
     }) else {
@@ -696,11 +695,16 @@ pub(crate) fn set_element_html_native_with_cmd(
         );
     }
 
+    let (flags, has_is_attr_opt) = match hw.fast_html_flags {
+        Some((f, has_is)) => (f, Some(has_is)),
+        None => (scan_inner_html_flags(html_rust.as_bytes()), None),
+    };
     let ce_ever = super::domcore_scan::ce_ever_fast(scope, global);
     let has_tags = (flags & HTML_HAS_ANY_TAG) != 0;
     let need_ce = ce_ever
         && has_tags
-        && ((flags & HTML_HAS_CUSTOM_ELEM) != 0 || bytes_may_have_is_attr(html_rust.as_bytes()));
+        && ((flags & HTML_HAS_CUSTOM_ELEM) != 0
+            || has_is_attr_opt.unwrap_or_else(|| bytes_may_have_is_attr(html_rust.as_bytes())));
     let has_dsd_tpl = allow_dsd && (flags & HTML_HAS_TEMPLATE) != 0;
     let need_scan = this_is_style
         || has_dsd_tpl

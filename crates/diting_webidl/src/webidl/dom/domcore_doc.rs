@@ -39,6 +39,25 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_doc_create_range, cb_doc_get_selection, cb_doc_impl_mth, cb_doc_loc_get, cb_doc_loc_set,
 );
 
+thread_local! {
+    static INERT_HTML_TPL_DOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` while marking `new Document()` constructions as HTML (`text/html`)
+/// inert `<template>` documents so they preserve `DOM_BRAND_DOCUMENT` & null
+/// `customElementRegistry` without latching `has_non_html_doc` or `ce_binds_ever`.
+pub(crate) fn with_inert_html_tpl_doc<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            INERT_HTML_TPL_DOC.with(|c| c.set(self.0));
+        }
+    }
+    let prev = INERT_HTML_TPL_DOC.with(|c| c.replace(true));
+    let _g = Guard(prev);
+    f()
+}
+
 webidl_cb!(pub(crate) fn cb_document_ctor(scope, args) -> Option<()> {
     if !args.is_construct_call() {
         svg_throw_type(
@@ -49,25 +68,46 @@ webidl_cb!(pub(crate) fn cb_document_ctor(scope, args) -> Option<()> {
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
+    let is_html_tpl = INERT_HTML_TPL_DOC.with(|c| c.get());
     let nid_i = crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_document())?;
-    crate::dom_wrapper::write_dom_fields(
-        scope,
-        this,
-        nid_i,
-        crate::dom_wrapper::DOM_BRAND_DOCUMENT,
-    );
+    if is_html_tpl {
+        crate::dom_wrapper::write_dom_fields_unchecked(
+            scope,
+            this,
+            nid_i,
+            crate::dom_wrapper::DOM_BRAND_DOCUMENT,
+        );
+    } else {
+        crate::dom_wrapper::write_dom_fields(
+            scope,
+            this,
+            nid_i,
+            crate::dom_wrapper::DOM_BRAND_DOCUMENT,
+        );
+    }
     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, this);
-    let xml_ct = v8_str(scope, "application/xml");
+    let ct = v8_str(
+        scope,
+        if is_html_tpl {
+            "text/html"
+        } else {
+            "application/xml"
+        },
+    );
     let bt = v8::Boolean::new(scope, true);
-    def_own_hidden(scope, this, "_contentType", xml_ct.into());
+    def_own_hidden(scope, this, "_contentType", ct.into());
     def_own_hidden(scope, this, "_detachedDoc", bt.into());
     let nv_null = v8::null(scope);
-    let _ = priv_call(
-        scope,
-        global,
-        b"diting#g:ceBind",
-        &[this.into(), nv_null.into()],
-    );
+    if is_html_tpl {
+        def_own_hidden(scope, this, "_customElementRegistry", nv_null.into());
+    } else {
+        let _ = priv_call(
+            scope,
+            global,
+            b"diting#g:ceBind",
+            &[this.into(), nv_null.into()],
+        );
+    }
     if let (Some(ldesc), Some(oc)) = (
         priv_get(scope, global, b"diting#g:docLocDesc")
             .filter(|v| v.is_object()),

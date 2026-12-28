@@ -5,49 +5,85 @@
 
 use super::{DomTree, DomTreeInner, Node, NodeData, NodeId};
 
+#[inline]
+fn node_has_shadow_or_tmpl(
+    inner: &DomTreeInner,
+    id: NodeId,
+    node: &Node,
+    has_shadow: bool,
+    shadow_host_single: Option<NodeId>,
+    has_tmpl: bool,
+) -> bool {
+    match &node.data {
+        NodeData::Element {
+            template_contents, ..
+        } => {
+            (has_tmpl && template_contents.is_some())
+                || (has_shadow
+                    && match shadow_host_single {
+                        Some(single) => id == single,
+                        None => inner.shadow_roots_by_host.contains_key(&id),
+                    })
+        }
+        NodeData::DocumentFragment | NodeData::Document => {
+            (has_shadow && inner.shadow_roots.contains_key(&id))
+                || (has_tmpl && inner.template_hosts_by_contents.contains_key(&id))
+        }
+        _ => false,
+    }
+}
+
 fn subtree_has_shadow_or_tmpl(
     inner: &DomTreeInner,
     root: NodeId,
     has_shadow: bool,
+    shadow_host_single: Option<NodeId>,
     has_tmpl: bool,
     probe_stack: &mut Vec<NodeId>,
 ) -> bool {
+    if !super::dirty_bits::is_live_slot(inner, root) {
+        return false;
+    }
+    let Some(root_node) = inner.nodes.get(root.index()).and_then(Option::as_ref) else {
+        return false;
+    };
+    if node_has_shadow_or_tmpl(
+        inner,
+        root,
+        root_node,
+        has_shadow,
+        shadow_host_single,
+        has_tmpl,
+    ) {
+        return true;
+    }
+    let Some(fc) = root_node.first_child else {
+        // Leaf root fast path (e.g. whitespace Text): zero `probe_stack` ops.
+        return false;
+    };
     probe_stack.clear();
-    probe_stack.push(root);
+    probe_stack.push(fc);
+    let cap = inner.nodes.len();
+    let mut steps = 0usize;
     while let Some(id) = probe_stack.pop() {
+        steps += 1;
+        if steps > cap {
+            return true;
+        }
         if !super::dirty_bits::is_live_slot(inner, id) {
             continue;
         }
-        if has_shadow
-            && (inner.shadow_roots.contains_key(&id)
-                || inner.shadow_roots_by_host.contains_key(&id))
-        {
+        let Some(n) = inner.nodes.get(id.index()).and_then(Option::as_ref) else {
+            continue;
+        };
+        if node_has_shadow_or_tmpl(inner, id, n, has_shadow, shadow_host_single, has_tmpl) {
             return true;
         }
-        if has_tmpl && inner.template_hosts_by_contents.contains_key(&id) {
-            return true;
+        if let Some(ns) = n.next_sibling {
+            probe_stack.push(ns);
         }
-        if let Some(Some(n)) = inner.nodes.get(id.index()) {
-            if has_tmpl
-                && matches!(
-                    n.data,
-                    NodeData::Element {
-                        template_contents: Some(_),
-                        ..
-                    }
-                )
-            {
-                return true;
-            }
-            let mut c = n.first_child;
-            while let Some(cid) = c {
-                probe_stack.push(cid);
-                c = inner
-                    .nodes
-                    .get(cid.index())
-                    .and_then(Option::as_ref)
-                    .and_then(|cn| cn.next_sibling);
-            }
+        if let Some(child) = n.first_child {
+            probe_stack.push(child);
         }
     }
     false
@@ -264,6 +300,8 @@ impl DomTree {
             let mut inner = self.inner.borrow_mut();
             let has_shadow =
                 !inner.shadow_roots.is_empty() || !inner.shadow_roots_by_host.is_empty();
+            let shadow_host_single = (inner.shadow_roots_by_host.len() == 1)
+                .then(|| *inner.shadow_roots_by_host.keys().next().unwrap());
             let has_tmpl = !inner.template_hosts_by_contents.is_empty();
             let doc = inner.document;
             let side_mask: u16 = [
@@ -330,6 +368,7 @@ impl DomTree {
                         &inner,
                         root,
                         has_shadow,
+                        shadow_host_single,
                         has_tmpl,
                         &mut probe_stack,
                     )

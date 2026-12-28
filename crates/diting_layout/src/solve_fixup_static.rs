@@ -5,16 +5,16 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use diting_css::{Display as CssDisplay, FlexDirection as CssFlexDirection, PositionMode};
+use diting_css::{
+    AlignMode, Display as CssDisplay, FlexDirection as CssFlexDirection, JustifyMode, PositionMode,
+};
 use diting_dom::tree::{DomTree, NodeId};
+use diting_taffy::CollapsibleMarginSet;
 use diting_taffy::prelude::{
     AlignContent, AlignItems, Display, FlexDirection, FlexWrap, JustifyContent,
     LengthPercentageAuto, Position,
 };
-use diting_taffy::style::{
-    Clear, Direction, ExpandedDimension, ExpandedLengthPercentage, ExpandedLengthPercentageAuto,
-    Float, Overflow,
-};
+use diting_taffy::style::{Clear, Direction, ExpandedLengthPercentageAuto, Float, Overflow};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::composed::render_children;
@@ -27,17 +27,32 @@ use crate::text_run::TextLeaf;
 const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
 const MAX_WALK_DEPTH: usize = 512;
 
+/// How a [`PostSolveStaticEntry`] derives its `static_pos` after the single
+/// main Taffy solve.
+pub(crate) enum PostSolveKind {
+    /// Reparented OOF (`flow_parent != cb_tnid`): derive static position from
+    /// `flow_parent` (+ optional preceding block in-flow sibling) using exact
+    /// unrounded layout + cached final margin-collapse metadata.
+    Reparented {
+        prev_block_inflow: Option<diting_taffy::tree::NodeId>,
+        x_auto: bool,
+        y_auto: bool,
+        margin_left: f32,
+        margin_top: f32,
+    },
+    /// Unreparented Grid/Flex direct OOF child (`flow_parent == cb_tnid`):
+    /// apply the `#188-2` self-alignment formula directly after the single main
+    /// solve (eliminating the pre-reparent Taffy solve).
+    SameCbAlign { tnid: diting_taffy::tree::NodeId },
+}
+
 /// One auto-inset OOF whose static position can be derived bit-for-bit after
 /// the single main Taffy solve (eliminating the pre-reparent full Taffy pass).
 pub(crate) struct PostSolveStaticEntry {
     pub(crate) dom_id: NodeId,
     pub(crate) flow_parent: diting_taffy::tree::NodeId,
     pub(crate) cb_tnid: diting_taffy::tree::NodeId,
-    pub(crate) prev_block_inflow: Option<diting_taffy::tree::NodeId>,
-    pub(crate) x_auto: bool,
-    pub(crate) y_auto: bool,
-    pub(crate) margin_left: f32,
-    pub(crate) margin_top: f32,
+    pub(crate) kind: PostSolveKind,
 }
 
 pub(crate) enum StaticHarvestPlan {
@@ -239,15 +254,10 @@ pub(crate) fn plan_static_positions<S: StyleLookup>(
     StaticHarvestPlan::PostSolve(post_entries)
 }
 
-#[inline]
-fn lp_positive_px(v: diting_taffy::style::LengthPercentage) -> bool {
-    matches!(v.expand(), ExpandedLengthPercentage::Length(px) if px > 0.0)
-}
-
-/// True when `sib` inside a `Display::Block` container cannot collapse through
-/// and its bottom margin cannot collapse with its own children, so its exact
-/// post-solve `y_offset_for_absolute` is `location.y + size.height + margin.bottom`.
-fn block_prev_sibling_non_collapsing(
+/// True when `sib` inside a `Display::Block` container has no clearance or
+/// relative vertical inset, so its exact post-solve `y_offset_for_absolute`
+/// matches `block.rs` via `unrounded_layout(sib)` + `cached_final_margins(sib)`.
+fn block_prev_sibling_post_solve_ok(
     taffy_tree: &TaffyTree<TextLeaf>,
     sib: diting_taffy::tree::NodeId,
 ) -> bool {
@@ -255,20 +265,7 @@ fn block_prev_sibling_non_collapsing(
         // Word node: fixed non-collapsing inline leaf with zero margin/inset.
         return true;
     };
-    if st.clear != Clear::None || !st.inset.top.is_auto() || !st.inset.bottom.is_auto() {
-        return false;
-    }
-    if st.display != Display::Block
-        || st.overflow.y != Overflow::Visible
-        || taffy_tree.get_node_context(sib).is_some()
-    {
-        return true;
-    }
-    let has_bottom_sep = lp_positive_px(st.border.bottom) || lp_positive_px(st.padding.bottom);
-    let has_top_sep = lp_positive_px(st.border.top) || lp_positive_px(st.padding.top);
-    let definite_h = matches!(st.size.height.expand(), ExpandedDimension::Length(h) if h > 0.0);
-    let leaf = taffy_tree.children_slice(sib).is_empty();
-    (has_bottom_sep || leaf) && (has_top_sep || has_bottom_sep || definite_h)
+    st.clear == Clear::None && st.inset.top.is_auto() && st.inset.bottom.is_auto()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -284,11 +281,19 @@ fn try_plan_single_post_solve<S: StyleLookup>(
     cb_tnid: diting_taffy::tree::NodeId,
 ) -> Option<PostSolveStaticEntry> {
     let fp = taffy_tree.parent(tnid)?;
-    if fp == cb_tnid {
-        return None;
-    }
     let &fp_dom = node_map.get(&fp)?;
     let dom_parent = view.get(dom_id).and_then(|n| n.parent);
+    if fp == cb_tnid {
+        if dom_parent == Some(fp_dom) && ancestor_chain_all_inflow(taffy_tree, icb_node, fp) {
+            return Some(PostSolveStaticEntry {
+                dom_id,
+                flow_parent: fp,
+                cb_tnid,
+                kind: PostSolveKind::SameCbAlign { tnid },
+            });
+        }
+        return None;
+    }
     let is_direct_or_shadow_child = dom_parent == Some(fp_dom)
         || dom_parent.is_some_and(|p| tree.shadow_host(p) == Some(fp_dom));
     if !is_direct_or_shadow_child {
@@ -375,7 +380,7 @@ fn try_plan_single_post_solve<S: StyleLookup>(
                     }
                 }
                 if let Some(prev) = last_inflow {
-                    if !block_prev_sibling_non_collapsing(taffy_tree, prev) {
+                    if !block_prev_sibling_post_solve_ok(taffy_tree, prev) {
                         return None;
                     }
                     prev_block_inflow = Some(prev);
@@ -438,11 +443,13 @@ fn try_plan_single_post_solve<S: StyleLookup>(
         dom_id,
         flow_parent: fp,
         cb_tnid,
-        prev_block_inflow,
-        x_auto,
-        y_auto,
-        margin_left,
-        margin_top,
+        kind: PostSolveKind::Reparented {
+            prev_block_inflow,
+            x_auto,
+            y_auto,
+            margin_left,
+            margin_top,
+        },
     })
 }
 
@@ -459,50 +466,168 @@ pub(crate) fn apply_post_solve_static_positions<S: StyleLookup>(
 ) {
     let mut memo: FxHashMap<diting_taffy::tree::NodeId, AbsNodeState> = FxHashMap::default();
     for e in entries {
-        let Some(p_state) = resolve_abs_state_chain(
-            taffy_tree,
-            styles,
-            node_map,
-            icb_node,
-            e.flow_parent,
-            &mut memo,
-        ) else {
-            continue;
-        };
-        let p_u = taffy_tree.unrounded_layout(e.flow_parent);
-        let (cum_x, cum_y) = cumulative_unrounded_origin(taffy_tree, icb_node, e.flow_parent);
-        let loc_x = if e.x_auto {
-            let off_x = p_u.border.left + p_u.padding.left + e.margin_left;
-            taffy_round(cum_x + off_x) - taffy_round(cum_x)
-        } else {
-            0.0
-        };
-        let loc_y = if e.y_auto {
-            let base_y = match e.prev_block_inflow {
-                Some(prev) => {
-                    let prev_u = taffy_tree.unrounded_layout(prev);
-                    prev_u.location.y + prev_u.size.height + prev_u.margin.bottom
+        match e.kind {
+            PostSolveKind::SameCbAlign { tnid } => {
+                let Some(c_state) = resolve_abs_state_chain(
+                    taffy_tree, styles, node_map, icb_node, tnid, &mut memo,
+                ) else {
+                    continue;
+                };
+                let cb_orig = if e.cb_tnid == icb_node {
+                    (0.0, 0.0)
+                } else {
+                    resolve_abs_state_chain(
+                        taffy_tree, styles, node_map, icb_node, e.cb_tnid, &mut memo,
+                    )
+                    .map_or((0.0, 0.0), |st| (st.rect.x, st.rect.y))
+                };
+                let mut sx = c_state.rect.x - cb_orig.0;
+                let mut sy = c_state.rect.y - cb_orig.1;
+                if let Some(style) = styles.get_style(&e.dom_id)
+                    && let Some(&parent_dom) = node_map.get(&e.flow_parent)
+                {
+                    let parent = styles.get_style(&parent_dom);
+                    let is_flex = matches!(parent.and_then(|p| p.display), Some(CssDisplay::Flex));
+                    let is_grid = matches!(parent.and_then(|p| p.display), Some(CssDisplay::Grid));
+                    if (is_flex || is_grid)
+                        && let (Some(p_state), Ok(playout), Ok(clayout)) = (
+                            resolve_abs_state_chain(
+                                taffy_tree,
+                                styles,
+                                node_map,
+                                icb_node,
+                                e.flow_parent,
+                                &mut memo,
+                            ),
+                            taffy_tree.layout(e.flow_parent),
+                            taffy_tree.layout(tnid),
+                        )
+                    {
+                        let prect = p_state.rect;
+                        let crect = c_state.rect;
+                        let (pb, pp) = (playout.border, playout.padding);
+                        let ox = prect.x - cb_orig.0 + pb.left + pp.left;
+                        let oy = prect.y - cb_orig.1 + pb.top + pp.top;
+                        let cw =
+                            (playout.size.width - pb.left - pb.right - pp.left - pp.right).max(0.0);
+                        let ch = (playout.size.height - pb.top - pb.bottom - pp.top - pp.bottom)
+                            .max(0.0);
+                        let m = clayout.margin;
+                        let x_auto = style.left.is_none() && style.right.is_none();
+                        let y_auto = style.top.is_none() && style.bottom.is_none();
+                        if is_grid {
+                            if x_auto {
+                                let mode = style
+                                    .justify_self
+                                    .or(parent.and_then(|p| p.justify_items))
+                                    .unwrap_or(JustifyMode::FlexStart);
+                                sx = ox
+                                    + m.left
+                                    + mode.static_offset(cw - m.left - m.right - crect.width);
+                            }
+                            if y_auto {
+                                let mode = style
+                                    .align_self
+                                    .or(parent.and_then(|p| p.align_items))
+                                    .unwrap_or(AlignMode::Stretch);
+                                sy = oy
+                                    + m.top
+                                    + mode.static_offset(ch - m.top - m.bottom - crect.height);
+                            }
+                        } else {
+                            let column = matches!(
+                                parent.and_then(|p| p.flex_direction),
+                                Some(CssFlexDirection::Column | CssFlexDirection::ColumnReverse)
+                            );
+                            if column
+                                && x_auto
+                                && let Some(mode) = style.align_self
+                            {
+                                sx = ox
+                                    + m.left
+                                    + mode.static_offset(cw - m.left - m.right - crect.width);
+                            }
+                            if !column
+                                && y_auto
+                                && let Some(mode) = style.align_self
+                            {
+                                sy = oy
+                                    + m.top
+                                    + mode.static_offset(ch - m.top - m.bottom - crect.height);
+                            }
+                        }
+                    }
                 }
-                None => p_u.border.top + p_u.padding.top,
-            };
-            let off_y = base_y + e.margin_top;
-            taffy_round(cum_y + off_y) - taffy_round(cum_y)
-        } else {
-            0.0
-        };
-        let cb_orig = if e.cb_tnid == icb_node {
-            (0.0, 0.0)
-        } else {
-            resolve_abs_state_chain(taffy_tree, styles, node_map, icb_node, e.cb_tnid, &mut memo)
-                .map_or((0.0, 0.0), |st| (st.rect.x, st.rect.y))
-        };
-        static_pos.insert(
-            e.dom_id,
-            (
-                p_state.child_base.0 + loc_x - cb_orig.0,
-                p_state.child_base.1 + loc_y - cb_orig.1,
-            ),
-        );
+                static_pos.insert(e.dom_id, (sx, sy));
+            }
+            PostSolveKind::Reparented {
+                prev_block_inflow,
+                x_auto,
+                y_auto,
+                margin_left,
+                margin_top,
+            } => {
+                let Some(p_state) = resolve_abs_state_chain(
+                    taffy_tree,
+                    styles,
+                    node_map,
+                    icb_node,
+                    e.flow_parent,
+                    &mut memo,
+                ) else {
+                    continue;
+                };
+                let p_u = taffy_tree.unrounded_layout(e.flow_parent);
+                let (cum_x, cum_y) =
+                    cumulative_unrounded_origin(taffy_tree, icb_node, e.flow_parent);
+                let loc_x = if x_auto {
+                    let off_x = p_u.border.left + p_u.padding.left + margin_left;
+                    taffy_round(cum_x + off_x) - taffy_round(cum_x)
+                } else {
+                    0.0
+                };
+                let loc_y = if y_auto {
+                    let base_y = match prev_block_inflow {
+                        Some(prev) => {
+                            let prev_u = taffy_tree.unrounded_layout(prev);
+                            let (_, bot_m, can_collapse_through) =
+                                taffy_tree.cached_final_margins(prev).unwrap_or((
+                                    CollapsibleMarginSet::ZERO,
+                                    CollapsibleMarginSet::ZERO,
+                                    false,
+                                ));
+                            if can_collapse_through {
+                                prev_u.location.y + prev_u.size.height
+                            } else {
+                                prev_u.location.y
+                                    + prev_u.size.height
+                                    + bot_m.collapse_with_margin(prev_u.margin.bottom).resolve()
+                            }
+                        }
+                        None => p_u.border.top + p_u.padding.top,
+                    };
+                    let off_y = base_y + margin_top;
+                    taffy_round(cum_y + off_y) - taffy_round(cum_y)
+                } else {
+                    0.0
+                };
+                let cb_orig = if e.cb_tnid == icb_node {
+                    (0.0, 0.0)
+                } else {
+                    resolve_abs_state_chain(
+                        taffy_tree, styles, node_map, icb_node, e.cb_tnid, &mut memo,
+                    )
+                    .map_or((0.0, 0.0), |st| (st.rect.x, st.rect.y))
+                };
+                static_pos.insert(
+                    e.dom_id,
+                    (
+                        p_state.child_base.0 + loc_x - cb_orig.0,
+                        p_state.child_base.1 + loc_y - cb_orig.1,
+                    ),
+                );
+            }
+        }
     }
 }
 

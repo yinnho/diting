@@ -2,8 +2,6 @@
 //! `dom_core/mutate.rs` to stay well below the 1,500-line cap and return
 //! detached child subtree `NodeId`s for `DomWrapperTable` demotion.
 
-use std::collections::HashSet;
-
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use crate::layout_host::{
@@ -22,118 +20,209 @@ fn collect_detached_subtree_nids_and_stats(
     dom: &DomTree,
     roots: &[NodeId],
     count_inline_styles: bool,
-) -> (Vec<i32>, Option<(usize, usize)>) {
+) -> (Vec<i32>, Option<(usize, usize, bool)>) {
     if roots.is_empty() {
-        return (Vec::new(), Some((0, 0)));
+        return (Vec::new(), Some((0, 0, false)));
     }
     let view = dom.read_view();
     let has_shadow = view.has_shadow_roots();
     let has_tpl = view.has_template_hosts();
+    let cap = view.node_slot_count().min(200_000);
     let mut out = Vec::with_capacity(roots.len() * 4);
-    if !has_shadow && !has_tpl {
-        // Plain DOM subtree is strictly acyclic: single-lookup stackless preorder
-        // walk that also counts inline styles and `<style>`/`<link>` elements so
-        // `materialize_and_replace_children_fast` skips rescanning old children.
-        let mut old_inline = 0usize;
-        let mut old_ss = 0usize;
-        for &root in roots {
-            let mut cur = root;
+    let mut extra_roots: Vec<NodeId> = Vec::new();
+    let mut old_inline = 0usize;
+    let mut old_ss = 0usize;
+    let mut old_has_id = false;
+    let mut touched_shadow = false;
+    let mut steps = 0usize;
+    let mut truncated = false;
+
+    // Single stackless preorder walk over the light-tree roots. Counts inline
+    // styles, `<style>`/`<link>` elements, and non-empty null-ns `id`
+    // attributes in the same pass, while lazily collecting any shadow roots or
+    // inert `<template>` contents actually hit inside `roots` into
+    // `extra_roots` (zero allocation when none are encountered).
+    for &root in roots {
+        let mut cur = root;
+        loop {
+            steps += 1;
+            if steps > cap {
+                truncated = true;
+                break;
+            }
+            out.push(cur.raw() as i32);
+            let Some(cur_node) = view.get(cur) else {
+                break;
+            };
+            if let NodeData::Element {
+                name,
+                attrs,
+                template_contents,
+                ..
+            } = &cur_node.data
+            {
+                if name.local == diting_dom::diting_html5ever::local_name!("style")
+                    || name.local == diting_dom::diting_html5ever::local_name!("link")
+                    || name.local.as_str().eq_ignore_ascii_case("style")
+                    || name.local.as_str().eq_ignore_ascii_case("link")
+                {
+                    old_ss += 1;
+                }
+                if count_inline_styles || !old_has_id {
+                    let mut elem_has_style = false;
+                    for a in attrs {
+                        if !a.name.ns.is_empty() {
+                            continue;
+                        }
+                        if count_inline_styles
+                            && !elem_has_style
+                            && a.name.local == diting_dom::diting_html5ever::local_name!("style")
+                        {
+                            elem_has_style = true;
+                            old_inline += 1;
+                            if old_has_id {
+                                break;
+                            }
+                        } else if !old_has_id
+                            && a.name.local == diting_dom::diting_html5ever::local_name!("id")
+                            && !a.value.is_empty()
+                        {
+                            old_has_id = true;
+                            if !count_inline_styles || elem_has_style {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if has_tpl && let Some(tc) = *template_contents {
+                    extra_roots.push(tc);
+                }
+                if has_shadow && let Some(sr) = view.shadow_root(cur) {
+                    touched_shadow = true;
+                    extra_roots.push(sr);
+                }
+            }
+            if let Some(child) = cur_node.first_child
+                && child != cur
+            {
+                cur = child;
+                continue;
+            }
+            if cur == root {
+                break;
+            }
+            if let Some(next) = cur_node.next_sibling
+                && next != cur
+            {
+                cur = next;
+                continue;
+            }
+            let mut parent = cur_node.parent;
             loop {
-                out.push(cur.raw() as i32);
-                let Some(cur_node) = view.get(cur) else {
+                let Some(p) = parent else {
+                    cur = root;
                     break;
                 };
-                if let NodeData::Element { name, attrs, .. } = &cur_node.data {
-                    if name.local == diting_dom::diting_html5ever::local_name!("style")
-                        || name.local == diting_dom::diting_html5ever::local_name!("link")
-                        || name.local.as_str().eq_ignore_ascii_case("style")
-                        || name.local.as_str().eq_ignore_ascii_case("link")
-                    {
-                        old_ss += 1;
-                    }
-                    if count_inline_styles
-                        && attrs.iter().any(|a| {
-                            a.name.ns.is_empty()
-                                && a.name.local
-                                    == diting_dom::diting_html5ever::local_name!("style")
-                        })
-                    {
-                        old_inline += 1;
-                    }
-                }
-                if let Some(child) = cur_node.first_child
-                    && child != cur
-                {
-                    cur = child;
-                    continue;
-                }
-                if cur == root {
+                if p == root {
+                    cur = root;
                     break;
                 }
-                if let Some(next) = cur_node.next_sibling
-                    && next != cur
+                let Some(pnode) = view.get(p) else {
+                    cur = root;
+                    break;
+                };
+                if let Some(next) = pnode.next_sibling
+                    && next != p
                 {
                     cur = next;
-                    continue;
-                }
-                let mut parent = cur_node.parent;
-                loop {
-                    let Some(p) = parent else {
-                        cur = root;
-                        break;
-                    };
-                    if p == root {
-                        cur = root;
-                        break;
-                    }
-                    let Some(pnode) = view.get(p) else {
-                        cur = root;
-                        break;
-                    };
-                    if let Some(next) = pnode.next_sibling
-                        && next != p
-                    {
-                        cur = next;
-                        break;
-                    }
-                    parent = pnode.parent.filter(|&gp| gp != p);
-                }
-                if cur == root {
                     break;
                 }
+                parent = pnode.parent.filter(|&gp| gp != p);
+            }
+            if cur == root {
+                break;
             }
         }
-        return (out, Some((old_inline, old_ss)));
+        if truncated {
+            break;
+        }
     }
-    let mut stack: Vec<NodeId> = roots.to_vec();
-    let mut seen = HashSet::with_capacity(roots.len());
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) || seen.len() > 200_000 {
-            continue;
+
+    // Drain any shadow-root or inert `<template>` subtrees hit above solely to
+    // demote their wrappers. Inert template contents never contribute to
+    // style/id summaries, and any shadow hit already cleared the summary via
+    // `touched_shadow`.
+    while let Some(root) = extra_roots.pop() {
+        if truncated {
+            break;
         }
-        out.push(id.raw() as i32);
-        if let Some(node) = view.get(id) {
-            let mut c = node.first_child;
-            while let Some(cid) = c {
-                if cid == id {
-                    break;
-                }
-                stack.push(cid);
-                c = view.get(cid).and_then(|n| n.next_sibling);
+        let mut cur = root;
+        loop {
+            steps += 1;
+            if steps > cap {
+                truncated = true;
+                break;
             }
+            out.push(cur.raw() as i32);
+            let Some(cur_node) = view.get(cur) else {
+                break;
+            };
             if let NodeData::Element {
-                template_contents: Some(tc),
-                ..
-            } = &node.data
+                template_contents, ..
+            } = &cur_node.data
             {
-                stack.push(*tc);
+                if has_tpl && let Some(tc) = *template_contents {
+                    extra_roots.push(tc);
+                }
+                if has_shadow && let Some(sr) = view.shadow_root(cur) {
+                    extra_roots.push(sr);
+                }
+            }
+            if let Some(child) = cur_node.first_child
+                && child != cur
+            {
+                cur = child;
+                continue;
+            }
+            if cur == root {
+                break;
+            }
+            if let Some(next) = cur_node.next_sibling
+                && next != cur
+            {
+                cur = next;
+                continue;
+            }
+            let mut parent = cur_node.parent;
+            loop {
+                let Some(p) = parent else {
+                    cur = root;
+                    break;
+                };
+                if p == root {
+                    cur = root;
+                    break;
+                }
+                let Some(pnode) = view.get(p) else {
+                    cur = root;
+                    break;
+                };
+                if let Some(next) = pnode.next_sibling
+                    && next != p
+                {
+                    cur = next;
+                    break;
+                }
+                parent = pnode.parent.filter(|&gp| gp != p);
+            }
+            if cur == root {
+                break;
             }
         }
-        if let Some(sr) = view.shadow_root(id) {
-            stack.push(sr);
-        }
     }
-    (out, None)
+
+    let summary = (!touched_shadow && !truncated).then_some((old_inline, old_ss, old_has_id));
+    (out, summary)
 }
 
 #[inline]
@@ -174,7 +263,12 @@ pub(crate) fn set_inner_html_impl(
         let det_roots: Vec<i32> = children.iter().map(|c| c.raw() as i32).collect();
         (d, det, det_roots, summary)
     } else {
-        (NamedDelta::default(), Vec::new(), Vec::new(), Some((0, 0)))
+        (
+            NamedDelta::default(),
+            Vec::new(),
+            Vec::new(),
+            Some((0, 0, false)),
+        )
     };
     let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
     let is_html_elem = !is_contextual
@@ -199,13 +293,14 @@ pub(crate) fn set_inner_html_impl(
     } else {
         None
     };
-    if let Some(stats) = fast_res {
+    let fast_html_flags = if let Some(stats) = fast_res {
         if had_children || !html.is_empty() {
             invalidate_style_elem_cssom(core, dom, host, target);
         }
         // Fast parser rejects `<script>` and `<template>`, so skip script walk
         // and skip `NamedRegistry` walk when no `id`/`name` attributes were parsed.
         need_named_register = stats.has_named_attr;
+        Some((stats.html_flags, stats.has_is_attr))
     } else {
         if had_children && dom.replace_children_fast(target, &[]).is_none() {
             for child in children {
@@ -268,7 +363,8 @@ pub(crate) fn set_inner_html_impl(
         } else {
             need_named_register = false;
         }
-    }
+        None
+    };
     if need_named_register && target_connected {
         let mut reg = core.named_reg.borrow_mut();
         reg.ensure_primed(dom);
@@ -283,6 +379,7 @@ pub(crate) fn set_inner_html_impl(
         sc,
         detached,
         detached_roots,
+        fast_html_flags,
     }
 }
 
@@ -372,6 +469,7 @@ pub(crate) fn set_xml_fragment_impl(
         sc,
         detached,
         detached_roots,
+        fast_html_flags: None,
     })
 }
 

@@ -11,7 +11,7 @@
 //! drops the `v8::Global<v8::Map>` automatically the instant refcounts hit 0.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use v8::Local;
 
@@ -676,7 +676,9 @@ impl CreationRealmRegistry {
         }
     }
 
-    /// Zero-allocation stackless preorder stamping directly from `DomReadView`.
+    /// Zero-allocation stackless preorder stamping directly from `DomReadView`
+    /// (zero heap allocation on plain subtrees even when unrelated shadow roots
+    /// or `<template>` hosts exist elsewhere in `DomTree`).
     pub(crate) fn stamp_subtree_in_view(
         &mut self,
         view: &diting_dom::DomReadView<'_>,
@@ -690,11 +692,13 @@ impl CreationRealmRegistry {
         let root_id = diting_dom::NodeId::new(root_nid as u32);
         let has_shadow = view.has_shadow_roots();
         let has_tmpl = view.has_template_hosts();
+        let cap = view.node_slot_count().min(200_000);
+        let mut steps = 0usize;
         let mut added: u32 = 0;
-        if !has_shadow && !has_tmpl {
-            let cap = view.node_slot_count().min(200_000);
-            let mut steps = 0usize;
-            let mut cur = root_id;
+        let mut extra_roots: Vec<diting_dom::NodeId> = Vec::new();
+        let mut next_sub_root = Some(root_id);
+        while let Some(sub_root) = next_sub_root {
+            let mut cur = sub_root;
             loop {
                 steps += 1;
                 if steps > cap {
@@ -707,13 +711,24 @@ impl CreationRealmRegistry {
                 let Some(cur_node) = view.get(cur) else {
                     break;
                 };
+                if has_shadow && let Some(sr) = view.shadow_root(cur) {
+                    extra_roots.push(sr);
+                }
+                if has_tmpl
+                    && let diting_dom::NodeData::Element {
+                        template_contents: Some(tc),
+                        ..
+                    } = &cur_node.data
+                {
+                    extra_roots.push(*tc);
+                }
                 if let Some(child) = cur_node.first_child
                     && child != cur
                 {
                     cur = child;
                     continue;
                 }
-                if cur == root_id {
+                if cur == sub_root {
                     break;
                 }
                 if let Some(next) = cur_node.next_sibling
@@ -725,15 +740,15 @@ impl CreationRealmRegistry {
                 let mut parent = cur_node.parent;
                 loop {
                     let Some(p) = parent else {
-                        cur = root_id;
+                        cur = sub_root;
                         break;
                     };
-                    if p == root_id {
-                        cur = root_id;
+                    if p == sub_root {
+                        cur = sub_root;
                         break;
                     }
                     let Some(pnode) = view.get(p) else {
-                        cur = root_id;
+                        cur = sub_root;
                         break;
                     };
                     if let Some(next) = pnode.next_sibling
@@ -744,43 +759,14 @@ impl CreationRealmRegistry {
                     }
                     parent = pnode.parent.filter(|&gp| gp != p);
                 }
-                if cur == root_id {
+                if cur == sub_root {
                     break;
                 }
             }
-        } else {
-            let mut stack = vec![root_id];
-            let mut seen = HashSet::new();
-            while let Some(id) = stack.pop() {
-                if !seen.insert(id) || seen.len() > 200_000 {
-                    continue;
-                }
-                let n = id.raw() as i32;
-                if (include_root || n != root_nid) && self.stamp_one_unchecked(n, rid) {
-                    added = added.saturating_add(1);
-                }
-                let Some(node) = view.get(id) else {
-                    continue;
-                };
-                let mut child = node.first_child;
-                while let Some(cid) = child {
-                    if cid == id {
-                        break;
-                    }
-                    stack.push(cid);
-                    child = view.get(cid).and_then(|cn| cn.next_sibling);
-                }
-                if has_shadow && let Some(sr) = view.shadow_root(id) {
-                    stack.push(sr);
-                }
-                if let diting_dom::NodeData::Element {
-                    template_contents: Some(tc),
-                    ..
-                } = &node.data
-                {
-                    stack.push(*tc);
-                }
+            if steps > cap {
+                break;
             }
+            next_sub_root = extra_roots.pop();
         }
         if added > 0
             && let Some(entry) = self.proto_get_mut(rid)

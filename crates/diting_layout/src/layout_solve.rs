@@ -1234,11 +1234,12 @@ pub(crate) fn solve_pass<S: StyleLookup>(
         Some(&dom_of),
         icb_node,
     );
+    let mut ran_pre_solve = false;
     let post_static_entries = match static_plan {
         StaticHarvestPlan::NoneNeeded => Vec::new(),
         StaticHarvestPlan::PostSolve(entries) => entries,
         StaticHarvestPlan::NeedsPreSolve(needs_static) => {
-            harvest_needs_static_into(
+            ran_pre_solve = harvest_needs_static_into(
                 tree,
                 styles,
                 fonts,
@@ -1276,7 +1277,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
                 {
                     float_lines::reset();
                     static_pos.clear();
-                    harvest_needs_static_into(
+                    ran_pre_solve = harvest_needs_static_into(
                         tree,
                         styles,
                         fonts,
@@ -1295,7 +1296,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     };
     let t_harvest = t_s0.map(|t| t.elapsed()).unwrap_or_default();
     let reparent_roots: Vec<NodeId> = root.into_iter().collect();
-    reparent_out_of_flow_subset(
+    let did_reparent = reparent_out_of_flow_subset(
         tree,
         styles,
         &mut taffy_tree,
@@ -1313,16 +1314,18 @@ pub(crate) fn solve_pass<S: StyleLookup>(
         (viewport_width - vp.left - vp.right).max(0.0),
     );
     let mut repaired = HashMap::new();
-    float_lines::reset();
-    let measured = taffy_tree.compute_layout_with_block_measure(
-        icb_node,
-        available,
-        |inputs, id, ctx, style, block| {
-            float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-        },
-    );
-    if measured.is_err() {
-        return (SolvedGeometry::aborted(), false, Default::default());
+    if !(ran_pre_solve && !did_reparent && pre_resolved.is_empty()) {
+        float_lines::reset();
+        let measured = taffy_tree.compute_layout_with_block_measure(
+            icb_node,
+            available,
+            |inputs, id, ctx, style, block| {
+                float_lines::measure_node(fonts, inputs, id, ctx, style, block)
+            },
+        );
+        if measured.is_err() {
+            return (SolvedGeometry::aborted(), false, Default::default());
+        }
     }
     if !post_static_entries.is_empty() {
         apply_post_solve_static_positions(

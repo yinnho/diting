@@ -209,6 +209,10 @@ pub struct DomHtmlWrite {
     pub sc: Vec<i32>,
     pub detached: Vec<i32>,
     pub detached_roots: Vec<i32>,
+    /// Precomputed `(HTML_HAS_* flags, has_is_attr)` from `fast_html_parse`
+    /// when the single-pass fast HTML parser handled the write, avoiding a
+    /// redundant `scan_inner_html_flags` + `bytes_may_have_is_attr` byte scan.
+    pub fast_html_flags: Option<(u16, bool)>,
 }
 
 /// One name's resolved Window + Document named-access lookup result.

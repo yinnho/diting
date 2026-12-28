@@ -28,13 +28,14 @@ use crate::Rect;
 use crate::element_build::build_element_with_flags;
 use crate::image::PersistentImageCache;
 use crate::incremental_solve_helpers::{
-    IncrementalStyleOverrides, OofToggleOp, choose_splice_root, collect_composed_subtree_elements,
-    collect_dom_layout_dirty_nodes, composed_parent_of, compute_style_overrides,
-    detect_oof_child_toggles, find_icb_oof_insert_idx, find_oof_cb_dom, find_strict_ancestor_in,
-    is_descendant_of_single, is_valid_splice_root, local_floats_overlap_later_bfc,
-    mark_taffy_ancestors, node_is_incremental_safe, partition_raw_dirty_nodes,
-    prune_nested_splice_roots, purge_taffy_subtree_side_maps, run_incremental_taffy_solve,
-    splice_ancestry_isolated, taffy_ancestor_matches, validate_and_collect_splice_doms,
+    IncrementalStyleOverrides, OofToggleOp, PreservedChildStyle, choose_splice_root,
+    collect_composed_subtree_elements, collect_dom_layout_dirty_nodes, composed_parent_of,
+    compute_style_overrides, detect_oof_child_toggles, find_icb_oof_insert_idx, find_oof_cb_dom,
+    find_strict_ancestor_in, is_descendant_of_single, is_valid_splice_root,
+    local_floats_overlap_later_bfc, mark_taffy_ancestors, node_is_incremental_safe,
+    partition_raw_dirty_nodes, prune_nested_splice_roots, purge_taffy_subtree_side_maps,
+    run_incremental_taffy_solve, splice_ancestry_isolated, taffy_ancestor_matches,
+    validate_and_collect_splice_doms,
 };
 use crate::layout_collect::{SubtreeCollectCache, layout_collect_geometry_incremental_shared};
 use crate::layout_solve::{
@@ -669,9 +670,7 @@ impl PersistentLayoutSession {
                 old_tnid: diting_taffy::tree::NodeId,
                 parent_tnid: diting_taffy::tree::NodeId,
                 child_idx: usize,
-                old_margin: diting_taffy::geometry::Rect<diting_taffy::style::LengthPercentageAuto>,
-                old_align_self: Option<diting_taffy::style::AlignSelf>,
-                old_flex_basis: diting_taffy::style::Dimension,
+                old_style: PreservedChildStyle,
                 old_layout: diting_taffy::prelude::Layout,
                 sr_own_style_dirty: bool,
                 subtree_doms: Vec<NodeId>,
@@ -764,6 +763,7 @@ impl PersistentLayoutSession {
                     d,
                     root_id,
                     self.pending_structural_change,
+                    style_dirty_layout_set.contains(&d),
                 )?;
                 if !splice_roots.contains(&sr) {
                     splice_roots.push(sr);
@@ -935,9 +935,8 @@ impl PersistentLayoutSession {
                     .children_slice(parent_tnid)
                     .iter()
                     .position(|&c| c == old_tnid)?;
-                let old_st = solved.taffy_tree.style(old_tnid).ok()?;
-                let (old_margin, old_align_self, old_flex_basis) =
-                    (old_st.margin, old_st.align_self, old_st.flex_basis);
+                let old_style =
+                    PreservedChildStyle::capture(solved.taffy_tree.style(old_tnid).ok()?);
                 let &old_layout = solved.taffy_tree.layout(old_tnid).ok()?;
                 let mut subtree_doms = Vec::new();
                 if !validate_and_collect_splice_doms(
@@ -963,9 +962,7 @@ impl PersistentLayoutSession {
                     old_tnid,
                     parent_tnid,
                     child_idx,
-                    old_margin,
-                    old_align_self,
-                    old_flex_basis,
+                    old_style,
                     old_layout,
                     sr_own_style_dirty: style_dirty_layout_set.contains(&sr),
                     subtree_doms,
@@ -1136,9 +1133,7 @@ impl PersistentLayoutSession {
                     old_tnid,
                     parent_tnid,
                     child_idx,
-                    old_margin,
-                    old_align_self,
-                    old_flex_basis,
+                    old_style,
                     old_layout,
                     sr_own_style_dirty,
                     subtree_doms,
@@ -1174,9 +1169,7 @@ impl PersistentLayoutSession {
 
                     if !sr_own_style_dirty {
                         let _ = solved_mut.taffy_tree.with_style_mut(new_tnid, |new_style| {
-                            new_style.margin = old_margin;
-                            new_style.align_self = old_align_self;
-                            new_style.flex_basis = old_flex_basis;
+                            old_style.apply_to(new_style);
                         });
                     } else {
                         if let Some(parent_style) = solved_mut
@@ -1195,7 +1188,7 @@ impl PersistentLayoutSession {
                         if solved_mut
                             .taffy_tree
                             .style(new_tnid)
-                            .is_ok_and(|st| st.margin != old_margin)
+                            .is_ok_and(|st| st.margin != old_style.margin)
                         {
                             any_size_changed = true;
                         }

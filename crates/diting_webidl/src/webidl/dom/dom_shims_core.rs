@@ -178,8 +178,155 @@ pub fn install_shallow_clone(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 // 3. mirror_select.js
 // ---------------------------------------------------------------------------
 
+struct SelectOptRow {
+    oid: i32,
+    attr_sel: bool,
+    live_chk: i32,
+    opt_dis: bool,
+    grp_dis: bool,
+}
+
+fn is_option_disabled_in_tree(tree: &diting_dom::DomTree, opt_nid: i32) -> (bool, bool) {
+    let oid = diting_dom::NodeId::new(opt_nid as u32);
+    let view = tree.read_view();
+    let Some(node) = view.get(oid) else {
+        return (false, false);
+    };
+    if node.get_attribute("disabled").is_some() {
+        return (true, true);
+    }
+    let mut cur = node.parent;
+    for _ in 0..256 {
+        let Some(pid) = cur else {
+            break;
+        };
+        let Some(pnode) = view.get(pid) else {
+            break;
+        };
+        if let Some(el) = pnode.as_element() {
+            match el.local.as_str() {
+                "select" | "option" | "hr" => break,
+                "optgroup" => return (false, pnode.get_attribute("disabled").is_some()),
+                _ => {}
+            }
+        }
+        cur = pnode.parent;
+    }
+    (false, false)
+}
+
+fn parse_select_display_size(attr: Option<&str>) -> u32 {
+    attr.and_then(|s| {
+        let t = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
+        let t = t.strip_prefix('+').unwrap_or(t);
+        let end = t.bytes().take_while(u8::is_ascii_digit).count();
+        t[..end].parse::<u32>().ok().filter(|&n| n >= 1)
+    })
+    .unwrap_or(1)
+}
+
 webidl_cb!(fn cb_mirror_select_label(scope, args) -> Option<()> {
     let sel = as_obj(args.get(0))?;
+    let raw_sel = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, sel).unwrap_or(sel);
+    let emp_k = istr(scope, b"_selEmpty");
+    let sel_empty = raw_sel
+        .get(scope, emp_k.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    if let Some(sel_nid) = crate::dom_wrapper::dom_node_nid_unwrapped(scope, raw_sel)
+        .filter(|&n| n >= 0)
+        && let Some((is_multiple, display_size, rows)) =
+            crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                let nids =
+                    crate::webidl::html::html_select_bulk::select_option_nids_tree(d.0, sel_nid);
+                let mult = d.has_attribute(sel_nid, "multiple");
+                let dsz = parse_select_display_size(d.get_attribute(sel_nid, "size").as_deref());
+                let mut rows = Vec::with_capacity(nids.len());
+                for oid in nids {
+                    let attr_sel = d.has_attribute(oid, "selected");
+                    let live_chk = d.get_live_checked(oid);
+                    let (opt_dis, grp_dis) = is_option_disabled_in_tree(d.0, oid);
+                    rows.push(SelectOptRow {
+                        oid,
+                        attr_sel,
+                        live_chk,
+                        opt_dis,
+                        grp_dis,
+                    });
+                }
+                (mult, dsz, rows)
+            })
+    {
+        let mut sel_k_opt: Option<Local<v8::String>> = None;
+        let mut init_k_opt: Option<Local<v8::String>> = None;
+        let mut first_raw_sel: Option<i32> = None;
+        let mut last_raw_sel: Option<i32> = None;
+        for row in &rows {
+            let is_sel = if let Some(o) = crate::dom_wrapper::wrapper_get_fast(scope, row.oid) {
+                let sk = *sel_k_opt.get_or_insert_with(|| istr(scope, b"_selected"));
+                if let Some(v) = o.get(scope, sk.into())
+                    && !v.is_undefined()
+                {
+                    v.boolean_value(scope)
+                } else {
+                    let ik = *init_k_opt.get_or_insert_with(|| istr(scope, b"_initSelected"));
+                    if let Some(v) = o.get(scope, ik.into())
+                        && !v.is_undefined()
+                    {
+                        v.boolean_value(scope)
+                    } else {
+                        row.attr_sel
+                    }
+                }
+            } else if row.live_chk >= 0 {
+                row.live_chk != 0
+            } else {
+                row.attr_sel
+            };
+            if is_sel {
+                if first_raw_sel.is_none() {
+                    first_raw_sel = Some(row.oid);
+                    if is_multiple {
+                        break;
+                    }
+                }
+                last_raw_sel = Some(row.oid);
+            }
+        }
+        let mut chosen_nid = if is_multiple {
+            first_raw_sel
+        } else {
+            last_raw_sel
+        };
+        if chosen_nid.is_none() && !sel_empty && !rows.is_empty() {
+            chosen_nid = if !is_multiple && display_size <= 1 {
+                rows.iter()
+                    .find(|r| !r.grp_dis)
+                    .or_else(|| rows.iter().find(|r| !r.opt_dis))
+                    .map(|r| r.oid)
+            } else {
+                rows.iter().find(|r| !r.opt_dis).map(|r| r.oid)
+            };
+        }
+        let label = if let Some(cid) = chosen_nid {
+            crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                // HTML5 §4.10.10: `option.label` uses the `label` content attribute
+                // ONLY when present AND non-empty; an empty `label=""` falls back to
+                // the element's child text.
+                let raw = d
+                    .get_attribute(cid, "label")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| d.text_content(cid));
+                raw.trim().to_string()
+            })
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let global = scope.get_current_context().global(scope);
+        bump_mutation_epoch(scope, global);
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_live_value(sel_nid, &label));
+        return None;
+    }
     let qak = istr(scope, b"querySelectorAll");
     let opt_s = istr(scope, b"option");
     let opts = sel
@@ -188,11 +335,6 @@ webidl_cb!(fn cb_mirror_select_label(scope, args) -> Option<()> {
         .and_then(|f| f.call(scope, sel.into(), &[opt_s.into()]))
         .and_then(as_obj);
     let mut chosen: Option<Local<v8::Object>> = None;
-    let emp_k = istr(scope, b"_selEmpty");
-    let sel_empty = sel
-        .get(scope, emp_k.into())
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
     if let Some(list) = opts {
         let lk = istr(scope, b"length");
         let len = list
@@ -205,10 +347,10 @@ webidl_cb!(fn cb_mirror_select_label(scope, args) -> Option<()> {
                 && o.get(scope, selk.into())
                     .map(|v| v.boolean_value(scope))
                     .unwrap_or(false)
-                {
-                    chosen = Some(o);
-                    break;
-                }
+            {
+                chosen = Some(o);
+                break;
+            }
         }
         if chosen.is_none() && !sel_empty && len > 0 {
             let disk = istr(scope, b"disabled");
@@ -218,10 +360,10 @@ webidl_cb!(fn cb_mirror_select_label(scope, args) -> Option<()> {
                         .get(scope, disk.into())
                         .map(|v| v.boolean_value(scope))
                         .unwrap_or(false)
-                    {
-                        chosen = Some(o);
-                        break;
-                    }
+                {
+                    chosen = Some(o);
+                    break;
+                }
             }
         }
     }

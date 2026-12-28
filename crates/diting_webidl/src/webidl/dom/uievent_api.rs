@@ -22,7 +22,7 @@ use super::uievent_defs::{
 use crate::webidl::core::convert::{dom_string, fail, illegal_invocation};
 use crate::webidl::core::v8_helpers::priv_set_fn;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, istr, priv_get, priv_set, priv_set_val, webidl_cb,
+    as_arr, as_obj, istr, priv_get, priv_key_bytes, priv_set, priv_set_val, webidl_cb,
 };
 use crate::webidl::core::value_families::{
     build_sub_iface, call_method, define_method_on, require_args, require_new, seal_iface,
@@ -46,8 +46,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
 
 #[inline]
 fn slot_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    let k = istr(scope, PRIV_UIEVENT_SLOT);
-    v8::Private::for_api(scope, Some(k))
+    priv_key_bytes(scope, PRIV_UIEVENT_SLOT)
 }
 
 #[inline]
@@ -72,7 +71,69 @@ fn get_slot<'s>(
     None
 }
 
-fn scroll_offset(scope: &mut v8::PinScope<'_, '_>, x: bool) -> f64 {
+const PRIV_NEG_SCROLL_X: &[u8] = b"__diting_neg_scroll_x";
+const PRIV_NEG_SCROLL_Y: &[u8] = b"__diting_neg_scroll_y";
+
+#[inline]
+fn root_has_neg_scroll(scope: &mut v8::PinScope<'_, '_>, nid: i32, x: bool) -> bool {
+    if nid < 0 {
+        return false;
+    }
+    let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid) else {
+        return false;
+    };
+    let key = if x {
+        PRIV_NEG_SCROLL_X
+    } else {
+        PRIV_NEG_SCROLL_Y
+    };
+    priv_get(scope, el, key)
+        .and_then(|v| v.number_value(scope))
+        .is_some_and(|n| n.is_finite() && n != 0.0)
+}
+
+fn find_root_and_body_nids(tree: &diting_dom::DomTree, iframe_root_nid: Option<i32>) -> (i32, i32) {
+    let view = tree.read_view();
+    let doc_el = match iframe_root_nid {
+        Some(rnid) if rnid >= 0 => Some(diting_dom::NodeId::new(rnid as u32)),
+        Some(_) => None,
+        None => {
+            let mut cur = view.get(tree.document()).and_then(|n| n.first_child);
+            let mut found = None;
+            while let Some(cid) = cur {
+                let Some(cn) = view.get(cid) else {
+                    break;
+                };
+                if cn.as_element().is_some() {
+                    found = Some(cid);
+                    break;
+                }
+                cur = cn.next_sibling;
+            }
+            found
+        }
+    };
+    let Some(root_id) = doc_el else {
+        return (-1, -1);
+    };
+    let mut body_nid = -1i32;
+    let mut cur = view.get(root_id).and_then(|n| n.first_child);
+    while let Some(cid) = cur {
+        let Some(cn) = view.get(cid) else {
+            break;
+        };
+        if cn.as_element().is_some_and(|e| e.local.as_str() == "body") {
+            body_nid = cid.raw() as i32;
+            break;
+        }
+        cur = cn.next_sibling;
+    }
+    (root_id.raw() as i32, body_nid)
+}
+
+#[cold]
+#[inline(never)]
+fn scroll_offset_js(scope: &mut v8::PinScope<'_, '_>, x: bool) -> f64 {
     let global = scope.get_current_context().global(scope);
     let (k1, k2) = if x {
         (b"scrollX".as_slice(), b"pageXOffset".as_slice())
@@ -82,13 +143,49 @@ fn scroll_offset(scope: &mut v8::PinScope<'_, '_>, x: bool) -> f64 {
     for k in [k1, k2] {
         let sk = istr(scope, k);
         if let Some(v) = global.get(scope, sk.into())
-            && v.boolean_value(scope)
+            && v.is_number()
             && let Some(n) = v.number_value(scope)
+            && n.is_finite()
         {
             return n;
         }
     }
     0.0
+}
+
+fn scroll_offset(scope: &mut v8::PinScope<'_, '_>, x: bool) -> f64 {
+    let global = scope.get_current_context().global(scope);
+    let is_child_iframe = crate::dom_wrapper::has_child_iframes(scope)
+        && crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+            .is_some();
+    if is_child_iframe {
+        if let Some(rnid) = crate::dom_wrapper::single_iframe_root_nid(scope)
+            && let Some((0, (doc_el, body_nid))) =
+                crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                    (h.0.scroll_gen(), find_root_and_body_nids(h.0, Some(rnid)))
+                })
+            && !root_has_neg_scroll(scope, doc_el, x)
+            && !root_has_neg_scroll(scope, body_nid, x)
+        {
+            return 0.0;
+        }
+    } else if let Some((scroll_gen, (doc_el, body_nid))) =
+        crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            (h.0.scroll_gen(), find_root_and_body_nids(h.0, None))
+        })
+        && let Some((msx, msy)) =
+            crate::layout_host::with_layout_host_ref(scope, |h| h.scroll_pos(doc_el.max(0), true))
+        && (if x { msx } else { msy }) == 0.0
+        && (scroll_gen == 0
+            || body_nid < 0
+            || crate::layout_host::with_layout_host_ref(scope, |h| h.scroll_pos(body_nid, false))
+                .is_some_and(|(bsx, bsy)| (if x { bsx } else { bsy }) == 0.0))
+        && !root_has_neg_scroll(scope, doc_el, x)
+        && !root_has_neg_scroll(scope, body_nid, x)
+    {
+        return 0.0;
+    }
+    scroll_offset_js(scope, x)
 }
 
 fn legacy_init<'a>(
@@ -387,6 +484,7 @@ webidl_cb!(fn cb_uievent_derived_getter(scope, args, mut rv) -> Option<()> {
                 .get_index(scope, SLOT_LAZY_OFF_NID)
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(-1);
+            let mut cached_scroll: Option<(f64, f64)> = None;
             if lazy_nid >= 0 {
                 // Consume the lazy origin thunk once so subsequent reads never
                 // re-run layout even if `event_offset` returns None.
@@ -396,6 +494,7 @@ webidl_cb!(fn cb_uievent_derived_getter(scope, args, mut rv) -> Option<()> {
                 let cy = read_f(scope, SLOT_MOUSE_CLIENT_Y);
                 let sx = scroll_offset(scope, true);
                 let sy = scroll_offset(scope, false);
+                cached_scroll = Some((sx, sy));
                 if let Some([ox, oy]) = crate::layout_host::with_layout_host_ref(scope, |h| {
                     h.event_offset(lazy_nid, (cx + sx) as f32, (cy + sy) as f32)
                 })
@@ -412,9 +511,11 @@ webidl_cb!(fn cb_uievent_derived_getter(scope, args, mut rv) -> Option<()> {
                 }
             }
             if tag == 2 {
-                read_f(scope, SLOT_MOUSE_CLIENT_X) + scroll_offset(scope, true)
+                let sx = cached_scroll.map_or_else(|| scroll_offset(scope, true), |(sx, _)| sx);
+                read_f(scope, SLOT_MOUSE_CLIENT_X) + sx
             } else {
-                read_f(scope, SLOT_MOUSE_CLIENT_Y) + scroll_offset(scope, false)
+                let sy = cached_scroll.map_or_else(|| scroll_offset(scope, false), |(_, sy)| sy);
+                read_f(scope, SLOT_MOUSE_CLIENT_Y) + sy
             }
         }
         4 => {
@@ -751,8 +852,7 @@ pub(crate) fn create_click_mouse_event_direct<'s>(
     );
     let pk_slot = slot_priv_key(scope);
     let _ = ev.set_private(scope, pk_slot, arr.into());
-    let fk = istr(scope, b"diting:from_el_click");
-    let pk_click = v8::Private::for_api(scope, Some(fk));
+    let pk_click = priv_key_bytes(scope, b"diting:from_el_click");
     let tr: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let _ = ev.set_private(scope, pk_click, tr);
     Some(ev)

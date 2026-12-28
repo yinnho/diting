@@ -1403,6 +1403,9 @@ fn cleanup_iframe_runtime_in_top_ctx(
         disposed_rid,
     );
     super::iframe_cleanup_extra::cleanup_iframe_nav_state(scope, win_opt);
+    crate::webidl::worker::service_worker_clients::evict_sw_iframe_client(
+        scope, top_global, win_opt,
+    );
 
     let extra_dead_urls = super::iframe_cleanup_extra::collect_dead_iframe_sheet_urls(
         scope,

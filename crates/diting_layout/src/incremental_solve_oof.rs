@@ -729,7 +729,7 @@ pub(crate) fn run_incremental_taffy_solve(
             super::mark_taffy_ancestors(&solved_mut.taffy_tree, cb_tnid, dirty_taffy);
         }
     }
-    if !local_node_map.is_empty() {
+    let did_reparent = if !local_node_map.is_empty() {
         crate::solve_fixup::reparent_out_of_flow_subset(
             tree,
             styles,
@@ -739,15 +739,26 @@ pub(crate) fn run_incremental_taffy_solve(
             Some(dom_to_taffy),
             icb_node,
             reparent_roots,
-        );
-    }
-    crate::float_lines::reset();
-    solved_mut
-        .taffy_tree
-        .compute_layout_with_block_measure(icb_node, available, |inputs, id, ctx, style, block| {
-            crate::float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-        })
-        .ok()?;
+        )
+    } else {
+        false
+    };
+    let delta_fl = if ran_local_harvest && reparent_slot_swaps.is_empty() && !did_reparent {
+        None
+    } else {
+        crate::float_lines::reset();
+        solved_mut
+            .taffy_tree
+            .compute_layout_with_block_measure(
+                icb_node,
+                available,
+                |inputs, id, ctx, style, block| {
+                    crate::float_lines::measure_node(fonts, inputs, id, ctx, style, block)
+                },
+            )
+            .ok()?;
+        Some(crate::float_lines::take_slots())
+    };
     if !post_static_entries.is_empty() {
         crate::solve_fixup::apply_post_solve_static_positions(
             styles,
@@ -758,16 +769,19 @@ pub(crate) fn run_incremental_taffy_solve(
             &mut solved_mut.static_pos,
         );
     }
-    let delta_fl = crate::float_lines::take_slots();
-    if pre_fl.as_ref().is_some_and(|m| !m.is_empty()) || !delta_fl.is_empty() {
+    if pre_fl.as_ref().is_some_and(|m| !m.is_empty())
+        || delta_fl.as_ref().is_some_and(|m| !m.is_empty())
+    {
         let fl = Rc::make_mut(&mut solved_mut.float_lines);
         if let Some(pre) = pre_fl {
             for (&t, slots) in pre.iter() {
                 fl.insert(t, slots.clone());
             }
         }
-        for (&t, slots) in delta_fl.iter() {
-            fl.insert(t, slots.clone());
+        if let Some(delta) = delta_fl {
+            for (&t, slots) in delta.iter() {
+                fl.insert(t, slots.clone());
+            }
         }
     }
     Some(ran_local_harvest)

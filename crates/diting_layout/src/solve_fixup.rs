@@ -343,7 +343,8 @@ pub(crate) fn harvest_needs_static_into<S: StyleLookup>(
 }
 
 /// Reparent out-of-flow nodes within `candidates` (full `node_map` or spliced
-/// subtrees) under their containing blocks in document pre-order.
+/// subtrees) under their containing blocks in document pre-order. Returns
+/// `true` when at least one node was moved.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reparent_out_of_flow_subset<S: StyleLookup>(
     tree: &DomTree,
@@ -354,7 +355,7 @@ pub(crate) fn reparent_out_of_flow_subset<S: StyleLookup>(
     dom_of_ext: Option<&FxHashMap<NodeId, diting_taffy::tree::NodeId>>,
     icb_node: diting_taffy::tree::NodeId,
     roots: &[NodeId],
-) {
+) -> bool {
     let has_oof = candidates.values().any(|dom_id| {
         styles.get_style(dom_id).is_some_and(|s| {
             matches!(
@@ -364,7 +365,7 @@ pub(crate) fn reparent_out_of_flow_subset<S: StyleLookup>(
         })
     });
     if !has_oof {
-        return;
+        return false;
     }
     let dom_of_owned;
     let dom_of = match dom_of_ext {
@@ -393,7 +394,7 @@ pub(crate) fn reparent_out_of_flow_subset<S: StyleLookup>(
             .collect()
     };
     if reparents.is_empty() {
-        return;
+        return false;
     }
     sort_reparents_fast(tree, node_map, roots, &mut reparents);
     for (node, target) in reparents {
@@ -402,6 +403,7 @@ pub(crate) fn reparent_out_of_flow_subset<S: StyleLookup>(
         }
         let _ = taffy_tree.add_child(target, node);
     }
+    true
 }
 
 /// Pre-filtered candidate lists collected in one pass over `node_map` after the
