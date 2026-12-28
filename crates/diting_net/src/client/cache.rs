@@ -31,7 +31,7 @@ const MAX_TTL_SECS: u64 = 86_400;
 const MAX_VARY_HEADERS: usize = 16;
 
 pub(super) struct CachedEntry {
-    pub(super) response: Response,
+    pub(super) response: Arc<Response>,
     pub(super) expires_at: Option<Instant>,
     pub(super) entry_bytes: usize,
     /// Normalized lowercase `Vary` header names paired with the outbound request's
@@ -273,44 +273,59 @@ impl HttpCache {
         }
         let force_validate = request_requires_validation(req_headers);
         let req_cookie_fp = cookie_fingerprint(req_headers);
-        let mut map = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        let Some(variants) = map.get_mut(url) else {
-            return (CacheLookup::Miss, None);
+        let picked = {
+            let mut map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let Some(variants) = map.get_mut(url) else {
+                return (CacheLookup::Miss, None);
+            };
+            let Some(idx) = variants
+                .iter()
+                .position(|entry| entry.matches_request(req_cookie_fp, req_headers))
+            else {
+                return (CacheLookup::Miss, None);
+            };
+            if !force_validate && variants[idx].expires_at.is_some_and(|exp| now < exp) {
+                Ok((
+                    Arc::clone(&variants[idx].response),
+                    variants[idx].expires_at,
+                ))
+            } else {
+                let validators = extract_validators(&variants[idx].response.headers);
+                if !validators.is_empty() {
+                    Err(Some((Arc::clone(&variants[idx].response), validators)))
+                } else {
+                    let removed = variants.remove(idx);
+                    self.total_bytes
+                        .fetch_sub(removed.entry_bytes, Ordering::Relaxed);
+                    self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                    if variants.is_empty() {
+                        map.remove(url);
+                    }
+                    drop(map);
+                    drop(removed);
+                    return (CacheLookup::Miss, None);
+                }
+            }
         };
-        let Some(idx) = variants
-            .iter()
-            .position(|entry| entry.matches_request(req_cookie_fp, req_headers))
-        else {
-            return (CacheLookup::Miss, None);
-        };
-        if !force_validate && variants[idx].expires_at.is_some_and(|exp| now < exp) {
-            let mut resp = variants[idx].response.clone();
-            let exp = variants[idx].expires_at;
-            resp.from_cache = true;
-            return (CacheLookup::Fresh(resp), exp);
-        }
-        let validators = extract_validators(&variants[idx].response.headers);
-        if !validators.is_empty() {
-            return (
+        match picked {
+            Ok((resp_arc, exp)) => {
+                let mut resp = (*resp_arc).clone();
+                resp.from_cache = true;
+                (CacheLookup::Fresh(resp), exp)
+            }
+            Err(Some((resp_arc, validators))) => (
                 CacheLookup::Revalidate {
-                    cached: variants[idx].response.clone(),
+                    cached: (*resp_arc).clone(),
                     validators,
                 },
                 None,
-            );
+            ),
+            Err(None) => (CacheLookup::Miss, None),
         }
-        let removed = variants.remove(idx);
-        self.total_bytes
-            .fetch_sub(removed.entry_bytes, Ordering::Relaxed);
-        self.entry_count.fetch_sub(1, Ordering::Relaxed);
-        if variants.is_empty() {
-            map.remove(url);
-        }
-        (CacheLookup::Miss, None)
     }
 
     pub(crate) fn maybe_store_with_req(
@@ -383,86 +398,12 @@ impl HttpCache {
             return;
         }
 
-        let mut map = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
         let req_origin = eff_req
             .and_then(|h| get_header_ci(h, "origin"))
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Some(variants) = map.get_mut(url) {
-            if let Some(pos) = variants.iter().position(|e| {
-                e.cookie_fingerprint == req_cookie_fp
-                    && e.vary_snapshot == vary_snapshot
-                    && get_header_ci(&e.response.request_headers, "origin")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        == req_origin
-            }) {
-                let prev = variants.remove(pos);
-                self.total_bytes
-                    .fetch_sub(prev.entry_bytes, Ordering::Relaxed);
-                self.entry_count.fetch_sub(1, Ordering::Relaxed);
-            } else if variants.len() >= MAX_VARIANTS_PER_URL {
-                let evicted = variants.remove(0);
-                self.total_bytes
-                    .fetch_sub(evicted.entry_bytes, Ordering::Relaxed);
-                self.entry_count.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
-
-        if self.entry_count.load(Ordering::Relaxed) >= MAX_ENTRIES
-            || self
-                .total_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(entry_bytes)
-                > max_total_bytes
-        {
-            let now = Instant::now();
-            self.retain_variants(
-                &mut map,
-                |v| v.expires_at.is_some_and(|exp| now < exp),
-                false,
-            );
-            while self.entry_count.load(Ordering::Relaxed) >= MAX_ENTRIES
-                || self
-                    .total_bytes
-                    .load(Ordering::Relaxed)
-                    .saturating_add(entry_bytes)
-                    > max_total_bytes
-            {
-                // Evict the entry with the earliest expiration (or largest entry
-                // when expirations tie) instead of wiping the whole cache.
-                let victim = map
-                    .iter()
-                    .filter_map(|(k, vs)| {
-                        vs.iter()
-                            .enumerate()
-                            .min_by_key(|(_, v)| v.expires_at)
-                            .map(|(idx, v)| (k.clone(), idx, v.expires_at, v.entry_bytes))
-                    })
-                    .min_by(|a, b| a.2.cmp(&b.2).then_with(|| b.3.cmp(&a.3)));
-                let Some((vk, vidx, _, _)) = victim else {
-                    break;
-                };
-                if let Some(vs) = map.get_mut(&vk) {
-                    if let Some(ev) = vs.try_remove(vidx) {
-                        self.total_bytes
-                            .fetch_sub(ev.entry_bytes, Ordering::Relaxed);
-                        self.entry_count.fetch_sub(1, Ordering::Relaxed);
-                    }
-                    if vs.is_empty() {
-                        map.remove(&vk);
-                    }
-                }
-            }
-            if map.capacity() > map.len().saturating_mul(2).max(16) {
-                map.shrink_to_fit();
-            }
-        }
-
+        // Prepare the cached entry (including body Vec clone) BEFORE taking the
+        // mutex so concurrent `bg-net-rt` workers never contend on multi-MB memmove.
         let mut stored = response.clone();
         stored.from_cache = false;
         stored
@@ -475,8 +416,8 @@ impl HttpCache {
                 .request_headers
                 .insert("origin".to_string(), origin.to_string());
         }
-        map.entry(url.to_string()).or_default().push(CachedEntry {
-            response: stored,
+        let new_entry = CachedEntry {
+            response: Arc::new(stored),
             expires_at,
             entry_bytes,
             vary_snapshot,
@@ -484,9 +425,94 @@ impl HttpCache {
             cookie_fingerprint: req_cookie_fp,
             stored_at: Instant::now(),
             fetch_meta: None,
-        });
-        self.total_bytes.fetch_add(entry_bytes, Ordering::Relaxed);
-        self.entry_count.fetch_add(1, Ordering::Relaxed);
+        };
+
+        let mut evicted_drop = Vec::new();
+        {
+            let mut map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            if let Some(variants) = map.get_mut(url) {
+                if let Some(pos) = variants.iter().position(|e| {
+                    e.cookie_fingerprint == new_entry.cookie_fingerprint
+                        && e.vary_snapshot == new_entry.vary_snapshot
+                        && get_header_ci(&e.response.request_headers, "origin")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            == req_origin
+                }) {
+                    let prev = variants.remove(pos);
+                    self.total_bytes
+                        .fetch_sub(prev.entry_bytes, Ordering::Relaxed);
+                    self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                    evicted_drop.push(prev);
+                } else if variants.len() >= MAX_VARIANTS_PER_URL {
+                    let evicted = variants.remove(0);
+                    self.total_bytes
+                        .fetch_sub(evicted.entry_bytes, Ordering::Relaxed);
+                    self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                    evicted_drop.push(evicted);
+                }
+            }
+
+            if self.entry_count.load(Ordering::Relaxed) >= MAX_ENTRIES
+                || self
+                    .total_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(entry_bytes)
+                    > max_total_bytes
+            {
+                let now = Instant::now();
+                self.retain_variants(
+                    &mut map,
+                    |v| v.expires_at.is_some_and(|exp| now < exp),
+                    false,
+                );
+                while self.entry_count.load(Ordering::Relaxed) >= MAX_ENTRIES
+                    || self
+                        .total_bytes
+                        .load(Ordering::Relaxed)
+                        .saturating_add(entry_bytes)
+                        > max_total_bytes
+                {
+                    // Evict the entry with the earliest expiration (or largest entry
+                    // when expirations tie) instead of wiping the whole cache.
+                    let victim = map
+                        .iter()
+                        .filter_map(|(k, vs)| {
+                            vs.iter()
+                                .enumerate()
+                                .min_by_key(|(_, v)| v.expires_at)
+                                .map(|(idx, v)| (k.clone(), idx, v.expires_at, v.entry_bytes))
+                        })
+                        .min_by(|a, b| a.2.cmp(&b.2).then_with(|| b.3.cmp(&a.3)));
+                    let Some((vk, vidx, _, _)) = victim else {
+                        break;
+                    };
+                    if let Some(vs) = map.get_mut(&vk) {
+                        if let Some(ev) = vs.try_remove(vidx) {
+                            self.total_bytes
+                                .fetch_sub(ev.entry_bytes, Ordering::Relaxed);
+                            self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                            evicted_drop.push(ev);
+                        }
+                        if vs.is_empty() {
+                            map.remove(&vk);
+                        }
+                    }
+                }
+                if map.capacity() > map.len().saturating_mul(2).max(16) {
+                    map.shrink_to_fit();
+                }
+            }
+
+            map.entry(url.to_string()).or_default().push(new_entry);
+            self.total_bytes.fetch_add(entry_bytes, Ordering::Relaxed);
+            self.entry_count.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(evicted_drop);
     }
 
     fn evict_matching_variant(&self, url: &str, req_headers: Option<&HashMap<String, String>>) {

@@ -510,12 +510,19 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
 
-        if let Some(cb) = this.on_informational.as_ref() {
-            while let Poll::Ready(Some(info_res)) =
-                this.fut.as_mut().get_mut().poll_informational(cx)
-            {
-                if let Ok(res) = info_res {
-                    cb.call(res);
+        if this.on_informational.is_some() {
+            loop {
+                match this.fut.as_mut().get_mut().poll_informational(cx) {
+                    Poll::Ready(Some(Ok(res))) => {
+                        if let Some(cb) = this.on_informational.as_ref() {
+                            cb.call(res);
+                        }
+                    }
+                    Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
+                        *this.on_informational = None;
+                        break;
+                    }
+                    Poll::Pending => break,
                 }
             }
         }

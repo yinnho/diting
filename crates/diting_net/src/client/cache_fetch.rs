@@ -5,6 +5,7 @@
 //! revalidation + `no-store` eviction).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -94,12 +95,14 @@ fn partitioned_key(origin: &str, url: &str) -> String {
     k
 }
 
-fn entry_to_fetch_entry(entry: &CachedEntry) -> FetchCacheEntry {
-    let meta = entry.fetch_meta.as_ref();
-    let encoded_body_size = meta.map_or(entry.response.body.len(), |m| m.encoded_body_size);
+fn response_to_fetch_entry(
+    response: &Response,
+    meta: Option<&FetchResponseMeta>,
+) -> FetchCacheEntry {
+    let encoded_body_size = meta.map_or(response.body.len(), |m| m.encoded_body_size);
     let content_encoding = meta.map_or_else(
         || {
-            get_header_ci(&entry.response.headers, "content-encoding")
+            get_header_ci(&response.headers, "content-encoding")
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase()
@@ -107,14 +110,14 @@ fn entry_to_fetch_entry(entry: &CachedEntry) -> FetchCacheEntry {
         |m| m.content_encoding.clone(),
     );
     FetchCacheEntry {
-        status: entry.response.status,
+        status: response.status,
         status_text: meta.map_or_else(String::new, |m| m.status_text.clone()),
-        headers: entry.response.headers.clone(),
-        body: entry.response.body.clone(),
+        headers: response.headers.clone(),
+        body: response.body.clone(),
         encoded_body_size,
         content_encoding,
-        etag: get_header_ci(&entry.response.headers, "etag").map(str::to_string),
-        last_modified: get_header_ci(&entry.response.headers, "last-modified").map(str::to_string),
+        etag: get_header_ci(&response.headers, "etag").map(str::to_string),
+        last_modified: get_header_ci(&response.headers, "last-modified").map(str::to_string),
         tao_passed: meta.is_none_or(|m| m.tao_passed),
         next_hop_protocol: meta.map_or_else(String::new, |m| m.next_hop_protocol.clone()),
     }
@@ -257,107 +260,163 @@ impl HttpCache {
             _ => {}
         }
 
-        let map = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        let part_key = partitioned_key(origin, url);
-
-        // Find exact matching variant first; if none matches Vary/Origin, retain
-        // a same-cookie candidate so `no-cache`/`force-cache`/`default` can
-        // revalidate when a Vary:* or stale variant is present.
-        let (matched, fallback_reval) = match map.get(&part_key) {
-            Some(variants) => {
-                let exact = variants
-                    .iter()
-                    .find(|e| entry_matches_fetch_request(e, cookie_fp, req_headers));
-                let fallback = if exact.is_none() {
-                    variants.iter().find(|e| {
-                        e.vary_star
-                            && e.cookie_fingerprint == cookie_fp
-                            && cors_origin_compatible(&e.response, Some(req_headers))
-                            && !extract_validators(&e.response.headers).is_empty()
-                    })
-                } else {
-                    None
-                };
-                (exact, fallback)
-            }
-            None => (None, None),
-        };
-
-        let result = match effective_mode {
-            "no-cache" => match matched.or(fallback_reval) {
-                Some(entry) => FetchCacheLookup::Revalidate {
-                    entry: entry_to_fetch_entry(entry),
-                    add_max_age_zero: true,
-                },
-                None => FetchCacheLookup::Miss {
-                    add_no_cache_headers: true,
-                },
+        enum PickedFetch {
+            Hit(Arc<Response>, Option<FetchResponseMeta>),
+            Revalidate {
+                resp: Arc<Response>,
+                meta: Option<FetchResponseMeta>,
+                add_max_age_zero: bool,
             },
-            "force-cache" => match matched {
-                Some(entry) => FetchCacheLookup::Hit(entry_to_fetch_entry(entry)),
-                None => match fallback_reval {
-                    Some(entry) => FetchCacheLookup::Revalidate {
-                        entry: entry_to_fetch_entry(entry),
-                        add_max_age_zero: false,
-                    },
-                    None => FetchCacheLookup::Miss {
-                        add_no_cache_headers: false,
-                    },
-                },
+            Miss {
+                add_no_cache_headers: bool,
             },
-            "only-if-cached" => match matched {
-                Some(entry) => FetchCacheLookup::Hit(entry_to_fetch_entry(entry)),
-                None => FetchCacheLookup::OnlyIfCachedMiss,
-            },
-            _ => match matched {
-                Some(entry) => {
-                    if !request_requires_validation(Some(req_headers))
-                        && entry.expires_at.is_some_and(|exp| now < exp)
-                    {
-                        FetchCacheLookup::Hit(entry_to_fetch_entry(entry))
-                    } else {
-                        FetchCacheLookup::Revalidate {
-                            entry: entry_to_fetch_entry(entry),
-                            add_max_age_zero: false,
-                        }
-                    }
-                }
-                None => match fallback_reval {
-                    Some(entry) => FetchCacheLookup::Revalidate {
-                        entry: entry_to_fetch_entry(entry),
-                        add_max_age_zero: false,
-                    },
-                    None => FetchCacheLookup::Miss {
-                        add_no_cache_headers: false,
-                    },
-                },
-            },
-        };
-
-        // Fallback to unpartitioned shared subresource entries stored in this
-        // same HttpCache (e.g. preloaded scripts/JSON fetched via HttpClient)
-        // in "default" mode, eliminating cross-cache dual-writes.
-        if matches!(result, FetchCacheLookup::Miss { .. })
-            && effective_mode == "default"
-            && !request_forbids_cache_lookup(Some(req_headers))
-            && !request_requires_validation(Some(req_headers))
-            && let Some(variants) = map.get(url)
-            && let Some(entry) = variants.iter().find(|e| {
-                e.cookie_fingerprint == cookie_fp
-                    && cors_origin_compatible(&e.response, Some(req_headers))
-                    && !e.vary_star
-                    && vary_matches(&e.vary_snapshot, Some(req_headers), false)
-                    && e.expires_at.is_some_and(|exp| now < exp)
-            })
-        {
-            return FetchCacheLookup::Hit(entry_to_fetch_entry(entry));
+            OnlyIfCachedMiss,
         }
 
-        result
+        // Hold `self.entries` only long enough to bump the `Arc<Response>`
+        // refcount; materialize the cloned body/headers OUTSIDE the mutex so
+        // concurrent `bg-net-rt` fetches never contend on multi-MB memmove.
+        let picked = {
+            let map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let part_key = partitioned_key(origin, url);
+
+            let (matched, fallback_reval) = match map.get(&part_key) {
+                Some(variants) => {
+                    let exact = variants
+                        .iter()
+                        .find(|e| entry_matches_fetch_request(e, cookie_fp, req_headers));
+                    let fallback = if exact.is_none() {
+                        variants.iter().find(|e| {
+                            e.vary_star
+                                && e.cookie_fingerprint == cookie_fp
+                                && cors_origin_compatible(&e.response, Some(req_headers))
+                                && !extract_validators(&e.response.headers).is_empty()
+                        })
+                    } else {
+                        None
+                    };
+                    (exact, fallback)
+                }
+                None => (None, None),
+            };
+
+            let clone_ref = |e: &CachedEntry| (Arc::clone(&e.response), e.fetch_meta.clone());
+            let mut pick = match effective_mode {
+                "no-cache" => match matched.or(fallback_reval) {
+                    Some(entry) => {
+                        let (resp, meta) = clone_ref(entry);
+                        PickedFetch::Revalidate {
+                            resp,
+                            meta,
+                            add_max_age_zero: true,
+                        }
+                    }
+                    None => PickedFetch::Miss {
+                        add_no_cache_headers: true,
+                    },
+                },
+                "force-cache" => match matched {
+                    Some(entry) => {
+                        let (resp, meta) = clone_ref(entry);
+                        PickedFetch::Hit(resp, meta)
+                    }
+                    None => match fallback_reval {
+                        Some(entry) => {
+                            let (resp, meta) = clone_ref(entry);
+                            PickedFetch::Revalidate {
+                                resp,
+                                meta,
+                                add_max_age_zero: false,
+                            }
+                        }
+                        None => PickedFetch::Miss {
+                            add_no_cache_headers: false,
+                        },
+                    },
+                },
+                "only-if-cached" => match matched {
+                    Some(entry) => {
+                        let (resp, meta) = clone_ref(entry);
+                        PickedFetch::Hit(resp, meta)
+                    }
+                    None => PickedFetch::OnlyIfCachedMiss,
+                },
+                _ => match matched {
+                    Some(entry) => {
+                        let (resp, meta) = clone_ref(entry);
+                        if !request_requires_validation(Some(req_headers))
+                            && entry.expires_at.is_some_and(|exp| now < exp)
+                        {
+                            PickedFetch::Hit(resp, meta)
+                        } else {
+                            PickedFetch::Revalidate {
+                                resp,
+                                meta,
+                                add_max_age_zero: false,
+                            }
+                        }
+                    }
+                    None => match fallback_reval {
+                        Some(entry) => {
+                            let (resp, meta) = clone_ref(entry);
+                            PickedFetch::Revalidate {
+                                resp,
+                                meta,
+                                add_max_age_zero: false,
+                            }
+                        }
+                        None => PickedFetch::Miss {
+                            add_no_cache_headers: false,
+                        },
+                    },
+                },
+            };
+
+            // Fallback to unpartitioned shared subresource entries stored in this
+            // same HttpCache (e.g. preloaded scripts/JSON fetched via HttpClient)
+            // in "default" mode, eliminating cross-cache dual-writes.
+            if matches!(pick, PickedFetch::Miss { .. })
+                && effective_mode == "default"
+                && !request_forbids_cache_lookup(Some(req_headers))
+                && !request_requires_validation(Some(req_headers))
+                && let Some(variants) = map.get(url)
+                && let Some(entry) = variants.iter().find(|e| {
+                    e.cookie_fingerprint == cookie_fp
+                        && cors_origin_compatible(&e.response, Some(req_headers))
+                        && !e.vary_star
+                        && vary_matches(&e.vary_snapshot, Some(req_headers), false)
+                        && e.expires_at.is_some_and(|exp| now < exp)
+                })
+            {
+                let (resp, meta) = clone_ref(entry);
+                pick = PickedFetch::Hit(resp, meta);
+            }
+            pick
+        };
+
+        match picked {
+            PickedFetch::Hit(resp, meta) => {
+                FetchCacheLookup::Hit(response_to_fetch_entry(&resp, meta.as_ref()))
+            }
+            PickedFetch::Revalidate {
+                resp,
+                meta,
+                add_max_age_zero,
+            } => FetchCacheLookup::Revalidate {
+                entry: response_to_fetch_entry(&resp, meta.as_ref()),
+                add_max_age_zero,
+            },
+            PickedFetch::Miss {
+                add_no_cache_headers,
+            } => FetchCacheLookup::Miss {
+                add_no_cache_headers,
+            },
+            PickedFetch::OnlyIfCachedMiss => FetchCacheLookup::OnlyIfCachedMiss,
+        }
     }
 
     /// Store a Fetch/XHR response (200 or cacheable 301/302/307/308 redirect)
@@ -421,7 +480,7 @@ impl HttpCache {
             return;
         }
         let entry = CachedEntry {
-            response,
+            response: Arc::new(response),
             expires_at,
             entry_bytes,
             vary_snapshot,
