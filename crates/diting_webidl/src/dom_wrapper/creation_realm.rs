@@ -879,12 +879,7 @@ impl CreationRealmRegistry {
 
     #[cfg(test)]
     pub(crate) fn purge_freed_nids(&mut self, nids: &[i32]) {
-        if !self.has_any_tracked_nodes_or_attrs() {
-            return;
-        }
-        for &nid in nids {
-            self.purge_single_nid(nid);
-        }
+        self.purge_nids_slice(nids);
     }
 
     /// Batched purge over a pre-collected slice of `nid`s (e.g. visited during
@@ -919,22 +914,6 @@ impl CreationRealmRegistry {
         }
         if run_count > 0 {
             self.dec_node_ref_by(run_rid, run_count);
-        }
-    }
-
-    #[inline]
-    pub(super) fn purge_single_nid(&mut self, nid: i32) {
-        if let Some(rid) = self.remove_node_realm(nid) {
-            self.dec_node_ref(rid);
-        }
-        if !self.node_attr_keys.is_empty()
-            && let Some(keys) = self.node_attr_keys.remove(&nid)
-        {
-            for (ns, local) in keys {
-                if let Some(rid) = self.attr_creation_realm.remove(&(nid, ns, local)) {
-                    self.dec_attr_ref(rid);
-                }
-            }
         }
     }
 

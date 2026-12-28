@@ -58,6 +58,9 @@ const IO_PROPS: &[&str] = &[
 enum FireMode {
     Initial,
     ChangedOnly,
+    /// Single-pass combined initial + change evaluation when an observer has
+    /// both newly observed pending targets and stale pre-existing targets.
+    All,
 }
 
 #[derive(Default)]
@@ -91,18 +94,48 @@ fn set_io_st(
     }
 }
 
-fn st_str(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>, key: &str) -> String {
-    let k = v8::String::new(scope, key).unwrap();
+fn st_str(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>, key: &'static [u8]) -> String {
+    let k = istr(scope, key);
     obj.get(scope, k.into())
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default()
 }
 
-fn set_st_str(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>, key: &str, val: &str) {
-    let k = v8::String::new(scope, key).unwrap();
+fn set_st_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<v8::Object>,
+    key: &'static [u8],
+    val: &str,
+) {
+    let k = istr(scope, key);
     let v = v8::String::new(scope, val).unwrap();
     let _ = obj.set(scope, k.into(), v.into());
+}
+
+fn resolve_io_now<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+    slot: &mut Option<(Local<'s, v8::Value>, f64)>,
+) -> (Local<'s, v8::Value>, f64) {
+    if let Some(pair) = *slot {
+        return pair;
+    }
+    let pk = istr(scope, b"performance");
+    let owk = istr(scope, b"ownerWin");
+    let perf_obj = st
+        .get(scope, owk.into())
+        .and_then(as_obj)
+        .and_then(|w| w.get(scope, pk.into()))
+        .and_then(as_obj)
+        .or_else(|| global.get(scope, pk.into()).and_then(as_obj));
+    let now_time = perf_obj
+        .and_then(|p| call_method(scope, p, "now", &[]))
+        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    let now_ms = now_time.number_value(scope).unwrap_or(0.0);
+    *slot = Some((now_time, now_ms));
+    (now_time, now_ms)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -131,7 +164,7 @@ fn fire_observer(
         .get(scope, fk.into())
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    if !is_initial && fires >= MAX_FIRES {
+    if mode == FireMode::ChangedOnly && fires >= MAX_FIRES {
         return outcome;
     }
     let Some(ep) = idx_obj(scope, ctx_arr, 1) else {
@@ -145,7 +178,7 @@ fn fire_observer(
     if is_initial
         && targets
             .iter()
-            .all(|&target| sent_map.get(scope, target).is_some_and(|v| v.is_string()))
+            .all(|&target| sent_map.get(scope, target).is_some_and(|v| v.is_int32()))
     {
         return outcome;
     }
@@ -155,6 +188,7 @@ fn fire_observer(
     let mut thresholds: Vec<f64> = Vec::new();
     let thk = istr(scope, b"thresholds");
     if let Some(th_arr) = st.get(scope, thk.into()).and_then(as_arr) {
+        thresholds.reserve(th_arr.length() as usize);
         for i in 0..th_arr.length() {
             if let Some(n) = idx_f64(scope, th_arr, i) {
                 thresholds.push(n);
@@ -164,19 +198,6 @@ fn fire_observer(
     if thresholds.is_empty() {
         thresholds.push(0.0);
     }
-
-    let pk = istr(scope, b"performance");
-    let owk = istr(scope, b"ownerWin");
-    let perf_obj = st
-        .get(scope, owk.into())
-        .and_then(as_obj)
-        .and_then(|w| w.get(scope, pk.into()))
-        .and_then(as_obj)
-        .or_else(|| global.get(scope, pk.into()).and_then(as_obj));
-    let now_time = perf_obj
-        .and_then(|p| call_method(scope, p, "now", &[]))
-        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-    let now_ms = now_time.number_value(scope).unwrap_or(0.0);
 
     let records = v8::Array::new(scope, 0);
     let mut rec_count = 0u32;
@@ -196,6 +217,7 @@ fn fire_observer(
     let pend_k = istr(scope, b"pending");
     let pend_set = st.get(scope, pend_k.into()).and_then(as_set);
     let mut min_wait_ms: Option<f64> = None;
+    let mut cached_now: Option<(Local<v8::Value>, f64)> = None;
 
     for &target in targets {
         if scope.is_execution_terminating() {
@@ -206,9 +228,12 @@ fn fire_observer(
         };
         let prev_key = sent_map
             .get(scope, target)
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
+            .filter(|v| v.is_int32())
+            .and_then(|v| v.int32_value(scope));
         if is_initial && prev_key.is_some() {
+            continue;
+        }
+        if mode == FireMode::All && prev_key.is_some() && fires >= MAX_FIRES {
             continue;
         }
         let tg = evaluate_target_intersection(scope, global, &root_ctx, to, pass_cache);
@@ -266,13 +291,10 @@ fn fire_observer(
         } else {
             false
         };
-        let key_str = format!(
-            "{}:{}:{}",
-            u8::from(is_intersecting),
-            crossed,
-            u8::from(target_visible)
-        );
-        if !is_initial && prev_key.as_deref() == Some(key_str.as_str()) {
+        let state_key: i32 = ((crossed.min((i32::MAX >> 2) as usize) as i32) << 2)
+            | (i32::from(is_intersecting) << 1)
+            | i32::from(target_visible);
+        if !is_initial && prev_key == Some(state_key) {
             continue;
         }
         if !is_initial
@@ -283,6 +305,7 @@ fn fire_observer(
                 .get(scope, target)
                 .and_then(|v| v.number_value(scope))
         {
+            let (_, now_ms) = resolve_io_now(scope, global, st, &mut cached_now);
             let elapsed = now_ms - prev_t;
             if elapsed < delay_ms {
                 let rem = (delay_ms - elapsed).max(1.0);
@@ -290,7 +313,8 @@ fn fire_observer(
                 continue;
             }
         }
-        let kv: Local<v8::Value> = v8::String::new(scope, &key_str).unwrap().into();
+        let (now_time, _) = resolve_io_now(scope, global, st, &mut cached_now);
+        let kv: Local<v8::Value> = v8::Integer::new(scope, state_key).into();
         let _ = sent_map.set(scope, target, kv);
         if let Some(lt_map) = last_times_map {
             let _ = lt_map.set(scope, target, now_time);
@@ -732,9 +756,14 @@ pub(crate) fn deliver_intersection_observations_on_frame(
     let bk = istr(scope, b"burstScheduled");
     let mut pass_cache = IoPassCache::default();
 
-    // Pass 1: flush initial observations for newly observed targets.
+    // Pass 1: flush initial observations for newly observed targets. When an
+    // observer also has pre-existing targets and a Pass 2 re-evaluation is due
+    // in the same frame, merge into a single `FireMode::All` sweep so we only
+    // run `compute_intersection_batch` (and iframe layout) once per frame.
     let mut initially_flushed: Vec<bool> = vec![false; snapshot.len()];
-    let mut any_pass1_fired = false;
+    let mut pass1_stamp_changed = false;
+    let mut pass1_deferred = false;
+    let mut cached_stamp: Option<String> = None;
     for (idx, &obs) in snapshot.iter().enumerate() {
         if scope.is_execution_terminating() {
             return;
@@ -771,39 +800,82 @@ pub(crate) fn deliver_intersection_observations_on_frame(
         if batch.is_empty() {
             continue;
         }
+        let stamp_before = cached_stamp
+            .get_or_insert_with(|| observer_cache::current_io_stamp(scope, global))
+            .clone();
         let all_targets = tset.size() == batch.len();
-        let stamp_before = if all_targets {
-            observer_cache::current_io_stamp(scope, global)
+        let has_iframe = st
+            .get(scope, hit_k.into())
+            .is_some_and(|v| v.boolean_value(scope));
+        let burst_sched = st
+            .get(scope, bk.into())
+            .is_some_and(|v| v.boolean_value(scope));
+        let last_stamp_matches = !burst_sched
+            && !stamp_before.is_empty()
+            && st_str(scope, st, b"lastStamp") == stamp_before;
+        let merge_pass2 =
+            !all_targets && (refire_due || has_iframe || burst_sched) && !last_stamp_matches;
+
+        let (outcome, evaluated_all) = if merge_pass2 {
+            let tarr = tset.as_array(scope);
+            let mut all_t = Vec::with_capacity(tarr.length() as usize);
+            for i in 0..tarr.length() {
+                if let Some(t) = tarr.get_index(scope, i) {
+                    all_t.push(t);
+                }
+            }
+            let out = fire_observer(
+                scope,
+                global,
+                ctx_arr,
+                obs,
+                st,
+                &all_t,
+                FireMode::All,
+                &mut pass_cache,
+            );
+            (out, true)
         } else {
-            String::new()
+            let out = fire_observer(
+                scope,
+                global,
+                ctx_arr,
+                obs,
+                st,
+                &batch,
+                FireMode::Initial,
+                &mut pass_cache,
+            );
+            (out, all_targets || last_stamp_matches)
         };
-        let outcome = fire_observer(
-            scope,
-            global,
-            ctx_arr,
-            obs,
-            st,
-            &batch,
-            FireMode::Initial,
-            &mut pass_cache,
-        );
-        if all_targets {
-            initially_flushed[idx] = true;
-        }
         if outcome.saw_iframe {
             let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, true).into());
         }
-        if !stamp_before.is_empty()
-            && !outcome.deferred_by_delay
-            && (!outcome.fired_callback
-                || observer_cache::current_io_stamp(scope, global) == stamp_before)
-        {
-            set_st_str(scope, st, "lastStamp", &stamp_before);
+        if outcome.deferred_by_delay {
+            pass1_deferred = true;
         }
-        if outcome.fired_callback {
-            any_pass1_fired = true;
+        let stamp_still_same = if outcome.fired_callback {
             pass_cache.clear();
+            let post = observer_cache::current_io_stamp(scope, global);
+            let same = !stamp_before.is_empty() && post == stamp_before;
+            if !same {
+                pass1_stamp_changed = true;
+            }
+            cached_stamp = Some(post);
+            same
+        } else {
+            !stamp_before.is_empty()
+        };
+        if evaluated_all && !outcome.deferred_by_delay && stamp_still_same {
+            initially_flushed[idx] = true;
+            set_st_str(scope, st, b"lastStamp", &stamp_before);
         }
+    }
+
+    // If any Pass 1 callback mutated geometry/scroll, earlier Pass 1 observers
+    // must re-check against the post-mutation geometry in Pass 2.
+    if pass1_stamp_changed {
+        initially_flushed.fill(false);
     }
 
     // Pass 2: if a mutation/scroll/animation recheck was requested (or any
@@ -819,15 +891,16 @@ pub(crate) fn deliver_intersection_observations_on_frame(
     if !refire_due && !any_iframe_obs {
         return;
     }
-    let stamp_start = observer_cache::current_io_stamp(scope, global);
+    let stamp_start =
+        cached_stamp.unwrap_or_else(|| observer_cache::current_io_stamp(scope, global));
     let last_clean = idx_str(scope, ctx_arr, 3).unwrap_or_default();
     if !stamp_start.is_empty() && last_clean == stamp_start {
         return;
     }
-    let start_ms = observer_cache::perf_now_ms(scope, global);
     let mut cur_stamp = stamp_start.clone();
     let mut any_evaluated = false;
-    let mut any_deferred = false;
+    let mut start_ms = 0.0f64;
+    let mut any_deferred = pass1_deferred;
     let mut stamp_changed = false;
     for (idx, obs) in snapshot.into_iter().enumerate() {
         if scope.is_execution_terminating() {
@@ -857,8 +930,12 @@ pub(crate) fn deliver_intersection_observations_on_frame(
         if burst_sched {
             any_deferred = true;
         }
-        if !burst_sched && !cur_stamp.is_empty() && st_str(scope, st, "lastStamp") == cur_stamp {
+        if !burst_sched && !cur_stamp.is_empty() && st_str(scope, st, b"lastStamp") == cur_stamp {
             continue;
+        }
+        if !any_evaluated {
+            start_ms = observer_cache::perf_now_ms(scope, global);
+            any_evaluated = true;
         }
         let tarr = tset.as_array(scope);
         let mut targets = Vec::with_capacity(tarr.length() as usize);
@@ -867,7 +944,6 @@ pub(crate) fn deliver_intersection_observations_on_frame(
                 targets.push(t);
             }
         }
-        any_evaluated = true;
         let outcome = fire_observer(
             scope,
             global,
@@ -885,7 +961,7 @@ pub(crate) fn deliver_intersection_observations_on_frame(
             any_deferred = true;
         }
         if !outcome.deferred_by_delay && !cur_stamp.is_empty() {
-            set_st_str(scope, st, "lastStamp", &cur_stamp);
+            set_st_str(scope, st, b"lastStamp", &cur_stamp);
         }
         if outcome.fired_callback {
             pass_cache.clear();
@@ -901,9 +977,10 @@ pub(crate) fn deliver_intersection_observations_on_frame(
     }
     let clean_ok = !any_deferred
         && !stamp_changed
-        && !any_pass1_fired
+        && !pass1_stamp_changed
         && !stamp_start.is_empty()
-        && observer_cache::current_io_stamp(scope, global) == stamp_start;
+        && cur_stamp == stamp_start
+        && (!any_evaluated || observer_cache::current_io_stamp(scope, global) == stamp_start);
     if clean_ok {
         let sv = v8::String::new(scope, &stamp_start).unwrap();
         ctx_arr.set_index(scope, 3, sv.into());
@@ -1044,7 +1121,8 @@ webidl_cb!(fn cb_io_observe(scope, args) {
         return;
     }
     let _ = tset.add(scope, el);
-    set_st_str(scope, st, "lastStamp", "");
+    // Keep `st.lastStamp` intact: `el` is queued in `pending` for Pass 1, and
+    // existing targets only need Pass 2 re-evaluation if geometry/DOM actually moved.
     ctx_arr.set_index(scope, 3, v8::String::empty(scope).into());
     if let Some(el_obj) = as_obj(el)
         && observer_cache::is_node_in_other_doc(scope, global, el_obj) {

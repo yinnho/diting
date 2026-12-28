@@ -868,8 +868,13 @@ fn cascade_enter(
     let children = if !ctx.has_shadows {
         FrameChildren::Direct(node.first_child)
     } else {
-        let slot_consumed = ctx.tree.is_html_slot_element(nid)
-            && ctx.tree.assigned_nodes(nid).is_some_and(|a| !a.is_empty());
+        let is_slot_node = |n: &diting_dom::tree::Node| {
+            n.as_element().is_some_and(|e| {
+                e.local.as_str() == "slot" && &*e.ns == "http://www.w3.org/1999/xhtml"
+            })
+        };
+        let slot_consumed =
+            is_slot_node(node) && ctx.tree.assigned_nodes(nid).is_some_and(|a| !a.is_empty());
         if slot_consumed {
             FrameChildren::Direct(None)
         } else {
@@ -878,11 +883,12 @@ fn cascade_enter(
             let mut has_assigned_slot = false;
             let mut cur = first;
             while let Some(c) = cur {
-                if ctx.tree.is_html_slot_element(c) && ctx.tree.assigned_nodes(c).is_some() {
+                let Some(cn) = view.get(c) else { break };
+                if is_slot_node(cn) && ctx.tree.assigned_nodes(c).is_some() {
                     has_assigned_slot = true;
                     break;
                 }
-                cur = view.get(c).and_then(|n| n.next_sibling);
+                cur = cn.next_sibling;
             }
             if !has_assigned_slot {
                 FrameChildren::Direct(first)
@@ -890,15 +896,16 @@ fn cascade_enter(
                 let mut pairs = Vec::new();
                 let mut cur = first;
                 while let Some(child) = cur {
+                    let Some(cn) = view.get(child) else { break };
                     pairs.push((child, nid));
-                    if ctx.tree.is_html_slot_element(child)
+                    if is_slot_node(cn)
                         && let Some(assigned) = ctx.tree.assigned_nodes(child)
                     {
                         for assigned_node in assigned {
                             pairs.push((assigned_node, child));
                         }
                     }
-                    cur = view.get(child).and_then(|n| n.next_sibling);
+                    cur = cn.next_sibling;
                 }
                 FrameChildren::Slotted { pairs, idx: 0 }
             }
@@ -1109,9 +1116,12 @@ pub(crate) fn visit<S: StyleSink>(
                 FrameChildren::Direct(cur) => {
                     let mut chosen = None;
                     while let Some(cid) = *cur {
-                        let next_sib = view.get(cid).and_then(|n| n.next_sibling);
-                        *cur = next_sib;
-                        if view.get(cid).is_some_and(|n| n.is_element()) {
+                        let Some(cn) = view.get(cid) else {
+                            *cur = None;
+                            break;
+                        };
+                        *cur = cn.next_sibling;
+                        if cn.is_element() {
                             chosen = Some((cid, None));
                             break;
                         }

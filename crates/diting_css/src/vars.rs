@@ -4,6 +4,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::CustomProps;
 
 /// Cap on a fully substituted value. Exceeding it (e.g. the exponential
@@ -104,10 +106,8 @@ pub(crate) fn is_valid_custom_prop_name(name: &str) -> bool {
     true
 }
 
-/// ASCII case-insensitive search for `"var("` or `"ident("` outside quoted
-/// strings and identifier prefixes.
-fn find_fn_ci(s: &str, needle: &[u8]) -> Option<usize> {
-    let bytes = s.as_bytes();
+/// Quote-aware fallback for [`find_fn_ci`] when quotes precede a candidate match.
+fn find_fn_ci_quoted(bytes: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen = needle.len();
     let mut quote: Option<u8> = None;
     let mut i = 0usize;
@@ -141,6 +141,36 @@ fn find_fn_ci(s: &str, needle: &[u8]) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// ASCII case-insensitive search for `"var("` or `"ident("` outside quoted
+/// strings and identifier prefixes.
+fn find_fn_ci(s: &str, needle: &[u8]) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let nlen = needle.len();
+    if bytes.len() < nlen {
+        return None;
+    }
+    let last = needle[nlen - 1];
+    let mut pos = bytes.iter().position(|&b| b == last)?;
+    loop {
+        if pos + 1 >= nlen {
+            let cand = pos + 1 - nlen;
+            if bytes[cand..=pos].eq_ignore_ascii_case(needle) {
+                let preceded_by_ident = cand > 0 && {
+                    let p = bytes[cand - 1];
+                    p.is_ascii_alphanumeric() || p == b'-' || p == b'_' || p >= 0x80
+                };
+                if !preceded_by_ident {
+                    if !bytes[..cand].iter().any(|&b| b == b'"' || b == b'\'') {
+                        return Some(cand);
+                    }
+                    return find_fn_ci_quoted(bytes, needle);
+                }
+            }
+        }
+        pos += 1 + bytes[pos + 1..].iter().position(|&b| b == last)?;
+    }
 }
 
 fn find_var_ci(s: &str) -> Option<usize> {
@@ -594,6 +624,9 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
     }
     let clean = strip_css_comments(value);
     let value = clean.as_ref();
+    if !value.as_bytes().contains(&b'(') {
+        return Some(value.to_string());
+    }
     if find_var_ci(value).is_none() {
         return substitute_ident_fns(value, None);
     }
@@ -605,16 +638,17 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
             break;
         };
         let (name_arg, fallback, next_offset) = parse_var_call(rest, start)?;
-        let name_has_sub = find_var_ci(name_arg).is_some() || find_ident_ci(name_arg).is_some();
-        let resolved_name: Option<String> = if name_has_sub {
+        let name_has_sub = name_arg.as_bytes().contains(&b'(')
+            && (find_var_ci(name_arg).is_some() || find_ident_ci(name_arg).is_some());
+        let resolved_name: Option<Cow<'_, str>> = if name_has_sub {
             substitute_vars(name_arg, custom, depth + 1)
-                .map(|s| s.trim().to_string())
+                .map(|s| Cow::Owned(s.trim().to_string()))
                 .filter(|s| is_valid_custom_prop_name(s))
         } else {
             if !is_valid_custom_prop_name(name_arg) {
                 return None;
             }
-            Some(name_arg.to_string())
+            Some(Cow::Borrowed(name_arg))
         };
         let replacement = match resolved_name
             .as_deref()
@@ -657,28 +691,28 @@ struct ResolveCtx<'a> {
     prop_ctx: &'a super::props_compute::PropComputeCtx<'a>,
     forced_cyclic: &'a HashSet<String>,
     parent: Option<&'a super::ComputedStyle>,
-    memo: HashMap<String, RState>,
-    visiting: Vec<String>,
-    cycle_members: HashSet<String>,
-    active_edges: HashMap<String, Vec<String>>,
+    memo: FxHashMap<&'a str, RState>,
+    visiting: Vec<&'a str>,
+    cycle_members: FxHashSet<&'a str>,
+    active_edges: FxHashMap<&'a str, Vec<&'a str>>,
     steps_left: usize,
 }
 
-fn can_reach(edges: &HashMap<String, Vec<String>>, from: &str, target: &str) -> bool {
+fn can_reach(edges: &FxHashMap<&str, Vec<&str>>, from: &str, target: &str) -> bool {
     if from == target {
         return true;
     }
-    let mut visited: HashSet<&str> = HashSet::new();
+    let mut visited: FxHashSet<&str> = FxHashSet::default();
     let mut stack: Vec<&str> = vec![from];
     visited.insert(from);
     while let Some(cur) = stack.pop() {
         if let Some(nbrs) = edges.get(cur) {
-            for n in nbrs {
+            for &n in nbrs {
                 if n == target {
                     return true;
                 }
-                if visited.insert(n.as_str()) {
-                    stack.push(n.as_str());
+                if visited.insert(n) {
+                    stack.push(n);
                 }
             }
         }
@@ -687,10 +721,10 @@ fn can_reach(edges: &HashMap<String, Vec<String>>, from: &str, target: &str) -> 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn substitute_vars_resolving(
-    owner: &str,
+fn substitute_vars_resolving<'a>(
+    owner: &'a str,
     value: &str,
-    ctx: &mut ResolveCtx<'_>,
+    ctx: &mut ResolveCtx<'a>,
     depth: usize,
     custom_depth: usize,
     depth_truncated: &mut bool,
@@ -706,6 +740,9 @@ fn substitute_vars_resolving(
     }
     let clean = strip_css_comments(value);
     let value = clean.as_ref();
+    if !value.as_bytes().contains(&b'(') {
+        return Some(value.to_string());
+    }
     if find_var_ci(value).is_none() {
         return substitute_ident_fns(value, Some(ctx.prop_ctx.fonts));
     }
@@ -720,8 +757,9 @@ fn substitute_vars_resolving(
             break;
         };
         let (name_arg, fallback, next_offset) = parse_var_call(rest, start)?;
-        let name_has_sub = find_var_ci(name_arg).is_some() || find_ident_ci(name_arg).is_some();
-        let resolved_name: Option<String> = if name_has_sub {
+        let name_has_sub = name_arg.as_bytes().contains(&b'(')
+            && (find_var_ci(name_arg).is_some() || find_ident_ci(name_arg).is_some());
+        let resolved_name: Option<Cow<'_, str>> = if name_has_sub {
             substitute_vars_resolving(
                 owner,
                 name_arg,
@@ -732,20 +770,23 @@ fn substitute_vars_resolving(
                 max_sub_chain,
                 hit_cycle,
             )
-            .map(|s| s.trim().to_string())
+            .map(|s| Cow::Owned(s.trim().to_string()))
             .filter(|s| is_valid_custom_prop_name(s))
         } else if is_valid_custom_prop_name(name_arg) {
-            Some(name_arg.to_string())
+            Some(Cow::Borrowed(name_arg))
         } else {
             return None;
         };
-        let usable_dep = if let Some(ref name) = resolved_name {
-            let nbrs = ctx.active_edges.entry(owner.to_string()).or_default();
-            if !nbrs.iter().any(|x| x == name) {
-                nbrs.push(name.clone());
+        let usable_dep = if let Some(name) = resolved_name.as_deref() {
+            if let Some((target_key, _)) = ctx.raw_custom.get_key_value(name) {
+                let target_str = target_key.as_str();
+                let nbrs = ctx.active_edges.entry(owner).or_default();
+                if !nbrs.contains(&target_str) {
+                    nbrs.push(target_str);
+                }
             }
             let (dep_val, dep_chain, dep_trunc, dep_cycle) =
-                resolve_one_custom(name, ctx, custom_depth + 1);
+                resolve_one_custom(name, ctx, custom_depth + 1, true);
             if dep_cycle {
                 *hit_cycle = true;
                 // Overlapping secondary cycles (e.g. `c->d->b->c` finished
@@ -753,7 +794,7 @@ fn substitute_vars_resolving(
                 // while still having a live path back to `owner` (and any
                 // active ancestor on `ctx.visiting`).
                 if !ctx.cycle_members.contains(owner) && can_reach(&ctx.active_edges, name, owner) {
-                    ctx.cycle_members.insert(owner.to_string());
+                    ctx.cycle_members.insert(owner);
                 }
             }
             let eff_dep_chain = dep_chain.saturating_add(1);
@@ -820,10 +861,11 @@ fn substitute_vars_resolving(
     substitute_ident_fns(&out, Some(ctx.prop_ctx.fonts))
 }
 
-fn resolve_one_custom(
+fn resolve_one_custom<'a>(
     name: &str,
-    ctx: &mut ResolveCtx<'_>,
+    ctx: &mut ResolveCtx<'a>,
     custom_depth: usize,
+    need_out: bool,
 ) -> (Option<String>, usize, bool, bool) {
     if !is_valid_custom_prop_name(name) {
         return (None, 0, false, false);
@@ -831,16 +873,16 @@ fn resolve_one_custom(
     if custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
         return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
     }
-    if let Some(st) = ctx.memo.get(name) {
+    if let Some((&key, st)) = ctx.memo.get_key_value(name) {
         match st {
             RState::Visiting => {
                 // Mark every node on the active cycle from `name` to top of stack.
-                if let Some(pos) = ctx.visiting.iter().position(|n| n == name) {
-                    for member in &ctx.visiting[pos..] {
-                        ctx.cycle_members.insert(member.clone());
+                if let Some(pos) = ctx.visiting.iter().position(|&n| n == name) {
+                    for &member in &ctx.visiting[pos..] {
+                        ctx.cycle_members.insert(member);
                     }
                 } else {
-                    ctx.cycle_members.insert(name.to_string());
+                    ctx.cycle_members.insert(key);
                 }
                 return (None, 0, false, true);
             }
@@ -853,32 +895,43 @@ fn resolve_one_custom(
                 chain_depth,
                 in_cycle,
             } => {
-                let out = match value {
-                    Some(v) if v.is_empty() => None,
-                    Some(v) => Some(v.clone()),
-                    None => super::props::lookup_with_fonts(
-                        &CustomProps::new(),
-                        name,
-                        ctx.prop_ctx.fonts,
-                    ),
+                let out = if need_out {
+                    match value {
+                        Some(v) if v.is_empty() => None,
+                        Some(v) => Some(v.clone()),
+                        None => super::props::lookup_with_fonts(
+                            &CustomProps::new(),
+                            name,
+                            ctx.prop_ctx.fonts,
+                        ),
+                    }
+                } else {
+                    None
                 };
                 return (out, *chain_depth, false, *in_cycle);
             }
         }
     }
-    if ctx.forced_cyclic.contains(name) {
-        let val = if super::props::is_universal_registered(name) {
+    if let Some(fc_key) = ctx.forced_cyclic.get(name) {
+        let fc_str = fc_key.as_str();
+        let val = if super::props::is_universal_registered(fc_str) {
             Some(String::new())
         } else {
             None
         };
-        let var_out = match &val {
-            Some(v) if v.is_empty() => None,
-            Some(v) => Some(v.clone()),
-            None => super::props::lookup_with_fonts(&CustomProps::new(), name, ctx.prop_ctx.fonts),
+        let var_out = if need_out {
+            match &val {
+                Some(v) if v.is_empty() => None,
+                Some(v) => Some(v.clone()),
+                None => {
+                    super::props::lookup_with_fonts(&CustomProps::new(), fc_str, ctx.prop_ctx.fonts)
+                }
+            }
+        } else {
+            None
         };
         ctx.memo.insert(
-            name.to_string(),
+            fc_str,
             RState::Done {
                 value: val,
                 chain_depth: 0,
@@ -887,20 +940,29 @@ fn resolve_one_custom(
         );
         return (var_out, 0, false, true);
     }
-    let Some(entries) = ctx.raw_custom.get(name).filter(|e| !e.is_empty()) else {
+    let Some((raw_key, entries)) = ctx
+        .raw_custom
+        .get_key_value(name)
+        .filter(|(_, e)| !e.is_empty())
+    else {
         return (
-            super::props::lookup_with_fonts(ctx.base_custom, name, ctx.prop_ctx.fonts),
+            if need_out {
+                super::props::lookup_with_fonts(ctx.base_custom, name, ctx.prop_ctx.fonts)
+            } else {
+                None
+            },
             0,
             false,
             false,
         );
     };
+    let name: &'a str = raw_key.as_str();
     if ctx.steps_left == 0 {
         return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, false, false);
     }
     ctx.steps_left -= 1;
-    ctx.memo.insert(name.to_string(), RState::Visiting);
-    ctx.visiting.push(name.to_string());
+    ctx.memo.insert(name, RState::Visiting);
+    ctx.visiting.push(name);
 
     let is_registered_typed = super::props::is_registered_typed(name);
     let is_universal = super::props::is_universal_registered(name);
@@ -934,18 +996,17 @@ fn resolve_one_custom(
         let stripped = strip_css_comments(raw);
         let raw_clean = stripped.as_ref();
         let trimmed = raw_clean.trim();
-        let kw = trimmed.to_ascii_lowercase();
 
-        if kw == "initial" {
+        if trimmed.eq_ignore_ascii_case("initial") {
             break None;
         }
-        if kw == "inherit" {
+        if trimmed.eq_ignore_ascii_case("inherit") {
             break ctx.parent.and_then(|p| p.custom.get(name)).cloned();
         }
-        if matches!(kw.as_str(), "unset" | "revert") {
+        if trimmed.eq_ignore_ascii_case("unset") || trimmed.eq_ignore_ascii_case("revert") {
             break unset_val();
         }
-        if kw == "revert-layer" {
+        if trimmed.eq_ignore_ascii_case("revert-layer") {
             if let Some(prev) = entries[..cur_idx]
                 .iter()
                 .rposition(|(l, _, _)| *l != cur_layer)
@@ -966,6 +1027,15 @@ fn resolve_one_custom(
                 };
             }
             break None;
+        }
+        if !trimmed.as_bytes().contains(&b'(') {
+            // Fast literal path: no `var(` or `ident(` possible, comments
+            // already stripped and CSS-wide keywords already checked above.
+            break match super::props::compute_registered_with_ctx(name, trimmed, &entry_ctx) {
+                None => Some(trimmed.to_string()),
+                Some(Some(computed)) => Some(computed),
+                Some(None) => unset_val(),
+            };
         }
         match substitute_vars_resolving(
             name,
@@ -995,17 +1065,18 @@ fn resolve_one_custom(
                 // CSS Variables 2 / CSS Values 5: a CSS-wide keyword as the
                 // sole non-whitespace token after arbitrary substitution is
                 // treated identically to specifying that keyword directly.
-                let sub_kw = sub.trim().to_ascii_lowercase();
-                if sub_kw == "initial" {
+                let sub_trim = sub.trim();
+                if sub_trim.eq_ignore_ascii_case("initial") {
                     break None;
                 }
-                if sub_kw == "inherit" {
+                if sub_trim.eq_ignore_ascii_case("inherit") {
                     break ctx.parent.and_then(|p| p.custom.get(name)).cloned();
                 }
-                if matches!(sub_kw.as_str(), "unset" | "revert") {
+                if sub_trim.eq_ignore_ascii_case("unset") || sub_trim.eq_ignore_ascii_case("revert")
+                {
                     break unset_val();
                 }
-                if sub_kw == "revert-layer" {
+                if sub_trim.eq_ignore_ascii_case("revert-layer") {
                     if let Some(prev) = entries[..cur_idx]
                         .iter()
                         .rposition(|(l, _, _)| *l != cur_layer)
@@ -1028,17 +1099,20 @@ fn resolve_one_custom(
     let in_cycle = ctx.cycle_members.contains(name);
 
     if depth_truncated && custom_depth > 0 && !in_cycle {
-        ctx.memo
-            .insert(name.to_string(), RState::TooDeepAt(custom_depth));
+        ctx.memo.insert(name, RState::TooDeepAt(custom_depth));
         return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
     }
-    let var_out = match &stored {
-        Some(v) if v.is_empty() => None,
-        Some(v) => Some(v.clone()),
-        None => super::props::lookup_with_fonts(&CustomProps::new(), name, ctx.prop_ctx.fonts),
+    let var_out = if need_out {
+        match &stored {
+            Some(v) if v.is_empty() => None,
+            Some(v) => Some(v.clone()),
+            None => super::props::lookup_with_fonts(&CustomProps::new(), name, ctx.prop_ctx.fonts),
+        }
+    } else {
+        None
     };
     ctx.memo.insert(
-        name.to_string(),
+        name,
         RState::Done {
             value: stored,
             chain_depth,
@@ -1070,23 +1144,24 @@ pub(crate) fn resolve_custom_properties_layered(
         prop_ctx,
         forced_cyclic,
         parent,
-        memo: HashMap::with_capacity(raw_custom.len()),
+        memo: FxHashMap::with_capacity_and_hasher(raw_custom.len(), Default::default()),
         visiting: Vec::new(),
-        cycle_members: HashSet::new(),
-        active_edges: HashMap::with_capacity(raw_custom.len()),
+        cycle_members: FxHashSet::default(),
+        active_edges: FxHashMap::default(),
         steps_left: MAX_CUSTOM_RESOLVE_STEPS,
     };
     for name in raw_custom.keys() {
-        let _ = resolve_one_custom(name, &mut ctx, 0);
+        if !ctx.memo.contains_key(name.as_str()) {
+            let _ = resolve_one_custom(name, &mut ctx, 0, false);
+        }
     }
-    let mut local_updates: rustc_hash::FxHashMap<String, Option<String>> =
-        rustc_hash::FxHashMap::with_capacity_and_hasher(raw_custom.len(), Default::default());
+    let mut local_updates: FxHashMap<String, Option<String>> = FxHashMap::default();
     for name in raw_custom.keys() {
-        if let Some(RState::Done { value: val, .. }) = ctx.memo.get(name) {
+        if let Some(RState::Done { value: val, .. }) = ctx.memo.remove(name.as_str()) {
             match val {
                 Some(v) => {
-                    if base_custom.get(name) != Some(v) {
-                        local_updates.insert(name.clone(), Some(v.clone()));
+                    if base_custom.get(name) != Some(&v) {
+                        local_updates.insert(name.clone(), Some(v));
                     }
                 }
                 None => {

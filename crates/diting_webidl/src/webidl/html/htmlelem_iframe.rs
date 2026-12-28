@@ -107,6 +107,7 @@ pub(crate) fn build_iframe_doc_win_ct(
             el,
             preserve_init_handlers,
         );
+    crate::webidl::core::v8_util::priv_set_bool(scope, el, b"diting#iframeBuilding", true);
     let idoc = if ct_essence.is_empty() {
         doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into()])
     } else {
@@ -114,6 +115,7 @@ pub(crate) fn build_iframe_doc_win_ct(
         doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into(), ctv.into()])
     };
     let Some(idoc) = idoc else {
+        crate::webidl::core::v8_util::priv_set_bool(scope, el, b"diting#iframeBuilding", false);
         let nl = v8::null(scope);
         def_own_hidden(scope, el, "_iframeDoc", nl.into());
         def_own_hidden(scope, el, "_iframeWin", nl.into());
@@ -121,12 +123,14 @@ pub(crate) fn build_iframe_doc_win_ct(
         return;
     };
     let Some(iwin) = win_ctor.new_instance(scope, &[idoc.into(), uv.into(), el.into()]) else {
+        crate::webidl::core::v8_util::priv_set_bool(scope, el, b"diting#iframeBuilding", false);
         let nl = v8::null(scope);
         def_own_hidden(scope, el, "_iframeDoc", nl.into());
         def_own_hidden(scope, el, "_iframeWin", nl.into());
         crate::webidl::iframe::iframe_cleanup_extra::post_replace_dispose_old_win(scope, old_win_g);
         return;
     };
+    crate::webidl::core::v8_util::priv_set_bool(scope, el, b"diting#iframeBuilding", false);
     def_own_hidden(scope, el, "_iframeDoc", idoc.into());
     def_own_hidden(scope, el, "_iframeWin", iwin.into());
     crate::webidl::iframe::iframe_runner::init_iframe_nav_url(scope, global, iwin, url);
@@ -1369,7 +1373,9 @@ webidl_cb!(pub(crate) fn cb_iframe_content_doc_get(scope, global, args, mut rv) 
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .and_then(as_obj);
     if idoc.is_none() {
-        if crate::webidl::iframe::iframe_nav::is_sandboxed_opaque(scope, this) {
+        if crate::webidl::core::v8_util::priv_get_bool(scope, this, b"diting#iframeBuilding")
+            || crate::webidl::iframe::iframe_nav::is_sandboxed_opaque(scope, this)
+        {
             rv.set_null();
             return None;
         }
@@ -1411,6 +1417,10 @@ webidl_cb!(pub(crate) fn cb_iframe_content_win_get(scope, global, args, mut rv) 
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .is_none()
     {
+        if crate::webidl::core::v8_util::priv_get_bool(scope, this, b"diting#iframeBuilding") {
+            rv.set_null();
+            return None;
+        }
         ensure_lazy_iframe_pair(scope, global, this);
     }
     if let Some(face) = priv_call(scope, global, b"diting#g:frameWindowFace", &[this.into()]) {

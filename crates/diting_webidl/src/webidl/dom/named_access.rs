@@ -693,12 +693,15 @@ fn collect_doc_named_items_dom<'s>(
         iget(scope, global, b"document").and_then(as_obj)
         && main_doc.strict_equals(doc.into())
     {
-        crate::dom_direct::with_dom_tree_ref(scope, |h| h.0.document())
+        crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.0.document())
     } else {
         detached_doc_root_nid(scope, doc).map(|n| diting_dom::NodeId::new(n as u32))
     };
     let root_nid = root_nid?;
-    let hits: Vec<(i32, String, bool)> = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    let hits: Vec<(i32, String, bool)> = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        if !h.0.subtree_has_named_doc_item_candidates(root_nid) {
+            return Vec::new();
+        }
         let view = h.0.read_view();
         let mut out: Vec<(i32, String, bool)> = Vec::new();
         let mut stack: Vec<diting_dom::NodeId> = vec![root_nid];
@@ -1026,6 +1029,20 @@ pub(crate) fn sync_detached_doc_named_items(
         doc
     };
     let root_nid = detached_doc_root_nid(scope, doc);
+    if let Some(rn) = root_nid
+        && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            !h.0.subtree_has_named_doc_item_candidates(diting_dom::NodeId::new(rn as u32))
+        }) == Some(true)
+    {
+        let pk_set = priv_key_bytes(scope, b"diting#detDocNamedSet");
+        if raw_doc
+            .get_private(scope, pk_set)
+            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            .is_none_or(|s| s.size() == 0)
+        {
+            return;
+        }
+    }
     let epochs = with_dom_core_and_tree(scope, |c, d| (d.mutation_epoch(), c.mutation_epoch()));
     let pk_cache = priv_key_bytes(scope, b"diting#detDocNamedCache");
     let cache_arr = raw_doc.get_private(scope, pk_cache).and_then(as_arr);

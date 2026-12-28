@@ -33,9 +33,9 @@ use crate::incremental_solve_helpers::{
     compute_style_overrides, detect_oof_child_toggles, find_icb_oof_insert_idx, find_oof_cb_dom,
     find_strict_ancestor_in, is_descendant_of_single, is_valid_splice_root,
     local_floats_overlap_later_bfc, mark_taffy_ancestors, node_is_incremental_safe,
-    partition_raw_dirty_nodes, prune_nested_splice_roots, purge_taffy_subtree_side_maps,
-    run_incremental_taffy_solve, splice_ancestry_isolated, taffy_ancestor_matches,
-    validate_and_collect_splice_doms,
+    oof_slot_swaps_preserve_cb_order, partition_raw_dirty_nodes, prune_nested_splice_roots,
+    purge_taffy_subtree_side_maps, run_incremental_taffy_solve, splice_ancestry_isolated,
+    taffy_ancestor_matches, validate_and_collect_splice_doms,
 };
 use crate::layout_collect::{SubtreeCollectCache, layout_collect_geometry_incremental_shared};
 use crate::layout_solve::{
@@ -967,6 +967,17 @@ impl PersistentLayoutSession {
                     sr_own_style_dirty: style_dirty_layout_set.contains(&sr),
                     subtree_doms,
                 });
+            }
+            if self.pending_structural_change
+                && !oof_slot_swaps_preserve_cb_order(
+                    tree,
+                    styles,
+                    solved,
+                    root_id,
+                    &reparent_slot_swaps,
+                )
+            {
+                return None;
             }
             for &dom_id in pending_removed.iter().chain(dirty_nodes.iter()) {
                 if let Some(&tnid) = self.dom_to_taffy.get(&dom_id)

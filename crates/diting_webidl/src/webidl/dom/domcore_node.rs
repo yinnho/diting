@@ -724,6 +724,14 @@ fn is_foreign_doc_connected_v2(
     global: Local<'_, v8::Object>,
     start: Local<'_, v8::Object>,
 ) -> bool {
+    // fast-path: pure-Rust DomTree + iframe_roots check, falling back to JS parent/host walk below.
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(start)
+        .map(|(n, _)| n)
+        .or_else(|| nid_i32(scope, start))
+        && let Some(conn) = crate::dom_wrapper::iframe_fast_node_is_connected(scope, nid)
+    {
+        return conn;
+    }
     let mut top = start;
     for _ in 0..256 {
         let next = get_prop(scope, top, "parentNode")

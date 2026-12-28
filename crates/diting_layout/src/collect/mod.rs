@@ -1024,6 +1024,7 @@ pub(crate) fn collect_geometry_shared(
         if pseudo_len > 0 {
             let prev_pseudo_start = (e.pseudo_start as isize + in_pseudo_delta as isize) as usize;
             let rank_shift = new_order_start as isize - prev_order_start as isize;
+            out.pseudo_hits.reserve(pseudo_len);
             for h in &out.cache.prev_pseudo_hits[prev_pseudo_start..prev_pseudo_start + pseudo_len]
             {
                 out.pseudo_hits.push(PseudoHit {
@@ -1064,9 +1065,9 @@ pub(crate) fn collect_geometry_shared(
 
     let (mut cur_offset, mut cur_raw_offset) = (offset, raw_offset);
     let (mut t_lin, mut t_tr) = ((1.0f32, 0.0f32, 0.0f32, 1.0f32), (0.0f32, 0.0f32));
-    if let Some(dom_id) = dom_opt
-        && let Some(t) = shared_style(cx.styles, &dom_id).and_then(|s| s.effective_transform())
-    {
+    let dom_style = dom_opt.and_then(|d| shared_style(cx.styles, &d));
+    let node_ctx = cx.taffy_tree.get_node_context(node);
+    if let Some(t) = dom_style.and_then(|s| s.effective_transform()) {
         t_tr = (resolve_t_len(t.tx, size.0), resolve_t_len(t.ty, size.1));
         t_lin = (t.a, t.b, t.c, t.d);
     }
@@ -1074,21 +1075,18 @@ pub(crate) fn collect_geometry_shared(
         cur_offset.1 += dy;
         cur_raw_offset.1 += dy;
     }
-    let strut_pad = match cx.taffy_tree.get_node_context(node) {
+    let strut_pad = match node_ctx {
         Some(TextLeaf::Replaced { strut_descent }) => *strut_descent,
         _ => 0.0,
     };
     let mut abs = (cur_offset.0 + loc.0, cur_offset.1 + loc.1);
     let mut raw_abs = (cur_raw_offset.0 + ul_loc.0, cur_raw_offset.1 + ul_loc.1);
-    if let Some(dom_id) = dom_opt
-        && let Some((sx, sy)) = spos
-    {
-        let s = shared_style(cx.styles, &dom_id);
-        if s.is_none_or(|s| s.left.is_none() && s.right.is_none()) {
+    if let Some((sx, sy)) = spos {
+        if dom_style.is_none_or(|s| s.left.is_none() && s.right.is_none()) {
             abs.0 = cur_offset.0 + sx;
             raw_abs.0 = cur_raw_offset.0 + sx;
         }
-        if s.is_none_or(|s| s.top.is_none() && s.bottom.is_none()) {
+        if dom_style.is_none_or(|s| s.top.is_none() && s.bottom.is_none()) {
             abs.1 = cur_offset.1 + sy;
             raw_abs.1 = cur_raw_offset.1 + sy;
         }
@@ -1096,7 +1094,7 @@ pub(crate) fn collect_geometry_shared(
 
     let mut child_xf = xf;
     if cx.record_abs_by_node {
-        let h_raw = match cx.taffy_tree.get_node_context(node) {
+        let h_raw = match node_ctx {
             Some(TextLeaf::EmptyInline { content_h, .. })
                 if cx.baseline_shifts.contains_key(&node) =>
             {
@@ -1130,7 +1128,7 @@ pub(crate) fn collect_geometry_shared(
                 diting_css::Length::Calc { percent, .. } => percent / 100.0 * basis,
                 _ => 0.0,
             };
-            let (ox, oy) = match shared_style(cx.styles, &dom_id).and_then(|s| s.transform_origin) {
+            let (ox, oy) = match dom_style.and_then(|s| s.transform_origin) {
                 Some((lx, ly, _)) => (origin(lx, rect.width), origin(ly, rect.height)),
                 None => (rect.width / 2.0, rect.height / 2.0),
             };
@@ -1168,7 +1166,7 @@ pub(crate) fn collect_geometry_shared(
         }
         out.local_geom
             .insert(dom_id, (raw_rect, child_xf.to_array()));
-    } else if let Some(&TextLeaf::Pseudo { host, before }) = cx.taffy_tree.get_node_context(node)
+    } else if let Some(&TextLeaf::Pseudo { host, before }) = node_ctx
         && let Some(ps) = pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, node)
     {
         let raw_rect = Rect {
@@ -1237,7 +1235,7 @@ pub(crate) fn collect_geometry_shared(
             out_ink.0 = out_ink.0.max(mapped.x + mapped.width);
             out_ink.1 = out_ink.1.max(mapped.y + mapped.height);
         };
-        match cx.taffy_tree.get_node_context(node) {
+        match node_ctx {
             Some(TextLeaf::Run {
                 text,
                 font_size,
@@ -1283,7 +1281,7 @@ pub(crate) fn collect_geometry_shared(
     let children = cx.taffy_tree.children_slice(node);
     if !children.is_empty() {
         let barrier = dom_opt.is_some_and(|d| is_table_row_group(cx.dom_view, d))
-            || match dom_opt.and_then(|d| shared_style(cx.styles, &d)) {
+            || match dom_style {
                 None => true,
                 Some(s) => {
                     establishes_stacking_context(s)
@@ -1291,10 +1289,11 @@ pub(crate) fn collect_geometry_shared(
                         || s.position == Some(PositionMode::Sticky)
                 }
             };
-        // Fast path: when no child is positioned, floated, or a table row group,
-        // every child stays in plain document order (lvl 0) with zero heap Vecs.
-        let mut all_plain = true;
-        for &child in children {
+        // Fast path: scan for the first positioned, floated, or table-row-group
+        // child. Plain prefix `0..first_special` needs no re-lookup if we fall
+        // back to the z-order path.
+        let mut first_special: Option<usize> = None;
+        for (i, &child) in children.iter().enumerate() {
             let child_dom = cx.node_map.get(&child).copied();
             let child_style = child_dom
                 .and_then(|d| shared_style(cx.styles, &d))
@@ -1302,32 +1301,45 @@ pub(crate) fn collect_geometry_shared(
             if child_style.is_some_and(|s| is_positioned_style(s) || s.float_side.is_some())
                 || child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d))
             {
-                all_plain = false;
+                first_special = Some(i);
                 break;
             }
         }
-        let mut pos: Vec<(i32, usize)> = Vec::new();
-        let mut pending: Vec<SharedZEscape> = Vec::new();
-        let mut below: Vec<SharedZEscape> = Vec::new();
-        if all_plain {
-            for &child in children {
+        let visit_child = |out: &mut SharedGeomOut<'_>, esc: &mut Vec<SharedZEscape>, ch| {
+            collect_geometry_shared(
+                cx,
+                out,
+                esc,
+                ch,
+                abs,
+                raw_abs,
+                child_xf,
+                child_order_delta,
+                child_pseudo_delta,
+                depth + 1,
+            );
+        };
+        let visit_esc =
+            |out: &mut SharedGeomOut<'_>, esc: &mut Vec<SharedZEscape>, e: SharedZEscape| {
                 collect_geometry_shared(
                     cx,
                     out,
-                    &mut below,
-                    child,
-                    abs,
-                    raw_abs,
-                    child_xf,
-                    child_order_delta,
-                    child_pseudo_delta,
+                    esc,
+                    e.child,
+                    e.offset,
+                    e.raw_offset,
+                    e.xf,
+                    e.order_delta,
+                    e.pseudo_delta,
                     depth + 1,
                 );
-            }
-        } else {
-            let mut neg: Vec<(i32, usize)> = Vec::new();
+            };
+        if let Some(split_at) = first_special {
+            let (mut pos, mut neg) = (Vec::new(), Vec::new());
+            let (mut pending, mut below) = (Vec::new(), Vec::new());
             let mut mid: Vec<(i32, usize)> = Vec::with_capacity(children.len());
-            for (i, &child) in children.iter().enumerate() {
+            mid.extend((0..split_at).map(|i| (0, i)));
+            for (i, &child) in children.iter().enumerate().skip(split_at) {
                 let child_dom = cx.node_map.get(&child).copied();
                 let child_style = child_dom
                     .and_then(|d| shared_style(cx.styles, &d))
@@ -1349,13 +1361,9 @@ pub(crate) fn collect_geometry_shared(
                     }
                     if any_pos {
                         positioned = true;
-                        member_z_override = if max_z > 0 {
-                            Some(max_z)
-                        } else if min_z < 0 {
-                            Some(min_z)
-                        } else {
-                            None
-                        };
+                        member_z_override = (max_z > 0)
+                            .then_some(max_z)
+                            .or((min_z < 0).then_some(min_z));
                     }
                 }
                 let floated = child_style.is_some_and(|s| s.float_side.is_some());
@@ -1400,65 +1408,51 @@ pub(crate) fn collect_geometry_shared(
                 pos.sort_by_key(|(z, _)| *z);
             }
             for (_, i) in neg.into_iter().chain(mid) {
-                collect_geometry_shared(
-                    cx,
-                    out,
-                    &mut below,
-                    children[i],
-                    abs,
-                    raw_abs,
-                    child_xf,
-                    child_order_delta,
-                    child_pseudo_delta,
-                    depth + 1,
-                );
+                visit_child(out, &mut below, children[i]);
             }
-        }
-        if !pos.is_empty() || (barrier && !below.is_empty()) {
-            enum PosSlot {
-                Own(usize),
-                Up(SharedZEscape),
-            }
-            let mut seq: Vec<(i32, PosSlot)> =
-                pos.into_iter().map(|(z, i)| (z, PosSlot::Own(i))).collect();
-            if barrier {
-                seq.extend(below.drain(..).map(|e| (e.z, PosSlot::Up(e))));
-            }
-            if seq.len() > 1 {
-                seq.sort_by_key(|(z, _)| *z);
-            }
-            for (_, slot) in seq {
-                match slot {
-                    PosSlot::Own(i) => collect_geometry_shared(
-                        cx,
-                        out,
-                        &mut below,
-                        children[i],
-                        abs,
-                        raw_abs,
-                        child_xf,
-                        child_order_delta,
-                        child_pseudo_delta,
-                        depth + 1,
-                    ),
-                    PosSlot::Up(e) => collect_geometry_shared(
-                        cx,
-                        out,
-                        &mut below,
-                        e.child,
-                        e.offset,
-                        e.raw_offset,
-                        e.xf,
-                        e.order_delta,
-                        e.pseudo_delta,
-                        depth + 1,
-                    ),
+            if !pos.is_empty() || (barrier && !below.is_empty()) {
+                enum PosSlot {
+                    Own(usize),
+                    Up(SharedZEscape),
+                }
+                let mut seq: Vec<(i32, PosSlot)> =
+                    Vec::with_capacity(pos.len() + if barrier { below.len() } else { 0 });
+                seq.extend(pos.into_iter().map(|(z, i)| (z, PosSlot::Own(i))));
+                if barrier {
+                    seq.extend(below.drain(..).map(|e| (e.z, PosSlot::Up(e))));
+                }
+                if seq.len() > 1 {
+                    seq.sort_by_key(|(z, _)| *z);
+                }
+                for (_, slot) in seq {
+                    match slot {
+                        PosSlot::Own(i) => visit_child(out, &mut below, children[i]),
+                        PosSlot::Up(e) => visit_esc(out, &mut below, e),
+                    }
                 }
             }
-        }
-        if !barrier {
-            escaped.append(&mut pending);
-            escaped.append(&mut below);
+            if !barrier {
+                escaped.append(&mut pending);
+                escaped.append(&mut below);
+            }
+        } else if !barrier {
+            for &child in children {
+                visit_child(out, escaped, child);
+            }
+        } else {
+            let mut below: Vec<SharedZEscape> = Vec::new();
+            for &child in children {
+                visit_child(out, &mut below, child);
+            }
+            if !below.is_empty() {
+                let mut esc_items = std::mem::take(&mut below);
+                if esc_items.len() > 1 {
+                    esc_items.sort_by_key(|e| e.z);
+                }
+                for e in esc_items {
+                    visit_esc(out, &mut below, e);
+                }
+            }
         }
     }
 

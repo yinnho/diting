@@ -40,14 +40,13 @@ fn resolve_doc_win<'s>(
     if crate::dom_wrapper::has_child_iframes(scope)
         && let Some(fe) = priv_get_obj(scope, doc, b"diting#iframeEl")
     {
-        if !priv_get_bool(scope, fe, b"diting#isAuxPopup")
-            && let Some(iw) = priv_get_obj(scope, fe, b"diting#iframeWin")
+        if priv_get_bool(scope, fe, b"diting#isAuxPopup")
+            && let Some(aux) = prop_obj(scope, fe, "_auxPopupReturn")
         {
-            return iw;
+            return aux;
         }
-        return iget(scope, doc, b"defaultView")
-            .and_then(as_obj)
-            .or_else(|| priv_get_obj(scope, fe, b"diting#iframeWin"))
+        return priv_get_obj(scope, fe, b"diting#iframeWin")
+            .or_else(|| prop_obj(scope, doc, "_win"))
             .unwrap_or_else(|| Local::new(scope, global));
     }
     if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, doc)

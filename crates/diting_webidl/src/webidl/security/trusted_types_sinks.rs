@@ -13,8 +13,8 @@ use super::trusted_types::{
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_bool, idx_fn, idx_i32, idx_str_lossy, prop_bool, prop_fn, prop_i32,
-    prop_obj, prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, as_str, idx_bool, idx_fn, idx_i32, idx_str_lossy, priv_key_bytes,
+    prop_bool, prop_fn, prop_i32, prop_obj, prop_str, webidl_cb,
 };
 use crate::webidl::dom::domcore_node::nid_val;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
@@ -26,15 +26,20 @@ use crate::webidl::worker::worker_core::call_method;
 use v8::{Local, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_tt_setter_wrap, cb_tt_method_wrap, cb_tt_attr_setter_wrap, cb_tt_attr_node_wrap,
-    cb_tt_svg_href_get_wrap, cb_tt_svg_baseval_wrap, cb_tt_js_url_wrap, cb_tt_fn_ctor_wrap,
-    cb_tt_shared_worker_wrap, cb_nonce_get_wrap, cb_nonce_set_wrap, cb_clone_node_nonce_wrap,
-    ext::EXT_REFS[0], ext::EXT_REFS[1], ext::EXT_REFS[2], ext::EXT_REFS[3], ext::EXT_REFS[4],
-    ext::EXT_REFS[5], ext::EXT_REFS[6], ext::EXT_REFS[7], ext::EXT_REFS[8], ext::EXT_REFS[9],
-    ext::EXT_REFS[10],
+    cb_tt_setter_wrap, cb_tt_el_inner_html_set, cb_tt_method_wrap, cb_tt_attr_setter_wrap,
+    cb_tt_attr_node_wrap, cb_tt_svg_href_get_wrap, cb_tt_svg_baseval_wrap, cb_tt_js_url_wrap,
+    cb_tt_fn_ctor_wrap, cb_tt_shared_worker_wrap, cb_nonce_get_wrap, cb_nonce_set_wrap,
+    cb_clone_node_nonce_wrap, ext::EXT_REFS[0], ext::EXT_REFS[1], ext::EXT_REFS[2],
+    ext::EXT_REFS[3], ext::EXT_REFS[4], ext::EXT_REFS[5], ext::EXT_REFS[6], ext::EXT_REFS[7],
+    ext::EXT_REFS[8], ext::EXT_REFS[9], ext::EXT_REFS[10],
 );
 
-webidl_cb!(fn cb_tt_setter_wrap(scope, global, args) -> Option<()> {
+#[inline(never)]
+fn tt_setter_wrap_slow(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    args: &v8::FunctionCallbackArguments<'_>,
+) -> Option<()> {
     let cfg = read_patch_slot(scope, args.data()).and_then(as_arr)?;
     let orig = idx_fn(scope, cfg, 0)?;
     let this = args.this();
@@ -48,8 +53,6 @@ webidl_cb!(fn cb_tt_setter_wrap(scope, global, args) -> Option<()> {
         return None;
     }
     let kind = idx_i32(scope, cfg, 1).unwrap_or(0);
-    let sink = idx_str_lossy(scope, cfg, 2).unwrap_or_default();
-    let legacy_null = idx_bool(scope, cfg, 3);
     let save_script_text = idx_bool(scope, cfg, 5);
 
     let val_arg = args.get(0);
@@ -69,6 +72,8 @@ webidl_cb!(fn cb_tt_setter_wrap(scope, global, args) -> Option<()> {
         }
         return None;
     }
+    let sink = idx_str_lossy(scope, cfg, 2).unwrap_or_default();
+    let legacy_null = idx_bool(scope, cfg, 3);
     let (compliant, _) = (if let Some((iframe_csp, doc, win)) = iframe_ctx {
         check_iframe_tt_sink(
             scope,
@@ -104,7 +109,54 @@ webidl_cb!(fn cb_tt_setter_wrap(scope, global, args) -> Option<()> {
     if kind == 0 && ext::is_doc_head(scope, global, this) {
         ext::scan_head_meta_csp(scope, global, this);
     }
+    Some(())
+}
+
+webidl_cb!(fn cb_tt_setter_wrap(scope, global, args) -> Option<()> {
+    tt_setter_wrap_slow(scope, global, &args)?;
 });
+
+webidl_cb!(
+    /// Dedicated flattened fast setter for `Element.prototype.innerHTML`:
+    /// skips patch-slot `cfg` array lookups, `"Element innerHTML"` heap String
+    /// allocation, `is_script_element`, `orig.call` V8 trampoline bounce, and
+    /// `is_doc_head` for ordinary packed non-`<script>`/non-`<head>` elements
+    /// whenever Trusted Types & iframe CSP policies are inactive.
+    fn cb_tt_el_inner_html_set(scope, global, args) -> Option<()> {
+        let this = args.this();
+        let val_arg = args.get(0);
+        let html_s_opt = if let Ok(s) = Local::<v8::String>::try_from(val_arg) {
+            Some(s)
+        } else if val_arg.is_null() {
+            Some(v8::String::empty(scope))
+        } else {
+            None
+        };
+        if let Some(html_s) = html_s_opt
+            && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+            && nid >= 0
+            && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+        {
+            let tid = crate::dom_wrapper::dom_brand_tag_id(brand);
+            let non_script_non_head = if tid != 0 {
+                tid != crate::dom_wrapper::HTML_TAG_SCRIPT
+                    && tid != crate::dom_wrapper::HTML_TAG_HEAD
+            } else {
+                ext::tt_zero_tid_pair_clean(scope, Some(nid), None)
+            };
+            if non_script_non_head
+                && (is_skip_attr_tt_check()
+                    || ext::is_tt_el_inner_html_unrestricted(scope, global, this, nid))
+            {
+                crate::webidl::dom::domcore_elem::el_inner_html_set_packed(
+                    scope, global, this, nid, brand, html_s,
+                );
+                return None;
+            }
+        }
+        tt_setter_wrap_slow(scope, global, &args)?;
+    }
+);
 
 webidl_cb!(fn cb_tt_method_wrap(scope, global, args, mut rv) -> Option<()> {
     let cfg = read_patch_slot(scope, args.data()).and_then(as_arr)?;
@@ -480,23 +532,57 @@ webidl_cb!(fn cb_nonce_set_wrap(scope, args) -> Option<()> {
 webidl_cb!(fn cb_clone_node_nonce_wrap(scope, args, mut rv) -> Option<()> {
     let this = args.this();
     let orig = read_patch_slot(scope, args.data()).and_then(as_fn)?;
-    let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    let cloned = orig.call(scope, this.into(), &fwd)?;
-    if let Some(cloned_obj) = as_obj(cloned) {
-        if let Some(n) = get_crypto_nonce_slot(scope, this) {
-            set_crypto_nonce_slot(scope, cloned_obj, n.into());
-        } else if prop_i32(scope, this, "nodeType") == Some(1)
-            && let Some(nid_i) = nid_val(scope, this).int32_value(scope)
-                && let Some(raw_s) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    let nargs = args.length();
+    let cloned = if nargs == 0 {
+        orig.call(scope, this.into(), &[])
+    } else if nargs == 1 {
+        let a0 = args.get(0);
+        orig.call(scope, this.into(), &[a0])
+    } else {
+        let fwd: Vec<Local<v8::Value>> = (0..nargs).map(|i| args.get(i)).collect();
+        orig.call(scope, this.into(), &fwd)
+    }?;
+    // fast-path: non-Element packed nodes (Text/Comment/DocumentFragment/Document)
+    // never carry `[[CryptographicNonce]]`; non-packed/proxy objects fall through below.
+    if let Some((nid_i, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+        if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+            && let Some(cloned_obj) = as_obj(cloned)
+        {
+            let pk = priv_key_bytes(scope, b"diting#crypto_nonce");
+            if this.has_private(scope, pk) == Some(true)
+                && let Some(n) = this.get_private(scope, pk).and_then(as_str)
+            {
+                let _ = cloned_obj.set_private(scope, pk, n.into());
+            } else if nid_i >= 0
+                && let Some(raw_s) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
                     h.hidden_nonce(nid_i)
                         .filter(|s| !s.is_empty())
                         .or_else(|| h.get_attribute(nid_i, "nonce").filter(|s| !s.is_empty()))
                 })
                 .flatten()
-                {
-                    let raw: Local<v8::Value> = v8_str(scope, &raw_s).into();
-                    set_crypto_nonce_slot(scope, cloned_obj, raw);
-                }
+            {
+                let raw: Local<v8::Value> = v8_str(scope, &raw_s).into();
+                let _ = cloned_obj.set_private(scope, pk, raw);
+            }
+        }
+        rv.set(cloned);
+        return None;
+    }
+    if let Some(cloned_obj) = as_obj(cloned) {
+        if let Some(n) = get_crypto_nonce_slot(scope, this) {
+            set_crypto_nonce_slot(scope, cloned_obj, n.into());
+        } else if prop_i32(scope, this, "nodeType") == Some(1)
+            && let Some(nid_i) = nid_val(scope, this).int32_value(scope)
+            && let Some(raw_s) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.hidden_nonce(nid_i)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| h.get_attribute(nid_i, "nonce").filter(|s| !s.is_empty()))
+            })
+            .flatten()
+        {
+            let raw: Local<v8::Value> = v8_str(scope, &raw_s).into();
+            set_crypto_nonce_slot(scope, cloned_obj, raw);
+        }
     }
     rv.set(cloned);
 });
@@ -768,8 +854,9 @@ pub fn install_trusted_types_sinks(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
+    type TtSetterSpec<'a> = (&'a str, &'a str, i32, &'a str, bool, bool, bool, RawCb);
     ext::ensure_html_script_text_accessors(scope, global);
-    let setter_specs: &[(&str, &str, i32, &str, bool, bool, bool)] = &[
+    let setter_specs: &[TtSetterSpec<'_>] = &[
         (
             "Element",
             "innerHTML",
@@ -778,6 +865,7 @@ pub fn install_trusted_types_sinks(
             true,
             false,
             false,
+            cb_tt_el_inner_html_set,
         ),
         (
             "Element",
@@ -787,6 +875,7 @@ pub fn install_trusted_types_sinks(
             true,
             false,
             false,
+            cb_tt_setter_wrap,
         ),
         (
             "ShadowRoot",
@@ -796,6 +885,7 @@ pub fn install_trusted_types_sinks(
             true,
             false,
             false,
+            cb_tt_setter_wrap,
         ),
         (
             "HTMLIFrameElement",
@@ -805,6 +895,7 @@ pub fn install_trusted_types_sinks(
             false,
             false,
             false,
+            cb_tt_setter_wrap,
         ),
         (
             "HTMLScriptElement",
@@ -814,6 +905,7 @@ pub fn install_trusted_types_sinks(
             false,
             false,
             false,
+            cb_tt_setter_wrap,
         ),
         (
             "HTMLScriptElement",
@@ -823,6 +915,7 @@ pub fn install_trusted_types_sinks(
             false,
             false,
             true,
+            cb_tt_setter_wrap,
         ),
         (
             "HTMLScriptElement",
@@ -832,6 +925,7 @@ pub fn install_trusted_types_sinks(
             true,
             false,
             true,
+            cb_tt_setter_wrap,
         ),
         (
             "HTMLScriptElement",
@@ -841,11 +935,12 @@ pub fn install_trusted_types_sinks(
             true,
             false,
             true,
+            cb_tt_setter_wrap,
         ),
     ];
-    for &(iface, prop, kind, sink, legacy_null, script_only, save_text) in setter_specs {
+    for &(iface, prop, kind, sink, legacy_null, script_only, save_text, cb) in setter_specs {
         if let Some(proto) = get_proto_obj(scope, global, iface) {
-            wrap_accessor_setter(scope, global, proto, prop, cb_tt_setter_wrap, |s, orig| {
+            wrap_accessor_setter(scope, global, proto, prop, cb, |s, orig| {
                 let kv = v8::Integer::new(s, kind);
                 let sv = v8_str(s, sink);
                 let lnv = v8::Boolean::new(s, legacy_null);

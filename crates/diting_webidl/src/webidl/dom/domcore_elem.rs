@@ -23,7 +23,7 @@ use super::domcore_node::{
 use crate::webidl::crypto::crypto_keys::set_bool;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, make_native_fn, make_native_fn_fast,
+    RawCb, alloc_patch_slot, make_native_fn, make_native_fn_fast,
 };
 use crate::webidl::html::htmlelem_core::{build_elem_sub_ctor, def_own_hidden};
 use crate::webidl::svg::svg_values::svg_dacc;
@@ -247,6 +247,20 @@ webidl_cb!(fn cb_el_class_name_set(scope, args) {
 
 webidl_cb!(fn cb_el_ns_uri_get(scope, args, mut rv) {
     let this = args.this();
+    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this) {
+        if (b & crate::dom_wrapper::DOM_BRAND_HTML) != 0 {
+            rv.set(istr(scope, b"http://www.w3.org/1999/xhtml").into());
+            return;
+        }
+        if (b & crate::dom_wrapper::DOM_BRAND_SVG) != 0 {
+            rv.set(istr(scope, b"http://www.w3.org/2000/svg").into());
+            return;
+        }
+        if (b & crate::dom_wrapper::DOM_BRAND_MATHML) != 0 {
+            rv.set(istr(scope, b"http://www.w3.org/1998/Math/MathML").into());
+            return;
+        }
+    }
     let ns_k = istr(scope, b"_ns");
     if let Some(ns_own) = this.get(scope, ns_k.into()).filter(|v| !v.is_undefined()) {
         if ns_own.is_string()
@@ -386,12 +400,22 @@ pub(crate) fn set_element_inner_html_allow_dsd(
 }
 
 fn nids_to_v8_array<'s>(scope: &mut v8::PinScope<'s, '_>, ids: &[i32]) -> Local<'s, v8::Array> {
-    let arr = v8::Array::new(scope, ids.len() as i32);
-    for (i, &id) in ids.iter().enumerate() {
-        let nv: Local<v8::Value> = v8::Integer::new(scope, id).into();
-        arr.set_index(scope, i as u32, nv);
+    if ids.is_empty() {
+        return v8::Array::new(scope, 0);
     }
-    arr
+    if ids.len() <= 16 {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let mut stack = [undef; 16];
+        for (slot, &id) in stack.iter_mut().zip(ids.iter()) {
+            *slot = v8::Integer::new(scope, id).into();
+        }
+        return v8::Array::new_with_elements(scope, &stack[..ids.len()]);
+    }
+    let mut vals: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
+    for &id in ids {
+        vals.push(v8::Integer::new(scope, id).into());
+    }
+    v8::Array::new_with_elements(scope, &vals)
 }
 
 use crate::dom_wrapper::{
@@ -414,6 +438,9 @@ fn collect_descendant_iframe_nids(
         .and_then(crate::webidl::core::v8_util::as_arr)
         && let Some(fregs) = crate::webidl::core::v8_util::idx_set(scope, ir_st, 1)
     {
+        if fregs.size() == 0 {
+            return Vec::new();
+        }
         let regs_arr = fregs.as_array(scope);
         let mut reg_nids: Vec<i32> = Vec::new();
         let mut overflow = false;
@@ -504,6 +531,39 @@ fn collect_descendant_iframe_nids(
     .unwrap_or_default()
 }
 
+#[inline]
+fn resolve_top_global<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    had_frames: bool,
+    cached: Option<Local<'_, v8::Object>>,
+) -> Local<'s, v8::Object> {
+    if let Some(g) = cached {
+        return Local::new(scope, g);
+    }
+    if had_frames
+        && let Some(tg) =
+            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+    {
+        return tg;
+    }
+    Local::new(scope, global)
+}
+
+/// Pre-unpacked fast entry point for `Element.prototype.innerHTML` from
+/// `cb_tt_el_inner_html_set`, avoiding double `(nid, brand)` unpack and
+/// `<script>` pre-mutation checks when `this` is already verified non-script.
+pub(crate) fn el_inner_html_set_packed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    nid_i: i32,
+    brand: i32,
+    html_s: Local<'_, v8::String>,
+) {
+    set_element_html_native_impl(scope, global, this, nid_i, brand, html_s, false);
+}
+
 pub(crate) fn set_element_html_native_with_cmd(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -515,9 +575,31 @@ pub(crate) fn set_element_html_native_with_cmd(
         crate::webidl::core::convert::illegal_invocation(scope);
         return;
     };
-    let nid: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
     let allow_dsd = cmd_name == "set_html_unsafe";
-    let html_rust = crate::dom_wrapper::PooledV8Str::read(scope, html_s);
+    set_element_html_native_impl(scope, global, this, nid_i, 0, html_s, allow_dsd);
+}
+
+fn set_element_html_native_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    nid_i: i32,
+    brand: i32,
+    html_s: Local<'_, v8::String>,
+    allow_dsd: bool,
+) {
+    let html_pooled;
+    let html_rust: &str = if html_s.length() == 0 {
+        ""
+    } else {
+        html_pooled = crate::dom_wrapper::PooledV8Str::read(scope, html_s);
+        &html_pooled
+    };
+    let known_tid = if brand != 0 {
+        crate::dom_wrapper::dom_brand_tag_id(brand)
+    } else {
+        0
+    };
     let (
         is_tpl,
         this_is_style,
@@ -538,18 +620,28 @@ pub(crate) fn set_element_html_native_with_cmd(
         let was_empty = cur_node.first_child.is_none();
         let (is_tpl, is_style, has_style_attr, self_select, is_html_tag) = match &cur_node.data {
             diting_dom::NodeData::Element { name, attrs, .. } => {
-                let loc = name.local.as_str();
-                let is_html_ns = name.ns == diting_dom::diting_html5ever::ns!(html);
                 let hsa = attrs
                     .iter()
                     .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "style");
-                (
-                    is_html_ns && loc.eq_ignore_ascii_case("template"),
-                    loc.eq_ignore_ascii_case("style"),
-                    hsa,
-                    loc.eq_ignore_ascii_case("select") || loc.eq_ignore_ascii_case("optgroup"),
-                    loc.eq_ignore_ascii_case("html"),
-                )
+                if known_tid != 0 {
+                    (
+                        known_tid == crate::dom_wrapper::HTML_TAG_TEMPLATE,
+                        known_tid == crate::dom_wrapper::HTML_TAG_STYLE,
+                        hsa,
+                        known_tid == crate::dom_wrapper::HTML_TAG_SELECT || known_tid == 14,
+                        known_tid == 23,
+                    )
+                } else {
+                    let loc = name.local.as_str();
+                    let is_html_ns = name.ns == diting_dom::diting_html5ever::ns!(html);
+                    (
+                        is_html_ns && loc.eq_ignore_ascii_case("template"),
+                        loc.eq_ignore_ascii_case("style"),
+                        hsa,
+                        loc.eq_ignore_ascii_case("select") || loc.eq_ignore_ascii_case("optgroup"),
+                        loc.eq_ignore_ascii_case("html"),
+                    )
+                }
             }
             _ => (false, false, false, false, false),
         };
@@ -601,7 +693,7 @@ pub(crate) fn set_element_html_native_with_cmd(
             get_prop(scope, this, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             && let Some(cnid_i) = nid_i32(scope, cnt)
             && let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-                c.set_inner_html(dom, h, cnid_i, &html_rust, allow_dsd)
+                c.set_inner_html(dom, h, cnid_i, html_rust, allow_dsd)
             })
         {
             if crate::dom_wrapper::has_creation_realms(scope) {
@@ -623,33 +715,26 @@ pub(crate) fn set_element_html_native_with_cmd(
     if html_rust.is_empty() && was_empty_non_html && !this_is_style && !this_in_select {
         return;
     }
-    let has_mo = get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope));
-    let old_children = if has_mo {
-        let ids = crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(nid_i))
-            .unwrap_or_default();
-        Some(nids_to_v8_array(scope, &ids))
-    } else {
-        None
-    };
     let had_frames = crate::dom_wrapper::has_child_iframes(scope)
         || priv_get(scope, global, b"diting#g:iframeDocCount")
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0)
             > 0;
-    let top_g = if had_frames {
-        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
-            .unwrap_or(global)
-    } else {
-        global
-    };
+    let mut top_g_opt: Option<Local<v8::Object>> = None;
     let pre_frame_nids = if had_frames && !was_empty_non_html {
-        collect_descendant_iframe_nids(scope, top_g, nid_i)
+        let tg = crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+            .unwrap_or(global);
+        top_g_opt = Some(tg);
+        collect_descendant_iframe_nids(scope, tg, nid_i)
     } else {
         Vec::new()
     };
 
-    let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-        c.set_inner_html(dom, h, nid_i, &html_rust, allow_dsd)
+    let Some((had_mo_before, hw)) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        (
+            c.has_mo.get(),
+            c.set_inner_html(dom, h, nid_i, html_rust, allow_dsd),
+        )
     }) else {
         return;
     };
@@ -669,7 +754,7 @@ pub(crate) fn set_element_html_native_with_cmd(
             crate::dom_wrapper::stamp_subtree_creation_realm(scope, nid_i, rid, false);
         }
     }
-    if !hw.detached.is_empty() {
+    if !hw.detached.is_empty() && !pre_frame_nids.is_empty() {
         crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
     }
     if !hw.nd.is_empty() {
@@ -711,6 +796,7 @@ pub(crate) fn set_element_html_native_with_cmd(
         || (flags & (HTML_HAS_IFRAME | HTML_HAS_LINK | HTML_HAS_STYLE | HTML_HAS_SCRIPT)) != 0
         || need_ce;
     let scan_ok = if need_scan {
+        let nid: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
         call_global(scope, global, "_scanSubtree", &[nid])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .filter(|o| get_prop(scope, *o, "s").is_some_and(|v| v.is_array()))
@@ -835,6 +921,7 @@ pub(crate) fn set_element_html_native_with_cmd(
                 );
             }
             if need_anim_check {
+                let top_g = resolve_top_global(scope, global, had_frames, top_g_opt);
                 let anim_st = super::domcore_node::sr_slot_arr(scope, top_g)
                     .and_then(|a| a.get_index(scope, 4))
                     .and_then(crate::webidl::core::v8_util::as_arr);
@@ -867,20 +954,37 @@ pub(crate) fn set_element_html_native_with_cmd(
             }
         }
     }
-    if let Some(old_ch) = old_children {
-        let new_ids = crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(nid_i))
-            .unwrap_or_default();
-        let new_children = nids_to_v8_array(scope, &new_ids);
-        let cl = v8_str(scope, "childList");
-        let _ = call_global(
-            scope,
-            global,
-            "__notifyMutation",
-            &[cl.into(), nid, new_children.into(), old_ch.into()],
-        );
+    if had_mo_before && nid_i >= 0 {
+        let mo_matched = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+            let tid = diting_dom::NodeId::new(nid_i as u32);
+            if !c.mo_has_observer_on_chain(dom, tid) {
+                return false;
+            }
+            let new_ids: Vec<i32> = dom
+                .children(tid)
+                .into_iter()
+                .map(|n| n.raw() as i32)
+                .collect();
+            c.mo_notify(
+                dom,
+                "childList",
+                nid_i as u32,
+                &new_ids,
+                &hw.detached_roots,
+                None,
+                None,
+                0,
+                0,
+            )
+        })
+        .unwrap_or(false);
+        if mo_matched {
+            let arm_g = resolve_top_global(scope, global, had_frames, top_g_opt);
+            let _ = call_global(scope, arm_g, "__moArm", &[]);
+        }
     }
     if !hw.detached_roots.is_empty() {
-        crate::dom_wrapper::queue_detached_roots_and_drain(scope, &hw.detached_roots);
+        crate::dom_wrapper::wrapper_demote_and_reclaim_subtrees(scope, &hw.detached_roots);
     }
     if (flags & HTML_HAS_DETAILS) != 0 {
         super::dom_shims_events::on_details_inserted_subtree(scope, global, this, true);
@@ -1344,67 +1448,34 @@ pub(crate) fn install_element<'s>(
         let k: Local<v8::Name> = v8_str(scope, "className").into();
         let _ = ep.define_property(scope, k, &desc);
     }
-    svg_dacc(scope, ep, "namespaceURI", cb_el_ns_uri_get, None, None);
-    svg_dacc(
-        scope,
-        ep,
-        "innerHTML",
-        cb_el_inner_html_get,
-        Some(cb_el_inner_html_set),
-        None,
-    );
-    svg_dacc(scope, ep, "outerHTML", cb_el_outer_html_get, None, None);
-    svg_dacc(
-        scope,
-        ep,
-        "innerText",
-        cb_el_inner_text_get,
-        Some(cb_el_inner_text_set),
-        None,
-    );
-    svg_dacc(scope, ep, "children", cb_el_children_get, None, None);
-    svg_dacc(
-        scope,
-        ep,
-        "childElementCount",
-        cb_el_child_elem_count_get,
-        None,
-        None,
-    );
-    let i0 = v8::Integer::new(scope, 0);
-    let i1 = v8::Integer::new(scope, 1);
-    svg_dacc(
-        scope,
-        ep,
-        "firstElementChild",
-        cb_el_first_last_elem_get,
-        None,
-        Some(i0.into()),
-    );
-    svg_dacc(
-        scope,
-        ep,
-        "lastElementChild",
-        cb_el_first_last_elem_get,
-        None,
-        Some(i1.into()),
-    );
-    svg_dacc(
-        scope,
-        ep,
-        "nextElementSibling",
-        cb_el_sib_elem_get,
-        None,
-        Some(i0.into()),
-    );
-    svg_dacc(
-        scope,
-        ep,
-        "previousElementSibling",
-        cb_el_sib_elem_get,
-        None,
-        Some(i1.into()),
-    );
+    for (name, g, s) in [
+        ("namespaceURI", cb_el_ns_uri_get as RawCb, None),
+        (
+            "innerHTML",
+            cb_el_inner_html_get,
+            Some(cb_el_inner_html_set as RawCb),
+        ),
+        ("outerHTML", cb_el_outer_html_get, None),
+        (
+            "innerText",
+            cb_el_inner_text_get,
+            Some(cb_el_inner_text_set as RawCb),
+        ),
+        ("children", cb_el_children_get, None),
+        ("childElementCount", cb_el_child_elem_count_get, None),
+    ] {
+        svg_dacc(scope, ep, name, g, s, None);
+    }
+    let i0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+    let i1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+    for (name, g, d) in [
+        ("firstElementChild", cb_el_first_last_elem_get as RawCb, i0),
+        ("lastElementChild", cb_el_first_last_elem_get, i1),
+        ("nextElementSibling", cb_el_sib_elem_get, i0),
+        ("previousElementSibling", cb_el_sib_elem_get, i1),
+    ] {
+        svg_dacc(scope, ep, name, g, None, Some(d));
+    }
     svg_dacc(scope, ep, "classList", cb_el_class_list_get, None, None);
     svg_dacc(
         scope,

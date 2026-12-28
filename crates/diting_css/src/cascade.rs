@@ -909,10 +909,11 @@ fn cascade_element_with_candidates(
                     continue;
                 }
                 if d.name == "writing-mode" || d.name == "direction" {
-                    let resolved_v = if d.has_var {
+                    let resolved_v: Option<std::borrow::Cow<'_, str>> = if d.has_var {
                         super::vars::substitute_vars(&d.value, &st.custom, 0)
+                            .map(std::borrow::Cow::Owned)
                     } else {
-                        Some(d.value.clone())
+                        Some(std::borrow::Cow::Borrowed(d.value.as_str()))
                     };
                     if let Some(rv) = resolved_v {
                         super::apply_decl::apply_resolved_normal_decl(
@@ -972,43 +973,46 @@ fn cascade_element_with_candidates(
                 .as_ref()
                 .is_some_and(|b| b.has_font_family_or_font()));
     if any_ff {
-        let scan_ff = |ff: &mut Option<std::borrow::Cow<'_, str>>,
-                       block: &ParsedDeclBlock,
-                       want_imp: bool| {
+        fn scan_ff<'b>(
+            ff: &mut Option<std::borrow::Cow<'b, str>>,
+            block: &'b ParsedDeclBlock,
+            want_imp: bool,
+            fonts: &FontCtx,
+        ) {
             for d in block.decls() {
                 if d.important != want_imp {
                     continue;
                 }
                 if d.name == "font-family" {
-                    *ff = Some(std::borrow::Cow::Owned(d.value.clone()));
+                    *ff = Some(std::borrow::Cow::Borrowed(d.value.as_str()));
                 } else if d.name == "font"
-                    && let Some(sh) = crate::font_shorthand::parse_font_shorthand(&d.value, &fonts)
+                    && let Some(sh) = crate::font_shorthand::parse_font_shorthand(&d.value, fonts)
                 {
                     *ff = Some(std::borrow::Cow::Owned(sh.family));
                 }
             }
-        };
+        }
         for c in candidates {
             if c.block.has_font_family_or_font() && c.block.has_normal_decl() {
-                scan_ff(&mut pre_ff, c.block, false);
+                scan_ff(&mut pre_ff, c.block, false, &fonts);
             }
         }
         if let Some(ref inline) = inline_block
             && inline.has_font_family_or_font()
             && inline.has_normal_decl()
         {
-            scan_ff(&mut pre_ff, inline, false);
+            scan_ff(&mut pre_ff, inline, false, &fonts);
         }
         for c in &important_order {
             if c.block.has_font_family_or_font() && c.block.has_important_decl() {
-                scan_ff(&mut pre_ff, c.block, true);
+                scan_ff(&mut pre_ff, c.block, true, &fonts);
             }
         }
         if let Some(ref inline) = inline_block
             && inline.has_font_family_or_font()
             && inline.has_important_decl()
         {
-            scan_ff(&mut pre_ff, inline, true);
+            scan_ff(&mut pre_ff, inline, true, &fonts);
         }
     }
     let ch_ratio = if pre_ff.as_deref().is_some_and(|f| {

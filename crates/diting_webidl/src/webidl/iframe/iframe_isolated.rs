@@ -232,3 +232,47 @@ webidl_cb!(pub(crate) fn cb_cdp_call_isolated_world(scope, global, args, mut rv)
         Err(None) => {}
     }
 });
+
+webidl_cb!(pub(crate) fn cb_cdp_eval_in_frame(scope, global, args, mut rv) {
+    let Some(ctx) = as_obj(args.get(0))
+        .and_then(|w| super::iframe_context::ensure_child_context_for_win(scope, global, w))
+    else {
+        let msg = v8_str(scope, "Execution context was destroyed");
+        scope.throw_exception(v8::Exception::error(scope, msg));
+        return;
+    };
+    let win = as_obj(args.get(0)).unwrap();
+    let code = args.get(1).to_rust_string_lossy(scope);
+    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
+    let res = run_script_in_target_context(scope, ctx, &code);
+    super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
+    match res {
+        Ok(val) => rv_opt(&mut rv, val),
+        Err(Some(ex)) => {
+            scope.throw_exception(ex);
+        }
+        Err(None) => {}
+    }
+});
+
+webidl_cb!(pub(crate) fn cb_cdp_call_in_frame(scope, global, args, mut rv) {
+    let Some(ctx) = as_obj(args.get(0))
+        .and_then(|w| super::iframe_context::ensure_child_context_for_win(scope, global, w))
+    else {
+        let msg = v8_str(scope, "Execution context was destroyed");
+        scope.throw_exception(v8::Exception::error(scope, msg));
+        return;
+    };
+    let win = as_obj(args.get(0)).unwrap();
+    let decl = args.get(1).to_rust_string_lossy(scope);
+    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
+    let res = call_decl_in_target_context(scope, global, ctx, &decl, args.get(2), args.get(3));
+    super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
+    match res {
+        Ok(val) => rv_opt(&mut rv, val),
+        Err(Some(ex)) => {
+            scope.throw_exception(ex);
+        }
+        Err(None) => {}
+    }
+});

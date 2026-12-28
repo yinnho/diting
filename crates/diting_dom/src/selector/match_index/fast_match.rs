@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap;
 
 use super::super::rule_compile::selector_crosses_shadow;
 use super::super::{DitingSelector, PseudoClass};
-use super::invalidation::{AncBlooms, Bloom128, RuleAncestorHashes, SelectorBloomFilter};
+use super::invalidation::{Bloom128, RuleAncestorHashes, SelectorBloomFilter};
 use crate::tree::{Attribute, DomTree, DomTreeInner, Node, NodeData, NodeId};
 
 pub(super) const STATE_HOVER: u8 = 1 << 0;
@@ -119,13 +119,14 @@ pub(super) struct FastChainRule {
 }
 
 impl FastChainRule {
+    /// Evaluate subject + ancestor chain after caller already verified
+    /// `anc_blooms.matches(self.cum_mask, self.parent_mask, self.gp_mask)`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn matches(
+    pub(super) fn matches_after_bloom(
         &self,
         inner: &DomTreeInner,
         parent_elem: Option<NodeId>,
-        anc_blooms: AncBlooms,
         name: &QualName,
         attrs: &[Attribute],
         class_val: Option<&str>,
@@ -135,9 +136,6 @@ impl FastChainRule {
         is_root: bool,
         quirks: bool,
     ) -> bool {
-        if !anc_blooms.matches(self.cum_mask, self.parent_mask, self.gp_mask) {
-            return false;
-        }
         if !self.subject.matches(
             name,
             attrs,
@@ -181,17 +179,7 @@ fn node_matches_ancestor(comp: &FastCompoundRule, node: &Node, is_xml: bool, qui
         return false;
     };
     let is_html_in_html = !is_xml && name.ns == ns!(html);
-    let class_val = node_class_attr(attrs);
-    let id_val = node_id_attr(attrs);
-    comp.matches(
-        name,
-        attrs,
-        class_val,
-        id_val,
-        is_html_in_html,
-        false,
-        quirks,
-    )
+    comp.matches_ancestor_direct(name, attrs, is_html_in_html, quirks)
 }
 
 fn match_chain_ancestors(
@@ -581,26 +569,94 @@ pub(super) fn node_id_attr(attrs: &[Attribute]) -> Option<&str> {
     })
 }
 
+#[inline(always)]
+fn is_html_ascii_ws(b: u8) -> bool {
+    b <= b' ' && matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+}
+
 #[inline]
 fn class_val_contains(class_val: &str, want: &str, quirks: bool) -> bool {
     let wb = want.as_bytes();
     let vb = class_val.as_bytes();
-    if wb.is_empty() || vb.len() < wb.len() {
+    let wlen = wb.len();
+    let vlen = vb.len();
+    if wlen == 0 || vlen < wlen {
         return false;
     }
-    if vb.len() == wb.len() {
+    if vlen == wlen {
         return if quirks {
             vb.eq_ignore_ascii_case(wb)
         } else {
             vb == wb
         };
     }
-    if quirks {
-        class_val
-            .split_ascii_whitespace()
-            .any(|tok| tok.eq_ignore_ascii_case(want))
+    let mut i = 0usize;
+    if !quirks {
+        let w0 = wb[0];
+        while i < vlen {
+            while i < vlen && is_html_ascii_ws(vb[i]) {
+                i += 1;
+            }
+            let start = i;
+            if start + wlen > vlen {
+                return false;
+            }
+            while i < vlen && !is_html_ascii_ws(vb[i]) {
+                i += 1;
+            }
+            if i - start == wlen && vb[start] == w0 && &vb[start..i] == wb {
+                return true;
+            }
+        }
+        false
     } else {
-        class_val.split_ascii_whitespace().any(|tok| tok == want)
+        let w0 = wb[0].to_ascii_lowercase();
+        while i < vlen {
+            while i < vlen && is_html_ascii_ws(vb[i]) {
+                i += 1;
+            }
+            let start = i;
+            if start + wlen > vlen {
+                return false;
+            }
+            while i < vlen && !is_html_ascii_ws(vb[i]) {
+                i += 1;
+            }
+            if i - start == wlen
+                && vb[start].to_ascii_lowercase() == w0
+                && vb[start..i].eq_ignore_ascii_case(wb)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Probe `bucket` with the ASCII-lowercased form of `key`, using a stack
+/// buffer for keys `<= 64` bytes (zero heap allocation on camelCase SVG tags
+/// and attributes like `foreignObject` / `viewBox` / `preserveAspectRatio`).
+#[inline]
+fn probe_ascii_lower(
+    bucket: &FxHashMap<String, Vec<u32>>,
+    key: &str,
+    probe: &mut impl FnMut(&FxHashMap<String, Vec<u32>>, &str),
+) {
+    let kb = key.as_bytes();
+    if !kb.iter().any(u8::is_ascii_uppercase) {
+        probe(bucket, key);
+        return;
+    }
+    if kb.len() <= 64 {
+        let mut buf = [0u8; 64];
+        for (dst, &src) in buf[..kb.len()].iter_mut().zip(kb) {
+            *dst = src.to_ascii_lowercase();
+        }
+        // SAFETY: lowercasing ASCII bytes inside valid UTF-8 preserves valid UTF-8.
+        let lower = unsafe { std::str::from_utf8_unchecked(&buf[..kb.len()]) };
+        probe(bucket, lower);
+    } else {
+        probe(bucket, &key.to_ascii_lowercase());
     }
 }
 
@@ -876,27 +932,32 @@ impl RuleBuckets {
                 candidates.extend(rules.iter().map(|&r| r as usize));
             }
         };
-        if local.bytes().any(|b| b.is_ascii_uppercase()) {
-            probe(&self.by_tag, &local.to_ascii_lowercase());
-        } else {
-            probe(&self.by_tag, local);
+        if !self.by_tag.is_empty() {
+            probe_ascii_lower(&self.by_tag, local, &mut probe);
         }
-        if let Some(attrs) = node.attrs() {
+        if let Some(attrs) = node.attrs()
+            && !attrs.is_empty()
+        {
             let check_attr = !self.by_attr.is_empty();
             for attr in attrs {
-                let aname = attr.name.local.as_str();
                 if check_attr {
-                    if aname.bytes().any(|b| b.is_ascii_uppercase()) {
-                        probe(&self.by_attr, &aname.to_ascii_lowercase());
-                    } else {
-                        probe(&self.by_attr, aname);
-                    }
+                    probe_ascii_lower(&self.by_attr, attr.name.local.as_str(), &mut probe);
                 }
-                if attr.name.prefix.as_deref().is_none_or(str::is_empty) {
-                    if id_val.is_none() && attr.name.local == local_name!("id") {
-                        id_val = Some(attr.value.as_str());
-                    } else if class_val.is_none() && attr.name.local == local_name!("class") {
-                        class_val = Some(attr.value.as_str());
+                if class_val.is_none()
+                    && attr.name.local == local_name!("class")
+                    && attr.name.prefix.as_deref().is_none_or(str::is_empty)
+                {
+                    class_val = Some(attr.value.as_str());
+                    if !check_attr && id_val.is_some() {
+                        break;
+                    }
+                } else if id_val.is_none()
+                    && attr.name.local == local_name!("id")
+                    && attr.name.prefix.as_deref().is_none_or(str::is_empty)
+                {
+                    id_val = Some(attr.value.as_str());
+                    if !check_attr && class_val.is_some() {
+                        break;
                     }
                 }
             }
@@ -904,18 +965,31 @@ impl RuleBuckets {
                 && let Some(id) = id_val
             {
                 probe(&self.by_id, id);
-                if quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
-                    probe(&self.by_id, &id.to_ascii_lowercase());
+                if quirks && id.as_bytes().iter().any(u8::is_ascii_uppercase) {
+                    probe_ascii_lower(&self.by_id, id, &mut probe);
                 }
             }
             if !self.by_class.is_empty()
                 && let Some(class) = class_val
             {
                 // ASCII whitespace only, same as has_class (takumi #2400).
-                for c in class.split_ascii_whitespace() {
-                    probe(&self.by_class, c);
-                    if quirks && c.bytes().any(|b| b.is_ascii_uppercase()) {
-                        probe(&self.by_class, &c.to_ascii_lowercase());
+                let cb = class.as_bytes();
+                let clen = cb.len();
+                let mut i = 0usize;
+                while i < clen {
+                    while i < clen && is_html_ascii_ws(cb[i]) {
+                        i += 1;
+                    }
+                    let start = i;
+                    while i < clen && !is_html_ascii_ws(cb[i]) {
+                        i += 1;
+                    }
+                    if start < i {
+                        let c = &class[start..i];
+                        probe(&self.by_class, c);
+                        if quirks && cb[start..i].iter().any(u8::is_ascii_uppercase) {
+                            probe_ascii_lower(&self.by_class, c, &mut probe);
+                        }
                     }
                 }
             }
@@ -997,6 +1071,91 @@ impl FastCompoundRule {
                 }
                 if !classes.is_empty() {
                     let Some(cv) = class_val else {
+                        return false;
+                    };
+                    for c in classes.iter() {
+                        if !class_val_contains(cv, c, quirks) {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(a) = attr
+                    && !matches_rule_attr(a, attrs, is_html_in_html)
+                {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    /// Lazily evaluate an ancestor compound directly against `(name, attrs)`,
+    /// avoiding `class`/`id` attribute scans unless required by the compound
+    /// (and testing `tag` first for `TagClass`/`Multi`).
+    #[inline]
+    fn matches_ancestor_direct(
+        &self,
+        name: &QualName,
+        attrs: &[Attribute],
+        is_html_in_html: bool,
+        quirks: bool,
+    ) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Tag { lower, exact } => {
+                let want = if is_html_in_html { lower } else { exact };
+                name.local == *want
+            }
+            Self::Class(cls) | Self::ClassNotRoot(cls) => {
+                node_class_attr(attrs).is_some_and(|v| class_val_contains(v, cls, quirks))
+            }
+            Self::Class2(c1, c2) => node_class_attr(attrs).is_some_and(|v| {
+                class_val_contains(v, c1, quirks) && class_val_contains(v, c2, quirks)
+            }),
+            Self::TagClass {
+                lower,
+                exact,
+                class,
+            } => {
+                let want = if is_html_in_html { lower } else { exact };
+                name.local == *want
+                    && node_class_attr(attrs).is_some_and(|v| class_val_contains(v, class, quirks))
+            }
+            Self::Id(want) => node_id_attr(attrs).is_some_and(|v| {
+                if quirks {
+                    v.eq_ignore_ascii_case(want)
+                } else {
+                    v == &**want
+                }
+            }),
+            Self::Attr(a) => matches_rule_attr(a, attrs, is_html_in_html),
+            Self::Multi {
+                tag,
+                id,
+                classes,
+                attr,
+                ..
+            } => {
+                if let Some((lower, exact)) = tag {
+                    let want = if is_html_in_html { lower } else { exact };
+                    if name.local != *want {
+                        return false;
+                    }
+                }
+                if let Some(want) = id {
+                    let ok = node_id_attr(attrs).is_some_and(|v| {
+                        if quirks {
+                            v.eq_ignore_ascii_case(want)
+                        } else {
+                            v == &**want
+                        }
+                    });
+                    if !ok {
+                        return false;
+                    }
+                }
+                if !classes.is_empty() {
+                    let Some(cv) = node_class_attr(attrs) else {
                         return false;
                     };
                     for c in classes.iter() {

@@ -2259,4 +2259,46 @@ mod tests {
             r#"{"lightLog":["c:true:true","p:true"],"compLog":["in:true","host:true"],"nonCompLog":["in","sr"],"slotLog":["slot","host"],"directSrLog":["sr:true","host:true"],"closedOk":true}"#
         );
     }
+
+    #[test]
+    fn iframe_with_stylesheet_link_does_not_leak_ghost_v8_context() {
+        let (mut vm, _dom, core) = boot_iframe_vm();
+        core.ext_sheets.borrow_mut().insert(
+            "https://example.test/a.css".to_string(),
+            ".x { color: red; }".to_string(),
+        );
+        let before = vm.with_scope(|scope| super::super::iframe_context::live_context_count(scope));
+        assert_eq!(before, 0);
+
+        let js = r#"
+        (() => {
+            const f = document.createElement('iframe');
+            f.srcdoc = '<!doctype html><html><head><link rel="stylesheet" href="https://example.test/a.css"></head><body><script>window.__ok = 42;</script></body></html>';
+            document.body.appendChild(f);
+            globalThis.__testF = f;
+            return 'appended';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(js).unwrap(), "appended");
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        for _ in 0..8 {
+            let _ = vm.poll_event_loop(&mut cx);
+        }
+        let check_and_remove = r#"
+        (() => {
+            const f = globalThis.__testF;
+            const ok = f.contentWindow && f.contentWindow.__ok === 42;
+            delete globalThis.__testF;
+            f.remove();
+            return ok ? 'ok' : 'bad';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(check_and_remove).unwrap(), "ok");
+        let after = vm.with_scope(|scope| super::super::iframe_context::live_context_count(scope));
+        assert_eq!(
+            after, 0,
+            "removing an iframe with <link rel=\"stylesheet\"> must not leak a ghost about:blank v8::Context"
+        );
+    }
 }

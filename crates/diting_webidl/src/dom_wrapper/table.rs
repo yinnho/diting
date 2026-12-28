@@ -2,6 +2,9 @@
 //! realm-scoped hot caches (HTML tag strings, C++ `ObjectTemplate` allocators,
 //! `Private` keys, patch slots, and main `document`).
 
+#[path = "iframe_fast.rs"]
+pub(crate) mod iframe_fast;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -9,7 +12,6 @@ use std::rc::Rc;
 use v8::Local;
 
 use super::{HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS};
-use crate::dom_direct::DirectDom;
 
 /// Dense vector cap (`1 << 20` = 1,048,576 slots). Nodes beyond this slot index
 /// or with negative nids fall back to `overflow: HashMap<i32, WrapperSlot>`.
@@ -34,7 +36,7 @@ pub(super) const FP_HAS_CAPTURE: u8 = 1 << 2;
 pub(super) const FP_HAS_MEMBRANE: u8 = 1 << 3;
 pub(super) const FP_HAS_WIN_SELF: u8 = 1 << 4;
 pub(super) const FP_CE_BINDS: u8 = 1 << 5;
-pub(super) const PENDING_GC_AUTO_BATCH: usize = 64;
+pub(super) const PENDING_GC_AUTO_BATCH: usize = 256;
 
 /// Per-isolate fast pointer table in V8 `Isolate::set_data(0)`, eliminating
 /// `_tlv_get_addr` TLS lookups across hot DOM/collection/Fast-API paths.
@@ -150,6 +152,7 @@ impl PendingGcQueue {
 
 pub(crate) struct DomWrapperTable {
     pub(super) dense: Vec<Option<(i32, WrapperSlot)>>,
+    pub(super) live_bits: Vec<u64>,
     pub(super) overflow: HashMap<i32, WrapperSlot>,
     pub(super) pending_gc: Rc<PendingGcQueue>,
     /// Single shared per-GC-cycle sentinel whose guaranteed finalizer flushes
@@ -238,6 +241,7 @@ pub(crate) struct DomWrapperTable {
     pub(super) c2d_weaks: HashMap<u64, v8::Weak<v8::Object>>,
     /// Per-realm zero-TLS fast-pointer bundle mirrored in V8 `Isolate::set_data(0)`.
     pub(crate) fast_ptrs: Rc<IsolateFastPtrs>,
+    pub(crate) iframe_fast: iframe_fast::IframeFastCache,
 }
 
 impl Drop for DomWrapperTable {
@@ -256,6 +260,7 @@ impl DomWrapperTable {
     pub(crate) fn new() -> Self {
         Self {
             dense: Vec::new(),
+            live_bits: Vec::new(),
             overflow: HashMap::new(),
             pending_gc: Rc::new(PendingGcQueue::new()),
             gc_sentinel: None,
@@ -293,6 +298,29 @@ impl DomWrapperTable {
             creation_realms: super::creation_realm::CreationRealmRegistry::new(),
             c2d_weaks: HashMap::new(),
             fast_ptrs: Rc::new(IsolateFastPtrs::new()),
+            iframe_fast: iframe_fast::IframeFastCache::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn has_live_bit(&self, idx: usize) -> bool {
+        let w = idx >> 6;
+        w < self.live_bits.len() && (self.live_bits[w] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_live_bit(&mut self, idx: usize) {
+        let w = idx >> 6;
+        if self.live_bits.len() <= w {
+            self.live_bits.resize(w + 1, 0);
+        }
+        self.live_bits[w] |= 1u64 << (idx & 63);
+    }
+
+    #[inline(always)]
+    pub(super) fn clear_live_bit(&mut self, idx: usize) {
+        if let Some(word) = self.live_bits.get_mut(idx >> 6) {
+            *word &= !(1u64 << (idx & 63));
         }
     }
 
@@ -306,7 +334,7 @@ impl DomWrapperTable {
     }
 
     #[inline]
-    fn ensure_gc_sentinel(&mut self, scope: &mut v8::PinScope<'_, '_>) {
+    pub(super) fn ensure_gc_sentinel(&mut self, scope: &mut v8::PinScope<'_, '_>) {
         if self.pending_gc.sentinel_armed.get() {
             return;
         }
@@ -337,6 +365,9 @@ impl DomWrapperTable {
         nid: i32,
     ) -> Result<Option<Local<'s, v8::Object>>, ()> {
         if let Some(idx) = Self::dense_index(nid) {
+            if !self.has_live_bit(idx) {
+                return Ok(None);
+            }
             let Some(Some((stored_nid, slot))) = self.dense.get(idx) else {
                 return Ok(None);
             };
@@ -375,6 +406,7 @@ impl DomWrapperTable {
             if let Some(slot_opt) = self.dense.get_mut(idx) {
                 *slot_opt = None;
             }
+            self.clear_live_bit(idx);
         } else {
             self.overflow.remove(&nid);
         }
@@ -385,6 +417,9 @@ impl DomWrapperTable {
     #[inline]
     pub(crate) fn is_live_ref(&self, nid: i32) -> bool {
         if let Some(idx) = Self::dense_index(nid) {
+            if !self.has_live_bit(idx) {
+                return false;
+            }
             return match self.dense.get(idx) {
                 Some(Some((stored_nid, WrapperSlot::Strong(_)))) => *stored_nid == nid,
                 Some(Some((stored_nid, WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)))) => {
@@ -422,6 +457,7 @@ impl DomWrapperTable {
                         return true;
                     }
                     *slot_opt = None;
+                    self.clear_live_bit(idx);
                     return false;
                 }
             }
@@ -486,15 +522,11 @@ impl DomWrapperTable {
     #[inline]
     fn store_slot(&mut self, nid: i32, slot: WrapperSlot) {
         if let Some(idx) = Self::dense_index(nid) {
-            let len = self.dense.len();
-            if idx == len {
-                self.dense.push(Some((nid, slot)));
-            } else if idx < len {
-                self.dense[idx] = Some((nid, slot));
-            } else {
+            if idx >= self.dense.len() {
                 self.dense.resize_with(idx + 1, || None);
-                self.dense[idx] = Some((nid, slot));
             }
+            self.dense[idx] = Some((nid, slot));
+            self.set_live_bit(idx);
         } else {
             self.overflow.insert(nid, slot);
         }
@@ -508,6 +540,9 @@ impl DomWrapperTable {
     ) {
         for &nid in nids {
             if let Some(idx) = Self::dense_index(nid) {
+                if !self.has_live_bit(idx) {
+                    continue;
+                }
                 let Some(slot_opt) = self.dense.get_mut(idx) else {
                     continue;
                 };
@@ -535,6 +570,7 @@ impl DomWrapperTable {
                     }
                     None => {
                         *slot_opt = None;
+                        self.clear_live_bit(idx);
                     }
                 }
             } else if matches!(
@@ -562,25 +598,14 @@ impl DomWrapperTable {
     }
 
     pub(crate) fn demote_nids(&mut self, scope: &mut v8::PinScope<'_, '_>, nids: &[i32]) {
-        self.demote_nids_with_roots(scope, nids, None);
-    }
-
-    pub(super) fn demote_nids_with_roots(
-        &mut self,
-        scope: &mut v8::PinScope<'_, '_>,
-        nids: &[i32],
-        roots_override: Option<&[i32]>,
-    ) {
         if nids.is_empty() || (self.dense.is_empty() && self.overflow.is_empty()) {
             return;
         }
         let mut demoted_any = false;
-        let record_individual = roots_override.is_none();
         let mut u_guard = self.pending_gc.unarmed_roots.try_borrow_mut().ok();
-        let dense_len = self.dense.len();
         for &nid in nids {
             if let Some(idx) = Self::dense_index(nid) {
-                if idx >= dense_len {
+                if !self.has_live_bit(idx) {
                     continue;
                 }
                 let slot_opt = &mut self.dense[idx];
@@ -593,7 +618,7 @@ impl DomWrapperTable {
                 if let Some(weak) = weak_opt {
                     *slot_opt = Some((nid, WrapperSlot::Weak(weak)));
                     demoted_any = true;
-                    if record_individual && let Some(ref mut u) = u_guard {
+                    if let Some(ref mut u) = u_guard {
                         u.push(nid);
                     }
                 }
@@ -605,8 +630,7 @@ impl DomWrapperTable {
                 if let Some(weak) = weak_opt {
                     self.overflow.insert(nid, WrapperSlot::Weak(weak));
                     demoted_any = true;
-                    if record_individual
-                        && nid >= 0
+                    if nid >= 0
                         && let Some(ref mut u) = u_guard
                     {
                         u.push(nid);
@@ -615,15 +639,6 @@ impl DomWrapperTable {
             }
         }
         if demoted_any {
-            if let Some(roots) = roots_override
-                && let Some(ref mut u) = u_guard
-            {
-                for &r in roots {
-                    if r >= 0 {
-                        u.push(r);
-                    }
-                }
-            }
             drop(u_guard);
             self.ensure_gc_sentinel(scope);
         }
@@ -684,7 +699,9 @@ impl DomWrapperTable {
 
     pub(crate) fn clear(&mut self) {
         self.fast_ptrs.invalidate();
+        self.iframe_fast.clear();
         self.dense.clear();
+        self.live_bits.clear();
         self.overflow.clear();
         self.upper_tag_strings.clear();
         self.lower_tag_strings.clear();
@@ -756,59 +773,7 @@ pub(crate) fn with_fast_ptrs<R>(
     fast_ptrs_from_iso(iso).map(f)
 }
 
-#[cold]
-#[inline(never)]
-fn with_fast_realm_cold<R>(
-    iso: &v8::Isolate,
-    f: impl FnOnce(&crate::realm_state::WebidlRealmState) -> R,
-) -> Option<R> {
-    crate::realm_state::with_active_realm_ref(iso, f)
-}
-
-#[inline(always)]
-pub(crate) fn with_fast_realm<R>(
-    iso: &v8::Isolate,
-    f: impl FnOnce(&crate::realm_state::WebidlRealmState) -> R,
-) -> Option<R> {
-    if let Some(ptr) = with_fast_ptrs(iso, |fp| fp.realm_state.get())
-        && !ptr.is_null()
-    {
-        return Some(f(unsafe { &*ptr }));
-    }
-    with_fast_realm_cold(iso, f)
-}
-
-#[inline(always)]
-pub(crate) fn with_fast_dom_tree<R>(
-    iso: &v8::Isolate,
-    f: impl FnOnce(DirectDom<'_>) -> R,
-) -> Option<R> {
-    with_fast_realm(iso, |st| {
-        let guard = st.dom_tree.borrow();
-        guard.as_ref().map(|dom| f(DirectDom(dom)))
-    })
-    .flatten()
-}
-
-#[inline(always)]
-pub(crate) fn with_fast_dom_core_tree<R>(
-    iso: &v8::Isolate,
-    f: impl FnOnce(
-        &crate::dom_core::DomCore,
-        &diting_dom::DomTree,
-        &dyn crate::layout_host::LayoutStyleHost,
-    ) -> R,
-) -> Option<R> {
-    with_fast_realm(iso, |st| {
-        let core = st.dom_core.borrow();
-        let dom_g = st.dom_tree.borrow();
-        let dom = dom_g.as_ref()?;
-        let host_g = st.layout_host.borrow();
-        let host = host_g.as_ref()?;
-        Some(f(&core, dom, host.as_ref()))
-    })
-    .flatten()
-}
+pub(crate) use iframe_fast::{with_fast_dom_tree, with_fast_realm};
 
 /// Bind or reconcile the active realm's [`IsolateFastPtrs`] with `scope`'s
 /// `v8::Isolate` data slot `0`. Skipped during snapshot bake (no `DomTree`).
@@ -1062,7 +1027,7 @@ pub(crate) fn cached_leaf_dom_template<'s>(
     slot: usize,
 ) -> Option<Local<'s, v8::ObjectTemplate>> {
     if slot == 4 {
-        super::table_gc::mark_non_html_doc_present(scope);
+        iframe_fast::mark_non_html_doc_present(scope);
     }
     with_wrappers_ref(scope, |tbl| {
         tbl.borrow()

@@ -2,6 +2,7 @@
 //! `dom_core/mutate.rs` to stay well below the 1,500-line cap and return
 //! detached child subtree `NodeId`s for `DomWrapperTable` demotion.
 
+use diting_dom::tree::DomReadView;
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use crate::layout_host::{
@@ -16,19 +17,18 @@ use super::mutate::{
 use super::named_reg::NamedDelta;
 use super::scan::{diff_shadow_slots, snapshot_affected_shadow_slots};
 
-fn collect_detached_subtree_nids_and_stats(
-    dom: &DomTree,
+fn collect_detached_subtree_nids_and_stats_view(
+    view: &DomReadView<'_>,
     roots: &[NodeId],
     count_inline_styles: bool,
 ) -> (Vec<i32>, Option<(usize, usize, bool)>) {
     if roots.is_empty() {
         return (Vec::new(), Some((0, 0, false)));
     }
-    let view = dom.read_view();
     let has_shadow = view.has_shadow_roots();
     let has_tpl = view.has_template_hosts();
     let cap = view.node_slot_count().min(200_000);
-    let mut out = Vec::with_capacity(roots.len() * 4);
+    let mut out = Vec::with_capacity(roots.len().saturating_mul(8).min(cap));
     let mut extra_roots: Vec<NodeId> = Vec::new();
     let mut old_inline = 0usize;
     let mut old_ss = 0usize;
@@ -63,19 +63,35 @@ fn collect_detached_subtree_nids_and_stats(
             {
                 if name.local == diting_dom::diting_html5ever::local_name!("style")
                     || name.local == diting_dom::diting_html5ever::local_name!("link")
-                    || name.local.as_str().eq_ignore_ascii_case("style")
-                    || name.local.as_str().eq_ignore_ascii_case("link")
                 {
                     old_ss += 1;
+                } else {
+                    let s = name.local.as_str();
+                    if (s.len() == 5 && s.eq_ignore_ascii_case("style"))
+                        || (s.len() == 4 && s.eq_ignore_ascii_case("link"))
+                    {
+                        old_ss += 1;
+                    }
                 }
-                if count_inline_styles || !old_has_id {
+                if !count_inline_styles {
+                    if !old_has_id && !attrs.is_empty() {
+                        for a in attrs {
+                            if a.name.local == diting_dom::diting_html5ever::local_name!("id")
+                                && a.name.ns.is_empty()
+                                && !a.value.is_empty()
+                            {
+                                old_has_id = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if !attrs.is_empty() {
                     let mut elem_has_style = false;
                     for a in attrs {
                         if !a.name.ns.is_empty() {
                             continue;
                         }
-                        if count_inline_styles
-                            && !elem_has_style
+                        if !elem_has_style
                             && a.name.local == diting_dom::diting_html5ever::local_name!("style")
                         {
                             elem_has_style = true;
@@ -88,7 +104,7 @@ fn collect_detached_subtree_nids_and_stats(
                             && !a.value.is_empty()
                         {
                             old_has_id = true;
-                            if !count_inline_styles || elem_has_style {
+                            if elem_has_style {
                                 break;
                             }
                         }
@@ -227,7 +243,11 @@ fn collect_detached_subtree_nids_and_stats(
 
 #[inline]
 fn collect_detached_subtree_nids(dom: &DomTree, roots: &[NodeId]) -> Vec<i32> {
-    collect_detached_subtree_nids_and_stats(dom, roots, false).0
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let view = dom.read_view();
+    collect_detached_subtree_nids_and_stats_view(&view, roots, false).0
 }
 
 pub(crate) fn set_inner_html_impl(
@@ -240,47 +260,72 @@ pub(crate) fn set_inner_html_impl(
     contextual_ctx: Option<Option<NodeId>>,
 ) -> DomHtmlWrite {
     let is_contextual = contextual_ctx.is_some();
-    let target_connected = dom.is_connected(target);
-    if let Some(h) = host {
-        h.invalidate_layout(target_connected);
-    }
-    let children = dom.children(target);
-    let had_children = !children.is_empty();
-    let (mut nd, detached, detached_roots, old_style_summary) = if had_children {
-        let d = if target_connected {
-            let mut reg = core.named_reg.borrow_mut();
-            reg.ensure_primed(dom);
-            let mut d = NamedDelta::default();
-            for child in &children {
-                d.merge(reg.unregister_subtree(dom, *child));
-            }
-            d
-        } else {
-            NamedDelta::default()
-        };
-        let (det, summary) =
-            collect_detached_subtree_nids_and_stats(dom, &children, target_connected);
-        let det_roots: Vec<i32> = children.iter().map(|c| c.raw() as i32).collect();
-        (d, det, det_roots, summary)
-    } else {
-        (
-            NamedDelta::default(),
-            Vec::new(),
-            Vec::new(),
-            Some((0, 0, false)),
-        )
-    };
-    let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
-    let is_html_elem = !is_contextual
-        && dom
-            .with_node(target, |node| match &node.data {
+    let (target_connected, is_html_elem, children, detached, detached_roots, old_style_summary) = {
+        let view = dom.read_view();
+        let target_connected = view.is_connected(target);
+        let target_node = view.get(target);
+        let is_html_elem = !is_contextual
+            && target_node.is_some_and(|node| match &node.data {
                 NodeData::Element { name, .. } => {
                     name.local.as_str().eq_ignore_ascii_case("html")
                         && &*name.ns == "http://www.w3.org/1999/xhtml"
                 }
                 _ => false,
-            })
-            .unwrap_or(false);
+            });
+        let mut children = Vec::new();
+        if let Some(tn) = target_node
+            && tn.first_child.is_some()
+        {
+            let cap = view.node_slot_count();
+            children.reserve((tn.child_count as usize).min(cap));
+            let mut cur = tn.first_child;
+            while let Some(cid) = cur {
+                if children.len() >= cap {
+                    break;
+                }
+                children.push(cid);
+                cur = view.get(cid).and_then(|cn| cn.next_sibling);
+            }
+        }
+        if !children.is_empty() {
+            let (det, summary) =
+                collect_detached_subtree_nids_and_stats_view(&view, &children, target_connected);
+            let det_roots: Vec<i32> = children.iter().map(|c| c.raw() as i32).collect();
+            (
+                target_connected,
+                is_html_elem,
+                children,
+                det,
+                det_roots,
+                summary,
+            )
+        } else {
+            (
+                target_connected,
+                is_html_elem,
+                children,
+                Vec::new(),
+                Vec::new(),
+                Some((0, 0, false)),
+            )
+        }
+    };
+    if let Some(h) = host {
+        h.invalidate_layout(target_connected);
+    }
+    let had_children = !children.is_empty();
+    let mut nd = if had_children && target_connected {
+        let mut reg = core.named_reg.borrow_mut();
+        reg.ensure_primed(dom);
+        let mut d = NamedDelta::default();
+        for child in &children {
+            d.merge(reg.unregister_subtree(dom, *child));
+        }
+        d
+    } else {
+        NamedDelta::default()
+    };
+    let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
     let mut need_named_register = true;
     let fast_res = if !allow_dsd && !is_contextual && !is_html_elem && !html.is_empty() {
         super::fast_html_parse::try_fast_replace_fragment_into_with_old_summary(

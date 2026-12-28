@@ -10,6 +10,7 @@ use diting_dom::tree::{DomTree, NodeId};
 use diting_swash::FontRef;
 use diting_swash::proxy::MetricsProxy;
 use diting_swash::shape::ShapeContext;
+use rustc_hash::FxHashMap;
 
 /// Decoded/validated font payload.
 #[derive(Clone, Debug)]
@@ -418,10 +419,75 @@ pub fn match_best_faces(
 // Active per-layout web-font thread-local context
 // ---------------------------------------------------------------------------
 
+type WebAdvanceCache = FxHashMap<(u64, u32), FxHashMap<Box<str>, Option<f32>>>;
+
+const WEB_FONT_KEYS_MAX: usize = 64;
+const WEB_ADVANCE_BUCKETS_MAX: usize = 32;
+const WEB_ADVANCE_BUCKET_MAX: usize = 4096;
+
+type WebFontKeyCache = FxHashMap<(usize, usize, u64), (u32, diting_swash::CacheKey)>;
+
 thread_local! {
     static ACTIVE_FACES: RefCell<Vec<WebFontFace>> = const { RefCell::new(Vec::new()) };
     static CURRENT_BOUND: RefCell<Vec<WebFontFace>> = const { RefCell::new(Vec::new()) };
     static WEB_SHAPE_CTX: RefCell<ShapeContext> = RefCell::new(ShapeContext::new());
+    /// Stable swash `CacheKey` per web-font byte payload so `WEB_SHAPE_CTX`
+    /// reuses parsed OpenType feature tables instead of rebuilding them per word.
+    static WEB_FONT_KEYS: RefCell<WebFontKeyCache> = RefCell::new(FxHashMap::default());
+    /// Bounded thread-local advance cache for bound `@font-face` shaping.
+    static WEB_ADVANCE_CACHE: RefCell<WebAdvanceCache> = RefCell::new(FxHashMap::default());
+}
+
+/// Fast content signature for a web-font SFNT byte buffer (prevents ABA pointer reuse).
+#[inline]
+fn sfnt_sig(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    bytes.len().hash(&mut h);
+    let head = bytes.len().min(64);
+    bytes[..head].hash(&mut h);
+    if bytes.len() > 64 {
+        bytes[bytes.len() - 64..].hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Build a `FontRef` with a stable cached `CacheKey` for `bytes`.
+fn cached_web_font_ref(bytes: &[u8]) -> Option<FontRef<'_>> {
+    let key = (bytes.as_ptr() as usize, bytes.len(), sfnt_sig(bytes));
+    if let Some((offset, ck)) = WEB_FONT_KEYS.with(|m| m.borrow().get(&key).copied()) {
+        return Some(FontRef {
+            data: bytes,
+            offset,
+            key: ck,
+        });
+    }
+    let fr = FontRef::from_index(bytes, 0)?;
+    WEB_FONT_KEYS.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() >= WEB_FONT_KEYS_MAX {
+            map.clear();
+        }
+        map.insert(key, (fr.offset, fr.key));
+    });
+    Some(fr)
+}
+
+/// Fingerprint of the currently bound web-font stack (order + payloads + unicode-range).
+fn bound_fingerprint(bound: &[WebFontFace]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    bound.len().hash(&mut h);
+    for f in bound {
+        f.unicode_ranges.hash(&mut h);
+        if let Some(b) = f.bytes.as_deref() {
+            b.as_ptr().hash(&mut h);
+            sfnt_sig(b).hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 /// Reset thread-local web-font shaping and bound-face caches on the calling
@@ -429,6 +495,16 @@ thread_local! {
 pub(crate) fn clear_thread_caches() {
     WEB_SHAPE_CTX.with(|ctx| {
         *ctx.borrow_mut() = ShapeContext::new();
+    });
+    WEB_FONT_KEYS.with(|slot| {
+        let mut s = slot.borrow_mut();
+        s.clear();
+        s.shrink_to_fit();
+    });
+    WEB_ADVANCE_CACHE.with(|slot| {
+        let mut s = slot.borrow_mut();
+        s.clear();
+        s.shrink_to_fit();
     });
     ACTIVE_FACES.with(|slot| {
         let mut s = slot.borrow_mut();
@@ -439,6 +515,21 @@ pub(crate) fn clear_thread_caches() {
         let mut s = slot.borrow_mut();
         s.clear();
         s.shrink_to_fit();
+    });
+}
+
+/// Thresholded trim of thread-local web-font caches on cross-suite teardown.
+pub(crate) fn trim_thread_caches() {
+    WEB_ADVANCE_CACHE.with(|slot| {
+        let should_clear = {
+            let m = slot.borrow();
+            m.len() > 16 || m.values().map(FxHashMap::len).sum::<usize>() > 8_192
+        };
+        if should_clear {
+            let mut m = slot.borrow_mut();
+            m.clear();
+            m.shrink_to_fit();
+        }
     });
 }
 
@@ -460,6 +551,10 @@ pub fn with_web_fonts<R>(faces: &[WebFontFace], f: impl FnOnce() -> R) -> R {
 
 pub(crate) fn has_active_web_fonts() -> bool {
     ACTIVE_FACES.with_borrow(|slot| !slot.is_empty())
+}
+
+pub(crate) fn has_bound_web_fonts() -> bool {
+    CURRENT_BOUND.with_borrow(|slot| !slot.is_empty())
 }
 
 /// Fast fingerprint of the currently bound web-font face set (`0` when empty),
@@ -591,14 +686,34 @@ pub(crate) fn try_advance_width(text: &str, font_size: f32) -> Option<f32> {
         if bound.is_empty() {
             return None;
         }
+        let cacheable = text.len() <= 64;
+        let cache_key = if cacheable {
+            let k = (bound_fingerprint(bound), font_size.to_bits());
+            let hit = WEB_ADVANCE_CACHE.with(|c| {
+                c.borrow()
+                    .get(&k)
+                    .and_then(|bucket| bucket.get(text))
+                    .copied()
+            });
+            if let Some(res) = hit {
+                return res;
+            }
+            Some(k)
+        } else {
+            None
+        };
+        // Parse each bound face once per call with a stable swash CacheKey
+        // instead of re-parsing SFNT headers on every character.
+        let fonts: Vec<Option<FontRef<'_>>> = bound
+            .iter()
+            .map(|f| f.bytes.as_deref().and_then(|b| cached_web_font_ref(b)))
+            .collect();
         let mut total = 0.0f32;
         let mut matched_any = false;
         let mut cur_idx: Option<usize> = None;
         let mut seg_start = 0usize;
         let flush = |face_idx: usize, seg: &str, total: &mut f32| {
-            if let Some(bytes) = bound[face_idx].bytes.as_deref()
-                && let Some(font) = FontRef::from_index(bytes, 0)
-            {
+            if let Some(font) = fonts[face_idx] {
                 WEB_SHAPE_CTX.with_borrow_mut(|ctx| {
                     let mut shaper = ctx.builder(font).size(font_size).build();
                     shaper.add_str(seg);
@@ -607,12 +722,8 @@ pub(crate) fn try_advance_width(text: &str, font_size: f32) -> Option<f32> {
             }
         };
         for (byte_i, ch) in text.char_indices() {
-            let hit = bound.iter().position(|f| {
-                f.covers_char(ch)
-                    && f.bytes
-                        .as_deref()
-                        .and_then(|b| FontRef::from_index(b, 0))
-                        .is_some_and(|fr| fr.charmap().map(ch) != 0)
+            let hit = bound.iter().enumerate().position(|(idx, f)| {
+                f.covers_char(ch) && fonts[idx].is_some_and(|fr| fr.charmap().map(ch) != 0)
             });
             if hit != cur_idx {
                 if let Some(prev) = cur_idx {
@@ -628,7 +739,21 @@ pub(crate) fn try_advance_width(text: &str, font_size: f32) -> Option<f32> {
         if let Some(prev) = cur_idx {
             flush(prev, &text[seg_start..], &mut total);
         }
-        matched_any.then_some(total)
+        let result = matched_any.then_some(total);
+        if let Some(k) = cache_key {
+            WEB_ADVANCE_CACHE.with(|c| {
+                let mut outer = c.borrow_mut();
+                if outer.len() >= WEB_ADVANCE_BUCKETS_MAX && !outer.contains_key(&k) {
+                    outer.clear();
+                }
+                let bucket = outer.entry(k).or_default();
+                if bucket.len() >= WEB_ADVANCE_BUCKET_MAX {
+                    bucket.clear();
+                }
+                bucket.insert(Box::from(text), result);
+            });
+        }
+        result
     })
 }
 

@@ -19,8 +19,8 @@ use self::cache::{
 };
 use super::dom_wrap_sel::wrap_nid_fast;
 use super::live_collections::{
-    collect_descendant_nids_stackless, hc_cache_stamp_for_nid, is_html_document, is_html_ns,
-    live_children_of, owner_node_doc, vec_to_v8_array,
+    collect_descendant_nids_in_view, collect_descendant_nids_stackless, hc_cache_stamp_for_nid,
+    is_html_document, is_html_ns, live_children_of, owner_node_doc, vec_to_v8_array,
 };
 use super::live_collections_html::{
     collect_descendant_elements, collect_descendant_elements_sel, direct_dom_root_nid,
@@ -194,6 +194,35 @@ fn try_eval_hc_lazy_nids(
                 return collect_descendant_nids_stackless(scope, rnid, |_, _| true);
             }
             let is_html_doc = (packed & HC_HTML_DOC_BIT) != 0;
+            let has_upper = qn.bytes().any(|b| b.is_ascii_uppercase());
+            if !qn.contains(':') {
+                let want_exact = diting_dom::diting_html5ever::LocalName::from(qn);
+                if !has_upper || !is_html_doc {
+                    return collect_descendant_nids_stackless(scope, rnid, |_, el| {
+                        el.prefix.as_deref().is_none_or(str::is_empty) && el.local == want_exact
+                    });
+                }
+                let mut low_buf = [0u8; 64];
+                let low_owned: String;
+                let qn_ascii_lower: &str = if qn.len() <= low_buf.len() && qn.is_ascii() {
+                    for (d, &b) in low_buf[..qn.len()].iter_mut().zip(qn.as_bytes()) {
+                        *d = b.to_ascii_lowercase();
+                    }
+                    std::str::from_utf8(&low_buf[..qn.len()]).unwrap_or(qn)
+                } else {
+                    low_owned = qn.to_ascii_lowercase();
+                    &low_owned
+                };
+                let want_lower = diting_dom::diting_html5ever::LocalName::from(qn_ascii_lower);
+                return collect_descendant_nids_stackless(scope, rnid, |_, el| {
+                    el.prefix.as_deref().is_none_or(str::is_empty)
+                        && if el.ns == diting_dom::diting_html5ever::ns!(html) {
+                            el.local == want_lower
+                        } else {
+                            el.local == want_exact
+                        }
+                });
+            }
             let mut low_buf = [0u8; 64];
             let low_owned: String;
             let qn_ascii_lower: &str = if qn.len() <= low_buf.len() && qn.is_ascii() {
@@ -236,7 +265,34 @@ fn try_eval_hc_lazy_nids(
             let owner_s = Local::new(scope, owner);
             let quirks = owner_node_doc(scope, global, owner_s)
                 .and_then(|d| get_prop(scope, d, "compatMode"))
-                .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat");
+                .is_some_and(|v| {
+                    let mut cm_buf = [0u8; 16];
+                    if let Ok(s) = Local::<v8::String>::try_from(v)
+                        && let Some(a) = v8_str_ascii_fast(scope, s, &mut cm_buf)
+                    {
+                        a == "BackCompat"
+                    } else {
+                        v.to_rust_string_lossy(scope) == "BackCompat"
+                    }
+                });
+            if tokens.len() == 1 && !quirks {
+                let want = tokens[0];
+                let want_len = want.len();
+                return collect_descendant_nids_stackless(scope, rnid, |node, _| {
+                    let Some(cls_str) = node.get_attribute("class") else {
+                        return false;
+                    };
+                    if cls_str.len() < want_len {
+                        return false;
+                    }
+                    if cls_str.len() == want_len {
+                        return cls_str == want;
+                    }
+                    cls_str
+                        .split(['\t', '\n', '\x0C', '\r', ' '])
+                        .any(|et| et == want)
+                });
+            }
             collect_descendant_nids_stackless(scope, rnid, |node, _| {
                 let Some(cls_str) = node.get_attribute("class") else {
                     return false;
@@ -689,6 +745,81 @@ fn hc_idx_fast_single_hop<'s>(
     try_hc_idx_fast(scope, holder, packed, index)
 }
 
+/// Single-borrow initial-miss / stale-cache fast path for `hc_idx_getter` on
+/// `getElementsByTagName("*")` and `.children` inside iframes or detached subtrees
+/// (`!is_connected`): reads `(dom_ep, js_ep)` and collects descendant/child NIDs
+/// in ONE `with_fast_realm` borrow, populates the holder cache, and resolves
+/// `index` directly without `with_hc_holder_realm` or `ArrayBuffer` readback.
+#[inline]
+fn hc_idx_fast_populate<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    holder: Local<'_, v8::Object>,
+    packed: usize,
+    index: u32,
+) -> Option<Option<Local<'s, v8::Value>>> {
+    let fast_nid = hc_fast_nid(packed)?;
+    let kind = hc_kind(packed);
+    let is_star_tag = kind == HC_KIND_TAG_NAME && (packed & HC_STAR_TAG_BIT) != 0;
+    if !is_star_tag && kind != HC_KIND_CHILDREN {
+        return None;
+    }
+    // SAFETY: `holder` has verified `HC_PACKED_FIELD_COUNT` (8); slot 7 holds
+    // either `0` (uncached) or a `DOM_PTR_TAG` aligned-pointer ceiling stamp.
+    let s_ceil = unsafe { holder.get_aligned_pointer_from_internal_field(7, DOM_PTR_TAG) } as usize;
+    if s_ceil != 0 && s_ceil != pack_cache_ceil(-1) {
+        return None;
+    }
+    if crate::dom_wrapper::has_membrane_objects(scope) {
+        return None;
+    }
+    let (dom_ep, js_ep, ids) = crate::dom_wrapper::with_fast_realm(scope, |st| {
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let dd = crate::dom_direct::DirectDom(dom);
+        let dom_ep = dd.dom_mutation_epoch();
+        let js_ep = st.dom_core.borrow().mutation_epoch();
+        let rv = dom.read_view();
+        let root_id = diting_dom::NodeId::new(fast_nid as u32);
+        if rv.is_connected(root_id) {
+            return None;
+        }
+        let ids = if is_star_tag {
+            collect_descendant_nids_in_view(&rv, fast_nid, |_, _| true)?
+        } else {
+            let root_node = rv.get(root_id)?;
+            let mut kids = Vec::new();
+            let mut cur = root_node.first_child;
+            while let Some(cid) = cur {
+                let Some(cn) = rv.get(cid) else {
+                    break;
+                };
+                if matches!(cn.data, diting_dom::NodeData::Element { .. }) {
+                    kids.push(cid.raw() as i32);
+                }
+                cur = cn.next_sibling;
+            }
+            kids
+        };
+        Some((dom_ep, js_ep, ids))
+    })
+    .flatten()?;
+    let stamp = (dom_ep, js_ep, -1i32);
+    if ids.is_empty() {
+        let empty = HcCached::Array(v8::Array::new(scope, 0));
+        store_hc_cached(holder, stamp, &empty);
+        return Some(None);
+    }
+    let cached = HcCached::LazyNids(nids_to_array_buffer(scope, &ids));
+    store_hc_cached(holder, stamp, &cached);
+    let Some(&nid) = ids.get(index as usize) else {
+        return Some(None);
+    };
+    if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, nid) {
+        return Some(Some(hit.into()));
+    }
+    crate::dom_wrapper::try_wrap_hc_elem_fast(scope, nid, fast_nid).map(|el| Some(el.into()))
+}
+
 fn hc_idx_getter(
     scope: &mut v8::PinScope<'_, '_>,
     index: u32,
@@ -700,7 +831,9 @@ fn hc_idx_getter(
         let Some(packed) = read_hc_packed_field(holder) else {
             return v8::Intercepted::kNo;
         };
-        if let Some(fast_res) = hc_idx_fast_single_hop(scope, holder, packed, index) {
+        if let Some(fast_res) = hc_idx_fast_single_hop(scope, holder, packed, index)
+            .or_else(|| hc_idx_fast_populate(scope, holder, packed, index))
+        {
             if let Some(v) = fast_res {
                 rv.set(v);
                 return v8::Intercepted::kYes;
@@ -790,11 +923,22 @@ fn hc_idx_enumerator(
         let len = with_hc_holder_realm(scope, holder, |rscope, global| {
             native_hc_cached(rscope, global, holder, packed).len()
         });
-        let out = v8::Array::new(scope, len as i32);
-        for i in 0..len {
-            let idx_v = v8::Integer::new_from_unsigned(scope, i);
-            out.set_index(scope, i, idx_v.into());
-        }
+        let out = if len == 0 {
+            v8::Array::new(scope, 0)
+        } else if len <= 16 {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let mut stack = [undef; 16];
+            for (i, slot) in stack.iter_mut().take(len as usize).enumerate() {
+                *slot = v8::Integer::new_from_unsigned(scope, i as u32).into();
+            }
+            v8::Array::new_with_elements(scope, &stack[..len as usize])
+        } else {
+            let mut vals: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
+            for i in 0..len {
+                vals.push(v8::Integer::new_from_unsigned(scope, i).into());
+            }
+            v8::Array::new_with_elements(scope, &vals)
+        };
         rv.set(out);
     });
 }
@@ -973,12 +1117,17 @@ fn hc_named_enumerator(
             let cached = native_hc_cached(rscope, global, holder, packed);
             cached.supported_names(rscope, global)
         });
-        let out = v8::Array::new(scope, names.len() as i32);
-        for (i, n) in names.into_iter().enumerate() {
-            if let Some(ns) = v8::String::new(scope, &n) {
-                out.set_index(scope, i as u32, ns.into());
+        let out = if names.is_empty() {
+            v8::Array::new(scope, 0)
+        } else {
+            let mut vals: Vec<Local<v8::Value>> = Vec::with_capacity(names.len());
+            for n in &names {
+                if let Some(ns) = v8::String::new(scope, n) {
+                    vals.push(ns.into());
+                }
             }
-        }
+            v8::Array::new_with_elements(scope, &vals)
+        };
         rv.set(out);
     });
 }

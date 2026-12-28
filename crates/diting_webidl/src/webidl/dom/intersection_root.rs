@@ -2,7 +2,7 @@
 //! cross-origin-domain security checks (W3C IO §3.2.8 & #431), and CSS Overflow 3 §3.3
 //! `<body>` overflow-propagation detection.
 
-use crate::webidl::core::v8_util::{as_obj, prop_f64, prop_i32, prop_obj, prop_str};
+use crate::webidl::core::v8_util::{as_obj, istr, prop_f64, prop_i32, prop_obj, prop_str};
 use crate::webidl::core::value_families::is_instance_of_global;
 use crate::webidl::fetch::blob_form::{call_global, get_prop};
 use v8::Local;
@@ -355,7 +355,7 @@ pub(crate) fn build_root_clip_context<'s>(
     cache: &mut super::intersection_api::IoPassCache,
 ) -> RootClipContext<'s> {
     let (vw, vh) = cache.viewport(scope, global);
-    let root_k = v8::String::new(scope, "root").unwrap();
+    let root_k = istr(scope, b"root");
     let root_obj = st
         .get(scope, root_k.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
@@ -423,7 +423,7 @@ pub(crate) fn build_root_clip_context<'s>(
         RootKind::Implicit => (0.0, 0.0, vw, vh),
     };
     let (raw_x0, raw_y0, raw_x1, raw_y1) = (rb_x, rb_y, rb_x + rb_w, rb_y + rb_h);
-    let rmk = v8::String::new(scope, "rootMargin").unwrap();
+    let rmk = istr(scope, b"rootMargin");
     let rm_str = st
         .get(scope, rmk.into())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -441,7 +441,7 @@ pub(crate) fn build_root_clip_context<'s>(
         rb_y1 = rb_y1.min(py1 + mb);
     }
 
-    let smk = v8::String::new(scope, "scrollMargin").unwrap();
+    let smk = istr(scope, b"scrollMargin");
     let sm_str = st
         .get(scope, smk.into())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -494,7 +494,6 @@ fn try_compute_intersection_batch(
     }
 
     let mut target_nids: Vec<i32> = Vec::with_capacity(targets.len());
-    let mut first_target: Option<Local<v8::Object>> = None;
     let mut preferred_active_target: Option<Local<v8::Object>> = None;
     for &tv in targets {
         let Some(to) = as_obj(tv) else {
@@ -503,9 +502,6 @@ fn try_compute_intersection_batch(
         if let Some(nid) = super::domcore_node::nid_i32(scope, to)
             && nid >= 0
         {
-            if first_target.is_none() {
-                first_target = Some(to);
-            }
             if preferred_active_target.is_none()
                 && (crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)) == Some(true)
                     || crate::webidl::cssom::font_presence::is_iframe_doc_fast(scope, global, to))
@@ -515,7 +511,9 @@ fn try_compute_intersection_batch(
             target_nids.push(nid);
         }
     }
-    let t0 = preferred_active_target.or(first_target)?;
+    // If every target is detached/inactive, skip the batch layout sync so
+    // `evaluate_target_intersection` handles them with zero layout cost.
+    let t0 = preferred_active_target?;
     let top_doc = prop_obj(scope, global, "document")?;
     let t0_doc = doc_of_node(scope, t0)?;
 

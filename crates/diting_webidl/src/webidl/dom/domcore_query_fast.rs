@@ -1059,7 +1059,7 @@ fn exec_direct_walk(
             });
         }
         DirectSel::PresentAttr(attr_s) => {
-            let attr_a = static_local_name(attr_s);
+            let attr_a = Some(static_local_name(attr_s).unwrap_or_else(|| LocalName::from(attr_s)));
             walk_elements_stackless(rv, root, |id, node| {
                 matches!(&node.data, NodeData::Element { attrs, .. } if !attrs.is_empty() && attrs.iter().any(|a| local_eq(&a.name.local, &attr_a, attr_s) && a.name.ns.is_empty()))
                     && on_match(id)
@@ -1067,7 +1067,7 @@ fn exec_direct_walk(
         }
         DirectSel::ExactAttr { tag, attr, val } => {
             let tag_p = tag.map(|t| (static_local_name(t), t));
-            let attr_a = static_local_name(attr);
+            let attr_a = Some(static_local_name(attr).unwrap_or_else(|| LocalName::from(attr)));
             let html_ci = is_ascii_case_insensitive_html_attr(attr);
             walk_elements_stackless(rv, root, |id, node| {
                 matches_direct_exact_attr(node, &tag_p, &attr_a, attr, val, html_ci) && on_match(id)
@@ -1161,7 +1161,8 @@ fn exec_query_fast(
     dom: &DomTree,
     root: NodeId,
     sel: &str,
-    on_match: impl FnMut(NodeId) -> bool,
+    first_only: bool,
+    mut on_match: impl FnMut(NodeId) -> bool,
 ) -> Option<bool> {
     if dom.is_xml_document() {
         return None;
@@ -1173,6 +1174,24 @@ fn exec_query_fast(
         }
         if matches!(direct, DirectSel::BareId(_)) {
             return Some(true);
+        }
+        if let DirectSel::ExactAttr { tag, attr, val } = direct
+            && !is_ascii_case_insensitive_html_attr(attr)
+            && dom.len() >= 128
+        {
+            let attr_a = static_local_name(attr).unwrap_or_else(|| LocalName::from(attr));
+            if first_only {
+                if let Some(hit) = dom.query_exact_attr_first(root, &attr_a, val, tag) {
+                    on_match(hit);
+                }
+            } else {
+                for hit in dom.query_exact_attr_all(root, &attr_a, val, tag) {
+                    if on_match(hit) {
+                        break;
+                    }
+                }
+            }
+            return Some(false);
         }
         let rv = dom.read_view();
         if rv.get(root)?.first_child.is_some() {
@@ -1212,7 +1231,7 @@ pub(crate) fn try_query_selector_fast(
     sel: &str,
 ) -> Option<Option<NodeId>> {
     let mut hit: Option<NodeId> = None;
-    let needs_id = exec_query_fast(dom, root, sel, |id| {
+    let needs_id = exec_query_fast(dom, root, sel, true, |id| {
         hit = Some(id);
         true
     })?;
@@ -1230,7 +1249,7 @@ pub(crate) fn try_query_selector_all_fast(
     sel: &str,
 ) -> Option<Vec<NodeId>> {
     let mut out = Vec::new();
-    let needs_id = exec_query_fast(dom, root, sel, |id| {
+    let needs_id = exec_query_fast(dom, root, sel, false, |id| {
         out.push(id);
         false
     })?;

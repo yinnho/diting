@@ -14,11 +14,21 @@
 //! parent window's — while internal WebIDL brand checks recognize both host
 //! prototypes and child-realm mirrors via [`PRIV_HOST_PROTO`].
 
-use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_arr, idx_obj, priv_get, priv_get_arr, priv_get_obj,
-    priv_key, priv_set, prop_obj,
+use crate::dom_wrapper::{
+    ReprotoFastOutcome, iframe_fast_doc_realm_id, iframe_fast_doc_win,
+    iframe_fast_finish_host_proto_set, iframe_fast_get_mirror_by_win,
+    iframe_fast_has_win_free_ctor_proto, iframe_fast_host_proto_of, iframe_fast_is_clean_host_fn,
+    iframe_fast_is_host_proto, iframe_fast_mark_doc_unloaded, iframe_fast_mark_realm_disposed,
+    iframe_fast_mark_win_free_ctor_proto, iframe_fast_proto_map_for_win, iframe_fast_proto_matches,
+    iframe_fast_record_clean_host_fn, iframe_fast_register_host_proto, iframe_fast_register_realm,
+    iframe_fast_reproto_for_rid, iframe_fast_reproto_for_win, iframe_fast_set_doc_realm,
+    iframe_fast_set_doc_root_nid, iframe_fast_set_doc_win, iframe_fast_store_mirror,
+    iframe_fast_win_realm_id,
 };
-use crate::webidl::core::value_families::call_method;
+use crate::webidl::core::v8_util::{
+    as_arr, as_fn, as_map, as_obj, idx_arr, idx_obj, istr, priv_get, priv_get_arr, priv_get_obj,
+    priv_key_bytes, priv_set, prop_fn, prop_obj,
+};
 use crate::webidl::fetch::blob_form::{get_prop, v8_str};
 use v8::{Local, PropertyAttribute};
 
@@ -64,12 +74,16 @@ pub(crate) fn mark_win_free_ctor(
     let tr = v8::Boolean::new(scope, true);
     priv_set(scope, ctor, PRIV_WIN_FREE_CTOR, tr.into());
     priv_set(scope, child_proto, PRIV_PROTO_HAS_WIN_FREE_CTOR, tr.into());
+    iframe_fast_mark_win_free_ctor_proto(scope, child_proto);
 }
 
 /// Return the nonzero creation-realm ID assigned to `_IframeWindow` `win`, or `0`.
 pub(crate) fn win_realm_id(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) -> u32 {
     if !crate::dom_wrapper::has_creation_realms(scope) {
         return 0;
+    }
+    if let Some(rid) = iframe_fast_win_realm_id(scope, win) {
+        return rid;
     }
     let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
     priv_get(scope, win, PRIV_IFRAME_REALM_ID)
@@ -83,6 +97,9 @@ pub(crate) fn ensure_win_realm_id(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> u32 {
+    if let Some(rid) = iframe_fast_win_realm_id(scope, win) {
+        return rid;
+    }
     let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
     let existing = priv_get(scope, win, PRIV_IFRAME_REALM_ID)
         .and_then(|v| v.uint32_value(scope))
@@ -91,6 +108,9 @@ pub(crate) fn ensure_win_realm_id(
         return existing;
     }
     let _ = ensure_child_proto_map(scope, win);
+    if let Some(rid) = iframe_fast_win_realm_id(scope, win) {
+        return rid;
+    }
     priv_get(scope, win, PRIV_IFRAME_REALM_ID)
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0)
@@ -108,6 +128,7 @@ pub(crate) fn set_doc_realm_id(
     }
     let rv = v8::Integer::new_from_unsigned(scope, rid);
     priv_set(scope, doc, PRIV_DOC_REALM_ID, rv.into());
+    iframe_fast_set_doc_realm(scope, doc, rid);
 }
 
 /// Resolve the creation-realm ID of a `Document` (`0` = main/top realm).
@@ -115,18 +136,25 @@ pub(crate) fn doc_realm_id(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::
     if !crate::dom_wrapper::has_creation_realms(scope) {
         return 0;
     }
+    if let Some(rid) = iframe_fast_doc_realm_id(scope, doc) {
+        return rid;
+    }
     let mut cur = Local::new(scope, doc);
     for _ in 0..8 {
         if let Some(rid) = priv_get(scope, cur, PRIV_DOC_REALM_ID)
             .and_then(|v| v.uint32_value(scope))
             .filter(|&r| r != 0)
         {
+            iframe_fast_set_doc_realm(scope, doc, rid);
             return rid;
         }
         if let Some(win) = prop_obj(scope, cur, "_win") {
             let rid = win_realm_id(scope, win);
             if rid != 0 {
                 set_doc_realm_id(scope, cur, rid);
+                if !cur.strict_equals(doc.into()) {
+                    iframe_fast_set_doc_realm(scope, doc, rid);
+                }
                 return rid;
             }
         }
@@ -237,7 +265,13 @@ pub(crate) fn host_proto_of<'s>(
     if !crate::dom_wrapper::has_child_iframes(scope) {
         return None;
     }
-    as_obj(proto_val).and_then(|po| priv_get_obj(scope, po, PRIV_HOST_PROTO))
+    let po = as_obj(proto_val)?;
+    if !po.is_proxy()
+        && let Some(hit) = iframe_fast_host_proto_of(scope, po)
+    {
+        return hit;
+    }
+    priv_get_obj(scope, po, PRIV_HOST_PROTO)
 }
 
 /// True when `candidate` is either identical to `target_host_proto` or is a
@@ -254,9 +288,16 @@ pub(crate) fn proto_matches(
     if !crate::dom_wrapper::has_child_iframes(scope) {
         return false;
     }
-    as_obj(candidate)
-        .and_then(|po| priv_get(scope, po, PRIV_HOST_PROTO))
-        .is_some_and(|hp| hp.strict_equals(target_host_proto))
+    let Some(po) = as_obj(candidate) else {
+        return false;
+    };
+    if !po.is_proxy()
+        && let Some(target_obj) = as_obj(target_host_proto)
+        && let Some(matched) = iframe_fast_proto_matches(scope, po, target_obj)
+    {
+        return matched;
+    }
+    priv_get(scope, po, PRIV_HOST_PROTO).is_some_and(|hp| hp.strict_equals(target_host_proto))
 }
 
 fn ensure_host_proto_set<'s>(
@@ -266,6 +307,15 @@ fn ensure_host_proto_set<'s>(
     if let Some(s) = priv_get(scope, top_global, PRIV_HOST_PROTO_SET)
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
     {
+        if iframe_fast_is_host_proto(scope, top_global).is_none() {
+            let arr = s.as_array(scope);
+            for i in 0..arr.length() {
+                if let Some(po) = idx_obj(scope, arr, i) {
+                    iframe_fast_register_host_proto(scope, top_global, po);
+                }
+            }
+            iframe_fast_finish_host_proto_set(scope);
+        }
         return s;
     }
     let set = v8::Set::new(scope);
@@ -290,7 +340,12 @@ fn ensure_host_proto_set<'s>(
                 break;
             }
             let _ = set.add(scope, pv);
-            cur = as_obj(pv).and_then(|po| po.get_prototype(scope));
+            if let Some(po) = as_obj(pv) {
+                iframe_fast_register_host_proto(scope, top_global, po);
+                cur = po.get_prototype(scope);
+            } else {
+                cur = None;
+            }
         }
     };
 
@@ -359,6 +414,7 @@ fn ensure_host_proto_set<'s>(
         }
     }
     priv_set(scope, top_global, PRIV_HOST_PROTO_SET, set.into());
+    iframe_fast_finish_host_proto_set(scope);
     set
 }
 
@@ -369,7 +425,10 @@ pub(crate) fn is_host_webidl_proto(
     top_global: Local<'_, v8::Object>,
     proto: Local<'_, v8::Object>,
 ) -> bool {
-    if priv_get(scope, proto, PRIV_HOST_PROTO).is_some() {
+    if let Some(hit) = iframe_fast_is_host_proto(scope, proto) {
+        return hit;
+    }
+    if host_proto_of(scope, proto.into()).is_some() {
         return false;
     }
     let set = ensure_host_proto_set(scope, top_global);
@@ -380,14 +439,21 @@ fn ensure_child_proto_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     win: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Map> {
+    if let Some(m) = iframe_fast_proto_map_for_win(scope, win) {
+        return m;
+    }
+    let cur_g = scope.get_current_context().global(scope);
+    let top_global =
+        super::iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
     if let Some(m) = priv_get(scope, win, PRIV_CHILD_PROTO_MAP).and_then(as_map) {
+        let rid = priv_get(scope, win, PRIV_IFRAME_REALM_ID)
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        iframe_fast_register_realm(scope, top_global, rid, win, m);
         return m;
     }
     // Always allocate the refcounted `proto_map` in `top_ctx` (never `child_ctx`)
     // so its V8 hidden class / NativeContext pointer never pins a disposed iframe.
-    let cur_g = scope.get_current_context().global(scope);
-    let top_global =
-        super::iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
     let m = if !cur_g.strict_equals(top_global.into())
         && let Some(top_ctx) = top_global.get_creation_context(scope)
     {
@@ -397,17 +463,17 @@ fn ensure_child_proto_map<'s>(
         v8::Map::new(scope)
     };
     priv_set(scope, win, PRIV_CHILD_PROTO_MAP, m.into());
-    if priv_get(scope, win, PRIV_IFRAME_REALM_ID)
+    let mut rid = priv_get(scope, win, PRIV_IFRAME_REALM_ID)
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0)
-        == 0
-    {
-        let rid = crate::dom_wrapper::register_creation_realm(scope, win, m);
+        .unwrap_or(0);
+    if rid == 0 {
+        rid = crate::dom_wrapper::register_creation_realm(scope, win, m);
         if rid != 0 {
             let rv = v8::Integer::new_from_unsigned(scope, rid);
             priv_set(scope, win, PRIV_IFRAME_REALM_ID, rv.into());
         }
     }
+    iframe_fast_register_realm(scope, top_global, rid, win, m);
     m
 }
 
@@ -451,6 +517,45 @@ fn cb_child_proto_ctor_lazy(
     }
 }
 
+struct ProtoCopyCtx<'s> {
+    top_obj_proto: Option<Local<'s, v8::Value>>,
+    top_err_proto: Option<Local<'s, v8::Value>>,
+    child_obj_proto: Option<Local<'s, v8::Value>>,
+    child_err_proto: Option<Local<'s, v8::Value>>,
+    obj_ctor: Option<Local<'s, v8::Object>>,
+    define_prop: Option<Local<'s, v8::Function>>,
+    k_ctor: Local<'s, v8::String>,
+    k_value: Local<'s, v8::String>,
+}
+
+fn build_proto_copy_ctx<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_global: Local<'_, v8::Object>,
+    child_g: Option<Local<'_, v8::Object>>,
+) -> ProtoCopyCtx<'s> {
+    let obj_ctor = prop_obj(scope, top_global, "Object");
+    let top_obj_proto = obj_ctor.and_then(|c| get_prop(scope, c, "prototype"));
+    let define_prop = obj_ctor.and_then(|c| prop_fn(scope, c, "defineProperty"));
+    let top_err_proto =
+        prop_obj(scope, top_global, "Error").and_then(|c| get_prop(scope, c, "prototype"));
+    let child_obj_proto = child_g
+        .and_then(|cg| prop_obj(scope, cg, "Object"))
+        .and_then(|c| get_prop(scope, c, "prototype"));
+    let child_err_proto = child_g
+        .and_then(|cg| prop_obj(scope, cg, "Error"))
+        .and_then(|c| get_prop(scope, c, "prototype"));
+    ProtoCopyCtx {
+        top_obj_proto,
+        top_err_proto,
+        child_obj_proto,
+        child_err_proto,
+        obj_ctor,
+        define_prop,
+        k_ctor: istr(scope, b"constructor"),
+        k_value: istr(scope, b"value"),
+    }
+}
+
 /// Return (or lazily create) the realm-local mirror of `host_proto` owned by
 /// `_IframeWindow` `win`, copying all own descriptors onto the mirror and
 /// linking its `[[Prototype]]` chain purely through `win`'s own mirror chain
@@ -461,6 +566,9 @@ pub(crate) fn win_child_proto<'s>(
     win: Local<'_, v8::Object>,
     host_proto: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
+    if let Some(hit) = iframe_fast_get_mirror_by_win(scope, win, host_proto) {
+        return hit;
+    }
     // Always materialize mirror prototypes and helper arrays in `top_ctx` so
     // their V8 `Map` / `NativeContext` never retains a disposed `child_ctx`
     // while `proto_map` lives in `CreationRealmRegistry`.
@@ -471,14 +579,14 @@ pub(crate) fn win_child_proto<'s>(
         let top_scope = &mut v8::ContextScope::new(scope, top_ctx);
         let win_l = Local::new(top_scope, win);
         let win = super::iframe_context::unwrap_iframe_win(top_scope, win_l);
-        let canonical = priv_get_obj(top_scope, host_proto, PRIV_HOST_PROTO)
+        let canonical = host_proto_of(top_scope, host_proto.into())
             .unwrap_or_else(|| Local::new(top_scope, host_proto));
-        return win_child_proto_inner(top_scope, top_global, win, canonical, 0);
+        return win_child_proto_inner(top_scope, top_global, win, canonical, None, 0);
     }
     let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
-    let canonical = priv_get_obj(scope, host_proto, PRIV_HOST_PROTO)
-        .unwrap_or_else(|| Local::new(scope, host_proto));
-    win_child_proto_inner(scope, top_global, win, canonical, 0)
+    let canonical =
+        host_proto_of(scope, host_proto.into()).unwrap_or_else(|| Local::new(scope, host_proto));
+    win_child_proto_inner(scope, top_global, win, canonical, None, 0)
 }
 
 fn win_child_proto_inner<'s>(
@@ -486,18 +594,30 @@ fn win_child_proto_inner<'s>(
     top_global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
     host_proto: Local<'_, v8::Object>,
+    copy_ctx: Option<&ProtoCopyCtx<'s>>,
     depth: u8,
 ) -> Local<'s, v8::Object> {
-    let map = ensure_child_proto_map(scope, win);
-    if let Some(hit) = map.get(scope, host_proto.into()).and_then(as_obj) {
+    if let Some(hit) = iframe_fast_get_mirror_by_win(scope, win, host_proto) {
         return hit;
     }
-
-    let top_obj_proto =
-        prop_obj(scope, top_global, "Object").and_then(|c| get_prop(scope, c, "prototype"));
-    let top_err_proto =
-        prop_obj(scope, top_global, "Error").and_then(|c| get_prop(scope, c, "prototype"));
-    let child_g = super::iframe_context::existing_child_global_for_win(scope, win);
+    let map = ensure_child_proto_map(scope, win);
+    let rid = win_realm_id(scope, win);
+    if let Some(hit) = map.get(scope, host_proto.into()).and_then(as_obj) {
+        iframe_fast_store_mirror(scope, rid, host_proto, hit);
+        return hit;
+    }
+    if iframe_fast_is_host_proto(scope, host_proto).is_none() {
+        let _ = ensure_host_proto_set(scope, top_global);
+    }
+    let owned_ctx;
+    let ctx = match copy_ctx {
+        Some(c) => c,
+        None => {
+            let child_g = super::iframe_context::existing_child_global_for_win(scope, win);
+            owned_ctx = build_proto_copy_ctx(scope, top_global, child_g);
+            &owned_ctx
+        }
+    };
 
     let child_parent: Local<v8::Value> = if depth >= 20 {
         v8::null(scope).into()
@@ -505,18 +625,17 @@ fn win_child_proto_inner<'s>(
         match host_proto.get_prototype(scope) {
             None => v8::null(scope).into(),
             Some(pv) if pv.is_null_or_undefined() => v8::null(scope).into(),
-            Some(pv) if top_obj_proto.is_some_and(|op| pv.strict_equals(op)) => child_g
-                .and_then(|cg| prop_obj(scope, cg, "Object"))
-                .and_then(|c| get_prop(scope, c, "prototype"))
-                .unwrap_or(pv),
-            Some(pv) if top_err_proto.is_some_and(|ep| pv.strict_equals(ep)) => child_g
-                .and_then(|cg| prop_obj(scope, cg, "Error"))
-                .and_then(|c| get_prop(scope, c, "prototype"))
-                .unwrap_or(pv),
+            Some(pv) if ctx.top_obj_proto.is_some_and(|op| pv.strict_equals(op)) => {
+                ctx.child_obj_proto.unwrap_or(pv)
+            }
+            Some(pv) if ctx.top_err_proto.is_some_and(|ep| pv.strict_equals(ep)) => {
+                ctx.child_err_proto.unwrap_or(pv)
+            }
             Some(pv) => {
                 if let Some(po) = as_obj(pv) {
-                    let canon_po = priv_get_obj(scope, po, PRIV_HOST_PROTO).unwrap_or(po);
-                    win_child_proto_inner(scope, top_global, win, canon_po, depth + 1).into()
+                    let canon_po = host_proto_of(scope, po.into()).unwrap_or(po);
+                    win_child_proto_inner(scope, top_global, win, canon_po, Some(ctx), depth + 1)
+                        .into()
                 } else {
                     v8::null(scope).into()
                 }
@@ -527,8 +646,9 @@ fn win_child_proto_inner<'s>(
     let cp = v8::Object::with_prototype_and_properties(scope, child_parent, &[], &[]);
     priv_set(scope, cp, PRIV_HOST_PROTO, host_proto.into());
     let _ = map.set(scope, host_proto.into(), cp.into());
+    iframe_fast_store_mirror(scope, rid, host_proto, cp);
 
-    if let Some(obj_ctor) = prop_obj(scope, top_global, "Object")
+    if let (Some(obj_ctor), Some(def_fn)) = (ctx.obj_ctor, ctx.define_prop)
         && let Some(keys) = host_proto.get_own_property_names(
             scope,
             v8::GetPropertyNamesArgs {
@@ -537,21 +657,24 @@ fn win_child_proto_inner<'s>(
             },
         )
     {
+        let mut packs_opt: Option<Local<v8::Array>> = None;
         for i in 0..keys.length() {
             let Some(k) = keys.get_index(scope, i) else {
                 continue;
             };
-            let is_ctor_key = k.is_string() && k.to_rust_string_lossy(scope) == "constructor";
-            let Some(desc) = call_method(
-                scope,
-                obj_ctor,
-                "getOwnPropertyDescriptor",
-                &[host_proto.into(), k],
-            )
-            .and_then(as_obj) else {
+            let Ok(k_name) = Local::<v8::Name>::try_from(k) else {
                 continue;
             };
-            if is_ctor_key && let Some(ctor_fn) = get_prop(scope, desc, "value").and_then(as_fn) {
+            let is_ctor_key = k.strict_equals(ctx.k_ctor.into());
+            let Some(desc) = host_proto
+                .get_own_property_descriptor(scope, k_name)
+                .and_then(as_obj)
+            else {
+                continue;
+            };
+            if is_ctor_key
+                && let Some(ctor_fn) = desc.get(scope, ctx.k_value.into()).and_then(as_fn)
+            {
                 let cname_v = ctor_fn.get_name(scope);
                 let cname_s = cname_v.to_rust_string_lossy(scope);
                 // Internal `_IframeWindow` / `_IframeDocument` wrappers inherit
@@ -570,21 +693,27 @@ fn win_child_proto_inner<'s>(
                     let _ = pack.set_index(scope, 1, cname_v.into());
                     let _ = pack.set_index(scope, 2, ctor_fn.into());
                     let _ = pack.set_index(scope, 3, top_global.into());
-                    let ck = v8_str(scope, "constructor");
                     let _ = cp.set_lazy_data_property_with_data(
                         scope,
-                        ck.into(),
+                        ctx.k_ctor.into(),
                         cb_child_proto_ctor_lazy,
                         pack.into(),
                         PropertyAttribute::DONT_ENUM,
                         v8::SideEffectType::HasNoSideEffect,
                         v8::SideEffectType::HasSideEffect,
                     );
-                    let packs = match priv_get_arr(scope, win, PRIV_CHILD_PROTO_PACKS) {
+                    let packs = match packs_opt {
                         Some(a) => a,
                         None => {
-                            let a = v8::Array::new(scope, 0);
-                            priv_set(scope, win, PRIV_CHILD_PROTO_PACKS, a.into());
+                            let a = match priv_get_arr(scope, win, PRIV_CHILD_PROTO_PACKS) {
+                                Some(a) => a,
+                                None => {
+                                    let a = v8::Array::new(scope, 0);
+                                    priv_set(scope, win, PRIV_CHILD_PROTO_PACKS, a.into());
+                                    a
+                                }
+                            };
+                            packs_opt = Some(a);
                             a
                         }
                     };
@@ -594,7 +723,7 @@ fn win_child_proto_inner<'s>(
                 }
             }
             v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, obj_ctor, "defineProperty", &[cp.into(), k, desc.into()]);
+            let _ = def_fn.call(tc, obj_ctor.into(), &[cp.into(), k, desc.into()]);
             if tc.has_caught() {
                 diting_runtime::tc_reset_safe!(tc);
             }
@@ -634,7 +763,9 @@ pub(crate) fn reparent_child_root_protos(
     child_err_proto: Option<Local<'_, v8::Value>>,
 ) {
     let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
-    let Some(map) = priv_get(scope, win, PRIV_CHILD_PROTO_MAP).and_then(as_map) else {
+    let Some(map) = iframe_fast_proto_map_for_win(scope, win)
+        .or_else(|| priv_get(scope, win, PRIV_CHILD_PROTO_MAP).and_then(as_map))
+    else {
         return;
     };
     if map.size() == 0 {
@@ -673,27 +804,40 @@ fn proto_map_child_proto_inner<'s>(
     top_global: Local<'_, v8::Object>,
     map: Local<'_, v8::Map>,
     host_proto: Local<'_, v8::Object>,
+    copy_ctx: Option<&ProtoCopyCtx<'_>>,
     depth: u8,
 ) -> Local<'s, v8::Object> {
     if let Some(hit) = map.get(scope, host_proto.into()).and_then(as_obj) {
         return hit;
     }
-    let top_obj_proto =
-        prop_obj(scope, top_global, "Object").and_then(|c| get_prop(scope, c, "prototype"));
-    let top_err_proto =
-        prop_obj(scope, top_global, "Error").and_then(|c| get_prop(scope, c, "prototype"));
+    let owned_ctx;
+    let ctx = match copy_ctx {
+        Some(c) => c,
+        None => {
+            owned_ctx = build_proto_copy_ctx(scope, top_global, None);
+            &owned_ctx
+        }
+    };
     let child_parent: Local<v8::Value> = if depth >= 20 {
         v8::null(scope).into()
     } else {
         match host_proto.get_prototype(scope) {
             None => v8::null(scope).into(),
             Some(pv) if pv.is_null_or_undefined() => v8::null(scope).into(),
-            Some(pv) if top_obj_proto.is_some_and(|op| pv.strict_equals(op)) => pv,
-            Some(pv) if top_err_proto.is_some_and(|ep| pv.strict_equals(ep)) => pv,
+            Some(pv) if ctx.top_obj_proto.is_some_and(|op| pv.strict_equals(op)) => pv,
+            Some(pv) if ctx.top_err_proto.is_some_and(|ep| pv.strict_equals(ep)) => pv,
             Some(pv) => {
                 if let Some(po) = as_obj(pv) {
-                    let canon_po = priv_get_obj(scope, po, PRIV_HOST_PROTO).unwrap_or(po);
-                    proto_map_child_proto_inner(scope, top_global, map, canon_po, depth + 1).into()
+                    let canon_po = host_proto_of(scope, po.into()).unwrap_or(po);
+                    proto_map_child_proto_inner(
+                        scope,
+                        top_global,
+                        map,
+                        canon_po,
+                        Some(ctx),
+                        depth + 1,
+                    )
+                    .into()
                 } else {
                     v8::null(scope).into()
                 }
@@ -703,7 +847,8 @@ fn proto_map_child_proto_inner<'s>(
     let cp = v8::Object::with_prototype_and_properties(scope, child_parent, &[], &[]);
     priv_set(scope, cp, PRIV_HOST_PROTO, host_proto.into());
     let _ = map.set(scope, host_proto.into(), cp.into());
-    if let Some(obj_ctor) = prop_obj(scope, top_global, "Object")
+    iframe_fast_store_mirror(scope, 0, host_proto, cp);
+    if let (Some(obj_ctor), Some(def_fn)) = (ctx.obj_ctor, ctx.define_prop)
         && let Some(keys) = host_proto.get_own_property_names(
             scope,
             v8::GetPropertyNamesArgs {
@@ -716,20 +861,20 @@ fn proto_map_child_proto_inner<'s>(
             let Some(k) = keys.get_index(scope, i) else {
                 continue;
             };
-            if k.is_string() && k.to_rust_string_lossy(scope) == "constructor" {
+            if k.strict_equals(ctx.k_ctor.into()) {
                 continue;
             }
-            let Some(desc) = call_method(
-                scope,
-                obj_ctor,
-                "getOwnPropertyDescriptor",
-                &[host_proto.into(), k],
-            )
-            .and_then(as_obj) else {
+            let Ok(k_name) = Local::<v8::Name>::try_from(k) else {
+                continue;
+            };
+            let Some(desc) = host_proto
+                .get_own_property_descriptor(scope, k_name)
+                .and_then(as_obj)
+            else {
                 continue;
             };
             v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, obj_ctor, "defineProperty", &[cp.into(), k, desc.into()]);
+            let _ = def_fn.call(tc, obj_ctor.into(), &[cp.into(), k, desc.into()]);
             if tc.has_caught() {
                 diting_runtime::tc_reset_safe!(tc);
             }
@@ -752,6 +897,19 @@ pub(crate) fn reproto_host_obj_to_realm(
     if rid == 0 {
         return;
     }
+    let target = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)
+        .unwrap_or_else(|| Local::new(scope, obj));
+    let Some(cur_p) = target.get_prototype(scope).and_then(as_obj) else {
+        return;
+    };
+    match iframe_fast_reproto_for_rid(scope, rid, cur_p) {
+        ReprotoFastOutcome::SetProto(cp) => {
+            let _ = target.set_prototype(scope, cp.into());
+            return;
+        }
+        ReprotoFastOutcome::SkipNotHostProto => return,
+        ReprotoFastOutcome::WinDisposed(_) | ReprotoFastOutcome::Fallback => {}
+    }
     let Some((proto_map, live_win)) = crate::dom_wrapper::lookup_creation_realm(scope, rid) else {
         return;
     };
@@ -759,14 +917,9 @@ pub(crate) fn reproto_host_obj_to_realm(
         && !priv_get(scope, win, super::iframe_context::PRIV_IFRAME_DISPOSED)
             .is_some_and(|v| v.boolean_value(scope))
     {
-        reproto_host_obj_to_iframe(scope, top_global, win, obj);
+        reproto_host_obj_to_iframe(scope, top_global, win, target);
         return;
     }
-    let target = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)
-        .unwrap_or_else(|| Local::new(scope, obj));
-    let Some(cur_p) = target.get_prototype(scope).and_then(as_obj) else {
-        return;
-    };
     if !is_host_webidl_proto(scope, top_global, cur_p) {
         return;
     }
@@ -775,9 +928,9 @@ pub(crate) fn reproto_host_obj_to_realm(
         && let Some(top_ctx) = top_global.get_creation_context(scope)
     {
         let top_scope = &mut v8::ContextScope::new(scope, top_ctx);
-        proto_map_child_proto_inner(top_scope, top_global, proto_map, cur_p, 0)
+        proto_map_child_proto_inner(top_scope, top_global, proto_map, cur_p, None, 0)
     } else {
-        proto_map_child_proto_inner(scope, top_global, proto_map, cur_p, 0)
+        proto_map_child_proto_inner(scope, top_global, proto_map, cur_p, None, 0)
     };
     let _ = target.set_prototype(scope, cp.into());
 }
@@ -792,10 +945,23 @@ pub(crate) fn reproto_host_obj_to_realm_cur(
     if rid == 0 {
         return;
     }
+    let target = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)
+        .unwrap_or_else(|| Local::new(scope, obj));
+    let Some(cur_p) = target.get_prototype(scope).and_then(as_obj) else {
+        return;
+    };
+    match iframe_fast_reproto_for_rid(scope, rid, cur_p) {
+        ReprotoFastOutcome::SetProto(cp) => {
+            let _ = target.set_prototype(scope, cp.into());
+            return;
+        }
+        ReprotoFastOutcome::SkipNotHostProto => return,
+        ReprotoFastOutcome::WinDisposed(_) | ReprotoFastOutcome::Fallback => {}
+    }
     let cur_g = scope.get_current_context().global(scope);
     let top_global =
         super::iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
-    reproto_host_obj_to_realm(scope, top_global, rid, obj);
+    reproto_host_obj_to_realm(scope, top_global, rid, target);
 }
 
 /// Re-prototype a freshly created/wrapped host WebIDL instance `obj` onto
@@ -808,21 +974,35 @@ pub(crate) fn reproto_host_obj_to_iframe(
     win: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) {
+    let target = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)
+        .unwrap_or_else(|| Local::new(scope, obj));
+    let Some(cur_p) = target.get_prototype(scope).and_then(as_obj) else {
+        return;
+    };
+    match iframe_fast_reproto_for_win(scope, win, cur_p) {
+        ReprotoFastOutcome::SetProto(cp) => {
+            let _ = target.set_prototype(scope, cp.into());
+            return;
+        }
+        ReprotoFastOutcome::SkipNotHostProto => return,
+        ReprotoFastOutcome::WinDisposed(rid) => {
+            if rid != 0 {
+                reproto_host_obj_to_realm(scope, top_global, rid, target);
+            }
+            return;
+        }
+        ReprotoFastOutcome::Fallback => {}
+    }
     let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
     if priv_get(scope, win, super::iframe_context::PRIV_IFRAME_DISPOSED)
         .is_some_and(|v| v.boolean_value(scope))
     {
         let rid = win_realm_id(scope, win);
         if rid != 0 {
-            reproto_host_obj_to_realm(scope, top_global, rid, obj);
+            reproto_host_obj_to_realm(scope, top_global, rid, target);
         }
         return;
     }
-    let target = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)
-        .unwrap_or_else(|| Local::new(scope, obj));
-    let Some(cur_p) = target.get_prototype(scope).and_then(as_obj) else {
-        return;
-    };
     if !is_host_webidl_proto(scope, top_global, cur_p) {
         return;
     }
@@ -865,6 +1045,7 @@ pub(crate) fn reproto_iframe_doc_initial_nodes(
     if rid != 0 {
         set_doc_realm_id(scope, doc, rid);
     }
+    iframe_fast_set_doc_win(scope, doc, win, rid);
     if let Some(dt) = prop_obj(scope, doc, "_doctype") {
         if rid != 0
             && let Some(dt_nid) = crate::dom_wrapper::dom_node_nid(scope, dt).filter(|&n| n >= 0)
@@ -877,6 +1058,7 @@ pub(crate) fn reproto_iframe_doc_initial_nodes(
         priv_set(scope, root, PRIV_IFRAME_ROOT_WIN, win.into());
         reproto_host_obj_to_iframe(scope, top_global, win, root);
         if let Some(root_nid) = crate::dom_wrapper::dom_node_nid(scope, root) {
+            iframe_fast_set_doc_root_nid(scope, doc, root_nid);
             if rid != 0 {
                 crate::dom_wrapper::stamp_subtree_creation_realm(scope, root_nid, rid, true);
             }
@@ -931,11 +1113,19 @@ fn val_retains_dying_iframe(
 /// `host_proto`'s canonical descriptor for overridden built-in keys and deletes
 /// expando keys, breaking unbreakable `proto_map -> cp -> closure -> child_ctx`
 /// GC cycles while preserving untouched host descriptors and primitive expandos.
+struct ScrubCtx<'s> {
+    obj_ctor: Local<'s, v8::Object>,
+    define_prop: Option<Local<'s, v8::Function>>,
+    top_ctx_opt: Option<Local<'s, v8::Context>>,
+    k_ctor: Local<'s, v8::String>,
+    k_fields: [Local<'s, v8::String>; 3],
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scrub_child_proto_iframe_props(
     scope: &mut v8::PinScope<'_, '_>,
     top_global: Local<'_, v8::Object>,
-    obj_ctor: Local<'_, v8::Object>,
+    sc: &ScrubCtx<'_>,
     cp: Local<'_, v8::Object>,
     host_proto_opt: Option<Local<'_, v8::Object>>,
     win: Local<'_, v8::Object>,
@@ -956,13 +1146,15 @@ fn scrub_child_proto_iframe_props(
         let Some(k) = keys.get_index(scope, idx) else {
             continue;
         };
-        if k.is_string() && k.to_rust_string_lossy(scope) == "constructor" {
+        if k.strict_equals(sc.k_ctor.into()) {
             continue;
         }
+        let Ok(k_name) = Local::<v8::Name>::try_from(k) else {
+            continue;
+        };
         let desc_opt = {
             v8::tc_scope!(let tc, scope);
-            let d = call_method(tc, obj_ctor, "getOwnPropertyDescriptor", &[cp.into(), k])
-                .and_then(as_obj);
+            let d = cp.get_own_property_descriptor(tc, k_name).and_then(as_obj);
             if tc.has_caught() {
                 crate::webidl::core::v8_util::tc_reset_safe!(tc);
                 None
@@ -974,20 +1166,31 @@ fn scrub_child_proto_iframe_props(
             continue;
         };
         let mut retains = false;
-        for field in ["value", "get", "set"] {
-            if let Some(fv) = get_prop(scope, desc, field)
-                && val_retains_dying_iframe(
-                    scope,
-                    top_global,
-                    fv,
-                    win,
-                    child_ctx_opt,
-                    old_doc_opt,
-                    rid,
-                )
+        for kf in sc.k_fields {
+            let Some(fv) = desc.get(scope, kf.into()) else {
+                continue;
+            };
+            if !fv.is_object() {
+                continue;
+            }
+            if let Some(fv_obj) = as_obj(fv)
+                && iframe_fast_is_clean_host_fn(scope, fv_obj)
+            {
+                continue;
+            }
+            if val_retains_dying_iframe(scope, top_global, fv, win, child_ctx_opt, old_doc_opt, rid)
             {
                 retains = true;
                 break;
+            }
+            if let Some(fv_obj) = as_obj(fv)
+                && fv_obj.is_function()
+                && sc
+                    .top_ctx_opt
+                    .is_some_and(|tcx| fv_obj.get_creation_context(scope).is_some_and(|c| c == tcx))
+                && priv_get(scope, fv_obj, super::iframe_win_native::PRIV_FN_REALM_WIN).is_none()
+            {
+                iframe_fast_record_clean_host_fn(scope, fv_obj);
             }
         }
         if !retains {
@@ -995,8 +1198,7 @@ fn scrub_child_proto_iframe_props(
         }
         let host_desc_opt = host_proto_opt.and_then(|hp| {
             v8::tc_scope!(let tc, scope);
-            let d = call_method(tc, obj_ctor, "getOwnPropertyDescriptor", &[hp.into(), k])
-                .and_then(as_obj);
+            let d = hp.get_own_property_descriptor(tc, k_name).and_then(as_obj);
             if tc.has_caught() {
                 crate::webidl::core::v8_util::tc_reset_safe!(tc);
                 None
@@ -1005,13 +1207,8 @@ fn scrub_child_proto_iframe_props(
             }
         });
         v8::tc_scope!(let tc, scope);
-        if let Some(hdesc) = host_desc_opt {
-            let _ = call_method(
-                tc,
-                obj_ctor,
-                "defineProperty",
-                &[cp.into(), k, hdesc.into()],
-            );
+        if let (Some(hdesc), Some(def_fn)) = (host_desc_opt, sc.define_prop) {
+            let _ = def_fn.call(tc, sc.obj_ctor.into(), &[cp.into(), k, hdesc.into()]);
         } else {
             let _ = cp.delete(tc, k);
         }
@@ -1046,19 +1243,29 @@ fn clear_child_proto_map_in_top(
     top_global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
 ) {
-    let top_obj_proto =
-        prop_obj(scope, top_global, "Object").and_then(|c| get_prop(scope, c, "prototype"));
+    let obj_ctor = prop_obj(scope, top_global, "Object");
+    let top_obj_proto = obj_ctor.and_then(|c| get_prop(scope, c, "prototype"));
     let top_err_proto =
         prop_obj(scope, top_global, "Error").and_then(|c| get_prop(scope, c, "prototype"));
-    let obj_ctor = prop_obj(scope, top_global, "Object");
     let child_ctx_opt = super::iframe_context::existing_child_context_for_win(scope, win);
     let old_doc_opt = prop_obj(scope, win, "document");
     let nl: Local<v8::Value> = v8::null(scope).into();
-    let ck = v8_str(scope, "constructor");
-    let rid = priv_get(scope, win, PRIV_IFRAME_REALM_ID)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    if let Some(map) = priv_get(scope, win, PRIV_CHILD_PROTO_MAP).and_then(as_map)
+    let ck = istr(scope, b"constructor");
+    let scrub_ctx = obj_ctor.map(|oc| ScrubCtx {
+        obj_ctor: oc,
+        define_prop: prop_fn(scope, oc, "defineProperty"),
+        top_ctx_opt: top_global.get_creation_context(scope),
+        k_ctor: ck,
+        k_fields: [
+            istr(scope, b"value"),
+            istr(scope, b"get"),
+            istr(scope, b"set"),
+        ],
+    });
+    let rid = win_realm_id(scope, win);
+    let map_opt = iframe_fast_proto_map_for_win(scope, win)
+        .or_else(|| priv_get(scope, win, PRIV_CHILD_PROTO_MAP).and_then(as_map));
+    if let Some(map) = map_opt
         && map.size() > 0
     {
         let kv = map.as_array(scope);
@@ -1074,9 +1281,8 @@ fn clear_child_proto_map_in_top(
             if let Some(cur_p) = cp.get_prototype(scope)
                 && !cur_p.is_null_or_undefined()
             {
-                let parent_in_map = as_obj(cur_p)
-                    .and_then(|po| priv_get(scope, po, PRIV_HOST_PROTO))
-                    .and_then(|hp| map.get(scope, hp))
+                let parent_in_map = host_proto_of(scope, cur_p)
+                    .and_then(|hp| map.get(scope, hp.into()))
                     .is_some_and(|mapped| mapped.strict_equals(cur_p));
                 if !parent_in_map {
                     let is_err_root = host_proto_opt
@@ -1096,21 +1302,24 @@ fn clear_child_proto_map_in_top(
                     }
                 }
             }
-            let keep_ctor = priv_get(scope, cp, PRIV_PROTO_HAS_WIN_FREE_CTOR)
-                .is_some_and(|v| v.boolean_value(scope))
-                && {
-                    v8::tc_scope!(let tc, scope);
-                    let ok = cp
-                        .get(tc, ck.into())
-                        .and_then(as_obj)
-                        .is_some_and(|co| priv_get(tc, co, PRIV_WIN_FREE_CTOR).is_some());
-                    if tc.has_caught() {
-                        crate::webidl::core::v8_util::tc_reset_safe!(tc);
-                        false
-                    } else {
-                        ok
-                    }
-                };
+            let has_wf_marker =
+                iframe_fast_has_win_free_ctor_proto(scope, cp).unwrap_or_else(|| {
+                    priv_get(scope, cp, PRIV_PROTO_HAS_WIN_FREE_CTOR)
+                        .is_some_and(|v| v.boolean_value(scope))
+                });
+            let keep_ctor = has_wf_marker && {
+                v8::tc_scope!(let tc, scope);
+                let ok = cp
+                    .get(tc, ck.into())
+                    .and_then(as_obj)
+                    .is_some_and(|co| priv_get(tc, co, PRIV_WIN_FREE_CTOR).is_some());
+                if tc.has_caught() {
+                    crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                    false
+                } else {
+                    ok
+                }
+            };
             if !keep_ctor {
                 v8::tc_scope!(let tc, scope);
                 if cp.has_own_property(tc, ck.into()) == Some(true) {
@@ -1120,11 +1329,11 @@ fn clear_child_proto_map_in_top(
                     crate::webidl::core::v8_util::tc_reset_safe!(tc);
                 }
             }
-            if let Some(oc) = obj_ctor {
+            if let Some(ref sc) = scrub_ctx {
                 scrub_child_proto_iframe_props(
                     scope,
                     top_global,
-                    oc,
+                    sc,
                     cp,
                     host_proto_opt,
                     win,
@@ -1145,11 +1354,12 @@ fn clear_child_proto_map_in_top(
             }
         }
     }
-    let pk = priv_key(scope, "diting#childProtoMap");
+    let pk = priv_key_bytes(scope, PRIV_CHILD_PROTO_MAP);
     let _ = win.delete_private(scope, pk);
-    let ppk = priv_key(scope, "diting#childProtoPacks");
+    let ppk = priv_key_bytes(scope, PRIV_CHILD_PROTO_PACKS);
     let _ = win.delete_private(scope, ppk);
     if rid != 0 {
+        iframe_fast_mark_realm_disposed(scope, rid);
         crate::dom_wrapper::mark_creation_realm_disposed(scope, rid);
     }
 }
@@ -1167,12 +1377,14 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
         super::iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
     let nl: Local<v8::Value> = v8::null(scope).into();
     let old_root_opt = prop_obj(scope, old_doc, "_root");
-    let win_opt = prop_obj(scope, old_doc, "_win")
+    let win_opt = iframe_fast_doc_win(scope, old_doc)
+        .or_else(|| prop_obj(scope, old_doc, "_win"))
         .or_else(|| old_root_opt.and_then(|r| priv_get_obj(scope, r, PRIV_IFRAME_ROOT_WIN)));
     let doc_rid = win_opt
         .map(|w| win_realm_id(scope, w))
         .filter(|&r| r != 0)
         .unwrap_or_else(|| doc_realm_id(scope, old_doc));
+    iframe_fast_mark_doc_unloaded(scope, old_doc);
     for slot in [
         b"diting#g:focused" as &[u8],
         b"diting#g:tiFocused",
@@ -1230,7 +1442,7 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
         return;
     };
     crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_root, false);
-    let pk = priv_key(scope, "diting#iframeRootWin");
+    let pk = priv_key_bytes(scope, PRIV_IFRAME_ROOT_WIN);
     let _ = old_root.delete_private(scope, pk);
     if let Some(rnid) = crate::dom_wrapper::dom_node_nid(scope, old_root)
         && rnid >= 0

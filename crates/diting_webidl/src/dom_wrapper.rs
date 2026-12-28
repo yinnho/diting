@@ -11,9 +11,12 @@
 //! recycled arena slot can never alias a stale wrapper.
 
 mod creation_realm;
+mod html_tag_phf;
 mod table;
 mod table_gc;
 pub(crate) use creation_realm::*;
+pub(crate) use html_tag_phf::*;
+pub(crate) use table::iframe_fast::*;
 pub use table::mark_win_self_override;
 pub(crate) use table::*;
 pub(crate) use table_gc::*;
@@ -658,12 +661,9 @@ macro_rules! define_known_html_tags {
 
         /// Map an exact lowercase ASCII HTML element local name (no prefix) to its
         /// 1-based `KNOWN_HTML_TAG_ID` (`0` if unknown / uppercase / prefixed).
-        #[inline]
+        #[inline(always)]
         pub(crate) fn known_html_tag_id(lower: &str) -> u8 {
-            match lower {
-                $($lo => $id,)*
-                _ => 0,
-            }
+            html_tag_phf::lookup(lower)
         }
     };
 }
@@ -995,7 +995,7 @@ pub fn write_dom_fields(
     brand_flags: i32,
 ) {
     if (brand_flags & DOM_BRAND_DOCUMENT) != 0 {
-        table_gc::mark_non_html_doc_present(scope);
+        mark_non_html_doc_present(scope);
     }
     write_dom_fields_unchecked(scope, obj, nid, brand_flags);
 }
@@ -1498,6 +1498,26 @@ mod tests {
     use super::*;
     use diting_dom::{DomTree, NodeData, NodeId};
     use diting_runtime::vm::{SharedIsolate, Vm};
+
+    #[test]
+    fn known_html_tag_id_perfect_hash_matches_all_tags() {
+        for (idx, &(lo, up)) in KNOWN_HTML_TAGS.iter().enumerate() {
+            assert_eq!(known_html_tag_id(lo), (idx + 1) as u8, "tag={lo}");
+            assert_eq!(known_html_tag_id(up), 0, "uppercase tag={up}");
+        }
+        for unknown in [
+            "",
+            "x",
+            "divx",
+            "svg",
+            "path",
+            "custom-el",
+            "blockquote1",
+            "div ",
+        ] {
+            assert_eq!(known_html_tag_id(unknown), 0, "unknown={unknown}");
+        }
+    }
 
     #[test]
     fn dom_wrapper_table_generational_safety_and_overflow() {

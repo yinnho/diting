@@ -362,6 +362,7 @@ impl DomTree {
     pub fn note_attr_change(&self, id: NodeId, name: &str, old: Option<&str>, new: Option<&str>) {
         let mut inner = self.inner.borrow_mut();
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        super::id_index::maybe_invalidate_exact_attr_on_attr_write(&mut inner, name);
         if name.eq_ignore_ascii_case("id") {
             inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
         }
@@ -432,7 +433,8 @@ impl DomTree {
                 || is_id_attr
                 || name.eq_ignore_ascii_case("class")
                 || name.eq_ignore_ascii_case("id"));
-        let (unchanged, old, parent, added_inline_style, is_ss_elem, is_svg_desc) = {
+        let is_named_item_attr = name == "name" || is_id_attr;
+        let (unchanged, old, parent, added_inline_style, is_ss_elem, is_svg_desc, named_item_state) = {
             let Some(Some(node)) = inner.nodes.get_mut(id.index()) else {
                 return (None, false);
             };
@@ -480,7 +482,7 @@ impl DomTree {
                 } else {
                     None
                 };
-                (true, old_ret, parent, false, false, false)
+                (true, old_ret, parent, false, false, false, None)
             } else {
                 let el_local = el_name.local.as_str();
                 let ss_el =
@@ -509,7 +511,9 @@ impl DomTree {
                     });
                     name == "style"
                 };
-                (false, old, parent, added_style, ss_el, svg_desc)
+                let named_st = is_named_item_attr
+                    .then(|| super::id_index::is_named_doc_item_candidate(el_name, attrs));
+                (false, old, parent, added_style, ss_el, svg_desc, named_st)
             }
         };
         let check_conn_fast = |inner: &DomTreeInner| -> bool {
@@ -543,6 +547,14 @@ impl DomTree {
         if is_id_attr {
             super::id_index::update_id_index_inner(&mut inner, id, old.as_deref(), Some(value));
         }
+        if let Some(is_cand) = named_item_state {
+            if is_cand {
+                inner.named_doc_item_nodes.insert(id);
+            } else if !inner.named_doc_item_nodes.is_empty() {
+                inner.named_doc_item_nodes.remove(&id);
+            }
+        }
+        super::id_index::maybe_invalidate_exact_attr_on_attr_write(&mut inner, name);
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         let need_within_check =
             !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();

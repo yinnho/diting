@@ -125,7 +125,7 @@ pub(crate) fn live_children_of<'s>(
     };
     let has_js_root = is_doc && get_prop(scope, owner, "_root").is_some_and(|v| !v.is_undefined());
     if let Some(nid_i) = nid_i_opt.filter(|_| !has_js_root) {
-        if let Some(ids) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(nid_i)) {
+        if let Some(ids) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.child_nids(nid_i)) {
             out.reserve(ids.len());
             for cid in ids {
                 if cid < 0 {
@@ -294,51 +294,76 @@ pub(crate) fn live_cache_stamp_raw(
     hc_cache_stamp_for_nid(scope, global, None)
 }
 
-/// Zero-stack-allocation stackless preorder descendant element collector.
-pub(super) fn collect_descendant_nids_stackless(
-    scope: &v8::PinScope<'_, '_>,
+/// Zero-stack-allocation stackless preorder descendant element collector
+/// operating directly on an already-borrowed `DomReadView`.
+pub(super) fn collect_descendant_nids_in_view(
+    rv: &diting_dom::tree::DomReadView<'_>,
     root_nid: i32,
     mut pred: impl FnMut(&diting_dom::tree::Node, &diting_dom::diting_html5ever::QualName) -> bool,
 ) -> Option<Vec<i32>> {
     if root_nid < 0 {
         return None;
     }
+    let root = diting_dom::NodeId::new(root_nid as u32);
+    let root_node = rv.get(root)?;
+    let Some(mut cur) = root_node.first_child.filter(|&c| c != root) else {
+        return Some(Vec::new());
+    };
+    let mut out = Vec::with_capacity(64);
+    while let Some(node) = rv.get(cur) {
+        if let diting_dom::NodeData::Element { name, .. } = &node.data
+            && pred(node, name)
+        {
+            out.push(cur.raw() as i32);
+        }
+        if let Some(child) = node.first_child
+            && child != cur
+        {
+            cur = child;
+            continue;
+        }
+        if let Some(next) = node.next_sibling
+            && next != cur
+        {
+            cur = next;
+            continue;
+        }
+        let mut p = node.parent.filter(|&pid| pid != cur);
+        loop {
+            let Some(pid) = p else {
+                return Some(out);
+            };
+            if pid == root {
+                return Some(out);
+            }
+            let Some(pn) = rv.get(pid) else {
+                return Some(out);
+            };
+            if let Some(next) = pn.next_sibling
+                && next != pid
+            {
+                cur = next;
+                break;
+            }
+            p = pn.parent.filter(|&gp| gp != pid);
+        }
+    }
+    Some(out)
+}
+
+/// Zero-stack-allocation stackless preorder descendant element collector.
+#[inline]
+pub(super) fn collect_descendant_nids_stackless(
+    scope: &v8::PinScope<'_, '_>,
+    root_nid: i32,
+    pred: impl FnMut(&diting_dom::tree::Node, &diting_dom::diting_html5ever::QualName) -> bool,
+) -> Option<Vec<i32>> {
+    if root_nid < 0 {
+        return None;
+    }
     crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
         let rv = h.0.read_view();
-        let root = diting_dom::NodeId::new(root_nid as u32);
-        let root_node = rv.get(root)?;
-        let Some(mut cur) = root_node.first_child else {
-            return Some(Vec::new());
-        };
-        let mut out = Vec::with_capacity(32);
-        while let Some(node) = rv.get(cur) {
-            if let diting_dom::NodeData::Element { name, .. } = &node.data
-                && pred(node, name)
-            {
-                out.push(cur.raw() as i32);
-            }
-            if let Some(child) = node.first_child
-                && child != cur
-            {
-                cur = child;
-                continue;
-            }
-            loop {
-                if cur == root {
-                    return Some(out);
-                }
-                let n = rv.get(cur);
-                if let Some(next) = n.and_then(|x| x.next_sibling) {
-                    cur = next;
-                    break;
-                }
-                match n.and_then(|x| x.parent) {
-                    Some(p) if p != cur => cur = p,
-                    _ => return Some(out),
-                }
-            }
-        }
-        Some(out)
+        collect_descendant_nids_in_view(&rv, root_nid, pred)
     })
     .flatten()
 }
@@ -584,7 +609,7 @@ fn native_child_nodes_len_fast(
     {
         return None;
     }
-    crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_count(nid).max(0) as u32)
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.child_count(nid).max(0) as u32)
 }
 
 fn nl_native_alloc_cb(
@@ -757,11 +782,22 @@ fn nl_idx_enumerator(
             return;
         };
         let len = native_nl_len(scope, holder, owner, kind);
-        let out = v8::Array::new(scope, len as i32);
-        for i in 0..len {
-            let idx_v = v8::Integer::new_from_unsigned(scope, i);
-            out.set_index(scope, i, idx_v.into());
-        }
+        let out = if len == 0 {
+            v8::Array::new(scope, 0)
+        } else if len <= 16 {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let mut stack = [undef; 16];
+            for (i, slot) in stack.iter_mut().take(len as usize).enumerate() {
+                *slot = v8::Integer::new_from_unsigned(scope, i as u32).into();
+            }
+            v8::Array::new_with_elements(scope, &stack[..len as usize])
+        } else {
+            let mut vals: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
+            for i in 0..len {
+                vals.push(v8::Integer::new_from_unsigned(scope, i).into());
+            }
+            v8::Array::new_with_elements(scope, &vals)
+        };
         rv.set(out);
     });
 }
@@ -915,7 +951,7 @@ pub(crate) fn live_nodelist_len(
 ) -> Option<u32> {
     if let Some(nid) = native_child_nodes_owner_nid_fast(this)
         && let Some(len) =
-            crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_count(nid).max(0) as u32)
+            crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.child_count(nid).max(0) as u32)
     {
         return Some(len);
     }

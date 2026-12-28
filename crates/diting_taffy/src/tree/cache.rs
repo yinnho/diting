@@ -258,6 +258,8 @@ pub struct Cache {
     final_layout_entry: Option<CacheEntry<LayoutOutput>>,
     /// The cache entries for the node's preliminary size measurements
     measure_entries: [Option<CacheEntry<MeasureOutput>>; CACHE_SIZE],
+    /// Bitmask of occupied slots in `measure_entries` (bit `i` is set iff `measure_entries[i].is_some()`)
+    occupied_entries: u16,
     /// Tracks which measure entries have been used since the eviction cursor last passed them
     recently_used_entries: u16,
     /// The next measure entry to consider replacing
@@ -284,6 +286,7 @@ impl Cache {
         Self {
             final_layout_entry: None,
             measure_entries: [NONE_MEASURE_ENTRY; CACHE_SIZE],
+            occupied_entries: 0,
             recently_used_entries: 0,
             next_measure_entry: 0,
             is_empty: true,
@@ -303,29 +306,43 @@ impl Cache {
     /// Try to retrieve a cached result from the cache
     #[inline]
     pub fn get(&mut self, input: &LayoutInput) -> Option<LayoutOutput> {
-        if self.mode != CacheMode::from(input) {
+        if self.is_empty || self.mode != CacheMode::from(input) {
             return None;
         }
-        let key = CacheKey::from(input);
         match input.run_mode {
             RunMode::PerformLayout => {
-                self.final_layout_entry.as_ref().filter(|entry| entry.key == key).map(|e| e.content.clone())
+                let entry = self.final_layout_entry.as_ref()?;
+                let key = CacheKey::from(input);
+                if entry.key == key {
+                    Some(entry.content.clone())
+                } else {
+                    None
+                }
             }
             RunMode::ComputeSize => {
-                for (index, entry) in self.measure_entries.iter().enumerate() {
-                    let Some(entry) = entry else { continue };
-                    let parent_ok = if entry.content.has_margin_meta() && input.axis != RequestedAxis::Horizontal {
-                        entry.key.parent_size() == key.parent_size()
-                    } else {
-                        entry.key.x_axis_parent_size() == key.x_axis_parent_size()
-                    };
+                let mut mask = self.occupied_entries;
+                if mask == 0 {
+                    return None;
+                }
+                let key = CacheKey::from(input);
+                while mask != 0 {
+                    let index = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let Some(entry) = self.measure_entries[index].as_ref() else { continue };
                     if entry.key.kd_available_space == key.kd_available_space
                         && entry.key.known_dimensions_are_definite == key.known_dimensions_are_definite
-                        && parent_ok
                         && entry.key.size_is_valid_for(&key)
                     {
-                        self.recently_used_entries |= 1 << index;
-                        return Some(entry.content.into_layout_output());
+                        let parent_ok =
+                            if entry.content.has_margin_meta() && input.axis != RequestedAxis::Horizontal {
+                                entry.key.parent_size() == key.parent_size()
+                            } else {
+                                entry.key.x_axis_parent_size() == key.x_axis_parent_size()
+                            };
+                        if parent_ok {
+                            self.recently_used_entries |= 1 << index;
+                            return Some(entry.content.into_layout_output());
+                        }
                     }
                 }
 
@@ -358,12 +375,15 @@ impl Cache {
             RunMode::ComputeSize => {
                 let measured = MeasureOutput::from_layout_output(&layout_output);
                 self.is_empty = false;
-                if let Some(index) =
-                    self.measure_entries.iter().position(|entry| entry.as_ref().is_some_and(|entry| entry.key == key))
-                {
-                    self.measure_entries[index].as_mut().unwrap().content = measured;
-                    self.recently_used_entries |= 1 << index;
-                    return;
+                let mut mask = self.occupied_entries;
+                while mask != 0 {
+                    let index = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if self.measure_entries[index].as_ref().is_some_and(|entry| entry.key == key) {
+                        self.measure_entries[index].as_mut().unwrap().content = measured;
+                        self.recently_used_entries |= 1 << index;
+                        return;
+                    }
                 }
                 while self.recently_used_entries & (1 << self.next_measure_entry) != 0 {
                     self.recently_used_entries &= !(1 << self.next_measure_entry);
@@ -374,6 +394,7 @@ impl Cache {
                 }
                 let entry_index = self.next_measure_entry as usize;
                 self.measure_entries[entry_index] = Some(CacheEntry { key, content: measured });
+                self.occupied_entries |= 1 << entry_index;
                 self.recently_used_entries |= 1 << entry_index;
                 self.next_measure_entry += 1;
                 if self.next_measure_entry == CACHE_SIZE as u8 {
@@ -394,6 +415,7 @@ impl Cache {
         /// Workaround for `Option<CacheEntry<_>>` not being `Copy` (required for array repeat expressions)
         const NONE_MEASURE_ENTRY: Option<CacheEntry<MeasureOutput>> = None;
         self.measure_entries = [NONE_MEASURE_ENTRY; CACHE_SIZE];
+        self.occupied_entries = 0;
         self.recently_used_entries = 0;
         self.next_measure_entry = 0;
         ClearState::Cleared
@@ -401,7 +423,7 @@ impl Cache {
 
     /// Returns true if all cache entries are None, else false
     pub fn is_empty(&self) -> bool {
-        self.final_layout_entry.is_none() && !self.measure_entries.iter().any(|entry| entry.is_some())
+        self.final_layout_entry.is_none() && self.occupied_entries == 0
     }
 }
 

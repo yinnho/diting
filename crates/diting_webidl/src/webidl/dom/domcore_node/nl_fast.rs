@@ -98,20 +98,9 @@ use crate::webidl::core::v8_util::webidl_cb;
 webidl_cb!(pub(crate) fn cb_nl_node_type_get(scope, args, mut rv) {
     let this = args.this();
     if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-            rv.set_int32(1);
-            return;
-        }
-        if (b & crate::dom_wrapper::DOM_BRAND_CDATA) != 0 {
-            rv.set_int32(4);
-            return;
-        }
-        if (b & crate::dom_wrapper::DOM_BRAND_TEXT) != 0 {
-            rv.set_int32(3);
-            return;
-        }
-        if (b & crate::dom_wrapper::DOM_BRAND_COMMENT) != 0 {
-            rv.set_int32(8);
+        let nt = crate::dom_wrapper::dom_brand_to_node_type(b);
+        if nt != 0 {
+            rv.set_int32(nt);
             return;
         }
     }
@@ -127,7 +116,10 @@ fn cb_nl_rel_fast(
 ) {
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+            || ((b & crate::dom_wrapper::DOM_BRAND_FRAGMENT) != 0
+                && (b & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) == 0)
+        {
             node_rel_get_impl_nid(scope, nid, mode, rv);
             return;
         }
@@ -154,15 +146,22 @@ webidl_cb!(pub(crate) fn cb_nl_last_child_get(scope, args, mut rv) {
 
 webidl_cb!(pub(crate) fn cb_nl_next_sibling_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-        && (b
+    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+        if (b
             & (crate::dom_wrapper::DOM_BRAND_ELEMENT
                 | crate::dom_wrapper::DOM_BRAND_TEXT
                 | crate::dom_wrapper::DOM_BRAND_COMMENT))
             != 0
-    {
-        node_rel_get_impl_nid(scope, nid, 2, &mut rv);
-        return;
+        {
+            node_rel_get_impl_nid(scope, nid, 2, &mut rv);
+            return;
+        }
+        if (b & crate::dom_wrapper::DOM_BRAND_FRAGMENT) != 0
+            && (b & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) == 0
+        {
+            rv.set_null();
+            return;
+        }
     }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
@@ -173,6 +172,12 @@ webidl_cb!(pub(crate) fn cb_nl_prev_sibling_get(scope, args, mut rv) {
         if (b & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT)) != 0
         {
             node_rel_get_impl_nid(scope, nid, 3, &mut rv);
+            return;
+        }
+        if (b & crate::dom_wrapper::DOM_BRAND_FRAGMENT) != 0
+            && (b & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) == 0
+        {
+            rv.set_null();
             return;
         }
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
@@ -205,15 +210,22 @@ webidl_cb!(pub(crate) fn cb_nl_prev_sibling_get(scope, args, mut rv) {
 
 webidl_cb!(pub(crate) fn cb_nl_parent_node_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-        && (b
+    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+        if (b
             & (crate::dom_wrapper::DOM_BRAND_ELEMENT
                 | crate::dom_wrapper::DOM_BRAND_TEXT
                 | crate::dom_wrapper::DOM_BRAND_COMMENT))
             != 0
-    {
-        node_parent_node_get_elem_fast(scope, this, nid, &mut rv);
-        return;
+        {
+            node_parent_node_get_elem_fast(scope, this, nid, &mut rv);
+            return;
+        }
+        if (b & crate::dom_wrapper::DOM_BRAND_FRAGMENT) != 0
+            && (b & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) == 0
+        {
+            rv.set_null();
+            return;
+        }
     }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
@@ -221,7 +233,9 @@ webidl_cb!(pub(crate) fn cb_nl_parent_node_get(scope, args, mut rv) {
 webidl_cb!(pub(crate) fn cb_nl_child_nodes_get(scope, args, mut rv) {
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-        && (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+        && ((b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+            || ((b & crate::dom_wrapper::DOM_BRAND_FRAGMENT) != 0
+                && (b & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) == 0))
         && let Some(nl) =
             crate::webidl::dom::live_collections::get_or_create_child_nodes_packed3(scope, this, nid)
     {

@@ -41,6 +41,9 @@ fn alloc_node_inner(dest: &mut DomTreeInner, data: NodeData, saw_id: &mut bool) 
         if name.local.as_str() == "base" {
             dest.base_ever = true;
         }
+        if super::id_index::is_named_doc_item_candidate(name, attrs) {
+            dest.named_doc_item_nodes.insert(id);
+        }
         if let Some(id_attr) = attrs
             .iter()
             .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == "id")
@@ -627,6 +630,10 @@ impl DomTree {
         if let Some(pid) = effective_root_parent
             && !attached_roots.is_empty()
         {
+            super::id_index::maybe_invalidate_exact_attr_on_insert_slice(
+                &mut dest,
+                &attached_roots,
+            );
             if dest.has_any_match_cache() {
                 dest.stamp_match_dirty(|d| {
                     d.parent_zone(pid);
@@ -647,10 +654,15 @@ impl DomTree {
                 if !anc.crossed_shadow && dest.id_index_complete && saw_id {
                     dest.id_index_complete = false;
                 }
+                if anc.crossed_shadow && saw_id {
+                    dest.within_id_struct_gen = dest.within_id_struct_gen.wrapping_add(1);
+                }
             } else {
                 dest.within_epoch_gen = dest.within_epoch_gen.wrapping_add(1);
                 dest.within_structure_epoch_gen = dest.within_structure_epoch_gen.wrapping_add(1);
-                dest.within_id_struct_gen = dest.within_id_struct_gen.wrapping_add(1);
+                if saw_id {
+                    dest.within_id_struct_gen = dest.within_id_struct_gen.wrapping_add(1);
+                }
                 if anc.inside_style || stylesheet_elem_count > 0 || attached_shadow_roots {
                     dest.within_stylesheet_epoch_gen =
                         dest.within_stylesheet_epoch_gen.wrapping_add(1);

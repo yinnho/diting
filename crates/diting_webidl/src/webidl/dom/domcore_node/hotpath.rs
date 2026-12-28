@@ -356,12 +356,94 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
     if fstate == Some(FOREIGN_DOC_NONE) {
         return None;
     }
-    let start_nid = nid_val(scope, start);
-    if fstate == Some(FOREIGN_DOC_DETACHED)
-        && start_nid.is_number()
-        && host_or_op_is_connected(scope, start_nid) == Some(true)
-    {
-        return None;
+    let start_i_opt = crate::dom_wrapper::dom_node_nid_and_brand_fast(start)
+        .map(|(n, _)| n)
+        .or_else(|| nid_i32(scope, start));
+    if let Some(start_i) = start_i_opt {
+        match crate::dom_wrapper::iframe_fast_resolve_owner_doc(scope, start_i, fstate) {
+            crate::dom_wrapper::FastOwnerDocResult::MainDoc => return None,
+            crate::dom_wrapper::FastOwnerDocResult::ForeignDoc(doc) => return Some(doc),
+            crate::dom_wrapper::FastOwnerDocResult::Slow {
+                top_nid,
+                saw_doc,
+                start_is_doc_root,
+                iframe_root_needs_doc,
+            } => {
+                let k_od: Local<v8::Name> = istr(scope, b"_ownerDoc").into();
+                if iframe_root_needs_doc
+                    && let Some(root_obj) = crate::dom_wrapper::wrapper_get_fast(scope, top_nid)
+                    && let Some(doc) = own_owner_doc(scope, root_obj, k_od).or_else(|| {
+                        crate::webidl::core::v8_util::owner_doc_get(scope, root_obj.into())
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    })
+                {
+                    crate::dom_wrapper::iframe_fast_set_doc_root_nid(scope, doc, top_nid);
+                    return Some(doc);
+                }
+                if let Some(d) = own_owner_doc(scope, start, k_od) {
+                    return Some(d);
+                }
+                if let Some(d) = crate::webidl::core::v8_util::owner_doc_get(scope, start.into())
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    return Some(d);
+                }
+                if !start_is_doc_root {
+                    if top_nid != start_i
+                        && let Some(mut pn) =
+                            crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(start_i))
+                    {
+                        for _ in 0..255 {
+                            if pn < 0 {
+                                break;
+                            }
+                            if let Some(node_obj) = crate::dom_wrapper::wrapper_get_fast(scope, pn)
+                            {
+                                if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
+                                    return Some(d);
+                                }
+                                if let Some(d) = crate::webidl::core::v8_util::owner_doc_get(
+                                    scope,
+                                    node_obj.into(),
+                                )
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                {
+                                    return Some(d);
+                                }
+                            }
+                            if pn == top_nid {
+                                break;
+                            }
+                            let Some(next_pn) =
+                                crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(pn))
+                            else {
+                                break;
+                            };
+                            pn = next_pn;
+                        }
+                    }
+                    if !saw_doc {
+                        let rid = crate::dom_wrapper::node_creation_realm(scope, top_nid);
+                        if rid != 0 {
+                            if let Some(doc) =
+                                crate::dom_wrapper::iframe_fast_doc_for_rid(scope, rid)
+                            {
+                                return Some(doc);
+                            }
+                            if let Some((_, Some(win))) =
+                                crate::dom_wrapper::lookup_creation_realm(scope, rid)
+                                && let Some(doc) = get_prop(scope, win, "document")
+                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                return Some(doc);
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
+            crate::dom_wrapper::FastOwnerDocResult::Unavailable => {}
+        }
     }
 
     let k_od: Local<v8::Name> = istr(scope, b"_ownerDoc").into();
@@ -372,57 +454,6 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         return Some(d);
-    }
-
-    if start_nid.is_number() && !has_own_prop_bytes(scope, start, b"_isIframeDocRoot") {
-        if let Some(start_i) = start_nid.int32_value(scope)
-            && let Some(mut pn) =
-                crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(start_i))
-        {
-            let mut saw_doc = false;
-            let mut top_nid = start_i;
-            if pn >= 0 {
-                for _ in 0..255 {
-                    if pn < 0 {
-                        break;
-                    }
-                    top_nid = pn;
-                    if let Some(node_obj) = crate::dom_wrapper::wrapper_get_fast(scope, pn) {
-                        if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
-                            return Some(d);
-                        }
-                        if let Some(d) =
-                            crate::webidl::core::v8_util::owner_doc_get(scope, node_obj.into())
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            return Some(d);
-                        }
-                    }
-                    let Some((nt, next_pn)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                        (h.node_type(pn), h.parent_node(pn))
-                    }) else {
-                        break;
-                    };
-                    if nt == 9 {
-                        saw_doc = true;
-                        break;
-                    }
-                    pn = next_pn;
-                }
-            }
-            if !saw_doc {
-                let rid = crate::dom_wrapper::node_creation_realm(scope, top_nid);
-                if rid != 0
-                    && let Some((_, Some(win))) =
-                        crate::dom_wrapper::lookup_creation_realm(scope, rid)
-                    && let Some(doc) = get_prop(scope, win, "document")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    return Some(doc);
-                }
-            }
-        }
-        return None;
     }
 
     let mut cur = get_prop(scope, start, "parentNode")
@@ -624,43 +655,18 @@ pub(super) fn node_is_connected_get_impl(
     this: Local<'_, v8::Object>,
     rv: &mut ReturnValue<v8::Value>,
 ) {
-    let nid = nid_val(scope, this);
-    if !nid.is_number() {
+    let nid_opt = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        .map(|(n, _)| n)
+        .or_else(|| nid_i32(scope, this));
+    let Some(nid_i) = nid_opt else {
         rv.set_bool(false);
         return;
-    }
-    if let Some(nid_i) = nid.int32_value(scope)
-        && let Some((connected, top_is_frag)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-            if h.is_connected(nid_i) {
-                return (true, false);
-            }
-            // WHATWG DOM §4.4: a detached `Document` (e.g. `new Document()`) and
-            // its descendants are connected even when not in the main tree.
-            let mut cur = nid_i;
-            let mut top_type = h.node_type(cur);
-            for _ in 0..256 {
-                if top_type == 9 {
-                    return (true, false);
-                }
-                let next = h.parent_node(cur);
-                if next < 0 {
-                    break;
-                }
-                cur = next;
-                top_type = h.node_type(cur);
-            }
-            (false, top_type == 11)
-        })
-    {
-        let ok = connected
-            || ((top_is_frag || foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE))
-                && is_foreign_doc_connected_v2(scope, global, this));
-        rv.set_bool(ok);
+    };
+    if let Some(conn) = crate::dom_wrapper::iframe_fast_node_is_connected(scope, nid_i) {
+        rv.set_bool(conn);
         return;
     }
-    let ok = foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
-        && is_foreign_doc_connected_v2(scope, global, this);
-    rv.set_bool(ok);
+    rv.set_bool(is_foreign_doc_connected_v2(scope, global, this));
 }
 
 #[inline]

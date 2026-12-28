@@ -353,7 +353,7 @@ fn try_fast_text_node_value_set(
     let Some(new_str) = ascii_opt else {
         return false;
     };
-    let parent_is_script = crate::dom_wrapper::with_fast_dom_tree(isolate, |h| {
+    let parent_is_script = crate::dom_wrapper::with_fast_dom_tree_iso(isolate, |h| {
         let p = h.parent_node(nid);
         p >= 0
             && h.0

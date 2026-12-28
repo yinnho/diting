@@ -1292,8 +1292,6 @@ pub(crate) fn measure_text_leaf(
     if tokens.is_empty() {
         return diting_taffy::tree::LayoutOutput::HIDDEN;
     }
-    let widest_token = tokens.iter().map(|t| t.width).fold(0.0, f32::max);
-
     let wrap_at = if ws.no_soft_wrap() {
         None
     } else {
@@ -1311,7 +1309,7 @@ pub(crate) fn measure_text_leaf(
     // no-soft-wrap modes remove every soft wrap opportunity (CSS Text §5):
     // min-content rises to the full single line, same as max-content.
     let max_line = if min_content && !ws.no_soft_wrap() {
-        widest_token
+        tokens.iter().map(|t| t.width).fold(0.0, f32::max)
     } else {
         wrapped_max_line
     };

@@ -383,6 +383,11 @@ pub(crate) struct DomTreeInner {
     pub(crate) within_id_struct_gen: u64,
     /// Lazy O(1) id index for one active detached/iframe subtree root.
     pub(crate) within_id_cache: Option<Box<WithinIdCache>>,
+    /// Lazy O(1) exact null-namespace attribute index for `[attr="val"]` queries.
+    pub(crate) exact_attr_cache: Option<Box<id_index::ExactAttrCache>>,
+    /// Exact set of live HTML `<embed|form|iframe|img|object>` nodes that carry
+    /// a Document named-item candidate attribute (`name`, or `id` on `<object>`).
+    pub(crate) named_doc_item_nodes: FxHashSet<NodeId>,
     /// Cached `(structure_epoch_gen, is_xml)` for `is_xml_document()`.
     pub(crate) xml_doc_cache: std::cell::Cell<Option<(u64, bool)>>,
     /// Cached `(structure_epoch_gen, has_connected_shadow_roots)` for O(1) queries.
@@ -659,6 +664,8 @@ impl DomTree {
                 id_index_complete: true,
                 within_id_struct_gen: 0,
                 within_id_cache: None,
+                exact_attr_cache: None,
+                named_doc_item_nodes: FxHashSet::default(),
                 xml_doc_cache: std::cell::Cell::new(None),
                 connected_shadow_cache: std::cell::Cell::new(None),
                 subtree_shadow_cache: std::cell::Cell::new([None, None]),
@@ -1237,24 +1244,31 @@ impl DomTree {
         };
         let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
 
-        if let NodeData::Element { ref name, .. } = data
-            && name.local.as_str() == "base"
+        if let NodeData::Element {
+            ref name,
+            ref attrs,
+            ..
+        } = data
         {
-            inner.base_ever = true;
-        }
-        if let NodeData::Element { ref attrs, .. } = data
-            && let Some(id_attr) = attrs
+            if name.local.as_str() == "base" {
+                inner.base_ever = true;
+            }
+            if id_index::is_named_doc_item_candidate(name, attrs) {
+                inner.named_doc_item_nodes.insert(id);
+            }
+            if let Some(id_attr) = attrs
                 .iter()
                 .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == "id")
-            && !id_attr.value.is_empty()
-        {
-            if let Some(&existing) = inner.id_index.get(&id_attr.value) {
-                if existing != id {
-                    inner.id_index.remove(&id_attr.value);
-                    inner.dup_ids.insert(id_attr.value.clone());
+                && !id_attr.value.is_empty()
+            {
+                if let Some(&existing) = inner.id_index.get(&id_attr.value) {
+                    if existing != id {
+                        inner.id_index.remove(&id_attr.value);
+                        inner.dup_ids.insert(id_attr.value.clone());
+                    }
+                } else if !inner.dup_ids.contains(&id_attr.value) {
+                    inner.id_index.insert(id_attr.value.clone(), id);
                 }
-            } else if !inner.dup_ids.contains(&id_attr.value) {
-                inner.id_index.insert(id_attr.value.clone(), id);
             }
         }
 
@@ -1351,6 +1365,7 @@ impl DomTree {
                 check_input_digest(node),
             )
         };
+        let exact_before = id_index::exact_attr_hash_before(&inner, id);
         let out = inner.nodes.get_mut(id.index())?.as_mut().map(f)?;
         let (now_style_attr, now_ss_elem, now_text, now_id_hash, now_check_digest) = {
             let node = inner.nodes.get(id.index())?.as_ref()?;
@@ -1371,6 +1386,9 @@ impl DomTree {
             (was_check_digest, now_check_digest),
             (Some((_, _, wh)), Some((_, _, nh))) if wh == nh
         );
+        if !pure_check_toggle {
+            id_index::on_node_mut_done(&mut inner, id, exact_before);
+        }
         if !pure_check_toggle && let Some(rev) = inner.attr_revs.get_mut(id.index()) {
             *rev = rev.wrapping_add(1);
         }

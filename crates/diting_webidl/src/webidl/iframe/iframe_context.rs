@@ -24,10 +24,15 @@ use std::rc::Rc;
 
 use v8::{self, Local, PropertyAttribute};
 
+use crate::dom_wrapper::{
+    ChildGlobalLookup, UnwrapWinLookup, iframe_fast_ctx_id_of_win, iframe_fast_dispose_child_ctx,
+    iframe_fast_is_global_xo_or_sb, iframe_fast_is_win_xo_or_sb, iframe_fast_register_child_global,
+    iframe_fast_top_global_for_child, iframe_fast_unwrap_win, iframe_fast_win_for_child,
+};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_fn, as_obj, priv_get, priv_get_obj, priv_set, prop_bool, prop_fn, prop_i32, prop_obj,
-    prop_u32, webidl_cb,
+    as_fn, as_obj, priv_get, priv_get_obj, priv_key_bytes, priv_set, prop_bool, prop_fn, prop_i32,
+    prop_obj, prop_u32, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 
@@ -82,6 +87,9 @@ pub(crate) fn is_win_xo_or_sb(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(v) = iframe_fast_is_win_xo_or_sb(scope, win) {
+        return v;
+    }
     let win = unwrap_iframe_win(scope, Local::new(scope, win));
     priv_get(scope, win, PRIV_IFRAME_IS_XO_OR_SB).is_some_and(|v| v.boolean_value(scope))
 }
@@ -92,6 +100,9 @@ pub(crate) fn is_global_xo_or_sb(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(v) = iframe_fast_is_global_xo_or_sb(scope, global) {
+        return v;
+    }
     priv_get(scope, global, PRIV_IFRAME_IS_XO_OR_SB).is_some_and(|v| v.boolean_value(scope))
 }
 
@@ -117,7 +128,7 @@ pub(crate) struct IframeContextRegistry {
     /// V8 script IDs compiled inside each live child iframe context so disposal
     /// can prune `ScriptCtxRegistry` entries for that iframe immediately.
     script_ids: HashMap<u32, Vec<i32>>,
-    pub(super) iso_contexts: HashMap<i64, v8::Global<v8::Context>>,
+    pub(crate) iso_contexts: HashMap<i64, v8::Global<v8::Context>>,
     /// Maps CDP isolated `world_id` -> owning child iframe `ctx_id` so detaching
     /// or navigating a child iframe evicts its isolated-world contexts too.
     pub(super) iso_owners: HashMap<i64, u32>,
@@ -198,6 +209,7 @@ impl IframeContextRegistry {
         const CTX_CD: std::time::Duration = std::time::Duration::from_millis(150);
         const HIGH_CD: std::time::Duration = std::time::Duration::from_millis(750);
         self.modules.remove(&id);
+        iframe_fast_dispose_child_ctx(scope, id);
         if let Some(sids) = self.script_ids.remove(&id)
             && !sids.is_empty()
         {
@@ -311,16 +323,13 @@ pub(super) fn ctx_id_for_context(
     None
 }
 
-fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &[u8]) -> Local<'s, v8::Private> {
-    let k = v8::String::new_from_utf8(scope, name, v8::NewStringType::Internalized)
-        .unwrap_or_else(|| v8::String::empty(scope));
-    v8::Private::for_api(scope, Some(k))
-}
-
 pub(super) fn ctx_id_of_win(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> Option<u32> {
+    if let Some(Some(id)) = iframe_fast_ctx_id_of_win(scope, win) {
+        return Some(id);
+    }
     priv_get(scope, win, PRIV_IFRAME_CTX_ID)
         .and_then(|v| v.uint32_value(scope))
         .filter(|&id| id > 0)
@@ -437,7 +446,11 @@ pub(crate) fn win_for_child_global<'s>(
     if !crate::dom_wrapper::has_child_iframes(scope) {
         return None;
     }
-    priv_get_obj(scope, obj, PRIV_IFRAME_CHILD_WIN)
+    match iframe_fast_win_for_child(scope, obj) {
+        ChildGlobalLookup::Hit(w) => Some(w),
+        ChildGlobalLookup::MissKnownNotChild => None,
+        ChildGlobalLookup::Fallback => priv_get_obj(scope, obj, PRIV_IFRAME_CHILD_WIN),
+    }
 }
 
 /// True when `obj` is the global proxy of a CDP isolated world `v8::Context`.
@@ -455,7 +468,11 @@ pub(crate) fn top_global_for_child_global<'s>(
     if !crate::dom_wrapper::has_child_iframes(scope) {
         return None;
     }
-    priv_get_obj(scope, obj, PRIV_IFRAME_CHILD_TOP_GLOBAL)
+    match iframe_fast_top_global_for_child(scope, obj) {
+        ChildGlobalLookup::Hit(g) => Some(g),
+        ChildGlobalLookup::MissKnownNotChild => None,
+        ChildGlobalLookup::Fallback => priv_get_obj(scope, obj, PRIV_IFRAME_CHILD_TOP_GLOBAL),
+    }
 }
 
 /// If `obj` is an iframe child `v8::Context` global or `_iframeWinProxy`,
@@ -464,6 +481,11 @@ pub(crate) fn unwrap_iframe_win<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
+    match iframe_fast_unwrap_win(scope, obj) {
+        UnwrapWinLookup::Unwrapped(w) => return w,
+        UnwrapWinLookup::AlreadyBackingWin => return obj,
+        UnwrapWinLookup::Fallback => {}
+    }
     if let Some(w) = win_for_child_global(scope, obj) {
         return w;
     }
@@ -666,6 +688,14 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             child_proxy,
             PRIV_IFRAME_CHILD_TOP_GLOBAL,
             top_global.into(),
+        );
+        iframe_fast_register_child_global(
+            cscope,
+            ctx_id,
+            top_global,
+            child_proxy,
+            win,
+            is_xo_or_sb,
         );
 
         // Define `window` as [LegacyUnforgeable] (non-writable, non-configurable)
@@ -1087,6 +1117,7 @@ pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
     if critical {
         scope.low_memory_notification();
         let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+        crate::dom_wrapper::iframe_fast_prune_dead(scope);
         let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.release_allocator_memory());
         let after = dom_tree_len(scope);
         if let Some(reg) = iframe_ctx_reg(scope) {
@@ -1097,6 +1128,7 @@ pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
     let before = dom_tree_len(scope);
     scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
     let drained = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+    crate::dom_wrapper::iframe_fast_prune_dead(scope);
     let after = dom_tree_len(scope);
     let shadow_still = shadow_cleanup && dom_has_detached_shadow_or_tmpl(scope);
     let need_crit = shadow_still
@@ -1177,13 +1209,13 @@ fn dispose_for_win_depth(
     priv_set(scope, win, PRIV_IFRAME_DISPOSED, tv.into());
     super::iframe_proto::clear_child_proto_map(scope, win);
     for slot in [b"diting#g:inputNatives" as &[u8], b"diting#xoFnCache"] {
-        let pk = priv_key(scope, slot);
+        let pk = priv_key_bytes(scope, slot);
         let _ = win.delete_private(scope, pk);
     }
     let Some(id) = ctx_id_of_win(scope, win) else {
         return should_pressure;
     };
-    let pk = priv_key(scope, PRIV_IFRAME_CTX_ID);
+    let pk = priv_key_bytes(scope, PRIV_IFRAME_CTX_ID);
     let _ = win.delete_private(scope, pk);
     if let Some(reg) = iframe_ctx_reg(scope) {
         should_pressure |= reg.borrow_mut().dispose_id(scope, id);
@@ -1305,6 +1337,18 @@ pub(crate) fn live_context_count(scope: &v8::PinScope<'_, '_>) -> usize {
         .unwrap_or(0)
 }
 
+macro_rules! take_tc_err {
+    ($tc:expr, $undef:expr) => {{
+        if $tc.has_terminated() || $tc.is_execution_terminating() {
+            None
+        } else {
+            let ex = $tc.exception().unwrap_or($undef);
+            $tc.reset();
+            Some(v8::Global::new($tc, ex))
+        }
+    }};
+}
+
 pub(super) fn run_script_in_target_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     target_ctx: Local<'_, v8::Context>,
@@ -1319,21 +1363,11 @@ pub(super) fn run_script_in_target_context<'s>(
             let src_s = v8_str(tc, code);
             let compiled = v8::Script::compile(tc, src_s, None);
             if tc.has_caught() {
-                if tc.has_terminated() || tc.is_execution_terminating() {
-                    return Err(None);
-                }
-                let ex = tc.exception().unwrap_or(undef);
-                tc.reset();
-                Err(Some(v8::Global::new(tc, ex)))
+                Err(take_tc_err!(tc, undef))
             } else if let Some(script) = compiled {
                 let res = script.run(tc);
                 if tc.has_caught() {
-                    if tc.has_terminated() || tc.is_execution_terminating() {
-                        return Err(None);
-                    }
-                    let ex = tc.exception().unwrap_or(undef);
-                    tc.reset();
-                    Err(Some(v8::Global::new(tc, ex)))
+                    Err(take_tc_err!(tc, undef))
                 } else {
                     Ok(res.map(|v| v8::Global::new(tc, v)))
                 }
@@ -1382,21 +1416,11 @@ pub(super) fn call_decl_in_target_context<'s>(
             let src_s = v8_str(tc, &wrapped);
             let compiled = v8::Script::compile(tc, src_s, None);
             if tc.has_caught() {
-                if tc.has_terminated() || tc.is_execution_terminating() {
-                    return Err(None);
-                }
-                let ex = tc.exception().unwrap_or(undef);
-                tc.reset();
-                Err(Some(v8::Global::new(tc, ex)))
+                Err(take_tc_err!(tc, undef))
             } else if let Some(script) = compiled {
                 let fn_val = script.run(tc);
                 if tc.has_caught() {
-                    if tc.has_terminated() || tc.is_execution_terminating() {
-                        return Err(None);
-                    }
-                    let ex = tc.exception().unwrap_or(undef);
-                    tc.reset();
-                    Err(Some(v8::Global::new(tc, ex)))
+                    Err(take_tc_err!(tc, undef))
                 } else if let Some(func) = fn_val.and_then(as_fn) {
                     let recv: Local<v8::Value> = match this_g.as_ref() {
                         Some(g) => Local::new(tc, g),
@@ -1406,12 +1430,7 @@ pub(super) fn call_decl_in_target_context<'s>(
                         fwd_globals.iter().map(|g| Local::new(tc, g)).collect();
                     let res = func.call(tc, recv, &call_args);
                     if tc.has_caught() {
-                        if tc.has_terminated() || tc.is_execution_terminating() {
-                            return Err(None);
-                        }
-                        let ex = tc.exception().unwrap_or(undef);
-                        tc.reset();
-                        Err(Some(v8::Global::new(tc, ex)))
+                        Err(take_tc_err!(tc, undef))
                     } else {
                         Ok(res.map(|v| v8::Global::new(tc, v)))
                     }
@@ -1432,54 +1451,4 @@ pub(super) fn call_decl_in_target_context<'s>(
     }
 }
 
-// `__diting_cdp.evalInFrame(win, script)`: evaluate `script` in the iframe's
-// real child `v8::Context`.
-webidl_cb!(pub(crate) fn cb_cdp_eval_in_frame(scope, global, args, mut rv) {
-    let Some(win) = as_obj(args.get(0)) else {
-        let msg = v8_str(scope, "Execution context was destroyed");
-        scope.throw_exception(v8::Exception::error(scope, msg));
-        return;
-    };
-    let Some(ctx) = ensure_child_context_for_win(scope, global, win) else {
-        let msg = v8_str(scope, "Execution context was destroyed");
-        scope.throw_exception(v8::Exception::error(scope, msg));
-        return;
-    };
-    let code = args.get(1).to_rust_string_lossy(scope);
-    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
-    let res = run_script_in_target_context(scope, ctx, &code);
-    super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
-    match res {
-        Ok(val) => rv_opt(&mut rv, val),
-        Err(Some(ex)) => {
-            scope.throw_exception(ex);
-        }
-        Err(None) => {}
-    }
-});
-
-// `__diting_cdp.callInFrame(win, decl, thisArg, argsArray)`: compile and call
-// `decl` in the iframe's real child `v8::Context`.
-webidl_cb!(pub(crate) fn cb_cdp_call_in_frame(scope, global, args, mut rv) {
-    let Some(win) = as_obj(args.get(0)) else {
-        let msg = v8_str(scope, "Execution context was destroyed");
-        scope.throw_exception(v8::Exception::error(scope, msg));
-        return;
-    };
-    let Some(ctx) = ensure_child_context_for_win(scope, global, win) else {
-        let msg = v8_str(scope, "Execution context was destroyed");
-        scope.throw_exception(v8::Exception::error(scope, msg));
-        return;
-    };
-    let decl = args.get(1).to_rust_string_lossy(scope);
-    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
-    let res = call_decl_in_target_context(scope, global, ctx, &decl, args.get(2), args.get(3));
-    super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
-    match res {
-        Ok(val) => rv_opt(&mut rv, val),
-        Err(Some(ex)) => {
-            scope.throw_exception(ex);
-        }
-        Err(None) => {}
-    }
-});
+pub(crate) use super::iframe_isolated::{cb_cdp_call_in_frame, cb_cdp_eval_in_frame};

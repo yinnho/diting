@@ -867,6 +867,9 @@ pub(crate) fn iframe_doc_is_fully_active(
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, doc) {
+        return active;
+    }
     let main_doc = crate::dom_wrapper::cached_main_doc_fast(scope)
         .map(Local::<v8::Value>::from)
         .or_else(|| get_prop(scope, global, "document"));
@@ -1117,6 +1120,18 @@ pub(crate) fn target_is_fully_active(
     }
     if target.strict_equals(global.into()) {
         return true;
+    }
+    // fast-path: packed DOM wrappers & registered `_IframeDocument` bypass JS `nodeType`/`ownerDocument`,
+    // falling back to `prop_i32("nodeType")` for non-packed / detached / cross-frame nodes.
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(target) {
+        if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) == 0
+            && let Some(active) = crate::dom_wrapper::iframe_fast_node_is_fully_active(scope, nid)
+        {
+            return active;
+        }
+    } else if let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, target)
+    {
+        return active;
     }
     let nt = prop_i32(scope, target, "nodeType").unwrap_or(0);
     if nt > 0 {

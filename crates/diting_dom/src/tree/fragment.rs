@@ -3,7 +3,37 @@
 //! `fragment_root` is the node whose children are the fragment as written.
 //! `template_contents` is the separate document behind a `<template>`.
 
-use super::{DomTree, Node, NodeData, NodeId};
+use super::{DomTree, DomTreeInner, Node, NodeData, NodeId};
+
+#[cold]
+#[inline(never)]
+fn register_batch_ids_cold(inner: &mut DomTreeInner, ids: &[NodeId]) {
+    for &id in ids {
+        let id_val = inner
+            .nodes
+            .get(id.index())
+            .and_then(Option::as_ref)
+            .and_then(|n| match &n.data {
+                NodeData::Element { attrs, .. } => attrs.iter().find_map(|a| {
+                    (a.name.local == diting_html5ever::local_name!("id") && a.name.ns.is_empty())
+                        .then_some(a.value.as_str())
+                }),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(val) = id_val {
+            if let Some(&existing) = inner.id_index.get(&val) {
+                if existing != id {
+                    inner.id_index.remove(&val);
+                    inner.dup_ids.insert(val);
+                }
+            } else if !inner.dup_ids.contains(&val) {
+                inner.id_index.insert(val, id);
+            }
+        }
+    }
+}
 
 /// Descriptor for one pre-linked detached node in
 /// [`DomTree::materialize_nodes_batch`]. Relative indices (`usize::MAX` for
@@ -607,6 +637,7 @@ impl DomTree {
                 .saturating_add(new_inline_styles);
             inner.bump_main_layout_epoch();
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
+            super::id_index::invalidate_detached_cache_if_connected_light(&mut inner);
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
@@ -640,6 +671,7 @@ impl DomTree {
             });
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        super::id_index::maybe_invalidate_exact_attr_on_insert_slice(&mut inner, new_children);
         Some((old_children, anc.connected))
     }
 
@@ -665,26 +697,32 @@ impl DomTree {
         ids_out.reserve(n);
         let mut inner = self.inner.borrow_mut();
 
-        // Pass 1: reserve/pop all `n` arena slots up front in two tight loops
-        // (zero per-node branch) so Pass 2 wires links directly.
-        {
+        // Pass 1: reserve/pop all `n` arena slots up front in forward order
+        // (matching `bulk_free` preorder push order for sequential writes) and
+        // reserve fresh slots without zero-filling `nodes` with `None`.
+        let take = {
             let d = &mut *inner;
             let avail = d.free_list.len();
             let take = n.min(avail);
             let base = avail - take;
-            for &slot in d.free_list[base..].iter().rev() {
-                let s = slot as usize;
-                if s < d.dirty_bits.len() {
-                    d.dirty_bits[s] = 0;
+            if take > 0 {
+                let gens = d.generations.as_slice();
+                let dirty = d.dirty_bits.as_mut_slice();
+                let dirty_len = dirty.len();
+                for &slot in &d.free_list[base..] {
+                    let s = slot as usize;
+                    if s < dirty_len {
+                        dirty[s] = 0;
+                    }
+                    ids_out.push(NodeId::from_slot(slot, gens[s]));
                 }
-                ids_out.push(NodeId::from_slot(slot, d.generations[s]));
+                d.free_list.truncate(base);
             }
-            d.free_list.truncate(base);
             let fresh = n - take;
             if fresh > 0 {
                 let start = d.nodes.len();
                 let end = start + fresh;
-                d.nodes.resize_with(end, || None);
+                d.nodes.reserve(fresh);
                 d.generations.resize(end, 0);
                 d.attr_revs.resize(end, 0);
                 if d.dirty_bits.len() < end {
@@ -694,67 +732,116 @@ impl DomTree {
                     ids_out.push(NodeId::from_slot(idx as u32, 0));
                 }
             }
-        }
+            take
+        };
 
         // Pass 2: move `NodeData` into arena slots with wired relative links
         // and maintain `base_ever` + `id_index` parity with `new_node`.
-        for (i, spec) in nodes.drain(..).enumerate() {
-            let id = ids_out[i];
-            if let NodeData::Element {
-                ref name,
-                ref attrs,
-                ..
-            } = spec.data
-            {
-                if name.local == diting_html5ever::local_name!("base") {
-                    inner.base_ever = true;
-                }
-                if let Some(id_attr) = attrs.iter().find(|a| {
-                    a.name.ns.is_empty() && a.name.local == diting_html5ever::local_name!("id")
-                }) && !id_attr.value.is_empty()
-                {
-                    if let Some(&existing) = inner.id_index.get(&id_attr.value) {
-                        if existing != id {
-                            inner.id_index.remove(&id_attr.value);
-                            inner.dup_ids.insert(id_attr.value.clone());
+        let mut saw_id = false;
+        let ids = ids_out.as_slice();
+        {
+            let d = &mut *inner;
+            let mut drain = nodes.drain(..);
+            if take > 0 {
+                let arena_nodes = d.nodes.as_mut_slice();
+                for &id in &ids[..take] {
+                    let Some(spec) = drain.next() else {
+                        break;
+                    };
+                    if let NodeData::Element {
+                        ref name,
+                        ref attrs,
+                        ..
+                    } = spec.data
+                    {
+                        if name.local == diting_html5ever::local_name!("base") {
+                            d.base_ever = true;
                         }
-                    } else if !inner.dup_ids.contains(&id_attr.value) {
-                        inner.id_index.insert(id_attr.value.clone(), id);
+                        if super::id_index::is_named_doc_item_candidate(name, attrs) {
+                            d.named_doc_item_nodes.insert(id);
+                        }
+                        if !saw_id
+                            && attrs.iter().any(|a| {
+                                a.name.local == diting_html5ever::local_name!("id")
+                                    && a.name.ns.is_empty()
+                                    && !a.value.is_empty()
+                            })
+                        {
+                            saw_id = true;
+                        }
                     }
+                    let parent = ids.get(spec.parent).copied();
+                    let (prev_sibling, next_sibling) = if parent.is_some() {
+                        (
+                            ids.get(spec.prev_sibling).copied(),
+                            ids.get(spec.next_sibling).copied(),
+                        )
+                    } else {
+                        top_roots_out.push(id);
+                        (None, None)
+                    };
+                    arena_nodes[id.index()] = Some(Node {
+                        parent,
+                        first_child: ids.get(spec.first_child).copied(),
+                        last_child: ids.get(spec.last_child).copied(),
+                        prev_sibling,
+                        next_sibling,
+                        child_count: spec.child_count,
+                        data: spec.data,
+                    });
                 }
             }
-            let resolve = |idx: usize| -> Option<NodeId> {
-                if idx == usize::MAX {
-                    None
-                } else {
-                    ids_out.get(idx).copied()
+            if take < n {
+                for &id in &ids[take..] {
+                    let Some(spec) = drain.next() else {
+                        break;
+                    };
+                    if let NodeData::Element {
+                        ref name,
+                        ref attrs,
+                        ..
+                    } = spec.data
+                    {
+                        if name.local == diting_html5ever::local_name!("base") {
+                            d.base_ever = true;
+                        }
+                        if super::id_index::is_named_doc_item_candidate(name, attrs) {
+                            d.named_doc_item_nodes.insert(id);
+                        }
+                        if !saw_id
+                            && attrs.iter().any(|a| {
+                                a.name.local == diting_html5ever::local_name!("id")
+                                    && a.name.ns.is_empty()
+                                    && !a.value.is_empty()
+                            })
+                        {
+                            saw_id = true;
+                        }
+                    }
+                    let parent = ids.get(spec.parent).copied();
+                    let (prev_sibling, next_sibling) = if parent.is_some() {
+                        (
+                            ids.get(spec.prev_sibling).copied(),
+                            ids.get(spec.next_sibling).copied(),
+                        )
+                    } else {
+                        top_roots_out.push(id);
+                        (None, None)
+                    };
+                    d.nodes.push(Some(Node {
+                        parent,
+                        first_child: ids.get(spec.first_child).copied(),
+                        last_child: ids.get(spec.last_child).copied(),
+                        prev_sibling,
+                        next_sibling,
+                        child_count: spec.child_count,
+                        data: spec.data,
+                    }));
                 }
-            };
-            let parent = resolve(spec.parent);
-            if parent.is_none() {
-                top_roots_out.push(id);
             }
-            let first_child = resolve(spec.first_child);
-            let last_child = resolve(spec.last_child);
-            let prev_sibling = if parent.is_some() {
-                resolve(spec.prev_sibling)
-            } else {
-                None
-            };
-            let next_sibling = if parent.is_some() {
-                resolve(spec.next_sibling)
-            } else {
-                None
-            };
-            inner.nodes[id.index()] = Some(Node {
-                parent,
-                first_child,
-                last_child,
-                prev_sibling,
-                next_sibling,
-                child_count: spec.child_count,
-                data: spec.data,
-            });
+        }
+        if saw_id {
+            register_batch_ids_cold(&mut inner, ids_out);
         }
         inner.live_nodes += n;
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
@@ -792,7 +879,7 @@ impl DomTree {
         {
             return false;
         }
-        let target_first_child = {
+        let (target_first_child, target_child_count) = {
             let Some(Some(p)) = inner.nodes.get(target.index()) else {
                 return false;
             };
@@ -812,9 +899,9 @@ impl DomTree {
                     if matches!(local, "style" | "script" | "slot" | "html" | "head") {
                         return false;
                     }
-                    p.first_child
+                    (p.first_child, p.child_count)
                 }
-                NodeData::DocumentFragment => p.first_child,
+                NodeData::DocumentFragment => (p.first_child, p.child_count),
                 _ => return false,
             }
         };
@@ -837,7 +924,12 @@ impl DomTree {
         // Check if any hover/focus/active state anchor lies strictly inside
         // `target` BEFORE unlinking old children (O(depth), 0ns when no anchors).
         let mut has_state_anchor = false;
-        if target_first_child.is_some() && has_match_cache {
+        if target_first_child.is_some()
+            && has_match_cache
+            && (inner.hovered_node.is_some()
+                || inner.focused_node.is_some()
+                || inner.active_node.is_some())
+        {
             for anchor in [inner.hovered_node, inner.focused_node, inner.active_node]
                 .into_iter()
                 .flatten()
@@ -876,182 +968,226 @@ impl DomTree {
         let mut old_children: Vec<NodeId> = Vec::new();
         let (old_inline_styles, old_stylesheet_elems, old_has_id) = if target_first_child.is_some()
         {
-            let mut cur = target_first_child;
             let cap = inner.nodes.len();
-            while let Some(oid) = cur {
-                if old_children.len() >= cap {
-                    return false;
+            old_children.reserve((target_child_count as usize).min(cap));
+            if let Some(s) = old_style_summary {
+                // Fused single-pass collect + unlink + dirty stamp when caller
+                // already pre-scanned `(old_inline_styles, old_ss, old_has_id)`.
+                let d = &mut *inner;
+                let arena_nodes = d.nodes.as_mut_slice();
+                let dirty_bits = d.dirty_bits.as_mut_slice();
+                let dirty_len = dirty_bits.len();
+                let detach_dirty = super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF;
+                let mut cur = target_first_child;
+                while let Some(oid) = cur {
+                    if old_children.len() >= cap {
+                        break;
+                    }
+                    let idx = oid.index();
+                    let Some(Some(on)) = arena_nodes.get_mut(idx) else {
+                        break;
+                    };
+                    let next = on.next_sibling;
+                    on.parent = None;
+                    on.prev_sibling = None;
+                    on.next_sibling = None;
+                    if idx < dirty_len {
+                        dirty_bits[idx] |= detach_dirty;
+                    }
+                    old_children.push(oid);
+                    cur = next;
                 }
-                let next = match inner.nodes.get(oid.index()).and_then(Option::as_ref) {
-                    Some(on) => on.next_sibling,
-                    None => break,
-                };
-                old_children.push(oid);
-                cur = next;
-            }
-            let stats = if let Some(s) = old_style_summary {
                 s
-            } else if anc.connected
-                && inner.inline_style_count == 0
-                && inner.stylesheet_elem_count == 0
-            {
-                (0, 0, true)
             } else {
-                let mut o_inline = 0usize;
-                let mut o_ss = 0usize;
-                let mut o_has_id = false;
-                let has_shadow = !inner.shadow_roots_by_host.is_empty();
-                let count_inline = anc.connected && inner.inline_style_count > 0;
-                let count_ss = !anc.connected || inner.stylesheet_elem_count > 0;
-                let check_id = !anc.connected;
-                if count_inline || count_ss || check_id {
-                    if !has_shadow {
-                        let walk_cap = inner.nodes.len().saturating_add(16);
-                        let mut steps = 0usize;
-                        for &root in &old_children {
-                            let mut c = root;
-                            loop {
-                                steps += 1;
-                                if steps > walk_cap {
-                                    o_has_id = true;
-                                    break;
-                                }
-                                let Some(nd) = inner.nodes.get(c.index()).and_then(Option::as_ref)
-                                else {
-                                    break;
-                                };
-                                if let NodeData::Element { name, attrs, .. } = &nd.data {
-                                    if count_ss
-                                        && (name.local == diting_html5ever::local_name!("style")
-                                            || name.local == diting_html5ever::local_name!("link")
-                                            || name.local.as_str().eq_ignore_ascii_case("style")
-                                            || name.local.as_str().eq_ignore_ascii_case("link"))
-                                    {
-                                        o_ss += 1;
+                let mut cur = target_first_child;
+                while let Some(oid) = cur {
+                    if old_children.len() >= cap {
+                        return false;
+                    }
+                    let next = match inner.nodes.get(oid.index()).and_then(Option::as_ref) {
+                        Some(on) => on.next_sibling,
+                        None => break,
+                    };
+                    old_children.push(oid);
+                    cur = next;
+                }
+                let stats = if anc.connected
+                    && inner.inline_style_count == 0
+                    && inner.stylesheet_elem_count == 0
+                {
+                    (0, 0, true)
+                } else {
+                    let mut o_inline = 0usize;
+                    let mut o_ss = 0usize;
+                    let mut o_has_id = false;
+                    let has_shadow = !inner.shadow_roots_by_host.is_empty();
+                    let count_inline = anc.connected && inner.inline_style_count > 0;
+                    let count_ss = !anc.connected || inner.stylesheet_elem_count > 0;
+                    let check_id = !anc.connected;
+                    if count_inline || count_ss || check_id {
+                        if !has_shadow {
+                            let walk_cap = inner.nodes.len().saturating_add(16);
+                            let mut steps = 0usize;
+                            for &root in &old_children {
+                                let mut c = root;
+                                loop {
+                                    steps += 1;
+                                    if steps > walk_cap {
+                                        o_has_id = true;
+                                        break;
                                     }
-                                    if count_inline || (check_id && !o_has_id) {
-                                        let mut elem_has_style = false;
-                                        for a in attrs {
-                                            if !a.name.ns.is_empty() {
-                                                continue;
-                                            }
-                                            if count_inline
-                                                && !elem_has_style
-                                                && a.name.local
-                                                    == diting_html5ever::local_name!("style")
+                                    let Some(nd) =
+                                        inner.nodes.get(c.index()).and_then(Option::as_ref)
+                                    else {
+                                        break;
+                                    };
+                                    if let NodeData::Element { name, attrs, .. } = &nd.data {
+                                        if count_ss {
+                                            if name.local == diting_html5ever::local_name!("style")
+                                                || name.local
+                                                    == diting_html5ever::local_name!("link")
                                             {
-                                                elem_has_style = true;
-                                                o_inline += 1;
-                                                if !check_id || o_has_id {
-                                                    break;
+                                                o_ss += 1;
+                                            } else {
+                                                let s = name.local.as_str();
+                                                if (s.len() == 5 && s.eq_ignore_ascii_case("style"))
+                                                    || (s.len() == 4
+                                                        && s.eq_ignore_ascii_case("link"))
+                                                {
+                                                    o_ss += 1;
                                                 }
-                                            } else if check_id
-                                                && !o_has_id
-                                                && a.name.local
-                                                    == diting_html5ever::local_name!("id")
-                                                && !a.value.is_empty()
-                                            {
-                                                o_has_id = true;
-                                                if !count_inline || elem_has_style {
-                                                    break;
+                                            }
+                                        }
+                                        if count_inline || (check_id && !o_has_id) {
+                                            let mut elem_has_style = false;
+                                            for a in attrs {
+                                                if !a.name.ns.is_empty() {
+                                                    continue;
+                                                }
+                                                if count_inline
+                                                    && !elem_has_style
+                                                    && a.name.local
+                                                        == diting_html5ever::local_name!("style")
+                                                {
+                                                    elem_has_style = true;
+                                                    o_inline += 1;
+                                                    if !check_id || o_has_id {
+                                                        break;
+                                                    }
+                                                } else if check_id
+                                                    && !o_has_id
+                                                    && a.name.local
+                                                        == diting_html5ever::local_name!("id")
+                                                    && !a.value.is_empty()
+                                                {
+                                                    o_has_id = true;
+                                                    if !count_inline || elem_has_style {
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                if let Some(fc) = nd.first_child
-                                    && fc != c
-                                {
-                                    c = fc;
-                                    continue;
-                                }
-                                if c == root {
-                                    break;
-                                }
-                                if let Some(ns) = nd.next_sibling
-                                    && ns != c
-                                {
-                                    c = ns;
-                                    continue;
-                                }
-                                let mut p_opt = nd.parent;
-                                loop {
-                                    let Some(p) = p_opt else {
-                                        c = root;
-                                        break;
-                                    };
-                                    if p == root {
-                                        c = root;
+                                    if let Some(fc) = nd.first_child
+                                        && fc != c
+                                    {
+                                        c = fc;
+                                        continue;
+                                    }
+                                    if c == root {
                                         break;
                                     }
-                                    let Some(pn) =
-                                        inner.nodes.get(p.index()).and_then(Option::as_ref)
-                                    else {
-                                        c = root;
-                                        break;
-                                    };
-                                    if let Some(ns) = pn.next_sibling
-                                        && ns != p
+                                    if let Some(ns) = nd.next_sibling
+                                        && ns != c
                                     {
                                         c = ns;
+                                        continue;
+                                    }
+                                    let mut p_opt = nd.parent;
+                                    loop {
+                                        let Some(p) = p_opt else {
+                                            c = root;
+                                            break;
+                                        };
+                                        if p == root {
+                                            c = root;
+                                            break;
+                                        }
+                                        let Some(pn) =
+                                            inner.nodes.get(p.index()).and_then(Option::as_ref)
+                                        else {
+                                            c = root;
+                                            break;
+                                        };
+                                        if let Some(ns) = pn.next_sibling
+                                            && ns != p
+                                        {
+                                            c = ns;
+                                            break;
+                                        }
+                                        p_opt = pn.parent.filter(|&gp| gp != p);
+                                    }
+                                    if c == root {
                                         break;
                                     }
-                                    p_opt = pn.parent.filter(|&gp| gp != p);
-                                }
-                                if c == root {
-                                    break;
                                 }
                             }
-                        }
-                    } else {
-                        o_has_id = true;
-                        if count_inline || count_ss {
-                            for &root in &old_children {
-                                let st = super::style_epoch::subtree_style_stats(&inner, root);
-                                o_inline += st.inline_style_count;
-                                o_ss += st.stylesheet_elem_count;
+                        } else {
+                            o_has_id = true;
+                            if count_inline || count_ss {
+                                for &root in &old_children {
+                                    let st = super::style_epoch::subtree_style_stats(&inner, root);
+                                    o_inline += st.inline_style_count;
+                                    o_ss += st.stylesheet_elem_count;
+                                }
                             }
                         }
                     }
+                    (o_inline, o_ss, o_has_id)
+                };
+                for &oid in &old_children {
+                    let idx = oid.index();
+                    if let Some(Some(on)) = inner.nodes.get_mut(idx) {
+                        on.parent = None;
+                        on.prev_sibling = None;
+                        on.next_sibling = None;
+                    }
+                    if let Some(b) = inner.dirty_bits.get_mut(idx) {
+                        *b |= super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF;
+                    }
                 }
-                (o_inline, o_ss, o_has_id)
-            };
-            for &oid in &old_children {
-                let idx = oid.index();
-                if let Some(Some(on)) = inner.nodes.get_mut(idx) {
-                    on.parent = None;
-                    on.prev_sibling = None;
-                    on.next_sibling = None;
-                }
-                if let Some(b) = inner.dirty_bits.get_mut(idx) {
-                    *b |= super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF;
-                }
+                stats
             }
-            stats
         } else {
             (0, 0, false)
         };
 
-        // Pass 1: bulk allocate `n` arena slots into `ids_out`.
+        // Pass 1: bulk allocate `n` arena slots into `ids_out` in forward
+        // `free_list` order (matching `bulk_free` preorder pushes for sequential
+        // writes) and reserve fresh tail slots without zero-filling `nodes`.
         ids_out.reserve(n);
-        {
+        let take = {
             let d = &mut *inner;
+            if d.dirty_bits.len() < d.nodes.len() {
+                d.dirty_bits.resize(d.nodes.len(), 0);
+            }
             let avail = d.free_list.len();
             let take = n.min(avail);
             let base = avail - take;
-            for &slot in d.free_list[base..].iter().rev() {
-                let s = slot as usize;
-                if s < d.dirty_bits.len() {
-                    d.dirty_bits[s] = 0;
+            if take > 0 {
+                let gens = d.generations.as_slice();
+                for &slot in &d.free_list[base..] {
+                    let s = slot as usize;
+                    debug_assert_eq!(d.dirty_bits[s], 0);
+                    ids_out.push(NodeId::from_slot(slot, gens[s]));
                 }
-                ids_out.push(NodeId::from_slot(slot, d.generations[s]));
+                d.free_list.truncate(base);
             }
-            d.free_list.truncate(base);
             let fresh = n - take;
             if fresh > 0 {
                 let start = d.nodes.len();
                 let end = start + fresh;
-                d.nodes.resize_with(end, || None);
+                d.nodes.reserve(fresh);
                 d.generations.resize(end, 0);
                 d.attr_revs.resize(end, 0);
                 if d.dirty_bits.len() < end {
@@ -1061,53 +1197,87 @@ impl DomTree {
                     ids_out.push(NodeId::from_slot(idx as u32, 0));
                 }
             }
-        }
+            take
+        };
 
         // Pass 2: materialize `BatchNode`s directly attached under `target`.
         let root_dirty =
             super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF;
-        for (i, spec) in nodes.drain(..).enumerate() {
-            let id = ids_out[i];
-            if new_has_id
-                && let NodeData::Element { ref attrs, .. } = spec.data
-                && let Some(id_attr) = attrs.iter().find(|a| {
-                    a.name.ns.is_empty() && a.name.local == diting_html5ever::local_name!("id")
-                })
-                && !id_attr.value.is_empty()
-            {
-                if let Some(&existing) = inner.id_index.get(&id_attr.value) {
-                    if existing != id {
-                        inner.id_index.remove(&id_attr.value);
-                        inner.dup_ids.insert(id_attr.value.clone());
+        let ids = ids_out.as_slice();
+        {
+            let d = &mut *inner;
+            let mut drain = nodes.drain(..);
+            if take > 0 {
+                let arena_nodes = d.nodes.as_mut_slice();
+                let dirty_bits = d.dirty_bits.as_mut_slice();
+                for &id in &ids[..take] {
+                    let Some(spec) = drain.next() else {
+                        break;
+                    };
+                    let slot_idx = id.index();
+                    if let NodeData::Element {
+                        ref name,
+                        ref attrs,
+                        ..
+                    } = spec.data
+                        && super::id_index::is_named_doc_item_candidate(name, attrs)
+                    {
+                        d.named_doc_item_nodes.insert(id);
                     }
-                } else if !inner.dup_ids.contains(&id_attr.value) {
-                    inner.id_index.insert(id_attr.value.clone(), id);
+                    let parent = if spec.parent == usize::MAX {
+                        top_roots_out.push(id);
+                        dirty_bits[slot_idx] = root_dirty;
+                        Some(target)
+                    } else {
+                        ids.get(spec.parent).copied()
+                    };
+                    arena_nodes[slot_idx] = Some(Node {
+                        parent,
+                        first_child: ids.get(spec.first_child).copied(),
+                        last_child: ids.get(spec.last_child).copied(),
+                        prev_sibling: ids.get(spec.prev_sibling).copied(),
+                        next_sibling: ids.get(spec.next_sibling).copied(),
+                        child_count: spec.child_count,
+                        data: spec.data,
+                    });
                 }
             }
-            let resolve = |idx: usize| -> Option<NodeId> {
-                if idx == usize::MAX {
-                    None
-                } else {
-                    ids_out.get(idx).copied()
+            if take < n {
+                let dirty_bits = d.dirty_bits.as_mut_slice();
+                for &id in &ids[take..] {
+                    let Some(spec) = drain.next() else {
+                        break;
+                    };
+                    if let NodeData::Element {
+                        ref name,
+                        ref attrs,
+                        ..
+                    } = spec.data
+                        && super::id_index::is_named_doc_item_candidate(name, attrs)
+                    {
+                        d.named_doc_item_nodes.insert(id);
+                    }
+                    let parent = if spec.parent == usize::MAX {
+                        top_roots_out.push(id);
+                        dirty_bits[id.index()] = root_dirty;
+                        Some(target)
+                    } else {
+                        ids.get(spec.parent).copied()
+                    };
+                    d.nodes.push(Some(Node {
+                        parent,
+                        first_child: ids.get(spec.first_child).copied(),
+                        last_child: ids.get(spec.last_child).copied(),
+                        prev_sibling: ids.get(spec.prev_sibling).copied(),
+                        next_sibling: ids.get(spec.next_sibling).copied(),
+                        child_count: spec.child_count,
+                        data: spec.data,
+                    }));
                 }
-            };
-            let is_top_root = spec.parent == usize::MAX;
-            let parent = if is_top_root {
-                top_roots_out.push(id);
-                inner.dirty_bits[id.index()] = root_dirty;
-                Some(target)
-            } else {
-                resolve(spec.parent)
-            };
-            inner.nodes[id.index()] = Some(Node {
-                parent,
-                first_child: resolve(spec.first_child),
-                last_child: resolve(spec.last_child),
-                prev_sibling: resolve(spec.prev_sibling),
-                next_sibling: resolve(spec.next_sibling),
-                child_count: spec.child_count,
-                data: spec.data,
-            });
+            }
+        }
+        if new_has_id {
+            register_batch_ids_cold(&mut inner, ids_out);
         }
         if let Some(Some(p)) = inner.nodes.get_mut(target.index()) {
             p.first_child = top_roots_out.first().copied();
@@ -1135,6 +1305,7 @@ impl DomTree {
             }
             inner.bump_main_layout_epoch();
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
+            super::id_index::invalidate_detached_cache_if_connected_light(&mut inner);
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
@@ -1154,14 +1325,25 @@ impl DomTree {
                 d.parent_zone(target);
                 for &oid in &old_children {
                     d.detached(oid);
+                    if d.full {
+                        break;
+                    }
                 }
-                for &cid in top_roots_out.iter() {
-                    d.inserted(cid);
+                if !d.full {
+                    for &cid in top_roots_out.iter() {
+                        d.inserted(cid);
+                        if d.full {
+                            break;
+                        }
+                    }
                 }
             });
         }
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        if n > 0 {
+            super::id_index::maybe_invalidate_exact_attr_on_flat_nodes(&mut inner, ids_out);
+        }
         true
     }
 }

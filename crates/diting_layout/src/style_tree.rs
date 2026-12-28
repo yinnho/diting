@@ -76,6 +76,11 @@ pub struct StyleTree {
     /// bundles (e.g. AntDesign/Fusion) do not permanently disable incremental
     /// style recalculation.
     pub(super) tree_has_counters_or_quotes: bool,
+    /// True when at least one styled element in the current scope is an HTML
+    /// `<slot>` element. When `has_shadows` is true but no `<slot>` exists
+    /// (e.g. Lit/WebComponent trees without slotting), structural mutations do
+    /// not require a full-tree style rebuild.
+    pub(super) tree_has_slots: bool,
     pub(super) has_inline_inherit: bool,
     pub(super) last_dom_tree_id: u64,
     last_mutate_gen: u64,
@@ -123,6 +128,7 @@ impl StyleTree {
             sheet_has_explicit_inherit: false,
             sheet_has_custom_inherit: false,
             tree_has_counters_or_quotes: false,
+            tree_has_slots: false,
             has_inline_inherit: false,
             last_dom_tree_id: 0,
             last_mutate_gen: u64::MAX,
@@ -170,6 +176,7 @@ impl StyleTree {
         self.last_within_epoch = u64::MAX;
         self.last_within_structure_epoch = u64::MAX;
         self.tree_has_counters_or_quotes = false;
+        self.tree_has_slots = false;
         self.last_has_animation = false;
         self.animated_nodes.clear();
         self.last_had_anim_custom = false;
@@ -359,6 +366,7 @@ impl StyleTree {
             self.sheet_has_explicit_inherit = has_inh;
             self.sheet_has_custom_inherit = has_custom_inh;
             self.tree_has_counters_or_quotes = false;
+            self.tree_has_slots = false;
             self.registry = registry;
             self.viewport_bits = viewport_bits;
             self.buckets = None;
@@ -481,7 +489,7 @@ impl StyleTree {
                 self.record_dom_stamps(tree, css_time, has_shadows);
                 return &self.styles;
             }
-            if has_shadows && self.structural_change {
+            if has_shadows && self.tree_has_slots && self.structural_change {
                 return self.recalc_full_shared_with_buckets(
                     tree,
                     rules,
@@ -628,6 +636,7 @@ impl StyleTree {
         let mut staged_dirty_paint: Vec<NodeId> = Vec::new();
         let mut staged_structural = false;
         let mut staged_inline_inherit = false;
+        let mut staged_saw_slot = false;
 
         while let Some(frame) = stack.pop() {
             if frame.depth > MAX_DEPTH {
@@ -685,6 +694,7 @@ impl StyleTree {
                 child_z,
                 child_share_id,
                 mut child_inherit_face,
+                is_html_slot,
             ) = if !need_self {
                 // This node itself is clean; only a strict descendant is dirty.
                 // Derive a canonical `parent_share_id` from the persisted `Arc`
@@ -702,6 +712,7 @@ impl StyleTree {
                     f32::from_bits(meta.zoom_accum_bits),
                     Some(clean_share_id),
                     None,
+                    false,
                 )
             } else {
                 *visited += 1;
@@ -995,10 +1006,15 @@ impl StyleTree {
                     z,
                     my_share_id,
                     if zoomed { None } else { my_face },
+                    is_html_ns && tag_str == "slot",
                 )
             };
 
-            if has_shadows && need_self && tree.is_html_slot_element(frame.nid) {
+            if has_shadows && is_html_slot {
+                staged_saw_slot = true;
+                if !self.tree_has_slots && (self.structural_change || staged_structural) {
+                    return false;
+                }
                 let slot_inh = child_inherited_changed
                     || child_non_inh_changed
                     || (bits & DIRTY_STYLE_SELF) != 0;
@@ -1134,6 +1150,9 @@ impl StyleTree {
         if staged_inline_inherit {
             self.has_inline_inherit = true;
         }
+        if staged_saw_slot {
+            self.tree_has_slots = true;
+        }
         if staged_structural {
             self.structural_change = true;
         }
@@ -1172,6 +1191,114 @@ impl StyleTree {
         true
     }
 
+    /// When the selector match index falls back to a full rebuild (`mode == 2`)
+    /// under an unchanged stylesheet (`same_rules`), diff `old_b` against `new_b`
+    /// over live nodes in `self.styles` and prune detached/unrendered nodes so
+    /// small structural edits stay incremental instead of re-cascading the whole
+    /// tree. Returns `true` when recovery succeeded within budget.
+    fn recover_buckets_diff(
+        &mut self,
+        tree: &DomTree,
+        has_shadows: bool,
+        old_b: &CachedNodeBuckets,
+        new_b: &CachedNodeBuckets,
+        patch_touched: &mut Vec<usize>,
+    ) -> bool {
+        let target_root = self.within_root.unwrap_or_else(|| tree.document());
+        let check_pseudo = old_b.has_pseudo || new_b.has_pseudo;
+        let max_changes = self.styles.len() / 2 + 32;
+        let mut removed: Vec<NodeId> = Vec::new();
+        let mut touched: Vec<usize> = Vec::new();
+        {
+            let view = tree.read_view();
+            let slot_cap = view.node_slot_count();
+            let mut attach_memo = vec![0u8; slot_cap];
+            let mut trail: Vec<NodeId> = Vec::with_capacity(32);
+            let step_cap = slot_cap.saturating_add(16);
+            for &nid in self.styles.keys() {
+                if view.get(nid).is_none() {
+                    removed.push(nid);
+                    if removed.len() + touched.len() > max_changes {
+                        return false;
+                    }
+                    continue;
+                }
+                let idx = nid.index();
+                let attached = if idx < slot_cap && attach_memo[idx] != 0 {
+                    attach_memo[idx] == 2
+                } else {
+                    trail.clear();
+                    let mut cur = nid;
+                    let mut res = false;
+                    for _ in 0..step_cap {
+                        if cur == target_root {
+                            res = true;
+                            break;
+                        }
+                        let ci = cur.index();
+                        if ci < slot_cap && attach_memo[ci] != 0 {
+                            res = attach_memo[ci] == 2;
+                            break;
+                        }
+                        trail.push(cur);
+                        let parent = view.get(cur).and_then(|n| n.parent);
+                        if let Some(p) = parent {
+                            if has_shadows && view.shadow_root(p).is_some_and(|sr| sr != cur) {
+                                // Light child of a shadow host when `!self.tree_has_slots`.
+                                res = false;
+                                break;
+                            }
+                            cur = p;
+                        } else if let Some(host) = view.shadow_host(cur) {
+                            cur = host;
+                        } else {
+                            res = false;
+                            break;
+                        }
+                    }
+                    let mark = if res { 2 } else { 1 };
+                    for &a in &trail {
+                        let ai = a.index();
+                        if ai < slot_cap {
+                            attach_memo[ai] = mark;
+                        }
+                    }
+                    res
+                };
+                if !attached {
+                    removed.push(nid);
+                } else {
+                    let changed = old_b.get_normal(idx) != new_b.get_normal(idx)
+                        || (check_pseudo
+                            && (old_b.get_pseudo(0, idx) != new_b.get_pseudo(0, idx)
+                                || old_b.get_pseudo(1, idx) != new_b.get_pseudo(1, idx)));
+                    if changed {
+                        touched.push(idx);
+                    }
+                }
+                if removed.len() + touched.len() > max_changes {
+                    return false;
+                }
+            }
+        }
+        if !removed.is_empty() {
+            self.structural_change = true;
+            for rm in removed {
+                if self.styles.remove(&rm).is_some() {
+                    self.meta.remove(&rm);
+                    self.pseudo_nodes.remove(&rm);
+                    self.animated_nodes.remove(&rm);
+                    if self.slot_to_node.get(&(rm.index() as u32)) == Some(&rm) {
+                        self.slot_to_node.remove(&(rm.index() as u32));
+                    }
+                    self.removed_nodes.push(rm);
+                }
+            }
+        }
+        patch_touched.extend(touched);
+        true
+    }
+
     /// Synchronize `self.buckets` via `rule_match_sets_*_incremental_patched`.
     /// Returns `(clean_noop, buckets_incremental)`.
     fn sync_buckets_patched(
@@ -1187,7 +1314,9 @@ impl StyleTree {
             effective_rule_selectors(rules, self.shadowed_rule_mask.as_deref());
         let eff_key = salt_css_key(self.effective_css_key, self.shadowed_rule_mask.is_some());
         let expected_rev = self.buckets.as_ref().map(|b| b.match_rev);
+        let mut any_apply_called = false;
         let mut apply = |op: u8, a1: &[usize], a2: &[usize], triples: &[(usize, usize, u32)]| {
+            any_apply_called = true;
             if let Some(b) = self.buckets.as_mut() {
                 b.apply_patch_op(op, a1, a2, triples, rules);
             }
@@ -1226,10 +1355,17 @@ impl StyleTree {
                 (false, true)
             }
             _ => {
-                self.buckets = Some(CachedNodeBuckets::build_from_sets(
-                    eff_key, rules, new_rev, &sets,
-                ));
-                (false, false)
+                let new_b = CachedNodeBuckets::build_from_sets(eff_key, rules, new_rev, &sets);
+                let prev_b = self.buckets.take();
+                let recovered = track_slots
+                    && !any_apply_called
+                    && self.styles.len() > 256
+                    && (!has_shadows || !self.tree_has_slots)
+                    && prev_b.as_ref().is_some_and(|old_b| {
+                        self.recover_buckets_diff(tree, has_shadows, old_b, &new_b, patch_touched)
+                    });
+                self.buckets = Some(new_b);
+                (false, recovered)
             }
         }
     }

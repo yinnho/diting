@@ -5,29 +5,70 @@
 //! Kept in its own submodule of `match_index` to keep `probe.rs`,
 //! `match_index.rs`, and `within.rs` well under the 1,500-line god-file cap.
 
-use diting_html5ever::LocalName;
+use diting_html5ever::{LocalName, local_name};
 use diting_selectors::context::QuirksMode;
 use diting_selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 use precomputed_hash::PrecomputedHash;
 
-use super::super::rule_compile::{CompiledRule, RuleKey, selector_crosses_shadow};
+use super::super::rule_compile::{
+    CompiledRule, RuleKey, selector_crosses_shadow, selector_has_part,
+};
 use super::super::{DitingSelector, djb2_hash};
 use super::fast_match::{FastListPlan, selector_required_state_mask};
 use crate::tree::{DomTreeInner, Node, NodeId};
 
-/// FNV-1a 32-bit hash over a domain discriminator byte and ASCII-lowercased
-/// input bytes. Case-folding guarantees zero false negatives in both quirks
-/// and no-quirks matching modes.
+#[inline(always)]
+fn is_html_ascii_ws(b: u8) -> bool {
+    b <= b' ' && matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+}
+
+/// Word-at-a-time ASCII-case-folded 32-bit FxHash over a domain discriminator
+/// byte and input bytes. OR-ing each byte with `0x20` folds `A-Z` to `a-z`
+/// with zero false negatives for all ASCII-case-insensitive matches in both
+/// quirks and no-quirks modes, and compiles to a single word mask per 8 bytes.
+#[inline]
+pub(super) const fn hash_ascii_lower_bytes_32(domain: u8, bytes: &[u8]) -> u32 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    const CASE_FOLD8: u64 = 0x2020_2020_2020_2020;
+    let len = bytes.len();
+    let mut h: u64 = ((domain as u64) ^ ((len as u64) << 8)).wrapping_mul(K);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let w = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]) | CASE_FOLD8;
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        i += 8;
+    }
+    if i + 4 <= len {
+        let w =
+            u32::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) | 0x2020_2020;
+        h = (h.rotate_left(5) ^ (w as u64)).wrapping_mul(K);
+        i += 4;
+    }
+    while i < len {
+        h = (h.rotate_left(5) ^ ((bytes[i] | 0x20) as u64)).wrapping_mul(K);
+        i += 1;
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    (h ^ (h >> 32)) as u32
+}
+
 #[inline]
 pub(super) fn hash_ascii_lower_32(domain: u8, s: &str) -> u32 {
-    let mut h: u32 = 0x811c_9dc5 ^ (domain as u32);
-    h = h.wrapping_mul(0x0100_0193);
-    for &b in s.as_bytes() {
-        h ^= b.to_ascii_lowercase() as u32;
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    h
+    hash_ascii_lower_bytes_32(domain, s.as_bytes())
 }
+
+const CLASS_ATTR_HASH: u32 = hash_ascii_lower_bytes_32(b'[', b"class");
+const ID_ATTR_HASH: u32 = hash_ascii_lower_bytes_32(b'[', b"id");
 
 /// Compact 128-bit Bloom filter stored in two `u64` registers.
 ///
@@ -81,18 +122,34 @@ pub(super) fn elem_bloom128(node: &Node) -> Bloom128 {
     let crate::tree::NodeData::Element { name, attrs, .. } = &node.data else {
         return mask;
     };
-    mask.insert_key(b't', name.local.as_str());
+    mask.insert_hash(hash_ascii_lower_bytes_32(b't', name.local.as_bytes()));
     for attr in attrs {
-        let local = attr.name.local.as_str();
-        mask.insert_key(b'[', local);
-        if attr.name.ns.is_empty() {
-            if local == "id" && !attr.value.is_empty() {
-                mask.insert_key(b'#', &attr.value);
-            } else if local == "class" && !attr.value.is_empty() {
-                for tok in attr.value.split_ascii_whitespace() {
-                    mask.insert_key(b'c', tok);
+        if attr.name.local == local_name!("class") {
+            mask.insert_hash(CLASS_ATTR_HASH);
+            if attr.name.ns.is_empty() && !attr.value.is_empty() {
+                let vb = attr.value.as_bytes();
+                let vlen = vb.len();
+                let mut i = 0usize;
+                while i < vlen {
+                    while i < vlen && is_html_ascii_ws(vb[i]) {
+                        i += 1;
+                    }
+                    let start = i;
+                    while i < vlen && !is_html_ascii_ws(vb[i]) {
+                        i += 1;
+                    }
+                    if start < i {
+                        mask.insert_hash(hash_ascii_lower_bytes_32(b'c', &vb[start..i]));
+                    }
                 }
             }
+        } else if attr.name.local == local_name!("id") {
+            mask.insert_hash(ID_ATTR_HASH);
+            if attr.name.ns.is_empty() && !attr.value.is_empty() {
+                mask.insert_hash(hash_ascii_lower_bytes_32(b'#', attr.value.as_bytes()));
+            }
+        } else {
+            mask.insert_hash(hash_ascii_lower_bytes_32(b'[', attr.name.local.as_bytes()));
         }
     }
     mask
@@ -494,36 +551,68 @@ impl InvalidationSet {
             return true;
         }
         if !self.tags.is_empty() {
-            let th = hash_ascii_lower_32(b't', name.local.as_str());
+            let th = hash_ascii_lower_bytes_32(b't', name.local.as_bytes());
             if self.tags.contains(&th) {
                 return true;
             }
         }
-        if !self.ids.is_empty()
-            && let Some(id_val) = node.get_attribute("id")
-            && !id_val.is_empty()
-        {
-            let ih = hash_ascii_lower_32(b'#', id_val);
-            if self.ids.contains(&ih) {
-                return true;
-            }
+        if attrs.is_empty() {
+            return false;
         }
-        if !self.classes.is_empty()
-            && let Some(cls_val) = node.get_attribute("class")
-        {
-            for tok in cls_val.split_ascii_whitespace() {
-                let ch = hash_ascii_lower_32(b'c', tok);
-                if self.classes.contains(&ch) {
-                    return true;
-                }
-            }
+        let check_ids = !self.ids.is_empty();
+        let check_classes = !self.classes.is_empty();
+        let check_attrs = !self.attrs.is_empty();
+        if !check_ids && !check_classes && !check_attrs {
+            return false;
         }
-        if !self.attrs.is_empty() {
-            for attr in attrs {
-                let ah = hash_ascii_lower_32(b'[', attr.name.local.as_str());
+        let mut saw_id = false;
+        let mut saw_class = false;
+        for attr in attrs {
+            if check_attrs {
+                let ah = hash_ascii_lower_bytes_32(b'[', attr.name.local.as_bytes());
                 if self.attrs.contains(&ah) {
                     return true;
                 }
+            }
+            if check_classes
+                && !saw_class
+                && attr.name.local == local_name!("class")
+                && attr.name.prefix.as_deref().is_none_or(str::is_empty)
+            {
+                saw_class = true;
+                let vb = attr.value.as_bytes();
+                let vlen = vb.len();
+                let mut i = 0usize;
+                while i < vlen {
+                    while i < vlen && is_html_ascii_ws(vb[i]) {
+                        i += 1;
+                    }
+                    let start = i;
+                    while i < vlen && !is_html_ascii_ws(vb[i]) {
+                        i += 1;
+                    }
+                    if start < i {
+                        let ch = hash_ascii_lower_bytes_32(b'c', &vb[start..i]);
+                        if self.classes.contains(&ch) {
+                            return true;
+                        }
+                    }
+                }
+            } else if check_ids
+                && !saw_id
+                && attr.name.local == local_name!("id")
+                && attr.name.prefix.as_deref().is_none_or(str::is_empty)
+            {
+                saw_id = true;
+                if !attr.value.is_empty() {
+                    let ih = hash_ascii_lower_bytes_32(b'#', attr.value.as_bytes());
+                    if self.ids.contains(&ih) {
+                        return true;
+                    }
+                }
+            }
+            if !check_attrs && (!check_ids || saw_id) && (!check_classes || saw_class) {
+                break;
             }
         }
         false
@@ -692,19 +781,30 @@ pub(in crate::selector) struct SelectorBloomFilter {
     pub(in crate::selector) ancestor: AncestorHashes,
     pub(in crate::selector) any_anc_hashes: Vec<u32>,
     pub(super) req_state_mask: u8,
+    pub(in crate::selector) crosses_shadow: bool,
+    pub(in crate::selector) has_part: bool,
+    pub(in crate::selector) specificity: u32,
 }
 
 impl SelectorBloomFilter {
     pub(super) fn new(selector: &Selector<DitingSelector>, quirks_mode: QuirksMode) -> Self {
-        let fast_mask = selector_ancestor_bloom128(selector);
-        let (parent_mask, gp_mask) = selector_child_blooms128(selector);
+        let crosses_shadow = selector_crosses_shadow(selector);
+        let has_part = crosses_shadow && selector_has_part(selector);
+        let specificity = selector.specificity();
+        let (fast_mask, parent_mask, gp_mask, req_state_mask) = if crosses_shadow {
+            (Bloom128::ZERO, Bloom128::ZERO, Bloom128::ZERO, 0)
+        } else {
+            let fm = selector_ancestor_bloom128(selector);
+            let (pm, gm) = selector_child_blooms128(selector);
+            let rsm = selector_required_state_mask(selector);
+            (fm, pm, gm, rsm)
+        };
         let ancestor = AncestorHashes::new(selector, quirks_mode);
-        let any_anc_hashes = if ancestor.packed_hashes == [0, 0, 0] {
+        let any_anc_hashes = if !crosses_shadow && ancestor.packed_hashes == [0, 0, 0] {
             collect_disjunctive_ancestor_hashes(selector, quirks_mode == QuirksMode::Quirks)
         } else {
             Vec::new()
         };
-        let req_state_mask = selector_required_state_mask(selector);
         Self {
             fast_mask,
             parent_mask,
@@ -712,6 +812,9 @@ impl SelectorBloomFilter {
             ancestor,
             any_anc_hashes,
             req_state_mask,
+            crosses_shadow,
+            has_part,
+            specificity,
         }
     }
 }

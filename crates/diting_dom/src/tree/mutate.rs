@@ -32,7 +32,7 @@ fn on_connected_id_attached(inner: &mut super::DomTreeInner, node_id: NodeId) {
         return;
     }
     if let Some(id_str) = id_val {
-        super::id_index::update_id_index_inner(inner, node_id, None, Some(&id_str));
+        super::id_index::update_main_id_index_only(inner, node_id, None, Some(&id_str));
     }
 }
 
@@ -139,13 +139,16 @@ impl DomTree {
                 child_id,
                 anc.inside_style,
             );
-            if !anc.crossed_shadow {
+            if anc.crossed_shadow {
+                super::id_index::note_within_id_subtree_mutation(&mut inner, child_id);
+            } else {
+                super::id_index::invalidate_detached_cache_if_connected_light(&mut inner);
                 on_connected_id_attached(&mut inner, child_id);
             }
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            super::id_index::note_within_id_subtree_mutation(&mut inner, child_id);
             if anc.inside_style
                 || super::style_epoch::subtree_style_stats(&inner, child_id).stylesheet_elem_count
                     > 0
@@ -155,6 +158,7 @@ impl DomTree {
             }
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        super::id_index::maybe_invalidate_exact_attr_on_insert(&mut inner, child_id);
     }
 
     pub fn insert_before(&self, existing_id: NodeId, new_sibling_id: NodeId) {
@@ -274,13 +278,16 @@ impl DomTree {
                 new_sibling_id,
                 anc.inside_style,
             );
-            if !anc.crossed_shadow {
+            if anc.crossed_shadow {
+                super::id_index::note_within_id_subtree_mutation(&mut inner, new_sibling_id);
+            } else {
+                super::id_index::invalidate_detached_cache_if_connected_light(&mut inner);
                 on_connected_id_attached(&mut inner, new_sibling_id);
             }
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            super::id_index::note_within_id_subtree_mutation(&mut inner, new_sibling_id);
             if anc.inside_style
                 || super::style_epoch::subtree_style_stats(&inner, new_sibling_id)
                     .stylesheet_elem_count
@@ -291,6 +298,7 @@ impl DomTree {
             }
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        super::id_index::maybe_invalidate_exact_attr_on_insert(&mut inner, new_sibling_id);
     }
 
     pub fn detach(&self, node_id: NodeId) {
@@ -408,11 +416,14 @@ impl DomTree {
                         node_id,
                         anc.inside_style,
                     );
+                    if anc.crossed_shadow {
+                        super::id_index::note_within_id_subtree_mutation(&mut inner, node_id);
+                    }
                 } else {
                     inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
                     inner.within_structure_epoch_gen =
                         inner.within_structure_epoch_gen.wrapping_add(1);
-                    inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+                    super::id_index::note_within_id_subtree_mutation(&mut inner, node_id);
                     if anc.inside_style
                         || super::style_epoch::subtree_style_stats(&inner, node_id)
                             .stylesheet_elem_count
@@ -732,7 +743,8 @@ impl DomTree {
             || !inner.parser_form_owners.is_empty()
             || !inner.custom_invalid_elements.is_empty()
             || !inner.shadow_root_flags.is_empty()
-            || !inner.manual_slot_assignments.is_empty();
+            || !inner.manual_slot_assignments.is_empty()
+            || !inner.named_doc_item_nodes.is_empty();
         let has_match_cache = inner.has_any_match_cache();
         for id in nodes_to_remove {
             if super::dirty_bits::is_live_slot(&inner, id) {
@@ -847,6 +859,7 @@ impl DomTree {
                     for assigned in inner.manual_slot_assignments.values_mut() {
                         assigned.retain(|&n| n != id);
                     }
+                    inner.named_doc_item_nodes.remove(&id);
                 }
             }
         }
@@ -941,13 +954,16 @@ impl DomTree {
         if Self::is_connected_inner(&inner, parent_id) {
             return false;
         }
-        let (old_parent, old_prev, old_next, child_first, child_is_ss) = {
+        let (old_parent, old_prev, old_next, child_first, child_is_ss, child_has_id) = {
             let Some(Some(cnode)) = inner.nodes.get(child_id.index()) else {
                 return false;
             };
-            let is_ss = match &cnode.data {
-                super::NodeData::Element { .. } => super::style_epoch::is_stylesheet_element(cnode),
-                super::NodeData::Text { .. } | super::NodeData::Comment { .. } => false,
+            let (is_ss, has_id) = match &cnode.data {
+                super::NodeData::Element { .. } => (
+                    super::style_epoch::is_stylesheet_element(cnode),
+                    super::id_index::node_has_non_empty_id(cnode),
+                ),
+                super::NodeData::Text { .. } | super::NodeData::Comment { .. } => (false, false),
                 _ => return false,
             };
             (
@@ -956,6 +972,7 @@ impl DomTree {
                 cnode.next_sibling,
                 cnode.first_child,
                 is_ss,
+                has_id,
             )
         };
         if let Some(op) = old_parent {
@@ -1072,11 +1089,14 @@ impl DomTree {
         }
         inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
         inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-        inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+        if child_has_id {
+            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+        }
         if child_is_ss {
             inner.within_stylesheet_epoch_gen = inner.within_stylesheet_epoch_gen.wrapping_add(1);
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        super::id_index::maybe_invalidate_exact_attr_on_insert(&mut inner, child_id);
         true
     }
 
@@ -1141,8 +1161,13 @@ impl DomTree {
         }
 
         // Retarget `parent` on every spliced top-level child and stamp caches.
+        let mut any_may_have_id = false;
         let mut cur = Some(first_k);
         while let Some(kid) = cur {
+            if !any_may_have_id && super::id_index::subtree_may_have_id(&inner, kid) {
+                any_may_have_id = true;
+            }
+            super::id_index::maybe_invalidate_exact_attr_on_insert(&mut inner, kid);
             let next = if let Some(Some(kn)) = inner.nodes.get_mut(kid.index()) {
                 kn.parent = Some(parent_id);
                 kn.next_sibling
@@ -1186,13 +1211,18 @@ impl DomTree {
                 d.parent_zone(parent_id);
             });
         }
+        if any_may_have_id {
+            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+        }
         if anc.connected {
             inner.bump_main_layout_epoch();
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
+            if !anc.crossed_shadow {
+                super::id_index::invalidate_detached_cache_if_connected_light(&mut inner);
+            }
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
             inner.within_stylesheet_epoch_gen = inner.within_stylesheet_epoch_gen.wrapping_add(1);
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);

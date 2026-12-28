@@ -52,10 +52,115 @@ impl Hasher for FxByteHasher {
     }
 }
 
-pub(crate) type PrivKeyMap =
-    HashMap<Box<[u8]>, v8::Global<v8::Private>, BuildHasherDefault<FxByteHasher>>;
-
 const PRIV_KEY_CACHE_CAP: usize = 512;
+const PRIV_CACHE_SETS: usize = 256;
+const PRIV_EMPTY: u16 = u16::MAX;
+
+struct PrivKeyEntry {
+    key: Box<[u8]>,
+    global: v8::Global<v8::Private>,
+}
+
+/// Fast 256-set × 2-way L1-hot direct cache (1 KB) backed by `entries` +
+/// overflow `HashMap`, avoiding per-call byte-loop hashing and HashMap probing
+/// for hot `priv_key_bytes` lookups.
+pub(crate) struct PrivKeyMap {
+    sets: [(u16, u16); PRIV_CACHE_SETS],
+    entries: Vec<PrivKeyEntry>,
+    overflow: HashMap<Box<[u8]>, u16, BuildHasherDefault<FxByteHasher>>,
+}
+
+impl Default for PrivKeyMap {
+    fn default() -> Self {
+        Self {
+            sets: [(PRIV_EMPTY, PRIV_EMPTY); PRIV_CACHE_SETS],
+            entries: Vec::new(),
+            overflow: HashMap::default(),
+        }
+    }
+}
+
+#[inline(always)]
+fn priv_key_bucket(name: &[u8]) -> usize {
+    let len = name.len();
+    let tail = if len >= 8 {
+        let off = len - 8;
+        u64::from_ne_bytes([
+            name[off],
+            name[off + 1],
+            name[off + 2],
+            name[off + 3],
+            name[off + 4],
+            name[off + 5],
+            name[off + 6],
+            name[off + 7],
+        ])
+    } else if len >= 4 {
+        let off = len - 4;
+        u64::from(u32::from_ne_bytes([
+            name[off],
+            name[off + 1],
+            name[off + 2],
+            name[off + 3],
+        ]))
+    } else if len > 0 {
+        u64::from(name[0]) | (u64::from(name[len - 1]) << 8)
+    } else {
+        0
+    };
+    let head = if len >= 12 {
+        u64::from(u32::from_ne_bytes([name[7], name[8], name[9], name[10]]))
+    } else {
+        0
+    };
+    ((tail ^ head.rotate_left(17) ^ (len as u64)).wrapping_mul(0x517c_c1b7_2722_0a95) >> 56)
+        as usize
+}
+
+impl PrivKeyMap {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline(always)]
+    fn contains_key(&self, name: &[u8]) -> bool {
+        self.get(name).is_some()
+    }
+
+    #[inline(always)]
+    fn get(&self, name: &[u8]) -> Option<&v8::Global<v8::Private>> {
+        let (i0, i1) = self.sets[priv_key_bucket(name)];
+        if i0 != PRIV_EMPTY {
+            let e0 = &self.entries[i0 as usize];
+            if e0.key.as_ref() == name {
+                return Some(&e0.global);
+            }
+            if i1 != PRIV_EMPTY {
+                let e1 = &self.entries[i1 as usize];
+                if e1.key.as_ref() == name {
+                    return Some(&e1.global);
+                }
+                if let Some(&idx) = self.overflow.get(name) {
+                    return Some(&self.entries[idx as usize].global);
+                }
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: Box<[u8]>, global: v8::Global<v8::Private>) {
+        if self.entries.len() >= PRIV_KEY_CACHE_CAP || self.overflow.contains_key(key.as_ref()) {
+            return;
+        }
+        let b = priv_key_bucket(&key);
+        let idx = self.entries.len() as u16;
+        self.overflow.insert(key.clone(), idx);
+        self.entries.push(PrivKeyEntry { key, global });
+        let (i0, _) = self.sets[b];
+        self.sets[b] = (idx, i0);
+    }
+}
 
 /// Isolate-slot owner for cached `v8::Global<v8::Private>` handles.
 ///

@@ -69,6 +69,557 @@ pub struct PdfGlyph {
 type AsciiMasks = ([u64; 2], [u64; 2], Option<[u64; 2]>);
 type AdvanceCache = FxHashMap<(u64, u32, u8), FxHashMap<Box<str>, f32>>;
 
+/// Precomputed bit-exact ASCII shaping table for one SFNT face (`0x20..=0x7E`):
+/// captures post-GSUB (`SingleSubst`) unscaled advances, conservative ligature
+/// pair triggers (`LigatureSubst`), and optional `95×95` GPOS `PairPos`
+/// horizontal kerning adjustments (`vf1=X_ADVANCE, vf2=0`). Any face with AAT
+/// shaping (`morx`/`kerx`/`kern`), variable axes (`fvar`), FeatureVariations,
+/// or unsupported ASCII lookups safely returns `None` and falls back to swash.
+struct AsciiFastTable {
+    upem: u16,
+    adv: [f32; 95],
+    unsafe_mask: [u64; 2],
+    lig_first: [u64; 2],
+    lig_second: [u64; 2],
+    kern: Option<Box<[i16; 95 * 95]>>,
+}
+
+#[inline]
+fn ot_u16(d: &[u8], off: usize) -> Option<u16> {
+    let b = d.get(off..off.checked_add(2)?)?;
+    Some(u16::from_be_bytes([b[0], b[1]]))
+}
+
+#[inline]
+fn ot_u32(d: &[u8], off: usize) -> Option<u32> {
+    let b = d.get(off..off.checked_add(4)?)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+#[inline]
+fn set_ascii_bit(mask: &mut [u64; 2], b: u8) {
+    mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+}
+
+#[inline]
+fn has_ascii_bit(mask: &[u64; 2], b: u8) -> bool {
+    b < 128 && (mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+}
+
+fn ot_coverage_index(data: &[u8], cov_off: usize, gid: u16) -> Option<u16> {
+    let fmt = ot_u16(data, cov_off)?;
+    let count = ot_u16(data, cov_off.checked_add(2)?)? as usize;
+    let (mut lo, mut hi) = (0usize, count);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if fmt == 1 {
+            let g = ot_u16(data, cov_off.checked_add(4 + mid * 2)?)?;
+            match gid.cmp(&g) {
+                std::cmp::Ordering::Less => hi = mid,
+                std::cmp::Ordering::Greater => lo = mid + 1,
+                std::cmp::Ordering::Equal => return Some(mid as u16),
+            }
+        } else if fmt == 2 {
+            let rec = cov_off.checked_add(4 + mid * 6)?;
+            let (start, end) = (ot_u16(data, rec)?, ot_u16(data, rec + 2)?);
+            if gid < start {
+                hi = mid;
+            } else if gid > end {
+                lo = mid + 1;
+            } else {
+                return Some(ot_u16(data, rec + 4)?.wrapping_add(gid - start));
+            }
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn ot_class_def(data: &[u8], cd_off: usize, gid: u16) -> u16 {
+    match ot_u16(data, cd_off).unwrap_or(0) {
+        1 => {
+            let (Some(start), Some(count)) = (ot_u16(data, cd_off + 2), ot_u16(data, cd_off + 4))
+            else {
+                return 0;
+            };
+            if gid >= start && (gid - start) < count {
+                ot_u16(data, cd_off + 6 + (gid - start) as usize * 2).unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        2 => {
+            let (mut lo, mut hi) = (0usize, ot_u16(data, cd_off + 2).unwrap_or(0) as usize);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let rec = cd_off + 4 + mid * 6;
+                let (Some(start), Some(end)) = (ot_u16(data, rec), ot_u16(data, rec + 2)) else {
+                    return 0;
+                };
+                if gid < start {
+                    hi = mid;
+                } else if gid > end {
+                    lo = mid + 1;
+                } else {
+                    return ot_u16(data, rec + 4).unwrap_or(0);
+                }
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+/// Collect sorted unique lookup indices for `latn` (fallback `DFLT`) default
+/// LangSys matching `active_tags` (plus requiredFeatureIndex), mirroring
+/// `diting_swash`'s `Script::Latin`, `lang = None` feature selection.
+fn ot_collect_lookups(table: &[u8], active_tags: &[[u8; 4]]) -> Option<(Vec<u16>, usize, bool)> {
+    let (major, minor) = (ot_u16(table, 0)?, ot_u16(table, 2)?);
+    if (major > 1 || minor >= 1) && ot_u32(table, 10)? != 0 {
+        return None;
+    }
+    let (sl, fl, ll) = (
+        ot_u16(table, 4)? as usize,
+        ot_u16(table, 6)? as usize,
+        ot_u16(table, 8)? as usize,
+    );
+    let sc = ot_u16(table, sl)? as usize;
+    let mut script_off = None;
+    'find_script: for want in [*b"latn", *b"DFLT"] {
+        for i in 0..sc {
+            let rec = sl.checked_add(2 + i * 6)?;
+            if table.get(rec..rec + 4)? == want {
+                script_off = Some(sl.checked_add(ot_u16(table, rec + 4)? as usize)?);
+                break 'find_script;
+            }
+        }
+    }
+    let Some(soff) = script_off else {
+        return Some((Vec::new(), ll, false));
+    };
+    let def_lang = ot_u16(table, soff)? as usize;
+    if def_lang == 0 {
+        return Some((Vec::new(), ll, false));
+    }
+    let ls = soff.checked_add(def_lang)?;
+    let (req, fc, fcount) = (
+        ot_u16(table, ls + 2)?,
+        ot_u16(table, ls + 4)? as usize,
+        ot_u16(table, fl)? as usize,
+    );
+    let mut lookups = Vec::new();
+    let mut has_vrt2 = false;
+    let mut visit_feat = |fi: u16, forced: bool| -> Option<()> {
+        let fi = fi as usize;
+        if fi >= fcount {
+            return None;
+        }
+        let rec = fl.checked_add(2 + fi * 6)?;
+        let tag = table.get(rec..rec + 4)?;
+        if tag == b"vrt2" {
+            has_vrt2 = true;
+        }
+        if forced || active_tags.iter().any(|t| t == tag) {
+            let foff = fl.checked_add(ot_u16(table, rec + 4)? as usize)?;
+            let lc = ot_u16(table, foff + 2)? as usize;
+            for j in 0..lc {
+                lookups.push(ot_u16(table, foff.checked_add(4 + j * 2)?)?);
+            }
+        }
+        Some(())
+    };
+    if req != 0xFFFF {
+        visit_feat(req, true)?;
+    }
+    for i in 0..fc {
+        visit_feat(ot_u16(table, ls.checked_add(6 + i * 2)?)?, false)?;
+    }
+    lookups.sort_unstable();
+    lookups.dedup();
+    Some((lookups, ll, has_vrt2))
+}
+
+fn ot_record_kern(
+    kern: &mut Option<Box<[i16; 95 * 95]>>,
+    matched_pair: &mut Option<Box<[bool; 95 * 95]>>,
+    slot: usize,
+    xadv: Option<i16>,
+) -> Option<()> {
+    if let Some(mp) = matched_pair.as_deref_mut() {
+        if mp[slot] {
+            return Some(());
+        }
+        mp[slot] = true;
+    }
+    if let Some(dx) = xadv
+        && dx != 0
+    {
+        let kt = kern.get_or_insert_with(|| Box::new([0i16; 95 * 95]));
+        kt[slot] = kt[slot].checked_add(dx)?;
+    }
+    Some(())
+}
+
+impl AsciiFastTable {
+    fn build(font: FontRef<'_>) -> Option<Self> {
+        use diting_swash::tag_from_bytes as tag;
+        // Reject AAT shaping, legacy `kern`, or variable fonts — fall back to swash.
+        if font.table(tag(b"morx")).is_some()
+            || font.table(tag(b"kerx")).is_some()
+            || font.table(tag(b"kern")).is_some()
+            || font.table(tag(b"fvar")).is_some()
+        {
+            return None;
+        }
+        let gm = font.glyph_metrics(&[]);
+        let upem = gm.units_per_em();
+        if upem == 0 {
+            return None;
+        }
+        let cmap = font.charmap();
+        let mut gids = [0u16; 95];
+        let mut unsafe_mask = [0u64; 2];
+        let (mut lig_first, mut lig_second) = ([0u64; 2], [0u64; 2]);
+        for (i, slot) in gids.iter_mut().enumerate() {
+            let b = (0x20 + i) as u8;
+            let gid = cmap.map(b as char);
+            *slot = gid;
+            if gid == 0 {
+                set_ascii_bit(&mut unsafe_mask, b);
+            }
+        }
+        let gdef = font.table(tag(b"GDEF"));
+        let mark_gdef_marks = |gids: &[u16; 95], unsafe_mask: &mut [u64; 2]| {
+            if let Some(gd) = gdef
+                && let Some(classes) = ot_u16(gd, 4).map(usize::from)
+                && classes != 0
+            {
+                for (i, &gid) in gids.iter().enumerate() {
+                    if gid != 0 && ot_class_def(gd, classes, gid) == 3 {
+                        set_ascii_bit(unsafe_mask, (0x20 + i) as u8);
+                    }
+                }
+            }
+        };
+        mark_gdef_marks(&gids, &mut unsafe_mask);
+
+        let mut gsub_has_vrt2 = false;
+        if let Some(gsub) = font.table(tag(b"GSUB")) {
+            const GSUB_TAGS: [[u8; 4]; 11] = [
+                *b"calt", *b"ccmp", *b"clig", *b"liga", *b"locl", *b"rvrn", *b"curs", *b"dist",
+                *b"kern", *b"mark", *b"mkmk",
+            ];
+            let (lookups, ll, has_vrt2) = ot_collect_lookups(gsub, &GSUB_TAGS)?;
+            gsub_has_vrt2 = has_vrt2;
+            let lcount = ot_u16(gsub, ll)? as usize;
+            for li in lookups {
+                if (li as usize) >= lcount {
+                    return None;
+                }
+                let loff = ll.checked_add(ot_u16(gsub, ll + 2 + li as usize * 2)? as usize)?;
+                let (ltype, sub_count) = (ot_u16(gsub, loff)?, ot_u16(gsub, loff + 4)? as usize);
+                let mut applied = [false; 95];
+                for s in 0..sub_count {
+                    let mut soff = loff.checked_add(ot_u16(gsub, loff + 6 + s * 2)? as usize)?;
+                    let mut stype = ltype;
+                    if stype == 7 {
+                        if ot_u16(gsub, soff)? != 1 {
+                            return None;
+                        }
+                        stype = ot_u16(gsub, soff + 2)?;
+                        soff = soff.checked_add(ot_u32(gsub, soff + 4)? as usize)?;
+                    }
+                    let cov = soff.checked_add(ot_u16(gsub, soff + 2)? as usize)?;
+                    match stype {
+                        1 => {
+                            let fmt = ot_u16(gsub, soff)?;
+                            for (gid, done) in gids.iter_mut().zip(&mut applied) {
+                                if *gid == 0 || *done {
+                                    continue;
+                                }
+                                let Some(ci) = ot_coverage_index(gsub, cov, *gid) else {
+                                    continue;
+                                };
+                                match fmt {
+                                    1 => {
+                                        *gid =
+                                            gid.wrapping_add_signed(ot_u16(gsub, soff + 4)? as i16);
+                                        *done = true;
+                                    }
+                                    2 if ci < ot_u16(gsub, soff + 4)? => {
+                                        *gid = ot_u16(gsub, soff + 6 + ci as usize * 2)?;
+                                        *done = true;
+                                    }
+                                    2 => {}
+                                    _ => return None,
+                                }
+                            }
+                        }
+                        4 => {
+                            if ot_u16(gsub, soff)? != 1 {
+                                return None;
+                            }
+                            let set_count = ot_u16(gsub, soff + 4)?;
+                            for (i, &g1) in gids.iter().enumerate() {
+                                let Some(ci) = (g1 != 0)
+                                    .then(|| ot_coverage_index(gsub, cov, g1))
+                                    .flatten()
+                                else {
+                                    continue;
+                                };
+                                if ci >= set_count {
+                                    return None;
+                                }
+                                let lset =
+                                    soff.checked_add(
+                                        ot_u16(gsub, soff + 6 + ci as usize * 2)? as usize
+                                    )?;
+                                for k in 0..ot_u16(gsub, lset)? as usize {
+                                    let lig =
+                                        lset.checked_add(ot_u16(gsub, lset + 2 + k * 2)? as usize)?;
+                                    if ot_u16(gsub, lig + 2)? < 2 {
+                                        set_ascii_bit(&mut unsafe_mask, (0x20 + i) as u8);
+                                    } else {
+                                        let comp0 = ot_u16(gsub, lig + 4)?;
+                                        for (j, &g2) in gids.iter().enumerate() {
+                                            if g2 == comp0 {
+                                                set_ascii_bit(&mut lig_first, (0x20 + i) as u8);
+                                                set_ascii_bit(&mut lig_second, (0x20 + j) as u8);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        2 | 3 => {
+                            for (i, &gid) in gids.iter().enumerate() {
+                                if gid != 0 && ot_coverage_index(gsub, cov, gid).is_some() {
+                                    set_ascii_bit(&mut unsafe_mask, (0x20 + i) as u8);
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            mark_gdef_marks(&gids, &mut unsafe_mask);
+        }
+
+        let mut adv = [0.0f32; 95];
+        for (a, &g) in adv.iter_mut().zip(&gids) {
+            if g != 0 {
+                *a = gm.advance_width(g);
+            }
+        }
+
+        let mut kern: Option<Box<[i16; 95 * 95]>> = None;
+        if let Some(gpos) = font.table(tag(b"GPOS")) {
+            const GPOS_TAGS: [[u8; 4]; 14] = [
+                *b"calt", *b"ccmp", *b"clig", *b"liga", *b"locl", *b"rvrn", *b"curs", *b"dist",
+                *b"kern", *b"mark", *b"mkmk", *b"vrt2", *b"rtlm", *b"vert",
+            ];
+            let tags = if gsub_has_vrt2 {
+                &GPOS_TAGS[..13]
+            } else {
+                &GPOS_TAGS[..]
+            };
+            let (lookups, ll, _) = ot_collect_lookups(gpos, tags)?;
+            let lcount = ot_u16(gpos, ll)? as usize;
+            for li in lookups {
+                if (li as usize) >= lcount {
+                    return None;
+                }
+                let loff = ll.checked_add(ot_u16(gpos, ll + 2 + li as usize * 2)? as usize)?;
+                let (ltype, sub_count) = (ot_u16(gpos, loff)?, ot_u16(gpos, loff + 4)? as usize);
+                let mut matched_pair: Option<Box<[bool; 95 * 95]>> = None;
+                for s in 0..sub_count {
+                    let mut soff = loff.checked_add(ot_u16(gpos, loff + 6 + s * 2)? as usize)?;
+                    let mut stype = ltype;
+                    if stype == 9 {
+                        if ot_u16(gpos, soff)? != 1 {
+                            return None;
+                        }
+                        stype = ot_u16(gpos, soff + 2)?;
+                        soff = soff.checked_add(ot_u32(gpos, soff + 4)? as usize)?;
+                    }
+                    let cov = soff.checked_add(ot_u16(gpos, soff + 2)? as usize)?;
+                    match stype {
+                        2 => {
+                            let (fmt, vf1, vf2) = (
+                                ot_u16(gpos, soff)?,
+                                ot_u16(gpos, soff + 4)?,
+                                ot_u16(gpos, soff + 6)?,
+                            );
+                            if (vf1 & !0x0004) != 0 || vf2 != 0 {
+                                if gids
+                                    .iter()
+                                    .any(|&g| g != 0 && ot_coverage_index(gpos, cov, g).is_some())
+                                {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            let has_xadv = (vf1 & 0x0004) != 0;
+                            let vsize = (vf1.count_ones() as usize + vf2.count_ones() as usize) * 2;
+                            if sub_count > 1 && matched_pair.is_none() {
+                                matched_pair = Some(Box::new([false; 95 * 95]));
+                            }
+                            match fmt {
+                                1 => {
+                                    let pset_count = ot_u16(gpos, soff + 8)?;
+                                    let rec_size = 2 + vsize;
+                                    for (i, &g1) in gids.iter().enumerate() {
+                                        let Some(ci) = (g1 != 0)
+                                            .then(|| ot_coverage_index(gpos, cov, g1))
+                                            .flatten()
+                                        else {
+                                            continue;
+                                        };
+                                        if ci >= pset_count {
+                                            return None;
+                                        }
+                                        let pset = soff.checked_add(ot_u16(
+                                            gpos,
+                                            soff + 10 + ci as usize * 2,
+                                        )?
+                                            as usize)?;
+                                        let pv_count = ot_u16(gpos, pset)? as usize;
+                                        for (j, &g2) in gids.iter().enumerate() {
+                                            if g2 == 0 {
+                                                continue;
+                                            }
+                                            let (mut lo, mut hi, mut found) = (0, pv_count, None);
+                                            while lo < hi {
+                                                let mid = (lo + hi) / 2;
+                                                let roff = pset.checked_add(2 + mid * rec_size)?;
+                                                match g2.cmp(&ot_u16(gpos, roff)?) {
+                                                    std::cmp::Ordering::Less => hi = mid,
+                                                    std::cmp::Ordering::Greater => lo = mid + 1,
+                                                    std::cmp::Ordering::Equal => {
+                                                        found = Some(roff);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if let Some(roff) = found {
+                                                let dx = if has_xadv {
+                                                    Some(ot_u16(gpos, roff + 2)? as i16)
+                                                } else {
+                                                    None
+                                                };
+                                                ot_record_kern(
+                                                    &mut kern,
+                                                    &mut matched_pair,
+                                                    i * 95 + j,
+                                                    dx,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                                2 => {
+                                    let cd1 = soff.checked_add(ot_u16(gpos, soff + 8)? as usize)?;
+                                    let cd2 = soff.checked_add(ot_u16(gpos, soff + 10)? as usize)?;
+                                    let c1_count = ot_u16(gpos, soff + 12)? as usize;
+                                    let c2_count = ot_u16(gpos, soff + 14)? as usize;
+                                    let mut c2_of = [0usize; 95];
+                                    for (slot, &g) in c2_of.iter_mut().zip(&gids) {
+                                        if g != 0 {
+                                            *slot = ot_class_def(gpos, cd2, g) as usize;
+                                        }
+                                    }
+                                    for (i, &g1) in gids.iter().enumerate() {
+                                        if g1 == 0 || ot_coverage_index(gpos, cov, g1).is_none() {
+                                            continue;
+                                        }
+                                        let c1 = ot_class_def(gpos, cd1, g1) as usize;
+                                        if c1 >= c1_count {
+                                            continue;
+                                        }
+                                        for (j, (&g2, &c2)) in gids.iter().zip(&c2_of).enumerate() {
+                                            if g2 == 0 || c2 >= c2_count {
+                                                continue;
+                                            }
+                                            let dx = if has_xadv {
+                                                let roff = soff.checked_add(
+                                                    16 + (c1 * c2_count + c2) * vsize,
+                                                )?;
+                                                Some(ot_u16(gpos, roff)? as i16)
+                                            } else {
+                                                None
+                                            };
+                                            ot_record_kern(
+                                                &mut kern,
+                                                &mut matched_pair,
+                                                i * 95 + j,
+                                                dx,
+                                            )?;
+                                        }
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        1 | 3 | 4 | 5 | 6 => {
+                            for (i, &gid) in gids.iter().enumerate() {
+                                if gid != 0 && ot_coverage_index(gpos, cov, gid).is_some() {
+                                    set_ascii_bit(&mut unsafe_mask, (0x20 + i) as u8);
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            upem,
+            adv,
+            unsafe_mask,
+            lig_first,
+            lig_second,
+            kern,
+        })
+    }
+
+    #[inline]
+    fn advance_width(&self, bytes: &[u8], font_size: f32) -> Option<f32> {
+        let len = bytes.len();
+        if len == 0 {
+            return Some(0.0);
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            if !(0x20..=0x7E).contains(&b) || has_ascii_bit(&self.unsafe_mask, b) {
+                return None;
+            }
+            if has_ascii_bit(&self.lig_first, b)
+                && i + 1 < len
+                && has_ascii_bit(&self.lig_second, bytes[i + 1])
+            {
+                return None;
+            }
+        }
+        let scale = font_size / self.upem as f32;
+        let mut total = 0.0f32;
+        if let Some(kern) = self.kern.as_deref() {
+            let mut prev = (bytes[0] - 0x20) as usize;
+            for &b in &bytes[1..] {
+                let cur = (b - 0x20) as usize;
+                total += (kern[prev * 95 + cur] as f32 + self.adv[prev]) * scale;
+                prev = cur;
+            }
+            total += self.adv[prev] * scale;
+        } else {
+            for &b in bytes {
+                total += self.adv[(b - 0x20) as usize] * scale;
+            }
+        }
+        Some(total)
+    }
+}
+
 /// A regular/bold face pair loaded from raw TTF/OTF bytes.
 ///
 /// Deliberately minimal: one family, two weights, index-0 face. Weight
@@ -104,6 +655,9 @@ pub struct FontBook {
     /// `(ascent/upem, descent.abs()/upem, leading.abs()/upem)` so
     /// `FontBook::metrics` avoids re-parsing TTF tables on every text leaf.
     primary_metrics_norm: std::sync::OnceLock<[Option<(f32, f32, f32)>; 2]>,
+    /// Precomputed bit-exact ASCII shaping tables `[regular, bold, mono]`
+    /// avoiding `diting_swash` + TLS cache overhead on printable ASCII words.
+    ascii_fast: std::sync::OnceLock<[Option<AsciiFastTable>; 3]>,
 }
 
 /// Hash a book's whole face set into the cache identity (see
@@ -141,7 +695,7 @@ thread_local! {
 }
 
 const NORMAL_LH_RATIOS_MAX: usize = 256;
-const ADVANCE_CACHE_BUCKET_MAX: usize = 4096;
+const ADVANCE_CACHE_BUCKET_MAX: usize = 16_384;
 const ADVANCE_CACHE_BUCKETS_MAX: usize = 128;
 
 /// Reset thread-local text shaping, outline scaling, web-font, line-height
@@ -175,7 +729,7 @@ pub fn clear_thread_text_caches() {
 /// working sets warm while preventing multi-suite RSS growth.
 pub fn trim_thread_text_caches() {
     const ADVANCE_TRIM_BUCKETS: usize = 32;
-    const ADVANCE_TRIM_ENTRIES: usize = 8_192;
+    const ADVANCE_TRIM_ENTRIES: usize = 24_576;
     const RASTER_TRIM_BYTES: usize = 4 * 1024 * 1024;
     ADVANCE_CACHE.with(|cache| {
         let should_clear = {
@@ -190,6 +744,7 @@ pub fn trim_thread_text_caches() {
         }
     });
     wrap::trim_run_tokens_cache();
+    crate::web_fonts::trim_thread_caches();
     raster::trim_raster_cache_if_above(RASTER_TRIM_BYTES);
 }
 
@@ -215,6 +770,7 @@ impl FontBook {
             keys: std::sync::OnceLock::new(),
             ascii_caps: std::sync::OnceLock::new(),
             primary_metrics_norm: std::sync::OnceLock::new(),
+            ascii_fast: std::sync::OnceLock::new(),
         })
     }
 
@@ -253,6 +809,7 @@ impl FontBook {
         self.keys = std::sync::OnceLock::new();
         self.ascii_caps = std::sync::OnceLock::new();
         self.primary_metrics_norm = std::sync::OnceLock::new();
+        self.ascii_fast = std::sync::OnceLock::new();
         self
     }
 
@@ -276,6 +833,7 @@ impl FontBook {
         self.keys = std::sync::OnceLock::new();
         self.ascii_caps = std::sync::OnceLock::new();
         self.primary_metrics_norm = std::sync::OnceLock::new();
+        self.ascii_fast = std::sync::OnceLock::new();
         self
     }
 
@@ -414,56 +972,14 @@ impl FontBook {
         } else {
             None
         };
-        let fallbacks: Vec<Option<FontRef>> =
-            self.fallbacks.iter().map(|b| self.font_ref(b)).collect();
-        let covers = |f: Option<FontRef>, ch: char| -> bool {
+        let mut fallbacks: Option<Vec<Option<FontRef<'_>>>> = None;
+        let covers = |f: Option<FontRef<'_>>, ch: char| -> bool {
             // GlyphId is a plain u16 alias; 0 is .notdef.
             f.map(|f| f.charmap().map(ch) != 0).unwrap_or(false)
-        };
-        let pick = |ch: char| -> FaceSel {
-            // A mono run sends every char the mono face covers to it (ASCII —
-            // the point of the face); the rest falls through to the primary
-            // pair, then the fallback tails — the browser per-char cascade
-            // (code blocks with Chinese comments render CJK in the CJK face).
-            // No mono face (or mono=false): this arm never fires.
-            if covers(mono_face, ch) {
-                return FaceSel::Mono;
-            }
-            if let Some(slot) = han
-                && han::is_han_ideograph(ch)
-            {
-                if self.primary_slot == Some(slot) && covers(primary, ch) {
-                    return FaceSel::Primary;
-                }
-                for (i, f) in fallbacks.iter().enumerate() {
-                    if self.fallback_slots.get(i) == Some(&Some(slot)) && covers(*f, ch) {
-                        return FaceSel::Fallback(i);
-                    }
-                }
-                // No same-slot face covers this ideograph: fall through
-                // to the plain cascade (a ja page without a ja face
-                // renders SC glyphs — today's behavior).
-            }
-            if covers(primary, ch) {
-                return FaceSel::Primary;
-            }
-            for (i, f) in fallbacks.iter().enumerate() {
-                if covers(*f, ch) {
-                    return FaceSel::Fallback(i);
-                }
-            }
-            FaceSel::Primary
         };
         let mut out: Vec<(FaceSel, &str)> = Vec::new();
         let mut start = 0usize;
         let mut cur: Option<FaceSel> = None;
-        let covers_sel = |sel: FaceSel, ch: char| -> bool {
-            match sel {
-                FaceSel::Primary => covers(primary, ch),
-                FaceSel::Mono => covers(mono_face, ch),
-                FaceSel::Fallback(i) => covers(fallbacks[i], ch),
-            }
-        };
         for (i, ch) in text.char_indices() {
             // A variation selector (U+FE00..=U+FE0F) is default-ignorable:
             // it only modifies the presentation of the base before it. It
@@ -475,7 +991,17 @@ impl FontBook {
             // and even riding, an unmapped selector shapes as .notdef.
             if matches!(ch, '\u{FE00}'..='\u{FE0F}') {
                 if let Some(sel) = cur {
-                    if covers_sel(sel, ch) {
+                    let covered = match sel {
+                        FaceSel::Primary => covers(primary, ch),
+                        FaceSel::Mono => covers(mono_face, ch),
+                        FaceSel::Fallback(idx) => {
+                            let fbs = fallbacks.get_or_insert_with(|| {
+                                self.fallbacks.iter().map(|b| self.font_ref(b)).collect()
+                            });
+                            covers(fbs[idx], ch)
+                        }
+                    };
+                    if covered {
                         continue;
                     }
                     out.push((sel, &text[start..i]));
@@ -484,7 +1010,41 @@ impl FontBook {
                 cur = None;
                 continue;
             }
-            let sel = pick(ch);
+            let sel = if covers(mono_face, ch) {
+                FaceSel::Mono
+            } else {
+                let mut picked = None;
+                if let Some(slot) = han
+                    && han::is_han_ideograph(ch)
+                {
+                    if self.primary_slot == Some(slot) && covers(primary, ch) {
+                        picked = Some(FaceSel::Primary);
+                    } else {
+                        let fbs = fallbacks.get_or_insert_with(|| {
+                            self.fallbacks.iter().map(|b| self.font_ref(b)).collect()
+                        });
+                        for (fi, f) in fbs.iter().enumerate() {
+                            if self.fallback_slots.get(fi) == Some(&Some(slot)) && covers(*f, ch) {
+                                picked = Some(FaceSel::Fallback(fi));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(sel) = picked {
+                    sel
+                } else if covers(primary, ch) {
+                    FaceSel::Primary
+                } else {
+                    let fbs = fallbacks.get_or_insert_with(|| {
+                        self.fallbacks.iter().map(|b| self.font_ref(b)).collect()
+                    });
+                    fbs.iter()
+                        .enumerate()
+                        .find_map(|(fi, f)| covers(*f, ch).then_some(FaceSel::Fallback(fi)))
+                        .unwrap_or(FaceSel::Primary)
+                }
+            };
             match cur {
                 Some(prev) if prev == sel => continue,
                 Some(prev) => {
@@ -499,6 +1059,39 @@ impl FontBook {
             out.push((prev, &text[start..]));
         }
         out
+    }
+
+    #[inline]
+    fn ascii_fast_tables(&self) -> &[Option<AsciiFastTable>; 3] {
+        self.ascii_fast.get_or_init(|| {
+            [
+                self.font_ref(&self.regular).and_then(AsciiFastTable::build),
+                self.font_ref(&self.bold).and_then(AsciiFastTable::build),
+                self.mono
+                    .as_deref()
+                    .and_then(|b| self.font_ref(b))
+                    .and_then(AsciiFastTable::build),
+            ]
+        })
+    }
+
+    #[inline]
+    fn ascii_fast_advance(
+        &self,
+        text: &str,
+        font_size: f32,
+        bold: bool,
+        mono: bool,
+    ) -> Option<f32> {
+        let tables = self.ascii_fast_tables();
+        let slot = if mono && self.mono.is_some() {
+            2
+        } else {
+            usize::from(bold)
+        };
+        tables[slot]
+            .as_ref()
+            .and_then(|t| t.advance_width(text.as_bytes(), font_size))
     }
 
     /// Shaped advance of `text` at `font_size`, in px. Kerning (GPOS) and
@@ -526,7 +1119,14 @@ impl FontBook {
         if let Some(w) = crate::web_fonts::try_advance_width(text, font_size) {
             return w;
         }
-        let cacheable = text.len() <= 64 && !crate::web_fonts::has_active_web_fonts();
+        // Ultra-fast bit-exact ASCII shaping path: handles printable ASCII
+        // without touching `ADVANCE_CACHE` or `diting_swash::ShapeContext`.
+        if let Some(w) = self.ascii_fast_advance(text, font_size, bold, mono) {
+            return w;
+        }
+        // `try_advance_width` already returned `None`, so this run shapes purely
+        // in `FontBook` and is unaffected by unrelated `@font-face` entries.
+        let cacheable = text.len() <= 64;
         let flags: u8 =
             u8::from(bold) | (u8::from(mono) << 1) | (han.map_or(0, |h| (h as u8 + 1) << 2));
         let fs_bits = font_size.to_bits();
@@ -549,6 +1149,20 @@ impl FontBook {
                     shaper.shape_with(|cluster| total += cluster.advance());
                 });
             }
+        } else if !mono
+            && han.is_none()
+            && let Some(primary) = self.font_ref(self.face(bold))
+            && {
+                let cmap = primary.charmap();
+                text.chars()
+                    .all(|ch| !matches!(ch, '\u{FE00}'..='\u{FE0F}') && cmap.map(ch) != 0)
+            }
+        {
+            SHAPE_CTX.with_borrow_mut(|ctx| {
+                let mut shaper = ctx.builder(primary).size(font_size).build();
+                shaper.add_str(text);
+                shaper.shape_with(|cluster| total += cluster.advance());
+            });
         } else {
             for (sel, seg) in self.segments(text, bold, mono, han) {
                 let bytes = self.face_bytes(sel, bold);
@@ -902,7 +1516,9 @@ mod thread_cache_tests {
         let _held = super::tests::isolated();
         clear_thread_text_caches();
         let book = crate::diting_fonts::font_book();
-        let _ = book.advance_width("small", 14.0, false, false, None);
+        // Use non-ASCII tokens so ADVANCE_CACHE is exercised (pure printable
+        // ASCII is served directly from `AsciiFastTable`).
+        let _ = book.advance_width("café", 14.0, false, false, None);
         trim_thread_text_caches();
         assert!(
             ADVANCE_CACHE.with(|c| !c.borrow().is_empty()),
@@ -910,12 +1526,50 @@ mod thread_cache_tests {
         );
         // Exceed bucket threshold (>32 buckets) and verify trim reclaims.
         for i in 0..40 {
-            let _ = book.advance_width("tok", 10.0 + i as f32, false, false, None);
+            let _ = book.advance_width("日本語", 10.0 + i as f32, false, false, None);
         }
         trim_thread_text_caches();
         assert!(
             ADVANCE_CACHE.with(|c| c.borrow().is_empty()),
             "oversized cross-suite advance cache must be trimmed"
         );
+    }
+
+    #[test]
+    fn ascii_fast_table_matches_swash_bit_for_bit() {
+        let _held = super::tests::isolated();
+        let book = crate::diting_fonts::font_book();
+        let swash_direct = |text: &str, size: f32, bold: bool, mono: bool| -> f32 {
+            let bytes = book.ascii_single_face(text, bold, mono).unwrap();
+            let font = book.font_ref(bytes).unwrap();
+            let mut total = 0.0f32;
+            SHAPE_CTX.with_borrow_mut(|ctx| {
+                let mut shaper = ctx.builder(font).size(size).build();
+                shaper.add_str(text);
+                shaper.shape_with(|cluster| total += cluster.advance());
+            });
+            total
+        };
+        let samples = [
+            " ",
+            "Hello, world!",
+            "AVATAR WAITING To Yo Va We Te Tr Ta LT LY",
+            "0123456789 $-+*/=()[]{}<>:;,.'\"?!@#%^&_|~`\\",
+            "of for from after left before first final offline waffle",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        ];
+        for (bold, mono) in [(false, false), (true, false), (false, true)] {
+            for &size in &[12.0f32, 16.0, 21.5] {
+                for s in samples {
+                    let got = book.advance_width(s, size, bold, mono, None);
+                    let expected = swash_direct(s, size, bold, mono);
+                    assert_eq!(
+                        got.to_bits(),
+                        expected.to_bits(),
+                        "mismatch for {s:?} (size={size}, bold={bold}, mono={mono}): got={got} expected={expected}"
+                    );
+                }
+            }
+        }
     }
 }

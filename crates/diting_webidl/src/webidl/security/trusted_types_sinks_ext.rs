@@ -8,10 +8,12 @@
 mod fast;
 
 use super::{get_proto_obj, wrap_accessor_getter, wrap_accessor_setter, wrap_method};
-pub(super) use fast::scan_head_meta_csp;
 use fast::{
     is_clean_tt_insert_arg, is_clean_tt_insert_parent, is_non_script_zero_tid_elem,
-    scan_iframe_head_meta_csp, tt_zero_tid_pair_clean,
+    scan_iframe_head_meta_csp, try_fast_tt_el_append_prepend,
+};
+pub(super) use fast::{
+    is_tt_el_inner_html_unrestricted, scan_head_meta_csp, tt_zero_tid_pair_clean,
 };
 use std::cell::Cell;
 
@@ -42,8 +44,8 @@ use crate::dom_wrapper::{
 };
 use crate::webidl::core::convert::{illegal_invocation, new_dom_exception};
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_set, idx_bool, idx_fn, idx_obj, priv_get_obj, priv_set,
-    promise_reject as reject_promise, prop_bool, prop_fn, prop_obj, prop_str, prop_u32,
+    as_arr, as_fn, as_obj, as_set, idx_bool, idx_fn, idx_obj, priv_get_obj, priv_key_bytes,
+    priv_set, promise_reject as reject_promise, prop_bool, prop_fn, prop_obj, prop_str, prop_u32,
     set_prop_bool, webidl_cb,
 };
 use crate::webidl::dom::domcore_node::ops_obj;
@@ -64,7 +66,7 @@ use crate::webidl::worker::worker_core::call_method;
 use v8::Local;
 
 const PRIV_NNM_OWNER: &[u8] = b"diting#tt_nnm_owner";
-const PRIV_CACHED_HEAD: &str = "diting#tt_cached_head";
+const PRIV_CACHED_HEAD: &[u8] = b"diting#tt_cached_head";
 const PRIV_IFRAME_TT_FACTORY: &str = "diting#iframe_tt_factory";
 
 pub(super) const EXT_REFS: [RawCb; 11] = [
@@ -86,7 +88,7 @@ pub(super) fn is_doc_head(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    let pk = priv_key(scope, PRIV_CACHED_HEAD);
+    let pk = priv_key_bytes(scope, PRIV_CACHED_HEAD);
     if global.has_private(scope, pk) == Some(true)
         && let Some(h) = global.get_private(scope, pk).filter(|v| v.is_object())
     {
@@ -508,20 +510,53 @@ webidl_cb!(
     /// without ASCII lowercasing, so non-lowercase names (`SRCDOC`, `SRC`, `HREF`)
     /// are not Trusted Types sinks.
     fn cb_tt_set_attr_ns_wrap(scope, args, mut rv) {
+        let this = args.this();
+        let nargs = args.length();
+        // fast-path: non-packed / proxy / < 3 args falls through to `orig.call` below.
+        if nargs >= 3
+            && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+            && nid >= 0
+            && (brand & DOM_BRAND_ELEMENT) != 0
+        {
+            crate::webidl::dom::domcore_elem_attr::set_element_attr_ns_direct(
+                scope,
+                &args,
+                Some((nid, brand)),
+                true,
+            );
+            return;
+        }
         let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
             return;
         };
-        let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-        let has_upper_local = args.length() >= 3
+        let has_upper_local = nargs >= 3
             && args.get(1).to_string(scope).is_some_and(|s| {
-                let qn = s.to_rust_string_lossy(scope);
-                let local = qn.split_once(':').map(|(_, l)| l).unwrap_or(&qn);
-                local.bytes().any(|b| b.is_ascii_uppercase())
+                let mut buf = [0u8; 64];
+                if let Some(qn) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut buf) {
+                    let local = qn.split_once(':').map(|(_, l)| l).unwrap_or(qn);
+                    local.bytes().any(|b| b.is_ascii_uppercase())
+                } else {
+                    let qn = s.to_rust_string_lossy(scope);
+                    let local = qn.split_once(':').map(|(_, l)| l).unwrap_or(&qn);
+                    local.bytes().any(|b| b.is_ascii_uppercase())
+                }
             });
-        let res = if has_upper_local {
-            with_skip_attr_tt_check(|| orig.call(scope, args.this().into(), &fwd))
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let mut stack = [undef; 3];
+        let heap: Vec<Local<v8::Value>>;
+        let fwd: &[Local<v8::Value>] = if nargs <= 3 {
+            for (i, slot) in stack.iter_mut().take(nargs as usize).enumerate() {
+                *slot = args.get(i as i32);
+            }
+            &stack[..nargs as usize]
         } else {
-            orig.call(scope, args.this().into(), &fwd)
+            heap = (0..nargs).map(|i| args.get(i)).collect();
+            &heap
+        };
+        let res = if has_upper_local {
+            with_skip_attr_tt_check(|| orig.call(scope, this.into(), fwd))
+        } else {
+            orig.call(scope, this.into(), fwd)
         };
         if let Some(v) = res {
             rv.set(v);
@@ -999,6 +1034,11 @@ webidl_cb!(
             crate::webidl::dom::domcore_node_tree::node_insert_before_direct(scope, &args, &mut rv);
             return;
         }
+        if (tag == 3 || tag == 4)
+            && try_fast_tt_el_append_prepend(scope, &args, &mut rv, tag == 4)
+        {
+            return;
+        }
         tt_head_insert_slow(scope, &args, &mut rv);
     }
 );
@@ -1087,18 +1127,26 @@ pub(super) fn install_trusted_types_sinks_ext(
             cb_tt_set_html_wrap,
             |_, o| o.into(),
         );
-        for m in ["append", "prepend"] {
-            wrap_method(scope, global, el_p, m, cb_tt_head_insert_wrap, |s, o| {
-                let a = v8::Array::new(s, 6);
-                let tv = v8::Boolean::new(s, true);
-                a.set_index(s, 0, o.into());
-                a.set_index(s, 1, html_sp);
-                a.set_index(s, 2, svg_sp);
-                a.set_index(s, 3, tv.into());
-                a.set_index(s, 4, html_iframe_p);
-                a.set_index(s, 5, html_link_p);
-                a.into()
-            });
+        for (m, tag) in [("append", 3), ("prepend", 4)] {
+            wrap_method_tagged(
+                scope,
+                global,
+                el_p,
+                m,
+                cb_tt_head_insert_wrap,
+                tag,
+                |s, o| {
+                    let a = v8::Array::new(s, 6);
+                    let tv = v8::Boolean::new(s, true);
+                    a.set_index(s, 0, o.into());
+                    a.set_index(s, 1, html_sp);
+                    a.set_index(s, 2, svg_sp);
+                    a.set_index(s, 3, tv.into());
+                    a.set_index(s, 4, html_iframe_p);
+                    a.set_index(s, 5, html_link_p);
+                    a.into()
+                },
+            );
         }
     }
 

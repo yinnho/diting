@@ -947,10 +947,10 @@ pub(crate) fn validate_and_collect_splice_doms(
                     continue;
                 }
             }
-            let mut c = node.first_child;
+            let mut c = node.last_child;
             while let Some(cid) = c {
                 stack.push(cid);
-                c = view.get(cid).and_then(|cn| cn.next_sibling);
+                c = view.get(cid).and_then(|cn| cn.prev_sibling);
             }
         }
         return true;
@@ -969,7 +969,106 @@ pub(crate) fn validate_and_collect_splice_doms(
                 continue;
             }
         }
-        stack.extend(render_children(tree, nid));
+        stack.extend(render_children(tree, nid).into_iter().rev());
+    }
+    true
+}
+
+/// True iff `a` strictly precedes `b` in composed document pre-order (`a != b`).
+fn dom_precedes_composed(tree: &DomTree, a: NodeId, b: NodeId, root_id: NodeId) -> bool {
+    if a == b {
+        return false;
+    }
+    let cap = tree.node_slot_count().min(1024);
+    let mut pa = Vec::with_capacity(16);
+    let mut cur = Some(a);
+    while let Some(id) = cur {
+        pa.push(id);
+        if id == root_id || pa.len() > cap {
+            break;
+        }
+        cur = composed_parent_of(tree, id);
+    }
+    let mut pb = Vec::with_capacity(16);
+    cur = Some(b);
+    while let Some(id) = cur {
+        pb.push(id);
+        if id == root_id || pb.len() > cap {
+            break;
+        }
+        cur = composed_parent_of(tree, id);
+    }
+    pa.reverse();
+    pb.reverse();
+    let mut i = 0;
+    while i < pa.len() && i < pb.len() && pa[i] == pb[i] {
+        i += 1;
+    }
+    if i == pa.len() {
+        return true; // `a` is an ancestor of `b`
+    }
+    if i == pb.len() || i == 0 {
+        return false; // `b` is an ancestor of `a` or disjoint trees
+    }
+    let lca = pa[i - 1];
+    let (ca, cb) = (pa[i], pb[i]);
+    for child in render_children(tree, lca) {
+        if child == ca {
+            return true;
+        }
+        if child == cb {
+            return false;
+        }
+    }
+    false
+}
+
+/// Verify that in-place external OOF slot swaps still match composed DOM
+/// pre-order relative to every sibling OOF child under each containing block.
+pub(crate) fn oof_slot_swaps_preserve_cb_order(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    solved: &SolvedGeometry,
+    root_id: NodeId,
+    reparent_slot_swaps: &[(
+        NodeId,
+        diting_taffy::tree::NodeId,
+        diting_taffy::tree::NodeId,
+    )],
+) -> bool {
+    if reparent_slot_swaps.is_empty() {
+        return true;
+    }
+    for &(oof_dom, old_oof_t, cb_t) in reparent_slot_swaps {
+        if styles.get(&oof_dom).is_none_or(|s| !is_oof_pos(s)) {
+            continue;
+        }
+        let kids = solved.taffy_tree.children_slice(cb_t);
+        let Some(pos) = kids.iter().position(|&c| c == old_oof_t) else {
+            return false;
+        };
+        let is_live_oof = |t: diting_taffy::tree::NodeId| -> Option<NodeId> {
+            let &d = solved.node_map.get(&t)?;
+            if d == oof_dom {
+                return None;
+            }
+            if !styles.get(&d).is_some_and(|s| is_oof_pos(s)) {
+                return None;
+            }
+            tree.with_node(d, |n| n.parent.is_some())
+                .unwrap_or(false)
+                .then_some(d)
+        };
+        if let Some(prev_dom) = kids[..pos].iter().rev().find_map(|&t| is_live_oof(t))
+            && !dom_precedes_composed(tree, prev_dom, oof_dom, root_id)
+        {
+            return false;
+        }
+        if let Some(next_dom) = kids[pos + 1..].iter().find_map(|&t| is_live_oof(t))
+            && !dom_precedes_composed(tree, oof_dom, next_dom, root_id)
+        {
+            return false;
+        }
     }
     true
 }

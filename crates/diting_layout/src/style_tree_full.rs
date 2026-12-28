@@ -231,6 +231,7 @@ impl StyleTree {
         self.animated_nodes.clear();
         self.has_inline_inherit = false;
         let mut tree_has_counters_or_quotes = false;
+        let mut tree_has_slots = false;
         let view = tree.read_view();
         let root_fs_default = diting_css::DEFAULT_ROOT_FONT_SIZE;
         let root_el_fs = match self.within_root {
@@ -244,6 +245,7 @@ impl StyleTree {
                 .find_map(|c| fresh.get(&c).and_then(|s| s.font_size))
                 .unwrap_or(root_fs_default),
         };
+        let root_el_fs_bits = root_el_fs.to_bits();
 
         if !had_previous {
             let n = fresh.len();
@@ -253,7 +255,7 @@ impl StyleTree {
             self.dirty_paint_nodes.reserve(n);
         }
         let mut has_anim = false;
-        let mut arc_hashes: FxHashMap<usize, (u64, u64)> =
+        let mut arc_hashes: FxHashMap<usize, (u64, u64, bool)> =
             FxHashMap::with_capacity_and_hasher(256, Default::default());
         let mut style_eq_cache: FxHashMap<(usize, usize), bool> =
             FxHashMap::with_capacity_and_hasher(256, Default::default());
@@ -263,26 +265,43 @@ impl StyleTree {
                     has_anim = true;
                     self.animated_nodes.insert(nid);
                 }
-                if !tree_has_counters_or_quotes && style_uses_counters_or_quotes(new_cs) {
-                    tree_has_counters_or_quotes = true;
-                }
+                let node_ref = if has_shadows && !tree_has_slots {
+                    let nr = view.get(nid);
+                    if nr.and_then(|n| n.as_element()).is_some_and(|e| {
+                        e.local.as_str() == "slot" && &*e.ns == "http://www.w3.org/1999/xhtml"
+                    }) {
+                        tree_has_slots = true;
+                    }
+                    Some(nr)
+                } else {
+                    None
+                };
+                let get_node = || node_ref.unwrap_or_else(|| view.get(nid));
                 let live_attr_rev = view.attr_rev(nid);
+                let ptr_key = Arc::as_ptr(new_cs) as usize;
                 if had_previous
                     && let Some(old_cs) = self.styles.get(&nid)
                     && Arc::ptr_eq(old_cs, new_cs)
                     && let Some(old_meta) = self.meta.get_mut(&nid)
                 {
-                    if old_meta.nid_raw != nid.raw() || old_meta.attr_rev != live_attr_rev {
-                        let (is_uncacheable, has_inline_inherit) = view
-                            .get(nid)
+                    if !tree_has_counters_or_quotes && style_uses_counters_or_quotes(new_cs) {
+                        tree_has_counters_or_quotes = true;
+                    }
+                    let same_identity =
+                        old_meta.nid_raw == nid.raw() && old_meta.attr_rev == live_attr_rev;
+                    if !same_identity {
+                        let (is_uncacheable, has_inline_inherit) = get_node()
                             .map(inspect_style_node_flags)
                             .unwrap_or((false, false));
                         old_meta.is_uncacheable = is_uncacheable;
                         old_meta.has_inline_inherit = has_inline_inherit;
                         old_meta.attr_rev = live_attr_rev;
-                        old_meta.nid_raw = nid.raw();
+                        if old_meta.nid_raw != nid.raw() {
+                            old_meta.nid_raw = nid.raw();
+                            self.slot_to_node.insert(nid.index() as u32, nid);
+                        }
                     } else if (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
-                        && view.get(nid).is_some_and(is_checkable_input_node)
+                        && get_node().is_some_and(is_checkable_input_node)
                     {
                         self.pure_live_check_nodes.push(nid);
                     }
@@ -295,21 +314,98 @@ impl StyleTree {
                     if old_meta.has_pseudo {
                         self.pseudo_nodes.insert(nid);
                     }
-                    old_meta.child_root_fs_bits = root_el_fs.to_bits();
+                    old_meta.child_root_fs_bits = root_el_fs_bits;
                     old_meta.last_seen = run_gen;
-                    self.slot_to_node.insert(nid.index() as u32, nid);
                     continue;
                 }
-                let ptr_key = Arc::as_ptr(new_cs) as usize;
-                let (new_layout_hash, new_inherited_hash) =
+                let (new_layout_hash, new_inherited_hash, uses_cq) =
                     *arc_hashes.entry(ptr_key).or_insert_with(|| {
                         (
                             style_memo::style_layout_fields_hash(new_cs),
                             style_inherited_hash(new_cs),
+                            style_uses_counters_or_quotes(new_cs),
                         )
                     });
-                let (is_uncacheable, has_inline_inherit) = view
-                    .get(nid)
+                if uses_cq {
+                    tree_has_counters_or_quotes = true;
+                }
+                let has_pseudo = new_cs.pseudos.is_some();
+                if has_pseudo {
+                    self.pseudo_nodes.insert(nid);
+                }
+                if had_previous
+                    && let (Some(old_cs), Some(old_meta)) =
+                        (self.styles.get(&nid), self.meta.get_mut(&nid))
+                {
+                    let same_nid = old_meta.nid_raw == nid.raw();
+                    let same_attr = same_nid && old_meta.attr_rev == live_attr_rev;
+                    let (is_uncacheable, has_inline_inherit) = if same_attr {
+                        (old_meta.is_uncacheable, old_meta.has_inline_inherit)
+                    } else {
+                        get_node()
+                            .map(inspect_style_node_flags)
+                            .unwrap_or((false, false))
+                    };
+                    if has_inline_inherit {
+                        self.has_inline_inherit = true;
+                    }
+                    if is_uncacheable {
+                        self.always_check_nodes.push(nid);
+                    }
+                    let layout_dirty = (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0;
+                    if old_meta.layout_hash != new_layout_hash
+                        || (layout_dirty
+                            && old_meta.attr_rev != live_attr_rev
+                            && get_node().is_some_and(is_checkable_input_node))
+                    {
+                        self.dirty_layout_nodes.push(nid);
+                        self.dirty_paint_nodes.push(nid);
+                    } else if !Arc::ptr_eq(old_cs, new_cs) {
+                        let same = if old_meta.inherited_hash != new_inherited_hash {
+                            false
+                        } else {
+                            let pair = (Arc::as_ptr(old_cs) as usize, ptr_key);
+                            *style_eq_cache
+                                .entry(pair)
+                                .or_insert_with(|| old_cs.as_ref() == new_cs.as_ref())
+                        };
+                        if !same {
+                            if old_meta.attr_rev == live_attr_rev
+                                && get_node().is_some_and(is_checkable_input_node)
+                            {
+                                self.pure_live_check_nodes.push(nid);
+                            }
+                            self.dirty_paint_nodes.push(nid);
+                        } else if layout_dirty
+                            && old_meta.attr_rev == live_attr_rev
+                            && get_node().is_some_and(is_checkable_input_node)
+                        {
+                            self.pure_live_check_nodes.push(nid);
+                        }
+                    } else if layout_dirty
+                        && old_meta.attr_rev == live_attr_rev
+                        && get_node().is_some_and(is_checkable_input_node)
+                    {
+                        self.pure_live_check_nodes.push(nid);
+                    }
+                    if !same_nid {
+                        self.slot_to_node.insert(nid.index() as u32, nid);
+                    }
+                    *old_meta = StyleNodeMeta {
+                        layout_hash: new_layout_hash,
+                        inherited_hash: new_inherited_hash,
+                        child_root_fs_bits: root_el_fs_bits,
+                        zoom_accum_bits: new_cs.zoom_accum.to_bits(),
+                        attr_rev: live_attr_rev,
+                        nid_raw: nid.raw(),
+                        has_pseudo,
+                        is_uncacheable,
+                        has_inline_inherit,
+                        last_seen: run_gen,
+                    };
+                    continue;
+                }
+                let (is_uncacheable, has_inline_inherit) = get_node()
                     .map(inspect_style_node_flags)
                     .unwrap_or((false, false));
                 if has_inline_inherit {
@@ -318,53 +414,10 @@ impl StyleTree {
                 if is_uncacheable {
                     self.always_check_nodes.push(nid);
                 }
-                if new_cs.pseudos.is_some() {
-                    self.pseudo_nodes.insert(nid);
-                }
+                self.dirty_layout_nodes.push(nid);
+                self.dirty_paint_nodes.push(nid);
                 if had_previous {
-                    match (self.styles.get(&nid), self.meta.get(&nid)) {
-                        (Some(old_cs), Some(old_meta)) => {
-                            let is_checkable = view.get(nid).is_some_and(is_checkable_input_node);
-                            let layout_dirty = (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0;
-                            if old_meta.layout_hash != new_layout_hash
-                                || (is_checkable
-                                    && old_meta.attr_rev != live_attr_rev
-                                    && layout_dirty)
-                            {
-                                self.dirty_layout_nodes.push(nid);
-                                self.dirty_paint_nodes.push(nid);
-                            } else if !Arc::ptr_eq(old_cs, new_cs) {
-                                let pair = (Arc::as_ptr(old_cs) as usize, ptr_key);
-                                let same = *style_eq_cache
-                                    .entry(pair)
-                                    .or_insert_with(|| old_cs.as_ref() == new_cs.as_ref());
-                                if !same {
-                                    if is_checkable && old_meta.attr_rev == live_attr_rev {
-                                        self.pure_live_check_nodes.push(nid);
-                                    }
-                                    self.dirty_paint_nodes.push(nid);
-                                } else if is_checkable
-                                    && old_meta.attr_rev == live_attr_rev
-                                    && layout_dirty
-                                {
-                                    self.pure_live_check_nodes.push(nid);
-                                }
-                            } else if is_checkable
-                                && old_meta.attr_rev == live_attr_rev
-                                && layout_dirty
-                            {
-                                self.pure_live_check_nodes.push(nid);
-                            }
-                        }
-                        _ => {
-                            self.dirty_layout_nodes.push(nid);
-                            self.dirty_paint_nodes.push(nid);
-                            self.structural_change = true;
-                        }
-                    }
-                } else {
-                    self.dirty_layout_nodes.push(nid);
-                    self.dirty_paint_nodes.push(nid);
+                    self.structural_change = true;
                 }
                 self.slot_to_node.insert(nid.index() as u32, nid);
                 self.meta.insert(
@@ -372,11 +425,11 @@ impl StyleTree {
                     StyleNodeMeta {
                         layout_hash: new_layout_hash,
                         inherited_hash: new_inherited_hash,
-                        child_root_fs_bits: root_el_fs.to_bits(),
+                        child_root_fs_bits: root_el_fs_bits,
                         zoom_accum_bits: new_cs.zoom_accum.to_bits(),
                         attr_rev: live_attr_rev,
                         nid_raw: nid.raw(),
-                        has_pseudo: new_cs.pseudos.is_some(),
+                        has_pseudo,
                         is_uncacheable,
                         has_inline_inherit,
                         last_seen: run_gen,
@@ -403,6 +456,7 @@ impl StyleTree {
         let root_anchor = self.within_root.unwrap_or_else(|| tree.document());
         tree.clear_dirty_subtree(root_anchor, DIRTY_STYLE_MASK);
         self.tree_has_counters_or_quotes = tree_has_counters_or_quotes;
+        self.tree_has_slots = tree_has_slots;
         self.last_has_animation = has_anim;
         self.last_had_anim_custom = anim_custom.is_some();
         self.last_had_transitions = !transitions.is_empty();

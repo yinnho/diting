@@ -17,9 +17,7 @@ use diting_selectors::matching::{
 use diting_selectors::parser::SelectorList;
 
 use super::super::bloom::AncestorBloom;
-use super::super::rule_compile::{
-    CompiledRule, RuleKey, compile_rule, selector_crosses_shadow, selector_has_part,
-};
+use super::super::rule_compile::{CompiledRule, RuleKey, compile_rule, selector_has_part};
 use super::super::rule_deps::{RuleDepTables, RuleDepTablesBuilder};
 use super::super::{DitingSelector, DomElement};
 pub(in crate::selector) use super::fast_match::RuleBuckets;
@@ -318,6 +316,7 @@ impl Drop for ScratchGuard {
             }
             s.gated_hits.clear();
             s.fast_anc_bloom.clear();
+            s.anc_bloom.clear();
             PROBE_SCRATCH.with(|cell| {
                 let mut slot = cell.borrow_mut();
                 if slot.is_none() {
@@ -666,7 +665,6 @@ impl DomTree {
         let pseudo_by_rule = &mut scratch.pseudo_by_rule;
         let pseudo_unsorted = &mut scratch.pseudo_unsorted;
         let touched_pseudo = &mut scratch.touched_pseudo;
-        let mut bloom_needs_seed = true;
         let mut servo_bloom_parent: Option<Option<NodeId>> = None;
         let mut last_shadow_parent: Option<(NodeId, bool)> = None;
         let mut last_gated_parent: Option<Option<NodeId>> = None;
@@ -702,40 +700,32 @@ impl DomTree {
             if in_shadow_from_outer_doc && !index.has_part_rules {
                 continue;
             }
-            let is_root = match n.parent {
+            let (is_root, parent_elem) = match n.parent {
                 Some(p) => {
-                    p == inner.document
-                        || (inner.generations.get(p.index()).copied() == Some(p.generation())
-                            && inner
-                                .nodes
-                                .get(p.index())
-                                .and_then(|pn| pn.as_ref())
-                                .is_some_and(|pn| pn.is_document()))
+                    if p == inner.document {
+                        (true, None)
+                    } else if inner.generations.get(p.index()).copied() == Some(p.generation())
+                        && let Some(Some(pn)) = inner.nodes.get(p.index())
+                    {
+                        match pn.data {
+                            NodeData::Element { .. } => (false, Some(p)),
+                            NodeData::Document => (true, None),
+                            _ => (false, None),
+                        }
+                    } else {
+                        (false, None)
+                    }
                 }
-                None => !inner.subdoc_roots.is_empty() && inner.subdoc_roots.contains(&desc_id),
+                None => (
+                    !inner.subdoc_roots.is_empty() && inner.subdoc_roots.contains(&desc_id),
+                    None,
+                ),
             };
-            let mut parent_elem_opt: Option<Option<NodeId>> = None;
             let mut fast_anc_opt: Option<AncBlooms> = None;
-            let compute_parent = |pe_opt: &mut Option<Option<NodeId>>| -> Option<NodeId> {
-                if let Some(pe) = *pe_opt {
-                    return pe;
-                }
-                let pe = n.parent.filter(|&p| {
-                    inner.generations.get(p.index()).copied() == Some(p.generation())
-                        && inner
-                            .nodes
-                            .get(p.index())
-                            .and_then(|pn| pn.as_ref())
-                            .is_some_and(|pn| pn.is_element())
-                });
-                *pe_opt = Some(pe);
-                pe
-            };
             if has_unkeyed_gated {
-                let pe = compute_parent(&mut parent_elem_opt);
-                let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, pe);
+                let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
                 fast_anc_opt = Some(fa);
-                if last_gated_parent != Some(pe) {
+                if last_gated_parent != Some(parent_elem) {
                     gated_hits.clear();
                     for g in &index.buckets.unkeyed_gated {
                         if (recording || (g.req_state & !active_state) == 0)
@@ -744,7 +734,7 @@ impl DomTree {
                             gated_hits.push(g.ri as usize);
                         }
                     }
-                    last_gated_parent = Some(pe);
+                    last_gated_parent = Some(parent_elem);
                 }
                 if !gated_hits.is_empty() {
                     candidates.extend_from_slice(gated_hits);
@@ -843,8 +833,7 @@ impl DomTree {
                         let fa = if let Some(fa) = fast_anc_opt {
                             fa
                         } else {
-                            let pe = compute_parent(&mut parent_elem_opt);
-                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, pe);
+                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
                             fast_anc_opt = Some(fa);
                             fa
                         };
@@ -854,11 +843,9 @@ impl DomTree {
                         if recording {
                             elem_static_candidate = true;
                         }
-                        let pe = compute_parent(&mut parent_elem_opt);
-                        ch.matches(
+                        ch.matches_after_bloom(
                             &inner,
-                            pe,
-                            fa,
+                            parent_elem,
                             name,
                             attrs,
                             class_val,
@@ -877,15 +864,13 @@ impl DomTree {
                         let fa = if let Some(fa) = fast_anc_opt {
                             fa
                         } else {
-                            let pe = compute_parent(&mut parent_elem_opt);
-                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, pe);
+                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
                             fast_anc_opt = Some(fa);
                             fa
                         };
                         if !fa.matches(common_mask, common_parent, common_gp) {
                             return None;
                         }
-                        let mut pe_loaded: Option<Option<NodeId>> = None;
                         for ch in chs.iter() {
                             if !fa.matches(ch.cum_mask, ch.parent_mask, ch.gp_mask) {
                                 continue;
@@ -893,18 +878,9 @@ impl DomTree {
                             if recording {
                                 elem_static_candidate = true;
                             }
-                            let pe = match pe_loaded {
-                                Some(p) => p,
-                                None => {
-                                    let p = compute_parent(&mut parent_elem_opt);
-                                    pe_loaded = Some(p);
-                                    p
-                                }
-                            };
-                            if ch.matches(
+                            if ch.matches_after_bloom(
                                 &inner,
-                                pe,
-                                fa,
+                                parent_elem,
                                 name,
                                 attrs,
                                 class_val,
@@ -929,8 +905,7 @@ impl DomTree {
                         let fa = if let Some(fa) = fast_anc_opt {
                             fa
                         } else {
-                            let pe = compute_parent(&mut parent_elem_opt);
-                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, pe);
+                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
                             fast_anc_opt = Some(fa);
                             fa
                         };
@@ -939,11 +914,11 @@ impl DomTree {
                         }
                         let list = list_opt?;
                         // Verify at least one sub-selector passes static Bloom128
-                        // (and active state) BEFORE syncing the 8 KB Servo AncestorBloom.
+                        // (and active state) BEFORE syncing the 4 KB Servo AncestorBloom.
                         let mut any_static = false;
-                        let mut any_live = false;
-                        for (sel, b) in list.slice().iter().zip(blooms.iter()) {
-                            if in_shadow_from_outer_doc && !selector_has_part(sel) {
+                        let mut first_live: Option<usize> = None;
+                        for (bi, b) in blooms.iter().enumerate() {
+                            if in_shadow_from_outer_doc && !b.has_part {
                                 continue;
                             }
                             if !fa.matches(b.fast_mask, b.parent_mask, b.gp_mask) {
@@ -951,28 +926,19 @@ impl DomTree {
                             }
                             any_static = true;
                             if (b.req_state_mask & !active_state) == 0 {
-                                any_live = true;
+                                first_live = Some(bi);
                                 break;
                             }
                         }
                         if recording && any_static {
                             elem_static_candidate = true;
                         }
-                        if !any_live {
-                            return None;
-                        }
+                        let start_idx = first_live?;
                         let bloom_ref = if needs_servo_bloom {
                             if !servo_synced_for_elem {
-                                let pe = compute_parent(&mut parent_elem_opt);
-                                if servo_bloom_parent != Some(pe) {
-                                    if bloom_needs_seed {
-                                        let view = self.read_view();
-                                        anc_bloom.seed_from_view(&view, pe);
-                                        bloom_needs_seed = false;
-                                    } else {
-                                        anc_bloom.sync_to_parent(self, pe);
-                                    }
-                                    servo_bloom_parent = Some(pe);
+                                if servo_bloom_parent != Some(parent_elem) {
+                                    anc_bloom.sync_to_parent_inner(&inner, parent_elem);
+                                    servo_bloom_parent = Some(parent_elem);
                                 }
                                 servo_synced_for_elem = true;
                             }
@@ -988,15 +954,38 @@ impl DomTree {
                             NeedsSelectorFlags::No,
                             MatchingForInvalidation::No,
                         );
-                        matched_selector_specificity_fast(
-                            list,
-                            blooms,
-                            fa,
-                            active_state,
-                            element,
-                            &mut context,
-                            in_shadow_from_outer_doc,
-                        )
+                        let slice = list.slice();
+                        if slice.len() == 1 {
+                            let bloom = &blooms[0];
+                            if !bloom.any_anc_hashes.is_empty()
+                                && let Some(bf) = context.bloom_filter
+                                && !bloom
+                                    .any_anc_hashes
+                                    .iter()
+                                    .any(|&h| bf.might_contain_hash(h))
+                            {
+                                return None;
+                            }
+                            let anc_opt = (!bloom.crosses_shadow).then_some(&bloom.ancestor);
+                            diting_selectors::matching::matches_selector(
+                                &slice[0],
+                                0,
+                                anc_opt,
+                                element,
+                                &mut context,
+                            )
+                            .then_some(bloom.specificity)
+                        } else {
+                            matched_selector_specificity_fast(
+                                &slice[start_idx..],
+                                &blooms[start_idx..],
+                                fa,
+                                active_state,
+                                element,
+                                &mut context,
+                                in_shadow_from_outer_doc,
+                            )
+                        }
                     }
                 }
             };
@@ -1142,7 +1131,7 @@ impl DomTree {
 }
 
 fn matched_selector_specificity_fast(
-    selector_list: &SelectorList<DitingSelector>,
+    selectors: &[diting_selectors::parser::Selector<DitingSelector>],
     hashes: &[SelectorBloomFilter],
     fast_anc: AncBlooms,
     active_state: u8,
@@ -1151,14 +1140,14 @@ fn matched_selector_specificity_fast(
     in_shadow_from_outer_doc: bool,
 ) -> Option<u32> {
     let mut best: Option<u32> = None;
-    for (selector, bloom) in selector_list.slice().iter().zip(hashes.iter()) {
-        if in_shadow_from_outer_doc && !selector_has_part(selector) {
+    for (selector, bloom) in selectors.iter().zip(hashes.iter()) {
+        if in_shadow_from_outer_doc && !bloom.has_part {
             continue;
         }
         if (bloom.req_state_mask & !active_state) != 0 {
             continue;
         }
-        let spec = selector.specificity();
+        let spec = bloom.specificity;
         if best.is_some_and(|b| spec <= b) {
             continue;
         }
@@ -1174,7 +1163,7 @@ fn matched_selector_specificity_fast(
         {
             continue;
         }
-        let anc_opt = (!selector_crosses_shadow(selector)).then_some(&bloom.ancestor);
+        let anc_opt = (!bloom.crosses_shadow).then_some(&bloom.ancestor);
         if diting_selectors::matching::matches_selector(selector, 0, anc_opt, element, context) {
             best = Some(spec);
         }
@@ -1199,10 +1188,10 @@ pub(in crate::selector) fn matched_selector_specificity(
 ) -> Option<u32> {
     let mut best: Option<u32> = None;
     for (selector, bloom) in selector_list.slice().iter().zip(hashes.iter()) {
-        if in_shadow_from_outer_doc && !selector_has_part(selector) {
+        if in_shadow_from_outer_doc && !bloom.has_part {
             continue;
         }
-        let spec = selector.specificity();
+        let spec = bloom.specificity;
         if best.is_some_and(|b| spec <= b) {
             continue;
         }
@@ -1215,7 +1204,7 @@ pub(in crate::selector) fn matched_selector_specificity(
         {
             continue;
         }
-        let anc_opt = (!selector_crosses_shadow(selector)).then_some(&bloom.ancestor);
+        let anc_opt = (!bloom.crosses_shadow).then_some(&bloom.ancestor);
         if diting_selectors::matching::matches_selector(selector, 0, anc_opt, element, context) {
             best = Some(spec);
         }
