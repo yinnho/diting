@@ -1201,18 +1201,18 @@ webidl_cb!(pub(crate) fn cb_doc_or_sr_from_point(scope, args, mut rv) -> Option<
         empty_ret(scope, &mut rv);
         return None;
     };
-    let (vw, vh) = if !view.strict_equals(global.into()) {
-        if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[doc.into()])
-            .and_then(as_obj)
-        {
-            (
-                prop_f64(scope, ivp, "w")
-                    .filter(|v| *v > 0.0 && v.is_finite())
-                    .unwrap_or(300.0),
-                prop_f64(scope, ivp, "h")
-                    .filter(|v| *v > 0.0 && v.is_finite())
-                    .unwrap_or(150.0),
-            )
+    let doc_el = prop_obj(scope, doc, "documentElement");
+    let is_iframe_view = !view.strict_equals(global.into());
+    let iframe_vp_opt = if is_iframe_view {
+        doc_el.and_then(|de| {
+            crate::webidl::dom::domcore_elem_box::resolve_iframe_vp_cached(scope, global, de)
+        })
+    } else {
+        None
+    };
+    let (vw, vh) = if is_iframe_view {
+        if let Some((iw, ih, _)) = iframe_vp_opt {
+            (f64::from(iw), f64::from(ih))
         } else {
             (
                 prop_f64(scope, view, "innerWidth")
@@ -1237,38 +1237,83 @@ webidl_cb!(pub(crate) fn cb_doc_or_sr_from_point(scope, args, mut rv) -> Option<
         empty_ret(scope, &mut rv);
         return None;
     }
-    let doc_el = prop_obj(scope, doc, "documentElement");
     let Some(root_el) = doc_el else {
         empty_ret(scope, &mut rv);
         return None;
     };
-    if !hit_el_style_check(scope, global, root_el, false) {
-        empty_ret(scope, &mut rv);
-        return None;
-    }
-    let Some(hc_fn) = prop_fn(scope, global, "__ditingHitCandidates") else {
-        empty_ret(scope, &mut rv);
-        return None;
-    };
-    let plural_v = v8::Boolean::new(scope, is_plural);
-    let cands_v = hc_fn.call(scope, doc.into(), &[xn.into(), yn.into(), plural_v.into()])?;
-    if cands_v.is_null() {
-        empty_ret(scope, &mut rv);
-        return None;
-    }
+
+    // Fast cascade-free Rust hit-test path (D.3.3): checks root `display: none`
+    // and resolves hit candidates over cached styles + warm `LayoutRun` with
+    // ZERO JS `getComputedStyle` or `__ditingHitCandidates` calls.
     let mut out_els: Vec<Local<v8::Object>> = Vec::new();
-    if let Some(arr) = as_arr(cands_v) {
-        for i in 0..arr.length() {
-            if let Some(el) = idx_obj(scope, arr, i) {
-                let retargeted = retarget_hit_node(scope, el, this);
-                // Consecutive-only dedup so elements split across stacking layers
-                // (e.g. a host element + its pseudo-element separated by another box)
-                // keep their full hit stack.
-                if out_els
-                    .last()
-                    .is_none_or(|p| !p.strict_equals(retargeted.into()))
-                {
-                    out_els.push(retargeted);
+    let rust_handled = if let Some(root_nid) = nid_i32(scope, root_el)
+        && (!is_iframe_view || iframe_vp_opt.is_some())
+        && let Some(hit_res) = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.hit_test_point(root_nid, iframe_vp_opt, x as f32, y as f32, is_plural)
+        })
+        .flatten()
+    {
+        match hit_res {
+            crate::layout_host::HitTestPointResult::RootHidden => {
+                empty_ret(scope, &mut rv);
+                return None;
+            }
+            crate::layout_host::HitTestPointResult::Hits(ids) => {
+                let mut wrapped = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(el) =
+                        crate::webidl::dom::dom_wrap_sel::wrap_el_nid_fast(scope, global, id)
+                    {
+                        wrapped.push(el);
+                    }
+                }
+                let filtered = crate::webidl::dom::domhit::filter_inert_and_order_modals_vec(
+                    scope, global, wrapped,
+                );
+                for el in filtered {
+                    let retargeted = retarget_hit_node(scope, el, this);
+                    if out_els
+                        .last()
+                        .is_none_or(|p| !p.strict_equals(retargeted.into()))
+                    {
+                        out_els.push(retargeted);
+                    }
+                }
+                true
+            }
+        }
+    } else {
+        false
+    };
+
+    if !rust_handled {
+        if !hit_el_style_check(scope, global, root_el, false) {
+            empty_ret(scope, &mut rv);
+            return None;
+        }
+        let Some(hc_fn) = prop_fn(scope, global, "__ditingHitCandidates") else {
+            empty_ret(scope, &mut rv);
+            return None;
+        };
+        let plural_v = v8::Boolean::new(scope, is_plural);
+        let cands_v = hc_fn.call(scope, doc.into(), &[xn.into(), yn.into(), plural_v.into()])?;
+        if cands_v.is_null() {
+            empty_ret(scope, &mut rv);
+            return None;
+        }
+        if let Some(arr) = as_arr(cands_v) {
+            for i in 0..arr.length() {
+                if let Some(el) = idx_obj(scope, arr, i) {
+                    let retargeted = retarget_hit_node(scope, el, this);
+                    // Consecutive-only dedup so elements split across stacking layers
+                    // (e.g. a host element + its pseudo-element separated by another box)
+                    // keep their full hit stack.
+                    if out_els
+                        .last()
+                        .is_none_or(|p| !p.strict_equals(retargeted.into()))
+                    {
+                        out_els.push(retargeted);
+                    }
                 }
             }
         }

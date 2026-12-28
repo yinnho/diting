@@ -1151,13 +1151,17 @@ fn finish_created_elem(
         crate::webidl::core::v8_util::owner_doc_set(scope, global, el.into(), doc.into());
         let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, doc);
         if rid != 0 {
-            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) {
+            let nid_opt = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0);
+            if let Some(nid) = nid_opt {
                 crate::dom_wrapper::record_node_creation_realm(scope, nid, rid);
             }
             let top_g =
                 crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
                     .unwrap_or(global);
             crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, el);
+            if let Some(nid) = nid_opt {
+                crate::dom_wrapper::maybe_cache_realm_template_from_obj(scope, nid, el);
+            }
         }
     }
     if is_template && let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[]) {
@@ -1207,6 +1211,32 @@ pub(crate) fn doc_create_elem_with_str<'s>(
     let global = scope.get_current_context().global(scope);
     let is_main = is_main_document_fast(scope, global, this);
     let (is_html_doc, use_html_ns) = doc_html_flags(scope, global, this, is_main);
+    if !is_main
+        && use_html_ns
+        && fast_tag_id != 0
+        && !matches!(
+            fast_tag_id,
+            HTML_TAG_TEMPLATE | HTML_TAG_FORM | HTML_TAG_SELECT
+        )
+    {
+        let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, this);
+        if rid != 0
+            && let Some(tmpl) =
+                crate::dom_wrapper::cached_realm_html_tag_template(scope, rid, fast_tag_id)
+            && let Some(nid_i32) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.create_known_html_element(fast_tag_id)
+            })
+        {
+            let brand_flags = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, fast_tag_id);
+            if let Some(el) = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand_flags) {
+                wrapper_insert_weak(scope, nid_i32, el);
+                super::domcore_node_tree::mark_foreign_doc_active(scope, global);
+                crate::webidl::core::v8_util::owner_doc_set(scope, global, el.into(), this.into());
+                crate::dom_wrapper::record_node_creation_realm(scope, nid_i32, rid);
+                return Some(el.into());
+            }
+        }
+    }
     let (tag_str, lv, is_template) =
         if fast_tag_id == 0 && is_html_doc && raw.bytes().any(|b| b.is_ascii_uppercase()) {
             let lower = raw.to_ascii_lowercase();

@@ -196,6 +196,79 @@ pub(crate) fn root_scroll_xy(
     .unwrap_or((0.0, 0.0))
 }
 
+pub(crate) fn format_iframe_vp_arg(w: f32, h: f32, no_scroll: bool) -> String {
+    if no_scroll {
+        format!("{w},{h},noscroll")
+    } else {
+        format!("{w},{h}")
+    }
+}
+
+/// Resolve an element's enclosing iframe viewport `(w, h, no_scroll)` using the
+/// pure-Rust host cache keyed by `(iframe_root, host_layout_epoch,
+/// host_layout_rev, host_viewport)`. Returns `None` for main-document or
+/// non-iframe elements without touching JS `_ditingIframeViewport`.
+pub(crate) fn resolve_iframe_vp_cached(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<(f32, f32, bool)> {
+    let nid = nid_i32(scope, el)?;
+    match crate::layout_host::with_layout_host_ref(scope, |h| h.cached_iframe_viewport(nid))
+        .flatten()
+    {
+        Some(crate::layout_host::IframeVpLookup::MainDoc) => return None,
+        Some(crate::layout_host::IframeVpLookup::CachedIframe {
+            w, h, no_scroll, ..
+        }) => return Some((w, h, no_scroll)),
+        Some(crate::layout_host::IframeVpLookup::UncachedSubtree { root_nid }) => {
+            if !is_iframe_doc_fast(scope, global, el) {
+                return None;
+            }
+            let ivp = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            let iw = get_prop(scope, ivp, "w")
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(300.0) as f32;
+            let ih = get_prop(scope, ivp, "h")
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(150.0) as f32;
+            let no_scroll = crate::webidl::core::v8_util::prop_bool(scope, ivp, "noScroll");
+            let host_is_main_connected = get_prop(scope, el, "ownerDocument")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| get_prop(scope, d, "_iframeEl"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|fe| nid_i32(scope, fe))
+                .and_then(|fnid| crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(fnid)))
+                == Some(true);
+            if host_is_main_connected {
+                crate::layout_host::with_layout_host_ref(scope, |h| {
+                    h.store_iframe_viewport(root_nid, iw, ih, no_scroll);
+                });
+            }
+            return Some((iw, ih, no_scroll));
+        }
+        None => {}
+    }
+    if !is_iframe_doc_fast(scope, global, el) {
+        return None;
+    }
+    let ivp = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let iw = get_prop(scope, ivp, "w")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(300.0) as f32;
+    let ih = get_prop(scope, ivp, "h")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(150.0) as f32;
+    let no_scroll = crate::webidl::core::v8_util::prop_bool(scope, ivp, "noScroll");
+    Some((iw, ih, no_scroll))
+}
+
 pub(crate) fn query_client_offset_geom(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -211,17 +284,9 @@ pub(crate) fn query_client_offset_geom(
     } else {
         String::new()
     };
-    if is_iframe_doc_fast(scope, global, el) {
-        let ivp_s = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|ivp| get_prop(scope, ivp, "arg"))
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))?;
-        if ivp_s.is_empty() {
-            return None;
-        }
+    if let Some((iw, ih, no_scroll)) = resolve_iframe_vp_cached(scope, global, el) {
         op_arg.push('@');
-        op_arg.push_str(&ivp_s);
+        op_arg.push_str(&format_iframe_vp_arg(iw, ih, no_scroll));
     }
     crate::layout_host::with_layout_host(scope, |h| h.client_offset_geom(nid, &op_arg)).flatten()
 }
@@ -234,19 +299,14 @@ pub(crate) fn root_scroller<'s>(
     el
 }
 
-fn iframe_vp_arg<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+fn iframe_vp_arg_str(
+    scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-) -> Local<'s, v8::Value> {
-    if is_iframe_doc_fast(scope, global, el)
-        && let Some(arg) = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|ivp| get_prop(scope, ivp, "arg"))
-    {
-        return arg;
-    }
-    v8_str(scope, "").into()
+) -> String {
+    resolve_iframe_vp_cached(scope, global, el)
+        .map(|(w, h, no_scroll)| format_iframe_vp_arg(w, h, no_scroll))
+        .unwrap_or_default()
 }
 
 /// What the viewport reserves for classic scrollbars: `[vbar, hbar, left,
@@ -258,11 +318,7 @@ fn viewport_reserve(
     el: Local<'_, v8::Object>,
 ) -> Option<[f64; 6]> {
     let ni = nid_i32(scope, el)?;
-    let a2_str = if is_iframe_doc_fast(scope, global, el) {
-        iframe_vp_arg(scope, global, el).to_rust_string_lossy(scope)
-    } else {
-        String::new()
-    };
+    let a2_str = iframe_vp_arg_str(scope, global, el);
     crate::layout_host::with_layout_host(scope, |h| h.viewport_bars(ni, &a2_str)).flatten()
 }
 
@@ -291,11 +347,7 @@ pub(crate) fn el_scroll_extent(
     axis_w: bool,
 ) -> Option<f64> {
     let ni = nid_i32(scope, el)?;
-    let a2_str = if is_iframe_doc_fast(scope, global, el) {
-        iframe_vp_arg(scope, global, el).to_rust_string_lossy(scope)
-    } else {
-        String::new()
-    };
+    let a2_str = iframe_vp_arg_str(scope, global, el);
     let pair =
         crate::layout_host::with_layout_host(scope, |h| h.scroll_extent(ni, &a2_str)).flatten()?;
     let chosen = if axis_w { pair[0] } else { pair[1] };
@@ -445,13 +497,8 @@ pub(crate) fn el_extent(
 ) -> f64 {
     let axis_k = if axis_w { "w" } else { "h" };
     if is_viewport_root(scope, el) {
-        if is_iframe_doc_fast(scope, global, el)
-            && let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            return get_prop(scope, ivp, axis_k)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(fallback);
+        if let Some((iw, ih, _)) = resolve_iframe_vp_cached(scope, global, el) {
+            return if axis_w { f64::from(iw) } else { f64::from(ih) };
         }
         return win_dim(scope, global, axis_w);
     }
@@ -461,26 +508,41 @@ pub(crate) fn el_extent(
     if let Some((fw, fh)) = font_box_wh(scope, global, el) {
         return if axis_w { fw } else { fh };
     }
-    if is_iframe_doc_fast(scope, global, el) {
-        for helper in ["_ditingLocalBox", "_ditingLayoutBox"] {
-            if let Some(lb) = call_global(scope, global, helper, &[el.into()])
-                .filter(|v| v.boolean_value(scope))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                && let Some(n) = get_prop(scope, lb, axis_k).and_then(|v| v.number_value(scope))
-            {
-                let z = query_current_css_zoom(scope, global, el);
-                let unzoomed = if (z - 1.0).abs() > 1e-6 { n / z } else { n };
-                return unzoomed.round();
+    if let Some(nid) = nid_i32(scope, el) {
+        if let Some(ivp) = resolve_iframe_vp_cached(scope, global, el) {
+            let box_opt = crate::layout_host::with_layout_host_ref(scope, |h| {
+                h.local_geom(nid, Some(ivp))
+                    .map(|g| (g[2], g[3]))
+                    .or_else(|| h.layout_rect(nid, Some(ivp)).map(|r| (r[2], r[3])))
+            })
+            .flatten();
+            if let Some((w, h)) = box_opt {
+                let n = if axis_w { w } else { h };
+                if n.is_finite() {
+                    let z = query_current_css_zoom(scope, global, el);
+                    let unzoomed = if (z - 1.0).abs() > 1e-6 { n / z } else { n };
+                    return unzoomed.round();
+                }
             }
-        }
-    } else if let Some(nid) = nid_i32(scope, el)
-        && let Some((_, _, w, h)) =
+            for helper in ["_ditingLocalBox", "_ditingLayoutBox"] {
+                if let Some(lb) = call_global(scope, global, helper, &[el.into()])
+                    .filter(|v| v.boolean_value(scope))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    && let Some(n) = get_prop(scope, lb, axis_k).and_then(|v| v.number_value(scope))
+                {
+                    let z = query_current_css_zoom(scope, global, el);
+                    let unzoomed = if (z - 1.0).abs() > 1e-6 { n / z } else { n };
+                    return unzoomed.round();
+                }
+            }
+        } else if let Some((_, _, w, h)) =
             query_local_rect_fast(scope, nid).or_else(|| query_layout_rect_fast(scope, nid))
-    {
-        let raw = if axis_w { w } else { h };
-        let z = query_current_css_zoom(scope, global, el);
-        let unzoomed = if (z - 1.0).abs() > 1e-6 { raw / z } else { raw };
-        return unzoomed.round();
+        {
+            let raw = if axis_w { w } else { h };
+            let z = query_current_css_zoom(scope, global, el);
+            let unzoomed = if (z - 1.0).abs() > 1e-6 { raw / z } else { raw };
+            return unzoomed.round();
+        }
     }
     let eff_fallback = if axis_w
         && fallback == 100.0
@@ -514,7 +576,7 @@ pub(crate) fn is_native_scroll_container(
     let Some(ni) = nid_i32(scope, el) else {
         return false;
     };
-    let a2_s = iframe_vp_arg(scope, global, el).to_rust_string_lossy(scope);
+    let a2_s = iframe_vp_arg_str(scope, global, el);
     crate::layout_host::with_layout_host_ref(scope, |h| h.is_scroll_container(ni, &a2_s))
         .unwrap_or(false)
 }
@@ -794,9 +856,15 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
         return;
     }
     let this = args.this();
-    if !check_elem_brand(scope, this, false) {
+    let Some((nid_raw, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this) else {
+        crate::webidl::core::convert::illegal_invocation(scope);
+        return;
+    };
+    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+        crate::webidl::core::convert::illegal_invocation(scope);
         return;
     }
+    let nid_opt = (nid_raw >= 0).then_some(nid_raw);
     let global = scope.get_current_context().global(scope);
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
     if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(scope, global) {
@@ -805,39 +873,27 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
         );
     }
 
-    // 1. Fabricated iframe documents measure in the iframe's own viewport.
-    let nid_opt = nid_i32(scope, this);
-    let is_iframe = nid_opt.is_some() && is_iframe_doc_fast(scope, global, this);
-    if is_iframe
-        && let Some(nid) = nid_opt
-            && let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[this.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let iw = get_prop(scope, ivp, "w")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(300.0) as f32;
-                let ih = get_prop(scope, ivp, "h")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(150.0) as f32;
-                let no_scroll = crate::webidl::core::v8_util::prop_bool(scope, ivp, "noScroll");
-                let rect_opt =
-                    crate::layout_host::with_layout_host_ref(scope, |h| {
-                        h.layout_rect(nid, Some((iw, ih, no_scroll)))
-                    })
-                    .flatten()
-                    .map(clean_rect4);
-                if let Some((x, y, w, h)) = rect_opt {
-                    rv_opt(&mut rv, new_dom_rect(scope, global, x, y, w, h));
-                    return;
-                }
-                if is_viewport_root(scope, this) {
-                    rv_opt(
-                        &mut rv,
-                        new_dom_rect(scope, global, 0.0, 0.0, f64::from(iw), f64::from(ih)),
-                    );
-                    return;
-                }
-            }
+    // 1. Fabricated iframe documents measure in the iframe's own viewport (cached in Rust).
+    if let Some(nid) = nid_opt
+        && let Some((iw, ih, no_scroll)) = resolve_iframe_vp_cached(scope, global, this)
+    {
+        let rect_opt = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.layout_rect(nid, Some((iw, ih, no_scroll)))
+        })
+        .flatten()
+        .map(clean_rect4);
+        if let Some((x, y, w, h)) = rect_opt {
+            rv_opt(&mut rv, new_dom_rect(scope, global, x, y, w, h));
+            return;
+        }
+        if is_viewport_root(scope, this) {
+            rv_opt(
+                &mut rv,
+                new_dom_rect(scope, global, 0.0, 0.0, f64::from(iw), f64::from(ih)),
+            );
+            return;
+        }
+    }
 
     // html/body report the window rect — unless the viewport reserves
     // classic scrollbar/gutter room, which shrinks (and offsets) their boxes.
@@ -1004,6 +1060,33 @@ fn offset_parent_native<'s>(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    if let Some(nid) = nid_i32(scope, el) {
+        let iframe_vp = resolve_iframe_vp_cached(scope, global, el);
+        let fast_connected = if iframe_vp.is_some() {
+            get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope))
+        } else {
+            crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)) == Some(true)
+        };
+        if !fast_connected {
+            if iframe_vp.is_some()
+                || !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope))
+            {
+                return None;
+            }
+        } else if let Some(res) =
+            crate::layout_host::with_layout_host_ref(scope, |h| h.offset_parent_nid(nid, iframe_vp))
+                .flatten()
+        {
+            let pnid = res?;
+            if iframe_vp.is_some() {
+                if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, pnid) {
+                    return Some(hit);
+                }
+            } else if let Some(obj) = super::dom_wrap_sel::wrap_el_nid_fast(scope, global, pnid) {
+                return Some(obj);
+            }
+        }
+    }
     if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
         return None;
     }

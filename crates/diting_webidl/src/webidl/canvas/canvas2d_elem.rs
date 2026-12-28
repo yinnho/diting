@@ -7,6 +7,9 @@ use v8::{Local, PropertyAttribute};
 
 use super::canvas_font::PRIV_C2D_FONT;
 use super::canvas2d_draw::{c2d_state, init_c2d_state, install_c2d_draw_methods};
+use super::canvas2d_raster::{
+    C2D_PACKED_FIELD_COUNT, c2d_id_of, with_c2d_native, with_c2d_native_mut,
+};
 use super::canvas2d_text::{
     cb_c2d_fill_text, cb_c2d_measure_text, cb_c2d_stroke_text, install_text_metrics,
 };
@@ -27,7 +30,7 @@ use crate::webidl::core::convert::throw_type_error as throw_type_err;
 
 use crate::webidl::core::v8_util::{
     as_fn, as_obj, idx_obj, priv_get_obj, priv_set, prop_bool, prop_f64, prop_fn, prop_i32,
-    prop_obj, prop_u32, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    prop_obj, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 
 pub(crate) use crate::webidl::cssom::css_color::parse_canvas_color as parse_css_color;
@@ -75,8 +78,11 @@ fn mint_c2d<'s>(
                 prop_obj(scope, global, "OffscreenCanvasRenderingContext2D")
                     .and_then(|c| get_prop(scope, c, "prototype"))
             })?;
-        let oc = prop_obj(scope, global, "Object")?;
-        call_method(scope, oc, "create", &[p]).and_then(as_obj)?
+        let tmpl = v8::ObjectTemplate::new(scope);
+        tmpl.set_internal_field_count(C2D_PACKED_FIELD_COUNT);
+        let obj = tmpl.new_instance(scope)?;
+        let _ = obj.set_prototype(scope, p);
+        obj
     };
     if let Some(ls) = lift_slot(scope, global, ctx) {
         set_prop(scope, ls, "canvas", canvas.into());
@@ -553,19 +559,20 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
         let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
             continue;
         };
-        let mut c2d_dirty: Option<(Local<v8::Object>, i32)> = None;
+        let mut c2d_dirty: Option<(u64, u64)> = None;
         let mut gpu_ready: Option<(i32, i32, u64)> = None;
         let fb = if let Some(ctx) = prop_obj(scope, el, "_ctx") {
+            let c2d_id = c2d_id_of(scope, ctx).unwrap_or(0);
             c2d_state(scope, global, ctx).and_then(|st| {
-                let dirty_gen = prop_i32(scope, st, "dirtyGen").unwrap_or(1);
-                let flushed_gen = prop_i32(scope, st, "flushedGen").unwrap_or(0);
+                let (dirty_gen, flushed_gen) = with_c2d_native(c2d_id, |ns| (ns.dirty_gen, ns.flushed_gen))
+                    .unwrap_or((1, 0));
                 if flushed_gen > 0 && dirty_gen == flushed_gen {
                     return None;
                 }
                 if has_gpu_store
                     && let Some(gpu_info) = super::canvas2d_gpu::flush_gpu_canvas(scope, st)
                 {
-                    c2d_dirty = Some((st, dirty_gen));
+                    c2d_dirty = Some((c2d_id, dirty_gen));
                     gpu_ready = Some(gpu_info);
                     return None;
                 }
@@ -574,7 +581,7 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
                 let h = prop_i32(scope, st, "h").unwrap_or(0);
                 let ab = get_prop(scope, st, "ab")
                     .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
-                c2d_dirty = Some((st, dirty_gen));
+                c2d_dirty = Some((c2d_id, dirty_gen));
                 Some((w, h, ab))
             })
         } else if let Some(gl_ctx) = prop_obj(scope, el, "_glCtx") {
@@ -604,8 +611,8 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
                 }
             };
             if ok {
-                if let Some((st, dirty_gen)) = c2d_dirty {
-                    set_prop_i32(scope, st, "flushedGen", dirty_gen);
+                if let Some((cid, dirty_gen)) = c2d_dirty {
+                    let _ = with_c2d_native_mut(cid, |ns| ns.flushed_gen = dirty_gen);
                 }
                 if changed {
                     count += 1;
@@ -639,8 +646,8 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
             }
         };
         if ok {
-            if let Some((st, dirty_gen)) = c2d_dirty {
-                set_prop_i32(scope, st, "flushedGen", dirty_gen);
+            if let Some((cid, dirty_gen)) = c2d_dirty {
+                let _ = with_c2d_native_mut(cid, |ns| ns.flushed_gen = dirty_gen);
             }
             if changed {
                 count += 1;

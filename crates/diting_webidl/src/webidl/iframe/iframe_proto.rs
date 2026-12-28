@@ -1023,5 +1023,9 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
         });
         crate::document::ext_sheet_put(scope, &format!("\u{0}iframe_base:{rnid}"), "");
         crate::document::ext_sheet_put(scope, &format!("\u{0}adopted_iframe:{rnid}"), "");
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.purge_iframe_layout_caches(rnid);
+        });
+        crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, rnid);
     }
 }

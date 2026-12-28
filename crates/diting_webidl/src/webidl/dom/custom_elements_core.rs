@@ -201,6 +201,28 @@ pub(crate) fn ce_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
     super::domcore_scan::ce_ever_fast(scope, global)
 }
 
+/// Pure-Rust single-borrow pre-scan returning `true` only if the shadow-including
+/// subtree rooted at `root_nid` contains at least one custom-element candidate
+/// (a hyphenated tag name or an `is` attribute). Lets callers such as
+/// `Document.importNode` and `DocumentFragment.cloneNode` skip JS
+/// `__upgradeCustomElementsIn` completely for plain HTML `<template>` fragments.
+pub(crate) fn subtree_may_have_custom_elements(
+    scope: &v8::PinScope<'_, '_>,
+    root_nid: i32,
+    include_root: bool,
+) -> bool {
+    if root_nid < 0 {
+        return true;
+    }
+    crate::dom_direct::with_dom_tree_ref(scope, |d| {
+        d.0.subtree_has_custom_element_candidate(
+            diting_dom::NodeId::new(root_nid as u32),
+            include_root,
+        )
+    })
+    .unwrap_or(true)
+}
+
 pub(crate) fn ce_registry_for_el<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

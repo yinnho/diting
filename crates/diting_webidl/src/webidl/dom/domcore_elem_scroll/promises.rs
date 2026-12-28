@@ -240,6 +240,31 @@ pub(crate) fn scan_elem_css_prop(
                 else {
                     continue;
                 };
+                let Some(st) =
+                    get_prop(sc, rule, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    continue;
+                };
+                // Check rule.style in pure Rust BEFORE `el.matches(sel)` so
+                // unrelated rules never invoke JS property lookups or selector matching.
+                let val_opt = if let Some(rust_hit) =
+                    crate::webidl::cssom::css_decl::with_decl_state(sc, st, |ds| {
+                        ds.entries
+                            .iter()
+                            .rev()
+                            .find(|(k, _, _)| k == kebab)
+                            .map(|(_, v, _)| v.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    }) {
+                    rust_hit
+                } else {
+                    call_method(sc, st, "getPropertyValue", &[pk.into()])
+                        .map(|v| v.to_rust_string_lossy(sc).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                };
+                let Some(v) = val_opt else {
+                    continue;
+                };
                 let Some(sel) = get_prop(sc, rule, "selectorText").filter(|v| v.is_string()) else {
                     continue;
                 };
@@ -247,13 +272,7 @@ pub(crate) fn scan_elem_css_prop(
                     v8::tc_scope!(let tc, sc);
                     call_method(tc, el, "matches", &[sel]).is_some_and(|v| v.boolean_value(tc))
                 };
-                if matched
-                    && let Some(st) = get_prop(sc, rule, "style")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    && let Some(v) = call_method(sc, st, "getPropertyValue", &[pk.into()])
-                        .map(|v| v.to_rust_string_lossy(sc).trim().to_string())
-                        .filter(|s| !s.is_empty())
-                {
+                if matched {
                     *found = v;
                 }
             }
@@ -425,18 +444,28 @@ pub(super) fn has_smooth_scroll_behavior_elem(
     global: Local<'_, v8::Object>,
     styled_el: Local<'_, v8::Object>,
 ) -> bool {
-    let connected_nid = crate::dom_wrapper::dom_node_nid(scope, styled_el)
-        .filter(|&n| n >= 0)
-        .filter(|&n| {
-            crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(n)).unwrap_or(false)
-        });
-    if let Some(nid) = connected_nid
-        && let Some(sb) = crate::layout_host::with_layout_host(scope, |h| {
-            h.computed_style_prop(nid, "scroll-behavior|style_only")
-        })
-        && !sb.is_empty()
-    {
-        return sb.eq_ignore_ascii_case("smooth");
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, styled_el).filter(|&n| n >= 0) {
+        let arg_opt = if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid))
+            == Some(true)
+        {
+            Some("scroll-behavior|style_only".to_string())
+        } else {
+            crate::webidl::dom::domcore_elem_box::resolve_iframe_vp_cached(scope, global, styled_el)
+                .map(|(w, h, no_scroll)| {
+                    if no_scroll {
+                        format!("scroll-behavior|vp={w},{h},noscroll|style_only")
+                    } else {
+                        format!("scroll-behavior|vp={w},{h}|style_only")
+                    }
+                })
+        };
+        if let Some(arg) = arg_opt
+            && let Some(sb) =
+                crate::layout_host::with_layout_host(scope, |h| h.computed_style_prop(nid, &arg))
+            && !sb.is_empty()
+        {
+            return sb.eq_ignore_ascii_case("smooth");
+        }
     }
     let own_win = get_prop(scope, styled_el, "ownerDocument")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())

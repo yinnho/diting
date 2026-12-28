@@ -210,6 +210,41 @@ pub(crate) fn mo_prune_subtree_and_ids(
     (removed, reg.observers.len() as i32)
 }
 
+/// Fast O(observers × ancestor depth) check for whether ANY registered
+/// `MutationObserver` watches `target` directly or watches any strict ancestor
+/// of `target` with `subtree: true`. Returns `false` in O(1) when no observers
+/// exist, and returns `false` for iframe subtrees when only main-document nodes
+/// are observed.
+pub(crate) fn mo_has_observer_on_chain(core: &DomCore, dom: &DomTree, target: NodeId) -> bool {
+    if !core.has_mo.get() {
+        return false;
+    }
+    let reg = core.mo_registry.borrow();
+    if reg.observers.is_empty() {
+        return false;
+    }
+    let rv = dom.read_view();
+    let mut cur = Some(target);
+    let mut is_self = true;
+    let mut hops = 0usize;
+    while let Some(id) = cur {
+        hops += 1;
+        if hops > 65_536 {
+            return true;
+        }
+        for (_, obs) in &reg.observers {
+            for t in &obs.targets {
+                if t.nid == id && (is_self || t.options.subtree) {
+                    return true;
+                }
+            }
+        }
+        is_self = false;
+        cur = rv.get(id).and_then(|n| n.parent);
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mo_notify(
     core: &DomCore,

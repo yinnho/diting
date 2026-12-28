@@ -22,7 +22,7 @@ use std::cell::Cell;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_core::{get_own_desc, obj_helpers};
 use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
-use crate::webidl::security::csp_report::set_priv;
+use crate::webidl::security::csp_report::{get_priv, set_priv};
 use crate::webidl::worker::worker_core::call_method;
 use v8::{Local, Name};
 
@@ -40,7 +40,6 @@ const IDX_ORIG_ALLOWS_INLINE: u32 = 1;
 const IDX_SWEPT_STYLE_RESULTS: u32 = 2;
 const IDX_CHECKED_STYLE_URLS: u32 = 3;
 const IDX_CHECKED_HANDLER_SAMPLES: u32 = 4;
-const IDX_ORIG_SET_ATTR: u32 = 5;
 
 pub(super) const DOM_HOOK_REFS: [RawCb; 12] = [
     cb_element_sheet_wrap,
@@ -49,7 +48,7 @@ pub(super) const DOM_HOOK_REFS: [RawCb; 12] = [
     cb_cssom_css_text_set,
     cb_cssom_method_wrap,
     cb_check_element_wrap,
-    cb_set_attribute_wrap,
+    cb_noop,
     cb_clone_node_wrap,
     cb_obj_redirect_then,
     cb_scan_inserted_subtree_for_csp,
@@ -373,130 +372,165 @@ webidl_cb!(fn cb_check_element_wrap(scope, args, mut rv) -> Option<()> {
     rv.set(ok_val);
 });
 
-webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
-    let state = as_arr(args.data())?;
-    let orig_sa = idx_fn(scope, state, IDX_ORIG_SET_ATTR)?;
-    let name_arg = args.get(0);
-    let low = if name_arg.boolean_value(scope) {
-        let ns = name_arg.to_string(scope)?;
-        ns.to_rust_string_lossy(scope).to_ascii_lowercase()
-    } else {
-        String::new()
+pub(super) fn is_cssom_style_depth_active() -> bool {
+    CSSOM_STYLE_DEPTH.with(|c| c.get() > 0)
+}
+
+fn resolve_dom_hook_state<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Array>)> {
+    let cur = scope.get_current_context().global(scope);
+    if let Some(st) = get_priv(scope, cur, PRIV_DOM_HOOK_STATE).and_then(as_arr) {
+        return Some((cur, st));
+    }
+    if crate::dom_wrapper::has_child_iframes(scope)
+        && let Some(top) =
+            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur)
+        && let Some(st) = get_priv(scope, top, PRIV_DOM_HOOK_STATE).and_then(as_arr)
+    {
+        return Some((top, st));
+    }
+    None
+}
+
+use crate::webidl::dom::domcore_elem_attr::CspSetAttrState;
+
+/// Folded CSP `style`/`on*` pre-hook invoked directly from native
+/// `Element.prototype.setAttribute`, keeping `FAST_EL_SET_ATTR` intact.
+fn set_attr_csp_before<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    n_s: &str,
+    val_arg: Local<'_, v8::Value>,
+) -> Option<Option<CspSetAttrState<'s>>> {
+    let Some((csp_global, state)) = resolve_dom_hook_state(scope) else {
+        return Some(None);
     };
-    let is_style = low == "style";
-    let this = args.this();
-    let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+    let is_style = n_s.eq_ignore_ascii_case("style");
     if is_style && CSSOM_STYLE_DEPTH.with(|c| c.get() > 0) {
         set_prop_bool(scope, this, "_ditingStyleAttrChecked", true);
         set_prop_bool(scope, this, "_ditingClonedCssom", true);
-        rv_opt(&mut rv, orig_sa.call(scope, this.into(), &fwd));
-        return None;
+        return Some(None);
     }
     if is_style {
         set_prop_bool(scope, this, "_ditingClonedCssom", false);
-    }
-    let is_handler = low.len() > 2 && low.starts_with("on") && {
-        let lk = v8_str(scope, &low);
-        this.has(scope, lk.into()) == Some(true)
-    };
-    if !is_style && !is_handler {
-        rv_opt(&mut rv, orig_sa.call(scope, this.into(), &fwd));
-        return None;
-    }
-
-    let prev_tgt = priv_get(scope, global, b"diting#g:nextSpvTarget")
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    priv_set(scope, global, b"diting#g:nextSpvTarget", this.into());
-
-    if is_handler {
-        if is_foreign_owner_doc(scope, global, this) {
-            if let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
-                .and_then(as_obj)
-                .or_else(|| prop_obj(scope, this, "ownerDocument"))
-                .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
-                && let Some(val_v8) = args.get(1).to_string(scope) {
-                    let val_s = val_v8.to_rust_string_lossy(scope);
-                    let _ = crate::webidl::security::csp_report::check_iframe_script_attr_csp(
-                        scope,
-                        global,
-                        od,
-                        Some(this),
-                        &val_s,
-                    );
-                }
-        } else if let Some(ops) = idx_obj(scope, state, IDX_OPS)
-            && has_doc_csp(scope, ops) {
-                let Some(val_v8) = args.get(1).to_string(scope) else {
-                    priv_set(scope, global, b"diting#g:nextSpvTarget", prev_tgt);
-                    return None;
-                };
-                IN_SET_ATTR_HANDLER_CHECK.with(|c| c.set(true));
-                let _hg = SetAttrHandlerGuard;
-                v8::tc_scope!(let tc, scope);
-                let (kind_sa, empty) = (v8_str(tc, "script-attr"), v8_str(tc, ""));
-                let ok = if let Some(chk) = crate::webidl::core::v8_util::priv_get_fn(tc, global, b"diting#g:checkElementCsp") {
-                    chk.call(tc, global.into(), &[kind_sa.into(), empty.into(), val_v8.into()])
-                        .is_some_and(|v| v.boolean_value(tc))
-                } else if let Some(op_chk) = prop_fn(tc, ops, "op_csp_check_element") {
-                    let r = op_chk
-                        .call(tc, ops.into(), &[kind_sa.into(), empty.into(), val_v8.into()])
-                        .is_some_and(|v| v.boolean_value(tc));
-                    flush_csp_for_el(tc, global, &[this.into()]);
-                    r
-                } else {
-                    true
-                };
-                if !ok
-                    && let Some(m) = idx_map(tc, state, IDX_CHECKED_HANDLER_SAMPLES) {
-                        let fv = v8::Boolean::new(tc, false);
-                        let _ = m.set(tc, val_v8.into(), fv.into());
-                    }
-                crate::webidl::core::v8_util::tc_reset_safe!(tc);
-            }
-    }
-
-    let _sg = is_style.then(|| {
+        let prev_tgt = priv_get(scope, csp_global, b"diting#g:nextSpvTarget")
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        priv_set(scope, csp_global, b"diting#g:nextSpvTarget", this.into());
         STYLE_ATTR_CHECK_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
         LAST_STYLE_ATTR_BLOCKED.with(|c| c.set(false));
-        StyleAttrCheckGuard
-    });
-
-    let (res_opt, exc_opt) = {
-        v8::tc_scope!(let tc, scope);
-        let r = orig_sa.call(tc, this.into(), &fwd);
-        if tc.has_caught() {
-            if tc.has_terminated() || tc.is_execution_terminating() {
-                (None, None)
-            } else {
-                let e = tc.exception();
-                tc.reset();
-                (None, e)
-            }
-        } else {
-            (r, None)
-        }
+        return Some(Some(CspSetAttrState {
+            csp_global,
+            prev_tgt,
+            is_style: true,
+        }));
+    }
+    let low_cow: std::borrow::Cow<'_, str> = if n_s.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(n_s.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(n_s)
     };
+    let lk = v8_str(scope, &low_cow);
+    if this.has(scope, lk.into()) != Some(true) {
+        return Some(None);
+    }
+    let prev_tgt = priv_get(scope, csp_global, b"diting#g:nextSpvTarget")
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    priv_set(scope, csp_global, b"diting#g:nextSpvTarget", this.into());
 
-    if exc_opt.is_none() && is_style {
+    if is_foreign_owner_doc(scope, csp_global, this) {
+        if let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+            .and_then(as_obj)
+            .or_else(|| prop_obj(scope, this, "ownerDocument"))
+            .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
+        {
+            let Some(val_v8) = val_arg.to_string(scope) else {
+                priv_set(scope, csp_global, b"diting#g:nextSpvTarget", prev_tgt);
+                return None;
+            };
+            let val_s = val_v8.to_rust_string_lossy(scope);
+            let _ = crate::webidl::security::csp_report::check_iframe_script_attr_csp(
+                scope,
+                csp_global,
+                od,
+                Some(this),
+                &val_s,
+            );
+        }
+    } else if let Some(ops) = idx_obj(scope, state, IDX_OPS)
+        && has_doc_csp(scope, ops)
+    {
+        let Some(val_v8) = val_arg.to_string(scope) else {
+            priv_set(scope, csp_global, b"diting#g:nextSpvTarget", prev_tgt);
+            return None;
+        };
+        IN_SET_ATTR_HANDLER_CHECK.with(|c| c.set(true));
+        let _hg = SetAttrHandlerGuard;
+        v8::tc_scope!(let tc, scope);
+        let (kind_sa, empty) = (v8_str(tc, "script-attr"), v8_str(tc, ""));
+        let ok = if let Some(chk) = priv_get_fn(tc, csp_global, b"diting#g:checkElementCsp") {
+            chk.call(
+                tc,
+                csp_global.into(),
+                &[kind_sa.into(), empty.into(), val_v8.into()],
+            )
+            .is_some_and(|v| v.boolean_value(tc))
+        } else if let Some(op_chk) = prop_fn(tc, ops, "op_csp_check_element") {
+            let r = op_chk
+                .call(
+                    tc,
+                    ops.into(),
+                    &[kind_sa.into(), empty.into(), val_v8.into()],
+                )
+                .is_some_and(|v| v.boolean_value(tc));
+            flush_csp_for_el(tc, csp_global, &[this.into()]);
+            r
+        } else {
+            true
+        };
+        if !ok && let Some(m) = idx_map(tc, state, IDX_CHECKED_HANDLER_SAMPLES) {
+            let fv = v8::Boolean::new(tc, false);
+            let _ = m.set(tc, val_v8.into(), fv.into());
+        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
+    }
+
+    Some(Some(CspSetAttrState {
+        csp_global,
+        prev_tgt,
+        is_style: false,
+    }))
+}
+
+fn set_attr_csp_finish(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    state: CspSetAttrState<'_>,
+    succeeded: bool,
+) {
+    let _sg = state.is_style.then_some(StyleAttrCheckGuard);
+    if succeeded && state.is_style {
         set_prop_bool(scope, this, "_ditingStyleAttrChecked", true);
         if LAST_STYLE_ATTR_BLOCKED.with(|c| c.get()) {
             CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
             let _cg = CssomStyleGuard;
             v8::tc_scope!(let tc, scope);
-            let (sk, emp) = (v8_str(tc, "style"), v8_str(tc, ""));
-            let _ = orig_sa.call(tc, this.into(), &[sk.into(), emp.into()]);
+            crate::webidl::dom::domcore_elem_attr::clear_blocked_style_attr(
+                tc,
+                state.csp_global,
+                this,
+            );
             crate::webidl::core::v8_util::tc_reset_safe!(tc);
         }
     }
-
     drop(_sg);
-    priv_set(scope, global, b"diting#g:nextSpvTarget", prev_tgt);
-    if let Some(exc) = exc_opt {
-        scope.throw_exception(exc);
-    } else if let Some(res) = res_opt {
-        rv.set(res);
-    }
-});
+    priv_set(
+        scope,
+        state.csp_global,
+        b"diting#g:nextSpvTarget",
+        state.prev_tgt,
+    );
+}
 
 // ============================================================================
 // 3. Adopted/parser `[style]`, `<object>`/`<embed>`, `cloneNode`, `<link rel="prefetch">`
@@ -581,12 +615,11 @@ fn check_style_attr_on_el(
     }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     priv_set(scope, global, b"diting#g:nextSpvTarget", undef);
-    if !ok && let Some(orig_sa) = idx_fn(scope, state, IDX_ORIG_SET_ATTR) {
+    if !ok {
         CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
         let _cg = CssomStyleGuard;
         v8::tc_scope!(let tc, scope);
-        let (sk, emp) = (v8_str(tc, "style"), v8_str(tc, ""));
-        let _ = orig_sa.call(tc, el.into(), &[sk.into(), emp.into()]);
+        crate::webidl::dom::domcore_elem_attr::clear_blocked_style_attr(tc, global, el);
         crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
 }
@@ -1090,7 +1123,7 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
         v8::Boolean::new(scope, true).into(),
     );
 
-    let state = v8::Array::new(scope, 6);
+    let state = v8::Array::new(scope, 5);
     let (swept_map, checked_urls, checked_handlers) = (
         v8::Map::new(scope),
         v8::Set::new(scope),
@@ -1102,7 +1135,6 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
     state.set_index(scope, IDX_SWEPT_STYLE_RESULTS, swept_map.into());
     state.set_index(scope, IDX_CHECKED_STYLE_URLS, checked_urls.into());
     state.set_index(scope, IDX_CHECKED_HANDLER_SAMPLES, checked_handlers.into());
-    state.set_index(scope, IDX_ORIG_SET_ATTR, null_v);
     set_priv(scope, global, PRIV_DOM_HOOK_STATE, state.into());
 
     priv_set_bool(scope, global, b"diting#g:cspMetaHookInstalled", true);
@@ -1215,23 +1247,14 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
             cfg.into(),
         );
     }
-    if let Some(el_proto) =
-        prop_obj(scope, global, "Element").and_then(|c| prop_obj(scope, c, "prototype"))
-        && let Some(orig) = prop_fn(scope, el_proto, "setAttribute")
-    {
-        state.set_index(scope, IDX_ORIG_SET_ATTR, orig.into());
-        if !prop_bool(scope, orig.into(), "__ditingCspWrapped") {
-            wrap_obj_fn(
-                scope,
-                el_proto,
-                "setAttribute",
-                "__ditingCspWrapped",
-                cb_set_attribute_wrap,
-                2,
-                state.into(),
-            );
-        }
-    }
+    // Register folded CSP `style`/`on*` hooks directly into native
+    // `domcore_elem_attr::set_element_attr_impl` so `FAST_EL_SET_ATTR` stays
+    // intact and zero V8 wrapper overhead runs on ordinary attributes.
+    crate::webidl::dom::domcore_elem_attr::register_csp_set_attr_hooks(
+        is_cssom_style_depth_active,
+        set_attr_csp_before,
+        set_attr_csp_finish,
+    );
     if let Some(node_proto) =
         prop_obj(scope, global, "Node").and_then(|c| prop_obj(scope, c, "prototype"))
         && let Some(orig) = prop_fn(scope, node_proto, "cloneNode")

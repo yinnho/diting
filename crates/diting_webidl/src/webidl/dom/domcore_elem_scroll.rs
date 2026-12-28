@@ -4,7 +4,10 @@
 //! `scroll-padding`, flat-tree traversal, and `scroll`/`scrollend` event dispatch.
 
 pub(crate) mod cross_frame;
+mod fast_walk;
 pub(crate) mod promises;
+
+use fast_walk::{ScrollAlignCfg, scroll_container_to_rect};
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{set_prop_bool, webidl_cb};
@@ -15,9 +18,7 @@ use super::domcore_elem_box::{
     query_client_offset_geom, root_scroller, viewport_bar, viewport_storage_el, win_dim,
 };
 use super::domcore_node::nid_val;
-use super::intersection_geom::{
-    cs_str, flat_tree_parent, has_display_none_in_chain, implicit_root_viewport,
-};
+use super::intersection_geom::{cs_str, has_display_none_in_chain};
 use crate::webidl::crypto::crypto_keys::set_bool;
 use crate::webidl::cssom::font_presence::is_iframe_doc_fast;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -72,6 +73,23 @@ fn writing_mode_and_rtl(
     (wm, dir == "rtl")
 }
 
+/// Pure derivation of `(neg_x, neg_y)` negative scroll axes from `(writing_mode, is_rtl)`.
+pub(super) fn negative_axes_from_wm(wm: &str, is_rtl: bool) -> (bool, bool) {
+    let neg_x = if matches!(wm, "vertical-rl" | "sideways-rl") {
+        true
+    } else if wm.is_empty() || wm == "horizontal-tb" {
+        is_rtl
+    } else {
+        false
+    };
+    let neg_y = match wm {
+        "vertical-rl" | "vertical-lr" | "sideways-rl" => is_rtl,
+        "sideways-lr" => !is_rtl,
+        _ => false,
+    };
+    (neg_x, neg_y)
+}
+
 /// True iff the CSSOM scroll coordinate on `axis_x` runs in `[-max, 0]` rather
 /// than `[0, max]` (RTL horizontal-tb, vertical-rl/sideways-rl X, sideways-lr Y,
 /// or vertical/sideways-rl RTL Y).
@@ -87,23 +105,9 @@ fn is_negative_scroll_axis(
         return false;
     };
     let wm = cs_str(scope, cs, "writingMode");
-    if axis_x {
-        if matches!(wm.as_str(), "vertical-rl" | "sideways-rl") {
-            return true;
-        }
-        if wm.is_empty() || wm == "horizontal-tb" {
-            return cs_str(scope, cs, "direction") == "rtl";
-        }
-        false
-    } else {
-        match wm.as_str() {
-            "vertical-rl" | "vertical-lr" | "sideways-rl" => {
-                cs_str(scope, cs, "direction") == "rtl"
-            }
-            "sideways-lr" => cs_str(scope, cs, "direction") != "rtl",
-            _ => false,
-        }
-    }
+    let is_rtl = cs_str(scope, cs, "direction") == "rtl";
+    let (nx, ny) = negative_axes_from_wm(&wm, is_rtl);
+    if axis_x { nx } else { ny }
 }
 
 fn neg_scroll_key<'s>(scope: &mut v8::PinScope<'s, '_>, axis_x: bool) -> Local<'s, v8::Private> {
@@ -335,6 +339,37 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
         return None;
     }
     let is_vp = is_viewport_root(scope, this);
+    // Writing `0` (or NaN/Inf, which clamps to 0) to an already-unscrolled
+    // element with no active smooth scroll is a guaranteed no-op on both
+    // positive and negative scroll axes — skip getComputedStyle & forced layout.
+    if (!v.is_finite() || v == 0.0) && !is_smooth_active(scope, this) {
+        let pk = neg_scroll_key(scope, is_x);
+        let neg_v = this
+            .get_private(scope, pk)
+            .and_then(|x| x.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        if neg_v == 0.0 {
+            let storage = if is_vp {
+                viewport_storage_el(scope, global, this)
+            } else {
+                this
+            };
+            let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, this);
+            let pos_v = crate::dom_wrapper::dom_node_nid(scope, storage)
+                .and_then(|ni| {
+                    crate::layout_host::with_layout_host_ref(scope, |h| {
+                        let (x, y) = h.scroll_pos(ni, is_main_vp);
+                        if is_x { x } else { y }
+                    })
+                })
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0);
+            if pos_v == 0.0 {
+                return None;
+            }
+        }
+    }
     if !is_vp
         && (has_no_layout_box(scope, global, this)
             || is_explicitly_unscrollable_box(scope, global, this))
@@ -355,8 +390,8 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
         return None;
     }
     if is_negative_scroll_axis(scope, global, this, is_x) {
-        let mx = scroll_max(scope, global, this, is_vp, is_x).unwrap_or(0.0);
         let nv = if v.is_finite() && v < 0.0 {
+            let mx = scroll_max(scope, global, this, is_vp, is_x).unwrap_or(0.0);
             v.max(-mx)
         } else {
             0.0
@@ -370,13 +405,18 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
         let _ = this.set_private(scope, pk, v8::Number::new(scope, nv).into());
         let suppress =
             get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
-        if (nv - prev).abs() > 1e-9 && !suppress {
-            fire_scroll(scope, global, this);
+        if (nv - prev).abs() > 1e-9 {
+            crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+            if !suppress {
+                fire_scroll(scope, global, this);
+            }
         }
         return None;
     }
     let mut nv = if v.is_finite() && v > 0.0 { v } else { 0.0 };
-    if let Some(mx) = scroll_max(scope, global, this, is_vp, is_x) {
+    if nv > 0.0
+        && let Some(mx) = scroll_max(scope, global, this, is_vp, is_x)
+    {
         nv = nv.min(mx);
     }
     let storage = if is_vp {
@@ -697,6 +737,21 @@ pub(crate) fn perform_scroll_to_coords_ex<'s>(
         .and_then(|v| v.number_value(scope))
         .filter(|n| !n.is_nan())
         .unwrap_or(0.0);
+    // Fast no-op exit for `scrollTo(0, 0)` on an already-unscrolled viewport/element
+    // with no active smooth scroll (hot path in SPA routers such as Nuxt/Vue Router).
+    if bl == 0.0
+        && bt == 0.0
+        && left_num.is_none_or(|v| !v.is_finite() || v == 0.0)
+        && top_num.is_none_or(|v| !v.is_finite() || v == 0.0)
+        && !is_smooth_active(scope, root)
+    {
+        let p = if group_entry.is_none() {
+            promises::make_resolved_scroll_promise(scope, false)
+        } else {
+            None
+        };
+        return (p, (0.0, 0.0), false);
+    }
     if should_smooth_scroll(scope, global, root, behavior) {
         let tx = snap_near_int(
             left_num
@@ -788,54 +843,6 @@ pub(crate) fn perform_scroll_to_coords<'s>(
     perform_scroll_to_coords_ex(scope, global, this, left_num, top_num, behavior, None).0
 }
 
-/// CSSOM View §6.2 "Determine the scroll-into-view position" for one physical axis
-/// (including oversized-element `nearest` alignment).
-fn align_delta(e_start: f64, e_size: f64, c_start: f64, c_size: f64, align: &str) -> f64 {
-    let e_end = e_start + e_size;
-    let c_end = c_start + c_size;
-    match align {
-        "center" => e_start + e_size / 2.0 - (c_start + c_size / 2.0),
-        "end" => e_end - c_end,
-        "nearest" => {
-            if (e_start <= c_start && e_end >= c_end) || (e_start >= c_start && e_end <= c_end) {
-                0.0
-            } else if (e_start < c_start && e_end < c_end && e_size > c_size)
-                || (e_start > c_start && e_end > c_end && e_size <= c_size)
-            {
-                e_end - c_end
-            } else {
-                e_start - c_start
-            }
-        }
-        _ => e_start - c_start,
-    }
-}
-
-fn flip_align(a: &str) -> &str {
-    match a {
-        "start" => "end",
-        "end" => "start",
-        other => other,
-    }
-}
-
-fn map_logical_to_physical<'a>(
-    wm: &str,
-    is_rtl: bool,
-    block: &'a str,
-    inline: &'a str,
-) -> (&'a str, &'a str) {
-    match wm {
-        "vertical-rl" | "sideways-rl" => (
-            flip_align(block),
-            if is_rtl { flip_align(inline) } else { inline },
-        ),
-        "vertical-lr" => (block, if is_rtl { flip_align(inline) } else { inline }),
-        "sideways-lr" => (block, if is_rtl { inline } else { flip_align(inline) }),
-        _ => (if is_rtl { flip_align(inline) } else { inline }, block),
-    }
-}
-
 pub(super) fn rect_quad(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
@@ -847,324 +854,6 @@ pub(super) fn rect_quad(
     let w = get_prop(scope, r, "width")?.number_value(scope)?;
     let h = get_prop(scope, r, "height")?.number_value(scope)?;
     Some((top, left, w, h))
-}
-
-fn scroll_padding_len(raw: &str, basis: f64) -> f64 {
-    let t = raw.trim();
-    if t.is_empty() || t == "auto" {
-        return 0.0;
-    }
-    if let Some(p) = t.strip_suffix('%') {
-        return p
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite())
-            .map(|n| (basis * n / 100.0).max(0.0))
-            .unwrap_or(0.0);
-    }
-    super::intersection_geom::css_parse_px(t).max(0.0)
-}
-
-fn expand_4_sides(raw: &str) -> Option<[String; 4]> {
-    let parts: Vec<&str> = raw.split_whitespace().collect();
-    match parts.as_slice() {
-        [a] => Some([
-            (*a).to_string(),
-            (*a).to_string(),
-            (*a).to_string(),
-            (*a).to_string(),
-        ]),
-        [tb, lr] => Some([
-            (*tb).to_string(),
-            (*lr).to_string(),
-            (*tb).to_string(),
-            (*lr).to_string(),
-        ]),
-        [t, lr, b] => Some([
-            (*t).to_string(),
-            (*lr).to_string(),
-            (*b).to_string(),
-            (*lr).to_string(),
-        ]),
-        [t, r, b, l] => Some([
-            (*t).to_string(),
-            (*r).to_string(),
-            (*b).to_string(),
-            (*l).to_string(),
-        ]),
-        _ => None,
-    }
-}
-
-/// Reads `scroll-margin-*` / `scroll-padding-*` from `getComputedStyle`, falling
-/// back to matching `document.styleSheets` rules when the cascade hasn't populated
-/// scroll-snap box properties from stylesheet rules yet.
-fn resolve_scroll_box_sides(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-    base: &str,
-    camel_sides: [&str; 4],
-    kebab_sides: [&str; 4],
-) -> [String; 4] {
-    let mut vals: [String; 4] = Default::default();
-    let mut any_non_default = false;
-    if let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        for i in 0..4 {
-            let v = cs_str(scope, cs, camel_sides[i]);
-            if !v.is_empty() && v != "0px" && v != "auto" {
-                any_non_default = true;
-            }
-            vals[i] = v;
-        }
-    }
-    if any_non_default {
-        return vals;
-    }
-    // Fallback: scan matching CSSStyleRule declarations in document.styleSheets,
-    // then inline style (higher precedence).
-    let read_decl =
-        |sc: &mut v8::PinScope<'_, '_>, decl: Local<'_, v8::Object>, out: &mut [String; 4]| {
-            let gpv = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> String {
-                let ks = v8_str(sc, k);
-                call_method(sc, decl, "getPropertyValue", &[ks.into()])
-                    .map(|v| v.to_rust_string_lossy(sc).trim().to_string())
-                    .unwrap_or_default()
-            };
-            let sh = gpv(sc, base);
-            if !sh.is_empty()
-                && let Some(s4) = expand_4_sides(&sh)
-            {
-                *out = s4;
-            }
-            for i in 0..4 {
-                let v = gpv(sc, kebab_sides[i]);
-                if !v.is_empty() {
-                    out[i] = v;
-                }
-            }
-        };
-    if let Some(sheets) = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| get_prop(scope, d, "styleSheets"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let slen = get_prop(scope, sheets, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0)
-            .min(64);
-        for si in 0..slen {
-            let Some(rules) = sheets
-                .get_index(scope, si)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|sh| get_prop(scope, sh, "cssRules"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                continue;
-            };
-            let rlen = get_prop(scope, rules, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0)
-                .min(256);
-            for ri in 0..rlen {
-                let Some(rule) = rules
-                    .get_index(scope, ri)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                else {
-                    continue;
-                };
-                let Some(sel) = get_prop(scope, rule, "selectorText").filter(|v| v.is_string())
-                else {
-                    continue;
-                };
-                let matched = {
-                    v8::tc_scope!(let tc, scope);
-                    call_method(tc, el, "matches", &[sel]).is_some_and(|v| v.boolean_value(tc))
-                };
-                if matched
-                    && let Some(st) = get_prop(scope, rule, "style")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    read_decl(scope, st, &mut vals);
-                }
-            }
-        }
-    }
-    if let Some(st) =
-        get_prop(scope, el, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        read_decl(scope, st, &mut vals);
-    }
-    vals
-}
-
-fn scroll_margin_sides(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-) -> (f64, f64, f64, f64) {
-    let s = resolve_scroll_box_sides(
-        scope,
-        global,
-        el,
-        "scroll-margin",
-        [
-            "scrollMarginTop",
-            "scrollMarginRight",
-            "scrollMarginBottom",
-            "scrollMarginLeft",
-        ],
-        [
-            "scroll-margin-top",
-            "scroll-margin-right",
-            "scroll-margin-bottom",
-            "scroll-margin-left",
-        ],
-    );
-    (
-        super::intersection_geom::css_parse_px(&s[0]),
-        super::intersection_geom::css_parse_px(&s[1]),
-        super::intersection_geom::css_parse_px(&s[2]),
-        super::intersection_geom::css_parse_px(&s[3]),
-    )
-}
-
-fn scroll_padding_sides(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-    cw: f64,
-    ch: f64,
-) -> (f64, f64, f64, f64) {
-    let s = resolve_scroll_box_sides(
-        scope,
-        global,
-        el,
-        "scroll-padding",
-        [
-            "scrollPaddingTop",
-            "scrollPaddingRight",
-            "scrollPaddingBottom",
-            "scrollPaddingLeft",
-        ],
-        [
-            "scroll-padding-top",
-            "scroll-padding-right",
-            "scroll-padding-bottom",
-            "scroll-padding-left",
-        ],
-    );
-    (
-        scroll_padding_len(&s[0], ch),
-        scroll_padding_len(&s[1], cw),
-        scroll_padding_len(&s[2], ch),
-        scroll_padding_len(&s[3], cw),
-    )
-}
-
-pub(super) struct ScrollAlignCfg<'a> {
-    pub(super) is_root: bool,
-    pub(super) scrollport: (f64, f64, f64, f64),
-    pub(super) sm: (f64, f64, f64, f64),
-    pub(super) pending_shift: (f64, f64),
-    pub(super) block: &'a str,
-    pub(super) inline: &'a str,
-    pub(super) behavior: &'a str,
-}
-
-pub(super) fn scroll_container_to_rect<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    scroller: Local<'s, v8::Object>,
-    target_rect: (f64, f64, f64, f64),
-    cfg: &ScrollAlignCfg<'_>,
-    group_entry: Option<Local<'s, v8::Value>>,
-) -> ((f64, f64), bool) {
-    let ScrollAlignCfg {
-        is_root,
-        scrollport,
-        sm,
-        pending_shift,
-        block,
-        inline,
-        behavior,
-    } = *cfg;
-    let (et_raw, el_raw, ew_raw, eh_raw) = target_rect;
-    let et = et_raw - pending_shift.1 - sm.0;
-    let el_l = el_raw - pending_shift.0 - sm.3;
-    let ew = (ew_raw + sm.3 + sm.1).max(0.0);
-    let eh = (eh_raw + sm.0 + sm.2).max(0.0);
-
-    let (mut ct, mut cl, mut cw, mut ch) = scrollport;
-    let (spt, spr, spb, spl) = scroll_padding_sides(scope, global, scroller, cw, ch);
-    ct += spt;
-    cl += spl;
-    cw = (cw - spl - spr).max(0.0);
-    ch = (ch - spt - spb).max(0.0);
-
-    let (wm, is_rtl) = writing_mode_and_rtl(scope, global, scroller);
-    let (horiz_align, vert_align) = map_logical_to_physical(&wm, is_rtl, block, inline);
-
-    let cur_st = get_prop(scope, scroller, "scrollTop")
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0);
-    let next_st = if is_negative_scroll_axis(scope, global, scroller, false) {
-        let max_y = scroll_max(scope, global, scroller, is_root, false).unwrap_or(0.0);
-        let cur_phys = max_y + cur_st;
-        let t0 = et - ct;
-        let dt = align_delta(t0, eh, cur_phys, ch, vert_align);
-        (dt != 0.0).then(|| (cur_st + dt).clamp(-max_y, 0.0))
-    } else {
-        let dt = align_delta(et, eh, ct, ch, vert_align);
-        (dt != 0.0).then_some(cur_st + dt)
-    };
-
-    let cur_sl = get_prop(scope, scroller, "scrollLeft")
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0);
-    let next_sl = if is_negative_scroll_axis(scope, global, scroller, true) {
-        let max_x = scroll_max(scope, global, scroller, is_root, true).unwrap_or(0.0);
-        let cur_phys = max_x + cur_sl;
-        let t0 = el_l - cl;
-        let dl = align_delta(t0, ew, cur_phys, cw, horiz_align);
-        (dl != 0.0).then(|| (cur_sl + dl).clamp(-max_x, 0.0))
-    } else {
-        let dl = align_delta(el_l, ew, cl, cw, horiz_align);
-        (dl != 0.0).then_some(cur_sl + dl)
-    };
-
-    if next_sl.is_some() || next_st.is_some() {
-        let (_, delta, started_smooth) = perform_scroll_to_coords_ex(
-            scope,
-            global,
-            scroller,
-            next_sl,
-            next_st,
-            behavior,
-            group_entry,
-        );
-        return (delta, started_smooth);
-    }
-    ((0.0, 0.0), false)
-}
-
-fn scroll_container_to_target<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    scroller: Local<'s, v8::Object>,
-    target: Local<'_, v8::Object>,
-    cfg: &ScrollAlignCfg<'_>,
-    group_entry: Option<Local<'s, v8::Value>>,
-) -> ((f64, f64), bool) {
-    let Some(r) = rect_quad(scope, target) else {
-        return ((0.0, 0.0), false);
-    };
-    scroll_container_to_rect(scope, global, scroller, r, cfg, group_entry)
 }
 
 webidl_cb!(pub(crate) fn cb_el_scroll_into_view(scope, args, mut rv) {
@@ -1242,178 +931,12 @@ webidl_cb!(pub(crate) fn cb_el_scroll_into_view(scope, args, mut rv) {
         }
     }
 
-    if has_no_layout_box(scope, global, this) {
-        rv_opt(&mut rv, promises::make_resolved_scroll_promise(scope, false));
-        return;
-    }
-    let owner_doc = get_prop(scope, this, "ownerDocument")
-        .filter(|v| v.is_object() && !v.is_null())
-        .or_else(|| get_prop(scope, global, "document"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let doc_root = owner_doc
-        .and_then(|d| get_prop(scope, d, "documentElement"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let Some(root) = owner_doc
-        .and_then(|d| {
-            get_prop(scope, d, "scrollingElement")
-                .filter(|v| v.is_object() && !v.is_null())
-                .or_else(|| get_prop(scope, d, "documentElement"))
-        })
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        rv_opt(&mut rv, promises::make_resolved_scroll_promise(scope, false));
-        return;
-    };
-
-    let Some((outer_promise, outer_res_fn)) = promises::new_deferred_promise(scope, global) else {
-        return;
-    };
-    let grp_state = v8::Array::new(scope, 2);
-    let z0 = v8::Integer::new(scope, 0);
-    let fl0 = v8::Boolean::new(scope, false);
-    grp_state.set_index(scope, 0, z0.into());
-    grp_state.set_index(scope, 1, fl0.into());
-    let grp_pair = v8::Array::new(scope, 2);
-    grp_pair.set_index(scope, 0, outer_res_fn.into());
-    grp_pair.set_index(scope, 1, grp_state.into());
-    let mut smooth_count: i32 = 0;
-
-    let sm = scroll_margin_sides(scope, global, this);
-    let mut hit_fixed = false;
-    let mut scrolled_nearest = false;
-    let mut pending_shift = (0.0f64, 0.0f64);
-    let mut cur = this;
-    let mut steps = 0usize;
-    loop {
-        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
-            break;
-        }
-        steps += 1;
-        let next_cb =
-            promises::containing_block_step(scope, global, cur, doc_root, flat_tree_parent);
-        let node = match next_cb {
-            promises::ContainingBlock::Viewport => {
-                hit_fixed = true;
-                break;
-            }
-            promises::ContainingBlock::Root => break,
-            promises::ContainingBlock::Element(anc) => anc,
-        };
-        if node.strict_equals(root.into()) {
-            break;
-        }
-        if is_native_scroll_container(scope, global, node) && !is_viewport_root(scope, node) {
-            if let Some((bt, bl, bw, bh)) = rect_quad(scope, node) {
-                let (ct, cl, cw, ch) =
-                    if let Some(g) = query_client_offset_geom(scope, global, node, false) {
-                        (bt + g[0], bl + g[1], g[2], g[3])
-                    } else {
-                        (bt, bl, bw, bh)
-                    };
-                if cw > 0.0 || ch > 0.0 {
-                    let cfg = ScrollAlignCfg {
-                        is_root: false,
-                        scrollport: (ct, cl, cw, ch),
-                        sm,
-                        pending_shift,
-                        block: &block,
-                        inline: &inline,
-                        behavior: &behavior,
-                    };
-                    let (delta, started) = scroll_container_to_target(
-                        scope,
-                        global,
-                        node,
-                        this,
-                        &cfg,
-                        Some(grp_pair.into()),
-                    );
-                    if started {
-                        smooth_count += 1;
-                        pending_shift.0 += delta.0;
-                        pending_shift.1 += delta.1;
-                    }
-                }
-            }
-            if container == "nearest" {
-                scrolled_nearest = true;
-                break;
-            }
-        }
-        cur = node;
-    }
-
-    if !hit_fixed && !scrolled_nearest {
-        let (vw, vh) = if is_iframe_doc_fast(scope, global, root) {
-            if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[root.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let iw = get_prop(scope, ivp, "w")
-                    .and_then(|v| v.number_value(scope))
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(300.0);
-                let ih = get_prop(scope, ivp, "h")
-                    .and_then(|v| v.number_value(scope))
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(150.0);
-                (iw, ih)
-            } else {
-                implicit_root_viewport(scope, global)
-            }
-        } else {
-            implicit_root_viewport(scope, global)
-        };
-        let root_cfg = ScrollAlignCfg {
-            is_root: true,
-            scrollport: (0.0, 0.0, vw, vh),
-            sm,
-            pending_shift,
-            block: &block,
-            inline: &inline,
-            behavior: &behavior,
-        };
-        let (delta, started) =
-            scroll_container_to_target(scope, global, root, this, &root_cfg, Some(grp_pair.into()));
-        if started {
-            smooth_count += 1;
-            pending_shift.0 += delta.0;
-            pending_shift.1 += delta.1;
-        }
-    }
-
-    if !scrolled_nearest && !is_iframe_doc_fast(scope, global, root)
-        && let Some(trect) = rect_quad(scope, this) {
-            crate::webidl::perf::screen_cdp::scroll_visual_viewport_to_rect(
-                scope, global, trect, &block, &inline,
-            );
-        }
-
-    if container == "all" && !scrolled_nearest
-        && let Some(odoc) = owner_doc
-            && let Some(trect) = rect_quad(scope, this) {
-                cross_frame::propagate_scroll_into_view_to_parent(
-                    scope,
-                    global,
-                    odoc,
-                    trect,
-                    pending_shift,
-                    sm,
-                    &block,
-                    &inline,
-                    &behavior,
-                    grp_pair.into(),
-                    &mut smooth_count,
-                );
-            }
-
-    crate::webidl::html::htmlelem_img_srcset::trigger_lazy_imgs_in_view(scope, global, this);
-    if smooth_count == 0 {
-        promises::resolve_scroll_fn(scope, outer_res_fn, false);
-    } else {
-        let sc_v = v8::Integer::new(scope, smooth_count);
-        grp_state.set_index(scope, 0, sc_v.into());
-    }
-    rv.set(outer_promise.into());
+    rv_opt(
+        &mut rv,
+        fast_walk::execute_scroll_into_view(
+            scope, global, this, &block, &inline, &container, &behavior,
+        ),
+    );
 });
 
 webidl_cb!(pub(crate) fn cb_el_scroll_to(scope, args, mut rv) {

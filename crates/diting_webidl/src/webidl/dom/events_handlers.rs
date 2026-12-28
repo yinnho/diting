@@ -858,38 +858,56 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     }
 }
 
+pub(crate) fn is_window_event_name(ty: &str) -> bool {
+    WINDOW_EVENT_NAMES.binary_search(&ty).is_ok()
+}
+
 pub(crate) fn iframe_doc_is_fully_active(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
 ) -> bool {
+    let main_doc = crate::dom_wrapper::cached_main_doc_fast(scope)
+        .map(Local::<v8::Value>::from)
+        .or_else(|| get_prop(scope, global, "document"));
+    let k_unloading = crate::webidl::core::v8_util::istr(scope, b"_iframeUnloading");
     let mut cur_doc = doc;
     for _ in 0..32 {
-        if get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(cur_doc.into())) {
+        if main_doc.is_some_and(|d| d.strict_equals(cur_doc.into())) {
             return true;
         }
-        let Some(el) = prop_obj(scope, cur_doc, "_iframeEl") else {
+        let Some(el) = priv_get_obj(scope, cur_doc, b"diting#iframeEl") else {
             return true;
         };
-        if prop_bool(scope, el, "_iframeUnloading") {
+        if el
+            .get(scope, k_unloading.into())
+            .is_some_and(|v| v.boolean_value(scope))
+        {
             return true;
         }
-        if prop_bool(scope, el, "_isAuxPopup") {
-            return !prop_obj(scope, el, "_iframeWin")
+        if crate::webidl::core::v8_util::priv_get_bool(scope, el, b"diting#isAuxPopup") {
+            return !priv_get_obj(scope, el, b"diting#iframeWin")
                 .is_some_and(|w| prop_bool(scope, w, "closed"));
         }
-        if get_prop(scope, el, "_iframeDoc")
+        if crate::webidl::core::v8_util::priv_get(scope, el, b"diting#iframeDoc")
             .filter(|v| v.is_object() && !v.is_null())
             .is_some_and(|d| !d.strict_equals(cur_doc.into()))
         {
             return false;
         }
+        // Fast pure-Rust check for direct child <iframe> connected in the main DomTree.
+        if let Some((el_nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+            && el_nid >= 0
+            && crate::webidl::core::v8_util::owner_doc_get(scope, el.into()).is_none()
+            && crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.is_connected(el_nid))
+                == Some(true)
+        {
+            return true;
+        }
         let Some(parent_doc) = prop_obj(scope, el, "ownerDocument") else {
             return false;
         };
-        let attached = if get_prop(scope, global, "document")
-            .is_some_and(|d| d.strict_equals(parent_doc.into()))
-        {
+        let attached = if main_doc.is_some_and(|d| d.strict_equals(parent_doc.into())) {
             prop_bool(scope, el, "isConnected")
         } else {
             let mut cur = get_prop(scope, el, "parentNode");

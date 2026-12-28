@@ -50,126 +50,538 @@ pub(crate) fn eh_exit_direct(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     }
 }
 
-/// Fast Rust origin hook for ordinary non-mouse events on non-window targets
-/// when no child iframes are present. Returns `true` if fully handled.
-pub(crate) fn eh_origin_fast(
+#[derive(Clone, Copy)]
+pub(crate) enum PathTargetKind<'s> {
+    DomNode {
+        nid: i32,
+        has_inline_attr: bool,
+    },
+    MainDoc,
+    MainWin,
+    IframeDoc,
+    /// Unwrapped `_IframeWindow` backing object (never a `WindowProxy`).
+    IframeWin(Local<'s, v8::Object>),
+    Generic,
+}
+
+#[inline]
+pub(crate) fn is_body_window_event(ty: &str) -> bool {
+    matches!(
+        ty,
+        "afterprint"
+            | "beforeprint"
+            | "beforeunload"
+            | "blur"
+            | "error"
+            | "focus"
+            | "gamepadconnected"
+            | "gamepaddisconnected"
+            | "hashchange"
+            | "languagechange"
+            | "load"
+            | "message"
+            | "messageerror"
+            | "offline"
+            | "online"
+            | "pagehide"
+            | "pageshow"
+            | "popstate"
+            | "rejectionhandled"
+            | "resize"
+            | "scroll"
+            | "storage"
+            | "unhandledrejection"
+            | "unload"
+    )
+}
+
+#[inline]
+pub(crate) fn save_and_set_iframe_ev<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    iwin: Local<'s, v8::Object>,
+    ev: Local<'_, v8::Object>,
+) -> (Local<'s, v8::Object>, Local<'s, v8::Value>) {
+    let ek = crate::webidl::core::v8_util::istr(scope, b"event");
+    let prev = iwin
+        .get(scope, ek.into())
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let _ = iwin.set(scope, ek.into(), ev.into());
+    (iwin, prev)
+}
+
+#[inline]
+pub(crate) fn restore_iframe_ev(
+    scope: &mut v8::PinScope<'_, '_>,
+    saved: (Local<'_, v8::Object>, Local<'_, v8::Value>),
+) {
+    let (iwin, prev) = saved;
+    let ek = crate::webidl::core::v8_util::istr(scope, b"event");
+    let _ = iwin.set(scope, ek.into(), prev);
+}
+
+#[inline]
+fn push_iframe_ev_stack(
+    scope: &mut v8::PinScope<'_, '_>,
+    iwin: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Object>,
+) {
+    let sk_s = crate::webidl::core::v8_util::istr(scope, b"diting#iframe-ev-stack");
+    let sk = v8::Private::for_api(scope, Some(sk_s));
+    let stack = iwin
+        .get_private(scope, sk)
+        .and_then(as_arr)
+        .unwrap_or_else(|| {
+            let a = v8::Array::new(scope, 0);
+            let _ = iwin.set_private(scope, sk, a.into());
+            a
+        });
+    let ek = crate::webidl::core::v8_util::istr(scope, b"event");
+    let prev = iwin
+        .get(scope, ek.into())
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let len = stack.length();
+    stack.set_index(scope, len, prev);
+    let _ = iwin.set(scope, ek.into(), ev.into());
+}
+
+#[inline]
+fn pop_iframe_ev_stack(scope: &mut v8::PinScope<'_, '_>, iwin: Local<'_, v8::Object>) {
+    let sk_s = crate::webidl::core::v8_util::istr(scope, b"diting#iframe-ev-stack");
+    let sk = v8::Private::for_api(scope, Some(sk_s));
+    if let Some(stack) = iwin.get_private(scope, sk).and_then(as_arr) {
+        let len = stack.length();
+        if len > 0 {
+            let prev = stack
+                .get_index(scope, len - 1)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let _ = call_method(scope, stack.into(), "pop", &[]);
+            let ek = crate::webidl::core::v8_util::istr(scope, b"event");
+            let _ = iwin.set(scope, ek.into(), prev);
+        }
+    }
+}
+
+/// Direct Rust origin hook for 100% of native-hooks targets (window, main DOM,
+/// iframe DOM, shadow DOM, generic EventTargets). Never allocates a V8 stack
+/// array — returns the stack-saved `(iwin, prev_event)` to restore in epilogue.
+pub(crate) fn eh_origin_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    target: Local<'s, v8::Object>,
+    ev: Local<'s, v8::Object>,
+    ty_str: &str,
+    start_nid_hint: Option<i32>,
+    iframe_win_hint: Option<Local<'s, v8::Object>>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Value>)> {
+    if target.strict_equals(global.into()) {
+        let set_doc_target = (ty_str == "load"
+            && crate::webidl::perf::perf_api::has_lifecycle_flag(
+                scope,
+                global,
+                "_pendingPageLoadLifecycle",
+            ))
+            || (ty_str == "pageshow"
+                && crate::webidl::perf::perf_api::has_lifecycle_flag(
+                    scope,
+                    global,
+                    "_pendingPageshowLifecycle",
+                ));
+        if set_doc_target
+            && let Some(doc) = crate::dom_wrapper::cached_main_doc_fast(scope)
+                .map(Local::<v8::Value>::from)
+                .or_else(|| get_prop(scope, global, "document"))
+            && let Some(ev_st) = crate::native::event::state_of(scope, ev)
+        {
+            ev_st.set_index(scope, crate::native::event::S_TARGET, doc);
+        }
+        if ty_str == "hashchange" || ty_str == "popstate" {
+            crate::webidl::html::html_dialog::expand_details_for_fragment(scope, global);
+        }
+        return None;
+    }
+    let saved = iframe_win_hint.map(|iwin| save_and_set_iframe_ev(scope, iwin, ev));
+    if let Some(nid) = start_nid_hint {
+        super::uievent_api::set_lazy_offset_origin(scope, ev, nid);
+    } else if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, target) {
+        super::uievent_api::set_lazy_offset_origin(scope, ev, nid);
+    } else {
+        super::uievent_api::set_lazy_offset_origin(scope, ev, -1);
+    }
+    saved
+}
+
+/// Direct Rust `DOMContentLoaded` / `load` page-lifecycle epilogue hook.
+pub(crate) fn eh_lifecycle_post_direct(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
-    ev: Local<'_, v8::Object>,
     ty_str: &str,
-) -> bool {
-    if crate::dom_wrapper::has_child_iframes(scope) || target.strict_equals(global.into()) {
-        return false;
+) {
+    if ty_str != "DOMContentLoaded" && ty_str != "load" {
+        return;
     }
-    let Some(_nid) = crate::dom_wrapper::dom_node_nid(scope, target) else {
-        // Non-DOM EventTarget (e.g. `new EventTarget()`, `XMLHttpRequest`):
-        // `peek_active_dispatch_ev` is only read during `click` activation.
-        if ty_str == "click" {
-            super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
+    let is_win = target.strict_equals(global.into());
+    let is_doc_dcl = ty_str == "DOMContentLoaded"
+        && crate::dom_wrapper::cached_main_doc_fast(scope)
+            .map(Local::<v8::Value>::from)
+            .or_else(|| get_prop(scope, global, "document"))
+            .is_some_and(|d| target.strict_equals(d));
+    if !is_win && !is_doc_dcl {
+        return;
+    }
+    if ty_str == "DOMContentLoaded"
+        && crate::webidl::perf::perf_api::take_lifecycle_flag(scope, global, "_pendingDclLifecycle")
+    {
+        crate::webidl::perf::perf_api::stamp_page_lifecycle_timing(scope, global, "dcl-end");
+    } else if is_win
+        && ty_str == "load"
+        && crate::webidl::perf::perf_api::take_lifecycle_flag(
+            scope,
+            global,
+            "_pendingPageLoadLifecycle",
+        )
+    {
+        diting_runtime::vm::perform_current_microtask_checkpoint(scope);
+        crate::webidl::perf::perf_api::stamp_page_lifecycle_timing(scope, global, "load-end");
+        crate::webidl::perf::perf_api::set_lifecycle_flag(
+            scope,
+            global,
+            "_pendingPageshowLifecycle",
+            true,
+        );
+        {
+            v8::tc_scope!(let tc, scope);
+            let ps_ev = prop_fn(tc, global, "PageTransitionEvent").and_then(|ctor| {
+                let t = v8_str(tc, "pageshow");
+                let init = v8::Object::new(tc);
+                set_prop_bool(tc, init, "persisted", false);
+                ctor.new_instance(tc, &[t.into(), init.into()])
+            });
+            if let Some(ev_obj) = ps_ev {
+                let _ = call_method(tc, global, "dispatchEvent", &[ev_obj.into()]);
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
         }
-        return true;
-    };
-    let cx_k = v8_str(scope, "clientX");
-    if ev.has(scope, cx_k.into()) == Some(true) {
-        // Mouse/PointerEvent may need `offsetX`/`offsetY`: let full hook run.
-        return false;
+        crate::webidl::perf::perf_api::set_lifecycle_flag(
+            scope,
+            global,
+            "_pendingPageshowLifecycle",
+            false,
+        );
     }
-    if ty_str == "click" {
-        super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
-    }
-    true
 }
 
-/// Fast Rust event-path builder for ordinary DOM trees (no shadow roots, no
-/// child iframes, no custom `PRIV_ET_PARENT` override). Avoids N× V8 function
-/// bounces through `cb_eh_parent` + `is_instance_of_ctor` + `parentNode`.
-pub(crate) fn eh_build_path_fast<'s>(
+/// Fast Rust pre-check & lookup for fallback `on*` event handlers when
+/// `native_hooks == true`. Avoids `cb_eh_handler` V8 crossings AND never invokes
+/// `WindowProxy` traps on `_iframeWinProxy`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eh_lookup_handler_direct<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     target: Local<'s, v8::Object>,
     ty_str: &str,
-) -> Option<Vec<Local<'s, v8::Object>>> {
-    if dom_has_shadow_roots(scope) || crate::dom_wrapper::has_child_iframes(scope) {
-        return None;
-    }
-    if priv_get_val(
-        scope,
-        target.into(),
-        crate::webidl::storage::idb_keys::PRIV_ET_PARENT,
-    )
-    .is_some_and(|v| v.boolean_value(scope))
-    {
-        return None;
-    }
-    if target.strict_equals(global.into()) {
-        return Some(vec![target]);
-    }
-    let Some(start_nid) = crate::dom_wrapper::dom_node_nid(scope, target) else {
-        // Plain non-DOM `EventTarget` (e.g. `new EventTarget()`) has no parent.
-        return Some(vec![target]);
-    };
-    let mut parent_nids: Vec<i32> = Vec::with_capacity(8);
-    let reached_doc = crate::dom_direct::with_dom_tree_ref(scope, |d| {
-        let mut cur = start_nid;
-        for _ in 0..4096 {
-            let p = d.parent_node(cur);
-            if p < 0 {
-                return d.node_type(cur) == 9;
-            }
-            parent_nids.push(p);
-            cur = p;
-        }
-        false
-    })?;
-    let mut path = Vec::with_capacity(parent_nids.len() + 2);
-    path.push(target);
-    for pnid in parent_nids {
-        let obj = super::dom_wrap_sel::wrap_nid_fast(scope, global, pnid);
-        let obj = as_obj(obj)?;
-        path.push(obj);
-    }
-    if reached_doc && ty_str != "load" {
-        // Main document bubbles to `window` unless `load`.
-        if let Some(doc) = crate::dom_wrapper::cached_main_doc_fast(scope) {
-            if path
-                .last()
-                .is_some_and(|last| last.strict_equals(doc.into()))
+    on_key: Option<&str>,
+    kind: PathTargetKind<'s>,
+    any_listener_ran: bool,
+    all_targets_fully_active: bool,
+) -> Option<Local<'s, v8::Function>> {
+    let key = on_key?;
+    match kind {
+        PathTargetKind::DomNode {
+            nid,
+            has_inline_attr,
+        } => {
+            let oh_k = crate::webidl::core::v8_util::istr(scope, b"__onHandlers");
+            if target.has_own_property(scope, oh_k.into()) == Some(true)
+                && let Some(store) = target.get(scope, oh_k.into()).and_then(as_obj)
             {
-                path.push(global);
+                let ks = v8_str(scope, key);
+                if store.has_own_property(scope, ks.into()) == Some(true)
+                    && let Some(hv) = store.get(scope, ks.into())
+                    && let Ok(f) = Local::<v8::Function>::try_from(hv)
+                {
+                    return Some(f);
+                }
             }
-        } else if get_prop(scope, global, "document")
-            .is_some_and(|d| path.last().is_some_and(|last| last.strict_equals(d)))
-        {
-            path.push(global);
+            // If no earlier listener ran, `has_inline_attr` from `walk_dom_event_path_raw`
+            // is exact; if a listener ran, re-check `DomTree` in case it called `setAttribute`.
+            let maybe_inline = if !any_listener_ran {
+                has_inline_attr
+            } else if nid >= 0 {
+                crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                    d.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                        n.is_element() && n.get_attribute(key).is_some()
+                    })
+                    .unwrap_or(false)
+                })
+                .unwrap_or(false)
+            } else {
+                has_inline_attr
+            };
+            if !maybe_inline {
+                return None;
+            }
+            let active_doc = all_targets_fully_active
+                || prop_obj(scope, target, "ownerDocument")
+                    .is_none_or(|od| doc_is_fully_active(scope, global, od));
+            if !active_doc {
+                return None;
+            }
+            let ks = v8_str(scope, key);
+            priv_call(
+                scope,
+                global,
+                b"diting#g:resolveInlineHandler",
+                &[target.into(), ks.into()],
+            )
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        }
+        PathTargetKind::MainDoc | PathTargetKind::IframeDoc => {
+            let oh_k = crate::webidl::core::v8_util::istr(scope, b"__onHandlers");
+            if target.has_own_property(scope, oh_k.into()) == Some(true)
+                && let Some(store) = target.get(scope, oh_k.into()).and_then(as_obj)
+            {
+                let ks = v8_str(scope, key);
+                if store.has_own_property(scope, ks.into()) == Some(true)
+                    && let Some(hv) = store.get(scope, ks.into())
+                    && let Ok(f) = Local::<v8::Function>::try_from(hv)
+                {
+                    return Some(f);
+                }
+            }
+            None
+        }
+        PathTargetKind::MainWin => {
+            if ty_str == "error" && priv_get_bool(scope, global, b"diting#g:reporting") {
+                return None;
+            }
+            let wh_k = crate::webidl::core::v8_util::istr(scope, b"__windowOnHandlers");
+            if global.has_own_property(scope, wh_k.into()) == Some(true)
+                && let Some(store) = global.get(scope, wh_k.into()).and_then(as_obj)
+            {
+                let ks = v8_str(scope, key);
+                if store.has_own_property(scope, ks.into()) == Some(true) {
+                    return store
+                        .get(scope, ks.into())
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+                }
+            }
+            if is_body_window_event(ty_str) {
+                let ks = v8_str(scope, key);
+                return call_global(scope, global, "_bodyWindowInline", &[ks.into()])
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            }
+            None
+        }
+        PathTargetKind::IframeWin(raw_iwin) => {
+            if ty_str == "error"
+                && (priv_get_bool(scope, global, b"diting#g:reporting")
+                    || prop_bool(scope, raw_iwin, "_ditingIframeReportingError"))
+            {
+                return None;
+            }
+            if let Some(m) = priv_get_obj(scope, raw_iwin, b"diting#frameOn") {
+                let ks = v8_str(scope, key);
+                if m.has_own_property(scope, ks.into()) == Some(true)
+                    && let Some(hv) = m.get(scope, ks.into())
+                    && let Ok(f) = Local::<v8::Function>::try_from(hv)
+                {
+                    return Some(f);
+                }
+            }
+            let wh_k = crate::webidl::core::v8_util::istr(scope, b"__windowOnHandlers");
+            if raw_iwin.has_own_property(scope, wh_k.into()) == Some(true)
+                && let Some(store) = raw_iwin.get(scope, wh_k.into()).and_then(as_obj)
+            {
+                let ks = v8_str(scope, key);
+                if store.has_own_property(scope, ks.into()) == Some(true)
+                    && let Some(hv) = store.get(scope, ks.into())
+                    && let Ok(f) = Local::<v8::Function>::try_from(hv)
+                {
+                    return Some(f);
+                }
+            }
+            // Non-standard `on*` custom property on raw_iwin (never touches WindowProxy!).
+            if !super::events_handlers::is_window_event_name(ty_str) {
+                let ks = v8_str(scope, key);
+                if raw_iwin.has_own_property(scope, ks.into()) == Some(true)
+                    && let Some(hv) = raw_iwin.get(scope, ks.into())
+                    && let Ok(f) = Local::<v8::Function>::try_from(hv)
+                {
+                    return Some(f);
+                }
+            }
+            None
+        }
+        PathTargetKind::Generic => {
+            if target.strict_equals(global.into()) {
+                return eh_lookup_handler_direct(
+                    scope,
+                    global,
+                    target,
+                    ty_str,
+                    on_key,
+                    PathTargetKind::MainWin,
+                    any_listener_ran,
+                    all_targets_fully_active,
+                );
+            }
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, target) {
+                return eh_lookup_handler_direct(
+                    scope,
+                    global,
+                    target,
+                    ty_str,
+                    on_key,
+                    PathTargetKind::DomNode {
+                        nid,
+                        has_inline_attr: true,
+                    },
+                    true,
+                    all_targets_fully_active,
+                );
+            }
+            let nt = prop_i32(scope, target, "nodeType").unwrap_or(0);
+            if nt == 9 {
+                return eh_lookup_handler_direct(
+                    scope,
+                    global,
+                    target,
+                    ty_str,
+                    on_key,
+                    PathTargetKind::IframeDoc,
+                    any_listener_ran,
+                    all_targets_fully_active,
+                );
+            }
+            if nt > 0 {
+                return eh_lookup_handler_direct(
+                    scope,
+                    global,
+                    target,
+                    ty_str,
+                    on_key,
+                    PathTargetKind::DomNode {
+                        nid: -1,
+                        has_inline_attr: nt == 1,
+                    },
+                    true,
+                    all_targets_fully_active,
+                );
+            }
+            if let Some(iwin) = iframe_win_for_target(scope, global, target) {
+                return eh_lookup_handler_direct(
+                    scope,
+                    global,
+                    target,
+                    ty_str,
+                    on_key,
+                    PathTargetKind::IframeWin(iwin),
+                    any_listener_ran,
+                    all_targets_fully_active,
+                );
+            }
+            if let Some(hv) = get_prop(scope, target, key)
+                && let Ok(f) = Local::<v8::Function>::try_from(hv)
+                && is_handler_slot(scope, global, target, key)
+            {
+                return Some(f);
+            }
+            None
         }
     }
-    Some(path)
 }
 
-/// Fast Rust `activationPost` hook for non-click, non-lifecycle events on
-/// non-iframe targets. Returns `true` if fully handled (no return override).
-pub(crate) fn eh_act_post_fast(
+/// O(1) bailout check before setting `S_PHASE`/`S_CURRENT` when a target has
+/// zero `addEventListener` listeners for `ty`: returns `true` if the target
+/// DEFINITELY has no fallback `on*` handler either.
+#[inline]
+pub(crate) fn eh_definitely_no_handler_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
     ty_str: &str,
-    has_flip: bool,
+    on_key: Option<&str>,
+    kind: PathTargetKind<'_>,
+    any_listener_ran: bool,
 ) -> bool {
-    if has_flip
-        || ty_str == "click"
-        || crate::dom_wrapper::has_child_iframes(scope)
-        || ((ty_str == "DOMContentLoaded" || ty_str == "load")
-            && (target.strict_equals(global.into())
-                || crate::dom_wrapper::cached_main_doc_fast(scope)
-                    .is_some_and(|d| target.strict_equals(d.into()))))
-    {
-        return false;
+    let Some(key) = on_key else {
+        return true;
+    };
+    match kind {
+        PathTargetKind::DomNode {
+            nid,
+            has_inline_attr,
+        } => {
+            let oh_k = crate::webidl::core::v8_util::istr(scope, b"__onHandlers");
+            if target.has_own_property(scope, oh_k.into()) == Some(true) {
+                return false;
+            }
+            if !any_listener_ran {
+                return !has_inline_attr;
+            }
+            if nid >= 0 {
+                return crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                    d.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                        !n.is_element() || n.get_attribute(key).is_none()
+                    })
+                    .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            }
+            false
+        }
+        PathTargetKind::MainDoc | PathTargetKind::IframeDoc => {
+            let oh_k = crate::webidl::core::v8_util::istr(scope, b"__onHandlers");
+            target.has_own_property(scope, oh_k.into()) != Some(true)
+        }
+        PathTargetKind::MainWin => {
+            if is_body_window_event(ty_str) {
+                return false;
+            }
+            let wh_k = crate::webidl::core::v8_util::istr(scope, b"__windowOnHandlers");
+            global.has_own_property(scope, wh_k.into()) != Some(true)
+        }
+        PathTargetKind::IframeWin(raw_iwin) => {
+            if priv_get_obj(scope, raw_iwin, b"diting#frameOn").is_some() {
+                return false;
+            }
+            let wh_k = crate::webidl::core::v8_util::istr(scope, b"__windowOnHandlers");
+            if raw_iwin.has_own_property(scope, wh_k.into()) == Some(true) {
+                return false;
+            }
+            super::events_handlers::is_window_event_name(ty_str)
+        }
+        PathTargetKind::Generic => false,
     }
-    // Non-click events did not push onto `ev_dispatch_stack` when handled by
-    // `eh_origin_fast`; pop only if the slow `cb_eh_origin` path pushed one
-    // (e.g. MouseEvent with `clientX` on a non-click event like `mousemove`).
-    true
+}
+
+/// Read an event's raw `relatedTarget` ONCE without triggering JS getter retargeting.
+pub(crate) fn raw_event_related_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ev_obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(s) = evx_get(scope, ev_obj.into())
+        && let Some(v) = get_prop(scope, s, "relatedTarget")
+            .filter(|v| !v.is_null_or_undefined())
+            .and_then(as_obj)
+    {
+        return Some(v);
+    }
+    if let Some(v) = super::uievent_api::internal_uievent_related_target(scope, global, ev_obj) {
+        return Some(v);
+    }
+    let rk = crate::webidl::core::v8_util::istr(scope, b"relatedTarget");
+    if ev_obj.has_own_property(scope, rk.into()) == Some(true) {
+        return ev_obj
+            .get(scope, rk.into())
+            .filter(|v| !v.is_null_or_undefined())
+            .and_then(as_obj);
+    }
+    None
 }
 
 /// Precompute the lowercase HTML `on<type>` attribute key once per dispatch.
@@ -189,36 +601,6 @@ pub(crate) fn eh_inline_handler_key(ty_str: &str) -> Option<String> {
             }
         }
     }
-}
-
-/// Fast check before invoking `hook_fn("handler")` on a DOM Element: returns
-/// `true` iff the element definitely has neither an `__onHandlers` entry nor an
-/// `on<ty>` inline HTML attribute, skipping V8 function call + `resolveInlineHandler`.
-pub(crate) fn eh_dom_node_definitely_no_handler(
-    scope: &mut v8::PinScope<'_, '_>,
-    target: Local<'_, v8::Object>,
-    on_key: Option<&str>,
-) -> bool {
-    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, target) else {
-        return false;
-    };
-    let oh_k = v8_str(scope, "__onHandlers");
-    if target.has_own_property(scope, oh_k.into()) == Some(true) {
-        return false;
-    }
-    let Some(key) = on_key else {
-        return true;
-    };
-    crate::dom_direct::with_dom_tree_ref(scope, |d| {
-        if nid < 0 {
-            return false;
-        }
-        d.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
-            n.is_element() && n.get_attribute(key).is_none()
-        })
-        .unwrap_or(false)
-    })
-    .unwrap_or(false)
 }
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -279,10 +661,10 @@ pub(crate) fn is_instance_of_ctor(
 use super::events_handlers::{iframe_doc_is_fully_active, target_is_fully_active};
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, as_set, evx_get, idx_obj, priv_get, priv_set, prop_bool, prop_f64, prop_fn,
-    prop_i32, prop_obj, prop_set, prop_str_lossy, set_prop_bool, set_prop_f64, webidl_cb,
+    prop_i32, prop_obj, prop_str_lossy, set_prop_bool, set_prop_f64, webidl_cb,
 };
 
-fn doc_is_fully_active(
+pub(crate) fn doc_is_fully_active(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
@@ -296,7 +678,7 @@ fn doc_is_fully_active(
     get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined())
 }
 
-fn iframe_win_for_target<'s>(
+pub(crate) fn iframe_win_for_target<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
@@ -362,7 +744,7 @@ fn is_handler_slot(
             let has_get = get_prop(scope, d, "get").is_some_and(|v| v.is_function());
             return !has_val && has_get;
         }
-        cur = call_method(scope, oc, "getPrototypeOf", &[o.into()]).and_then(as_obj);
+        cur = o.get_prototype(scope).and_then(as_obj);
     }
     false
 }
@@ -634,33 +1016,6 @@ pub(crate) fn pre_dispatch_retarget_related<'s>(
     Some(retarget_for_current(scope, rel_obj, target))
 }
 
-pub(crate) fn should_suppress_related_target_at<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ev_obj: Local<'_, v8::Object>,
-    orig_target: Local<'s, v8::Object>,
-    current_target: Local<'s, v8::Object>,
-) -> bool {
-    let global = scope.get_current_context().global(scope);
-    if !target_is_fully_active(scope, global, current_target) {
-        return true;
-    }
-    let rel_from_evx = evx_get(scope, ev_obj.into())
-        .and_then(|s| get_prop(scope, s, "relatedTarget"))
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(as_obj);
-    let Some(rel_obj) = rel_from_evx
-        .or_else(|| super::uievent_api::internal_uievent_related_target(scope, global, ev_obj))
-    else {
-        return false;
-    };
-    if orig_target.strict_equals(rel_obj.into()) {
-        return false;
-    }
-    let rt_t = retarget_for_current(scope, orig_target, current_target);
-    let rt_r = retarget_for_current(scope, rel_obj, current_target);
-    rt_t.strict_equals(rt_r.into())
-}
-
 pub(crate) fn visible_composed_path_for_current<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     path: &[Local<'s, v8::Object>],
@@ -841,108 +1196,28 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_eh_handler(scope, args, mut rv) -> Option<()> {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let _slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let target = as_obj(args.get(0))?;
     let ev = as_obj(args.get(1))?;
     let ev_type = prop_str_lossy(scope, ev, "type").unwrap_or_default();
-    let key = match ev_type.as_str() {
-        "webkitAnimationEnd" => "onwebkitanimationend".to_string(),
-        "webkitAnimationIteration" => "onwebkitanimationiteration".to_string(),
-        "webkitAnimationStart" => "onwebkitanimationstart".to_string(),
-        "webkitTransitionEnd" => "onwebkittransitionend".to_string(),
-        _ => {
-            let k = format!("on{ev_type}");
-            if DEAD_HANDLERS.contains(&k.as_str()) {
-                return None;
-            }
-            k
-        }
-    };
-    if target.strict_equals(global.into()) {
-        if ev_type == "error" && priv_get_bool(scope, global, b"diting#g:reporting") {
-            return None;
-        }
-        let ks = v8_str(scope, &key);
-        let store = prop_obj(scope, global, "__windowOnHandlers");
-        let has = store
-            .and_then(|s| s.has_own_property(scope, ks.into()))
-            .unwrap_or(false);
-        let h = if has {
-            store.and_then(|s| s.get(scope, ks.into()))
-        } else {
-            let in_body_set =
-                prop_set(scope, global, "_BODY_WINDOW_EVENT_SET").is_some_and(|set| {
-                    let ts = v8_str(scope, &ev_type);
-                    set.has(scope, ts.into()).unwrap_or(false)
-                });
-            if in_body_set {
-                call_global(scope, global, "_bodyWindowInline", &[ks.into()])
-            } else {
-                None
-            }
-        };
-        if let Some(hv) = h
-            && hv.is_function() {
-                rv.set(hv);
-            }
-        return None;
+    let on_key = eh_inline_handler_key(&ev_type);
+    if let Some(f) = eh_lookup_handler_direct(
+        scope,
+        global,
+        target,
+        &ev_type,
+        on_key.as_deref(),
+        PathTargetKind::Generic,
+        true,
+        false,
+    ) {
+        rv.set(f.into());
     }
-    let is_node = read_arr(scope, global, slot)
-        .and_then(|a| a.get_index(scope, 0))
-        .and_then(as_obj)
-        .is_some_and(|nc| is_instance_of_ctor(scope, target.into(), nc));
-    if is_node {
-        // For DOM Nodes, read the internal `__onHandlers` slot directly instead
-        // of invoking `target[key]` so author-defined property getters on
-        // `on*` are never triggered during native event dispatch.
-        let ks = v8_str(scope, &key);
-        if let Some(store) = prop_obj(scope, target, "__onHandlers")
-            && store.has_own_property(scope, ks.into()) == Some(true)
-                && let Some(hv) = store.get(scope, ks.into())
-                    && hv.is_function() {
-                        rv.set(hv);
-                        return None;
-                    }
-        if prop_i32(scope, target, "nodeType") == Some(1) {
-            let active_doc = prop_obj(scope, target, "ownerDocument")
-                .is_none_or(|od| doc_is_fully_active(scope, global, od));
-            if active_doc
-                && let Some(inline) = priv_call(
-                    scope,
-                    global,
-                    b"diting#g:resolveInlineHandler",
-                    &[target.into(), ks.into()],
-                )
-                    && inline.is_function() {
-                        rv.set(inline);
-                    }
-        }
-        return None;
-    }
-    if let Some(iwin) = iframe_win_for_target(scope, global, target) {
-        if ev_type == "error"
-            && (priv_get_bool(scope, global, b"diting#g:reporting")
-                || prop_bool(scope, iwin, "_ditingIframeReportingError"))
-        {
-            return None;
-        }
-        if let Some(hv) = get_prop(scope, iwin, &key)
-            .filter(|v| v.is_function())
-            .or_else(|| get_prop(scope, target, &key).filter(|v| v.is_function()))
-        {
-            rv.set(hv);
-            return None;
-        }
-    }
-    if let Some(hv) = get_prop(scope, target, &key)
-        && hv.is_function() && is_handler_slot(scope, global, target, &key) {
-            rv.set(hv);
-        }
 });
 
 webidl_cb!(fn cb_eh_origin(scope, args) -> Option<()> {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let _slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let target = as_obj(args.get(0))?;
     let ev = as_obj(args.get(1))?;
@@ -951,84 +1226,14 @@ webidl_cb!(fn cb_eh_origin(scope, args) -> Option<()> {
         super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
     }
     if target.strict_equals(global.into()) {
-        let set_doc_target = (ev_type == "load"
-            && crate::webidl::perf::perf_api::has_lifecycle_flag(scope, global, "_pendingPageLoadLifecycle"))
-            || (ev_type == "pageshow"
-                && crate::webidl::perf::perf_api::has_lifecycle_flag(
-                    scope,
-                    global,
-                    "_pendingPageshowLifecycle",
-                ));
-        if set_doc_target
-            && let Some(doc) = get_prop(scope, global, "document")
-                && let Some(ev_st) = crate::native::event::state_of(scope, ev) {
-                    ev_st.set_index(scope, crate::native::event::S_TARGET, doc);
-                }
-        if ev_type == "hashchange" || ev_type == "popstate" {
-            crate::webidl::html::html_dialog::expand_details_for_fragment(scope, global);
-        }
+        let _ = eh_origin_direct(scope, global, target, ev, &ev_type, None, None);
         return None;
     }
     if let Some(iwin) = iframe_win_for_target(scope, global, target) {
-        let sk_s = v8_str(scope, "diting#iframe-ev-stack");
-        let sk = v8::Private::for_api(scope, Some(sk_s));
-        let stack = iwin
-            .get_private(scope, sk)
-            .and_then(as_arr)
-            .unwrap_or_else(|| {
-                let a = v8::Array::new(scope, 0);
-                let _ = iwin.set_private(scope, sk, a.into());
-                a
-            });
-        let prev = get_prop(scope, iwin, "event").unwrap_or_else(|| v8::undefined(scope).into());
-        let len = stack.length();
-        stack.set_index(scope, len, prev);
-        set_prop(scope, iwin, "event", ev.into());
+        push_iframe_ev_stack(scope, iwin, ev);
     }
-    let is_node = read_arr(scope, global, slot)
-        .and_then(|a| a.get_index(scope, 0))
-        .and_then(as_obj)
-        .is_some_and(|nc| is_instance_of_ctor(scope, target.into(), nc));
-    if !is_node {
-        return None;
-    }
-    let cx = get_prop(scope, ev, "clientX")
-        .filter(|v| v.is_number())
-        .and_then(|v| v.number_value(scope))?;
-    let cy = get_prop(scope, ev, "clientY")
-        .filter(|v| v.is_number())
-        .and_then(|v| v.number_value(scope))?;
-    let nid = crate::dom_wrapper::dom_node_nid_opt(scope, target)
-        .and_then(|v| v.int32_value(scope))?;
-    let sx = get_prop(scope, global, "scrollX")
-        .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, global, "pageXOffset").filter(|v| v.boolean_value(scope)))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let sy = get_prop(scope, global, "scrollY")
-        .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, global, "pageYOffset").filter(|v| v.boolean_value(scope)))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let [ox, oy] = crate::layout_host::with_layout_host_ref(scope, |h| {
-        h.event_offset(nid, (cx + sx) as f32, (cy + sy) as f32)
-    })
-    .flatten()?;
-    if ox.is_finite() && oy.is_finite() {
-        let vox = v8::Number::new(scope, ox);
-        let voy = v8::Number::new(scope, oy);
-        if priv_get_fn(scope, global, b"diting#g:uiOffset").is_some() {
-            let _ = priv_call(
-                scope,
-                global,
-                b"diting#g:uiOffset",
-                &[ev.into(), vox.into(), voy.into()],
-            );
-        } else {
-            set_prop(scope, ev, "offsetX", vox.into());
-            set_prop(scope, ev, "offsetY", voy.into());
-        }
-    }
+    let nid = crate::dom_wrapper::dom_node_nid(scope, target).unwrap_or(-1);
+    super::uievent_api::set_lazy_offset_origin(scope, ev, nid);
 });
 
 webidl_cb!(fn cb_eh_act_pre(scope, args, mut rv) -> Option<()> {
@@ -1059,20 +1264,10 @@ webidl_cb!(fn cb_eh_act_post(scope, args, mut rv) -> Option<()> {
         super::event_subclasses::pop_active_dispatch_ev(scope, global);
     }
     if let Some(tobj) = as_obj(target)
-        && let Some(iwin) = iframe_win_for_target(scope, global, tobj) {
-            let sk_s = v8_str(scope, "diting#iframe-ev-stack");
-            let sk = v8::Private::for_api(scope, Some(sk_s));
-            if let Some(stack) = iwin.get_private(scope, sk).and_then(as_arr) {
-                let len = stack.length();
-                if len > 0 {
-                    let prev = stack
-                        .get_index(scope, len - 1)
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    let _ = call_method(scope, stack.into(), "pop", &[]);
-                    set_prop(scope, iwin, "event", prev);
-                }
-            }
-        }
+        && let Some(iwin) = iframe_win_for_target(scope, global, tobj)
+    {
+        pop_iframe_ev_stack(scope, iwin);
+    }
     let flip = args.get(2);
     if ty == "click" {
         if as_obj(target).is_some_and(|tobj| prop_bool(scope, tobj, "_ditingClickInProgress")) {
@@ -1084,50 +1279,8 @@ webidl_cb!(fn cb_eh_act_post(scope, args, mut rv) -> Option<()> {
         }
         return None;
     }
-    let is_doc_dcl = ty == "DOMContentLoaded"
-        && get_prop(scope, global, "document").is_some_and(|d| target.strict_equals(d));
-    if target.strict_equals(global.into()) || is_doc_dcl {
-        if ty == "DOMContentLoaded"
-            && crate::webidl::perf::perf_api::take_lifecycle_flag(scope, global, "_pendingDclLifecycle")
-        {
-            crate::webidl::perf::perf_api::stamp_page_lifecycle_timing(scope, global, "dcl-end");
-        } else if target.strict_equals(global.into())
-            && ty == "load"
-            && crate::webidl::perf::perf_api::take_lifecycle_flag(scope, global, "_pendingPageLoadLifecycle")
-        {
-            // Microtasks queued inside `load` handlers must still see
-            // `loadEventEnd === 0` before the load task completes.
-            diting_runtime::vm::perform_current_microtask_checkpoint(scope);
-            crate::webidl::perf::perf_api::stamp_page_lifecycle_timing(scope, global, "load-end");
-            crate::webidl::perf::perf_api::set_lifecycle_flag(
-                scope,
-                global,
-                "_pendingPageshowLifecycle",
-                true,
-            );
-            {
-                v8::tc_scope!(let tc, scope);
-                let ps_ev = prop_fn(tc, global, "PageTransitionEvent").and_then(|ctor| {
-                    let t = v8_str(tc, "pageshow");
-                    let init = v8::Object::new(tc);
-                    set_prop_bool(tc, init, "persisted", false);
-                    ctor.new_instance(tc, &[t.into(), init.into()])
-                });
-                if let Some(ev_obj) = ps_ev {
-                    let _ = call_method(tc, global, "dispatchEvent", &[ev_obj.into()]);
-                }
-                if tc.has_caught() {
-                    tc.reset();
-                }
-            }
-            crate::webidl::perf::perf_api::set_lifecycle_flag(
-                scope,
-                global,
-                "_pendingPageshowLifecycle",
-                false,
-            );
-        }
-        return None;
+    if let Some(tobj) = as_obj(target) {
+        eh_lifecycle_post_direct(scope, global, tobj, &ty);
     }
 });
 

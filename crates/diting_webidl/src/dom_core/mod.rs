@@ -6,6 +6,7 @@
 //! attribute/text/HTML/tree mutators, and preorder scans — so DOM operations
 //! execute directly in `diting_webidl` with ZERO `LayoutStyleHost` vtable dispatch.
 
+pub(crate) mod fast_html_parse;
 pub(crate) mod mo;
 pub(crate) mod mutate;
 mod mutate_html;
@@ -241,6 +242,10 @@ impl DomCore {
         dead_moids: &HashSet<u32>,
     ) -> (Vec<u32>, i32) {
         mo::mo_prune_subtree_and_ids(self, dead_nids, dead_moids)
+    }
+
+    pub fn mo_has_observer_on_chain(&self, dom: &DomTree, target: NodeId) -> bool {
+        mo::mo_has_observer_on_chain(self, dom, target)
     }
 
     #[allow(clippy::too_many_arguments)]

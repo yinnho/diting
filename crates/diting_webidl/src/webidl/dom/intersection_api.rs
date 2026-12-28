@@ -150,7 +150,7 @@ fn fire_observer(
         return outcome;
     }
 
-    let root_ctx = build_root_clip_context(scope, global, st, pass_cache);
+    let root_ctx = build_root_clip_context(scope, global, st, targets, pass_cache);
 
     let mut thresholds: Vec<f64> = Vec::new();
     let thk = istr(scope, b"thresholds");
@@ -771,11 +771,8 @@ pub(crate) fn deliver_intersection_observations_on_frame(
         if batch.is_empty() {
             continue;
         }
-        let has_iframe = st
-            .get(scope, hit_k.into())
-            .is_some_and(|v| v.boolean_value(scope));
         let all_targets = tset.size() == batch.len();
-        let stamp_before = if all_targets && !has_iframe {
+        let stamp_before = if all_targets {
             observer_cache::current_io_stamp(scope, global)
         } else {
             String::new()
@@ -795,7 +792,8 @@ pub(crate) fn deliver_intersection_observations_on_frame(
         }
         if outcome.saw_iframe {
             let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, true).into());
-        } else if !stamp_before.is_empty()
+        }
+        if !stamp_before.is_empty()
             && !outcome.deferred_by_delay
             && (!outcome.fired_callback
                 || observer_cache::current_io_stamp(scope, global) == stamp_before)
@@ -809,8 +807,9 @@ pub(crate) fn deliver_intersection_observations_on_frame(
     }
 
     // Pass 2: if a mutation/scroll/animation recheck was requested (or any
-    // observer watches cross-document iframe targets whose parent/child frame
-    // may have scrolled), re-evaluate ChangedOnly observers.
+    // observer watches cross-document iframe targets whose intermediate frame
+    // may have mutated), check the unified main+iframe geometry stamp and
+    // re-evaluate ChangedOnly observers only when the stamp moved.
     let any_iframe_obs = snapshot.iter().any(|&obs| {
         get_io_st(scope, obs).is_some_and(|st| {
             st.get(scope, hit_k.into())
@@ -822,14 +821,13 @@ pub(crate) fn deliver_intersection_observations_on_frame(
     }
     let stamp_start = observer_cache::current_io_stamp(scope, global);
     let last_clean = idx_str(scope, ctx_arr, 3).unwrap_or_default();
-    if !any_iframe_obs && !stamp_start.is_empty() && last_clean == stamp_start {
+    if !stamp_start.is_empty() && last_clean == stamp_start {
         return;
     }
     let start_ms = observer_cache::perf_now_ms(scope, global);
     let mut cur_stamp = stamp_start.clone();
     let mut any_evaluated = false;
     let mut any_deferred = false;
-    let mut any_iframe = false;
     let mut stamp_changed = false;
     for (idx, obs) in snapshot.into_iter().enumerate() {
         if scope.is_execution_terminating() {
@@ -853,23 +851,13 @@ pub(crate) fn deliver_intersection_observations_on_frame(
         if tset.size() == 0 {
             continue;
         }
-        let has_iframe = st
-            .get(scope, hit_k.into())
-            .is_some_and(|v| v.boolean_value(scope));
-        if has_iframe {
-            any_iframe = true;
-        }
         let burst_sched = st
             .get(scope, bk.into())
             .is_some_and(|v| v.boolean_value(scope));
         if burst_sched {
             any_deferred = true;
         }
-        if !has_iframe
-            && !burst_sched
-            && !cur_stamp.is_empty()
-            && st_str(scope, st, "lastStamp") == cur_stamp
-        {
+        if !burst_sched && !cur_stamp.is_empty() && st_str(scope, st, "lastStamp") == cur_stamp {
             continue;
         }
         let tarr = tset.as_array(scope);
@@ -891,14 +879,12 @@ pub(crate) fn deliver_intersection_observations_on_frame(
             &mut pass_cache,
         );
         if outcome.saw_iframe {
-            any_iframe = true;
             let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, true).into());
         }
         if outcome.deferred_by_delay {
             any_deferred = true;
         }
-        if !has_iframe && !outcome.saw_iframe && !outcome.deferred_by_delay && !cur_stamp.is_empty()
-        {
+        if !outcome.deferred_by_delay && !cur_stamp.is_empty() {
             set_st_str(scope, st, "lastStamp", &cur_stamp);
         }
         if outcome.fired_callback {
@@ -913,9 +899,7 @@ pub(crate) fn deliver_intersection_observations_on_frame(
     if any_evaluated && start_ms > 0.0 {
         ctx_arr.set_index(scope, 4, v8::Number::new(scope, start_ms).into());
     }
-    let clean_ok = !any_iframe
-        && !any_iframe_obs
-        && !any_deferred
+    let clean_ok = !any_deferred
         && !stamp_changed
         && !any_pass1_fired
         && !stamp_start.is_empty()

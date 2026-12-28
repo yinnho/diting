@@ -133,7 +133,13 @@ webidl_cb!(fn cb_frag_clone_node(scope, args, mut rv) -> Option<()> {
             crate::dom_core::with_dom_core_and_tree(scope, |c, dom| c.clone_node(dom, nid_i, deep))
             && cn_nid >= 0 {
                 let c = wrap_nid_fast(scope, global, cn_nid);
-                if deep && c.boolean_value(scope) {
+                if deep
+                    && c.boolean_value(scope)
+                    && super::domcore_scan::ce_ever_fast(scope, global)
+                    && super::custom_elements_core::subtree_may_have_custom_elements(
+                        scope, cn_nid, false,
+                    )
+                {
                     let bf = v8::Boolean::new(scope, false);
                     let _ =
                         call_global(scope, global, "__upgradeCustomElementsIn", &[c, bf.into()]);
@@ -592,8 +598,52 @@ webidl_cb!(fn cb_sr_adopted_get(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_sr_adopted_set(scope, args) {
     let this = args.this();
+    let val = args.get(0);
+    // Fast identity/empty check for plain JS arrays: avoids ObservableArray
+    // Proxy creation, iterable collection, and CSS sheet re-analysis when
+    // Lit/WebComponents assign `[]` to a fresh root or re-assign identical
+    // already-adopted CSSStyleSheet objects in the same order.
+    if val.is_array()
+        && !val.is_proxy()
+        && let Ok(arr) = Local::<v8::Array>::try_from(val)
+    {
+        let iter_sym = v8::Symbol::get_iterator(scope);
+        if arr.has_own_property(scope, iter_sym.into()) != Some(true) {
+            let bk = crate::webidl::core::v8_util::istr(scope, b"_adoptedStyleSheets");
+            let backing = this
+                .get(scope, bk.into())
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            let new_len = arr.length();
+            if new_len == 0 && backing.is_none_or(|b| b.length() == 0) {
+                return;
+            }
+            if new_len > 0
+                && new_len <= 64
+                && let Some(b) = backing
+                && b.length() == new_len
+            {
+                let mut same = true;
+                for i in 0..new_len {
+                    let Some(a_v) = arr.get_index(scope, i) else {
+                        return;
+                    };
+                    match b.get_index(scope, i) {
+                        Some(b_v)
+                            if a_v.is_object() && !a_v.is_null() && a_v.strict_equals(b_v) => {}
+                        _ => {
+                            same = false;
+                            break;
+                        }
+                    }
+                }
+                if same {
+                    return;
+                }
+            }
+        }
+    }
     let global = scope.get_current_context().global(scope);
-    let _ = call_global(scope, global, "__adoptedSet", &[this.into(), args.get(0)]);
+    let _ = call_global(scope, global, "__adoptedSet", &[this.into(), val]);
 });
 
 fn guard_sr(

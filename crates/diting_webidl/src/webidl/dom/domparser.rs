@@ -50,15 +50,16 @@ webidl_cb!(fn cb_dp_ctor(scope, args, mut rv) {
     }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    let pk_name = v8_str(scope, "diting::DOMParser");
+    let pk_name = istr(scope, b"diting::DOMParser");
     let pk = v8::Private::for_api(scope, Some(pk_name));
     let tv = v8::Boolean::new(scope, true);
     let _ = this.set_private(scope, pk, tv.into());
+    let dk = istr(scope, b"document");
     let creator_doc = as_obj(args.data())
-        .and_then(|win| get_prop(scope, win, "document"))
-        .or_else(|| get_prop(scope, global, "document"));
+        .and_then(|win| win.get(scope, dk.into()))
+        .or_else(|| global.get(scope, dk.into()));
     if let Some(cd) = creator_doc {
-        let dpk_name = v8_str(scope, "diting::DOMParserDoc");
+        let dpk_name = istr(scope, b"diting::DOMParserDoc");
         let dpk = v8::Private::for_api(scope, Some(dpk_name));
         let _ = this.set_private(scope, dpk, cd);
     }
@@ -155,6 +156,42 @@ fn doc_root_obj<'s>(
     idx_obj(scope, state, 0)
 }
 
+/// O(1) direct-child `<body>`/`<head>` lookup on a detached HTML document's
+/// `<html>` root via `DomReadView`, avoiding `<head>` wrapper minting and stack
+/// allocation on `DOMParser` body-fragment parses. Returns `None` if a prior
+/// sibling has descendants so `walk_find_tag` preserves exact preorder order.
+fn fast_find_direct_html_child<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+    want_local: &str,
+) -> Option<Option<Local<'s, v8::Object>>> {
+    let root_nid = crate::dom_wrapper::dom_node_nid(scope, root).filter(|&n| n >= 0)?;
+    let found = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let mut cur = rv
+            .get(diting_dom::NodeId::new(root_nid as u32))?
+            .first_child;
+        while let Some(cid) = cur {
+            let n = rv.get(cid)?;
+            if let diting_dom::NodeData::Element { name, .. } = &n.data
+                && name.local.as_str().eq_ignore_ascii_case(want_local)
+            {
+                return Some(Some(cid.raw() as i32));
+            }
+            if n.first_child.is_some() {
+                return None;
+            }
+            cur = n.next_sibling;
+        }
+        Some(None)
+    })??;
+    match found {
+        Some(nid) => Some(super::dom_wrap_sel::wrap_el_nid_fast(scope, global, nid)),
+        None => Some(None),
+    }
+}
+
 // Runtime docNode getters: data = Smi kind; per-doc `[root, isParserError, mime]` in `diting#dp_state`.
 webidl_cb!(fn cb_dp_doc_getter(scope, global, args, mut rv) -> Option<()> {
     let kind = args.data().int32_value(scope).unwrap_or(-1);
@@ -184,7 +221,13 @@ webidl_cb!(fn cb_dp_doc_getter(scope, global, args, mut rv) -> Option<()> {
                 return None;
             };
             let is_html = dp_state_is_html(scope, state);
-            match walk_find_tag(scope, global, r, "BODY", is_html) {
+            let hit = if is_html {
+                fast_find_direct_html_child(scope, global, r, "body")
+                    .unwrap_or_else(|| walk_find_tag(scope, global, r, "BODY", true))
+            } else {
+                walk_find_tag(scope, global, r, "BODY", false)
+            };
+            match hit {
                 Some(b) => rv.set(b.into()),
                 None => rv.set_null(),
             }
@@ -196,7 +239,13 @@ webidl_cb!(fn cb_dp_doc_getter(scope, global, args, mut rv) -> Option<()> {
                 return None;
             };
             let is_html = dp_state_is_html(scope, state);
-            match walk_find_tag(scope, global, r, "HEAD", is_html) {
+            let hit = if is_html {
+                fast_find_direct_html_child(scope, global, r, "head")
+                    .unwrap_or_else(|| walk_find_tag(scope, global, r, "HEAD", true))
+            } else {
+                walk_find_tag(scope, global, r, "HEAD", false)
+            };
+            match hit {
                 Some(h) => rv.set(h.into()),
                 None => rv.set_null(),
             }
@@ -988,6 +1037,116 @@ fn get_or_init_dp_fns<'s>(
     arr
 }
 
+fn get_or_build_dp_doc_template<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    is_xml: bool,
+) -> Option<Local<'s, v8::ObjectTemplate>> {
+    let slot = usize::from(is_xml);
+    if let Some(cached) = crate::dom_wrapper::cached_dp_doc_template(scope, slot) {
+        return Some(cached);
+    }
+    if !crate::layout_host::has_layout_host(scope) {
+        return None;
+    }
+    let ctor_name = if is_xml { "Document" } else { "HTMLDocument" };
+    let proto = prop_obj(scope, global, ctor_name)
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(as_obj)?;
+    let tmpl = v8::FunctionTemplate::builder_raw(crate::dom_wrapper::cb_dom_alloc).build(scope);
+    let inst = tmpl.instance_template(scope);
+    inst.set_internal_field_count(crate::dom_wrapper::DOM_PACKED_FIELD_COUNT);
+
+    let make_ft = |sc: &mut v8::PinScope<'s, '_>,
+                   cb: crate::webidl::finalize::finalize_window::RawCb,
+                   label: &str,
+                   arity: i32,
+                   data: Option<Local<'s, v8::Value>>| {
+        let mut b = v8::FunctionTemplate::builder_raw(cb)
+            .length(arity)
+            .constructor_behavior(v8::ConstructorBehavior::Throw);
+        if let Some(d) = data {
+            b = b.data(d);
+        }
+        let ft = b.build(sc);
+        ft.remove_prototype();
+        let lbl = v8_str(sc, label);
+        ft.set_class_name(lbl);
+        ft
+    };
+
+    for &(name, k) in DP_GETTERS {
+        let kv: Local<v8::Value> = v8::Integer::new(scope, k).into();
+        let g = make_ft(scope, cb_dp_doc_getter, &format!("get {name}"), 0, Some(kv));
+        let ks: Local<v8::Name> = istr(scope, name.as_bytes()).into();
+        inst.set_accessor_property(ks, Some(g), None, v8::PropertyAttribute::DONT_ENUM);
+    }
+    let title_kv: Local<v8::Value> = v8::Integer::new(scope, 3).into();
+    let title_g = make_ft(scope, cb_dp_doc_getter, "get title", 0, Some(title_kv));
+    let title_s = make_ft(scope, cb_dp_title_set, "set title", 1, None);
+    let tk: Local<v8::Name> = istr(scope, b"title").into();
+    inst.set_accessor_property(
+        tk,
+        Some(title_g),
+        Some(title_s),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
+    for &(name, arity, k) in DP_METHODS {
+        let kv: Local<v8::Value> = v8::Integer::new(scope, k).into();
+        let m = make_ft(scope, cb_dp_doc_method, name, arity, Some(kv));
+        let ks: Local<v8::Name> = istr(scope, name.as_bytes()).into();
+        inst.set_with_attr(ks, m.into(), v8::PropertyAttribute::DONT_ENUM);
+    }
+    let loc_g = make_ft(
+        scope,
+        crate::webidl::core::v8_util::cb_ret_null,
+        "get location",
+        0,
+        None,
+    );
+    let loc_s = make_ft(scope, cb_dp_loc_set, "set location", 1, None);
+    let lk: Local<v8::Name> = istr(scope, b"location").into();
+    inst.set_accessor_property(
+        lk,
+        Some(loc_g),
+        Some(loc_s),
+        v8::PropertyAttribute::DONT_DELETE,
+    );
+    let nn_k: Local<v8::Name> = istr(scope, b"nodeName").into();
+    let nn_v = istr(scope, b"#document");
+    inst.set_with_attr(nn_k, nn_v.into(), v8::PropertyAttribute::DONT_ENUM);
+    let nt_k: Local<v8::Name> = istr(scope, b"nodeType").into();
+    let nt_v = v8::Integer::new(scope, 9);
+    inst.set_with_attr(nt_k, nt_v.into(), v8::PropertyAttribute::DONT_ENUM);
+    let cer_k: Local<v8::Name> = istr(scope, b"_customElementRegistry").into();
+    let nv = v8::null(scope);
+    inst.set_with_attr(cer_k, nv.into(), v8::PropertyAttribute::DONT_ENUM);
+    if !is_xml {
+        let ct_k: Local<v8::Name> = istr(scope, b"contentType").into();
+        let ct_v = istr(scope, b"text/html");
+        inst.set_with_attr(ct_k, ct_v.into(), v8::PropertyAttribute::DONT_ENUM);
+    }
+
+    let alloc_fn = tmpl.get_function(scope)?;
+    let pk = istr(scope, b"prototype");
+    alloc_fn.set(scope, pk.into(), proto.into());
+    crate::dom_wrapper::store_dp_doc_template(scope, slot, inst, alloc_fn);
+    Some(inst)
+}
+
+#[inline]
+fn bytes_has_details_tag(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        if bytes[i] == b'<' && bytes[i + 1..i + 8].eq_ignore_ascii_case(b"details") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn stamp_owner_doc(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1009,7 +1168,7 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let pk_name = v8_str(scope, "diting::DOMParser");
+    let pk_name = istr(scope, b"diting::DOMParser");
     let pk = v8::Private::for_api(scope, Some(pk_name));
     if !args.this().has_private(scope, pk).unwrap_or(false) {
         throw_type_error(scope, "Illegal invocation");
@@ -1019,14 +1178,24 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
     let Some(src_js) = args.get(0).to_string(scope) else {
         return;
     };
-    let html = src_js.to_rust_string_lossy(scope);
+    let mut html_buf = [std::mem::MaybeUninit::<u8>::uninit(); 512];
+    let html = src_js.to_rust_cow_lossy(scope, &mut html_buf);
     let Some(mime_js) = args.get(1).to_string(scope) else {
         return;
     };
     let mime_v: Local<v8::Value> = mime_js.into();
-    let mime_s = mime_js.to_rust_string_lossy(scope);
+    let mut mime_buf = [0u8; 32];
+    let mime_owned: Option<String>;
+    let mime_ref: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, mime_js, &mut mime_buf)
+    {
+        Some(fast) => fast,
+        None => {
+            mime_owned = Some(mime_js.to_rust_string_lossy(scope));
+            mime_owned.as_deref().unwrap_or("")
+        }
+    };
     if !matches!(
-        mime_s.as_str(),
+        mime_ref,
         "text/html" | "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml"
     ) {
         throw_type_error(
@@ -1035,8 +1204,12 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         );
         return;
     }
-    let is_xml = mime_s != "text/html";
-    let mime_str = Some(mime_s);
+    let is_xml = mime_ref != "text/html";
+    let mime_str = if is_xml {
+        Some(mime_ref.to_string())
+    } else {
+        None
+    };
 
     let mut parsed_dt: Option<Local<v8::Value>> = None;
     let mut is_quirks = false;
@@ -1095,12 +1268,12 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         }
     } else {
         let Some(root_nid_i) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-            h.create_element("html", "http://www.w3.org/1999/xhtml")
+            h.create_known_html_element(23)
         }) else {
             return;
         };
-        let root_nid_v: Local<v8::Value> = v8::Integer::new(scope, root_nid_i).into();
-        let Some(html_root) = as_obj(super::domcore_node::wrap_elem(scope, global, root_nid_v))
+        let Some(html_root) =
+            super::dom_wrap_sel::wrap_el_nid_fast(scope, global, root_nid_i)
         else {
             return;
         };
@@ -1131,13 +1304,28 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
     let doc_nid = crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_document())
         .filter(|&id| id >= 0)
         .unwrap_or(0);
-    let minted = if is_xml {
-        super::dom_wrap_sel::mint_doc(scope, global, doc_nid)
+    let tmpl_minted = get_or_build_dp_doc_template(scope, global, is_xml).and_then(|tmpl| {
+        let obj = crate::dom_wrapper::alloc_dom_node_from_template(
+            scope,
+            tmpl,
+            doc_nid,
+            crate::dom_wrapper::DOM_BRAND_DOCUMENT,
+        )?;
+        super::webmcp_api::stamp_document_brand(scope, obj);
+        Some(obj)
+    });
+    let from_dp_tmpl = tmpl_minted.is_some();
+    let (was_minted, doc_node) = if let Some(obj) = tmpl_minted {
+        (true, obj)
     } else {
-        super::dom_wrap_sel::mint_html_doc(scope, global, doc_nid)
+        let minted = if is_xml {
+            super::dom_wrap_sel::mint_doc(scope, global, doc_nid)
+        } else {
+            super::dom_wrap_sel::mint_html_doc(scope, global, doc_nid)
+        };
+        let wm = minted.is_some();
+        (wm, minted.unwrap_or_else(|| v8::Object::new(scope)))
     };
-    let was_minted = minted.is_some();
-    let doc_node = minted.unwrap_or_else(|| v8::Object::new(scope));
     // Register `doc_nid` weakly so V8 GC recycles the detached Document slot
     // via `drain_pending_gc` instead of leaking one DomTree slot per parse.
     if doc_nid > 0 {
@@ -1154,21 +1342,6 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
             let _ = doc_node.define_own_property(sc, ks, val, attrs);
         };
 
-    let nn = istr(scope, b"#document");
-    let nt = v8::Integer::new(scope, 9);
-    let ct_s = if is_xml {
-        mime_str
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("application/xml")
-    } else {
-        "text/html"
-    };
-    let ct = istr(scope, ct_s.as_bytes());
-    def_data(scope, "nodeName", nn.into(), true);
-    def_data(scope, "nodeType", nt.into(), true);
-    def_data(scope, "contentType", ct.into(), true);
-
     let pe_b = v8::Boolean::new(scope, is_pe);
     let dp_state = v8::Array::new(scope, 3);
     dp_state.set_index(scope, 0, root.into());
@@ -1177,53 +1350,90 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
     let state_pk = priv_key(scope, "diting#dp_state");
     let _ = doc_node.set_private(scope, state_pk, dp_state.into());
 
-    let fns = get_or_init_dp_fns(scope, global);
-    let undef: Local<v8::Value> = v8::undefined(scope).into();
-    let mut fi = 0u32;
-    for &(name, _) in DP_GETTERS {
-        if let Some(gf) = fns.get_index(scope, fi) {
-            let mut desc = v8::PropertyDescriptor::new_from_get_set(gf, undef);
+    if from_dp_tmpl {
+        if is_xml {
+            let ct_s = mime_str
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/xml");
+            let ct = istr(scope, ct_s.as_bytes());
+            def_data(scope, "contentType", ct.into(), true);
+        }
+    } else {
+        let nn = istr(scope, b"#document");
+        let nt = v8::Integer::new(scope, 9);
+        let ct_s = if is_xml {
+            mime_str
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/xml")
+        } else {
+            "text/html"
+        };
+        let ct = istr(scope, ct_s.as_bytes());
+        def_data(scope, "nodeName", nn.into(), true);
+        def_data(scope, "nodeType", nt.into(), true);
+        def_data(scope, "contentType", ct.into(), true);
+
+        let fns = get_or_init_dp_fns(scope, global);
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let mut fi = 0u32;
+        for &(name, _) in DP_GETTERS {
+            if let Some(gf) = fns.get_index(scope, fi) {
+                let mut desc = v8::PropertyDescriptor::new_from_get_set(gf, undef);
+                desc.set_enumerable(false);
+                desc.set_configurable(true);
+                let ks: Local<v8::Name> = istr(scope, name.as_bytes()).into();
+                let _ = doc_node.define_property(scope, ks, &desc);
+            }
+            fi += 1;
+        }
+        // title getter + setter
+        if let (Some(gf), Some(sf)) = (fns.get_index(scope, fi), fns.get_index(scope, fi + 1)) {
+            let mut desc = v8::PropertyDescriptor::new_from_get_set(gf, sf);
             desc.set_enumerable(false);
             desc.set_configurable(true);
-            let ks: Local<v8::Name> = istr(scope, name.as_bytes()).into();
+            let ks: Local<v8::Name> = istr(scope, b"title").into();
             let _ = doc_node.define_property(scope, ks, &desc);
         }
-        fi += 1;
-    }
-    // title getter + setter
-    if let (Some(gf), Some(sf)) = (fns.get_index(scope, fi), fns.get_index(scope, fi + 1)) {
-        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf, sf);
-        desc.set_enumerable(false);
-        desc.set_configurable(true);
-        let ks: Local<v8::Name> = istr(scope, b"title").into();
-        let _ = doc_node.define_property(scope, ks, &desc);
-    }
-    fi += 2;
-    for &(name, _, _) in DP_METHODS {
-        if let Some(mf) = fns.get_index(scope, fi) {
-            def_data(scope, name, mf, true);
+        fi += 2;
+        for &(name, _, _) in DP_METHODS {
+            if let Some(mf) = fns.get_index(scope, fi) {
+                def_data(scope, name, mf, true);
+            }
+            fi += 1;
         }
-        fi += 1;
-    }
-
-    if !was_minted {
-        let ctor_name = if is_xml { "Document" } else { "HTMLDocument" };
-        if let Some(proto) =
-            prop_obj(scope, global, ctor_name).and_then(|c| get_prop(scope, c, "prototype"))
-        {
-            doc_node.set_prototype(scope, proto);
+        if !was_minted {
+            let ctor_name = if is_xml { "Document" } else { "HTMLDocument" };
+            if let Some(proto) =
+                prop_obj(scope, global, ctor_name).and_then(|c| get_prop(scope, c, "prototype"))
+            {
+                doc_node.set_prototype(scope, proto);
+            }
+            super::webmcp_api::stamp_document_brand(scope, doc_node);
         }
-        super::webmcp_api::stamp_document_brand(scope, doc_node);
+        // LegacyUnforgeable `location` (enumerable: true, configurable: false)
+        if let (Some(lg), Some(ls)) = (fns.get_index(scope, fi), fns.get_index(scope, fi + 1)) {
+            let mut desc = v8::PropertyDescriptor::new_from_get_set(lg, ls);
+            desc.set_enumerable(true);
+            desc.set_configurable(false);
+            let lk: Local<v8::Name> = istr(scope, b"location").into();
+            let _ = doc_node.define_property(scope, lk, &desc);
+        }
+        let nv = v8::null(scope);
+        def_data(scope, "_customElementRegistry", nv.into(), true);
     }
 
     let dpk_name = istr(scope, b"diting::DOMParserDoc");
     let dpk = v8::Private::for_api(scope, Some(dpk_name));
+    let dk = istr(scope, b"document");
+    let uk = istr(scope, b"URL");
     let creator_url = args
         .this()
         .get_private(scope, dpk)
         .and_then(as_obj)
-        .or_else(|| prop_obj(scope, global, "document"))
-        .and_then(|d| get_prop(scope, d, "URL"))
+        .or_else(|| global.get(scope, dk.into()).and_then(as_obj))
+        .and_then(|d| d.get(scope, uk.into()))
         .filter(|v| v.is_string() && v.boolean_value(scope))
         .unwrap_or_else(|| istr(scope, b"about:blank").into());
     def_data(scope, "_url", creator_url, true);
@@ -1241,30 +1451,13 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
     let dt_val: Local<v8::Value> = parsed_dt.unwrap_or_else(|| nv.into());
     def_data(scope, "_root", root.into(), true);
     def_data(scope, "_docType", dt_val, true);
-    // WHATWG HTML: DOMParser documents have a null `customElementRegistry`
-    // without polluting `ce_node_reg` or flipping `ce_binds_ever`.
-    def_data(scope, "_customElementRegistry", nv.into(), true);
     if let Some(dt_obj) = as_obj(dt_val) {
         stamp_owner_doc(scope, global, dt_obj, doc_node);
     }
     stamp_doc_root_parent(scope, global, root, doc_node);
 
-    if !is_xml
-        && html
-            .as_bytes()
-            .windows(8)
-            .any(|w| w.eq_ignore_ascii_case(b"<details"))
-    {
+    if !is_xml && bytes_has_details_tag(html.as_bytes()) {
         super::dom_shims_events::on_details_inserted_subtree(scope, global, root, true);
-    }
-
-    // LegacyUnforgeable `location` (enumerable: true, configurable: false)
-    if let (Some(lg), Some(ls)) = (fns.get_index(scope, fi), fns.get_index(scope, fi + 1)) {
-        let mut desc = v8::PropertyDescriptor::new_from_get_set(lg, ls);
-        desc.set_enumerable(true);
-        desc.set_configurable(false);
-        let lk: Local<v8::Name> = istr(scope, b"location").into();
-        let _ = doc_node.define_property(scope, lk, &desc);
     }
 
     rv.set(doc_node.into());

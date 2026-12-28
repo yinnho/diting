@@ -637,7 +637,10 @@ fn elem_base_url<'s>(
         get_prop(scope, this, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         let main_doc = get_prop(scope, global, "document");
-        if main_doc.is_none_or(|d| !d.strict_equals(od.into())) {
+        if main_doc.is_none_or(|d| !d.strict_equals(od.into()))
+            && crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.0.may_have_base())
+                .unwrap_or(true)
+        {
             let bsel = v8_str(scope, "base[href]");
             if get_prop(scope, od, "querySelector").is_some_and(|v| v.is_function())
                 && let Some(base_el) = call_method(scope, od, "querySelector", &[bsel.into()])

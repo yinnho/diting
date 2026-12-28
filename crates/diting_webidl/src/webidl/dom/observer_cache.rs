@@ -161,10 +161,23 @@ pub(crate) fn current_io_stamp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> String {
+    if has_live_waapi_animations(scope, global) || crate::document::has_active_css_animations(scope)
+    {
+        return String::new();
+    }
     let base = raw_geom_stamp(scope);
     if base.is_empty() {
         return String::new();
     }
+    let (we, wse, me) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        (
+            h.0.within_epoch(),
+            h.0.within_stylesheet_epoch(),
+            h.0.mutation_epoch(),
+        )
+    })
+    .unwrap_or((0, 0, 0));
+    let core_ep = crate::dom_core::with_dom_core_ref(scope, |c| c.mutation_epoch()).unwrap_or(0);
     let iw = get_prop(scope, global, "innerWidth")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0)
@@ -173,7 +186,7 @@ pub(crate) fn current_io_stamp(
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0)
         .to_bits();
-    format!("{base}:{iw}:{ih}")
+    format!("{base}:{we}:{wse}:{me}:{core_ep}:{iw}:{ih}")
 }
 
 pub(crate) fn is_node_in_other_doc(
@@ -265,7 +278,16 @@ pub(crate) struct TargetStyleEval {
     pub clip_path: Option<String>,
 }
 
-fn has_live_waapi_animations(
+#[derive(Clone, Copy)]
+pub(crate) struct FrameCsCache {
+    pub cb_l: f64,
+    pub cb_t: f64,
+    pub mat4: Option<[f64; 16]>,
+    pub origin: (f64, f64),
+    pub clip_path: Option<Rect4>,
+}
+
+pub(crate) fn has_live_waapi_animations(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
@@ -276,6 +298,27 @@ fn has_live_waapi_animations(
         .and_then(|actx| actx.get_index(scope, 5))
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         .is_some_and(|live| live.length() > 0)
+}
+
+#[inline]
+fn pos_kind_from_str(pos: &str) -> u8 {
+    match pos {
+        "absolute" => 1,
+        "fixed" => 2,
+        _ => 0,
+    }
+}
+
+fn doc_cache_key(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) -> Option<i32> {
+    if let Some(id) = nid_i32(scope, doc)
+        && id >= 0
+    {
+        return Some(id);
+    }
+    get_prop(scope, doc, "_root")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|r| nid_i32(scope, r))
+        .filter(|&id| id >= 0)
 }
 
 fn is_definitely_non_degenerate_transform(tf: &str) -> bool {
@@ -312,18 +355,21 @@ pub(crate) fn eval_ancestor_clip_uncached(
     global: Local<'_, v8::Object>,
     anc: Local<'_, v8::Object>,
     bcr_cache: Option<&mut HashMap<i32, Rect4>>,
+    pos_cache: Option<&mut HashMap<i32, u8>>,
 ) -> AncestorClipEval {
     let anc_nid = nid_i32(scope, anc);
-    let io_props = if !has_live_waapi_animations(scope, global) {
+    let io_props = if !has_live_waapi_animations(scope, global)
+        && !crate::document::has_active_css_animations(scope)
+    {
         anc_nid.and_then(|id| {
             crate::layout_host::with_layout_host(scope, |h| h.io_style_props(id)).flatten()
         })
     } else {
         None
     };
-    let (pos_fixed, ox, oy, cp_raw, ocm_raw, cs_opt) = match io_props {
+    let (pos_kind, ox, oy, cp_raw, ocm_raw, cs_opt) = match io_props {
         Some(p) if is_definitely_non_degenerate_transform(&p.transform) => (
-            p.position == "fixed",
+            pos_kind_from_str(&p.position),
             p.overflow_x,
             p.overflow_y,
             p.clip_path,
@@ -340,7 +386,7 @@ pub(crate) fn eval_ancestor_clip_uncached(
                 return (true, None, None);
             }
             (
-                cs_str(scope, cs, "position") == "fixed",
+                pos_kind_from_str(&cs_str(scope, cs, "position")),
                 cs_str(scope, cs, "overflowX"),
                 cs_str(scope, cs, "overflowY"),
                 cs_str(scope, cs, "clipPath"),
@@ -349,6 +395,10 @@ pub(crate) fn eval_ancestor_clip_uncached(
             )
         }
     };
+    if let (Some(id), Some(pm)) = (anc_nid, pos_cache) {
+        pm.insert(id, pos_kind);
+    }
+    let pos_fixed = pos_kind == 2;
     let ox_clips = !ox.is_empty() && ox != "visible";
     let oy_clips = !oy.is_empty() && oy != "visible";
     let is_scroll_container = matches!(ox.as_str(), "hidden" | "scroll" | "auto" | "overlay")
@@ -475,6 +525,12 @@ pub(crate) struct IoPassCache {
     display_none_chain: HashMap<i32, bool>,
     bcr_cache: HashMap<i32, Rect4>,
     target_styles: HashMap<i32, TargetStyleEval>,
+    elem_pos_kind: HashMap<i32, u8>,
+    body_propagates: HashMap<i32, bool>,
+    iframe_vps: HashMap<i32, (f64, f64)>,
+    frame_boxes: HashMap<i32, Rect4>,
+    frame_cs: HashMap<i32, FrameCsCache>,
+    same_origin_docs: HashMap<(i32, i32), bool>,
     ancestors: HashMap<i32, AncestorClipEval>,
     scroll_margins: Vec<String>,
     chain_clips: HashMap<(i32, u32, i32), Option<Rect4>>,
@@ -486,6 +542,12 @@ impl IoPassCache {
         self.display_none_chain.clear();
         self.bcr_cache.clear();
         self.target_styles.clear();
+        self.elem_pos_kind.clear();
+        self.body_propagates.clear();
+        self.iframe_vps.clear();
+        self.frame_boxes.clear();
+        self.frame_cs.clear();
+        self.same_origin_docs.clear();
         self.ancestors.clear();
         self.scroll_margins.clear();
         self.chain_clips.clear();
@@ -542,60 +604,220 @@ impl IoPassCache {
         if let Some(cached) = id_opt.and_then(|id| self.target_styles.get(&id)) {
             return cached.clone();
         }
-        let io_props = if !has_live_waapi_animations(scope, global) {
+        let io_props = if !has_live_waapi_animations(scope, global)
+            && !crate::document::has_active_css_animations(scope)
+        {
             id_opt.and_then(|id| {
                 crate::layout_host::with_layout_host(scope, |h| h.io_style_props(id)).flatten()
             })
         } else {
             None
         };
-        let eval = match io_props {
+        let (eval, pos_kind) = match io_props {
             Some(p) if is_definitely_non_degenerate_transform(&p.transform) => {
-                let pos_fixed = p.position == "fixed";
+                let pk = pos_kind_from_str(&p.position);
                 let trimmed = p.clip_path.trim();
                 let clip_path = (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none"))
                     .then_some(p.clip_path);
-                TargetStyleEval {
-                    deg_3d: false,
-                    pos_fixed,
-                    clip_path,
-                }
+                (
+                    TargetStyleEval {
+                        deg_3d: false,
+                        pos_fixed: pk == 2,
+                        clip_path,
+                    },
+                    pk,
+                )
             }
             _ => match call_global(scope, global, "getComputedStyle", &[to.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                None => TargetStyleEval {
-                    deg_3d: false,
-                    pos_fixed: false,
-                    clip_path: None,
-                },
+                None => (
+                    TargetStyleEval {
+                        deg_3d: false,
+                        pos_fixed: false,
+                        clip_path: None,
+                    },
+                    0,
+                ),
                 Some(cs) => {
                     if has_degenerate_3d_transform_from_cs(scope, cs) {
-                        TargetStyleEval {
-                            deg_3d: true,
-                            pos_fixed: false,
-                            clip_path: None,
-                        }
+                        (
+                            TargetStyleEval {
+                                deg_3d: true,
+                                pos_fixed: false,
+                                clip_path: None,
+                            },
+                            0,
+                        )
                     } else {
-                        let pos_fixed = cs_str(scope, cs, "position") == "fixed";
+                        let pk = pos_kind_from_str(&cs_str(scope, cs, "position"));
                         let cp = cs_str(scope, cs, "clipPath");
                         let trimmed = cp.trim();
                         let clip_path = (!trimmed.is_empty()
                             && !trimmed.eq_ignore_ascii_case("none"))
                         .then_some(cp);
-                        TargetStyleEval {
-                            deg_3d: false,
-                            pos_fixed,
-                            clip_path,
-                        }
+                        (
+                            TargetStyleEval {
+                                deg_3d: false,
+                                pos_fixed: pk == 2,
+                                clip_path,
+                            },
+                            pk,
+                        )
                     }
                 }
             },
         };
         if let Some(id) = id_opt {
+            self.elem_pos_kind.insert(id, pos_kind);
             self.target_styles.insert(id, eval.clone());
         }
         eval
+    }
+
+    pub(crate) fn containing_block_parent<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        global: Local<'_, v8::Object>,
+        el: Local<'_, v8::Object>,
+    ) -> Option<Local<'s, v8::Object>> {
+        let id_opt = nid_i32(scope, el);
+        let pk = if let Some(cached) = id_opt.and_then(|id| self.elem_pos_kind.get(&id).copied()) {
+            cached
+        } else {
+            let io_pos = if !has_live_waapi_animations(scope, global)
+                && !crate::document::has_active_css_animations(scope)
+            {
+                id_opt
+                    .and_then(|id| {
+                        crate::layout_host::with_layout_host(scope, |h| h.io_style_props(id))
+                            .flatten()
+                    })
+                    .map(|p| p.position)
+            } else {
+                None
+            };
+            let pos = io_pos.unwrap_or_else(|| {
+                call_global(scope, global, "getComputedStyle", &[el.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .map(|cs| cs_str(scope, cs, "position"))
+                    .unwrap_or_default()
+            });
+            let k = pos_kind_from_str(&pos);
+            if let Some(id) = id_opt {
+                self.elem_pos_kind.insert(id, k);
+            }
+            k
+        };
+        if pk == 0 {
+            return flat_tree_parent(scope, el);
+        }
+        super::super::intersection_root::containing_block_parent_positioned(
+            scope,
+            global,
+            el,
+            pk == 1,
+        )
+    }
+
+    pub(crate) fn body_propagates_overflow(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        global: Local<'_, v8::Object>,
+        el: Local<'_, v8::Object>,
+    ) -> bool {
+        let id_opt = nid_i32(scope, el);
+        if let Some(hit) = id_opt.and_then(|id| self.body_propagates.get(&id).copied()) {
+            return hit;
+        }
+        let val = super::super::intersection_root::body_propagates_overflow_to_viewport(
+            scope, global, el,
+        );
+        if let Some(id) = id_opt {
+            self.body_propagates.insert(id, val);
+        }
+        val
+    }
+
+    pub(crate) fn same_origin_domain(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        global: Local<'_, v8::Object>,
+        doc_a: Local<'_, v8::Object>,
+        doc_b: Local<'_, v8::Object>,
+    ) -> bool {
+        if doc_a.strict_equals(doc_b.into()) {
+            return true;
+        }
+        let key_opt = doc_cache_key(scope, doc_a).zip(doc_cache_key(scope, doc_b));
+        if let Some(hit) = key_opt.and_then(|k| self.same_origin_docs.get(&k).copied()) {
+            return hit;
+        }
+        let res =
+            super::super::intersection_root::is_same_origin_domain(scope, global, doc_a, doc_b);
+        if let Some((ka, kb)) = key_opt {
+            self.same_origin_docs.insert((ka, kb), res);
+            self.same_origin_docs.insert((kb, ka), res);
+        }
+        res
+    }
+
+    pub(crate) fn iframe_viewport_wh_cached(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        global: Local<'_, v8::Object>,
+        doc: Local<'_, v8::Object>,
+        el_in_doc: Local<'_, v8::Object>,
+    ) -> (f64, f64) {
+        let key = doc_cache_key(scope, doc);
+        if let Some(hit) = key.and_then(|k| self.iframe_vps.get(&k).copied()) {
+            return hit;
+        }
+        let vp = super::super::intersection_proj::iframe_viewport_wh_uncached(
+            scope, global, doc, el_in_doc,
+        );
+        if let Some(k) = key {
+            self.iframe_vps.insert(k, vp);
+        }
+        vp
+    }
+
+    pub(crate) fn frame_vp_box(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        global: Local<'_, v8::Object>,
+        frame_el: Local<'_, v8::Object>,
+    ) -> Rect4 {
+        let id_opt = nid_i32(scope, frame_el);
+        if let Some(hit) = id_opt.and_then(|id| self.frame_boxes.get(&id).copied()) {
+            return hit;
+        }
+        let r =
+            super::super::intersection_proj::untransformed_frame_vp_box(scope, global, frame_el);
+        if let Some(id) = id_opt {
+            self.frame_boxes.insert(id, r);
+        }
+        r
+    }
+
+    pub(crate) fn frame_cs_cached(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        global: Local<'_, v8::Object>,
+        frame_el: Local<'_, v8::Object>,
+        frame_rect: Rect4,
+    ) -> FrameCsCache {
+        let id_opt = nid_i32(scope, frame_el);
+        if let Some(hit) = id_opt.and_then(|id| self.frame_cs.get(&id).copied()) {
+            return hit;
+        }
+        let info = super::super::intersection_proj::eval_frame_cs_uncached(
+            scope, global, frame_el, frame_rect,
+        );
+        if let Some(id) = id_opt {
+            self.frame_cs.insert(id, info);
+        }
+        info
     }
 
     pub(crate) fn eval_ancestor_clip(
@@ -608,7 +830,13 @@ impl IoPassCache {
         if let Some(cached) = anc_nid.and_then(|id| self.ancestors.get(&id).copied()) {
             return cached;
         }
-        let entry = eval_ancestor_clip_uncached(scope, global, anc, Some(&mut self.bcr_cache));
+        let entry = eval_ancestor_clip_uncached(
+            scope,
+            global,
+            anc,
+            Some(&mut self.bcr_cache),
+            Some(&mut self.elem_pos_kind),
+        );
         if let Some(id) = anc_nid {
             self.ancestors.insert(id, entry);
         }
@@ -670,10 +898,8 @@ impl IoPassCache {
                 base = cached;
                 break;
             }
-            if super::super::intersection_root::body_propagates_overflow_to_viewport(
-                scope, global, anc,
-            ) {
-                cur = super::super::intersection_root::containing_block_parent(scope, global, anc);
+            if self.body_propagates_overflow(scope, global, anc) {
+                cur = self.containing_block_parent(scope, global, anc);
                 continue;
             }
             let (deg_3d, cb_opt, cp_bbox) = self.eval_ancestor_clip(scope, global, anc);
@@ -701,7 +927,7 @@ impl IoPassCache {
             if stop_fixed {
                 break;
             }
-            cur = super::super::intersection_root::containing_block_parent(scope, global, anc);
+            cur = self.containing_block_parent(scope, global, anc);
         }
         let mut acc = base;
         for (anc_nid_opt, (cx0, cy0, cx1, cy1)) in steps.into_iter().rev() {

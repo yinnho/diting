@@ -8,10 +8,12 @@ use std::collections::HashSet;
 
 use v8::Local;
 
-use super::iframe_cleanup::is_node_in_unloaded_iframe;
+use super::iframe_cleanup::{is_node_in_unloaded_iframe, is_val_from_iframe};
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_obj, priv_delete, priv_get, priv_get_arr, priv_set, prop_arr, prop_obj,
+    as_arr, as_map, as_obj, as_set, idx_map, idx_obj, istr, priv_delete, priv_get, priv_get_arr,
+    priv_set, prop_arr, prop_obj,
 };
+use crate::webidl::core::value_families::call_method;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::perf::nav_core::PRIV_NAV_WRAPPER;
 
@@ -87,6 +89,150 @@ pub(super) fn cleanup_modal_and_closeables(
                 next.set_index(scope, i as u32, v);
             }
             priv_set(scope, top_global, slot, next.into());
+        }
+    }
+}
+
+/// Purge unloaded-iframe and GC'd entries from the top-realm live `Range` map
+/// (`sr_slot_arr[6]` + `diting::rngMaxOff`) and `diting#g:activeNodeIters` so
+/// destroyed iframes (e.g. CodeMirror / TipTap) do not pin DOM nodes or poison
+/// fast bulk-DOM / `innerHTML` paths across subsequent iterations.
+pub(super) fn cleanup_live_ranges_and_node_iters(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    child_ctx_opt: Option<Local<'_, v8::Context>>,
+    old_doc_opt: Option<Local<'_, v8::Object>>,
+    subtree_nids: &HashSet<u32>,
+) {
+    if let Some(map) = crate::webidl::dom::domcore_node::sr_slot_arr(scope, top_global)
+        .and_then(|arr| idx_map(scope, arr, 6))
+        && map.size() > 0
+    {
+        let mo_pk = {
+            let ks = istr(scope, b"diting::rngMaxOff");
+            v8::Private::for_api(scope, Some(ks))
+        };
+        let max_off_map = map.get_private(scope, mo_pk).and_then(as_map);
+        let flat = map.as_array(scope);
+        let mut i = 0u32;
+        while i + 1 < flat.length() {
+            let Some(key_v) = flat.get_index(scope, i) else {
+                i += 2;
+                continue;
+            };
+            let set_v = flat.get_index(scope, i + 1);
+            i += 2;
+            let nid_dead = key_v
+                .int32_value(scope)
+                .is_some_and(|n| n >= 0 && subtree_nids.contains(&(n as u32)));
+            if nid_dead {
+                let _ = map.delete(scope, key_v);
+                if let Some(mo) = max_off_map {
+                    let _ = mo.delete(scope, key_v);
+                }
+                continue;
+            }
+            if let Some(set) = set_v.and_then(as_set) {
+                let wrs = set.as_array(scope);
+                for j in 0..wrs.length() {
+                    let Some(wr_v) = wrs.get_index(scope, j) else {
+                        continue;
+                    };
+                    let dead_wr = if let Some(wr_o) = as_obj(wr_v) {
+                        match call_method(scope, wr_o, "deref", &[]).and_then(as_obj) {
+                            None => true,
+                            Some(rng) => {
+                                is_val_from_iframe(
+                                    scope,
+                                    top_global,
+                                    rng.into(),
+                                    win_opt,
+                                    child_ctx_opt,
+                                ) || prop_obj(scope, rng, "_sc").is_some_and(|n| {
+                                    is_node_in_unloaded_iframe(scope, n, subtree_nids, old_doc_opt)
+                                }) || prop_obj(scope, rng, "_ec").is_some_and(|n| {
+                                    is_node_in_unloaded_iframe(scope, n, subtree_nids, old_doc_opt)
+                                })
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    if dead_wr {
+                        let _ = set.delete(scope, wr_v);
+                    }
+                }
+                if set.size() == 0 {
+                    let _ = map.delete(scope, key_v);
+                    if let Some(mo) = max_off_map {
+                        let _ = mo.delete(scope, key_v);
+                    }
+                }
+            }
+        }
+        if let Some(mo) = max_off_map {
+            if map.size() == 0 {
+                mo.clear();
+            } else if mo.size() > 0 && !subtree_nids.is_empty() {
+                let mo_flat = mo.as_array(scope);
+                let mut k = 0u32;
+                while k < mo_flat.length() {
+                    if let Some(kv) = mo_flat.get_index(scope, k)
+                        && kv
+                            .int32_value(scope)
+                            .is_some_and(|n| n >= 0 && subtree_nids.contains(&(n as u32)))
+                    {
+                        let _ = mo.delete(scope, kv);
+                    }
+                    k += 2;
+                }
+            }
+        }
+    }
+
+    if let Some(list) = priv_get_arr(scope, top_global, b"diting#g:activeNodeIters") {
+        let len = list.length();
+        if len > 0 {
+            let mut kept: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
+            let mut removed = false;
+            for i in 0..len {
+                let Some(entry) = list.get_index(scope, i) else {
+                    removed = true;
+                    continue;
+                };
+                let Some(eo) = as_obj(entry) else {
+                    removed = true;
+                    continue;
+                };
+                let st_opt = if get_prop(scope, eo, "root").is_some() {
+                    Some(eo)
+                } else {
+                    call_method(scope, eo, "deref", &[]).and_then(as_obj)
+                };
+                let dead = match st_opt {
+                    None => true,
+                    Some(st) => {
+                        prop_obj(scope, st, "root").is_some_and(|n| {
+                            is_node_in_unloaded_iframe(scope, n, subtree_nids, old_doc_opt)
+                        }) || prop_obj(scope, st, "ref").is_some_and(|n| {
+                            is_node_in_unloaded_iframe(scope, n, subtree_nids, old_doc_opt)
+                        })
+                    }
+                };
+                if dead {
+                    removed = true;
+                } else {
+                    kept.push(entry);
+                }
+            }
+            if removed {
+                let next = v8::Array::new(scope, kept.len() as i32);
+                for (idx, v) in kept.into_iter().enumerate() {
+                    next.set_index(scope, idx as u32, v);
+                }
+                priv_set(scope, top_global, b"diting#g:activeNodeIters", next.into());
+            }
         }
     }
 }

@@ -383,6 +383,28 @@ fn is_occluded_in_doc(
     else {
         return false;
     };
+    let batch_rects: Option<std::collections::HashMap<i32, [f64; 4]>> = {
+        let top_doc = prop_obj(scope, global, "document");
+        let is_top = top_doc.is_some_and(|td| doc.strict_equals(td.into()));
+        let (doc_root_nid, iframe_vp) = if is_top {
+            (None, None)
+        } else {
+            let de = prop_obj(scope, doc, "documentElement");
+            let rnid = de.and_then(|d| super::domcore_node::nid_i32(scope, d));
+            let ivp = de
+                .and_then(|d| super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, d));
+            (rnid, ivp)
+        };
+        if is_top || (doc_root_nid.is_some() && iframe_vp.is_some()) {
+            crate::layout_host::with_layout_host_ref(scope, |h| {
+                h.io_v2_doc_rects(doc_root_nid, iframe_vp)
+            })
+            .flatten()
+            .map(|vec| vec.into_iter().collect())
+        } else {
+            None
+        }
+    };
     let len = prop_u32(scope, all, "length").unwrap_or(0).min(2048);
     let mut seen_subject = false;
     for i in 0..len {
@@ -443,11 +465,19 @@ fn is_occluded_in_doc(
             continue;
         }
         let (el_z, el_stacked, el_p3d) = elem_stacking_order(scope, global, el);
-        let Some(rect_o) = call_method(scope, el, "getBoundingClientRect", &[]).and_then(as_obj)
-        else {
-            continue;
+        let (mut ex, mut ey, mut ew, mut eh) = if let Some(ref map) = batch_rects
+            && let Some(nid) = super::domcore_node::nid_i32(scope, el)
+            && let Some(&r) = map.get(&nid)
+        {
+            (r[0], r[1], r[2], r[3])
+        } else {
+            let Some(rect_o) =
+                call_method(scope, el, "getBoundingClientRect", &[]).and_then(as_obj)
+            else {
+                continue;
+            };
+            rect_nums(scope, rect_o)
         };
-        let (mut ex, mut ey, mut ew, mut eh) = rect_nums(scope, rect_o);
         if ew == 0.0
             && eh == 0.0
             && let Some((sx, sy, sw, sh)) =

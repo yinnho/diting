@@ -53,16 +53,7 @@ pub(crate) fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<Node
     out
 }
 
-fn ce_candidate(dom: &DomTree, nid: NodeId) -> bool {
-    dom.with_node(nid, |node| match &node.data {
-        NodeData::Element { name, .. } => name.local.contains('-'),
-        _ => false,
-    })
-    .unwrap_or(false)
-}
-
-fn insertion_ce_reactions(
-    dom: &DomTree,
+fn insertion_ce_reactions_pre(
     candidates: &[NodeId],
     conn: bool,
     moved_conn: bool,
@@ -70,9 +61,6 @@ fn insertion_ce_reactions(
 ) -> Vec<(i32, u8)> {
     let mut out = Vec::new();
     for &nid in candidates {
-        if !ce_candidate(dom, nid) {
-            continue;
-        }
         let st = states.get(&nid).copied().unwrap_or_default();
         let effectively_connected = if moved_conn { false } else { st.connected };
         if !st.upgraded {
@@ -84,18 +72,16 @@ fn insertion_ce_reactions(
     out
 }
 
-fn removal_ce_reactions(
-    dom: &DomTree,
+fn removal_ce_reactions_pre(
     candidates: &[NodeId],
     states: &HashMap<NodeId, CeNodeState>,
 ) -> Vec<(i32, u8)> {
     let mut out = Vec::new();
     for &nid in candidates {
-        if !ce_candidate(dom, nid) {
-            continue;
-        }
-        let st = states.get(&nid).copied().unwrap_or_default();
-        if st.upgraded && st.connected {
+        if let Some(st) = states.get(&nid)
+            && st.upgraded
+            && st.connected
+        {
             out.push((nid.raw() as i32, 3));
         }
     }
@@ -236,61 +222,109 @@ pub(crate) fn scan_families(
     nd: &NamedDelta,
     ce_states: &HashMap<NodeId, CeNodeState>,
 ) -> DomScanPayload {
+    let view = dom.read_view();
+    let Some(root_node) = view.get(root) else {
+        return DomScanPayload {
+            conn,
+            moved_conn,
+            nd: nd.touched.clone(),
+            ..DomScanPayload::default()
+        };
+    };
+    // O(1) leaf fast path for Text / Comment nodes: never have children, shadow
+    // roots, template contents, special element tags, or custom-element names.
+    if matches!(
+        root_node.data,
+        NodeData::Text { .. } | NodeData::Comment { .. }
+    ) && root_node.first_child.is_none()
+    {
+        return DomScanPayload {
+            conn,
+            moved_conn,
+            a: vec![root.raw() as i32],
+            nd: nd.touched.clone(),
+            ..DomScanPayload::default()
+        };
+    }
+
+    let has_shadow = view.has_shadow_roots();
+    let has_tmpl = view.has_template_hosts();
+    let cap = view.node_slot_count().min(200_000);
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
     let mut styles: Vec<i32> = Vec::new();
     let mut iframes: Vec<i32> = Vec::new();
-    let mut all: Vec<i32> = Vec::new();
+    let mut all: Vec<i32> = Vec::with_capacity(8);
+    let mut ce_candidates: Vec<NodeId> = Vec::new();
     let mut has_base = false;
     let mut has_details = false;
     let mut has_sc_opt = false;
-    for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
-        dom.with_node(nid, |node| {
-            all.push(nid.raw() as i32);
-            let NodeData::Element { name, .. } = &node.data else {
-                return;
-            };
-            match name.local.as_str() {
-                "script" => scripts.push(nid.raw() as i32),
-                "link" => links.push(nid.raw() as i32),
-                "style" => styles.push(nid.raw() as i32),
-                "iframe" | "frame" => iframes.push(nid.raw() as i32),
-                "base" => has_base = true,
-                "details" => has_details = true,
-                "selectedcontent" | "option" => has_sc_opt = true,
-                _ => {}
-            }
-        });
-    }
-    if dom.read_view().has_shadow_roots() {
-        let mut stack: Vec<NodeId> = Vec::new();
-        for &raw in &all {
-            if let Some(sr) = dom.shadow_root(NodeId::new(raw as u32)) {
-                stack.push(sr);
-            }
+
+    // Single preorder walk over light + shadow subtrees (`in_shadow = false` for
+    // `root`'s light subtree, `true` inside any attached `ShadowRoot`).
+    let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(16);
+    stack.push((root, false));
+    let mut steps = 0usize;
+    while let Some((nid, in_shadow)) = stack.pop() {
+        steps += 1;
+        if steps > cap {
+            break;
         }
-        while let Some(sr) = stack.pop() {
-            all.push(sr.raw() as i32);
-            for nid in dom.descendants_iter(sr) {
-                all.push(nid.raw() as i32);
-                dom.with_node(nid, |node| {
-                    if let NodeData::Element { name, .. } = &node.data
-                        && matches!(name.local.as_str(), "iframe" | "frame")
-                    {
-                        iframes.push(nid.raw() as i32);
-                    }
-                });
-                if let Some(nested) = dom.shadow_root(nid) {
-                    stack.push(nested);
+        let Some(node) = view.get(nid) else {
+            continue;
+        };
+        let raw = nid.raw() as i32;
+        all.push(raw);
+        if let NodeData::Element { name, .. } = &node.data {
+            let local = name.local.as_str();
+            if local.contains('-') {
+                ce_candidates.push(nid);
+            }
+            if !in_shadow {
+                match local {
+                    "script" => scripts.push(raw),
+                    "link" => links.push(raw),
+                    "style" => styles.push(raw),
+                    "iframe" | "frame" => iframes.push(raw),
+                    "base" => has_base = true,
+                    "details" => has_details = true,
+                    "selectedcontent" | "option" => has_sc_opt = true,
+                    _ => {}
                 }
+            } else if matches!(local, "iframe" | "frame") {
+                iframes.push(raw);
             }
         }
+        // Push light children in reverse so preorder pops `first_child` first,
+        // and push `shadow_root` on top so shadow-including order matches
+        // `shadow_including_elements` identically.
+        if let Some(last) = node.last_child {
+            let mut c = Some(last);
+            let mut cs = 0usize;
+            while let Some(cid) = c {
+                cs += 1;
+                if cs > cap || cid == nid {
+                    break;
+                }
+                stack.push((cid, in_shadow));
+                c = view.get(cid).and_then(|n| n.prev_sibling);
+            }
+        }
+        if has_shadow && let Some(sr) = view.shadow_root(nid) {
+            stack.push((sr, true));
+        }
     }
-    append_template_content_nids(dom, &mut all);
-    let ce_candidates = shadow_including_elements(dom, root);
-    let ce = insertion_ce_reactions(dom, &ce_candidates, conn, moved_conn, ce_states);
-    let dce = if moved_conn {
-        removal_ce_reactions(dom, &ce_candidates, ce_states)
+    drop(view);
+    if has_tmpl {
+        append_template_content_nids(dom, &mut all);
+    }
+    let ce = if ce_candidates.is_empty() {
+        Vec::new()
+    } else {
+        insertion_ce_reactions_pre(&ce_candidates, conn, moved_conn, ce_states)
+    };
+    let dce = if moved_conn && !ce_candidates.is_empty() {
+        removal_ce_reactions_pre(&ce_candidates, ce_states)
             .into_iter()
             .map(|(nid, _)| nid)
             .collect()
@@ -327,61 +361,92 @@ pub(crate) fn scan_removal(
     nd: &NamedDelta,
     ce_states: &HashMap<NodeId, CeNodeState>,
 ) -> DomScanPayload {
-    let mut elements: Vec<i32> = Vec::new();
-    let mut all: Vec<i32> = Vec::new();
+    let view = dom.read_view();
+    let Some(root_node) = view.get(root) else {
+        return DomScanPayload {
+            nd: nd.touched.clone(),
+            ..DomScanPayload::default()
+        };
+    };
+    // O(1) leaf fast path for Text / Comment nodes.
+    if matches!(
+        root_node.data,
+        NodeData::Text { .. } | NodeData::Comment { .. }
+    ) && root_node.first_child.is_none()
+    {
+        return DomScanPayload {
+            a: vec![root.raw() as i32],
+            nd: nd.touched.clone(),
+            ..DomScanPayload::default()
+        };
+    }
+
+    let has_shadow = view.has_shadow_roots();
+    let has_tmpl = view.has_template_hosts();
+    let has_ce_states = !ce_states.is_empty();
+    let cap = view.node_slot_count().min(200_000);
+    let mut elements: Vec<i32> = Vec::with_capacity(8);
+    let mut all: Vec<i32> = Vec::with_capacity(8);
+    let mut ce_candidates: Vec<NodeId> = Vec::new();
     let mut has_base = false;
     let mut has_dialog = false;
     let mut has_link = false;
     let mut has_details = false;
-    for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
-        let Some(node) = dom.get_node(nid) else {
+
+    let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(16);
+    stack.push((root, false));
+    let mut steps = 0usize;
+    while let Some((nid, in_shadow)) = stack.pop() {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        let Some(node) = view.get(nid) else {
             continue;
         };
-        all.push(nid.raw() as i32);
-        let NodeData::Element { name, .. } = &node.data else {
-            continue;
-        };
-        match name.local.as_str() {
-            "base" => has_base = true,
-            "dialog" => has_dialog = true,
-            "link" => has_link = true,
-            "details" => has_details = true,
-            _ => {}
+        let raw = nid.raw() as i32;
+        all.push(raw);
+        if let NodeData::Element { name, .. } = &node.data {
+            let local = name.local.as_str();
+            if has_ce_states && local.contains('-') {
+                ce_candidates.push(nid);
+            }
+            match local {
+                "base" if !in_shadow => has_base = true,
+                "dialog" => has_dialog = true,
+                "link" => has_link = true,
+                "details" => has_details = true,
+                _ => {}
+            }
+            elements.push(raw);
         }
-        elements.push(nid.raw() as i32);
-    }
-    if dom.read_view().has_shadow_roots() {
-        let mut stack: Vec<NodeId> = Vec::new();
-        for &raw in &all {
-            if let Some(sr) = dom.shadow_root(NodeId::new(raw as u32)) {
-                stack.push(sr);
+        if let Some(last) = node.last_child {
+            let mut c = Some(last);
+            let mut cs = 0usize;
+            while let Some(cid) = c {
+                cs += 1;
+                if cs > cap || cid == nid {
+                    break;
+                }
+                stack.push((cid, in_shadow));
+                c = view.get(cid).and_then(|n| n.prev_sibling);
             }
         }
-        while let Some(sr) = stack.pop() {
-            all.push(sr.raw() as i32);
-            for nid in dom.descendants_iter(sr) {
-                all.push(nid.raw() as i32);
-                if let Some(node) = dom.get_node(nid)
-                    && let NodeData::Element { name, .. } = &node.data
-                {
-                    match name.local.as_str() {
-                        "dialog" => has_dialog = true,
-                        "link" => has_link = true,
-                        "details" => has_details = true,
-                        _ => {}
-                    }
-                    elements.push(nid.raw() as i32);
-                }
-                if let Some(nested) = dom.shadow_root(nid) {
-                    stack.push(nested);
-                }
-            }
+        if has_shadow && let Some(sr) = view.shadow_root(nid) {
+            stack.push((sr, true));
         }
     }
-    append_template_content_nids(dom, &mut all);
-    let ce_candidates = shadow_including_elements(dom, root);
+    drop(view);
+    if has_tmpl {
+        append_template_content_nids(dom, &mut all);
+    }
+    let ce = if ce_candidates.is_empty() {
+        Vec::new()
+    } else {
+        removal_ce_reactions_pre(&ce_candidates, ce_states)
+    };
     DomScanPayload {
-        ce: removal_ce_reactions(dom, &ce_candidates, ce_states),
+        ce,
         e: elements,
         a: all,
         nd: nd.touched.clone(),

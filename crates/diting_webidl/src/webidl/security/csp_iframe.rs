@@ -901,7 +901,9 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             .map(|l| truthy_str(tc, l, "href"))
             .unwrap_or_default()
     };
-    if let Some(r) = root.filter(|r| prop_fn(tc, *r, "querySelectorAll").is_some()) {
+    if crate::dom_wrapper::with_fast_dom_tree(tc, |h| h.0.may_have_base()).unwrap_or(true)
+        && let Some(r) = root.filter(|r| prop_fn(tc, *r, "querySelectorAll").is_some())
+    {
         for b in qsa_objs(tc, r, "base[href]") {
             let raw_href = elem_attr_str(tc, b, "href");
             let trimmed = raw_href.trim();

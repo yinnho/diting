@@ -131,16 +131,31 @@ fn convert_nodes<'s>(
     args: &FunctionCallbackArguments<'s>,
 ) -> Option<Vec<Local<'s, v8::Object>>> {
     let mut out = Vec::with_capacity(args.length() as usize);
-    let doc = prop_obj(scope, global, "document")?;
+    let mut doc_opt: Option<Local<v8::Object>> = None;
+    let has_mem = crate::dom_wrapper::has_membrane_objects(scope);
     for i in 0..args.length() {
         let n = args.get(i);
         if let Some(no) = as_obj(n) {
-            let raw = crate::webidl::core::dispatch::unwrap_membrane_only(scope, no).unwrap_or(no);
-            if crate::dom_wrapper::dom_node_nid(scope, raw).is_some() {
+            let raw = if has_mem {
+                crate::webidl::core::dispatch::unwrap_membrane_only(scope, no).unwrap_or(no)
+            } else {
+                no
+            };
+            if crate::dom_wrapper::dom_node_nid_and_brand_fast(raw).is_some()
+                || crate::dom_wrapper::dom_node_nid(scope, raw).is_some()
+            {
                 out.push(raw);
                 continue;
             }
         }
+        let doc = match doc_opt {
+            Some(d) => d,
+            None => {
+                let d = prop_obj(scope, global, "document")?;
+                doc_opt = Some(d);
+                d
+            }
+        };
         let s = n.to_string(scope)?;
         let tn = call_method(scope, doc, "createTextNode", &[s.into()]).and_then(as_obj)?;
         out.push(tn);
@@ -199,11 +214,131 @@ webidl_cb!(pub(crate) fn cb_el_prepend(scope, global, args) -> Option<()> {
     }
 });
 
+fn subtree_intersects_ce_state(
+    dom: &diting_dom::DomTree,
+    parent_id: diting_dom::NodeId,
+    new_ids: &[diting_dom::NodeId],
+    ce_states: &std::collections::HashMap<diting_dom::NodeId, crate::dom_core::CeNodeState>,
+) -> bool {
+    let rv = dom.read_view();
+    let check_root = |root: diting_dom::NodeId| -> bool {
+        let mut cur = root;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > 200_000 {
+                return true;
+            }
+            if ce_states.contains_key(&cur) {
+                return true;
+            }
+            if let Some(child) = rv.get(cur).and_then(|n| n.first_child)
+                && child != cur
+            {
+                cur = child;
+                continue;
+            }
+            loop {
+                if cur == root {
+                    return false;
+                }
+                let node = rv.get(cur);
+                if let Some(next) = node.and_then(|n| n.next_sibling) {
+                    cur = next;
+                    break;
+                }
+                match node.and_then(|n| n.parent) {
+                    Some(p) if p != cur => cur = p,
+                    _ => return false,
+                }
+            }
+        }
+    };
+    let mut old_cur = rv.get(parent_id).and_then(|n| n.first_child);
+    let mut sibs = 0usize;
+    while let Some(oid) = old_cur {
+        sibs += 1;
+        if sibs > 200_000 || check_root(oid) {
+            return true;
+        }
+        old_cur = rv.get(oid).and_then(|n| n.next_sibling);
+    }
+    for &nid in new_ids {
+        if check_root(nid) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect any ALREADY-wrapped strict descendants of `roots` without minting
+/// wrappers for unwrapped descendants. Used to keep `PRIV_OWNER_DOC` coherent
+/// on cross-document `replaceChildren` adoption.
+fn collect_wrapped_descendants(scope: &v8::PinScope<'_, '_>, roots: &[i32]) -> Vec<i32> {
+    let mut out = Vec::new();
+    let _ = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        for &root_i in roots {
+            if root_i < 0 {
+                continue;
+            }
+            let root = diting_dom::NodeId::new(root_i as u32);
+            let Some(mut cur) = rv.get(root).and_then(|n| n.first_child) else {
+                continue;
+            };
+            let mut steps = 0usize;
+            loop {
+                steps += 1;
+                if steps > 200_000 {
+                    break;
+                }
+                let cid = cur.raw() as i32;
+                if crate::dom_wrapper::wrapper_is_live(scope, cid) {
+                    out.push(cid);
+                }
+                if let Some(child) = rv.get(cur).and_then(|n| n.first_child)
+                    && child != cur
+                {
+                    cur = child;
+                    continue;
+                }
+                loop {
+                    if cur == root {
+                        break;
+                    }
+                    let node = rv.get(cur);
+                    if let Some(next) = node.and_then(|n| n.next_sibling) {
+                        cur = next;
+                        break;
+                    }
+                    match node.and_then(|n| n.parent) {
+                        Some(p) if p != cur => cur = p,
+                        _ => {
+                            cur = root;
+                            break;
+                        }
+                    }
+                }
+                if cur == root {
+                    break;
+                }
+            }
+        }
+    });
+    out
+}
+
+#[cfg(test)]
+static BULK_RC_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Single-borrow Rust fast path for `Element.prototype.replaceChildren(...nodes)`.
 ///
 /// Bypasses temporary `DocumentFragment` construction and `2N + M` JS
 /// `appendChild`/`removeChild` round-trips when no observers, live ranges,
-/// node iterators, custom elements, animations, or special elements are active.
+/// node iterators, active animations, custom-element descendants, or special
+/// elements are involved. Handles focused elements (both outside and inside
+/// `this`) and detached cross-document adoption (e.g. `DOMParser` documents)
+/// directly without wrapping unwrapped descendants.
 /// Returns `false` without mutating on any edge case so the caller runs the
 /// exact spec slow path.
 fn try_replace_children_bulk(
@@ -213,26 +348,70 @@ fn try_replace_children_bulk(
     conv: &[Local<'_, v8::Object>],
 ) -> bool {
     use crate::dom_wrapper::{
-        DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_TEXT,
-        dom_node_nid_and_brand, is_doc_root_nid,
+        DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_TEXT, dom_node_nid,
+        dom_node_nid_and_brand, dom_node_nid_and_brand_fast, is_doc_root_nid,
     };
-    use crate::webidl::core::v8_util::{owner_doc_get, priv_get, priv_get_arr, priv_get_bool};
+    use crate::webidl::core::v8_util::{
+        PRIV_OWNER_DOC, as_map, istr, priv_get, priv_get_arr, priv_get_bool, priv_get_obj,
+        priv_key_bytes, priv_set,
+    };
 
-    let Some((parent_nid, parent_brand)) = dom_node_nid_and_brand(scope, this) else {
+    let Some((parent_nid, parent_brand)) =
+        dom_node_nid_and_brand_fast(this).or_else(|| dom_node_nid_and_brand(scope, this))
+    else {
         return false;
     };
     if parent_nid < 0 || (parent_brand & DOM_BRAND_ELEMENT) == 0 {
         return false;
     }
-    if prop_bool(scope, global, "__moCount")
-        || super::selection_text::has_live_ranges(scope, global)
+    let mo_k = istr(scope, b"__moCount");
+    let has_any_mo = global
+        .get(scope, mo_k.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    let sr_arr = super::domcore_node::sr_slot_arr(scope, global);
+    let has_live_range_map = sr_arr
+        .and_then(|a| a.get_index(scope, 6))
+        .and_then(as_map)
+        .is_some_and(|m| m.size() > 0);
+    let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
+    // On removal, `cancel_anims_and_transitions_direct` is a 100% no-op unless
+    // active animations or transitions are currently tracked. Only bail when
+    // active tracking exists; if stylesheets exist we schedule one insert check
+    // on `this` after bulk replacement.
+    let has_active_anims = anim_st.is_some_and(|st| {
+        crate::webidl::anim::anim_lifecycle::st_map(
+            scope,
+            st,
+            crate::webidl::anim::anim_lifecycle::ST_ANIM_TRACKED,
+        )
+        .is_some_and(|m| m.size() > 0)
+            || crate::webidl::anim::anim_lifecycle::st_map(
+                scope,
+                st,
+                crate::webidl::anim::anim_lifecycle::ST_TRANS_TRACKED,
+            )
+            .is_some_and(|m| m.size() > 0)
+    });
+    if has_live_range_map
+        || super::selection::sel_has_composed_or_shadow(scope, global)
+        || super::events_handlers::has_active_pointer_captures(scope, global)
         || priv_get_arr(scope, global, b"diting#g:activeNodeIters").is_some_and(|a| a.length() > 0)
-        || super::domcore_scan::ce_ever_fast(scope, global)
-        || priv_get_bool(scope, global, b"diting#g:faceEver")
-        || crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(scope, global)
+        || has_active_anims
     {
         return false;
     }
+    let focused_nid: Option<i32> =
+        if let Some(fo) = priv_get_obj(scope, global, b"diting#g:focused") {
+            if priv_get_bool(scope, global, b"diting#g:inMoveBefore") {
+                return false;
+            }
+            match dom_node_nid(scope, fo) {
+                Some(fnid) if fnid >= 0 => Some(fnid),
+                _ => return false,
+            }
+        } else {
+            None
+        };
     let has_fs = crate::dom_wrapper::cached_main_doc_fast(scope).is_some_and(|d| {
         priv_get(scope, d, b"diting#d:fullscreenEl").is_some_and(|v| v.is_object())
     });
@@ -247,11 +426,12 @@ fn try_replace_children_bulk(
         crate::dom_wrapper::cached_realm_doc_flags(scope),
         Some((0, _))
     );
-    let mut dest_doc_cache: Option<Option<Local<v8::Object>>> = None;
     let mut new_ids = Vec::with_capacity(conv.len());
     let mut new_i32s = Vec::with_capacity(conv.len());
     for &obj in conv {
-        let Some((cnid, cbrand)) = dom_node_nid_and_brand(scope, obj) else {
+        let Some((cnid, cbrand)) =
+            dom_node_nid_and_brand_fast(obj).or_else(|| dom_node_nid_and_brand(scope, obj))
+        else {
             return false;
         };
         if cnid < 0
@@ -261,51 +441,149 @@ fn try_replace_children_bulk(
         {
             return false;
         }
-        if check_owner_doc && let Some(od) = owner_doc_get(scope, obj.into()) {
-            let dest_doc = *dest_doc_cache.get_or_insert_with(|| {
-                crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, this)
-            });
-            if !dest_doc.is_some_and(|dd| od.strict_equals(dd.into())) {
-                return false;
-            }
-        }
         new_ids.push(diting_dom::NodeId::new(cnid as u32));
         new_i32s.push(cnid);
     }
 
-    let Some((old_children, parent_is_connected)) =
+    let parent_id = diting_dom::NodeId::new(parent_nid as u32);
+    let Some((old_children, parent_is_connected, clear_focus)) =
         crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-            let res =
-                dom.replace_children_fast(diting_dom::NodeId::new(parent_nid as u32), &new_ids)?;
+            if has_any_mo {
+                if c.mo_has_observer_on_chain(dom, parent_id) {
+                    return None;
+                }
+                let rv = dom.read_view();
+                for &nid in &new_ids {
+                    if let Some(op) = rv.get(nid).and_then(|n| n.parent)
+                        && op != parent_id
+                        && c.mo_has_observer_on_chain(dom, op)
+                    {
+                        return None;
+                    }
+                }
+            }
+            // Check focused node relationship against `parent_id` and `new_ids`
+            // BEFORE mutating so we bail cleanly if focus is inside an incoming
+            // subtree, or clear focus atomically if focus is inside `old_children`.
+            let mut clear_focus = false;
+            if let Some(fnid) = focused_nid {
+                let fid = diting_dom::NodeId::new(fnid as u32);
+                let rv = dom.read_view();
+                let mut cur = Some(fid);
+                let mut hops = 0usize;
+                while let Some(id) = cur {
+                    hops += 1;
+                    if hops > 65_536 || new_ids.contains(&id) {
+                        return None;
+                    }
+                    if id == parent_id && fid != parent_id {
+                        clear_focus = true;
+                    }
+                    cur = rv.get(id).and_then(|n| n.parent);
+                }
+            }
+            // `dom.replace_children_fast` already rejects tags with `-` and
+            // elements carrying an `is` attribute; check `ce_state` only for
+            // customized built-ins whose `is` attribute was later removed.
+            {
+                let ce_states = c.ce_state.borrow();
+                if !ce_states.is_empty()
+                    && subtree_intersects_ce_state(dom, parent_id, &new_ids, &ce_states)
+                {
+                    return None;
+                }
+            }
+            let res = dom.replace_children_fast(parent_id, &new_ids)?;
+            if clear_focus && let Some(fnid) = focused_nid {
+                let fid = diting_dom::NodeId::new(fnid as u32);
+                if dom.focused_node() == Some(fid) {
+                    dom.set_focused_node(None);
+                }
+            }
             c.bump_mutation_epoch();
             if let Some(host) = h {
                 host.invalidate_layout(res.1);
             }
-            Some(res)
+            Some((res.0, res.1, clear_focus))
         })
         .flatten()
     else {
         return false;
     };
 
+    if clear_focus {
+        let nl: Local<v8::Value> = v8::null(scope).into();
+        priv_set(scope, global, b"diting#g:focused", nl);
+    }
+
+    // Cross-document adoption: keep `PRIV_OWNER_DOC` coherent on `conv` nodes
+    // and any ALREADY-wrapped descendants without wrapping unwrapped nodes.
+    // (`replace_children_fast` already guarantees zero `<script>`, `<template>`,
+    // or shadow roots in `new_ids`.)
+    if check_owner_doc
+        && !conv.is_empty()
+        && let Some(dest_doc) =
+            crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, this)
+    {
+        let dest_is_main = super::dom_wrap_sel::is_main_document_fast(scope, global, dest_doc);
+        let dest_val: Local<v8::Value> = dest_doc.into();
+        let od_pk = priv_key_bytes(scope, PRIV_OWNER_DOC);
+        let stamp_wrapper = |sc: &mut v8::PinScope<'_, '_>, w: Local<'_, v8::Object>| {
+            let cur = w.get_private(sc, od_pk);
+            if dest_is_main {
+                if let Some(v) = cur
+                    && v.is_object()
+                    && !v.strict_equals(dest_val)
+                {
+                    let _ = w.set_private(sc, od_pk, dest_val);
+                }
+            } else if !cur.is_some_and(|v| v.strict_equals(dest_val)) {
+                let _ = w.set_private(sc, od_pk, dest_val);
+            }
+        };
+        for &obj in conv {
+            stamp_wrapper(scope, obj);
+        }
+        let wrapped_descs = collect_wrapped_descendants(scope, &new_i32s);
+        for dnid in wrapped_descs {
+            if let Some(w) = crate::dom_wrapper::wrapper_get_fast(scope, dnid) {
+                stamp_wrapper(scope, w);
+            }
+        }
+    }
+
     if !old_children.is_empty() {
         let old_nids: Vec<i32> = old_children.into_iter().map(|id| id.raw() as i32).collect();
         crate::dom_wrapper::wrapper_demote_subtrees(scope, &old_nids);
     }
-    if !new_i32s.is_empty()
-        && (parent_is_connected || crate::dom_wrapper::wrapper_is_in_live_iframe(scope, parent_nid))
-    {
+    let in_live_iframe =
+        !parent_is_connected && crate::dom_wrapper::wrapper_is_in_live_iframe(scope, parent_nid);
+    if !new_i32s.is_empty() && (parent_is_connected || in_live_iframe) {
         crate::dom_wrapper::wrapper_promote_subtrees(scope, &new_i32s);
+        if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(scope, global) {
+            crate::webidl::anim::anim_lifecycle::schedule_anim_insert_direct(
+                scope,
+                global,
+                anim_st,
+                this.into(),
+                true,
+            );
+        }
     }
     crate::dom_wrapper::drain_pending_gc(scope);
+    #[cfg(test)]
+    BULK_RC_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
 }
 
 webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<()> {
     let conv = convert_nodes(scope, global, &args)?;
     let raw_this = args.this();
-    let this = crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this)
-        .unwrap_or(raw_this);
+    let this = if crate::dom_wrapper::has_membrane_objects(scope) {
+        crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this).unwrap_or(raw_this)
+    } else {
+        raw_this
+    };
     if try_replace_children_bulk(scope, global, this, &conv) {
         return None;
     }
@@ -617,5 +895,497 @@ pub(crate) fn install_element_anim_and_mutators(
                 let _ = cdp.define_property(scope, mk, &d);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dom_hotpath_tests {
+    use std::rc::Rc;
+
+    use diting_dom::DomTree;
+    use diting_runtime::vm::Vm;
+
+    use crate::layout_host::{
+        DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle, DomIoStyleProps, DomSyncedFontFace,
+        LayoutStyleHost, RegisteredPropReply, WritePlacement,
+    };
+
+    struct TestLayoutHost;
+
+    impl LayoutStyleHost for TestLayoutHost {
+        fn scroll_pos(&self, _: i32, _: bool) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+        fn set_scroll_axis(&self, _: i32, _: bool, _: bool, _: f64) -> bool {
+            false
+        }
+        fn has_layout_observers(&self) -> bool {
+            false
+        }
+        fn invalidate_layout(&self, _: bool) {}
+        fn invalidate_attr_layout(&self, _: i32, _: &str, _: Option<&str>, _: Option<&str>) {}
+        fn csp_meta(&self, _: Option<&str>) -> bool {
+            false
+        }
+        fn set_viewport(&self, _: f32, _: f32) {}
+        fn set_media_env(&self, _: Vec<(String, String)>, _: bool) {}
+        fn document_base_url(&self) -> String {
+            "https://example.test/".to_string()
+        }
+        fn document_write(&self, _: Option<&str>) -> Vec<WritePlacement> {
+            Vec::new()
+        }
+        fn computed_style_prop(&self, _: i32, _: &str) -> String {
+            String::new()
+        }
+        fn computed_style_entries(&self, _: i32, _: &str) -> Option<Vec<(String, String)>> {
+            None
+        }
+        fn io_style_props(&self, _: i32) -> Option<DomIoStyleProps> {
+            None
+        }
+        fn dom_custom_prop_for(&self, _: i32, _: &str, _: &str) -> String {
+            String::new()
+        }
+        fn dom_custom_props_all_for(&self, _: i32, _: &str) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn registered_prop_query(&self, _: Option<&str>) -> RegisteredPropReply {
+            RegisteredPropReply::Entries(Vec::new())
+        }
+        fn css_zoom(&self, _: i32) -> f64 {
+            1.0
+        }
+        fn anim_candidate_selectors(&self) -> Option<(String, String)> {
+            None
+        }
+        fn add_css_transition(&self, _: i32, _: &str, _: &str, _: &str, _: f64, _: f64, _: &str) {}
+        fn layout_rect(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 4]> {
+            None
+        }
+        fn local_geom(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 10]> {
+            None
+        }
+        fn iframe_host_geom(&self, _: i32, _: &str) -> Option<[f64; 15]> {
+            None
+        }
+        fn client_offset_geom(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn viewport_bars(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn scroll_extent(&self, _: i32, _: &str) -> Option<[f64; 2]> {
+            None
+        }
+        fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
+            Some((1280.0, 720.0))
+        }
+        fn fallback_box_geom(&self, _: i32, _: bool) -> DomFallbackBoxGeom {
+            DomFallbackBoxGeom::default()
+        }
+        fn is_viewport_fixed(&self, _: i32) -> bool {
+            false
+        }
+        fn is_scroll_container(&self, _: i32, _: &str) -> bool {
+            false
+        }
+        fn scrollbar_hit(&self, _: i32, _: f32, _: f32, _: &str) -> Option<(u8, f64)> {
+            None
+        }
+        fn text_elem_rects(&self, _: bool, _: i32, _: u32, _: u32) -> Option<Vec<[f64; 4]>> {
+            None
+        }
+        fn paint_order(&self) -> Vec<i32> {
+            Vec::new()
+        }
+        fn event_offset(&self, _: i32, _: f32, _: f32) -> Option<[f64; 2]> {
+            None
+        }
+        fn observer_geom_stamp(&self) -> String {
+            "0".to_string()
+        }
+        fn inner_text(&self, _: i32) -> Option<String> {
+            None
+        }
+        fn inner_text_style(&self, _: i32) -> Option<DomInnerTextStyle> {
+            None
+        }
+        fn font_validate(&self, _: u64, _: &str) -> bool {
+            false
+        }
+        fn font_sync(&self, _: u32, _: Vec<DomSyncedFontFace>) {}
+        fn font_css_rules(&self, _: u32, _: &str) -> Vec<DomFontCssRule> {
+            Vec::new()
+        }
+    }
+
+    fn boot_full_dom_vm() -> Vm {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let html = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("html"), false);
+        let head = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("head"), false);
+        let body = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("body"), false);
+        dom.append_child(dom.document(), html);
+        dom.append_child(html, head);
+        dom.append_child(html, body);
+        crate::set_dom_tree(&mut vm, Some(dom));
+        crate::set_dom_core(&mut vm, Rc::new(crate::DomCore::new()));
+        crate::set_layout_host(&mut vm, Rc::new(TestLayoutHost));
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            crate::webidl::install_core_bootstrap(scope, g);
+            crate::webidl::install_dom_core(scope, g);
+            crate::webidl::install_html_core(scope, g);
+            crate::webidl::install_streams_and_async(scope, g);
+            crate::webidl::install_cssom_and_elements(scope, g);
+            crate::webidl::install_fetch_and_forms_early(scope, g);
+            crate::webidl::install_persona_and_timers(scope, g);
+            crate::webidl::install_canvas_and_media_early(scope, g);
+            crate::webidl::install_workers_iframes_storage(scope, g);
+            crate::webidl::install_dom_html_apis(scope, g);
+            crate::webidl::install_crypto_net_perf(scope, g);
+            crate::webidl::apply_surface_stage(scope, g);
+            crate::webidl::apply_interface_sweep_stage(scope, g);
+            crate::webidl::install_cssom_svg_gaps(scope, g);
+            crate::webidl::install_tail_and_security(scope, g);
+            crate::webidl::apply_prototype_ladders_and_mixins(scope, g);
+            crate::webidl::apply_final_chrome_shape(scope, g);
+            crate::webidl::run_diting_init(scope, g, true);
+        });
+        vm
+    }
+
+    #[test]
+    fn speedometer_dom_hotpaths_iframe_cleandata_es5_domparser_and_mutations() {
+        let mut vm = boot_full_dom_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    // Add stylesheet so `has_any_anim_or_transition_source` is true
+                    // (matching every Speedometer 3.1 benchmark).
+                    const st = document.createElement('style');
+                    st.textContent = '.completed { opacity: 0.5; }';
+                    document.head.appendChild(st);
+
+                    // Create iframe like Speedometer's benchmark-runner.mjs.
+                    const fr = document.createElement('iframe');
+                    document.body.appendChild(fr);
+                    const fw = fr.contentWindow;
+                    const fd = fr.contentDocument;
+
+                    // 1. TodoMVC-jQuery: innerHTML + cleanData(getElementsByTagName("*"))
+                    const ul = fd.createElement('ul');
+                    fd.body.appendChild(ul);
+                    const tpl = (n) => {
+                        let s = '';
+                        for (let i = 0; i < n; i++) {
+                            s += `<li data-id="${i}" class="item"><div class="view"><input class="toggle" type="checkbox"><label>Task ${i} &amp; ok</label><button class="destroy"></button></div></li>`;
+                        }
+                        return s;
+                    };
+                    for (let r = 0; r < 4; r++) {
+                        const all = ul.getElementsByTagName('*');
+                        let seen = 0;
+                        for (let i = 0, el; (el = all[i]) !== undefined; i++) {
+                            if (el.nodeType === 1) seen++;
+                        }
+                        if (r > 0 && seen !== 25) throw new Error('expected 25 elems, got ' + seen);
+                        ul.innerHTML = tpl(5);
+                    }
+                    // Verify child-realm prototype identity via cached per-realm ObjectTemplate.
+                    const firstLi = ul.getElementsByTagName('*')[0];
+                    const secondLi = ul.getElementsByTagName('li')[1];
+                    if (Object.getPrototypeOf(firstLi) !== fw.HTMLLIElement.prototype) {
+                        throw new Error('firstLi wrong proto');
+                    }
+                    if (Object.getPrototypeOf(secondLi) !== fw.HTMLLIElement.prototype) {
+                        throw new Error('secondLi wrong proto');
+                    }
+                    if (!(secondLi instanceof fw.HTMLLIElement) || (secondLi instanceof window.HTMLLIElement)) {
+                        throw new Error('cross-realm instanceof mismatch');
+                    }
+                    fw.HTMLLIElement.prototype._probe = 42;
+                    if (secondLi._probe !== 42) throw new Error('proto mutation not visible');
+                    const createdLi = fd.createElement('li');
+                    if (Object.getPrototypeOf(createdLi) !== fw.HTMLLIElement.prototype) {
+                        throw new Error('iframe createElement wrong proto');
+                    }
+
+                    // 2. TodoMVC-JavaScript-ES5: DOMParser + replaceChildren(...body.childNodes)
+                    const dp = new fw.DOMParser();
+                    const htmlDoc = dp.parseFromString(tpl(4), 'text/html');
+                    if (Object.getPrototypeOf(htmlDoc) !== HTMLDocument.prototype) {
+                        throw new Error('DOMParser HTML proto mismatch');
+                    }
+                    if (htmlDoc.nodeType !== 9 || htmlDoc.nodeName !== '#document' || htmlDoc.contentType !== 'text/html') {
+                        throw new Error('DOMParser HTML metadata mismatch');
+                    }
+                    if (htmlDoc.location !== null) throw new Error('DOMParser location not null');
+                    const locDesc = Object.getOwnPropertyDescriptor(htmlDoc, 'location');
+                    if (!locDesc || locDesc.configurable !== false || locDesc.enumerable !== true) {
+                        throw new Error('DOMParser location descriptor mismatch');
+                    }
+                    const xmlDoc = dp.parseFromString('<root><item>x</item></root>', 'application/xml');
+                    if (Object.getPrototypeOf(xmlDoc) !== Document.prototype || xmlDoc.contentType !== 'application/xml') {
+                        throw new Error('DOMParser XML proto/mime mismatch');
+                    }
+                    ul.replaceChildren(...htmlDoc.body.childNodes);
+                    if (ul.children.length !== 4) throw new Error('replaceChildren count=' + ul.children.length);
+                    if (ul.firstElementChild.ownerDocument !== fd) throw new Error('replaceChildren ownerDoc');
+                    const htmlDoc2 = dp.parseFromString(tpl(3), 'text/html');
+                    ul.replaceChildren(...htmlDoc2.body.childNodes);
+                    if (ul.children.length !== 3) throw new Error('replaceChildren2 count=' + ul.children.length);
+
+                    // 3. Perf-Dashboard / WebComponents: textContent clearing elements,
+                    //    appendChild(frag) inside iframe, removeChild, insertAdjacentHTML.
+                    const box = fd.createElement('div');
+                    box.innerHTML = '<span>old1</span><b>old2</b>';
+                    fd.body.appendChild(box);
+                    box.textContent = 'fresh';
+                    if (box.childNodes.length !== 1 || box.textContent !== 'fresh') {
+                        throw new Error('textContent replace failed: ' + box.textContent);
+                    }
+                    box.textContent = '';
+                    if (box.childNodes.length !== 0) throw new Error('textContent clear failed');
+
+                    const frag = fd.createDocumentFragment();
+                    for (let i = 0; i < 3; i++) {
+                        const d = fd.createElement('div');
+                        const cb = fd.createElement('input');
+                        cb.type = 'checkbox';
+                        d.appendChild(cb);
+                        frag.appendChild(d);
+                    }
+                    box.appendChild(frag);
+                    if (box.children.length !== 3 || frag.childNodes.length !== 0) {
+                        throw new Error('iframe appendChild(frag) failed');
+                    }
+                    const doomed = box.firstElementChild;
+                    box.removeChild(doomed);
+                    if (box.children.length !== 2 || doomed.parentNode !== null) {
+                        throw new Error('removeChild failed');
+                    }
+                    box.insertAdjacentHTML('beforeend', '<em>adj</em>');
+                    if (box.lastElementChild.tagName !== 'EM') throw new Error('insertAdjacentHTML failed');
+
+                    // Dispose iframe cleanly.
+                    fr.remove();
+                    return 'OK';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(res, "OK");
+    }
+
+    #[test]
+    fn bulk_replace_children_hits_under_focus_ce_and_cross_doc_adoption() {
+        let mut vm = boot_full_dom_vm();
+        let before_hits = super::BULK_RC_HITS.load(std::sync::atomic::Ordering::Relaxed);
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    // Register a custom element so `ce_ever_fast` is permanently true
+                    // (simulating TodoMVC-ES5 running after TodoMVC-WebComponents / Lit).
+                    let ceConn = 0, ceDisconn = 0;
+                    class ProbeEl extends HTMLElement {
+                        connectedCallback() { ceConn++; }
+                        disconnectedCallback() { ceDisconn++; }
+                    }
+                    customElements.define('x-probe-rc', ProbeEl);
+
+                    const fr = document.createElement('iframe');
+                    document.body.appendChild(fr);
+                    const fw = fr.contentWindow;
+                    const fd = fr.contentDocument;
+
+                    const input = fd.createElement('input');
+                    input.className = 'new-todo';
+                    const ul = fd.createElement('ul');
+                    ul.className = 'todo-list';
+                    fd.body.appendChild(input);
+                    fd.body.appendChild(ul);
+
+                    const makeHtml = (n) => {
+                        let s = '';
+                        for (let i = 0; i < n; i++) {
+                            s += `<li data-id="${i}"><div class="view"><input class="toggle" type="checkbox"><label>Item ${i}</label><button class="destroy"></button></div></li>`;
+                        }
+                        return s;
+                    };
+                    const dp = new fw.DOMParser();
+
+                    // Phase 1 (Adding100Items): external input focused during replaceChildren.
+                    input.focus();
+                    if (fd.activeElement !== input) throw new Error('expected input focused');
+                    const d1 = dp.parseFromString(makeHtml(5), 'text/html');
+                    // Pre-wrap one descendant to verify its ownerDocument is also adopted.
+                    const preWrappedLabel = d1.body.firstElementChild.querySelector('label');
+                    ul.replaceChildren(...d1.body.childNodes);
+                    if (fd.activeElement !== input) throw new Error('external focus lost');
+                    if (ul.children.length !== 5) throw new Error('phase1 len=' + ul.children.length);
+                    if (ul.firstElementChild.ownerDocument !== fd) throw new Error('phase1 li ownerDoc');
+                    if (preWrappedLabel.ownerDocument !== fd) throw new Error('phase1 preWrapped ownerDoc');
+                    // Detach pre-wrapped label and verify adopted ownerDocument persists.
+                    preWrappedLabel.remove();
+                    if (preWrappedLabel.ownerDocument !== fd) throw new Error('detached preWrapped ownerDoc');
+
+                    // Phase 2 (CompletingAllItems): element INSIDE ul focused during replaceChildren.
+                    const toggle = ul.querySelector('.toggle');
+                    toggle.focus();
+                    if (fd.activeElement !== toggle) throw new Error('expected toggle focused');
+                    const d2 = dp.parseFromString(makeHtml(4), 'text/html');
+                    ul.replaceChildren(...d2.body.childNodes);
+                    if (fd.activeElement !== fd.body) throw new Error('inside focus not cleared');
+                    if (ul.children.length !== 4) throw new Error('phase2 len=' + ul.children.length);
+
+                    // Phase 3 (DeletingAllItems): clearing ul with empty replaceChildren().
+                    const destroy = ul.querySelector('.destroy');
+                    destroy.focus();
+                    ul.replaceChildren();
+                    if (fd.activeElement !== fd.body) throw new Error('empty clear focus not cleared');
+                    if (ul.children.length !== 0) throw new Error('phase3 len=' + ul.children.length);
+
+                    // Phase 4: direct static NodeList & live HTMLCollection in iframe.
+                    const d3 = dp.parseFromString(makeHtml(3), 'text/html');
+                    ul.replaceChildren(...d3.body.childNodes);
+                    const qsa = ul.querySelectorAll('.toggle');
+                    if (!(qsa instanceof fw.NodeList) || qsa.length !== 3 || qsa.item(1) !== qsa[1]) {
+                        throw new Error('iframe static NodeList mismatch');
+                    }
+                    const spread = [...qsa];
+                    if (spread.length !== 3 || spread[2] !== qsa[2]) throw new Error('qsa spread mismatch');
+                    const emptyQsa = ul.querySelectorAll('.does-not-exist');
+                    if (!(emptyQsa instanceof fw.NodeList) || emptyQsa.length !== 0 || emptyQsa.item(0) !== null) {
+                        throw new Error('empty static NodeList mismatch');
+                    }
+                    const byCls = ul.getElementsByClassName('toggle');
+                    if (byCls.length !== 3 || byCls[0] !== qsa[0]) throw new Error('live className mismatch');
+
+                    // Phase 5: custom elements still trigger lifecycle callbacks via slow path.
+                    const host = document.createElement('div');
+                    document.body.appendChild(host);
+                    const ce = document.createElement('x-probe-rc');
+                    host.replaceChildren(ce);
+                    if (ceConn !== 1) throw new Error('ce connectedCallback missed: ' + ceConn);
+                    host.replaceChildren();
+                    if (ceDisconn !== 1) throw new Error('ce disconnectedCallback missed: ' + ceDisconn);
+                    host.remove();
+                    fr.remove();
+                    return 'OK';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(res, "OK");
+        let after_hits = super::BULK_RC_HITS.load(std::sync::atomic::Ordering::Relaxed);
+        // Phases 1, 2, 3, 4 must ALL hit `try_replace_children_bulk` (>= 4 hits).
+        assert!(
+            after_hits - before_hits >= 4,
+            "expected >= 4 bulk replaceChildren hits, got {}",
+            after_hits - before_hits
+        );
+    }
+
+    #[test]
+    fn fast_set_attribute_iframe_svg_long_paths_mo_and_realms() {
+        let mut vm = boot_full_dom_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    // Verify Element.prototype.setAttribute is NOT monkey-patched by CSP wrapper.
+                    if (Element.prototype.setAttribute.__ditingCspWrapped) {
+                        throw new Error('setAttribute must not carry V8 CSP wrapper');
+                    }
+                    // Arity & invalid name checks.
+                    const probe = document.createElement('div');
+                    let threwArity = false;
+                    try { probe.setAttribute('x'); } catch (e) { threwArity = e instanceof TypeError; }
+                    if (!threwArity) throw new Error('expected TypeError for <2 args');
+                    let threwInvalid = false;
+                    try { probe.setAttribute('bad name', '1'); } catch (e) {
+                        threwInvalid = e.name === 'InvalidCharacterError'
+                            || String(e.message).startsWith('InvalidCharacterError:');
+                    }
+                    if (!threwInvalid) throw new Error('expected InvalidCharacterError');
+                    // Non-string value coercion + HTML uppercase ASCII folding vs SVG case preservation.
+                    probe.setAttribute('DATA-NUM', 42);
+                    if (probe.getAttribute('data-num') !== '42') throw new Error('HTML uppercase attr fold failed');
+                    const svgCase = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                    svgCase.setAttribute('viewBox', '0 0 100 50');
+                    if (svgCase.getAttribute('viewBox') !== '0 0 100 50') throw new Error('SVG viewBox case failed');
+
+                    // Same-value setAttribute MUST still emit MutationObserver attributes records.
+                    const moDiv = document.createElement('div');
+                    moDiv.setAttribute('data-k', 'same');
+                    const moRecords = [];
+                    const mo = new MutationObserver((recs) => { moRecords.push(...recs); });
+                    mo.observe(moDiv, { attributes: true, attributeOldValue: true });
+                    moDiv.setAttribute('data-k', 'same');
+                    const taken = mo.takeRecords();
+                    if (taken.length !== 1 || taken[0].attributeName !== 'data-k' || taken[0].oldValue !== 'same') {
+                        throw new Error('MO failed on identical setAttribute: ' + taken.length);
+                    }
+                    mo.disconnect();
+
+                    // Hot-loop TurboFan FAST_EL_SET_ATTR inside an iframe on SVG elements
+                    // (both new attrs and repeated updates, including >2500-byte <path d>).
+                    const fr = document.createElement('iframe');
+                    document.body.appendChild(fr);
+                    const fw = fr.contentWindow;
+                    const fd = fr.contentDocument;
+                    const SVG_NS = 'http://www.w3.org/2000/svg';
+                    const svg = fd.createElementNS(SVG_NS, 'svg');
+                    const path = fd.createElementNS(SVG_NS, 'path');
+                    const rect = fd.createElementNS(SVG_NS, 'rect');
+                    svg.appendChild(path);
+                    svg.appendChild(rect);
+                    fd.body.appendChild(svg);
+
+                    const longTail = ' L 10 20'.repeat(350); // > 2800 bytes
+                    for (let i = 0; i < 600; i++) {
+                        path.setAttribute('d', 'M 0 ' + i + longTail);
+                        rect.setAttribute('x', String(i));
+                        rect.setAttribute('y', String(i + 1));
+                        rect.setAttribute('width', String(10 + (i % 5)));
+                        rect.setAttribute('transform', 'translate(' + i + ', 0)');
+                    }
+                    if (!path.getAttribute('d').startsWith('M 0 599 L 10 20') || path.getAttribute('d').length < 2800) {
+                        throw new Error('long SVG d mismatch');
+                    }
+                    if (rect.getAttribute('x') !== '599' || rect.getAttribute('transform') !== 'translate(599, 0)') {
+                        throw new Error('rect attr mismatch');
+                    }
+                    // Creation realm of newly added attr on iframe element must belong to iframe realm.
+                    const attrNode = rect.getAttributeNode('transform');
+                    if (!(attrNode instanceof fw.Attr)) {
+                        throw new Error('iframe attr creation realm mismatch');
+                    }
+                    // setAttributeNS + removeAttribute fast paths.
+                    rect.setAttributeNS(null, 'fill', 'steelblue');
+                    if (rect.getAttribute('fill') !== 'steelblue') throw new Error('setAttributeNS fill mismatch');
+                    rect.removeAttribute('fill');
+                    if (rect.hasAttribute('fill')) throw new Error('removeAttribute fill failed');
+
+                    // aria-* and style/onclick special paths still work cleanly.
+                    probe.setAttribute('aria-label', 'hello');
+                    if (probe.getAttribute('aria-label') !== 'hello') throw new Error('aria-label failed');
+                    probe.setAttribute('style', 'color: red');
+                    if (probe.getAttribute('style') !== 'color: red') throw new Error('style attr failed');
+
+                    fr.remove();
+                    return 'OK';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(res, "OK");
     }
 }

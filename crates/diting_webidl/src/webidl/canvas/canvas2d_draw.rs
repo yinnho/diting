@@ -6,28 +6,29 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use std::cell::Cell;
 use v8::{Local, PropertyAttribute};
 
-use super::canvas_api::PRIV_C2D_ATTR;
-use super::canvas_font::PRIV_C2D_FONT;
+use super::canvas2d_clip::C2dClip;
+use super::canvas2d_fast_api::{
+    c2d_clear_rect_impl, c2d_clip_impl, c2d_fill_impl, c2d_fill_rect_impl, c2d_restore_impl,
+    c2d_save_impl, c2d_stroke_impl, read_color_prop_cached, read_f64_istr,
+};
 use super::canvas2d_gpu::{
-    ensure_cpu_synced, materialize_deferred_p2d, try_defer_path_op, try_gpu_clear_rect,
-    try_gpu_fill_fast_path, try_gpu_fill_rect, try_gpu_stroke_rect,
+    clear_gpu_fast_shape, ensure_cpu_synced, materialize_deferred_p2d,
+    materialize_deferred_p2d_native, try_defer_path_op, try_gpu_stroke_rect,
 };
 use super::canvas2d_raster::{
-    BlendStyle, MAX_C2D_BYTES, SubPath, c2d_clear_rect_unclipped, c2d_draw_image_blit,
-    c2d_fill_rect_unclipped, c2d_id_of, c2d_invalidate_font, c2d_put_image_data, each_span,
-    extract_subs, inv_pt, mark_c2d_dirty, mul_mat, parse_color_cached_fill,
-    parse_color_cached_stroke, read_mat_native, stamp_seg, tp_pt, with_c2d_native,
-    with_c2d_native_mut, write_mat_native,
+    BlendStyle, MAX_C2D_BYTES, c2d_ab_of, c2d_draw_image_blit, c2d_id_of, c2d_put_image_data,
+    extract_subs, inv_pt, mark_c2d_dirty_native, mul_mat, read_mat_native, stamp_seg, tp_pt,
+    with_c2d_native, with_c2d_native_mut, write_mat_native,
 };
 pub(crate) use super::canvas2d_raster::{c2d_state, init_c2d_state, js_round};
 use super::path2d::{hit_test_path, hit_test_stroke, is_path2d_like, parse_c2d_path_cmd};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_util::{
-    as_obj, priv_get, priv_get_obj, priv_set, prop_arr, prop_bool, prop_f64, prop_fn, prop_i32,
-    prop_obj, prop_str_lossy, set_prop_bool, set_prop_f64, webidl_cb,
+    as_obj, priv_get, priv_set, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy,
+    set_prop_bool, set_prop_f64, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::make_native_fn;
+use crate::webidl::finalize::finalize_window::{make_native_fn, make_native_fn_fast};
 use crate::webidl::media::audio_nodes::def_acc_on;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -187,35 +188,7 @@ fn decode_html_image_rgba(
 }
 
 #[inline]
-fn collect_transformed_polys(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
-    c2d_id: u64,
-    path_opt: Option<Local<'_, v8::Object>>,
-    m: [f64; 6],
-) -> Vec<Vec<[f64; 2]>> {
-    if let Some(owner) = path_opt {
-        extract_subs(scope, owner)
-            .into_iter()
-            .filter(|s| s.pts.len() >= 2)
-            .map(|s| s.pts.into_iter().map(|p| tp_pt(m, p[0], p[1])).collect())
-            .collect()
-    } else {
-        materialize_deferred_p2d(scope, global, st);
-        with_c2d_native(c2d_id, |ns| {
-            ns.path
-                .subs
-                .iter()
-                .filter(|s| s.pts.len() >= 2)
-                .map(|s| s.pts.iter().map(|p| tp_pt(m, p[0], p[1])).collect())
-                .collect()
-        })
-        .unwrap_or_default()
-    }
-}
-
-fn clone_line_dash_arr<'s>(
+pub(super) fn clone_line_dash_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ld: Local<'_, v8::Array>,
 ) -> Local<'s, v8::Array> {
@@ -278,7 +251,16 @@ webidl_cb!(fn cb_c2d_path_fwd(scope, args) -> Option<()> {
     }
     let c2d_id = c2d_id_of(scope, this)?;
     let cmd = parse_c2d_path_cmd(scope, iface, op, &args)?;
-    let _ = with_c2d_native_mut(c2d_id, |ns| ns.path.exec_cmd(cmd));
+    let _ = with_c2d_native_mut(c2d_id, |ns| {
+        if ns.p2d_deferred {
+            materialize_deferred_p2d_native(ns);
+        } else if ns.gpu_active
+            && let Some(gid) = ns.gpu_id
+        {
+            clear_gpu_fast_shape(gid);
+        }
+        ns.exec_path_cmd(cmd);
+    });
 });
 
 webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
@@ -407,79 +389,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if ![x, y, rw, rh].iter().all(|v| v.is_finite()) {
                 return None;
             }
-            let fs = prop_str_lossy(scope, this, "fillStyle").unwrap_or_default();
-            let rgba = parse_color_cached_fill(c2d_id, &fs);
-            let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
-            if rgba[3] == 0 || ga <= 0.0 {
-                return None;
-            }
-            if try_gpu_fill_rect(scope, this, st, x, y, rw, rh, m, rgba, ga) {
-                return None;
-            }
-            ensure_cpu_synced(scope, st);
-            let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
-            let clip_ab = get_prop(scope, st, "clip")
-                .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-                .and_then(|vw| vw.buffer(scope));
-            let store = ab.get_backing_store();
-            let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
-            let mut touched = false;
-            if m[1] == 0.0 && m[2] == 0.0 {
-                let x0 = m[0] * x + m[4];
-                let x1 = m[0] * (x + rw) + m[4];
-                let y0 = m[3] * y + m[5];
-                let y1 = m[3] * (y + rh) + m[5];
-                let rx = js_round(x0.min(x1)) as i32;
-                let ry = js_round(y0.min(y1)) as i32;
-                let rwi = js_round((x1 - x0).abs()) as i32;
-                let rhi = js_round((y1 - y0).abs()) as i32;
-                let px0 = rx.max(0);
-                let px1 = w.min(rx.saturating_add(rwi));
-                let py0 = ry.max(0);
-                let py1 = h.min(ry.saturating_add(rhi));
-                if px0 < px1 && py0 < py1 {
-                    if cstore.is_none() {
-                        touched =
-                            c2d_fill_rect_unclipped(&store, w, h, px0, py0, px1, py1, ga, rgba);
-                    } else {
-                        let cm = cstore.as_deref().map(|v| &**v);
-                        let style = BlendStyle::new(rgba, ga);
-                        for py in py0..py1 {
-                            for px in px0..px1 {
-                                style.set_pixel(&store, cm, w, h, px, py);
-                            }
-                        }
-                        touched = true;
-                    }
-                }
-            } else {
-                let poly = vec![
-                    tp_pt(m, x, y),
-                    tp_pt(m, x + rw, y),
-                    tp_pt(m, x + rw, y + rh),
-                    tp_pt(m, x, y + rh),
-                ];
-                let style = BlendStyle::new(rgba, ga);
-                if let Some(cm) = cstore.as_deref().map(|v| &**v) {
-                    each_span(&[poly], false, w, h, |py, px0, px1| {
-                        if px0 < px1 {
-                            touched = true;
-                            for px in px0..px1 {
-                                style.set_pixel(&store, Some(cm), w, h, px, py);
-                            }
-                        }
-                    });
-                } else {
-                    each_span(&[poly], false, w, h, |py, px0, px1| {
-                        if style.fill_span_unclipped(&store, w, h, py, px0, px1) {
-                            touched = true;
-                        }
-                    });
-                }
-            }
-            if touched {
-                mark_c2d_dirty(scope, st);
-            }
+            c2d_fill_rect_impl(scope, this, st, c2d_id, x, y, rw, rh);
         }
         1 => {
             // clearRect(x, y, rw, rh)
@@ -494,90 +404,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if ![x, y, rw, rh].iter().all(|v| v.is_finite()) {
                 return None;
             }
-            if try_gpu_clear_rect(scope, st, x, y, rw, rh, m) {
-                return None;
-            }
-            ensure_cpu_synced(scope, st);
-            let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
-            let clip_ab = get_prop(scope, st, "clip")
-                .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-                .and_then(|vw| vw.buffer(scope));
-            let store = ab.get_backing_store();
-            let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
-            let mut touched = false;
-            if m[1] == 0.0 && m[2] == 0.0 {
-                let x0 = m[0] * x + m[4];
-                let x1 = m[0] * (x + rw) + m[4];
-                let y0 = m[3] * y + m[5];
-                let y1 = m[3] * (y + rh) + m[5];
-                let rx = js_round(x0.min(x1)) as i32;
-                let ry = js_round(y0.min(y1)) as i32;
-                let rwi = js_round((x1 - x0).abs()) as i32;
-                let rhi = js_round((y1 - y0).abs()) as i32;
-                let px0 = rx.max(0);
-                let px1 = w.min(rx.saturating_add(rwi));
-                let py0 = ry.max(0);
-                let py1 = h.min(ry.saturating_add(rhi));
-                if px0 < px1 && py0 < py1 {
-                    if cstore.is_none() {
-                        touched = c2d_clear_rect_unclipped(&store, w, h, px0, py0, px1, py1);
-                    } else {
-                        let cm = cstore.as_deref().map(|v| &**v);
-                        for py in py0..py1 {
-                            for px in px0..px1 {
-                                let pix = (py as usize) * (w as usize) + (px as usize);
-                                if let Some(cm) = cm
-                                    && (pix >= cm.len() || cm[pix].get() == 0)
-                                {
-                                    continue;
-                                }
-                                let idx = pix * 4;
-                                if idx + 3 < store.len() {
-                                    store[idx].set(0);
-                                    store[idx + 1].set(0);
-                                    store[idx + 2].set(0);
-                                    store[idx + 3].set(0);
-                                    touched = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                let poly = vec![
-                    tp_pt(m, x, y),
-                    tp_pt(m, x + rw, y),
-                    tp_pt(m, x + rw, y + rh),
-                    tp_pt(m, x, y + rh),
-                ];
-                if let Some(cm) = cstore.as_deref().map(|v| &**v) {
-                    each_span(&[poly], false, w, h, |py, px0, px1| {
-                        for px in px0..px1 {
-                            let pix = (py as usize) * (w as usize) + (px as usize);
-                            if pix >= cm.len() || cm[pix].get() == 0 {
-                                continue;
-                            }
-                            let idx = pix * 4;
-                            if idx + 3 < store.len() {
-                                store[idx].set(0);
-                                store[idx + 1].set(0);
-                                store[idx + 2].set(0);
-                                store[idx + 3].set(0);
-                                touched = true;
-                            }
-                        }
-                    });
-                } else {
-                    each_span(&[poly], false, w, h, |py, px0, px1| {
-                        if c2d_clear_rect_unclipped(&store, w, h, px0, py, px1, py + 1) {
-                            touched = true;
-                        }
-                    });
-                }
-            }
-            if touched {
-                mark_c2d_dirty(scope, st);
-            }
+            c2d_clear_rect_impl(scope, this, st, c2d_id, x, y, rw, rh);
         }
         2 => {
             // strokeRect(x, y, rw, rh)
@@ -592,10 +419,12 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if ![x, y, rw, rh].iter().all(|v| v.is_finite()) {
                 return None;
             }
-            let ss = prop_str_lossy(scope, this, "strokeStyle").unwrap_or_default();
-            let rgba = parse_color_cached_stroke(c2d_id, &ss);
-            let lw = prop_f64(scope, this, "lineWidth").unwrap_or(1.0);
-            let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
+            if with_c2d_native(c2d_id, |ns| ns.clip.is_empty()).unwrap_or(false) {
+                return None;
+            }
+            let rgba = read_color_prop_cached(scope, this, b"strokeStyle", c2d_id, false);
+            let lw = read_f64_istr(scope, this, b"lineWidth", 1.0);
+            let ga = read_f64_istr(scope, this, b"globalAlpha", 1.0);
             let style = BlendStyle::new(rgba, ga);
             if style.is_transparent() {
                 return None;
@@ -605,23 +434,29 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             }
             ensure_cpu_synced(scope, st);
             let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
-            let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
-            let clip_ab = get_prop(scope, st, "clip")
-                .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-                .and_then(|vw| vw.buffer(scope));
+            let ab = c2d_ab_of(scope, this, st)?;
             let store = ab.get_backing_store();
-            let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
-            let cm = cstore.as_deref().map(|v| &**v);
             let pts = [
                 tp_pt(m, x, y),
                 tp_pt(m, x + rw, y),
                 tp_pt(m, x + rw, y + rh),
                 tp_pt(m, x, y + rh),
             ];
-            for i in 0..4 {
-                stamp_seg(&store, cm, w, h, pts[i], pts[(i + 1) % 4], rad, &style);
+            let drew = with_c2d_native(c2d_id, |ns| {
+                for i in 0..4 {
+                    stamp_seg(&store, &ns.clip, w, h, pts[i], pts[(i + 1) % 4], rad, &style);
+                }
+                true
+            })
+            .unwrap_or_else(|| {
+                for i in 0..4 {
+                    stamp_seg(&store, &C2dClip::None, w, h, pts[i], pts[(i + 1) % 4], rad, &style);
+                }
+                true
+            });
+            if drew {
+                mark_c2d_dirty_native(c2d_id);
             }
-            mark_c2d_dirty(scope, st);
         }
         3 => {
             // getImageData(x, y, rw, rh)
@@ -752,7 +587,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 DrawImageSrc::Owned(v) => Cell::from_mut(v.as_mut_slice()).as_slice_of_cells(),
             };
             if c2d_put_image_data(&dst, w, h, src_cells, iw, ih, dx, dy) {
-                mark_c2d_dirty(scope, st);
+                mark_c2d_dirty_native(c2d_id);
             }
         }
         6 => {
@@ -865,37 +700,56 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let cap_dy = m[3] * dy + m[5];
             let cap_dw = (m[0] * dw).abs();
             let cap_dh = (m[3] * dh).abs();
-            let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
-            let clip_ab = get_prop(scope, st, "clip")
-                .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-                .and_then(|vw| vw.buffer(scope));
+            let ga = read_f64_istr(scope, this, b"globalAlpha", 1.0);
             let dst = dst_ab.get_backing_store();
-            let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
             let src_cells: &[Cell<u8>] = match &mut src_pixels {
                 DrawImageSrc::BackingStore { store, offset, len } => {
                     &store[*offset..*offset + *len]
                 }
                 DrawImageSrc::Owned(v) => Cell::from_mut(v.as_mut_slice()).as_slice_of_cells(),
             };
-            if c2d_draw_image_blit(
-                &dst,
-                cstore.as_deref().map(|v| &**v),
-                w,
-                h,
-                src_cells,
-                src_w,
-                src_h,
-                sx,
-                sy,
-                sw,
-                sh,
-                cap_dx,
-                cap_dy,
-                cap_dw,
-                cap_dh,
-                ga,
-            ) {
-                mark_c2d_dirty(scope, st);
+            let touched = with_c2d_native(c2d_id, |ns| {
+                c2d_draw_image_blit(
+                    &dst,
+                    &ns.clip,
+                    w,
+                    h,
+                    src_cells,
+                    src_w,
+                    src_h,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    cap_dx,
+                    cap_dy,
+                    cap_dw,
+                    cap_dh,
+                    ga,
+                )
+            })
+            .unwrap_or_else(|| {
+                c2d_draw_image_blit(
+                    &dst,
+                    &C2dClip::None,
+                    w,
+                    h,
+                    src_cells,
+                    src_w,
+                    src_h,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    cap_dx,
+                    cap_dy,
+                    cap_dw,
+                    cap_dh,
+                    ga,
+                )
+            });
+            if touched {
+                mark_c2d_dirty_native(c2d_id);
             }
         }
         7 => {
@@ -1028,98 +882,12 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 (po, args.get(1))
             };
             let evenodd = rule_val.is_string() && rule_val.to_rust_string_lossy(scope) == "evenodd";
-            let fs = prop_str_lossy(scope, this, "fillStyle").unwrap_or_default();
-            let rgba = parse_color_cached_fill(c2d_id, &fs);
-            let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
-            let style = BlendStyle::new(rgba, ga);
-            if style.is_transparent() {
-                return None;
-            }
-            if path_opt.is_none() && try_gpu_fill_fast_path(scope, this, st, m, rgba, ga) {
-                return None;
-            }
-            ensure_cpu_synced(scope, st);
-            let polys = collect_transformed_polys(scope, global, st, c2d_id, path_opt, m);
-            if polys.is_empty() {
-                return None;
-            }
-            let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
-            let clip_ab = get_prop(scope, st, "clip")
-                .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-                .and_then(|vw| vw.buffer(scope));
-            let store = ab.get_backing_store();
-            let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
-            let mut touched = false;
-            if let Some(cm) = cstore.as_deref().map(|v| &**v) {
-                each_span(&polys, evenodd, w, h, |py, px0, px1| {
-                    if px0 < px1 {
-                        touched = true;
-                        for px in px0..px1 {
-                            style.set_pixel(&store, Some(cm), w, h, px, py);
-                        }
-                    }
-                });
-            } else {
-                each_span(&polys, evenodd, w, h, |py, px0, px1| {
-                    if style.fill_span_unclipped(&store, w, h, py, px0, px1) {
-                        touched = true;
-                    }
-                });
-            }
-            if touched {
-                mark_c2d_dirty(scope, st);
-            }
+            c2d_fill_impl(scope, this, st, c2d_id, w, h, m, path_opt, evenodd);
         }
         15 => {
             // stroke(path?)
             let path_opt = as_obj(args.get(0)).filter(|o| is_path2d_like(scope, *o));
-            let ss = prop_str_lossy(scope, this, "strokeStyle").unwrap_or_default();
-            let rgba = parse_color_cached_stroke(c2d_id, &ss);
-            let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
-            let style = BlendStyle::new(rgba, ga);
-            if style.is_transparent() {
-                return None;
-            }
-            let lw = prop_f64(scope, this, "lineWidth").unwrap_or(1.0);
-            let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
-            ensure_cpu_synced(scope, st);
-            let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
-            let clip_ab = get_prop(scope, st, "clip")
-                .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-                .and_then(|vw| vw.buffer(scope));
-            let store = ab.get_backing_store();
-            let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
-            let cm = cstore.as_deref().map(|v| &**v);
-            let stroke_subs = |subs: &[SubPath]| -> bool {
-                let mut touched = false;
-                for s in subs {
-                    if s.pts.len() < 2 {
-                        continue;
-                    }
-                    touched = true;
-                    let mut prev = tp_pt(m, s.pts[0][0], s.pts[0][1]);
-                    let first = prev;
-                    for p in &s.pts[1..] {
-                        let cur = tp_pt(m, p[0], p[1]);
-                        stamp_seg(&store, cm, w, h, prev, cur, rad, &style);
-                        prev = cur;
-                    }
-                    if s.closed {
-                        stamp_seg(&store, cm, w, h, prev, first, rad, &style);
-                    }
-                }
-                touched
-            };
-            let touched = if let Some(owner) = path_opt {
-                let subs = extract_subs(scope, owner);
-                stroke_subs(&subs)
-            } else {
-                materialize_deferred_p2d(scope, global, st);
-                with_c2d_native(c2d_id, |ns| stroke_subs(&ns.path.subs)).unwrap_or(false)
-            };
-            if touched {
-                mark_c2d_dirty(scope, st);
-            }
+            c2d_stroke_impl(scope, this, st, c2d_id, w, h, m, path_opt);
         }
         16 => {
             // clip(path?, rule?)
@@ -1131,33 +899,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 (po, args.get(1))
             };
             let evenodd = rule_val.is_string() && rule_val.to_rust_string_lossy(scope) == "evenodd";
-            let polys = collect_transformed_polys(scope, global, st, c2d_id, path_opt, m);
-            let mask_len = (w as usize).saturating_mul(h as usize);
-            let nm_ab = v8::ArrayBuffer::new(scope, mask_len);
-            {
-                let nm = nm_ab.get_backing_store();
-                each_span(&polys, evenodd, w, h, |py, px0, px1| {
-                    let row = (py as usize) * (w as usize);
-                    for px in px0..px1 {
-                        let idx = row + (px as usize);
-                        if idx < nm.len() {
-                            nm[idx].set(1);
-                        }
-                    }
-                });
-                if let Some(cur_ab) = get_prop(scope, st, "clip")
-                    .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-                    .and_then(|vw| vw.buffer(scope))
-                {
-                    let cur = cur_ab.get_backing_store();
-                    for i in 0..nm.len().min(cur.len()) {
-                        nm[i].set(cur[i].get() & nm[i].get());
-                    }
-                }
-            }
-            if let Some(u8a) = v8::Uint8Array::new(scope, nm_ab, 0, mask_len) {
-                set_prop(scope, st, "clip", u8a.into());
-            }
+            c2d_clip_impl(scope, c2d_id, path_opt, evenodd);
         }
         17 => {
             // isPointInPath(a, b, c)
@@ -1186,8 +928,11 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 hit_test_path(&extract_subs(scope, owner), ux, uy, evenodd)
             } else {
                 materialize_deferred_p2d(scope, global, st);
-                with_c2d_native(c2d_id, |ns| hit_test_path(&ns.path.subs, ux, uy, evenodd))
-                    .unwrap_or(false)
+                with_c2d_native_mut(c2d_id, |ns| {
+                    ns.materialize_fast_circle();
+                    hit_test_path(&ns.path.subs, ux, uy, evenodd)
+                })
+                .unwrap_or(false)
             };
             rv.set_bool(hit);
         }
@@ -1215,139 +960,19 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 hit_test_stroke(&extract_subs(scope, owner), ux, uy, tol)
             } else {
                 materialize_deferred_p2d(scope, global, st);
-                with_c2d_native(c2d_id, |ns| hit_test_stroke(&ns.path.subs, ux, uy, tol))
-                    .unwrap_or(false)
+                with_c2d_native_mut(c2d_id, |ns| {
+                    ns.materialize_fast_circle();
+                    hit_test_stroke(&ns.path.subs, ux, uy, tol)
+                })
+                .unwrap_or(false)
             };
             rv.set_bool(hit);
         }
         19 => {
-            // save(): push transform in pure Rust; pack JS props in flat 10-slot Array
-            let stack = prop_arr(scope, st, "stack")?;
-            let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat_stack.push(ns.mat));
-            const SAVE_PROPS: [&str; 7] = [
-                "fillStyle",
-                "strokeStyle",
-                "globalAlpha",
-                "globalCompositeOperation",
-                "lineWidth",
-                "textAlign",
-                "textBaseline",
-            ];
-            let snap = v8::Array::new(scope, 10);
-            for (i, prop) in SAVE_PROPS.iter().enumerate() {
-                if let Some(v) = get_prop(scope, this, prop) {
-                    snap.set_index(scope, i as u32, v);
-                }
-            }
-            let fs = priv_get(scope, this, PRIV_C2D_FONT).unwrap_or_else(|| v8::null(scope).into());
-            snap.set_index(scope, 7, fs);
-            if let Some(attr_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
-                let n_attrs = super::canvas_api::STATE_ATTRS.len();
-                let attr_arr = v8::Array::new(scope, (n_attrs + 1) as i32);
-                for (i, &attr) in super::canvas_api::STATE_ATTRS.iter().enumerate() {
-                    if let Some(v) = get_prop(scope, attr_st, attr) {
-                        attr_arr.set_index(scope, i as u32, v);
-                    }
-                }
-                if let Some(ld) = prop_arr(scope, attr_st, "lineDash") {
-                    let copy_ld = clone_line_dash_arr(scope, ld);
-                    attr_arr.set_index(scope, n_attrs as u32, copy_ld.into());
-                }
-                snap.set_index(scope, 8, attr_arr.into());
-            } else {
-                let null_v: Local<v8::Value> = v8::null(scope).into();
-                snap.set_index(scope, 8, null_v);
-            }
-            let clip_v = get_prop(scope, st, "clip").unwrap_or_else(|| v8::null(scope).into());
-            snap.set_index(scope, 9, clip_v);
-            let l = stack.length();
-            stack.set_index(scope, l, snap.into());
+            c2d_save_impl(scope, this, st, c2d_id);
         }
         20 => {
-            // restore(): pop native transform & only write changed JS properties
-            let stack = prop_arr(scope, st, "stack")?;
-            let len = stack.length();
-            if len == 0 {
-                return None;
-            }
-            let snap = stack
-                .get_index(scope, len - 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-            let new_len = v8::Integer::new_from_unsigned(scope, len - 1);
-            set_prop(scope, stack.into(), "length", new_len.into());
-            let _ = with_c2d_native_mut(c2d_id, |ns| {
-                if let Some(saved_m) = ns.mat_stack.pop() {
-                    ns.mat = saved_m;
-                }
-            });
-            const SAVE_PROPS: [&str; 7] = [
-                "fillStyle",
-                "strokeStyle",
-                "globalAlpha",
-                "globalCompositeOperation",
-                "lineWidth",
-                "textAlign",
-                "textBaseline",
-            ];
-            for (i, prop) in SAVE_PROPS.iter().enumerate() {
-                if let Some(v) = snap.get_index(scope, i as u32)
-                    && !v.is_undefined()
-                    && !get_prop(scope, this, prop).is_some_and(|cur| cur.strict_equals(v))
-                {
-                    set_prop(scope, this, prop, v);
-                }
-            }
-            if let Some(fs) = snap.get_index(scope, 7) {
-                let cur_fs = priv_get(scope, this, PRIV_C2D_FONT);
-                let unchanged = if fs.is_null_or_undefined() {
-                    cur_fs.is_none_or(|c| c.is_null_or_undefined())
-                } else {
-                    cur_fs.is_some_and(|c| c.strict_equals(fs))
-                };
-                if !unchanged {
-                    if fs.is_null_or_undefined() {
-                        let undef = v8::undefined(scope);
-                        priv_set(scope, this, PRIV_C2D_FONT, undef.into());
-                    } else {
-                        priv_set(scope, this, PRIV_C2D_FONT, fs);
-                    }
-                    c2d_invalidate_font(scope, this);
-                }
-            }
-            if let Some(saved_attrs) = snap.get_index(scope, 8) {
-                if saved_attrs.is_null_or_undefined() {
-                    if let Some(cur_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
-                        super::canvas_api::fill_state_defaults(scope, cur_st);
-                    }
-                } else if let Ok(attr_arr) = Local::<v8::Array>::try_from(saved_attrs) {
-                    let target_st = match priv_get_obj(scope, this, PRIV_C2D_ATTR) {
-                        Some(o) => o,
-                        None => {
-                            let o = v8::Object::new(scope);
-                            priv_set(scope, this, PRIV_C2D_ATTR, o.into());
-                            o
-                        }
-                    };
-                    let n_attrs = super::canvas_api::STATE_ATTRS.len();
-                    for (i, &attr) in super::canvas_api::STATE_ATTRS.iter().enumerate() {
-                        if let Some(v) = attr_arr.get_index(scope, i as u32)
-                            && !v.is_undefined()
-                        {
-                            set_prop(scope, target_st, attr, v);
-                        }
-                    }
-                    if let Some(ld) = attr_arr
-                        .get_index(scope, n_attrs as u32)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
-                        let copy_ld = clone_line_dash_arr(scope, ld);
-                        set_prop(scope, target_st, "lineDash", copy_ld.into());
-                    }
-                }
-            }
-            if let Some(cv) = snap.get_index(scope, 9) {
-                set_prop(scope, st, "clip", cv);
-            }
+            c2d_restore_impl(scope, this, st, c2d_id);
         }
         _ => {}
     }
@@ -1411,7 +1036,21 @@ pub(crate) fn install_c2d_draw_methods(
         ("restore", 0, 20),
     ] {
         let ov = v8::Integer::new(scope, op | flag);
-        if let Some(f) = make_native_fn(scope, cb_c2d_draw_op, name, len, Some(ov.into())) {
+        let fn_opt = match include_internal
+            .then(|| super::canvas2d_fast_api::draw_fast_cfunc(op))
+            .flatten()
+        {
+            Some(cf) => make_native_fn_fast(
+                scope,
+                cb_c2d_draw_op,
+                cf.as_slice(),
+                name,
+                len,
+                Some(ov.into()),
+            ),
+            None => make_native_fn(scope, cb_c2d_draw_op, name, len, Some(ov.into())),
+        };
+        if let Some(f) = fn_opt {
             let k = v8_str(scope, name);
             let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
@@ -1430,7 +1069,16 @@ pub(crate) fn install_c2d_draw_methods(
         ("rect", 4, 9),
     ] {
         let ov = v8::Integer::new(scope, op | flag);
-        if let Some(f) = make_native_fn(scope, cb_c2d_path_fwd, name, len, Some(ov.into())) {
+        let fn_opt = match include_internal
+            .then(|| super::canvas2d_fast_api::path_fast_cfuncs(op))
+            .flatten()
+        {
+            Some(cfs) => {
+                make_native_fn_fast(scope, cb_c2d_path_fwd, cfs, name, len, Some(ov.into()))
+            }
+            None => make_native_fn(scope, cb_c2d_path_fwd, name, len, Some(ov.into())),
+        };
+        if let Some(f) = fn_opt {
             let k = v8_str(scope, name);
             let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }

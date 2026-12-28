@@ -612,10 +612,11 @@ fn move_removal_context(
     dom: &DomTree,
     nid: NodeId,
 ) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
-    dom.get_node(nid).and_then(|n| {
+    dom.with_node(nid, |n| {
         n.parent
             .map(|old_parent| (old_parent, n.prev_sibling, n.next_sibling))
     })
+    .flatten()
 }
 
 fn mo_emit_insertion(
@@ -644,8 +645,7 @@ fn mo_emit_insertion(
         );
     }
     let (prev, next) = dom
-        .get_node(child)
-        .map(|n| (n.prev_sibling, n.next_sibling))
+        .with_node(child, |n| (n.prev_sibling, n.next_sibling))
         .unwrap_or((None, None));
     matched |= mo_emit(
         core,
@@ -743,21 +743,6 @@ fn register_connected_meta_csp(
             }
         }
     }
-}
-
-fn is_select_or_optgroup(dom: &DomTree, nid: NodeId) -> bool {
-    dom.with_node(nid, |n| {
-        n.as_element()
-            .is_some_and(|el| matches!(el.local.as_str(), "select" | "optgroup"))
-    })
-    .unwrap_or(false)
-}
-
-fn is_base_el(dom: &DomTree, nid: NodeId) -> bool {
-    dom.with_node(nid, |n| {
-        n.as_element().is_some_and(|el| el.local.as_str() == "base")
-    })
-    .unwrap_or(false)
 }
 
 fn subtree_has_details(dom: &DomTree, root: NodeId) -> bool {
@@ -872,9 +857,6 @@ pub(crate) fn scan_append(
     payload.mo = mo;
     payload.sc = sc;
     payload.select_parent = select_parent;
-    if !payload.has_base {
-        payload.has_base = is_base_el(dom, child_id);
-    }
     if parent_conn {
         payload.has_csp = host.is_some_and(|h| h.csp_meta(None));
     }
@@ -897,15 +879,20 @@ pub(crate) fn scan_insert_before(
     {
         h.invalidate_layout(dom.is_connected(ref_id) || dom.is_connected(new_id));
     }
-    let moved_conn = shadow_conn(dom, new_id);
+    let has_shadow_roots = dom.read_view().has_shadow_roots();
     let parent = dom
         .with_node(ref_id, |n| n.parent)
         .flatten()
         .unwrap_or(ref_id);
-    let parent_conn = shadow_conn(dom, parent);
-    let deep_scan = parent_conn || moved_conn || core.has_mo.get() || custom_elements_active(core);
+    let (moved_conn, parent_conn) = if has_shadow_roots {
+        (shadow_conn(dom, new_id), shadow_conn(dom, parent))
+    } else {
+        (dom.is_connected(new_id), dom.is_connected(parent))
+    };
+    let watching = core.has_mo.get();
+    let deep_scan = parent_conn || moved_conn || watching || custom_elements_active(core);
     let mv = move_removal_context(dom, new_id);
-    let mut nd = {
+    let mut nd = if (mv.is_some() && moved_conn) || parent_conn {
         let mut reg = core.named_reg.borrow_mut();
         reg.ensure_primed(dom);
         if mv.is_some() && moved_conn {
@@ -913,22 +900,42 @@ pub(crate) fn scan_insert_before(
         } else {
             NamedDelta::default()
         }
+    } else {
+        NamedDelta::default()
     };
-    let mut slot_roots = vec![parent, new_id];
-    if let Some((old_p, _, _)) = mv {
-        slot_roots.push(old_p);
-    }
-    let slot_before = snapshot_affected_shadow_slots(dom, &slot_roots);
+    let slot_before = if has_shadow_roots {
+        let mut slot_roots = vec![parent, new_id];
+        if let Some((old_p, _, _)) = mv {
+            slot_roots.push(old_p);
+        }
+        snapshot_affected_shadow_slots(dom, &slot_roots)
+    } else {
+        Vec::new()
+    };
     dom.insert_before(ref_id, new_id);
-    let sc = diff_shadow_slots(dom, slot_before, &[parent, new_id]);
-    invalidate_style_elem_cssom(core, dom, host, parent);
+    let sc = if has_shadow_roots {
+        diff_shadow_slots(dom, slot_before, &[parent, new_id])
+    } else {
+        Vec::new()
+    };
+    let (parent_is_style, select_parent) = dom
+        .with_node(parent, |n| {
+            n.as_element().map_or((false, false), |el| {
+                let l = el.local.as_str();
+                (l == "style", matches!(l, "select" | "optgroup"))
+            })
+        })
+        .unwrap_or((false, false));
+    if parent_is_style {
+        invalidate_style_elem_cssom(core, dom, host, parent);
+    }
     if parent_conn {
         nd.merge(core.named_reg.borrow_mut().register_subtree(dom, new_id));
         if !moved_conn {
             register_connected_meta_csp(dom, host, parent, new_id);
         }
     }
-    let mo = !batch && mo_emit_insertion(core, dom, parent, new_id, mv);
+    let mo = !batch && watching && mo_emit_insertion(core, dom, parent, new_id, mv);
     let mut payload = if deep_scan {
         scan_insertion(
             dom,
@@ -940,15 +947,23 @@ pub(crate) fn scan_insert_before(
         )
     } else {
         let mut p = detached_scan_payload(moved_conn, &nd);
-        p.has_details = subtree_has_details(dom, new_id);
+        let (child_has_kids, child_is_details, child_is_base) = dom
+            .with_node(new_id, |n| {
+                let has_kids = n.first_child.is_some();
+                let (det, base) = n.as_element().map_or((false, false), |el| {
+                    let l = el.local.as_str();
+                    (l == "details", l == "base")
+                });
+                (has_kids, det, base)
+            })
+            .unwrap_or((false, false, false));
+        p.has_details = child_is_details || (child_has_kids && subtree_has_details(dom, new_id));
+        p.has_base = child_is_base;
         p
     };
     payload.mo = mo;
     payload.sc = sc;
-    payload.select_parent = is_select_or_optgroup(dom, parent);
-    if !payload.has_base {
-        payload.has_base = is_base_el(dom, new_id);
-    }
+    payload.select_parent = select_parent;
     if parent_conn {
         payload.has_csp = host.is_some_and(|h| h.csp_meta(None));
     }
@@ -964,43 +979,55 @@ pub(crate) fn scan_remove(
     batch: bool,
 ) -> Option<DomScanPayload> {
     let child_id = NodeId::new(child.max(0) as u32);
-    if expected_parent >= 0 {
-        let actual_p = dom.with_node(child_id, |n| n.parent).flatten();
-        if actual_p != Some(NodeId::new(expected_parent as u32)) {
-            return None;
-        }
+    let (parent_before, rm_prev, rm_next) = dom
+        .with_node(child_id, |n| (n.parent, n.prev_sibling, n.next_sibling))
+        .unwrap_or((None, None, None));
+    if expected_parent >= 0 && parent_before != Some(NodeId::new(expected_parent as u32)) {
+        return None;
     }
+    let child_conn = dom.is_connected(child_id);
     if let Some(h) = host
         && h.has_layout_observers()
     {
-        h.invalidate_layout(dom.is_connected(child_id));
+        h.invalidate_layout(child_conn);
     }
     let watching = core.has_mo.get();
-    let (rm_parent, rm_prev, rm_next) = if watching {
-        dom.get_node(child_id)
-            .map(|n| (n.parent, n.prev_sibling, n.next_sibling))
-            .unwrap_or((None, None, None))
+    let has_shadow_roots = dom.read_view().has_shadow_roots();
+    if child_conn {
+        core.named_reg.borrow_mut().ensure_primed(dom);
+    }
+    let (slot_roots, slot_before) = if has_shadow_roots {
+        let mut sr = vec![child_id];
+        if let Some(p) = parent_before {
+            sr.push(p);
+        }
+        let sb = snapshot_affected_shadow_slots(dom, &sr);
+        (sr, sb)
     } else {
-        (None, None, None)
+        (Vec::new(), Vec::new())
     };
-    {
-        let mut reg = core.named_reg.borrow_mut();
-        reg.ensure_primed(dom);
-    }
-    let parent_before = dom.with_node(child_id, |n| n.parent).flatten();
-    let mut slot_roots = vec![child_id];
-    if let Some(p) = parent_before {
-        slot_roots.push(p);
-    }
-    let slot_before = snapshot_affected_shadow_slots(dom, &slot_roots);
     dom.remove_child(child_id);
-    let sc = diff_shadow_slots(dom, slot_before, &slot_roots);
-    if let Some(p) = parent_before {
+    let sc = if has_shadow_roots {
+        diff_shadow_slots(dom, slot_before, &slot_roots)
+    } else {
+        Vec::new()
+    };
+    let (parent_is_style, select_parent) = parent_before
+        .and_then(|p| {
+            dom.with_node(p, |n| {
+                n.as_element().map_or((false, false), |el| {
+                    let l = el.local.as_str();
+                    (l == "style", matches!(l, "select" | "optgroup"))
+                })
+            })
+        })
+        .unwrap_or((false, false));
+    if parent_is_style && let Some(p) = parent_before {
         invalidate_style_elem_cssom(core, dom, host, p);
     }
     let mo = watching
         && !batch
-        && rm_parent
+        && parent_before
             .map(|p| {
                 mo_emit(
                     core,
@@ -1016,14 +1043,17 @@ pub(crate) fn scan_remove(
                 )
             })
             .unwrap_or(false);
-    let nd = core
-        .named_reg
-        .borrow_mut()
-        .unregister_subtree(dom, child_id);
+    let nd = if child_conn {
+        core.named_reg
+            .borrow_mut()
+            .unregister_subtree(dom, child_id)
+    } else {
+        NamedDelta::default()
+    };
     let mut payload = scan_removal(dom, child_id, &nd, &core.ce_state.borrow());
     payload.mo = mo;
     payload.sc = sc;
-    payload.select_parent = parent_before.is_some_and(|p| is_select_or_optgroup(dom, p));
+    payload.select_parent = select_parent;
     core.bump_mutation_epoch();
     Some(payload)
 }
@@ -1139,9 +1169,18 @@ pub(crate) fn append_fragment_bulk(
                             | "frame"
                             | "base"
                             | "details"
-                            | "input"
                             | "template"
                     ) || local.contains('-')
+                    {
+                        return None;
+                    }
+                    if local == "input"
+                        && attrs.iter().any(|a| {
+                            a.name.ns.is_empty()
+                                && (a.name.local.as_str() == "form"
+                                    || (a.name.local.as_str() == "type"
+                                        && a.value.eq_ignore_ascii_case("radio")))
+                        })
                     {
                         return None;
                     }

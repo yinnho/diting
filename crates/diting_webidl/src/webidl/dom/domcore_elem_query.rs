@@ -18,7 +18,7 @@ pub(crate) use super::domcore_elem_aria::{
 use super::domcore_node::{
     nid_i32, nid_val, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_node,
 };
-use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::html::htmlelem_core::def_own_hidden;
 use crate::webidl::svg::svg_values::{svg_dmth, svg_throw_dom, svg_throw_type};
 
@@ -27,14 +27,23 @@ pub(crate) fn parser_script_filter<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<(f64, Local<'s, v8::Value>)> {
-    let ck = istr(scope, b"__parserScriptCeiling");
-    let ceil = global
+    let ceil_obj = if crate::dom_wrapper::has_child_iframes(scope) {
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+            .unwrap_or_else(|| Local::new(scope, global))
+    } else {
+        Local::new(scope, global)
+    };
+    let ck = crate::dom_wrapper::cached_parser_ceil_key(scope);
+    if ceil_obj.has_own_property(scope, ck.into()) != Some(true) {
+        return None;
+    }
+    let ceil = ceil_obj
         .get(scope, ck.into())
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| v.number_value(scope))
         .filter(|&c| c >= 0.0)?;
     let mk = istr(scope, b"__parserScriptIdx");
-    let map_v = global.get(scope, mk.into())?;
+    let map_v = ceil_obj.get(scope, mk.into())?;
     map_v.boolean_value(scope).then_some((ceil, map_v))
 }
 
@@ -59,25 +68,9 @@ fn make_static_nodelist<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     receiver: Local<'_, v8::Object>,
-    out: Local<'s, v8::Array>,
+    elems: &[Local<'s, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
-    let k = istr(scope, b"_nodeList");
-    let f = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
-    let nl = f.call(scope, global.into(), &[out.into()])?;
-    if crate::dom_wrapper::has_creation_realms(scope) {
-        let rid = crate::webidl::iframe::iframe_proto::receiver_realm_id(scope, receiver);
-        if rid != 0
-            && let Ok(nl_obj) = Local::<v8::Object>::try_from(nl)
-        {
-            let top_g =
-                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
-                    .unwrap_or_else(|| Local::new(scope, global));
-            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
-                scope, top_g, rid, nl_obj,
-            );
-        }
-    }
-    Some(nl)
+    super::domcore_query_fast::build_static_nodelist_direct(scope, global, receiver, elems)
 }
 
 #[inline]
@@ -87,6 +80,11 @@ fn eval_matches_selector(
     id: i32,
     sel_str: &str,
 ) -> Option<bool> {
+    if id >= 0
+        && let Some(hit) = super::domcore_query_fast::matches_fast_in_scope(scope, id, sel_str)
+    {
+        return Some(hit);
+    }
     let res = crate::dom_direct::with_dom_tree_ref(scope, |h| h.matches_selector(id, sel_str))?;
     match res {
         Ok(m) => Some(m),
@@ -330,7 +328,15 @@ pub(crate) fn query_selector_on<'s>(
     sel: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let sel_s = sel.to_string(scope)?;
-    let sel_trim = sel_s.to_rust_string_lossy(scope);
+    let mut sel_buf = [0u8; 256];
+    let sel_owned: String;
+    let sel_trim: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, sel_s, &mut sel_buf) {
+        Some(a) => a,
+        None => {
+            sel_owned = sel_s.to_rust_string_lossy(scope);
+            &sel_owned
+        }
+    };
     if sel_trim.as_bytes().contains(&b':')
         && sel_trim.trim() == ":target"
         && let Some(idoc) = iframe_doc_for_node(scope, this)
@@ -344,8 +350,7 @@ pub(crate) fn query_selector_on<'s>(
     let Some(root_i32) = root_nid.int32_value(scope) else {
         return Some(v8::null(scope).into());
     };
-    let Some(res) =
-        crate::dom_direct::with_dom_tree_ref(scope, |h| h.query_selector(root_i32, &sel_trim))
+    let Some(res) = super::domcore_query_fast::query_selector_in_scope(scope, root_i32, sel_trim)
     else {
         return Some(v8::null(scope).into());
     };
@@ -382,26 +387,32 @@ pub(crate) fn query_selector_all_on<'s>(
     sel: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let sel_s = sel.to_string(scope)?;
-    let sel_trim = sel_s.to_rust_string_lossy(scope);
+    let mut sel_buf = [0u8; 256];
+    let sel_owned: String;
+    let sel_trim: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, sel_s, &mut sel_buf) {
+        Some(a) => a,
+        None => {
+            sel_owned = sel_s.to_rust_string_lossy(scope);
+            &sel_owned
+        }
+    };
     if sel_trim.as_bytes().contains(&b':')
         && sel_trim.trim() == ":target"
         && let Some(idoc) = iframe_doc_for_node(scope, this)
     {
-        let out = v8::Array::new(scope, 0);
+        let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(1);
         if let Some(hit) = find_iframe_target_elem(scope, idoc, this) {
-            out.set_index(scope, 0, hit.into());
+            elems.push(hit.into());
         }
-        return make_static_nodelist(scope, global, this, out);
+        return make_static_nodelist(scope, global, this, &elems);
     }
     let Some(root_i32) = root_nid.int32_value(scope) else {
-        let empty = v8::Array::new(scope, 0);
-        return make_static_nodelist(scope, global, this, empty);
+        return make_static_nodelist(scope, global, this, &[]);
     };
     let Some(res) =
-        crate::dom_direct::with_dom_tree_ref(scope, |h| h.query_selector_all(root_i32, &sel_trim))
+        super::domcore_query_fast::query_selector_all_in_scope(scope, root_i32, sel_trim)
     else {
-        let empty = v8::Array::new(scope, 0);
-        return make_static_nodelist(scope, global, this, empty);
+        return make_static_nodelist(scope, global, this, &[]);
     };
     let ids = match res {
         Ok(ids) => ids,
@@ -411,8 +422,7 @@ pub(crate) fn query_selector_all_on<'s>(
         }
     };
     if ids.is_empty() {
-        let empty = v8::Array::new(scope, 0);
-        return make_static_nodelist(scope, global, this, empty);
+        return make_static_nodelist(scope, global, this, &[]);
     }
     let pfilter = parser_script_filter(scope, global);
     let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
@@ -435,8 +445,7 @@ pub(crate) fn query_selector_all_on<'s>(
             elems.push(w);
         }
     }
-    let out = v8::Array::new_with_elements(scope, &elems);
-    make_static_nodelist(scope, global, this, out)
+    make_static_nodelist(scope, global, this, &elems)
 }
 
 #[inline]
@@ -665,7 +674,15 @@ pub(crate) fn el_matches_entry(
     let Some(s_v8) = s_arg.to_string(scope) else {
         return;
     };
-    let s_rust = s_v8.to_rust_string_lossy(scope);
+    let mut s_buf = [0u8; 256];
+    let s_owned: String;
+    let s_rust: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, s_v8, &mut s_buf) {
+        Some(a) => a,
+        None => {
+            s_owned = s_v8.to_rust_string_lossy(scope);
+            &s_owned
+        }
+    };
     if s_arg.is_string() && s_rust.as_bytes().contains(&b':') {
         let st = s_rust.trim();
         if st == ":root"
@@ -711,7 +728,7 @@ pub(crate) fn el_matches_entry(
         }
     }
     if let Some(id) = fast_id
-        && let Some(matched) = eval_matches_selector(scope, this, id, &s_rust)
+        && let Some(matched) = eval_matches_selector(scope, this, id, s_rust)
     {
         rv.set_bool(matched);
     }
@@ -740,7 +757,15 @@ webidl_cb!(fn cb_el_closest(scope, args, mut rv) -> Option<()> {
     };
     let s_arg = args.get(0);
     let s_v8 = s_arg.to_string(scope)?;
-    let s_rust = s_v8.to_rust_string_lossy(scope);
+    let mut s_buf = [0u8; 256];
+    let s_owned: String;
+    let s_rust: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, s_v8, &mut s_buf) {
+        Some(a) => a,
+        None => {
+            s_owned = s_v8.to_rust_string_lossy(scope);
+            &s_owned
+        }
+    };
     if s_arg.is_string() && s_rust.as_bytes().contains(&b':') {
         let st = s_rust.trim();
         if s_rust.contains(":popover-open")
@@ -775,7 +800,7 @@ webidl_cb!(fn cb_el_closest(scope, args, mut rv) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     if let Some(id) = fast_id
         && let Some(res) =
-            crate::dom_direct::with_dom_tree_ref(scope, |h| h.closest_selector(id, &s_rust))
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.closest_selector(id, s_rust))
     {
         match res {
             Ok(hit) if hit >= 0 => rv.set(wrap_nid_fast(scope, global, hit)),
@@ -796,13 +821,15 @@ pub(crate) fn insert_adj_node_native<'s>(
     ref_nid: Option<i32>,
     cid: Local<'s, v8::Value>,
 ) -> bool {
-    let bf: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     let wrapped = wrap_node(scope, global, cid);
+    let hint = cid
+        .int32_value(scope)
+        .and_then(|id| Local::<v8::Object>::try_from(wrapped).ok().map(|o| (id, o)));
     let scan_v = if let Some(rn) = ref_nid.filter(|&r| r >= 0) {
         let rv_nid: Local<v8::Value> = v8::Integer::new(scope, rn).into();
-        call_global(scope, global, "_scanInsertBefore", &[cid, rv_nid, bf])
+        super::dom_tokens_life::run_scan_op(scope, global, 1, cid, rv_nid, false, hint)
     } else {
-        call_global(scope, global, "_scanAppend", &[dst_parent, cid, bf])
+        super::dom_tokens_life::run_scan_op(scope, global, 0, dst_parent, cid, false, hint)
     };
     let Some(sv) = scan_v else {
         return false;

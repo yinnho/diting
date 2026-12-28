@@ -759,6 +759,7 @@ fn wrap_impl<'s>(
         return v8::undefined(scope).into();
     };
     wrapper_birth(scope, nid_i32, n);
+    crate::dom_wrapper::maybe_cache_realm_template_from_obj(scope, nid_i32, n);
     if meta.node_type == 1
         && meta.is_html_ns
         && (meta.raw_tag == "selectedcontent" || meta.raw_tag == "select")
@@ -810,6 +811,93 @@ fn wrap_new_html_elem_with_state<'s>(
     Some(n_obj.into())
 }
 
+/// Zero-allocation fast path for wrapping a plain known HTML element or `Text`
+/// node directly from its realm's cached C++ `ObjectTemplate` (skipping
+/// `wrap_meta` String allocation, `wrapState` lookup, `wrapper_birth`'s double
+/// ancestor walk, and `reproto_host_obj_to_realm`'s `set_prototype`).
+fn try_wrap_nid_ultra_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid_i32: i32,
+    allow_text: bool,
+) -> Option<Local<'s, v8::Object>> {
+    let (tag_id, is_text, in_main_doc, root_nid) =
+        crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            let id = diting_dom::NodeId::new(nid_i32 as u32);
+            let node = rv.get(id)?;
+            let (tag_id, is_text) = match &node.data {
+                diting_dom::NodeData::Element { name, .. } => {
+                    if name.ns != diting_dom::diting_html5ever::ns!(html) || name.prefix.is_some() {
+                        return None;
+                    }
+                    let tid = known_html_tag_id(name.local.as_str());
+                    if tid == 0
+                        || tid == HTML_TAG_FORM
+                        || tid == HTML_TAG_SELECT
+                        || tid == crate::dom_wrapper::HTML_TAG_SCRIPT
+                    {
+                        return None;
+                    }
+                    (tid, false)
+                }
+                diting_dom::NodeData::Text { .. } if allow_text => {
+                    if h.0.is_cdata(id) {
+                        return None;
+                    }
+                    (0, true)
+                }
+                _ => return None,
+            };
+            let has_shadow = rv.has_shadow_roots();
+            let has_tmpl = rv.has_template_hosts();
+            let doc_id = h.0.document();
+            let mut cur = id;
+            for _ in 0..100_000 {
+                if cur == doc_id {
+                    return Some((tag_id, is_text, true, doc_id.raw() as i32));
+                }
+                if let Some(p) = rv.get(cur).and_then(|n| n.parent) {
+                    cur = p;
+                    continue;
+                }
+                if has_shadow && let Some(host) = rv.shadow_host(cur) {
+                    cur = host;
+                    continue;
+                }
+                if has_tmpl && let Some(thost) = rv.template_host(cur) {
+                    cur = thost;
+                    continue;
+                }
+                break;
+            }
+            Some((tag_id, is_text, cur == doc_id, cur.raw() as i32))
+        })??;
+    if is_text && priv_get(scope, global, b"diting#g:cdataNids").is_some() {
+        return None;
+    }
+    let (tmpl, is_strong) = crate::dom_wrapper::resolve_fast_wrap_template(
+        scope,
+        nid_i32,
+        tag_id,
+        is_text.then_some(1usize),
+        in_main_doc,
+        root_nid,
+    )?;
+    let brand = if is_text {
+        DOM_BRAND_TEXT
+    } else {
+        dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id)
+    };
+    let el = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand)?;
+    if is_strong {
+        crate::dom_wrapper::wrapper_insert_strong(scope, nid_i32, el);
+    } else {
+        wrapper_insert_weak(scope, nid_i32, el);
+    }
+    Some(el)
+}
+
 /// Direct Rust entry point to wrap an existing node ID without crossing V8's
 /// `_wrap` / `_wrapEl` function callback trampoline.
 #[inline]
@@ -823,6 +911,9 @@ pub(crate) fn wrap_nid_fast<'s>(
     }
     if let Some(hit) = wrapper_get_fast(scope, nid_i32) {
         return hit.into();
+    }
+    if let Some(el) = try_wrap_nid_ultra_fast(scope, global, nid_i32, true) {
+        return el.into();
     }
     let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
     let ws_pk = wrap_state_priv_key(scope);
@@ -849,6 +940,9 @@ pub(crate) fn wrap_el_nid_fast<'s>(
     if let Some(hit) = wrapper_get_fast(scope, nid_i32) {
         return Some(hit);
     }
+    if let Some(el) = try_wrap_nid_ultra_fast(scope, global, nid_i32, false) {
+        return Some(el);
+    }
     let ws_pk = wrap_state_priv_key(scope);
     let state = global
         .get_private(scope, ws_pk)
@@ -856,6 +950,7 @@ pub(crate) fn wrap_el_nid_fast<'s>(
     let meta = crate::dom_direct::with_dom_tree_ref(scope, |h| h.wrap_meta(nid_i32))?;
     let n = wrap_elem_from_meta(scope, global, state, nid_i32, &meta)?;
     wrapper_birth(scope, nid_i32, n);
+    crate::dom_wrapper::maybe_cache_realm_template_from_obj(scope, nid_i32, n);
     Some(n)
 }
 

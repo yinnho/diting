@@ -35,11 +35,114 @@ pub(crate) enum UiDefault {
     Undef,
 }
 
+// Packed `v8::Array` slot layout shared across all UIEvent subclasses.
+pub(crate) const SLOT_KIND: u32 = 0;
+pub(crate) const SLOT_VIEW: u32 = 1;
+pub(crate) const SLOT_DETAIL: u32 = 2;
+pub(crate) const SLOT_SOURCE_CAPS: u32 = 3;
+pub(crate) const SLOT_WHICH: u32 = 4;
+pub(crate) const SLOT_OFF_X: u32 = 5;
+pub(crate) const SLOT_OFF_Y: u32 = 6;
+pub(crate) const SLOT_LAZY_OFF_NID: u32 = 7;
+pub(crate) const SLOT_MOD_BITS: u32 = 8;
+pub(crate) const SLOT_RELATED_TARGET: u32 = 9;
+
+// MouseEvent slots (cls 1, 2, 7)
+pub(crate) const SLOT_MOUSE_BUTTON: u32 = 10;
+pub(crate) const SLOT_MOUSE_BUTTONS: u32 = 11;
+pub(crate) const SLOT_MOUSE_CLIENT_X: u32 = 12;
+pub(crate) const SLOT_MOUSE_CLIENT_Y: u32 = 13;
+pub(crate) const SLOT_MOUSE_MOVEMENT_X: u32 = 14;
+pub(crate) const SLOT_MOUSE_MOVEMENT_Y: u32 = 15;
+pub(crate) const SLOT_MOUSE_SCREEN_X: u32 = 16;
+pub(crate) const SLOT_MOUSE_SCREEN_Y: u32 = 17;
+
+// WheelEvent slots (cls 2)
+pub(crate) const SLOT_WHEEL_DELTA_MODE: u32 = 18;
+pub(crate) const SLOT_WHEEL_DELTA_X: u32 = 19;
+pub(crate) const SLOT_WHEEL_DELTA_Y: u32 = 20;
+pub(crate) const SLOT_WHEEL_DELTA_Z: u32 = 21;
+pub(crate) const SLOT_WHEEL_MOMENTUM: u32 = 22;
+
+// PointerEvent slots (cls 7)
+pub(crate) const SLOT_PTR_ALT_ANGLE: u32 = 18;
+pub(crate) const SLOT_PTR_AZ_ANGLE: u32 = 19;
+pub(crate) const SLOT_PTR_HEIGHT: u32 = 20;
+pub(crate) const SLOT_PTR_IS_PRIMARY: u32 = 21;
+pub(crate) const SLOT_PTR_PERSIST_DEV_ID: u32 = 22;
+pub(crate) const SLOT_PTR_ID: u32 = 23;
+pub(crate) const SLOT_PTR_TYPE: u32 = 24;
+pub(crate) const SLOT_PTR_PRESSURE: u32 = 25;
+pub(crate) const SLOT_PTR_TANG_PRESSURE: u32 = 26;
+pub(crate) const SLOT_PTR_TILT_X: u32 = 27;
+pub(crate) const SLOT_PTR_TILT_Y: u32 = 28;
+pub(crate) const SLOT_PTR_TWIST: u32 = 29;
+pub(crate) const SLOT_PTR_WIDTH: u32 = 30;
+
+// KeyboardEvent slots (cls 3)
+pub(crate) const SLOT_KEY_CHAR_CODE: u32 = 10;
+pub(crate) const SLOT_KEY_CODE: u32 = 11;
+pub(crate) const SLOT_KEY_IS_COMPOSING: u32 = 12;
+pub(crate) const SLOT_KEY_KEY: u32 = 13;
+pub(crate) const SLOT_KEY_KEY_CODE: u32 = 14;
+pub(crate) const SLOT_KEY_LOCATION: u32 = 15;
+pub(crate) const SLOT_KEY_REPEAT: u32 = 16;
+
+// InputEvent slots (cls 4)
+pub(crate) const SLOT_INPUT_DATA: u32 = 10;
+pub(crate) const SLOT_INPUT_DATA_TRANSFER: u32 = 11;
+pub(crate) const SLOT_INPUT_TYPE: u32 = 12;
+pub(crate) const SLOT_INPUT_IS_COMPOSING: u32 = 13;
+
+// CompositionEvent slots (cls 6)
+pub(crate) const SLOT_COMP_DATA: u32 = 10;
+
+// Modifier bit indices stored in SLOT_MOD_BITS (u32 bitmask, tag = MOD_TAG_BASE + bit).
+pub(crate) const MOD_TAG_BASE: i32 = 100;
+pub(crate) const MOD_ALT: u32 = 0;
+pub(crate) const MOD_CTRL: u32 = 1;
+pub(crate) const MOD_META: u32 = 2;
+pub(crate) const MOD_ALT_GRAPH: u32 = 3;
+pub(crate) const MOD_CAPS_LOCK: u32 = 4;
+pub(crate) const MOD_FN: u32 = 5;
+pub(crate) const MOD_FN_LOCK: u32 = 6;
+pub(crate) const MOD_HYPER: u32 = 7;
+pub(crate) const MOD_NUM_LOCK: u32 = 8;
+pub(crate) const MOD_OS: u32 = 9;
+pub(crate) const MOD_SCROLL_LOCK: u32 = 10;
+pub(crate) const MOD_SUPER: u32 = 11;
+pub(crate) const MOD_SYMBOL: u32 = 12;
+pub(crate) const MOD_SYMBOL_LOCK: u32 = 13;
+pub(crate) const MOD_SHIFT: u32 = 14;
+
+/// Number of packed array slots for each UIEvent class ID (`0..=7`).
+pub(crate) fn slot_len_for(cls_id: usize) -> usize {
+    match cls_id {
+        0 => 8,  // UIEvent
+        1 => 18, // MouseEvent
+        2 => 23, // WheelEvent
+        3 => 17, // KeyboardEvent
+        4 => 14, // InputEvent
+        5 => 10, // FocusEvent
+        6 => 11, // CompositionEvent
+        7 => 31, // PointerEvent
+        _ => 8,
+    }
+}
+
+/// Target storage inside the packed UIEvent `v8::Array`.
+#[derive(Clone, Copy)]
+pub(crate) enum UiTarget {
+    Slot(u32),
+    ModBit(u32),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct UiField {
     pub name: &'static str,
     pub conv: UiConv,
     pub default: UiDefault,
+    pub target: UiTarget,
 }
 
 #[derive(Clone, Copy)]
@@ -56,21 +159,25 @@ pub(crate) const DICT_UI: UiDict = UiDict {
             name: "detail",
             conv: UiConv::Long,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_DETAIL),
         },
         UiField {
             name: "sourceCapabilities",
             conv: UiConv::InputDeviceCapabilities,
             default: UiDefault::Null,
+            target: UiTarget::Slot(SLOT_SOURCE_CAPS),
         },
         UiField {
             name: "view",
             conv: UiConv::Window,
             default: UiDefault::Null,
+            target: UiTarget::Slot(SLOT_VIEW),
         },
         UiField {
             name: "which",
             conv: UiConv::Ulong,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_WHICH),
         },
     ],
 };
@@ -82,76 +189,91 @@ pub(crate) const DICT_MOD: UiDict = UiDict {
             name: "altKey",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_ALT),
         },
         UiField {
             name: "ctrlKey",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_CTRL),
         },
         UiField {
             name: "metaKey",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_META),
         },
         UiField {
             name: "modifierAltGraph",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_ALT_GRAPH),
         },
         UiField {
             name: "modifierCapsLock",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_CAPS_LOCK),
         },
         UiField {
             name: "modifierFn",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_FN),
         },
         UiField {
             name: "modifierFnLock",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_FN_LOCK),
         },
         UiField {
             name: "modifierHyper",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_HYPER),
         },
         UiField {
             name: "modifierNumLock",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_NUM_LOCK),
         },
         UiField {
             name: "modifierOS",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_OS),
         },
         UiField {
             name: "modifierScrollLock",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_SCROLL_LOCK),
         },
         UiField {
             name: "modifierSuper",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_SUPER),
         },
         UiField {
             name: "modifierSymbol",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_SYMBOL),
         },
         UiField {
             name: "modifierSymbolLock",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_SYMBOL_LOCK),
         },
         UiField {
             name: "shiftKey",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::ModBit(MOD_SHIFT),
         },
     ],
 };
@@ -163,46 +285,55 @@ pub(crate) const DICT_MOUSE: UiDict = UiDict {
             name: "button",
             conv: UiConv::Short,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_BUTTON),
         },
         UiField {
             name: "buttons",
             conv: UiConv::Ushort,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_BUTTONS),
         },
         UiField {
             name: "clientX",
             conv: UiConv::Dtrunc,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_CLIENT_X),
         },
         UiField {
             name: "clientY",
             conv: UiConv::Dtrunc,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_CLIENT_Y),
         },
         UiField {
             name: "movementX",
             conv: UiConv::Long,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_MOVEMENT_X),
         },
         UiField {
             name: "movementY",
             conv: UiConv::Long,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_MOVEMENT_Y),
         },
         UiField {
             name: "relatedTarget",
             conv: UiConv::EventTarget,
             default: UiDefault::Null,
+            target: UiTarget::Slot(SLOT_RELATED_TARGET),
         },
         UiField {
             name: "screenX",
             conv: UiConv::Dtrunc,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_SCREEN_X),
         },
         UiField {
             name: "screenY",
             conv: UiConv::Dtrunc,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_SCREEN_Y),
         },
     ],
 };
@@ -214,46 +345,55 @@ pub(crate) const DICT_MOUSEP: UiDict = UiDict {
             name: "button",
             conv: UiConv::Short,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_BUTTON),
         },
         UiField {
             name: "buttons",
             conv: UiConv::Ushort,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_BUTTONS),
         },
         UiField {
             name: "clientX",
             conv: UiConv::Double,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_CLIENT_X),
         },
         UiField {
             name: "clientY",
             conv: UiConv::Double,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_CLIENT_Y),
         },
         UiField {
             name: "movementX",
             conv: UiConv::Long,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_MOVEMENT_X),
         },
         UiField {
             name: "movementY",
             conv: UiConv::Long,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_MOVEMENT_Y),
         },
         UiField {
             name: "relatedTarget",
             conv: UiConv::EventTarget,
             default: UiDefault::Null,
+            target: UiTarget::Slot(SLOT_RELATED_TARGET),
         },
         UiField {
             name: "screenX",
             conv: UiConv::Double,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_SCREEN_X),
         },
         UiField {
             name: "screenY",
             conv: UiConv::Double,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_MOUSE_SCREEN_Y),
         },
     ],
 };
@@ -265,26 +405,31 @@ pub(crate) const DICT_WHEEL: UiDict = UiDict {
             name: "deltaMode",
             conv: UiConv::Ulong,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_WHEEL_DELTA_MODE),
         },
         UiField {
             name: "deltaX",
             conv: UiConv::Double,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_WHEEL_DELTA_X),
         },
         UiField {
             name: "deltaY",
             conv: UiConv::Double,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_WHEEL_DELTA_Y),
         },
         UiField {
             name: "deltaZ",
             conv: UiConv::Double,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_WHEEL_DELTA_Z),
         },
         UiField {
             name: "momentum",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::Slot(SLOT_WHEEL_MOMENTUM),
         },
     ],
 };
@@ -296,36 +441,43 @@ pub(crate) const DICT_KEY: UiDict = UiDict {
             name: "charCode",
             conv: UiConv::Long,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_KEY_CHAR_CODE),
         },
         UiField {
             name: "code",
             conv: UiConv::DomString,
             default: UiDefault::EmptyStr,
+            target: UiTarget::Slot(SLOT_KEY_CODE),
         },
         UiField {
             name: "isComposing",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::Slot(SLOT_KEY_IS_COMPOSING),
         },
         UiField {
             name: "key",
             conv: UiConv::DomString,
             default: UiDefault::EmptyStr,
+            target: UiTarget::Slot(SLOT_KEY_KEY),
         },
         UiField {
             name: "keyCode",
             conv: UiConv::Long,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_KEY_KEY_CODE),
         },
         UiField {
             name: "location",
             conv: UiConv::Ulong,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_KEY_LOCATION),
         },
         UiField {
             name: "repeat",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::Slot(SLOT_KEY_REPEAT),
         },
     ],
 };
@@ -337,21 +489,25 @@ pub(crate) const DICT_INPUT: UiDict = UiDict {
             name: "data",
             conv: UiConv::DomStringN,
             default: UiDefault::Null,
+            target: UiTarget::Slot(SLOT_INPUT_DATA),
         },
         UiField {
             name: "dataTransfer",
             conv: UiConv::DataTransferN,
             default: UiDefault::Null,
+            target: UiTarget::Slot(SLOT_INPUT_DATA_TRANSFER),
         },
         UiField {
             name: "inputType",
             conv: UiConv::InputType,
             default: UiDefault::EmptyStr,
+            target: UiTarget::Slot(SLOT_INPUT_TYPE),
         },
         UiField {
             name: "isComposing",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::Slot(SLOT_INPUT_IS_COMPOSING),
         },
     ],
 };
@@ -362,6 +518,7 @@ pub(crate) const DICT_FOCUS: UiDict = UiDict {
         name: "relatedTarget",
         conv: UiConv::EventTarget,
         default: UiDefault::Null,
+        target: UiTarget::Slot(SLOT_RELATED_TARGET),
     }],
 };
 
@@ -371,6 +528,7 @@ pub(crate) const DICT_COMP: UiDict = UiDict {
         name: "data",
         conv: UiConv::DomString,
         default: UiDefault::EmptyStr,
+        target: UiTarget::Slot(SLOT_COMP_DATA),
     }],
 };
 
@@ -381,66 +539,79 @@ pub(crate) const DICT_POINTER: UiDict = UiDict {
             name: "altitudeAngle",
             conv: UiConv::Double,
             default: UiDefault::Undef,
+            target: UiTarget::Slot(SLOT_PTR_ALT_ANGLE),
         },
         UiField {
             name: "azimuthAngle",
             conv: UiConv::Double,
             default: UiDefault::Undef,
+            target: UiTarget::Slot(SLOT_PTR_AZ_ANGLE),
         },
         UiField {
             name: "height",
             conv: UiConv::Double,
             default: UiDefault::Float(1.0),
+            target: UiTarget::Slot(SLOT_PTR_HEIGHT),
         },
         UiField {
             name: "isPrimary",
             conv: UiConv::Bool,
             default: UiDefault::Bool(false),
+            target: UiTarget::Slot(SLOT_PTR_IS_PRIMARY),
         },
         UiField {
             name: "persistentDeviceId",
             conv: UiConv::Long,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_PTR_PERSIST_DEV_ID),
         },
         UiField {
             name: "pointerId",
             conv: UiConv::Long,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_PTR_ID),
         },
         UiField {
             name: "pointerType",
             conv: UiConv::DomString,
             default: UiDefault::EmptyStr,
+            target: UiTarget::Slot(SLOT_PTR_TYPE),
         },
         UiField {
             name: "pressure",
             conv: UiConv::Float,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_PTR_PRESSURE),
         },
         UiField {
             name: "tangentialPressure",
             conv: UiConv::Float,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_PTR_TANG_PRESSURE),
         },
         UiField {
             name: "tiltX",
             conv: UiConv::Long,
             default: UiDefault::Undef,
+            target: UiTarget::Slot(SLOT_PTR_TILT_X),
         },
         UiField {
             name: "tiltY",
             conv: UiConv::Long,
             default: UiDefault::Undef,
+            target: UiTarget::Slot(SLOT_PTR_TILT_Y),
         },
         UiField {
             name: "twist",
             conv: UiConv::Long,
             default: UiDefault::Int(0),
+            target: UiTarget::Slot(SLOT_PTR_TWIST),
         },
         UiField {
             name: "width",
             conv: UiConv::Double,
             default: UiDefault::Float(1.0),
+            target: UiTarget::Slot(SLOT_PTR_WIDTH),
         },
     ],
 };
@@ -514,20 +685,6 @@ fn num_or_throw(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>, pre: &str
         return None;
     }
     v.number_value(scope)
-}
-
-pub(crate) fn default_to_js<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    d: UiDefault,
-) -> Local<'s, v8::Value> {
-    match d {
-        UiDefault::Bool(b) => v8::Boolean::new(scope, b).into(),
-        UiDefault::Int(i) => v8::Integer::new(scope, i).into(),
-        UiDefault::Float(f) => v8::Number::new(scope, f).into(),
-        UiDefault::EmptyStr => istr(scope, b"").into(),
-        UiDefault::Null => v8::null(scope).into(),
-        UiDefault::Undef => v8::undefined(scope).into(),
-    }
 }
 
 pub(crate) fn conv_window<'s>(

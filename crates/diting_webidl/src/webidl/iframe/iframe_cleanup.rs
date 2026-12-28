@@ -81,7 +81,7 @@ fn collect_iframe_subtree_info(scope: &v8::PinScope<'_, '_>, root_nid: i32) -> S
     info
 }
 
-fn is_val_from_iframe<'s>(
+pub(super) fn is_val_from_iframe<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     top_global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
@@ -1180,18 +1180,65 @@ pub(crate) fn purge_iframe_dom_side_tables(
                         }
                     }
                 }
+                let mut dead_sheet_urls: HashSet<String> = HashSet::new();
                 {
                     let mut claims = core.sheet_link_claims.borrow_mut();
                     if !claims.is_empty() {
                         for &raw in subtree_nids {
-                            claims.remove(&NodeId::new(raw));
+                            if let Some(url) = claims.remove(&NodeId::new(raw))
+                                && !url.is_empty()
+                            {
+                                dead_sheet_urls.insert(url);
+                            }
                         }
+                        if !dead_sheet_urls.is_empty() {
+                            for active_url in claims.values() {
+                                dead_sheet_urls.remove(active_url);
+                            }
+                        }
+                    }
+                }
+                if !dead_sheet_urls.is_empty() {
+                    let main_hrefs: Vec<String> =
+                        crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+                            let doc_id = dom.0.document();
+                            let mut out = Vec::new();
+                            if let Ok(links) = dom.0.query_selector_all("link[href]") {
+                                for lid in links {
+                                    if dom.0.is_connected(lid)
+                                        && let Some(href) = dom
+                                            .0
+                                            .with_node(lid, |n| {
+                                                n.get_attribute("href").map(str::to_string)
+                                            })
+                                            .flatten()
+                                        && !href.is_empty()
+                                    {
+                                        out.push(href);
+                                    }
+                                }
+                            }
+                            let _ = doc_id;
+                            out
+                        })
+                        .unwrap_or_default();
+                    if !main_hrefs.is_empty() {
+                        dead_sheet_urls.retain(|u| {
+                            !main_hrefs.iter().any(|h| {
+                                let ht = h.trim();
+                                u == ht
+                                    || (!ht.is_empty() && u.ends_with(ht.trim_start_matches('.')))
+                            })
+                        });
                     }
                 }
                 {
                     let mut sheets = core.ext_sheets.borrow_mut();
                     if !sheets.is_empty() {
                         sheets.retain(|k, _| {
+                            if !dead_sheet_urls.is_empty() && dead_sheet_urls.contains(k) {
+                                return false;
+                            }
                             ext_sheet_key_node_id(k).is_none_or(|nid| !subtree_nids.contains(&nid))
                         });
                     }
@@ -1286,6 +1333,14 @@ fn cleanup_iframe_runtime_in_top_ctx(
         old_doc_opt,
         &subtree.all_nids,
     );
+    super::iframe_cleanup_extra::cleanup_live_ranges_and_node_iters(
+        scope,
+        top_global,
+        win_opt,
+        child_ctx_opt,
+        old_doc_opt,
+        &subtree.all_nids,
+    );
     super::iframe_cleanup_extra::cleanup_iframe_nav_state(scope, win_opt);
 
     let disposed_nodes = subtree.all_nids.len();
@@ -1297,6 +1352,14 @@ fn cleanup_iframe_runtime_in_top_ctx(
             let tv = v8::Boolean::new(scope, true);
             priv_set(scope, root, PRIV_IFRAME_DOM_PURGED, tv.into());
         }
+    }
+    if let Some(rnid) = old_root_opt
+        .and_then(|r| crate::dom_wrapper::dom_node_nid(scope, r))
+        .filter(|&n| n >= 0)
+    {
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.purge_iframe_layout_caches(rnid);
+        });
     }
     disposed_nodes
 }

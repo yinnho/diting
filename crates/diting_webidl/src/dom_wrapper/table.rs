@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use v8::Local;
 
-use super::{HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS, html_tag_pair, istr};
+use super::{HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS};
 use crate::dom_direct::{DirectDom, with_dom_tree_ref};
 
 /// Dense vector cap (`1 << 20` = 1,048,576 slots). Nodes beyond this slot index
@@ -21,11 +21,90 @@ pub(super) enum WrapperSlot {
     Weak(v8::Weak<v8::Object>),
 }
 
+const FP_HAS_IFRAMES: u8 = 1 << 0;
+const FP_HAS_SURROGATE: u8 = 1 << 1;
+const FP_HAS_CAPTURE: u8 = 1 << 2;
+const FP_HAS_MEMBRANE: u8 = 1 << 3;
+const FP_HAS_WIN_SELF: u8 = 1 << 4;
+const FP_CE_BINDS: u8 = 1 << 5;
+
+/// Per-isolate fast pointer table in V8 `Isolate::set_data(0)`, eliminating
+/// `_tlv_get_addr` TLS lookups across hot DOM/collection/Fast-API paths.
+/// Jointly owned by `DomWrapperTable` + `FastPtrsOwner` (Isolate slot) so
+/// `SharedIsolate` teardown never UAFs; concurrent multi-VM isolates poison
+/// slot `0` with `MULTI_REALM_SENTINEL` and fall back to `ACTIVE_WEBIDL_REALM`.
+#[repr(C)]
+pub(crate) struct IsolateFastPtrs {
+    pub(crate) alive: Cell<bool>,
+    pub(crate) active: Cell<bool>,
+    pub(crate) multi_realm: Cell<bool>,
+    pub(crate) foreign_doc_state: Cell<i8>,
+    pub(crate) main_doc_is_html: Cell<i8>,
+    pub(crate) flags: Cell<u8>,
+    pub(crate) realm_state: Cell<*const crate::realm_state::WebidlRealmState>,
+    pub(crate) wrappers: Cell<*const RefCell<DomWrapperTable>>,
+    pub(crate) in_click_nids: RefCell<Vec<i32>>,
+}
+impl IsolateFastPtrs {
+    fn new() -> Self {
+        Self {
+            alive: Cell::new(false),
+            active: Cell::new(false),
+            multi_realm: Cell::new(false),
+            foreign_doc_state: Cell::new(-1),
+            main_doc_is_html: Cell::new(-1),
+            flags: Cell::new(0),
+            realm_state: Cell::new(std::ptr::null()),
+            wrappers: Cell::new(std::ptr::null()),
+            in_click_nids: RefCell::new(Vec::new()),
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn set_flag(&self, bit: u8) {
+        self.flags.set(self.flags.get() | bit);
+    }
+    pub(crate) fn invalidate(&self) {
+        self.alive.set(false);
+        self.realm_state.set(std::ptr::null());
+        self.wrappers.set(std::ptr::null());
+        self.foreign_doc_state.set(-1);
+        self.main_doc_is_html.set(-1);
+        self.flags.set(0);
+        if let Ok(mut c) = self.in_click_nids.try_borrow_mut() {
+            c.clear();
+        }
+    }
+}
+struct FastPtrsOwner(#[allow(dead_code)] Rc<IsolateFastPtrs>);
+const ISO_FAST_PTRS_SLOT: u32 = 0;
+const MULTI_REALM_SENTINEL: usize = 1;
+
+pub(super) struct PendingGcQueue {
+    pub(super) flag: Cell<bool>,
+    pub(super) queue: RefCell<Vec<i32>>,
+}
+
+impl PendingGcQueue {
+    fn new() -> Self {
+        Self {
+            flag: Cell::new(false),
+            queue: RefCell::new(Vec::new()),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn push(&self, nid: i32) {
+        if let Ok(mut q) = self.queue.try_borrow_mut() {
+            q.push(nid);
+            self.flag.set(true);
+        }
+    }
+}
+
 pub(crate) struct DomWrapperTable {
     pub(super) dense: Vec<Option<(i32, WrapperSlot)>>,
     pub(super) overflow: HashMap<i32, WrapperSlot>,
-    pub(super) pending_gc: Rc<RefCell<Vec<i32>>>,
-    pub(super) pending_gc_flag: Rc<Cell<bool>>,
+    pub(super) pending_gc: Rc<PendingGcQueue>,
     /// Detached subtree roots kept alive solely because a queued `MutationRecord`
     /// still references them; parked out of `pending_gc` so normal allocations
     /// do not re-scan them quadratically, then re-queued once MO records drain.
@@ -34,27 +113,37 @@ pub(crate) struct DomWrapperTable {
     /// (e.g. while `MutationObserver` is materializing drained `DomMoRecord`s
     /// into V8 objects so detached targets are not freed mid-flush).
     pub(super) gc_defer_depth: Rc<Cell<u32>>,
-    upper_tag_strings: Vec<Option<v8::Global<v8::String>>>,
-    lower_tag_strings: Vec<Option<v8::Global<v8::String>>>,
+    pub(super) upper_tag_strings: Vec<Option<v8::Global<v8::String>>>,
+    pub(super) lower_tag_strings: Vec<Option<v8::Global<v8::String>>>,
+    pub(super) node_name_strings: [Option<v8::Global<v8::String>>; 5],
     /// Per-realm cached C++ `ObjectTemplate` + paired ctor `Function` (keeps
     /// `.prototype` rooted) for plain HTML tags, indexed by `tag_id - 1`.
-    html_tag_templates: Vec<Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>>,
+    pub(super) html_tag_templates:
+        Vec<Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>>,
     /// Per-realm cached C++ `ObjectTemplate` for leaf DOM nodes
     /// (0=Comment, 1=Text, 2=DocumentFragment, 3=HTMLDocument, 4=Document, 5=Node).
-    leaf_dom_templates: [Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>; 6],
+    pub(super) leaf_dom_templates:
+        [Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>; 6],
     /// Per-realm cached native `NodeList` C++ `ObjectTemplate` (+ paired ctor).
     live_nl_template: Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>,
     /// Per-realm cached native `HTMLCollection` C++ `ObjectTemplate` (+ paired ctor).
     live_hc_template: Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>,
     /// Cached `v8::Private::for_api("diting#child-nodes")` for zero-alloc `.childNodes`.
     child_nodes_priv: Option<v8::Global<v8::Private>>,
+    /// Cached internalized `"__parserScriptCeiling"` key for live collections.
+    pub(super) parser_ceil_key: Option<v8::Global<v8::String>>,
+    /// Per-realm cached C++ `ObjectTemplate` (+ paired ctor `Function`) for
+    /// `DOMParser.parseFromString` documents (0 = HTML, 1 = XML).
+    pub(super) dp_doc_templates:
+        [Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>; 2],
     /// Lazily populated O(1) cache mirroring `globalThis.__diting_patch_slots`.
     patch_slots: Vec<Option<v8::Global<v8::Value>>>,
     /// Cached main `document` wrapper and override flag for O(1) `cb_win_doc_get`.
     main_doc: Option<v8::Global<v8::Object>>,
     doc_override_set: bool,
-    foreign_doc_state: i8,
-    main_doc_is_html: i8,
+    pub(super) foreign_doc_state: i8,
+    pub(super) main_doc_is_html: i8,
+    pub(super) has_non_html_doc: bool,
     main_doc_nid: i32,
     main_doc_ct_kind: i8,
     ce_binds_ever: bool,
@@ -80,14 +169,27 @@ pub(crate) struct DomWrapperTable {
     /// so wrappers inside live iframes stay `Strong` across GC cycles just like
     /// main-document connected nodes.
     pub(super) iframe_roots: HashSet<i32>,
+    pub(super) single_iframe_root: i32,
+    /// Cached `iframe_root_nid -> creation_realm_id` map so hot `innerHTML`
+    /// inside live iframes resolves the creation realm in O(1) without JS lookups.
+    pub(super) iframe_root_realms: HashMap<i32, u32>,
     /// Every `NodeId` that currently carries own `_isIframeDocRoot` (live
     /// iframes AND detached `DOMParser` roots). Lets `parentNode` / `parentElement`
     /// / `previousSibling` skip V8 `has_own_property("_isIframeDocRoot")` in O(1)
     /// pure Rust for all other 99.9% of nodes inside iframes.
     pub(super) doc_root_nids: HashSet<i32>,
+    pub(super) single_doc_root: i32,
     /// Refcounted per-iframe/frameless creation-realm prototype maps and node/attr
     /// creation-realm stamps (cleared automatically when subtrees are freed).
     pub(super) creation_realms: super::creation_realm::CreationRealmRegistry,
+    /// Per-realm zero-TLS fast-pointer bundle mirrored in V8 `Isolate::set_data(0)`.
+    pub(crate) fast_ptrs: Rc<IsolateFastPtrs>,
+}
+
+impl Drop for DomWrapperTable {
+    fn drop(&mut self) {
+        self.fast_ptrs.invalidate();
+    }
 }
 
 impl Default for DomWrapperTable {
@@ -101,22 +203,25 @@ impl DomWrapperTable {
         Self {
             dense: Vec::new(),
             overflow: HashMap::new(),
-            pending_gc: Rc::new(RefCell::new(Vec::new())),
-            pending_gc_flag: Rc::new(Cell::new(false)),
+            pending_gc: Rc::new(PendingGcQueue::new()),
             deferred_mo_gc: RefCell::new(Vec::new()),
             gc_defer_depth: Rc::new(Cell::new(0)),
             upper_tag_strings: Vec::new(),
             lower_tag_strings: Vec::new(),
+            node_name_strings: [const { None }; 5],
             html_tag_templates: Vec::new(),
             leaf_dom_templates: [const { None }; 6],
             live_nl_template: None,
             live_hc_template: None,
             child_nodes_priv: None,
+            parser_ceil_key: None,
+            dp_doc_templates: [const { None }; 2],
             patch_slots: Vec::new(),
             main_doc: None,
             doc_override_set: false,
             foreign_doc_state: -1,
             main_doc_is_html: -1,
+            has_non_html_doc: false,
             main_doc_nid: -1,
             main_doc_ct_kind: -1,
             ce_binds_ever: false,
@@ -126,8 +231,12 @@ impl DomWrapperTable {
             has_win_self_override: false,
             has_capture_listeners: false,
             iframe_roots: HashSet::new(),
+            single_iframe_root: -1,
+            iframe_root_realms: HashMap::new(),
             doc_root_nids: HashSet::new(),
+            single_doc_root: -1,
             creation_realms: super::creation_realm::CreationRealmRegistry::new(),
+            fast_ptrs: Rc::new(IsolateFastPtrs::new()),
         }
     }
 
@@ -142,23 +251,18 @@ impl DomWrapperTable {
 
     #[inline]
     fn make_weak(
-        pending_gc: &Rc<RefCell<Vec<i32>>>,
-        pending_gc_flag: &Rc<Cell<bool>>,
+        pending_gc: &Rc<PendingGcQueue>,
         scope: &mut v8::PinScope<'_, '_>,
         nid: i32,
         obj: Local<'_, v8::Object>,
     ) -> WrapperSlot {
-        let q = Rc::clone(pending_gc);
-        let flag = Rc::clone(pending_gc_flag);
+        let pg = Rc::clone(pending_gc);
         let weak = v8::Weak::with_guaranteed_finalizer(
             scope,
             obj,
             Box::new(move || {
                 diting_runtime::op_reg::guard_v8_boundary((), || {
-                    if let Ok(mut pending) = q.try_borrow_mut() {
-                        pending.push(nid);
-                        flag.set(true);
-                    }
+                    pg.push(nid);
                 });
             }),
         );
@@ -167,7 +271,7 @@ impl DomWrapperTable {
 
     /// Immutable fast-path lookup (`&self`). Returns `Err(())` only if a dead
     /// weak slot was found and needs mutable cleanup.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn get_ref<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
@@ -215,10 +319,7 @@ impl DomWrapperTable {
         } else {
             self.overflow.remove(&nid);
         }
-        if let Ok(mut q) = self.pending_gc.try_borrow_mut() {
-            q.push(nid);
-            self.pending_gc_flag.set(true);
-        }
+        self.pending_gc.push(nid);
         None
     }
 
@@ -308,7 +409,7 @@ impl DomWrapperTable {
         nid: i32,
         obj: Local<'_, v8::Object>,
     ) {
-        let slot = Self::make_weak(&self.pending_gc, &self.pending_gc_flag, scope, nid, obj);
+        let slot = Self::make_weak(&self.pending_gc, scope, nid, obj);
         self.store_slot(nid, slot);
     }
 
@@ -397,8 +498,7 @@ impl DomWrapperTable {
                     _ => None,
                 };
                 if let Some(local) = local_opt {
-                    let weak =
-                        Self::make_weak(&self.pending_gc, &self.pending_gc_flag, scope, nid, local);
+                    let weak = Self::make_weak(&self.pending_gc, scope, nid, local);
                     *slot_opt = Some((nid, weak));
                 }
             } else {
@@ -407,104 +507,80 @@ impl DomWrapperTable {
                     _ => None,
                 };
                 if let Some(local) = local_opt {
-                    let weak =
-                        Self::make_weak(&self.pending_gc, &self.pending_gc_flag, scope, nid, local);
+                    let weak = Self::make_weak(&self.pending_gc, scope, nid, local);
                     self.overflow.insert(nid, weak);
                 }
             }
         }
     }
 
-    pub(crate) fn has_live_in_subtree(
-        &mut self,
-        dom: DirectDom<'_>,
-        root: i32,
-        pinned: Option<&HashSet<i32>>,
-    ) -> bool {
-        if root < 0 {
-            return false;
-        }
-        let view = dom.0.read_view();
-        let has_shadow = view.has_shadow_roots();
-        let mut stack = vec![diting_dom::NodeId::new(root as u32)];
-        let mut seen = HashSet::new();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) || seen.len() > 200_000 {
-                continue;
-            }
-            let n = id.raw() as i32;
-            if self.is_live(n) || pinned.is_some_and(|p| p.contains(&n)) {
-                return true;
-            }
-            let Some(node) = view.get(id) else {
-                continue;
-            };
-            let mut child = node.first_child;
-            while let Some(cid) = child {
-                if cid == id {
-                    break;
-                }
-                stack.push(cid);
-                child = view.get(cid).and_then(|cn| cn.next_sibling);
-            }
-            if has_shadow && let Some(sr) = view.shadow_root(id) {
-                stack.push(sr);
-            }
-            if let diting_dom::NodeData::Element {
-                template_contents: Some(tc),
-                ..
-            } = &node.data
-            {
-                stack.push(*tc);
-            }
-        }
-        false
-    }
-
-    #[inline]
+    #[inline(always)]
     pub(crate) fn has_pending_gc(&self) -> bool {
-        self.pending_gc_flag.get()
+        self.pending_gc.flag.get()
     }
 
     #[inline]
     pub(crate) fn take_pending_gc(&self) -> Vec<i32> {
-        self.pending_gc_flag.set(false);
+        self.pending_gc.flag.set(false);
         self.pending_gc
+            .queue
             .try_borrow_mut()
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default()
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn has_iframe_roots(&self) -> bool {
-        !self.iframe_roots.is_empty()
+        self.single_iframe_root != -1
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn is_iframe_root(&self, nid: i32) -> bool {
-        !self.iframe_roots.is_empty() && self.iframe_roots.contains(&nid)
+        let s = self.single_iframe_root;
+        if s >= 0 {
+            s == nid
+        } else {
+            s == -2 && self.iframe_roots.contains(&nid)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_doc_root_nid(&self, nid: i32) -> bool {
+        let s = self.single_doc_root;
+        if s >= 0 {
+            s == nid
+        } else {
+            s == -2 && self.doc_root_nids.contains(&nid)
+        }
     }
 
     #[inline]
-    pub(crate) fn is_doc_root_nid(&self, nid: i32) -> bool {
-        !self.doc_root_nids.is_empty() && self.doc_root_nids.contains(&nid)
+    pub(crate) fn has_surrogate_or_creation_realm(&self, nid: i32) -> bool {
+        self.has_surrogate_attrs
+            || self.creation_realms.is_active()
+            || self.creation_realms.node_realm(nid) != 0
     }
 
     pub(crate) fn clear(&mut self) {
+        self.fast_ptrs.invalidate();
         self.dense.clear();
         self.overflow.clear();
         self.upper_tag_strings.clear();
         self.lower_tag_strings.clear();
+        self.node_name_strings = [const { None }; 5];
         self.html_tag_templates.clear();
         self.leaf_dom_templates = [const { None }; 6];
         self.live_nl_template = None;
         self.live_hc_template = None;
         self.child_nodes_priv = None;
+        self.parser_ceil_key = None;
+        self.dp_doc_templates = [const { None }; 2];
         self.patch_slots.clear();
         self.main_doc = None;
         self.doc_override_set = false;
         self.foreign_doc_state = -1;
         self.main_doc_is_html = -1;
+        self.has_non_html_doc = false;
         self.main_doc_nid = -1;
         self.main_doc_ct_kind = -1;
         self.ce_binds_ever = false;
@@ -514,25 +590,208 @@ impl DomWrapperTable {
         self.has_win_self_override = false;
         self.has_capture_listeners = false;
         self.iframe_roots.clear();
+        self.single_iframe_root = -1;
+        self.iframe_root_realms.clear();
         self.doc_root_nids.clear();
+        self.single_doc_root = -1;
         self.creation_realms.clear();
-        self.pending_gc_flag.set(false);
+        self.pending_gc.flag.set(false);
         self.gc_defer_depth.set(0);
-        if let Ok(mut q) = self.pending_gc.try_borrow_mut() {
+        if let Ok(mut q) = self.pending_gc.queue.try_borrow_mut() {
             q.clear();
         }
     }
 }
 
 // ============================================================================
-// Realm-scoped fast helpers (zero-Rc-clone TLS mirror + Context slot fallback)
+// IsolateFastPtrs (zero-TLS V8 Isolate embedder slot 0) + realm-scoped helpers
 // ============================================================================
+
+#[inline(always)]
+pub(crate) fn fast_ptrs_from_iso(iso: &v8::Isolate) -> Option<&IsolateFastPtrs> {
+    let raw = iso.get_data(ISO_FAST_PTRS_SLOT) as usize;
+    if raw <= MULTI_REALM_SENTINEL {
+        return None;
+    }
+    let fp = unsafe { &*(raw as *const IsolateFastPtrs) };
+    (fp.alive.get() && fp.active.get()).then_some(fp)
+}
+
+#[inline(always)]
+pub(crate) fn with_fast_ptrs<R>(
+    iso: &v8::Isolate,
+    f: impl FnOnce(&IsolateFastPtrs) -> R,
+) -> Option<R> {
+    fast_ptrs_from_iso(iso).map(f)
+}
+
+#[inline(always)]
+pub(crate) fn with_fast_realm<R>(
+    iso: &v8::Isolate,
+    f: impl FnOnce(&crate::realm_state::WebidlRealmState) -> R,
+) -> Option<R> {
+    if let Some(ptr) = with_fast_ptrs(iso, |fp| fp.realm_state.get())
+        && !ptr.is_null()
+    {
+        return Some(f(unsafe { &*ptr }));
+    }
+    crate::realm_state::with_active_realm_ref(iso, f)
+}
+
+#[inline(always)]
+pub(crate) fn with_fast_dom_tree<R>(
+    iso: &v8::Isolate,
+    f: impl FnOnce(DirectDom<'_>) -> R,
+) -> Option<R> {
+    with_fast_realm(iso, |st| {
+        let guard = st.dom_tree.borrow();
+        guard.as_ref().map(|dom| f(DirectDom(dom)))
+    })
+    .flatten()
+}
+
+#[inline(always)]
+pub(crate) fn with_fast_dom_core_tree<R>(
+    iso: &v8::Isolate,
+    f: impl FnOnce(
+        &crate::dom_core::DomCore,
+        &diting_dom::DomTree,
+        &dyn crate::layout_host::LayoutStyleHost,
+    ) -> R,
+) -> Option<R> {
+    with_fast_realm(iso, |st| {
+        let core = st.dom_core.borrow();
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let host_g = st.layout_host.borrow();
+        let host = host_g.as_ref()?;
+        Some(f(&core, dom, host.as_ref()))
+    })
+    .flatten()
+}
+
+/// Bind or reconcile the active realm's [`IsolateFastPtrs`] with `scope`'s
+/// `v8::Isolate` data slot `0`. Skipped during snapshot bake (no `DomTree`).
+pub(crate) fn sync_isolate_fast_ptrs(scope: &mut v8::PinScope<'_, '_>) {
+    let raw = scope.get_data(ISO_FAST_PTRS_SLOT) as usize;
+    if raw == MULTI_REALM_SENTINEL {
+        return;
+    }
+    let Some(st) = crate::realm_state::realm_from_scope(scope) else {
+        return;
+    };
+    if st.dom_tree.borrow().is_none() {
+        return;
+    }
+    let st_ptr = Rc::as_ptr(&st);
+    let wrappers_ptr = Rc::as_ptr(&st.dom_wrappers);
+    let fp = {
+        let t = st.dom_wrappers.borrow();
+        let fp = Rc::clone(&t.fast_ptrs);
+        fp.foreign_doc_state.set(t.foreign_doc_state);
+        fp.main_doc_is_html.set(t.main_doc_is_html);
+        let f = (u8::from(t.has_child_iframes) * FP_HAS_IFRAMES)
+            | (u8::from(t.has_surrogate_attrs) * FP_HAS_SURROGATE)
+            | (u8::from(t.has_capture_listeners) * FP_HAS_CAPTURE)
+            | (u8::from(t.has_membrane_objects) * FP_HAS_MEMBRANE)
+            | (u8::from(t.has_win_self_override) * FP_HAS_WIN_SELF)
+            | (u8::from(t.ce_binds_ever) * FP_CE_BINDS);
+        fp.flags.set(f);
+        fp
+    };
+    let fp_ptr = Rc::as_ptr(&fp) as usize;
+    if raw == fp_ptr {
+        fp.realm_state.set(st_ptr);
+        fp.wrappers.set(wrappers_ptr);
+        fp.alive.set(true);
+        return;
+    }
+    if raw > MULTI_REALM_SENTINEL {
+        let prev = unsafe { &*(raw as *const IsolateFastPtrs) };
+        if prev.alive.get() && prev.realm_state.get() != st_ptr {
+            prev.multi_realm.set(true);
+            fp.multi_realm.set(true);
+            scope.set_data(
+                ISO_FAST_PTRS_SLOT,
+                MULTI_REALM_SENTINEL as *mut std::ffi::c_void,
+            );
+            return;
+        }
+    }
+    fp.realm_state.set(st_ptr);
+    fp.wrappers.set(wrappers_ptr);
+    fp.alive.set(true);
+    scope.set_slot(FastPtrsOwner(fp));
+    scope.set_data(ISO_FAST_PTRS_SLOT, fp_ptr as *mut std::ffi::c_void);
+}
+
+#[inline(always)]
+fn ensure_isolate_fast_ptrs_synced(scope: &mut v8::PinScope<'_, '_>) {
+    let raw = scope.get_data(ISO_FAST_PTRS_SLOT) as usize;
+    if raw == MULTI_REALM_SENTINEL {
+        return;
+    }
+    if raw > MULTI_REALM_SENTINEL {
+        let fp = unsafe { &*(raw as *const IsolateFastPtrs) };
+        if fp.alive.get() && fp.active.get() {
+            return;
+        }
+    }
+    sync_isolate_fast_ptrs(scope);
+}
+
+pub(crate) struct InClickGuard {
+    fp: Rc<IsolateFastPtrs>,
+    nid: i32,
+}
+impl Drop for InClickGuard {
+    fn drop(&mut self) {
+        if let Ok(mut nids) = self.fp.in_click_nids.try_borrow_mut()
+            && let Some(pos) = nids.iter().rposition(|&v| v == self.nid)
+        {
+            nids.swap_remove(pos);
+        }
+    }
+}
+
+pub(crate) fn try_push_in_click(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+) -> Option<InClickGuard> {
+    let fp = with_wrappers_ref(scope, |tbl| Rc::clone(&tbl.borrow().fast_ptrs))?;
+    let mut nids = fp.in_click_nids.borrow_mut();
+    if nids.contains(&nid) {
+        return None;
+    }
+    nids.push(nid);
+    drop(nids);
+    Some(InClickGuard { fp, nid })
+}
+
+#[inline(always)]
+pub(crate) fn wrapper_get_from_tbl<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    tbl: &RefCell<DomWrapperTable>,
+    nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let fast = tbl.borrow().get_ref(scope, nid);
+    match fast {
+        Ok(v) => v,
+        Err(()) => tbl.borrow_mut().get(scope, nid),
+    }
+}
 
 #[inline]
 pub(super) fn with_wrappers_ref<R>(
     scope: &v8::PinScope<'_, '_>,
     f: impl FnOnce(&RefCell<DomWrapperTable>) -> R,
 ) -> Option<R> {
+    if let Some(fp) = fast_ptrs_from_iso(scope) {
+        let w = fp.wrappers.get();
+        if !w.is_null() {
+            return Some(f(unsafe { &*w }));
+        }
+    }
     let mut f_opt = Some(f);
     if let Some(res) = crate::realm_state::with_active_realm_ref(scope, |st| {
         (f_opt.take().unwrap())(&st.dom_wrappers)
@@ -548,6 +807,12 @@ pub(super) fn with_wrappers_ref_mut<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>, &RefCell<DomWrapperTable>) -> R,
 ) -> Option<R> {
+    if let Some(fp) = fast_ptrs_from_iso(scope) {
+        let w = fp.wrappers.get();
+        if !w.is_null() {
+            return Some(f(scope, unsafe { &*w }));
+        }
+    }
     let addr = diting_runtime::isolate_identity(scope);
     let mut f_opt = Some(f);
     if let Some(res) = crate::realm_state::with_active_realm_addr(addr, |st| {
@@ -570,13 +835,14 @@ pub(crate) fn wrapper_get_fast_by_addr<'s>(
     addr: usize,
     nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(hit) = crate::realm_state::with_active_realm_addr(addr, |st| {
-        let tbl = &st.dom_wrappers;
-        let fast = tbl.borrow().get_ref(scope, nid);
-        match fast {
-            Ok(v) => v,
-            Err(()) => tbl.borrow_mut().get(scope, nid),
+    if let Some(fp) = fast_ptrs_from_iso(scope) {
+        let w = fp.wrappers.get();
+        if !w.is_null() {
+            return wrapper_get_from_tbl(scope, unsafe { &*w }, nid);
         }
+    }
+    if let Some(hit) = crate::realm_state::with_active_realm_addr(addr, |st| {
+        wrapper_get_from_tbl(scope, &st.dom_wrappers, nid)
     }) {
         return hit;
     }
@@ -588,14 +854,7 @@ pub(crate) fn wrapper_get_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    with_wrappers_ref_mut(scope, |scope, tbl| {
-        let hit = tbl.borrow().get_ref(scope, nid);
-        match hit {
-            Ok(v) => v,
-            Err(()) => tbl.borrow_mut().get(scope, nid),
-        }
-    })
-    .flatten()
+    with_wrappers_ref_mut(scope, |scope, tbl| wrapper_get_from_tbl(scope, tbl, nid)).flatten()
 }
 
 #[inline]
@@ -624,117 +883,6 @@ pub(crate) fn detached_append_realm_ready(scope: &v8::PinScope<'_, '_>) -> Optio
     with_wrappers_ref(scope, |tbl| {
         let t = tbl.borrow();
         (t.foreign_doc_state == 0).then(|| t.has_pending_gc())
-    })
-    .flatten()
-}
-
-#[inline]
-pub(crate) fn cached_html_tag_str<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    tag_id: u8,
-    upper: bool,
-) -> Option<Local<'s, v8::String>> {
-    let (lower_s, upper_s) = html_tag_pair(tag_id)?;
-    let idx = (tag_id - 1) as usize;
-    let cached = with_wrappers_ref_mut(scope, |scope, tbl| {
-        let hit = {
-            let t = tbl.borrow();
-            let vec = if upper {
-                &t.upper_tag_strings
-            } else {
-                &t.lower_tag_strings
-            };
-            vec.get(idx)
-                .and_then(|o| o.as_ref())
-                .map(|g| Local::new(scope, g))
-        };
-        if let Some(s) = hit {
-            return s;
-        }
-        let s = istr(
-            scope,
-            if upper {
-                upper_s.as_bytes()
-            } else {
-                lower_s.as_bytes()
-            },
-        );
-        let mut t = tbl.borrow_mut();
-        let vec = if upper {
-            &mut t.upper_tag_strings
-        } else {
-            &mut t.lower_tag_strings
-        };
-        if vec.len() <= idx {
-            vec.resize_with(KNOWN_HTML_TAGS.len(), || None);
-        }
-        vec[idx] = Some(v8::Global::new(scope, s));
-        s
-    });
-    Some(cached.unwrap_or_else(|| {
-        istr(
-            scope,
-            if upper {
-                upper_s.as_bytes()
-            } else {
-                lower_s.as_bytes()
-            },
-        )
-    }))
-}
-
-/// Merged single-TLS-hop fast path for `Element.prototype.tagName` on known HTML
-/// tags: checks `foreign_doc_state == 0 && main_doc_is_html >= 0` AND fetches (or
-/// lazily populates) the cached tag string in ONE `DomWrapperTable` access.
-#[inline]
-pub(crate) fn cached_html_tag_str_if_main<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    tag_id: u8,
-) -> Option<Local<'s, v8::String>> {
-    let (lower_s, upper_s) = html_tag_pair(tag_id)?;
-    let idx = (tag_id - 1) as usize;
-    with_wrappers_ref_mut(scope, |scope, tbl| {
-        let fast = {
-            let t = tbl.borrow();
-            if t.foreign_doc_state != 0 || t.main_doc_is_html < 0 {
-                return None;
-            }
-            let upper = t.main_doc_is_html != 0;
-            let vec = if upper {
-                &t.upper_tag_strings
-            } else {
-                &t.lower_tag_strings
-            };
-            (
-                upper,
-                vec.get(idx)
-                    .and_then(|o| o.as_ref())
-                    .map(|g| Local::new(scope, g)),
-            )
-        };
-        if let Some(s) = fast.1 {
-            return Some(s);
-        }
-        let upper = fast.0;
-        let s = istr(
-            scope,
-            if upper {
-                upper_s.as_bytes()
-            } else {
-                lower_s.as_bytes()
-            },
-        );
-        let mut t = tbl.borrow_mut();
-        let vec = if upper {
-            &mut t.upper_tag_strings
-        } else {
-            &mut t.lower_tag_strings
-        };
-        if vec.len() <= idx {
-            vec.resize_with(KNOWN_HTML_TAGS.len(), || None);
-        }
-        vec[idx] = Some(v8::Global::new(scope, s));
-        Some(s)
     })
     .flatten()
 }
@@ -787,6 +935,9 @@ pub(crate) fn cached_leaf_dom_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     slot: usize,
 ) -> Option<Local<'s, v8::ObjectTemplate>> {
+    if slot == 4 {
+        super::table_gc::mark_non_html_doc_present(scope);
+    }
     with_wrappers_ref(scope, |tbl| {
         tbl.borrow()
             .leaf_dom_templates
@@ -805,7 +956,11 @@ pub(crate) fn store_leaf_dom_template(
     alloc_fn: Local<'_, v8::Function>,
 ) {
     let _ = with_wrappers_ref(scope, |tbl| {
-        if let Some(entry) = tbl.borrow_mut().leaf_dom_templates.get_mut(slot) {
+        let mut t = tbl.borrow_mut();
+        if slot == 4 {
+            t.has_non_html_doc = true;
+        }
+        if let Some(entry) = t.leaf_dom_templates.get_mut(slot) {
             *entry = Some((
                 v8::Global::new(scope, tmpl),
                 v8::Global::new(scope, alloc_fn),
@@ -814,59 +969,45 @@ pub(crate) fn store_leaf_dom_template(
     });
 }
 
-#[inline]
-pub(crate) fn cached_live_nl_template<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-) -> Option<Local<'s, v8::ObjectTemplate>> {
-    with_wrappers_ref(scope, |tbl| {
-        tbl.borrow()
-            .live_nl_template
-            .as_ref()
-            .map(|(g, _)| Local::new(scope, g))
-    })
-    .flatten()
+macro_rules! cached_opt_tmpl {
+    ($get:ident, $set:ident, $field:ident) => {
+        #[inline]
+        pub(crate) fn $get<'s>(
+            scope: &mut v8::PinScope<'s, '_>,
+        ) -> Option<Local<'s, v8::ObjectTemplate>> {
+            with_wrappers_ref(scope, |tbl| {
+                tbl.borrow()
+                    .$field
+                    .as_ref()
+                    .map(|(g, _)| Local::new(scope, g))
+            })
+            .flatten()
+        }
+        #[inline]
+        pub(crate) fn $set(
+            scope: &mut v8::PinScope<'_, '_>,
+            tmpl: Local<'_, v8::ObjectTemplate>,
+            alloc_fn: Local<'_, v8::Function>,
+        ) {
+            let _ = with_wrappers_ref(scope, |tbl| {
+                tbl.borrow_mut().$field = Some((
+                    v8::Global::new(scope, tmpl),
+                    v8::Global::new(scope, alloc_fn),
+                ));
+            });
+        }
+    };
 }
-
-#[inline]
-pub(crate) fn store_live_nl_template(
-    scope: &mut v8::PinScope<'_, '_>,
-    tmpl: Local<'_, v8::ObjectTemplate>,
-    alloc_fn: Local<'_, v8::Function>,
-) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().live_nl_template = Some((
-            v8::Global::new(scope, tmpl),
-            v8::Global::new(scope, alloc_fn),
-        ));
-    });
-}
-
-#[inline]
-pub(crate) fn cached_live_hc_template<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-) -> Option<Local<'s, v8::ObjectTemplate>> {
-    with_wrappers_ref(scope, |tbl| {
-        tbl.borrow()
-            .live_hc_template
-            .as_ref()
-            .map(|(g, _)| Local::new(scope, g))
-    })
-    .flatten()
-}
-
-#[inline]
-pub(crate) fn store_live_hc_template(
-    scope: &mut v8::PinScope<'_, '_>,
-    tmpl: Local<'_, v8::ObjectTemplate>,
-    alloc_fn: Local<'_, v8::Function>,
-) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().live_hc_template = Some((
-            v8::Global::new(scope, tmpl),
-            v8::Global::new(scope, alloc_fn),
-        ));
-    });
-}
+cached_opt_tmpl!(
+    cached_live_nl_template,
+    store_live_nl_template,
+    live_nl_template
+);
+cached_opt_tmpl!(
+    cached_live_hc_template,
+    store_live_hc_template,
+    live_hc_template
+);
 
 #[inline]
 pub(crate) fn cached_child_nodes_priv<'s>(
@@ -881,14 +1022,14 @@ pub(crate) fn cached_child_nodes_priv<'s>(
         if let Some(pk) = hit {
             return pk;
         }
-        let k = istr(scope, b"diting#child-nodes");
+        let k = super::istr(scope, b"diting#child-nodes");
         let pk = v8::Private::for_api(scope, Some(k));
         tbl.borrow_mut().child_nodes_priv = Some(v8::Global::new(scope, pk));
         pk
     }) {
         return pk;
     }
-    let k = istr(scope, b"diting#child-nodes");
+    let k = super::istr(scope, b"diting#child-nodes");
     v8::Private::for_api(scope, Some(k))
 }
 
@@ -931,8 +1072,10 @@ pub(crate) fn cached_patch_slots_len(scope: &v8::PinScope<'_, '_>) -> usize {
 pub(crate) fn cached_main_doc_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
 ) -> Option<Local<'s, v8::Object>> {
-    with_wrappers_ref(scope, |tbl| {
-        let t = tbl.borrow();
+    // Always consult `with_active_realm_ref` here so a freshly created second VM
+    // on a `SharedIsolate` never sees another VM's cached `document` wrapper.
+    crate::realm_state::with_active_realm_ref(scope, |st| {
+        let t = st.dom_wrappers.borrow();
         if t.doc_override_set {
             return None;
         }
@@ -943,8 +1086,9 @@ pub(crate) fn cached_main_doc_fast<'s>(
 
 #[inline]
 pub(crate) fn store_cached_main_doc(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().main_doc = Some(v8::Global::new(scope, doc));
+    sync_isolate_fast_ptrs(scope);
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.dom_wrappers.borrow_mut().main_doc = Some(v8::Global::new(scope, doc));
     });
 }
 
@@ -955,68 +1099,36 @@ pub(crate) fn set_doc_override_active(scope: &v8::PinScope<'_, '_>, active: bool
     });
 }
 
-#[inline]
-pub(crate) fn has_membrane_objects(scope: &v8::PinScope<'_, '_>) -> bool {
-    with_wrappers_ref(scope, |tbl| tbl.borrow().has_membrane_objects).unwrap_or(true)
+macro_rules! realm_bool_flag {
+    ($get:ident, $vis:vis $set:ident, $field:ident, $bit:expr) => {
+        #[inline]
+        pub(crate) fn $get(scope: &v8::PinScope<'_, '_>) -> bool {
+            if let Some(fp) = fast_ptrs_from_iso(scope) {
+                return (fp.flags.get() & $bit) != 0;
+            }
+            with_wrappers_ref(scope, |tbl| tbl.borrow().$field).unwrap_or(true)
+        }
+        #[inline]
+        $vis fn $set(scope: &v8::PinScope<'_, '_>) {
+            let _ = with_wrappers_ref(scope, |tbl| {
+                let mut t = tbl.borrow_mut();
+                t.$field = true;
+                t.fast_ptrs.set_flag($bit);
+            });
+        }
+    };
 }
-
-#[inline]
-pub(crate) fn mark_membrane_objects_present(scope: &v8::PinScope<'_, '_>) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().has_membrane_objects = true;
-    });
-}
-
-#[inline]
-pub(crate) fn has_child_iframes(scope: &v8::PinScope<'_, '_>) -> bool {
-    with_wrappers_ref(scope, |tbl| tbl.borrow().has_child_iframes).unwrap_or(true)
-}
-
-#[inline]
-pub(crate) fn mark_child_iframes_present(scope: &v8::PinScope<'_, '_>) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().has_child_iframes = true;
-    });
-}
-
-#[inline]
-pub(crate) fn has_surrogate_attrs(scope: &v8::PinScope<'_, '_>) -> bool {
-    with_wrappers_ref(scope, |tbl| tbl.borrow().has_surrogate_attrs).unwrap_or(true)
-}
-
-#[inline]
-pub(crate) fn mark_surrogate_attrs_present(scope: &v8::PinScope<'_, '_>) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().has_surrogate_attrs = true;
-    });
-}
-
-#[inline]
-pub(crate) fn has_win_self_override(scope: &v8::PinScope<'_, '_>) -> bool {
-    with_wrappers_ref(scope, |tbl| tbl.borrow().has_win_self_override).unwrap_or(true)
-}
-
-#[inline]
-pub fn mark_win_self_override(scope: &v8::PinScope<'_, '_>) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().has_win_self_override = true;
-    });
-}
-
-#[inline]
-pub(crate) fn has_capture_listeners(scope: &v8::PinScope<'_, '_>) -> bool {
-    with_wrappers_ref(scope, |tbl| tbl.borrow().has_capture_listeners).unwrap_or(true)
-}
-
-#[inline]
-pub(crate) fn mark_capture_listeners_present(scope: &v8::PinScope<'_, '_>) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().has_capture_listeners = true;
-    });
-}
+realm_bool_flag!(has_membrane_objects, pub(crate) mark_membrane_objects_present, has_membrane_objects, FP_HAS_MEMBRANE);
+realm_bool_flag!(has_child_iframes, pub(crate) mark_child_iframes_present, has_child_iframes, FP_HAS_IFRAMES);
+realm_bool_flag!(has_surrogate_attrs, pub(crate) mark_surrogate_attrs_present, has_surrogate_attrs, FP_HAS_SURROGATE);
+realm_bool_flag!(has_win_self_override, pub mark_win_self_override, has_win_self_override, FP_HAS_WIN_SELF);
+realm_bool_flag!(has_capture_listeners, pub(crate) mark_capture_listeners_present, has_capture_listeners, FP_HAS_CAPTURE);
 
 #[inline]
 pub(crate) fn cached_realm_doc_flags(scope: &v8::PinScope<'_, '_>) -> Option<(i8, i8)> {
+    if let Some(fp) = fast_ptrs_from_iso(scope) {
+        return Some((fp.foreign_doc_state.get(), fp.main_doc_is_html.get()));
+    }
     with_wrappers_ref(scope, |tbl| {
         let t = tbl.borrow();
         (t.foreign_doc_state, t.main_doc_is_html)
@@ -1029,6 +1141,7 @@ pub(crate) fn set_cached_foreign_doc_state(scope: &v8::PinScope<'_, '_>, level: 
         let mut t = tbl.borrow_mut();
         if (level as i8) > t.foreign_doc_state {
             t.foreign_doc_state = level as i8;
+            t.fast_ptrs.foreign_doc_state.set(level as i8);
         }
     });
 }
@@ -1036,7 +1149,10 @@ pub(crate) fn set_cached_foreign_doc_state(scope: &v8::PinScope<'_, '_>, level: 
 #[inline]
 pub(crate) fn set_cached_main_doc_is_html(scope: &v8::PinScope<'_, '_>, is_html: bool) {
     let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().main_doc_is_html = i8::from(is_html);
+        let mut t = tbl.borrow_mut();
+        let v = i8::from(is_html);
+        t.main_doc_is_html = v;
+        t.fast_ptrs.main_doc_is_html.set(v);
     });
 }
 
@@ -1080,19 +1196,25 @@ pub(crate) fn reset_cached_main_doc_info(scope: &v8::PinScope<'_, '_>) {
         t.main_doc_nid = -1;
         t.main_doc_ct_kind = -1;
         t.main_doc_is_html = -1;
+        t.fast_ptrs.main_doc_is_html.set(-1);
         t.main_doc = None;
     });
 }
 
 #[inline]
 pub(crate) fn cached_ce_binds_ever_fast(scope: &v8::PinScope<'_, '_>) -> Option<bool> {
+    if let Some(fp) = fast_ptrs_from_iso(scope) {
+        return Some((fp.flags.get() & FP_CE_BINDS) != 0);
+    }
     with_wrappers_ref(scope, |tbl| tbl.borrow().ce_binds_ever)
 }
 
 #[inline]
 pub(crate) fn set_cached_ce_binds_ever(scope: &v8::PinScope<'_, '_>) {
     let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().ce_binds_ever = true;
+        let mut t = tbl.borrow_mut();
+        t.ce_binds_ever = true;
+        t.fast_ptrs.set_flag(FP_CE_BINDS);
     });
 }
 
@@ -1101,6 +1223,7 @@ pub(crate) fn wrapper_birth(
     nid: i32,
     obj: Local<'_, v8::Object>,
 ) {
+    ensure_isolate_fast_ptrs_synced(scope);
     let Some(table) = resolve_wrappers(scope) else {
         return;
     };
@@ -1163,27 +1286,46 @@ pub(crate) fn collect_live_subtree_wrappers<'s>(
     out
 }
 
-#[inline]
-pub(crate) fn wrapper_insert_weak(
+fn wrapper_insert_impl(
     scope: &mut v8::PinScope<'_, '_>,
     nid: i32,
     obj: Local<'_, v8::Object>,
+    strong: bool,
 ) {
+    ensure_isolate_fast_ptrs_synced(scope);
     let need_drain = with_wrappers_ref_mut(scope, |scope, tbl| {
         let mut t = tbl.borrow_mut();
         if t.has_pending_gc() {
             true
         } else {
-            t.insert_weak(scope, nid, obj);
+            if strong {
+                t.insert_strong(scope, nid, obj);
+            } else {
+                t.insert_weak(scope, nid, obj);
+            }
             false
         }
     });
     if need_drain == Some(true) {
         drain_pending_gc(scope);
         let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
-            tbl.borrow_mut().insert_weak(scope, nid, obj);
+            let mut t = tbl.borrow_mut();
+            if strong {
+                t.insert_strong(scope, nid, obj);
+            } else {
+                t.insert_weak(scope, nid, obj);
+            }
         });
     }
+}
+
+#[inline]
+pub(crate) fn wrapper_insert_weak(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+    obj: Local<'_, v8::Object>,
+) {
+    wrapper_insert_impl(scope, nid, obj, false);
 }
 
 #[inline]
@@ -1192,21 +1334,7 @@ pub(crate) fn wrapper_insert_strong(
     nid: i32,
     obj: Local<'_, v8::Object>,
 ) {
-    let need_drain = with_wrappers_ref_mut(scope, |scope, tbl| {
-        let mut t = tbl.borrow_mut();
-        if t.has_pending_gc() {
-            true
-        } else {
-            t.insert_strong(scope, nid, obj);
-            false
-        }
-    });
-    if need_drain == Some(true) {
-        drain_pending_gc(scope);
-        let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
-            tbl.borrow_mut().insert_strong(scope, nid, obj);
-        });
-    }
+    wrapper_insert_impl(scope, nid, obj, true);
 }
 
 #[inline]
@@ -1281,9 +1409,9 @@ pub(crate) fn requeue_deferred_mo_gc(scope: &v8::PinScope<'_, '_>) {
         if mo_q.is_empty() {
             return;
         }
-        if let Ok(mut q) = t.pending_gc.try_borrow_mut() {
+        if let Ok(mut q) = t.pending_gc.queue.try_borrow_mut() {
             q.extend(mo_q.drain(..));
-            t.pending_gc_flag.set(true);
+            t.pending_gc.flag.set(true);
         };
     });
 }
@@ -1294,4 +1422,110 @@ pub(crate) fn has_surrogate_attrs_by_addr(addr: usize) -> bool {
         st.dom_wrappers.borrow().has_surrogate_attrs
     })
     .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod fast_ptrs_tests {
+    use super::*;
+    use diting_dom::DomTree;
+    use diting_runtime::vm::{SharedIsolate, Vm};
+
+    #[test]
+    fn isolate_fast_ptrs_teardown_and_shared_isolate_safety() {
+        let shared = SharedIsolate::new();
+
+        // 1. Single VM populates IsolateFastPtrs slot 0.
+        let mut vm_a = Vm::new_in_shared_isolate(Rc::clone(&shared));
+        let dom_a = DomTree::new();
+        let a_root = dom_a.document().raw() as i32;
+        crate::realm_state::set_dom_tree(&mut vm_a, Some(dom_a));
+        vm_a.with_scope(|scope| {
+            sync_isolate_fast_ptrs(scope);
+            assert!(fast_ptrs_from_iso(scope).is_some());
+            assert_eq!(
+                with_fast_dom_tree(scope, |h| h.0.document().raw() as i32),
+                Some(a_root)
+            );
+            // Re-entrancy guard prevents duplicate click on same nid, then frees cleanly.
+            let g1 = try_push_in_click(scope, 42).expect("first push succeeds");
+            assert!(
+                try_push_in_click(scope, 42).is_none(),
+                "reentrant click blocked"
+            );
+            drop(g1);
+            assert!(try_push_in_click(scope, 42).is_some(), "popped on drop");
+        });
+
+        // 2. Second concurrent VM on the SAME SharedIsolate poisons slot 0 with
+        //    MULTI_REALM_SENTINEL so there is ZERO cross-realm leakage.
+        let mut vm_b = Vm::new_in_shared_isolate(Rc::clone(&shared));
+        let dom_b = DomTree::new();
+        let b_div = dom_b
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("div"), false);
+        dom_b.append_child(dom_b.document(), b_div);
+        let b_div_nid = b_div.raw() as i32;
+        crate::realm_state::set_dom_tree(&mut vm_b, Some(dom_b));
+        vm_b.with_scope(|scope| {
+            // Even BEFORE vm_b calls sync_isolate_fast_ptrs, slot 0 still holds
+            // vm_a's pointer whose `active` bit was cleared on vm_a's turn exit:
+            // vm_b must NEVER read vm_a's DomTree!
+            assert!(
+                fast_ptrs_from_iso(scope).is_none(),
+                "inactive sibling realm slot 0 pointer must not fire on vm_b entry"
+            );
+            assert_eq!(
+                with_fast_dom_tree(scope, |h| h.first_child(h.0.document().raw() as i32)),
+                Some(b_div_nid)
+            );
+            sync_isolate_fast_ptrs(scope);
+            assert!(
+                fast_ptrs_from_iso(scope).is_none(),
+                "concurrent multi-VM isolate must disable slot 0 fast ptr"
+            );
+            // Fallback still resolves vm_b's own DomTree cleanly.
+            assert_eq!(
+                with_fast_dom_tree(scope, |h| h.first_child(h.0.document().raw() as i32)),
+                Some(b_div_nid)
+            );
+        });
+
+        // 3. Dropping vm_a while vm_b remains alive must NOT UAF during GC or eval.
+        drop(vm_a);
+        vm_b.with_scope(|scope| {
+            scope.low_memory_notification();
+            assert!(fast_ptrs_from_iso(scope).is_none());
+            assert_eq!(
+                with_fast_dom_tree(scope, |h| h.first_child(h.0.document().raw() as i32)),
+                Some(b_div_nid)
+            );
+        });
+        drop(vm_b);
+    }
+
+    #[test]
+    fn isolate_fast_ptrs_sequential_reuse_without_uaf() {
+        let shared = SharedIsolate::new();
+        {
+            let mut vm1 = Vm::new_in_shared_isolate(Rc::clone(&shared));
+            crate::realm_state::set_dom_tree(&mut vm1, Some(DomTree::new()));
+            vm1.with_scope(|scope| {
+                sync_isolate_fast_ptrs(scope);
+                assert!(fast_ptrs_from_iso(scope).is_some());
+            });
+        }
+        // vm1 dropped -> its IsolateFastPtrs is invalidated; vm2 reuses slot 0 safely.
+        let mut vm2 = Vm::new_in_shared_isolate(Rc::clone(&shared));
+        crate::realm_state::set_dom_tree(&mut vm2, Some(DomTree::new()));
+        vm2.with_scope(|scope| {
+            assert!(
+                fast_ptrs_from_iso(scope).is_none(),
+                "dropped vm1 fast_ptrs must report alive == false"
+            );
+            sync_isolate_fast_ptrs(scope);
+            assert!(
+                fast_ptrs_from_iso(scope).is_some(),
+                "vm2 cleanly reclaims slot 0 after vm1 drop"
+            );
+        });
+    }
 }

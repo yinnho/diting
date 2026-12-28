@@ -4,14 +4,14 @@
 
 use v8::Local;
 
-use super::domcore_node::{nid_val, wrap_node};
+use super::domcore_node::nid_val;
 pub(crate) use super::live_collections_html::{
     collect_descendant_elements_sel, eval_live_spec, get_or_create_doc_collection,
     get_or_create_live_children, make_live_html_collection,
 };
 use crate::dom_wrapper::{
     DOM_BRAND_DOCUMENT, DOM_PTR_TAG, cached_child_nodes_priv, cached_live_nl_template,
-    dom_node_nid_and_brand, store_live_nl_template, wrapper_get_fast,
+    dom_node_nid_and_brand, store_live_nl_template,
 };
 use crate::layout_host::has_layout_host;
 use crate::webidl::core::value_families::object_create;
@@ -131,14 +131,9 @@ pub(crate) fn live_children_of<'s>(
                 if cid < 0 {
                     continue;
                 }
-                if let Some(hit) = wrapper_get_fast(scope, cid) {
-                    out.push(hit.into());
-                } else {
-                    let id_v: Local<v8::Value> = v8::Integer::new(scope, cid).into();
-                    let w = wrap_node(scope, global, id_v);
-                    if w.boolean_value(scope) {
-                        out.push(w);
-                    }
+                let w = super::dom_wrap_sel::wrap_nid_fast(scope, global, cid);
+                if !w.is_null_or_undefined() {
+                    out.push(w);
                 }
             }
         }
@@ -240,18 +235,112 @@ fn live_nl_items<'s>(
 /// Returns `None` when the DomTree epoch op is unavailable (so caching degrades
 /// safely to live recomputation).
 #[inline]
+fn live_cache_stamp_epochs(scope: &v8::PinScope<'_, '_>) -> Option<(u64, u64)> {
+    crate::dom_wrapper::with_fast_realm(scope, |st| {
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let dom_ep = crate::dom_direct::DirectDom(dom).dom_mutation_epoch();
+        let js_ep = st.dom_core.borrow().mutation_epoch();
+        Some((dom_ep, js_ep))
+    })
+    .flatten()
+}
+
+#[inline]
+pub(super) fn hc_cache_stamp_for_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    fast_nid: Option<i32>,
+) -> Option<(u64, u64, i32)> {
+    let (dom_ep, js_ep, check_ceil) = crate::dom_wrapper::with_fast_realm(scope, |st| {
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let dd = crate::dom_direct::DirectDom(dom);
+        let dom_ep = dd.dom_mutation_epoch();
+        let js_ep = st.dom_core.borrow().mutation_epoch();
+        // `__parserScriptCeiling` only filters main-document parser-inserted
+        // scripts; detached & iframe trees skip the V8 property lookup entirely
+        // (and avoid triggering iframe `WindowProperties` Proxy traps).
+        let check_ceil = fast_nid.is_none_or(|n| dd.is_connected(n));
+        Some((dom_ep, js_ep, check_ceil))
+    })
+    .flatten()?;
+    if !check_ceil {
+        return Some((dom_ep, js_ep, -1));
+    }
+    let ceil_obj = if crate::dom_wrapper::has_child_iframes(scope) {
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+            .unwrap_or_else(|| Local::new(scope, global))
+    } else {
+        Local::new(scope, global)
+    };
+    let ck = crate::dom_wrapper::cached_parser_ceil_key(scope);
+    let ceil = if ceil_obj.has_own_property(scope, ck.into()) == Some(true) {
+        ceil_obj
+            .get(scope, ck.into())
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(-1)
+    } else {
+        -1
+    };
+    Some((dom_ep, js_ep, ceil))
+}
+
+#[inline]
 pub(crate) fn live_cache_stamp_raw(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<(u64, u64, i32)> {
-    let dom_ep = crate::dom_direct::with_dom_tree_ref(scope, |h| h.dom_mutation_epoch())?;
-    let js_ep = crate::dom_core::with_dom_core_ref(scope, |c| c.mutation_epoch()).unwrap_or(0);
-    let ck = crate::webidl::core::v8_util::istr(scope, b"__parserScriptCeiling");
-    let ceil = global
-        .get(scope, ck.into())
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    Some((dom_ep, js_ep, ceil))
+    hc_cache_stamp_for_nid(scope, global, None)
+}
+
+/// Zero-stack-allocation stackless preorder descendant element collector.
+pub(super) fn collect_descendant_nids_stackless(
+    scope: &v8::PinScope<'_, '_>,
+    root_nid: i32,
+    mut pred: impl FnMut(&diting_dom::tree::Node, &diting_dom::diting_html5ever::QualName) -> bool,
+) -> Option<Vec<i32>> {
+    if root_nid < 0 {
+        return None;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let root = diting_dom::NodeId::new(root_nid as u32);
+        let root_node = rv.get(root)?;
+        let Some(mut cur) = root_node.first_child else {
+            return Some(Vec::new());
+        };
+        let mut out = Vec::with_capacity(32);
+        while let Some(node) = rv.get(cur) {
+            if let diting_dom::NodeData::Element { name, .. } = &node.data
+                && pred(node, name)
+            {
+                out.push(cur.raw() as i32);
+            }
+            if let Some(child) = node.first_child
+                && child != cur
+            {
+                cur = child;
+                continue;
+            }
+            loop {
+                if cur == root {
+                    return Some(out);
+                }
+                let n = rv.get(cur);
+                if let Some(next) = n.and_then(|x| x.next_sibling) {
+                    cur = next;
+                    break;
+                }
+                match n.and_then(|x| x.parent) {
+                    Some(p) if p != cur => cur = p,
+                    _ => return Some(out),
+                }
+            }
+        }
+        Some(out)
+    })
+    .flatten()
 }
 
 pub(crate) fn live_cache_stamp(
@@ -316,11 +405,8 @@ pub(super) fn vec_to_v8_array<'s, T: Into<Local<'s, v8::Value>>>(
     items: Vec<T>,
     scope: &mut v8::PinScope<'s, '_>,
 ) -> Local<'s, v8::Array> {
-    let arr = v8::Array::new(scope, items.len() as i32);
-    for (i, v) in items.into_iter().enumerate() {
-        arr.set_index(scope, i as u32, v.into());
-    }
-    arr
+    let vals: Vec<Local<'s, v8::Value>> = items.into_iter().map(Into::into).collect();
+    v8::Array::new_with_elements(scope, &vals)
 }
 
 fn live_nl_array<'s>(
@@ -440,17 +526,28 @@ fn native_nl_items<'s>(
     }
 }
 
-fn native_nl_array<'s>(
+fn native_nl_array_packed<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     holder: Local<'_, v8::Object>,
     owner: Local<'_, v8::Object>,
     kind: i32,
+    packed: usize,
 ) -> Local<'s, v8::Array> {
+    let has_fast_nid = (packed & NL_HAS_FAST_NID_BIT) != 0;
     let can_cache = kind != NL_KIND_LABELS
-        && (dom_node_nid_and_brand(scope, owner).is_some() || nid_val(scope, owner).is_number());
+        && (has_fast_nid
+            || dom_node_nid_and_brand(scope, owner).is_some()
+            || nid_val(scope, owner).is_number());
     let stamp = can_cache
-        .then(|| live_cache_stamp_raw(scope, global))
+        .then(|| {
+            if kind == NL_KIND_CHILD_NODES {
+                // `live_children_of` never consults `__parserScriptCeiling`.
+                live_cache_stamp_epochs(scope).map(|(d, j)| (d, j, -1))
+            } else {
+                live_cache_stamp_raw(scope, global)
+            }
+        })
         .flatten();
     if let Some(arr) = stamp.and_then(|st| native_nl_read_cache(scope, holder, st)) {
         return arr;
@@ -460,6 +557,17 @@ fn native_nl_array<'s>(
         native_nl_store_cache(holder, st, arr);
     }
     arr
+}
+
+fn native_nl_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    holder: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+    kind: i32,
+) -> Local<'s, v8::Array> {
+    let packed = read_nl_packed_field(holder).unwrap_or(0);
+    native_nl_array_packed(scope, global, holder, owner, kind, packed)
 }
 
 #[inline]
@@ -497,7 +605,8 @@ fn with_nl_holder_realm<R>(
     f: impl FnOnce(&mut v8::PinScope<'_, '_>, Local<'_, v8::Object>) -> R,
 ) -> R {
     let cur_ctx = scope.get_current_context();
-    if let Some(owner_ctx) = holder.get_creation_context(scope)
+    if crate::dom_wrapper::has_child_iframes(scope)
+        && let Some(owner_ctx) = holder.get_creation_context(scope)
         && owner_ctx != cur_ctx
     {
         let cscope = &mut v8::ContextScope::new(scope, owner_ctx);
@@ -516,11 +625,35 @@ fn nl_idx_getter(
 ) -> v8::Intercepted {
     diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
         let holder = args.holder();
-        let Some((owner, kind)) = native_nl_parts(scope, holder) else {
+        let Some(packed) = read_nl_packed_field(holder) else {
+            return v8::Intercepted::kNo;
+        };
+        let kind = ((packed >> 32) & 0x7) as i32;
+        // Ultra-fast cache-hit path for `childNodes[i]` (e.g. `...body.childNodes`
+        // spread): avoids `owner` unpack, `get_current_context`, and
+        // `get_creation_context` when epoch cache is already warm.
+        if kind == NL_KIND_CHILD_NODES
+            && (packed & NL_HAS_FAST_NID_BIT) != 0
+            && let Some((dom_ep, js_ep)) = live_cache_stamp_epochs(scope)
+            && let Some(arr) = native_nl_read_cache(scope, holder, (dom_ep, js_ep, -1))
+        {
+            if index < arr.length()
+                && let Some(v) = arr.get_index(scope, index)
+            {
+                rv.set(v);
+                return v8::Intercepted::kYes;
+            }
+            return v8::Intercepted::kNo;
+        }
+        let Some(owner) = holder
+            .get_internal_field(scope, 0)
+            .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+            .and_then(as_obj)
+        else {
             return v8::Intercepted::kNo;
         };
         with_nl_holder_realm(scope, holder, |rscope, global| {
-            let arr = native_nl_array(rscope, global, holder, owner, kind);
+            let arr = native_nl_array_packed(rscope, global, holder, owner, kind, packed);
             if index < arr.length()
                 && let Some(v) = arr.get_index(rscope, index)
             {
@@ -557,7 +690,27 @@ fn nl_idx_query(
 ) -> v8::Intercepted {
     diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
         let holder = args.holder();
-        let Some((owner, kind)) = native_nl_parts(scope, holder) else {
+        let Some(packed) = read_nl_packed_field(holder) else {
+            return v8::Intercepted::kNo;
+        };
+        let kind = ((packed >> 32) & 0x7) as i32;
+        if kind == NL_KIND_CHILD_NODES
+            && (packed & NL_HAS_FAST_NID_BIT) != 0
+            && let Some(n) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                h.child_count(((packed as u32) >> 1) as i32).max(0) as u32
+            })
+        {
+            if index < n {
+                rv.set_int32(1);
+                return v8::Intercepted::kYes;
+            }
+            return v8::Intercepted::kNo;
+        }
+        let Some(owner) = holder
+            .get_internal_field(scope, 0)
+            .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+            .and_then(as_obj)
+        else {
             return v8::Intercepted::kNo;
         };
         if index < native_nl_len(scope, holder, owner, kind) {

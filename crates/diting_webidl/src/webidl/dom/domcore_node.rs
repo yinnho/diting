@@ -10,8 +10,8 @@ use crate::webidl::core::v8_util::{priv_get_arr, priv_set, set_prop_bool, webidl
 pub(crate) use hotpath::{
     FOREIGN_DOC_DETACHED, FOREIGN_DOC_NATIVE, FOREIGN_DOC_NONE, elem_tag_name_v8_fast,
     exec_node_getter_fast, exec_node_getter_fast_lazy, exec_node_method_fast, foreign_doc_state,
-    init_foreign_doc_state, main_doc_connected_fast, nl_tag_priv_key, raise_foreign_doc_state,
-    v8_text_str, wrap_elem_fast_i32,
+    init_foreign_doc_state, main_doc_connected_fast, main_doc_is_html_fast, nl_tag_priv_key,
+    raise_foreign_doc_state, v8_text_str, wrap_elem_fast_i32,
 };
 use hotpath::{
     host_or_prop_node_type, node_child_nodes_get_impl, node_is_connected_get_impl,
@@ -22,8 +22,8 @@ use hotpath::{
 };
 pub(crate) use nl_fast::{
     cb_nl_child_nodes_get, cb_nl_first_child_get, cb_nl_is_connected_get, cb_nl_last_child_get,
-    cb_nl_next_sibling_get, cb_nl_node_type_get, cb_nl_parent_node_get, cb_nl_prev_sibling_get,
-    cb_nl_text_content_get, nodelevel_fast_external_refs,
+    cb_nl_next_sibling_get, cb_nl_node_type_get, cb_nl_node_value_get, cb_nl_parent_node_get,
+    cb_nl_prev_sibling_get, cb_nl_text_content_get, nodelevel_fast_external_refs,
 };
 
 use std::mem::MaybeUninit;
@@ -37,7 +37,6 @@ use super::domcore_node_tree::{
     cb_node_has_child_nodes, cb_node_insert_before, cb_node_remove_child, cb_node_replace_child,
 };
 pub(crate) use super::domcore_scan::post_insert_scan_reactions;
-use super::domcore_scan::{post_remove_scan_reactions_ex, scan_bits_of};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::RawCb;
 use crate::webidl::html::htmlelem_core::def_own_hidden;
@@ -696,11 +695,53 @@ webidl_cb!(pub(crate) fn cb_dom_nid_ctor(scope, args) -> Option<()> {
 // ---------- Node accessors --------------------------------------------------
 
 webidl_cb!(fn cb_node_type_get(scope, args, mut rv) {
-    node_type_get_impl(scope, args.this(), &mut rv);
+    let this = args.this();
+    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this) {
+        let nt = crate::dom_wrapper::dom_brand_to_node_type(b);
+        if nt != 0 {
+            rv.set_int32(nt);
+            return;
+        }
+    }
+    node_type_get_impl(scope, this, &mut rv);
 });
 
 webidl_cb!(fn cb_node_name_get(scope, args, mut rv) {
-    node_name_get_impl_lazy(scope, args.this(), None, &mut rv);
+    let this = args.this();
+    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this) {
+        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+            let tid = crate::dom_wrapper::dom_brand_tag_id(b);
+            if tid != 0
+                && let Some(s) = crate::dom_wrapper::cached_html_tag_str_if_main(scope, tid)
+            {
+                rv.set(s.into());
+                return;
+            }
+            if let Some(tag) = elem_tag_name_v8_fast(scope, this, Some(b)) {
+                rv.set(tag.into());
+                return;
+            }
+        } else if (b & crate::dom_wrapper::DOM_BRAND_CDATA) != 0 {
+            rv.set(crate::dom_wrapper::cached_node_name_str(scope, 4).into());
+            return;
+        } else if (b & crate::dom_wrapper::DOM_BRAND_TEXT) != 0 {
+            rv.set(crate::dom_wrapper::cached_node_name_str(scope, 0).into());
+            return;
+        } else if (b & crate::dom_wrapper::DOM_BRAND_COMMENT) != 0 {
+            rv.set(crate::dom_wrapper::cached_node_name_str(scope, 1).into());
+            return;
+        } else if (b & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0 {
+            rv.set(crate::dom_wrapper::cached_node_name_str(scope, 2).into());
+            return;
+        } else if (b
+            & (crate::dom_wrapper::DOM_BRAND_FRAGMENT | crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT))
+            != 0
+        {
+            rv.set(crate::dom_wrapper::cached_node_name_str(scope, 3).into());
+            return;
+        }
+    }
+    node_name_get_impl_lazy(scope, this, None, &mut rv);
 });
 
 webidl_cb!(fn cb_node_owner_doc_get(scope, global, args, mut rv) {
@@ -777,48 +818,54 @@ pub(crate) fn compute_doc_base_uri<'s>(
                     .unwrap_or_else(|| "about:blank".to_string())
             }
         });
-    let sel = v8_str(scope, "base[href]");
-    if let Some(list) = call_method(scope, doc, "querySelectorAll", &[sel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let len = get_prop(scope, list, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        let hk = v8_str(scope, "href");
-        for i in 0..len {
-            let Some(b) = list
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                continue;
-            };
-            let is_html_ns = get_prop(scope, b, "namespaceURI")
-                .filter(|v| v.is_string())
-                .is_some_and(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
-            if !is_html_ns {
-                continue;
-            }
-            let Some(href) = call_method(scope, b, "getAttribute", &[hk.into()])
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-            else {
-                continue;
-            };
-            let trimmed = href.trim();
-            let base_ref = if doc_url == "about:blank" || doc_url == "about:srcdoc" {
-                &fallback_base
-            } else {
-                &doc_url
-            };
-            if let Some(resolved) = crate::webidl::html::htmlelem_form_iframe::resolve_url_against(
-                scope, global, trimmed, base_ref,
-            ) {
-                let low = resolved.to_ascii_lowercase();
-                if !low.starts_with("data:") && !low.starts_with("javascript:") {
-                    return v8_str(scope, &resolved);
+    if crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.0.may_have_base()).unwrap_or(true) {
+        let sel = v8_str(scope, "base[href]");
+        if let Some(list) = call_method(scope, doc, "querySelectorAll", &[sel.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(scope, list, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            let hk = v8_str(scope, "href");
+            for i in 0..len {
+                let Some(b) = list
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    continue;
+                };
+                let is_html_ns = get_prop(scope, b, "namespaceURI")
+                    .filter(|v| v.is_string())
+                    .is_some_and(|v| {
+                        v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml"
+                    });
+                if !is_html_ns {
+                    continue;
                 }
+                let Some(href) = call_method(scope, b, "getAttribute", &[hk.into()])
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                else {
+                    continue;
+                };
+                let trimmed = href.trim();
+                let base_ref = if doc_url == "about:blank" || doc_url == "about:srcdoc" {
+                    &fallback_base
+                } else {
+                    &doc_url
+                };
+                if let Some(resolved) =
+                    crate::webidl::html::htmlelem_form_iframe::resolve_url_against(
+                        scope, global, trimmed, base_ref,
+                    )
+                {
+                    let low = resolved.to_ascii_lowercase();
+                    if !low.starts_with("data:") && !low.starts_with("javascript:") {
+                        return v8_str(scope, &resolved);
+                    }
+                }
+                return v8_str(scope, &fallback_base);
             }
-            return v8_str(scope, &fallback_base);
         }
     }
     if let Some(cb) = cloned_base {
@@ -1094,70 +1141,81 @@ pub(crate) fn node_text_content_set_impl(
     }
     let global = scope.get_current_context().global(scope);
     let nid_i = nid_i_opt.or_else(|| nid_val(scope, this).int32_value(scope));
-    let nid: Local<v8::Value> = match nid_i {
-        Some(i) => v8::Integer::new(scope, i).into(),
-        None => nid_val(scope, this),
-    };
     let old_nids = nid_i
         .and_then(|i| crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(i)))
         .unwrap_or_default();
-    let old_children = v8::Array::new(scope, old_nids.len() as i32);
-    let bt = v8::Boolean::new(scope, true);
-    let mut removed: Vec<(Local<v8::Value>, Option<Local<v8::Object>>)> =
-        Vec::with_capacity(old_nids.len());
-    for (idx, cid) in old_nids.into_iter().enumerate() {
-        let c: Local<v8::Value> = v8::Integer::new(scope, cid).into();
-        old_children.set_index(scope, idx as u32, c);
-        let scan_ok = call_global(scope, global, "_scanRemove", &[c, bt.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .filter(|o| get_prop(scope, *o, "e").is_some_and(|e| e.is_array()));
-        removed.push((c, scan_ok));
+    let old_count = old_nids.len();
+    let mo_k = istr(scope, b"__moCount");
+    let has_mo = global
+        .get(scope, mo_k.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    let old_children = has_mo.then(|| {
+        let arr = v8::Array::new(scope, old_count as i32);
+        for (idx, &cid) in old_nids.iter().enumerate() {
+            let c: Local<v8::Value> = v8::Integer::new(scope, cid).into();
+            arr.set_index(scope, idx as u32, c);
+        }
+        arr
+    });
+    let mut removed: Vec<(i32, crate::layout_host::DomScanPayload)> = Vec::with_capacity(old_count);
+    for cid in old_nids {
+        if let Some(Some(payload)) =
+            super::dom_tokens_life::run_scan_op_native(scope, global, 2, cid, -1, true, None)
+        {
+            removed.push((cid, payload));
+        }
     }
-    let added = v8::Array::new(scope, 0);
+    let mut added_id: Option<i32> = None;
     if let Some(sv) = val_sv {
         let mut s_buf = [MaybeUninit::<u8>::uninit(); 256];
         let s_cow = sv.to_rust_cow_lossy(scope, &mut s_buf);
         if !s_cow.is_empty()
+            && let Some(pnid_i) = nid_i
             && let Some(id) =
                 crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_text_node(&s_cow))
         {
-            let tn: Local<v8::Value> = v8::Integer::new(scope, id).into();
-            let _ = call_global(scope, global, "_scanAppend", &[nid, tn, bt.into()]);
-            added.set_index(scope, 0, tn);
+            let _ = super::dom_tokens_life::run_scan_op_native(
+                scope, global, 0, pnid_i, id, true, None,
+            );
+            added_id = Some(id);
         }
     }
-    let mo_k = istr(scope, b"__moCount");
-    if global
-        .get(scope, mo_k.into())
-        .is_some_and(|v| v.boolean_value(scope))
-        && (added.length() > 0 || old_children.length() > 0)
-    {
+    if has_mo && (added_id.is_some() || old_count > 0) {
+        let nid: Local<v8::Value> = match nid_i {
+            Some(i) => v8::Integer::new(scope, i).into(),
+            None => nid_val(scope, this),
+        };
+        let added = v8::Array::new(scope, i32::from(added_id.is_some()));
+        if let Some(id) = added_id {
+            let tn: Local<v8::Value> = v8::Integer::new(scope, id).into();
+            added.set_index(scope, 0, tn);
+        }
+        let old_arr = old_children.unwrap_or_else(|| v8::Array::new(scope, 0));
         let cl = istr(scope, b"childList");
         let _ = call_global(
             scope,
             global,
             "__notifyMutation",
-            &[cl.into(), nid, added.into(), old_children.into()],
+            &[cl.into(), nid, added.into(), old_arr.into()],
         );
     }
-    let sr_arr = sr_slot_arr(scope, global);
-    for (c, scan_ok) in removed {
-        let Some(sc) = scan_ok else {
-            continue;
-        };
-        let bits = scan_bits_of(scope, sc).unwrap_or(0x7ff);
-        let w = wrap_node(scope, global, c);
-        post_remove_scan_reactions_ex(scope, global, sr_arr, w, Some(sc), bits, false);
+    if !removed.is_empty() {
+        let sr_arr = sr_slot_arr(scope, global);
+        for (cid, payload) in &removed {
+            super::domcore_scan::finish_text_content_remove_native(
+                scope, global, sr_arr, *cid, payload,
+            );
+        }
     }
     if t == 1 {
-        let style_noop = old_children.length() == 0
-            && added.length() == 0
+        let style_noop = old_count == 0
+            && added_id.is_none()
             && (tag_id == crate::dom_wrapper::HTML_TAG_STYLE
                 || (tag_id == 0 && is_style_elem_fast(scope, global, this)));
         if !style_noop {
             notify_element_children_changed(scope, global, this);
         }
-        if old_children.length() > 0 {
+        if old_count > 0 {
             crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
                 scope, this, true,
             );
@@ -1198,7 +1256,19 @@ webidl_cb!(fn cb_node_value_set(scope, args) {
 });
 
 webidl_cb!(fn cb_node_parent_node_get(scope, args, mut rv) {
-    node_parent_node_get_impl_lazy(scope, args.this(), &mut rv);
+    let this = args.this();
+    // Packed-wrapper fast-path; proxy-aware fallback below via `node_parent_node_get_impl_lazy`.
+    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        && (b
+            & (crate::dom_wrapper::DOM_BRAND_ELEMENT
+                | crate::dom_wrapper::DOM_BRAND_TEXT
+                | crate::dom_wrapper::DOM_BRAND_COMMENT))
+            != 0
+    {
+        hotpath::node_parent_node_get_elem_fast(scope, this, nid, &mut rv);
+        return;
+    }
+    node_parent_node_get_impl_lazy(scope, this, &mut rv);
 });
 
 webidl_cb!(fn cb_node_parent_elem_get(scope, args, mut rv) {
@@ -1210,8 +1280,26 @@ webidl_cb!(fn cb_node_child_nodes_get(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_node_rel_get(scope, args, mut rv) {
+    let this = args.this();
     let mode = args.data().int32_value(scope).unwrap_or(0);
-    node_rel_get_impl_lazy(scope, args.this(), mode, &mut rv);
+    // Packed-wrapper fast-path; proxy-aware fallback below via `node_rel_get_impl_lazy`.
+    if mode != 3
+        && let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+    {
+        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+            hotpath::node_rel_get_impl_nid(scope, nid, mode, &mut rv);
+            return;
+        }
+        if (b & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT)) != 0 {
+            if mode == 0 || mode == 1 {
+                rv.set_null();
+            } else {
+                hotpath::node_rel_get_impl_nid(scope, nid, mode, &mut rv);
+            }
+            return;
+        }
+    }
+    node_rel_get_impl_lazy(scope, this, mode, &mut rv);
 });
 
 #[rustfmt::skip]

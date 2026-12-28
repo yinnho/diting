@@ -19,8 +19,9 @@ use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) use super::event_click_act::{
-    act_post_click, act_pre_click, cb_post_click_activation_v2, install_click_activation_override,
-    pop_active_dispatch_ev, push_active_dispatch_ev,
+    ClickActToken, act_post_click, act_post_click_direct, act_pre_click, act_pre_click_direct,
+    cb_post_click_activation_v2, install_click_activation_override, pop_active_dispatch_ev,
+    push_active_dispatch_ev,
 };
 
 #[derive(Clone, Copy)]

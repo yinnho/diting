@@ -317,23 +317,23 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     let d = args.get(1);
     if !(d.is_undefined() || d.is_null()) {
         if let Ok(dict) = Local::<v8::Object>::try_from(d) {
-            let kb = s(scope, "bubbles");
+            let kb = crate::webidl::core::v8_util::istr(scope, b"bubbles");
             let Some(bv) = dict.get(scope, kb.into()) else {
                 return;
             };
             bubbles = bv.boolean_value(scope);
-            let kc = s(scope, "cancelable");
+            let kc = crate::webidl::core::v8_util::istr(scope, b"cancelable");
             let Some(cv) = dict.get(scope, kc.into()) else {
                 return;
             };
             cancelable = cv.boolean_value(scope);
-            let kp = s(scope, "composed");
+            let kp = crate::webidl::core::v8_util::istr(scope, b"composed");
             let Some(pv) = dict.get(scope, kp.into()) else {
                 return;
             };
             composed = pv.boolean_value(scope);
             if it.parent.is_some() {
-                let kd = s(scope, "detail");
+                let kd = crate::webidl::core::v8_util::istr(scope, b"detail");
                 // `any detail = null`: undefined reads back as null.
                 let Some(dv) = dict.get(scope, kd.into()) else {
                     return;
@@ -353,10 +353,23 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
             return;
         }
     }
-    let now = crate::webidl::perf::perf_api::fast_event_timestamp_now(scope).unwrap_or_else(|| {
+    init_event_on_obj(
+        scope,
+        args.this(),
+        ty,
+        bubbles,
+        cancelable,
+        composed,
+        detail,
+        false,
+    );
+});
+
+fn event_timestamp_now(scope: &mut v8::PinScope<'_, '_>) -> f64 {
+    crate::webidl::perf::perf_api::fast_event_timestamp_now(scope).unwrap_or_else(|| {
         let global = scope.get_current_context().global(scope);
-        let pk = s(scope, "performance");
-        let nk = s(scope, "now");
+        let pk = crate::webidl::core::v8_util::istr(scope, b"performance");
+        let nk = crate::webidl::core::v8_util::istr(scope, b"now");
         global
             .get(scope, pk.into())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -376,14 +389,30 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
             })
             .filter(|n| n.is_finite())
             .unwrap_or(0.0)
-    });
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn init_event_on_obj<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    this: Local<'a, v8::Object>,
+    ty: Local<'a, v8::String>,
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+    detail: Local<'a, v8::Value>,
+    trusted: bool,
+) {
+    let now = event_timestamp_now(scope);
     let null: Local<v8::Value> = v8::null(scope).into();
     let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let stamp: Local<v8::Value> = v8::Number::new(scope, now).into();
     let f_false: Local<v8::Value> = b(scope, false);
-    let fb: Local<v8::Value> = b(scope, bubbles);
-    let fc: Local<v8::Value> = b(scope, cancelable);
-    let fp: Local<v8::Value> = b(scope, composed);
+    let f_true: Local<v8::Value> = b(scope, true);
+    let fb: Local<v8::Value> = if bubbles { f_true } else { f_false };
+    let fc: Local<v8::Value> = if cancelable { f_true } else { f_false };
+    let fp: Local<v8::Value> = if composed { f_true } else { f_false };
+    let ft: Local<v8::Value> = if trusted { f_true } else { f_false };
     let st = v8::Array::new_with_elements(
         scope,
         &[
@@ -399,7 +428,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
             f_false,
             f_false,
             stamp,
-            f_false,
+            ft,
             f_false,
             detail,
             null,
@@ -408,11 +437,68 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
             f_false,
         ],
     );
-    let this = args.this();
     let key = state_key(scope);
     this.set_private(scope, key, st.into());
     install_is_trusted(scope, this);
-});
+}
+
+/// Direct Rust `EventInit` reader + `Event` branding on `this`, avoiding
+/// `Reflect.construct(Event, ...)` for native subclasses (`UIEvent`, `MouseEvent`,
+/// `KeyboardEvent`, etc.). Returns `false` if reading a dictionary getter threw.
+pub(crate) fn init_event_from_dict_on_obj<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    this: Local<'a, v8::Object>,
+    ty: Local<'a, v8::String>,
+    init_obj: Option<Local<'a, v8::Object>>,
+) -> bool {
+    let mut bubbles = false;
+    let mut cancelable = false;
+    let mut composed = false;
+    if let Some(dict) = init_obj {
+        let kb = crate::webidl::core::v8_util::istr(scope, b"bubbles");
+        let Some(bv) = dict.get(scope, kb.into()) else {
+            return false;
+        };
+        bubbles = bv.boolean_value(scope);
+        let kc = crate::webidl::core::v8_util::istr(scope, b"cancelable");
+        let Some(cv) = dict.get(scope, kc.into()) else {
+            return false;
+        };
+        cancelable = cv.boolean_value(scope);
+        let kp = crate::webidl::core::v8_util::istr(scope, b"composed");
+        let Some(pv) = dict.get(scope, kp.into()) else {
+            return false;
+        };
+        composed = pv.boolean_value(scope);
+    }
+    let null: Local<v8::Value> = v8::null(scope).into();
+    init_event_on_obj(scope, this, ty, bubbles, cancelable, composed, null, false);
+    true
+}
+
+/// Fast direct `new Event(ty, { bubbles, cancelable, composed })` allocation in
+/// Rust when `globalThis.Event` has not been monkey-patched.
+pub(crate) fn create_native_event_direct<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    global: Local<'_, v8::Object>,
+    ty: Local<'a, v8::String>,
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+    trusted: bool,
+) -> Option<Local<'a, v8::Object>> {
+    let ck = crate::webidl::core::v8_util::istr(scope, b"Event");
+    let live_ctor = global.get(scope, ck.into())?;
+    let stashed_ctor = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#ev-ctor")?;
+    if !live_ctor.strict_equals(stashed_ctor) {
+        return None;
+    }
+    let proto = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#ev-proto")?;
+    let obj = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
+    let null: Local<v8::Value> = v8::null(scope).into();
+    init_event_on_obj(scope, obj, ty, bubbles, cancelable, composed, null, trusted);
+    Some(obj)
+}
 
 /// The [LegacyUnforgeable] isTrusted: an own getter-only accessor
 /// `{e:true, c:false}` on every instance - including instances of page
@@ -480,8 +566,6 @@ crate::webidl::core::v8_util::webidl_cb!(fn getter(scope, args, mut rv) {
         return;
     };
     let name = TABLE[ii].members[mi].name;
-    let prevented = flag(scope, st, S_PREVENTED);
-    let stopped = flag(scope, st, S_STOPPED);
     let out: Local<v8::Value> = match name {
         "type" => idx(scope, st, S_TYPE),
         "target" | "srcElement" => idx(scope, st, S_TARGET),
@@ -493,8 +577,14 @@ crate::webidl::core::v8_util::webidl_cb!(fn getter(scope, args, mut rv) {
         "defaultPrevented" => idx(scope, st, S_PREVENTED),
         "timeStamp" => idx(scope, st, S_STAMP),
         "detail" => idx(scope, st, S_DETAIL),
-        "returnValue" => b(scope, !prevented),
-        "cancelBubble" => b(scope, stopped),
+        "returnValue" => {
+            let v = !flag(scope, st, S_PREVENTED);
+            b(scope, v)
+        }
+        "cancelBubble" => {
+            let v = flag(scope, st, S_STOPPED);
+            b(scope, v)
+        }
         _ => v8::undefined(scope).into(),
     };
     rv.set(out);
@@ -540,7 +630,16 @@ crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
     let prefix = format!("Failed to execute '{}' on '{}'", m.name, it.name);
     match m.name {
         "composedPath" => {
-            let path: Local<v8::Array> = idx(scope, st, S_PATH)
+            let raw_path = idx(scope, st, S_PATH);
+            if raw_path.is_int32()
+                && let Some(token) = raw_path.int32_value(scope)
+                && let Some(arr) =
+                    super::event_target_shadow::materialize_active_path(scope, token)
+            {
+                rv.set(arr.into());
+                return;
+            }
+            let path: Local<v8::Array> = raw_path
                 .try_into()
                 .ok()
                 .unwrap_or_else(|| v8::Array::new(scope, 0));
@@ -737,8 +836,18 @@ crate::webidl::core::v8_util::webidl_cb!(
     };
     if val.is_undefined() {
         let cur = idx(scope, st, i);
-        if i == S_PATH && cur.is_null_or_undefined() {
-            rv.set(v8::Array::new(scope, 0).into());
+        if i == S_PATH {
+            if cur.is_int32()
+                && let Some(token) = cur.int32_value(scope)
+                && let Some(arr) =
+                    super::event_target_shadow::materialize_active_path(scope, token)
+            {
+                rv.set(arr.into());
+            } else if cur.is_null_or_undefined() {
+                rv.set(v8::Array::new(scope, 0).into());
+            } else {
+                rv.set(cur);
+            }
         } else {
             rv.set(cur);
         }
@@ -835,9 +944,16 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         }
         fns.push(f);
     }
-    for (it, f) in TABLE.iter().zip(fns) {
+    for (ii, (it, f)) in TABLE.iter().zip(fns).enumerate() {
         let gname = s(scope, it.name);
         global.define_own_property(scope, gname.into(), f.into(), PropertyAttribute::DONT_ENUM);
+        if ii == 0 {
+            crate::webidl::core::v8_util::priv_set(scope, global, b"diting#ev-ctor", f.into());
+            let pk = crate::webidl::core::v8_util::istr(scope, b"prototype");
+            if let Some(proto) = f.get(scope, pk.into()) {
+                crate::webidl::core::v8_util::priv_set(scope, global, b"diting#ev-proto", proto);
+            }
+        }
     }
     // The shared isTrusted getter + descriptor, and the intrinsic
     // Object.defineProperty used to stamp it per instance.

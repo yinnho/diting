@@ -338,6 +338,123 @@ pub enum RegisteredPropReply {
     Entries(Vec<(String, String, bool, String)>),
 }
 
+/// Result of [`LayoutStyleHost::cached_iframe_viewport`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IframeVpLookup {
+    /// `nid` is connected to the main document (not inside an iframe).
+    MainDoc,
+    /// `nid` is inside a live iframe rooted at `root_nid` whose viewport is
+    /// freshly cached for the current host layout epoch/rev.
+    CachedIframe {
+        root_nid: i32,
+        w: f32,
+        h: f32,
+        no_scroll: bool,
+    },
+    /// `nid` is in a non-main subtree rooted at `root_nid` not yet cached.
+    UncachedSubtree { root_nid: i32 },
+}
+
+/// Coordinate space / document relationship for
+/// [`LayoutStyleHost::compute_intersection_batch`].
+#[derive(Clone, Copy, Debug)]
+pub enum IoBatchTargetSpace {
+    /// Targets and root live in the same document (`None` = main document,
+    /// `Some((iframe_root_nid, (vw, vh, no_scroll)))` = same iframe document).
+    SameDoc {
+        iframe_root_and_vp: Option<(i32, (f32, f32, bool))>,
+    },
+    /// Targets live in a single-level iframe whose host `<iframe>` element
+    /// (`frame_el_nid`) lives in the main document, observed by an observer
+    /// whose root is the main viewport (`root_el_nid = None`) or a main-doc element.
+    SingleIframeToMain {
+        iframe_root_nid: i32,
+        iframe_vp: (f32, f32, bool),
+        frame_el_nid: i32,
+        implicit_cross_origin: bool,
+        same_origin_with_top: bool,
+    },
+}
+
+/// Request payload for [`LayoutStyleHost::compute_intersection_batch`].
+#[derive(Clone, Debug)]
+pub struct IoBatchRequest<'a> {
+    pub space: IoBatchTargetSpace,
+    pub root_el_nid: Option<i32>,
+    /// Raw root rect `[x0, y0, x1, y1]` before `rootMargin` / `scrollMargin`.
+    pub raw_root: [f64; 4],
+    /// Root bounds `[x0, y0, x1, y1]` after `rootMargin`.
+    pub root_bounds: [f64; 4],
+    /// Root clip rect `[x0, y0, x1, y1]` after `rootMargin` + root `scrollMargin`.
+    pub root_clip: [f64; 4],
+    /// Normalized `scrollMargin` string (e.g. `"0px 0px 0px 0px"`).
+    pub scroll_margin: &'a str,
+    pub target_nids: &'a [i32],
+}
+
+/// Per-target geometry returned by [`LayoutStyleHost::compute_intersection_batch`].
+#[derive(Clone, Copy, Debug)]
+pub struct IoBatchTargetResult {
+    pub nid: i32,
+    pub active: bool,
+    pub rx: f64,
+    pub ry: f64,
+    pub rw: f64,
+    pub rh: f64,
+    pub ix0: f64,
+    pub iy0: f64,
+    pub iw: f64,
+    pub ih: f64,
+    pub overlaps: bool,
+    pub ratio: f64,
+    pub zero_root_bounds: bool,
+    pub null_root_bounds: bool,
+    pub used_iframe: bool,
+}
+
+/// One scrollable ancestor along an element's containing-block chain.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollAncestorInfo {
+    pub nid: i32,
+    /// Client scrollport `[top, left, width, height]` in viewport coordinates.
+    pub scrollport: [f64; 4],
+}
+
+/// Pure-Rust plan returned by [`LayoutStyleHost::scroll_into_view_plan`].
+#[derive(Clone, Debug)]
+pub struct ScrollIntoViewPlan {
+    /// `false` when the target or an ancestor has `display: none` or no box.
+    pub has_box: bool,
+    /// Target viewport-relative rect `[top, left, width, height]`.
+    pub target_rect: [f64; 4],
+    /// Effective viewport dimensions `(vw, vh)` of the element's document.
+    pub viewport: (f64, f64),
+    /// True if the containing-block chain stopped at a viewport-fixed barrier.
+    pub hit_fixed: bool,
+    /// True if the document root has smooth `scroll-behavior`, vertical
+    /// `writing-mode`, or `direction: rtl`.
+    pub root_non_default_scroll: bool,
+    /// True if any stylesheet or inline style on target/root mentions `scroll-margin`
+    /// or `scroll-padding`.
+    pub has_scroll_snap_box_css: bool,
+    /// True if `target` itself or any descendant is an `<img loading="...">` element.
+    pub has_lazy_img: bool,
+    /// True if `target` lives in an iframe subdocument.
+    pub is_iframe: bool,
+    /// Scrollable element ancestors along the containing-block chain (innermost first),
+    /// excluding the viewport root.
+    pub scroll_ancestors: Vec<ScrollAncestorInfo>,
+}
+
+/// Result of [`LayoutStyleHost::hit_test_point`].
+#[derive(Clone, Debug)]
+pub enum HitTestPointResult {
+    /// The document's `documentElement` has `display: none`.
+    RootHidden,
+    /// Ordered hit-test candidate `NodeId`s (topmost first).
+    Hits(Vec<i32>),
+}
+
 /// Narrow, final Rust-to-Rust seam from `diting_webidl` into `diting_layout`,
 /// `diting_css`, WebFont, CSP, and `document.write` parser state hosted by
 /// `diting_js`.
@@ -437,6 +554,48 @@ pub trait LayoutStyleHost {
     /// Hint the host allocator (e.g. mimalloc `mi_collect(true)`) to return
     /// freshly freed heap pages to the OS after GC reclaims dead subtrees.
     fn release_allocator_memory(&self) {}
+
+    // --- Fast-path cached iframe viewport, IO batch, scrollIntoView, offsetParent,
+    //     cascade-free hit-testing, and synchronous iframe cache teardown ---
+    fn cached_iframe_viewport(&self, _nid: i32) -> Option<IframeVpLookup> {
+        None
+    }
+    fn store_iframe_viewport(&self, _root_nid: i32, _w: f32, _h: f32, _no_scroll: bool) {}
+    fn compute_intersection_batch(&self, _req: &IoBatchRequest<'_>) -> Vec<IoBatchTargetResult> {
+        Vec::new()
+    }
+    fn io_v2_doc_rects(
+        &self,
+        _doc_root_nid: Option<i32>,
+        _iframe_vp: Option<(f32, f32, bool)>,
+    ) -> Option<Vec<(i32, [f64; 4])>> {
+        None
+    }
+    fn offset_parent_nid(
+        &self,
+        _nid: i32,
+        _iframe_vp: Option<(f32, f32, bool)>,
+    ) -> Option<Option<i32>> {
+        None
+    }
+    fn scroll_into_view_plan(
+        &self,
+        _nid: i32,
+        _iframe_vp: Option<(f32, f32, bool)>,
+    ) -> Option<ScrollIntoViewPlan> {
+        None
+    }
+    fn hit_test_point(
+        &self,
+        _doc_root_nid: i32,
+        _iframe_vp: Option<(f32, f32, bool)>,
+        _x: f32,
+        _y: f32,
+        _plural: bool,
+    ) -> Option<HitTestPointResult> {
+        None
+    }
+    fn purge_iframe_layout_caches(&self, _old_root_nid: i32) {}
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored

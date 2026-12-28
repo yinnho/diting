@@ -45,25 +45,12 @@ fn elem_establishes_fixed_cb(scope: &mut v8::PinScope<'_, '_>, cs: Local<'_, v8:
     false
 }
 
-/// Step one link up the CSS containing-block chain for `el` (CSS 2.1 §10.1 /
-/// CSS Positioned Layout 3 §2.1):
-/// - `static` / `relative` / `sticky`: flat-tree parent
-/// - `absolute`: nearest flat-tree ancestor with `position != static` or fixed-CB property
-/// - `fixed`: nearest flat-tree ancestor with a fixed-CB property (else `None` = viewport)
-pub(crate) fn containing_block_parent<'s>(
+pub(crate) fn containing_block_parent_positioned<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
+    is_abs: bool,
 ) -> Option<Local<'s, v8::Object>> {
-    let pos = call_global(scope, global, "getComputedStyle", &[el.into()])
-        .and_then(as_obj)
-        .and_then(|cs| prop_str(scope, cs, "position"))
-        .unwrap_or_default();
-    let is_abs = pos == "absolute";
-    let is_fix = pos == "fixed";
-    if !is_abs && !is_fix {
-        return flat_tree_parent(scope, el);
-    }
     let mut cur = flat_tree_parent(scope, el);
     for _ in 0..4096 {
         let anc = cur?;
@@ -83,6 +70,28 @@ pub(crate) fn containing_block_parent<'s>(
         cur = flat_tree_parent(scope, anc);
     }
     None
+}
+
+/// Step one link up the CSS containing-block chain for `el` (CSS 2.1 §10.1 /
+/// CSS Positioned Layout 3 §2.1):
+/// - `static` / `relative` / `sticky`: flat-tree parent
+/// - `absolute`: nearest flat-tree ancestor with `position != static` or fixed-CB property
+/// - `fixed`: nearest flat-tree ancestor with a fixed-CB property (else `None` = viewport)
+pub(crate) fn containing_block_parent<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let pos = call_global(scope, global, "getComputedStyle", &[el.into()])
+        .and_then(as_obj)
+        .and_then(|cs| prop_str(scope, cs, "position"))
+        .unwrap_or_default();
+    let is_abs = pos == "absolute";
+    let is_fix = pos == "fixed";
+    if !is_abs && !is_fix {
+        return flat_tree_parent(scope, el);
+    }
+    containing_block_parent_positioned(scope, global, el, is_abs)
 }
 
 /// True iff `ancestor` is in the strict CSS containing-block chain of `target`
@@ -137,8 +146,12 @@ pub(crate) struct RootClipContext<'s> {
     pub clip_x1: f64,
     pub clip_y1: f64,
     pub scroll_margin: String,
+    /// Pre-evaluated pure-Rust batch target geometries (D.2) keyed by target `NodeId`.
+    /// Omitted targets (detached/SVG/3D/cross-frame edge cases) fall through to JS.
+    pub batch_results: Option<std::collections::HashMap<i32, TargetGeom>>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct TargetGeom {
     pub active: bool,
     pub rx: f64,
@@ -308,12 +321,10 @@ fn doc_viewport_wh(
         if let (Some(w), Some(h)) = (cw, ch) {
             return (w, h);
         }
-        if let Some(ivp) =
-            call_global(scope, global, "_ditingIframeViewport", &[de.into()]).and_then(as_obj)
+        if let Some((w, h, _)) =
+            super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, de)
         {
-            let w = prop_f64(scope, ivp, "w").unwrap_or(300.0);
-            let h = prop_f64(scope, ivp, "h").unwrap_or(150.0);
-            return (w, h);
+            return (f64::from(w), f64::from(h));
         }
     }
     cache.viewport(scope, global)
@@ -340,6 +351,7 @@ pub(crate) fn build_root_clip_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
+    targets: &[Local<'_, v8::Value>],
     cache: &mut super::intersection_api::IoPassCache,
 ) -> RootClipContext<'s> {
     let (vw, vh) = cache.viewport(scope, global);
@@ -389,6 +401,7 @@ pub(crate) fn build_root_clip_context<'s>(
             clip_x1: 0.0,
             clip_y1: 0.0,
             scroll_margin: String::new(),
+            batch_results: None,
         };
     }
 
@@ -442,7 +455,7 @@ pub(crate) fn build_root_clip_context<'s>(
     } else {
         (rb_x0, rb_x1, rb_y0, rb_y1)
     };
-    RootClipContext {
+    let mut ctx = RootClipContext {
         root_kind,
         root_el,
         root_doc,
@@ -460,7 +473,156 @@ pub(crate) fn build_root_clip_context<'s>(
         clip_x1,
         clip_y1,
         scroll_margin: sm_str,
+        batch_results: None,
+    };
+    ctx.batch_results = try_compute_intersection_batch(scope, global, &ctx, targets, cache);
+    ctx
+}
+
+fn try_compute_intersection_batch(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: &RootClipContext<'_>,
+    targets: &[Local<'_, v8::Value>],
+    cache: &mut super::intersection_api::IoPassCache,
+) -> Option<std::collections::HashMap<i32, TargetGeom>> {
+    if super::intersection_api::observer_cache::has_live_waapi_animations(scope, global)
+        || crate::document::has_active_css_animations(scope)
+        || targets.is_empty()
+    {
+        return None;
     }
+
+    let mut target_nids: Vec<i32> = Vec::with_capacity(targets.len());
+    let mut first_target: Option<Local<v8::Object>> = None;
+    let mut preferred_active_target: Option<Local<v8::Object>> = None;
+    for &tv in targets {
+        let Some(to) = as_obj(tv) else {
+            continue;
+        };
+        if let Some(nid) = super::domcore_node::nid_i32(scope, to)
+            && nid >= 0
+        {
+            if first_target.is_none() {
+                first_target = Some(to);
+            }
+            if preferred_active_target.is_none()
+                && (crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)) == Some(true)
+                    || crate::webidl::cssom::font_presence::is_iframe_doc_fast(scope, global, to))
+            {
+                preferred_active_target = Some(to);
+            }
+            target_nids.push(nid);
+        }
+    }
+    let t0 = preferred_active_target.or(first_target)?;
+    let top_doc = prop_obj(scope, global, "document")?;
+    let t0_doc = doc_of_node(scope, t0)?;
+
+    let root_el_nid = ctx
+        .root_el
+        .and_then(|re| super::domcore_node::nid_i32(scope, re));
+    let space = if t0_doc.strict_equals(top_doc.into()) {
+        if let Some(rd) = ctx.root_doc
+            && !rd.strict_equals(top_doc.into())
+        {
+            return None;
+        }
+        if let Some(re) = ctx.root_el
+            && !doc_of_node(scope, re).is_some_and(|d| d.strict_equals(top_doc.into()))
+        {
+            return None;
+        }
+        crate::layout_host::IoBatchTargetSpace::SameDoc {
+            iframe_root_and_vp: None,
+        }
+    } else {
+        if !is_doc_active(scope, global, t0_doc) {
+            return None;
+        }
+        let de = prop_obj(scope, t0_doc, "documentElement")?;
+        let iframe_root_nid = super::domcore_node::nid_i32(scope, de)?;
+        let iframe_vp = super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, de)?;
+        let root_in_same_iframe = ctx
+            .root_doc
+            .is_some_and(|rd| rd.strict_equals(t0_doc.into()))
+            || ctx.root_el.is_some_and(|re| {
+                doc_of_node(scope, re).is_some_and(|d| d.strict_equals(t0_doc.into()))
+            });
+        if root_in_same_iframe {
+            crate::layout_host::IoBatchTargetSpace::SameDoc {
+                iframe_root_and_vp: Some((iframe_root_nid, iframe_vp)),
+            }
+        } else if matches!(ctx.root_kind, RootKind::Implicit)
+            || ctx.root_el.is_some_and(|re| {
+                doc_of_node(scope, re).is_some_and(|d| d.strict_equals(top_doc.into()))
+            })
+        {
+            let frame_el = get_prop(scope, t0_doc, "_iframeEl")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(as_obj)?;
+            if crate::webidl::core::v8_util::prop_bool(scope, frame_el, "_isAuxPopup") {
+                return None;
+            }
+            let frame_el_nid = super::domcore_node::nid_i32(scope, frame_el)?;
+            if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(frame_el_nid))
+                != Some(true)
+            {
+                return None;
+            }
+            let same_origin_with_top = cache.same_origin_domain(scope, global, t0_doc, top_doc);
+            let implicit_cross_origin =
+                matches!(ctx.root_kind, RootKind::Implicit) && !same_origin_with_top;
+            crate::layout_host::IoBatchTargetSpace::SingleIframeToMain {
+                iframe_root_nid,
+                iframe_vp,
+                frame_el_nid,
+                implicit_cross_origin,
+                same_origin_with_top,
+            }
+        } else {
+            return None;
+        }
+    };
+
+    let req = crate::layout_host::IoBatchRequest {
+        space,
+        root_el_nid,
+        raw_root: [ctx.raw_x0, ctx.raw_y0, ctx.raw_x1, ctx.raw_y1],
+        root_bounds: [ctx.rb_x0, ctx.rb_y0, ctx.rb_x1, ctx.rb_y1],
+        root_clip: [ctx.clip_x0, ctx.clip_y0, ctx.clip_x1, ctx.clip_y1],
+        scroll_margin: &ctx.scroll_margin,
+        target_nids: &target_nids,
+    };
+    let results =
+        crate::layout_host::with_layout_host_ref(scope, |h| h.compute_intersection_batch(&req))?;
+    if results.is_empty() {
+        return None;
+    }
+    let force_used_iframe = ctx.root_doc.is_some();
+    let mut map = std::collections::HashMap::with_capacity(results.len());
+    for r in results {
+        map.insert(
+            r.nid,
+            TargetGeom {
+                active: r.active,
+                rx: r.rx,
+                ry: r.ry,
+                rw: r.rw,
+                rh: r.rh,
+                ix0: r.ix0,
+                iy0: r.iy0,
+                iw: r.iw,
+                ih: r.ih,
+                overlaps: r.overlaps,
+                ratio: r.ratio,
+                zero_root_bounds: r.zero_root_bounds,
+                null_root_bounds: r.null_root_bounds,
+                used_iframe: r.used_iframe || force_used_iframe,
+            },
+        );
+    }
+    Some(map)
 }
 
 /// CSS Overflow 3 §4.2: adjust an element's overflow clip box according to

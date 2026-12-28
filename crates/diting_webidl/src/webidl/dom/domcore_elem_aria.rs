@@ -3,15 +3,12 @@
 //! `domcore_elem_query_d2.rs` to stay below the production-line ceiling.
 
 use crate::webidl::core::v8_helpers::rv_opt;
-use crate::webidl::core::v8_util::{
-    as_obj, priv_get_set, priv_set, prop_bool, prop_to_str, webidl_cb,
-};
+use crate::webidl::core::v8_util::{as_obj, istr, priv_set, prop_to_str, webidl_cb};
 use v8::{Local, Name};
 
 use super::domcore_elem_query::cb_resolve_inline_handler;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
-use crate::webidl::html::htmlelem_core::def_own_hidden;
 use crate::webidl::svg::svg_values::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
 
 webidl_cb!(pub(crate) fn cb_refl_str_get(scope, args, mut rv) -> Option<()> {
@@ -120,8 +117,10 @@ webidl_cb!(pub(crate) fn cb_tab_index_set(scope, args) -> Option<()> {
 
 webidl_cb!(pub(crate) fn cb_attach_shadow(scope, args, mut rv) -> Option<()> {
     let opts_v = args.get(0);
-    let mode_s = as_obj(opts_v)
-        .and_then(|o| get_prop(scope, o, "mode"))
+    let opts_obj = as_obj(opts_v);
+    let mode_k = istr(scope, b"mode");
+    let mode_s = opts_obj
+        .and_then(|o| o.get(scope, mode_k.into()))
         .filter(|v| v.is_string())
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
@@ -135,39 +134,25 @@ webidl_cb!(pub(crate) fn cb_attach_shadow(scope, args, mut rv) -> Option<()> {
     }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    let ns_ok = get_prop(scope, this, "namespaceURI")
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
-    let ln = get_prop(scope, this, "localName")
-        .filter(|v| v.boolean_value(scope))
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let ln_v = v8_str(scope, &ln);
-    let allowed = ns_ok
-        && (priv_get_set(scope, global, b"diting#g:shadowHostNames")
-            .and_then(|s| s.has(scope, ln_v.into()))
-            .unwrap_or(false)
-            || super::custom_elements_core::is_valid_ce_name(&ln));
-    if !allowed {
+    let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0) else {
         svg_throw_dom(
             scope,
             "Failed to execute attachShadow on Element: this element does not support attachShadow",
             "NotSupportedError",
         );
         return None;
-    }
-    if prop_bool(scope, this, "_shadowRoot") {
-        svg_throw_dom(
-            scope,
-            "Failed to execute attachShadow on Element: the element already hosts a shadow tree.",
-            "NotSupportedError",
-        );
-        return None;
-    }
-    let nid_i = (crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0))?;
-    let rn = crate::dom_direct::with_dom_tree_ref(scope, |d| d.shadow_attach(nid_i as u32, &mode_s))
-        .unwrap_or(-1);
+    };
+    let (rn, had_sr, host_connected) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+        let host_id = diting_dom::NodeId::new(nid_i as u32);
+        if !d.0.is_valid_shadow_host_element(host_id) {
+            return (-3, false, false);
+        }
+        let had = d.0.has_shadow_roots();
+        let root_nid = d.shadow_attach(nid_i as u32, &mode_s);
+        let conn = root_nid >= 0 && d.is_connected(nid_i);
+        (root_nid, had, conn)
+    })
+    .unwrap_or((-1, false, false));
     if rn == -2 {
         svg_throw_dom(
             scope,
@@ -184,22 +169,31 @@ webidl_cb!(pub(crate) fn cb_attach_shadow(scope, args, mut rv) -> Option<()> {
         );
         return None;
     }
-    let opts_obj = as_obj(opts_v);
-    let is_closed = opts_obj
-        .and_then(|o| get_prop(scope, o, "mode"))
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "closed");
+    let is_closed = mode_s == "closed";
     let del_f = opts_obj
-        .and_then(|o| get_prop(scope, o, "delegatesFocus"))
+        .and_then(|o| {
+            let k = istr(scope, b"delegatesFocus");
+            o.get(scope, k.into())
+        })
         .is_some_and(|v| v.boolean_value(scope));
     let clon = opts_obj
-        .and_then(|o| get_prop(scope, o, "clonable"))
+        .and_then(|o| {
+            let k = istr(scope, b"clonable");
+            o.get(scope, k.into())
+        })
         .is_some_and(|v| v.boolean_value(scope));
     let ser = opts_obj
-        .and_then(|o| get_prop(scope, o, "serializable"))
+        .and_then(|o| {
+            let k = istr(scope, b"serializable");
+            o.get(scope, k.into())
+        })
         .is_some_and(|v| v.boolean_value(scope));
     let man = opts_obj
-        .and_then(|o| get_prop(scope, o, "slotAssignment"))
+        .and_then(|o| {
+            let k = istr(scope, b"slotAssignment");
+            o.get(scope, k.into())
+        })
+        .filter(|v| v.is_string())
         .and_then(|v| v.to_string(scope))
         .is_some_and(|s| s.to_rust_string_lossy(scope) == "manual");
     let shadow = super::dom_wrap_sel::mint_shadow_root(
@@ -213,59 +207,100 @@ webidl_cb!(pub(crate) fn cb_attach_shadow(scope, args, mut rv) -> Option<()> {
         clon,
         ser,
     )?;
-    if rn >= 0 {
+    if del_f || clon || ser || man {
         let _ = crate::dom_direct::with_dom_tree_ref(scope, |d| {
             d.set_shadow_flags(rn as u32, del_f, clon, ser, man);
         });
     }
     crate::dom_wrapper::wrapper_birth(scope, rn, shadow);
-    let main_doc = get_prop(scope, global, "document");
-    if let Some(host_doc) = get_prop(scope, this, "ownerDocument")
-        .filter(|v| v.is_object() && !v.is_null())
-        .filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
-    {
-        crate::webidl::core::v8_util::owner_doc_set(scope, global, shadow.into(), host_doc);
+    if !host_connected {
+        let main_doc = super::dom_wrap_sel::cached_main_document(scope, global)
+            .or_else(|| get_prop(scope, global, "document"));
+        if let Some(host_doc) = get_prop(scope, this, "ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
+        {
+            crate::webidl::core::v8_util::owner_doc_set(scope, global, shadow.into(), host_doc);
+        }
     }
-    def_own_hidden(scope, this, "_shadowRoot", shadow.into());
-    let tv = v8::Boolean::new(scope, true);
-    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:shadowEver", tv.into());
+    let sr_k = istr(scope, b"_shadowRoot");
+    let _ = this.define_own_property(
+        scope,
+        sr_k.into(),
+        shadow.into(),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
+    if !had_sr {
+        let tv = v8::Boolean::new(scope, true);
+        priv_set(scope, global, b"diting#g:shadowEver", tv.into());
+    }
     rv.set(shadow.into());
 });
 
 webidl_cb!(pub(crate) fn cb_shadow_root_get(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    let mut sr_opt = get_prop(scope, this, "_shadowRoot")
-        .filter(|v| v.boolean_value(scope))
-        .and_then(as_obj);
-    if sr_opt.is_none() {
-        let Some(host_nid) = crate::dom_wrapper::dom_node_nid(scope, this) else {
+    if let Some(host_nid) = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0) {
+        let sr_info = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+            if !d.0.has_shadow_roots() {
+                return None;
+            }
+            let sr_id = d.0.shadow_root(diting_dom::NodeId::new(host_nid as u32))?;
+            let is_open = matches!(
+                d.0.shadow_root_info(sr_id).map(|i| i.mode),
+                Some(diting_dom::ShadowRootMode::Open)
+            );
+            Some((sr_id.raw() as i32, is_open))
+        })
+        .flatten();
+        let Some((sr_nid, is_open)) = sr_info else {
             rv.set_null();
             return;
         };
-        let Some(meta) =
-            crate::dom_direct::with_dom_tree_ref(scope, |h| h.shadow_root_meta(host_nid)).flatten()
-        else {
-            rv.set_null();
+        if let Some(sr_obj) = crate::dom_wrapper::wrapper_get_fast(scope, sr_nid) {
+            if is_open {
+                rv.set(sr_obj.into());
+            } else {
+                rv.set_null();
+            }
             return;
-        };
-        if let Some(sr) = super::dom_wrap_sel::mint_shadow_root(
-            scope,
-            global,
-            meta.root_nid,
-            this.into(),
-            meta.is_closed,
-            meta.manual_slots,
-            meta.delegates_focus,
-            meta.clonable,
-            meta.serializable,
-        ) {
-            crate::dom_wrapper::wrapper_birth(scope, meta.root_nid, sr);
-            def_own_hidden(scope, this, "_shadowRoot", sr.into());
-            sr_opt = Some(sr);
         }
+        // Declarative shadow root not yet lazily wrapped into V8: materialize
+        // it now and stamp `_shadowRoot` for BiDi/CDP closed-shadow observers.
+        if let Some(meta) =
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.shadow_root_meta(host_nid)).flatten()
+            && let Some(sr) = super::dom_wrap_sel::mint_shadow_root(
+                scope,
+                global,
+                meta.root_nid,
+                this.into(),
+                meta.is_closed,
+                meta.manual_slots,
+                meta.delegates_focus,
+                meta.clonable,
+                meta.serializable,
+            )
+        {
+            crate::dom_wrapper::wrapper_birth(scope, meta.root_nid, sr);
+            let sr_k = istr(scope, b"_shadowRoot");
+            let _ = this.define_own_property(
+                scope,
+                sr_k.into(),
+                sr.into(),
+                v8::PropertyAttribute::DONT_ENUM,
+            );
+            if !meta.is_closed {
+                rv.set(sr.into());
+                return;
+            }
+        }
+        rv.set_null();
+        return;
     }
-    if let Some(sr) = sr_opt {
+    if let Some(sr) = get_prop(scope, this, "_shadowRoot")
+        .filter(|v| v.boolean_value(scope))
+        .and_then(as_obj)
+    {
         let is_open = get_prop(scope, sr, "mode")
             .and_then(|v| v.to_string(scope))
             .is_some_and(|s| s.to_rust_string_lossy(scope) == "open");

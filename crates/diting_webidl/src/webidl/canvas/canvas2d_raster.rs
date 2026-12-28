@@ -8,14 +8,27 @@ use v8::Local;
 
 use super::canvas_api::PRIV_C2D_ATTR;
 use super::canvas_font::PRIV_C2D_FONT;
+pub(crate) use super::canvas2d_blit::{
+    c2d_blit_rgba_tile, c2d_blit_rgba_u8_tile, c2d_draw_image_blit, c2d_put_image_data,
+};
+use super::canvas2d_circle::{FastCircle, is_full_circle_arc};
+use super::canvas2d_clip::C2dClip;
 use super::canvas2d_elem::parse_css_color;
-pub(crate) use super::path2d::{NativePath2D, SubPath, extract_p2d_subs as extract_subs};
+pub(crate) use super::path2d::{
+    C2dPathCmd, NativePath2D, SubPath, extract_p2d_subs as extract_subs,
+};
 use crate::webidl::core::v8_util::{
-    priv_get, priv_get_obj, priv_set, prop_f64, prop_i32, set_prop_f64, set_prop_i32,
+    istr, priv_get, priv_get_obj, priv_set, prop_f64, set_prop_f64,
 };
 use crate::webidl::fetch::blob_form::{set_prop, v8_str};
 
 pub(crate) const MAX_C2D_BYTES: usize = 128 * 1024 * 1024;
+/// Exclusive internal-field count for fast `CanvasRenderingContext2D` wrappers
+/// (disjoint from DOM=3, DOMException=4, DOMRect/Quad=5, NodeList=7, HTMLCollection=8, Matrix=18).
+/// Slot 0: packed `c2d_id` aligned pointer (`DOM_PTR_TAG`).
+/// Slot 1: `st` (`v8::Object`), Slot 2: `ab` (`v8::ArrayBuffer`).
+pub(crate) const C2D_PACKED_FIELD_COUNT: usize = 6;
+const C2D_PACKED_MAGIC: usize = 0b110;
 const PRIV_C2D_ST: &[u8] = b"diting#c2d_st";
 const PRIV_C2D_ID: &[u8] = b"diting#c2d_id";
 
@@ -43,37 +56,230 @@ pub(crate) struct CachedC2dFont {
 pub(crate) struct NativeC2dState {
     pub(crate) w: i32,
     pub(crate) h: i32,
+    pub(crate) backing_store: Option<v8::SharedRef<v8::BackingStore>>,
     pub(crate) mat: [f64; 6],
     pub(crate) mat_stack: Vec<[f64; 6]>,
+    pub(crate) clip: C2dClip,
+    pub(crate) clip_stack: Vec<C2dClip>,
+    pub(crate) attr_ver: u64,
+    pub(crate) attr_ver_stack: Vec<u64>,
+    pub(crate) cached_attr_snap_ver: u64,
     pub(crate) path: NativePath2D,
+    pub(crate) fast_circle: Option<FastCircle>,
+    pub(crate) gpu_id: Option<u64>,
+    pub(crate) gpu_active: bool,
+    pub(crate) p2d_deferred: bool,
+    pub(crate) dirty_gen: u64,
+    pub(crate) flushed_gen: u64,
     pub(crate) last_fill_str: String,
     pub(crate) last_fill_rgba: [u8; 4],
+    pub(crate) fill_rgba: Option<[u8; 4]>,
+    pub(crate) fill_is_obj: bool,
     pub(crate) last_stroke_str: String,
     pub(crate) last_stroke_rgba: [u8; 4],
+    pub(crate) stroke_rgba: Option<[u8; 4]>,
+    pub(crate) stroke_is_obj: bool,
+    pub(crate) global_alpha: f64,
+    pub(crate) line_width: f64,
+    pub(crate) global_composite_op: &'static str,
+    pub(crate) global_composite_default: bool,
+    pub(crate) has_line_dash: bool,
+    pub(crate) has_line_dash_stack: Vec<bool>,
+    pub(crate) cached_fill_lut: Option<Box<CachedBlendLut>>,
+    pub(crate) cached_stroke_lut: Option<Box<CachedBlendLut>>,
     pub(crate) font: Option<CachedC2dFont>,
     pub(crate) font_platform: Option<&'static str>,
 }
 
 impl NativeC2dState {
-    fn new(w: i32, h: i32) -> Self {
+    fn new(w: i32, h: i32, backing_store: Option<v8::SharedRef<v8::BackingStore>>) -> Self {
         Self {
             w,
             h,
+            backing_store,
             mat: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             mat_stack: Vec::new(),
+            clip: C2dClip::None,
+            clip_stack: Vec::new(),
+            attr_ver: 0,
+            attr_ver_stack: Vec::new(),
+            cached_attr_snap_ver: u64::MAX,
             path: NativePath2D::default(),
+            fast_circle: None,
+            gpu_id: None,
+            gpu_active: false,
+            p2d_deferred: false,
+            dirty_gen: 1,
+            flushed_gen: 0,
             last_fill_str: "#000000".to_string(),
             last_fill_rgba: [0, 0, 0, 255],
+            fill_rgba: Some([0, 0, 0, 255]),
+            fill_is_obj: false,
             last_stroke_str: "#000000".to_string(),
             last_stroke_rgba: [0, 0, 0, 255],
+            stroke_rgba: Some([0, 0, 0, 255]),
+            stroke_is_obj: false,
+            global_alpha: 1.0,
+            line_width: 1.0,
+            global_composite_op: "source-over",
+            global_composite_default: true,
+            has_line_dash: false,
+            has_line_dash_stack: Vec::new(),
+            cached_fill_lut: None,
+            cached_stroke_lut: None,
             font: None,
             font_platform: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(w: i32, h: i32) -> Self {
+        Self::new(w, h, None)
+    }
+
+    #[inline]
+    pub(crate) fn bump_dirty(&mut self) {
+        let next = self.dirty_gen.wrapping_add(1);
+        self.dirty_gen = if next == 0 { 1 } else { next };
+    }
+
+    #[inline]
+    pub(crate) fn materialize_fast_circle(&mut self) {
+        if let Some(fc) = self.fast_circle.take() {
+            self.path
+                .ellipse(fc.cx, fc.cy, fc.r, fc.r, 0.0, fc.start, fc.end, fc.ccw);
+            if fc.closed {
+                self.path.close_path();
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn exec_path_cmd(&mut self, cmd: C2dPathCmd) {
+        match cmd {
+            C2dPathCmd::Clear => {
+                self.fast_circle = None;
+                if !self.path.subs.is_empty() || self.path.cur_sub.is_some() {
+                    self.path.clear();
+                }
+            }
+            C2dPathCmd::ClosePath => {
+                if let Some(fc) = &mut self.fast_circle {
+                    fc.closed = true;
+                } else {
+                    self.path.close_path();
+                }
+            }
+            C2dPathCmd::Arc(x, y, r, s, e, ccw)
+                if self.path.subs.is_empty()
+                    && self.fast_circle.is_none()
+                    && !self.p2d_deferred
+                    && is_full_circle_arc(r, s, e, ccw) =>
+            {
+                self.fast_circle = Some(FastCircle {
+                    cx: x,
+                    cy: y,
+                    r,
+                    start: s,
+                    end: e,
+                    ccw,
+                    closed: false,
+                });
+            }
+            other => {
+                if self.fast_circle.is_some() {
+                    self.materialize_fast_circle();
+                }
+                self.path.exec_cmd(other);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct C2dNativeTable {
+    last_id: Cell<u64>,
+    last_idx: Cell<usize>,
+    entries: Vec<(u64, NativeC2dState)>,
+    index: HashMap<u64, usize>,
+}
+
+impl C2dNativeTable {
+    #[inline]
+    fn get(&self, id: u64) -> Option<&NativeC2dState> {
+        if id == 0 {
+            return None;
+        }
+        if self.last_id.get() == id {
+            return self.entries.get(self.last_idx.get()).map(|(_, s)| s);
+        }
+        let &idx = self.index.get(&id)?;
+        self.last_id.set(id);
+        self.last_idx.set(idx);
+        self.entries.get(idx).map(|(_, s)| s)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: u64) -> Option<&mut NativeC2dState> {
+        if id == 0 {
+            return None;
+        }
+        if self.last_id.get() == id {
+            return self.entries.get_mut(self.last_idx.get()).map(|(_, s)| s);
+        }
+        let &idx = self.index.get(&id)?;
+        self.last_id.set(id);
+        self.last_idx.set(idx);
+        self.entries.get_mut(idx).map(|(_, s)| s)
+    }
+
+    fn insert(&mut self, id: u64, state: NativeC2dState) {
+        if let Some(&idx) = self.index.get(&id) {
+            self.entries[idx].1 = state;
+            self.last_id.set(id);
+            self.last_idx.set(idx);
+        } else {
+            let idx = self.entries.len();
+            self.entries.push((id, state));
+            self.index.insert(id, idx);
+            self.last_id.set(id);
+            self.last_idx.set(idx);
         }
     }
 }
 
 thread_local! {
-    static C2D_NATIVE: RefCell<HashMap<u64, NativeC2dState>> = RefCell::new(HashMap::new());
+    static C2D_NATIVE: RefCell<C2dNativeTable> = RefCell::new(C2dNativeTable::default());
+}
+
+#[inline(always)]
+pub(crate) fn stamp_c2d_id_fast(obj: Local<'_, v8::Object>, id: u64) {
+    if obj.internal_field_count() == C2D_PACKED_FIELD_COUNT && id < (1u64 << 44) {
+        let packed = (C2D_PACKED_MAGIC << 45) | ((id as usize) << 1);
+        obj.set_aligned_pointer_in_internal_field(
+            0,
+            packed as *const std::ffi::c_void,
+            crate::dom_wrapper::DOM_PTR_TAG,
+        );
+    }
+}
+
+/// Zero-`PinScope` fast path reading `c2d_id` from a 6-field Canvas2D wrapper.
+#[inline(always)]
+pub(crate) fn c2d_id_fast(obj: Local<'_, v8::Object>) -> Option<u64> {
+    if obj.internal_field_count() != C2D_PACKED_FIELD_COUNT {
+        return None;
+    }
+    // SAFETY: `C2D_PACKED_FIELD_COUNT` (6) is exclusively used by Canvas2D
+    // context wrappers stamped via `stamp_c2d_id_fast` with `DOM_PTR_TAG`.
+    let packed = unsafe {
+        obj.get_aligned_pointer_from_internal_field(0, crate::dom_wrapper::DOM_PTR_TAG) as usize
+    };
+    if (packed >> 45) != C2D_PACKED_MAGIC {
+        return None;
+    }
+    let id = ((packed & ((1usize << 45) - 1)) >> 1) as u64;
+    (id >= 1).then_some(id)
 }
 
 #[inline]
@@ -81,6 +287,9 @@ pub(crate) fn c2d_id_of(
     scope: &mut v8::PinScope<'_, '_>,
     ctx: Local<'_, v8::Object>,
 ) -> Option<u64> {
+    if let Some(id) = c2d_id_fast(ctx) {
+        return Some(id);
+    }
     let v = priv_get(scope, ctx, PRIV_C2D_ID)?;
     let n = v.number_value(scope)?;
     (n.is_finite() && n >= 1.0).then_some(n as u64)
@@ -97,7 +306,7 @@ pub(crate) fn c2d_id_of_st(
 
 #[inline]
 pub(crate) fn with_c2d_native<R>(id: u64, f: impl FnOnce(&NativeC2dState) -> R) -> Option<R> {
-    C2D_NATIVE.with(|map| map.borrow().get(&id).map(f))
+    C2D_NATIVE.with(|map| map.borrow().get(id).map(f))
 }
 
 #[inline]
@@ -105,7 +314,49 @@ pub(crate) fn with_c2d_native_mut<R>(
     id: u64,
     f: impl FnOnce(&mut NativeC2dState) -> R,
 ) -> Option<R> {
-    C2D_NATIVE.with(|map| map.borrow_mut().get_mut(&id).map(f))
+    C2D_NATIVE.with(|map| map.borrow_mut().get_mut(id).map(f))
+}
+
+#[inline]
+pub(crate) fn reset_c2d_native(id: u64) {
+    let _ = with_c2d_native_mut(id, |ns| {
+        ns.mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        ns.mat_stack.clear();
+        ns.clip = C2dClip::None;
+        ns.clip_stack.clear();
+        ns.attr_ver = 0;
+        ns.attr_ver_stack.clear();
+        ns.cached_attr_snap_ver = u64::MAX;
+        ns.path.clear();
+        ns.fast_circle = None;
+        ns.p2d_deferred = false;
+        ns.last_fill_str.clear();
+        ns.last_fill_str.push_str("#000000");
+        ns.last_fill_rgba = [0, 0, 0, 255];
+        ns.fill_rgba = Some([0, 0, 0, 255]);
+        ns.fill_is_obj = false;
+        ns.last_stroke_str.clear();
+        ns.last_stroke_str.push_str("#000000");
+        ns.last_stroke_rgba = [0, 0, 0, 255];
+        ns.stroke_rgba = Some([0, 0, 0, 255]);
+        ns.stroke_is_obj = false;
+        ns.global_alpha = 1.0;
+        ns.line_width = 1.0;
+        ns.global_composite_op = "source-over";
+        ns.global_composite_default = true;
+        ns.has_line_dash = false;
+        ns.has_line_dash_stack.clear();
+        ns.font = None;
+    });
+}
+
+#[inline]
+pub(crate) fn bump_c2d_attr_ver(scope: &mut v8::PinScope<'_, '_>, ctx: Local<'_, v8::Object>) {
+    if let Some(id) = c2d_id_of(scope, ctx) {
+        let _ = with_c2d_native_mut(id, |ns| {
+            ns.attr_ver = ns.attr_ver.wrapping_add(1);
+        });
+    }
 }
 
 #[inline]
@@ -114,7 +365,7 @@ pub(crate) fn parse_color_cached_fill(id: u64, raw: &str) -> [u8; 4] {
         return [0, 0, 0, 255];
     }
     C2D_NATIVE.with(|map| {
-        if let Some(ns) = map.borrow_mut().get_mut(&id) {
+        if let Some(ns) = map.borrow_mut().get_mut(id) {
             if ns.last_fill_str == raw {
                 return ns.last_fill_rgba;
             }
@@ -134,7 +385,7 @@ pub(crate) fn parse_color_cached_stroke(id: u64, raw: &str) -> [u8; 4] {
         return [0, 0, 0, 255];
     }
     C2D_NATIVE.with(|map| {
-        if let Some(ns) = map.borrow_mut().get_mut(&id) {
+        if let Some(ns) = map.borrow_mut().get_mut(id) {
             if ns.last_stroke_str == raw {
                 return ns.last_stroke_rgba;
             }
@@ -154,12 +405,38 @@ pub(crate) fn c2d_invalidate_font(scope: &mut v8::PinScope<'_, '_>, ctx: Local<'
     }
 }
 
+#[inline]
 pub(crate) fn c2d_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     _global: Local<'_, v8::Object>,
     ctx: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    if ctx.internal_field_count() == C2D_PACKED_FIELD_COUNT
+        && let Some(raw) = ctx.get_internal_field(scope, 1)
+        && let Ok(val) = Local::<v8::Value>::try_from(raw)
+        && let Ok(obj) = Local::<v8::Object>::try_from(val)
+    {
+        return Some(obj);
+    }
     priv_get_obj(scope, ctx, PRIV_C2D_ST)
+}
+
+#[inline]
+pub(crate) fn c2d_ab_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctx: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::ArrayBuffer>> {
+    if ctx.internal_field_count() == C2D_PACKED_FIELD_COUNT
+        && let Some(raw) = ctx.get_internal_field(scope, 2)
+        && let Ok(val) = Local::<v8::Value>::try_from(raw)
+        && let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val)
+    {
+        return Some(ab);
+    }
+    let k = istr(scope, b"ab");
+    st.get(scope, k.into())
+        .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
 }
 
 pub(crate) fn init_c2d_state(
@@ -170,7 +447,7 @@ pub(crate) fn init_c2d_state(
     h: i32,
     reset_comp: bool,
 ) {
-    let prev_st = priv_get_obj(scope, ctx, PRIV_C2D_ST);
+    let prev_st = c2d_state(scope, _global, ctx);
     let old_id = c2d_id_of(scope, ctx);
     let w = w.clamp(0, 16384);
     let h = h.clamp(0, 16384);
@@ -190,15 +467,18 @@ pub(crate) fn init_c2d_state(
     set_prop(scope, st, "ab", ab.into());
     set_prop(scope, st, "buf", buf.into());
 
+    let backing = Some(ab.get_backing_store());
     let c2d_id = if let Some(id) = old_id {
         C2D_NATIVE.with(|map| {
-            map.borrow_mut().insert(id, NativeC2dState::new(w, h));
+            map.borrow_mut()
+                .insert(id, NativeC2dState::new(w, h, backing));
         });
         id
     } else {
         let id = NEXT_C2D_ID.fetch_add(1, Ordering::Relaxed);
         C2D_NATIVE.with(|map| {
-            map.borrow_mut().insert(id, NativeC2dState::new(w, h));
+            map.borrow_mut()
+                .insert(id, NativeC2dState::new(w, h, backing));
         });
         let id_v = v8::Number::new(scope, id as f64);
         priv_set(scope, ctx, PRIV_C2D_ID, id_v.into());
@@ -206,14 +486,15 @@ pub(crate) fn init_c2d_state(
     };
     set_prop_f64(scope, st, "c2dId", c2d_id as f64);
 
-    let null_v: Local<v8::Value> = v8::null(scope).into();
-    set_prop(scope, st, "clip", null_v);
     let stack = v8::Array::new(scope, 0);
     set_prop(scope, st, "stack", stack.into());
-    set_prop_i32(scope, st, "dirtyGen", 1);
-    set_prop_i32(scope, st, "flushedGen", 0);
-    super::canvas2d_gpu::init_gpu_canvas(scope, prev_st, st, w, h);
+    super::canvas2d_gpu::init_gpu_canvas(scope, prev_st, st, c2d_id, w, h);
 
+    if ctx.internal_field_count() == C2D_PACKED_FIELD_COUNT {
+        stamp_c2d_id_fast(ctx, c2d_id);
+        ctx.set_internal_field(1, st.into());
+        ctx.set_internal_field(2, ab.into());
+    }
     priv_set(scope, ctx, PRIV_C2D_ST, st.into());
     if let Some(attr_st) = priv_get_obj(scope, ctx, PRIV_C2D_ATTR) {
         super::canvas_api::fill_state_defaults(scope, attr_st);
@@ -249,13 +530,6 @@ pub(crate) fn write_mat_native(id: u64, m: [f64; 6]) {
 }
 
 #[inline]
-pub(crate) fn write_mat(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>, m: [f64; 6]) {
-    if let Some(id) = c2d_id_of_st(scope, st) {
-        write_mat_native(id, m);
-    }
-}
-
-#[inline]
 pub(crate) fn mul_mat(m: [f64; 6], o: [f64; 6]) -> [f64; 6] {
     [
         m[0] * o[0] + m[2] * o[1],
@@ -284,64 +558,32 @@ pub(crate) fn inv_pt(m: [f64; 6], x: f64, y: f64) -> [f64; 2] {
     ]
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments, dead_code)] // Retained as single-pixel reference helper for direct callers & tests.
-pub(crate) fn c2d_set_pixel(
-    buf: &[Cell<u8>],
-    clip: Option<&[Cell<u8>]>,
-    w: i32,
-    h: i32,
-    global_alpha: f64,
-    x: i32,
-    y: i32,
+pub(crate) struct BlendLut {
+    r: [u8; 256],
+    g: [u8; 256],
+    b: [u8; 256],
+    a: [u8; 256],
+}
+
+pub(crate) struct CachedBlendLut {
     rgba: [u8; 4],
-) {
-    if rgba[3] == 0 || global_alpha <= 0.0 || x < 0 || x >= w || y < 0 || y >= h {
-        return;
-    }
-    let pix = (y as usize) * (w as usize) + (x as usize);
-    if let Some(cm) = clip
-        && (pix >= cm.len() || cm[pix].get() == 0)
-    {
-        return;
-    }
-    let idx = pix * 4;
-    if idx + 3 >= buf.len() {
-        return;
-    }
-    if rgba[3] == 255 && global_alpha >= 1.0 {
-        buf[idx].set(rgba[0]);
-        buf[idx + 1].set(rgba[1]);
-        buf[idx + 2].set(rgba[2]);
-        buf[idx + 3].set(255);
-        return;
-    }
-    let alpha = if rgba[3] == 255 {
-        global_alpha
-    } else {
-        (f64::from(rgba[3]) / 255.0) * global_alpha
-    };
-    let inv = 1.0 - alpha;
-    buf[idx].set(js_round(f64::from(rgba[0]) * alpha + f64::from(buf[idx].get()) * inv) as u8);
-    buf[idx + 1]
-        .set(js_round(f64::from(rgba[1]) * alpha + f64::from(buf[idx + 1].get()) * inv) as u8);
-    buf[idx + 2]
-        .set(js_round(f64::from(rgba[2]) * alpha + f64::from(buf[idx + 2].get()) * inv) as u8);
-    let a_out =
-        js_round(f64::from(rgba[3]) * alpha + f64::from(buf[idx + 3].get()) * inv).min(255.0) as u8;
-    buf[idx + 3].set(a_out);
+    ga_bits: u64,
+    lut: BlendLut,
+}
+
+/// Borrowed view of a precomputed source-over blend style (16 bytes, `Copy`).
+#[derive(Clone, Copy)]
+pub(crate) enum BlendStyleRef<'a> {
+    Transparent,
+    Opaque([u8; 4]),
+    Lut(&'a BlendLut),
 }
 
 #[allow(clippy::large_enum_variant)] // Stack-allocated once per draw call to avoid per-draw heap allocation.
 enum BlendMode {
     Transparent,
     Opaque([u8; 4]),
-    Lut {
-        r: [u8; 256],
-        g: [u8; 256],
-        b: [u8; 256],
-        a: [u8; 256],
-    },
+    Lut(BlendLut),
 }
 
 /// Precomputed per-draw-call source-over blend style.
@@ -351,7 +593,7 @@ enum BlendMode {
 /// `c2d_set_pixel`.
 pub(crate) struct BlendStyle(BlendMode);
 
-fn build_blend_lut(rgba: [u8; 4], global_alpha: f64) -> BlendMode {
+fn compute_blend_lut(rgba: [u8; 4], global_alpha: f64) -> BlendLut {
     let alpha = if rgba[3] == 255 {
         global_alpha
     } else {
@@ -373,7 +615,130 @@ fn build_blend_lut(rgba: [u8; 4], global_alpha: f64) -> BlendMode {
         b[d] = js_round(sb + df) as u8;
         a[d] = js_round(sa + df).min(255.0) as u8;
     }
-    BlendMode::Lut { r, g, b, a }
+    BlendLut { r, g, b, a }
+}
+
+/// Resolve a cached [`BlendStyleRef`] for `(rgba, global_alpha)`, rebuilding the
+/// 1 KB alpha-blending LUT only when color or alpha actually changes.
+#[inline]
+pub(crate) fn resolve_cached_blend<'a>(
+    cache: &'a mut Option<Box<CachedBlendLut>>,
+    rgba: [u8; 4],
+    global_alpha: f64,
+) -> BlendStyleRef<'a> {
+    if rgba[3] == 0 || global_alpha <= 0.0 {
+        return BlendStyleRef::Transparent;
+    }
+    if rgba[3] == 255 && global_alpha >= 1.0 {
+        return BlendStyleRef::Opaque(rgba);
+    }
+    let ga_bits = global_alpha.to_bits();
+    let hit = cache
+        .as_ref()
+        .is_some_and(|c| c.rgba == rgba && c.ga_bits == ga_bits);
+    if !hit {
+        let lut = compute_blend_lut(rgba, global_alpha);
+        if let Some(slot) = cache.as_mut() {
+            slot.rgba = rgba;
+            slot.ga_bits = ga_bits;
+            slot.lut = lut;
+        } else {
+            *cache = Some(Box::new(CachedBlendLut { rgba, ga_bits, lut }));
+        }
+    }
+    BlendStyleRef::Lut(&cache.as_ref().unwrap().lut)
+}
+
+impl<'a> BlendStyleRef<'a> {
+    #[inline]
+    pub(crate) fn is_transparent(self) -> bool {
+        matches!(self, Self::Transparent)
+    }
+
+    #[inline]
+    pub(crate) fn fill_slice_unchecked(self, slice: &[Cell<u8>]) {
+        match self {
+            Self::Transparent => {}
+            Self::Opaque(rgba) => fill_opaque_slice(slice, rgba),
+            Self::Lut(BlendLut { r, g, b, a }) => {
+                for px in slice.as_chunks::<4>().0 {
+                    px[0].set(r[px[0].get() as usize]);
+                    px[1].set(g[px[1].get() as usize]);
+                    px[2].set(b[px[2].get() as usize]);
+                    px[3].set(a[px[3].get() as usize]);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn fill_span_unclipped(
+        self,
+        buf: &[Cell<u8>],
+        w: i32,
+        h: i32,
+        py: i32,
+        px0: i32,
+        px1: i32,
+    ) -> bool {
+        if w <= 0 || h <= 0 || py < 0 || py >= h || self.is_transparent() {
+            return false;
+        }
+        let x0 = px0.max(0);
+        let x1 = px1.min(w);
+        if x0 >= x1 {
+            return false;
+        }
+        let row_off = (py as usize).saturating_mul((w as usize).saturating_mul(4));
+        let start = row_off.saturating_add((x0 as usize).saturating_mul(4));
+        let end = row_off
+            .saturating_add((x1 as usize).saturating_mul(4))
+            .min(buf.len());
+        let n_bytes = end.saturating_sub(start) & !3;
+        if n_bytes == 0 {
+            return false;
+        }
+        self.fill_slice_unchecked(&buf[start..start + n_bytes]);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn set_pixel_mask(
+        self,
+        buf: &[Cell<u8>],
+        mask: &[u8],
+        w: i32,
+        h: i32,
+        x: i32,
+        y: i32,
+    ) {
+        if x < 0 || x >= w || y < 0 || y >= h {
+            return;
+        }
+        let pix = (y as usize) * (w as usize) + (x as usize);
+        if pix >= mask.len() || mask[pix] == 0 {
+            return;
+        }
+        let idx = pix * 4;
+        if idx + 3 >= buf.len() {
+            return;
+        }
+        match self {
+            Self::Transparent => {}
+            Self::Opaque([r, g, b, a]) => {
+                buf[idx].set(r);
+                buf[idx + 1].set(g);
+                buf[idx + 2].set(b);
+                buf[idx + 3].set(a);
+            }
+            Self::Lut(BlendLut { r, g, b, a }) => {
+                buf[idx].set(r[buf[idx].get() as usize]);
+                buf[idx + 1].set(g[buf[idx + 1].get() as usize]);
+                buf[idx + 2].set(b[buf[idx + 2].get() as usize]);
+                buf[idx + 3].set(a[buf[idx + 3].get() as usize]);
+            }
+        }
+    }
 }
 
 impl BlendStyle {
@@ -385,7 +750,16 @@ impl BlendStyle {
         if rgba[3] == 255 && global_alpha >= 1.0 {
             return Self(BlendMode::Opaque(rgba));
         }
-        Self(build_blend_lut(rgba, global_alpha))
+        Self(BlendMode::Lut(compute_blend_lut(rgba, global_alpha)))
+    }
+
+    #[inline]
+    pub(crate) fn as_ref(&self) -> BlendStyleRef<'_> {
+        match &self.0 {
+            BlendMode::Transparent => BlendStyleRef::Transparent,
+            BlendMode::Opaque(rgba) => BlendStyleRef::Opaque(*rgba),
+            BlendMode::Lut(lut) => BlendStyleRef::Lut(lut),
+        }
     }
 
     #[inline]
@@ -403,115 +777,56 @@ impl BlendStyle {
         px0: i32,
         px1: i32,
     ) -> bool {
-        if w <= 0 || h <= 0 || py < 0 || py >= h {
-            return false;
-        }
-        let x0 = px0.max(0);
-        let x1 = px1.min(w);
-        if x0 >= x1 {
-            return false;
-        }
-        let row_off = (py as usize).saturating_mul((w as usize).saturating_mul(4));
-        let start = row_off.saturating_add((x0 as usize).saturating_mul(4));
-        let end = row_off
-            .saturating_add((x1 as usize).saturating_mul(4))
-            .min(buf.len());
-        let n_bytes = end.saturating_sub(start) & !3;
-        if n_bytes == 0 {
-            return false;
-        }
-        let slice = &buf[start..start + n_bytes];
-        match &self.0 {
-            BlendMode::Transparent => false,
-            BlendMode::Opaque(rgba) => {
-                fill_opaque_slice(slice, *rgba);
-                true
-            }
-            BlendMode::Lut { r, g, b, a } => {
-                for px in slice.as_chunks::<4>().0 {
-                    px[0].set(r[px[0].get() as usize]);
-                    px[1].set(g[px[1].get() as usize]);
-                    px[2].set(b[px[2].get() as usize]);
-                    px[3].set(a[px[3].get() as usize]);
-                }
-                true
-            }
-        }
+        self.as_ref().fill_span_unclipped(buf, w, h, py, px0, px1)
     }
 
     #[inline]
-    pub(crate) fn set_pixel(
+    pub(crate) fn set_pixel_mask(
         &self,
         buf: &[Cell<u8>],
-        clip: Option<&[Cell<u8>]>,
+        mask: &[u8],
         w: i32,
         h: i32,
         x: i32,
         y: i32,
     ) {
-        if x < 0 || x >= w || y < 0 || y >= h {
-            return;
-        }
-        let pix = (y as usize) * (w as usize) + (x as usize);
-        if let Some(cm) = clip
-            && (pix >= cm.len() || cm[pix].get() == 0)
-        {
-            return;
-        }
-        let idx = pix * 4;
-        if idx + 3 >= buf.len() {
-            return;
-        }
-        self.write_at(buf, idx);
-    }
-
-    #[inline]
-    fn write_at(&self, buf: &[Cell<u8>], idx: usize) {
-        match &self.0 {
-            BlendMode::Transparent => {}
-            BlendMode::Opaque([r, g, b, a]) => {
-                buf[idx].set(*r);
-                buf[idx + 1].set(*g);
-                buf[idx + 2].set(*b);
-                buf[idx + 3].set(*a);
-            }
-            BlendMode::Lut { r, g, b, a } => {
-                buf[idx].set(r[buf[idx].get() as usize]);
-                buf[idx + 1].set(g[buf[idx + 1].get() as usize]);
-                buf[idx + 2].set(b[buf[idx + 2].get() as usize]);
-                buf[idx + 3].set(a[buf[idx + 3].get() as usize]);
-            }
-        }
+        self.as_ref().set_pixel_mask(buf, mask, w, h, x, y);
     }
 }
 
 #[inline]
-fn blend_rgba_onto_cell(dp: &[Cell<u8>; 4], sr: u8, sg: u8, sb: u8, sa: u8, ga: f64) {
-    let alpha = if sa == 255 {
-        ga
-    } else {
-        (f64::from(sa) / 255.0) * ga
-    };
-    let inv = 1.0 - alpha;
-    dp[0].set(js_round(f64::from(sr) * alpha + f64::from(dp[0].get()) * inv) as u8);
-    dp[1].set(js_round(f64::from(sg) * alpha + f64::from(dp[1].get()) * inv) as u8);
-    dp[2].set(js_round(f64::from(sb) * alpha + f64::from(dp[2].get()) * inv) as u8);
-    dp[3].set(js_round(f64::from(sa) * alpha + f64::from(dp[3].get()) * inv).min(255.0) as u8);
+pub(crate) fn mark_c2d_dirty_native(id: u64) {
+    let _ = with_c2d_native_mut(id, |ns| {
+        let next = ns.dirty_gen.wrapping_add(1);
+        ns.dirty_gen = if next == 0 { 1 } else { next };
+    });
 }
 
 #[inline]
 pub(crate) fn mark_c2d_dirty(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) {
-    let cur = prop_i32(scope, st, "dirtyGen").unwrap_or(0);
-    let next = cur.wrapping_add(1);
-    set_prop_i32(scope, st, "dirtyGen", if next <= 0 { 1 } else { next });
+    if let Some(id) = c2d_id_of_st(scope, st) {
+        mark_c2d_dirty_native(id);
+    }
 }
 
 #[inline]
 fn fill_opaque_slice(slice: &[Cell<u8>], rgba: [u8; 4]) {
     let [r, g, b, a] = rgba;
     if r == g && g == b && b == a {
-        for cell in slice {
-            cell.set(r);
+        // SAFETY: `slice` is a `&[Cell<u8>]` on the single-threaded V8 isolate;
+        // `Cell<u8>` has identical layout to `u8`.
+        unsafe {
+            std::ptr::write_bytes(slice.as_ptr() as *mut u8, r, slice.len());
+        }
+    } else if (slice.as_ptr() as usize) & 3 == 0 {
+        let px32 = u32::from_ne_bytes(rgba);
+        let n_pixels = slice.len() / 4;
+        // SAFETY: `slice` is 4-byte aligned with `n_pixels * 4 <= slice.len()`,
+        // and writing via `Cell<u32>` preserves interior-mutability aliasing rules.
+        let cells32 =
+            unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<Cell<u32>>(), n_pixels) };
+        for px in cells32 {
+            px.set(px32);
         }
     } else {
         for px in slice.as_chunks::<4>().0 {
@@ -661,8 +976,10 @@ pub(crate) fn c2d_clear_rect_unclipped(
         if start >= end {
             return false;
         }
-        for cell in &buf[start..end] {
-            cell.set(0);
+        // SAFETY: `buf` is a `&[Cell<u8>]` on the single-threaded V8 isolate;
+        // `Cell<u8>` has identical layout to `u8`.
+        unsafe {
+            std::ptr::write_bytes(buf[start..end].as_ptr() as *mut u8, 0, end - start);
         }
         return true;
     }
@@ -676,8 +993,9 @@ pub(crate) fn c2d_clear_rect_unclipped(
         if start >= end {
             break;
         }
-        for cell in &buf[start..end] {
-            cell.set(0);
+        // SAFETY: same single-threaded `Cell<u8>` layout invariant as above.
+        unsafe {
+            std::ptr::write_bytes(buf[start..end].as_ptr() as *mut u8, 0, end - start);
         }
         wrote = true;
     }
@@ -694,110 +1012,124 @@ struct ScanEdge {
     dir: i32,
 }
 
-pub(crate) fn each_span(
-    polys: &[Vec<[f64; 2]>],
+#[derive(Default)]
+struct ScanScratch {
+    edges: Vec<ScanEdge>,
+    active: Vec<ScanEdge>,
+    evs: Vec<(f64, i32)>,
+}
+
+thread_local! {
+    static SCAN_SCRATCH: Cell<ScanScratch> = const {
+        Cell::new(ScanScratch {
+            edges: Vec::new(),
+            active: Vec::new(),
+            evs: Vec::new(),
+        })
+    };
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_scan_edge(
+    edges: &mut Vec<ScanEdge>,
+    ylo: &mut f64,
+    yhi: &mut f64,
+    min_yc: f64,
+    max_yc: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+) {
+    if y1 == y2 || !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+        return;
+    }
+    let (y_min, y_max, dir) = if y2 > y1 { (y1, y2, 1) } else { (y2, y1, -1) };
+    if y_max <= min_yc || y_min > max_yc {
+        return;
+    }
+    let dx_per_y = (x2 - x1) / (y2 - y1);
+    if !dx_per_y.is_finite() {
+        return;
+    }
+    edges.push(ScanEdge {
+        y_min,
+        y_max,
+        x1,
+        y1,
+        dx_per_y,
+        dir,
+    });
+    *ylo = (*ylo).min(y_min);
+    *yhi = (*yhi).max(y_max);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scan_edges(
+    scratch: &mut ScanScratch,
+    ylo: f64,
+    yhi: f64,
     evenodd: bool,
     w: i32,
     h: i32,
+    clip_y: Option<(i32, i32)>,
     mut f: impl FnMut(i32, i32, i32),
 ) {
-    if w <= 0 || h <= 0 {
+    if scratch.edges.is_empty() || !ylo.is_finite() || !yhi.is_finite() {
         return;
     }
-    let est: usize = polys.iter().map(Vec::len).sum();
-    let mut edges: Vec<ScanEdge> = Vec::with_capacity(est);
-    let mut ylo = f64::INFINITY;
-    let mut yhi = f64::NEG_INFINITY;
-    let h_max_yc = (h - 1) as f64 + 0.5;
-    let mut push = |x1: f64, y1: f64, x2: f64, y2: f64| {
-        if y1 == y2 || !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
-            return;
-        }
-        let (y_min, y_max, dir) = if y2 > y1 { (y1, y2, 1) } else { (y2, y1, -1) };
-        if y_max <= 0.5 || y_min > h_max_yc {
-            return;
-        }
-        let dx_per_y = (x2 - x1) / (y2 - y1);
-        if !dx_per_y.is_finite() {
-            return;
-        }
-        edges.push(ScanEdge {
-            y_min,
-            y_max,
-            x1,
-            y1,
-            dx_per_y,
-            dir,
-        });
-        ylo = ylo.min(y_min);
-        yhi = yhi.max(y_max);
-    };
-    for pts in polys {
-        if pts.len() < 2 {
-            continue;
-        }
-        let mut p = pts[0];
-        for &pt in &pts[1..] {
-            push(p[0], p[1], pt[0], pt[1]);
-            p = pt;
-        }
-        push(p[0], p[1], pts[0][0], pts[0][1]);
-    }
-    if edges.is_empty() || !ylo.is_finite() || !yhi.is_finite() {
+    let (cy0, cy1) = clip_y.unwrap_or((0, h));
+    if cy0 >= cy1 {
         return;
     }
-    let py0 = (ylo.floor() as i32).max(0);
-    let py1 = (yhi.ceil() as i32).min(h - 1);
+    let py0 = (ylo.floor() as i32).max(0).max(cy0);
+    let py1 = (yhi.ceil() as i32).min(h - 1).min(cy1 - 1);
     if py0 > py1 {
         return;
     }
-    let use_active = edges.len() > 16;
+    let use_active = scratch.edges.len() > 16;
     if use_active {
-        edges.sort_by(|a, b| a.y_min.total_cmp(&b.y_min));
+        scratch.edges.sort_by(|a, b| a.y_min.total_cmp(&b.y_min));
     }
-    let mut active: Vec<ScanEdge> = if use_active {
-        Vec::with_capacity(edges.len().min(32))
-    } else {
-        Vec::new()
-    };
+    scratch.active.clear();
     let mut next_edge = 0usize;
-    let mut evs: Vec<(f64, i32)> = Vec::with_capacity(edges.len().min(32));
     for py in py0..=py1 {
         let yc = py as f64 + 0.5;
-        evs.clear();
+        scratch.evs.clear();
         if use_active {
-            while next_edge < edges.len() && edges[next_edge].y_min <= yc {
-                let e = edges[next_edge];
+            while next_edge < scratch.edges.len() && scratch.edges[next_edge].y_min <= yc {
+                let e = scratch.edges[next_edge];
                 next_edge += 1;
                 if yc < e.y_max {
-                    active.push(e);
+                    scratch.active.push(e);
                 }
             }
-            active.retain(|e| yc < e.y_max);
-            for e in &active {
-                evs.push((e.x1 + (yc - e.y1) * e.dx_per_y, e.dir));
+            scratch.active.retain(|e| yc < e.y_max);
+            for e in &scratch.active {
+                scratch.evs.push((e.x1 + (yc - e.y1) * e.dx_per_y, e.dir));
             }
         } else {
-            for e in &edges {
+            for e in &scratch.edges {
                 if e.y_min <= yc && yc < e.y_max {
-                    evs.push((e.x1 + (yc - e.y1) * e.dx_per_y, e.dir));
+                    scratch.evs.push((e.x1 + (yc - e.y1) * e.dx_per_y, e.dir));
                 }
             }
         }
-        if evs.is_empty() {
+        if scratch.evs.is_empty() {
             continue;
         }
-        if evs.len() == 2 {
-            if evs[0].0.total_cmp(&evs[1].0) == std::cmp::Ordering::Greater {
-                evs.swap(0, 1);
+        if scratch.evs.len() == 2 {
+            if scratch.evs[0].0.total_cmp(&scratch.evs[1].0) == std::cmp::Ordering::Greater {
+                scratch.evs.swap(0, 1);
             }
-        } else if evs.len() > 2 {
-            evs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        } else if scratch.evs.len() > 2 {
+            scratch.evs.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
         let mut wind = 0i32;
         let mut span = 0.0;
         let mut open = false;
-        for &(ex, dw) in &evs {
+        for &(ex, dw) in &scratch.evs {
             wind += dw;
             let inside = if evenodd { wind % 2 != 0 } else { wind != 0 };
             if inside && !open {
@@ -815,10 +1147,176 @@ pub(crate) fn each_span(
     }
 }
 
+#[inline]
+fn return_scan_scratch(scratch: ScanScratch) {
+    if scratch.edges.capacity() <= 4096
+        && scratch.active.capacity() <= 4096
+        && scratch.evs.capacity() <= 4096
+    {
+        SCAN_SCRATCH.with(|c| c.set(scratch));
+    }
+}
+
+pub(crate) fn each_span(
+    polys: &[Vec<[f64; 2]>],
+    evenodd: bool,
+    w: i32,
+    h: i32,
+    f: impl FnMut(i32, i32, i32),
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let mut scratch = SCAN_SCRATCH.with(Cell::take);
+    scratch.edges.clear();
+    let mut ylo = f64::INFINITY;
+    let mut yhi = f64::NEG_INFINITY;
+    let max_yc = (h - 1) as f64 + 0.5;
+    for pts in polys {
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut p = pts[0];
+        for &pt in &pts[1..] {
+            push_scan_edge(
+                &mut scratch.edges,
+                &mut ylo,
+                &mut yhi,
+                0.5,
+                max_yc,
+                p[0],
+                p[1],
+                pt[0],
+                pt[1],
+            );
+            p = pt;
+        }
+        push_scan_edge(
+            &mut scratch.edges,
+            &mut ylo,
+            &mut yhi,
+            0.5,
+            max_yc,
+            p[0],
+            p[1],
+            pts[0][0],
+            pts[0][1],
+        );
+    }
+    run_scan_edges(&mut scratch, ylo, yhi, evenodd, w, h, None, f);
+    return_scan_scratch(scratch);
+}
+
+/// Zero-allocation scanline rasterizer transforming `SubPath` vertices on the fly
+/// with optional vertical clip band `clip_y = Some((y0, y1))`.
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn each_span_subs(
+    subs: &[SubPath],
+    m: [f64; 6],
+    evenodd: bool,
+    w: i32,
+    h: i32,
+    clip_y: Option<(i32, i32)>,
+    f: impl FnMut(i32, i32, i32),
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (cy0, cy1) = match clip_y {
+        Some((y0, y1)) if y0 < y1 => (y0.max(0), y1.min(h)),
+        Some(_) => return,
+        None => (0, h),
+    };
+    if cy0 >= cy1 {
+        return;
+    }
+    let mut scratch = SCAN_SCRATCH.with(Cell::take);
+    scratch.edges.clear();
+    let mut ylo = f64::INFINITY;
+    let mut yhi = f64::NEG_INFINITY;
+    let min_yc = cy0 as f64 + 0.5;
+    let max_yc = (cy1 - 1) as f64 + 0.5;
+    for s in subs {
+        if s.pts.len() < 2 {
+            continue;
+        }
+        let first = tp_pt(m, s.pts[0][0], s.pts[0][1]);
+        let mut p = first;
+        for &raw in &s.pts[1..] {
+            let pt = tp_pt(m, raw[0], raw[1]);
+            push_scan_edge(
+                &mut scratch.edges,
+                &mut ylo,
+                &mut yhi,
+                min_yc,
+                max_yc,
+                p[0],
+                p[1],
+                pt[0],
+                pt[1],
+            );
+            p = pt;
+        }
+        push_scan_edge(
+            &mut scratch.edges,
+            &mut ylo,
+            &mut yhi,
+            min_yc,
+            max_yc,
+            p[0],
+            p[1],
+            first[0],
+            first[1],
+        );
+    }
+    run_scan_edges(&mut scratch, ylo, yhi, evenodd, w, h, Some((cy0, cy1)), f);
+    return_scan_scratch(scratch);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stamp_seg_ref(
+    buf: &[Cell<u8>],
+    clip: &C2dClip,
+    w: i32,
+    h: i32,
+    p: [f64; 2],
+    q: [f64; 2],
+    rad: i32,
+    style: BlendStyleRef<'_>,
+) {
+    if style.is_transparent() {
+        return;
+    }
+    let Some((cx0, cy0, cx1, cy1)) = clip.rect_bounds(w, h) else {
+        return;
+    };
+    let rad = rad.clamp(1, w.max(h).max(1));
+    let stride = (w as usize).saturating_mul(4);
+    let full_buf = stride > 0 && buf.len() >= (h as usize).saturating_mul(stride);
+    super::canvas2d_circle::stamp_seg_prepared(
+        buf,
+        clip.mask_slice(),
+        w,
+        h,
+        stride,
+        full_buf,
+        cx0,
+        cy0,
+        cx1,
+        cy1,
+        p,
+        q,
+        rad,
+        style,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn stamp_seg(
     buf: &[Cell<u8>],
-    clip: Option<&[Cell<u8>]>,
+    clip: &C2dClip,
     w: i32,
     h: i32,
     p: [f64; 2],
@@ -826,605 +1324,60 @@ pub(crate) fn stamp_seg(
     rad: i32,
     style: &BlendStyle,
 ) {
-    if style.is_transparent()
-        || ![p[0], p[1], q[0], q[1]].iter().all(|v| v.is_finite())
-        || w <= 0
-        || h <= 0
-    {
-        return;
-    }
-    let rad = rad.clamp(1, w.max(h).max(1));
-    let min_x = p[0].min(q[0]) - rad as f64;
-    let max_x = p[0].max(q[0]) + rad as f64;
-    let min_y = p[1].min(q[1]) - rad as f64;
-    let max_y = p[1].max(q[1]) + rad as f64;
-    if max_x < 0.0 || min_x >= w as f64 || max_y < 0.0 || min_y >= h as f64 {
-        return;
-    }
-    let dx = q[0] - p[0];
-    let dy = q[1] - p[1];
-    let reach = rad as f64 + 0.5;
-    let bx0 = (min_x.floor() as i32).max(0);
-    let bx1 = (max_x.ceil() as i32).min(w - 1);
-    let by0 = (min_y.floor() as i32).max(0);
-    let by1 = (max_y.ceil() as i32).min(h - 1);
-    if bx0 > bx1 || by0 > by1 {
-        return;
-    }
-    let unclipped = clip.is_none();
-    // Single-pass axis-aligned fast path (horizontal/vertical gridlines & box
-    // strokes): visits every pixel at most once with zero distance math and
-    // zero translucent overdraw.
-    if dy == 0.0 || dx == 0.0 {
-        let x_lo_f = p[0].min(q[0]);
-        let x_hi_f = p[0].max(q[0]);
-        let y_lo_f = p[1].min(q[1]);
-        let y_hi_f = p[1].max(q[1]);
-        let mut rx0 = ((x_lo_f - reach).ceil() as i32).max(bx0);
-        let mut rx1 = ((x_hi_f + reach).floor() as i32).min(bx1);
-        let mut ry0 = ((y_lo_f - reach).ceil() as i32).max(by0);
-        let mut ry1 = ((y_hi_f + reach).floor() as i32).min(by1);
-        while rx0 <= rx1 && (x_lo_f - rx0 as f64) > reach {
-            rx0 += 1;
-        }
-        while rx1 >= rx0 && (rx1 as f64 - x_hi_f) > reach {
-            rx1 -= 1;
-        }
-        while ry0 <= ry1 && (y_lo_f - ry0 as f64) > reach {
-            ry0 += 1;
-        }
-        while ry1 >= ry0 && (ry1 as f64 - y_hi_f) > reach {
-            ry1 -= 1;
-        }
-        if rx0 > rx1 || ry0 > ry1 {
-            return;
-        }
-        if unclipped {
-            for py in ry0..=ry1 {
-                style.fill_span_unclipped(buf, w, h, py, rx0, rx1 + 1);
-            }
-        } else {
-            for py in ry0..=ry1 {
-                for px in rx0..=rx1 {
-                    style.set_pixel(buf, clip, w, h, px, py);
-                }
-            }
-        }
-        return;
-    }
-    // Single-pass scanline rasterizer for all non-axis-aligned strokes (every
-    // radius >= 1), visiting each pixel at most once regardless of alpha so
-    // thin translucent strokes never suffer 9-18x overdraw.
-    let len2 = dx * dx + dy * dy;
-    let inv_len2 = if len2 > 0.0 { 1.0 / len2 } else { 0.0 };
-    for py in by0..=by1 {
-        let fy = py as f64;
-        let (row_x0, row_x1) = if dy.abs() > 1e-9 && dx.abs() < 1e12 {
-            let ta = (fy - reach - p[1]) / dy;
-            let tb = (fy + reach - p[1]) / dy;
-            let t_min_raw = ta.min(tb);
-            let t_max_raw = ta.max(tb);
-            if t_max_raw < -1e-6 || t_min_raw > 1.0 + 1e-6 {
-                continue;
-            }
-            let t_lo = t_min_raw.clamp(0.0, 1.0);
-            let t_hi = t_max_raw.clamp(0.0, 1.0);
-            let cx_a = p[0] + dx * t_lo;
-            let cx_b = p[0] + dx * t_hi;
-            let rx0 = ((cx_a.min(cx_b) - reach - 1.0).floor() as i32).max(bx0);
-            let rx1 = ((cx_a.max(cx_b) + reach + 1.0).ceil() as i32).min(bx1);
-            if rx0 > rx1 {
-                continue;
-            }
-            (rx0, rx1)
-        } else {
-            (bx0, bx1)
-        };
-        let dy_term = (fy - p[1]) * dy;
-        if unclipped {
-            let mut run_start: Option<i32> = None;
-            for px in row_x0..=row_x1 {
-                let fx = px as f64;
-                let t = (((fx - p[0]) * dx + dy_term) * inv_len2).clamp(0.0, 1.0);
-                let cx = p[0] + dx * t;
-                let cy = p[1] + dy * t;
-                if (fx - cx).abs() <= reach && (fy - cy).abs() <= reach {
-                    if run_start.is_none() {
-                        run_start = Some(px);
-                    }
-                } else if let Some(s) = run_start.take() {
-                    style.fill_span_unclipped(buf, w, h, py, s, px);
-                }
-            }
-            if let Some(s) = run_start {
-                style.fill_span_unclipped(buf, w, h, py, s, row_x1 + 1);
-            }
-        } else {
-            for px in row_x0..=row_x1 {
-                let fx = px as f64;
-                let t = (((fx - p[0]) * dx + dy_term) * inv_len2).clamp(0.0, 1.0);
-                let cx = p[0] + dx * t;
-                let cy = p[1] + dy * t;
-                if (fx - cx).abs() <= reach && (fy - cy).abs() <= reach {
-                    style.set_pixel(buf, clip, w, h, px, py);
-                }
-            }
-        }
-    }
-}
-
-/// Fast row-oriented `putImageData` copy into the canvas backing store.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn c2d_put_image_data(
-    dst: &[Cell<u8>],
-    w: i32,
-    h: i32,
-    src: &[Cell<u8>],
-    iw: i32,
-    ih: i32,
-    dx: i64,
-    dy: i64,
-) -> bool {
-    if w <= 0 || h <= 0 || iw <= 0 || ih <= 0 {
-        return false;
-    }
-    let iw64 = iw as i64;
-    let ih64 = ih as i64;
-    let py_lo = dy.saturating_neg().clamp(0, ih64);
-    let py_hi = (h as i64).saturating_sub(dy).clamp(0, ih64);
-    let px_lo = dx.saturating_neg().clamp(0, iw64);
-    let px_hi = (w as i64).saturating_sub(dx).clamp(0, iw64);
-    if py_lo >= py_hi || px_lo >= px_hi {
-        return false;
-    }
-    let cols = (px_hi - px_lo) as usize;
-    let src_stride = (iw as usize).saturating_mul(4);
-    let dst_stride = (w as usize).saturating_mul(4);
-    let src_x_off = (px_lo as usize).saturating_mul(4);
-    let dst_x_off = ((dx + px_lo) as usize).saturating_mul(4);
-    let row_bytes = cols.saturating_mul(4);
-    let mut touched = false;
-    for py in py_lo..py_hi {
-        let s0 = (py as usize)
-            .saturating_mul(src_stride)
-            .saturating_add(src_x_off);
-        let d0 = ((dy + py) as usize)
-            .saturating_mul(dst_stride)
-            .saturating_add(dst_x_off);
-        let s_avail = src.len().saturating_sub(s0);
-        let d_avail = dst.len().saturating_sub(d0);
-        let n = row_bytes.min(s_avail).min(d_avail) & !3;
-        if n == 0 {
-            continue;
-        }
-        for (d, s) in dst[d0..d0 + n].iter().zip(src[s0..s0 + n].iter()) {
-            d.set(s.get());
-        }
-        touched = true;
-    }
-    touched
-}
-
-/// Fast axis-aligned `drawImage` blit with hoisted row bounds, precomputed `sx_lut`,
-/// 1:1 unscaled fast path, transparent skip, opaque 4-byte copy, and repeated `sy`
-/// row reuse when unclipped & opaque.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn c2d_draw_image_blit(
-    dst: &[Cell<u8>],
-    clip: Option<&[Cell<u8>]>,
-    w: i32,
-    h: i32,
-    src: &[Cell<u8>],
-    src_w: i32,
-    src_h: i32,
-    sx: f64,
-    sy: f64,
-    sw: f64,
-    sh: f64,
-    cap_dx: f64,
-    cap_dy: f64,
-    cap_dw: f64,
-    cap_dh: f64,
-    ga: f64,
-) -> bool {
-    if w <= 0
-        || h <= 0
-        || src_w <= 0
-        || src_h <= 0
-        || ga <= 0.0
-        || ![sx, sy, sw, sh, cap_dx, cap_dy, cap_dw, cap_dh]
-            .iter()
-            .all(|v| v.is_finite())
-        || cap_dw <= 0.0
-        || cap_dh <= 0.0
-    {
-        return false;
-    }
-    let fx = sw / cap_dw;
-    let fy = sh / cap_dh;
-    let dw_lim = (cap_dw.ceil() as i64).clamp(0, i64::MAX);
-    let dh_lim = (cap_dh.ceil() as i64).clamp(0, i64::MAX);
-    let x0_i64 = js_round(cap_dx) as i64;
-    let y0_i64 = js_round(cap_dy) as i64;
-    let py_lo = y0_i64.saturating_neg().clamp(0, dh_lim);
-    let mut py_hi = (h as i64).saturating_sub(y0_i64).clamp(0, dh_lim);
-    while py_hi > py_lo && ((py_hi - 1) as f64) >= cap_dh {
-        py_hi -= 1;
-    }
-    let px_lo = x0_i64.saturating_neg().clamp(0, dw_lim);
-    let mut px_hi = (w as i64).saturating_sub(x0_i64).clamp(0, dw_lim);
-    while px_hi > px_lo && ((px_hi - 1) as f64) >= cap_dw {
-        px_hi -= 1;
-    }
-    if py_lo >= py_hi || px_lo >= px_hi {
-        return false;
-    }
-
-    let span_w = (px_hi - px_lo) as usize;
-    let mut sx_lut: Vec<i32> = Vec::with_capacity(span_w);
-    let mut first_valid: Option<usize> = None;
-    let mut last_valid: usize = 0;
-    for i in 0..span_w {
-        let px = px_lo + i as i64;
-        let src_x = (sx + (px as f64) * fx).floor() as i64;
-        if src_x >= 0 && src_x < src_w as i64 {
-            if first_valid.is_none() {
-                first_valid = Some(i);
-            }
-            last_valid = i;
-            sx_lut.push(src_x as i32);
-        } else {
-            sx_lut.push(-1);
-        }
-    }
-    let Some(first_col) = first_valid else {
-        return false;
-    };
-    let sx_slice = &sx_lut[first_col..=last_valid];
-    let col_count = sx_slice.len();
-    let dst_x_base = (x0_i64 + px_lo + first_col as i64) as usize;
-    let identity_sx0: Option<usize> = if sx_slice[0] >= 0 {
-        let s0 = sx_slice[0];
-        if sx_slice
-            .iter()
-            .enumerate()
-            .all(|(i, &v)| v == s0 + i as i32)
-        {
-            Some(s0 as usize)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let wu = w as usize;
-    let src_stride = (src_w as usize).saturating_mul(4);
-    let opaque_ga = ga >= 1.0;
-    let mut touched = false;
-    let mut prev_src_y: i64 = -1;
-    let mut prev_dst_row_start: usize = 0;
-    let mut prev_cols: usize = 0;
-    let mut prev_row_all_opaque = false;
-
-    for py in py_lo..py_hi {
-        let src_y = (sy + (py as f64) * fy).floor() as i64;
-        if src_y < 0 || src_y >= src_h as i64 {
-            continue;
-        }
-        let src_row_base = (src_y as usize).saturating_mul(src_stride);
-        let src_row_end = src_row_base.saturating_add(src_stride).min(src.len());
-        if src_row_base >= src_row_end {
-            continue;
-        }
-        let src_row = &src[src_row_base..src_row_end];
-        let dst_y = (y0_i64 + py) as usize;
-        let dst_pix_base = dst_y.saturating_mul(wu).saturating_add(dst_x_base);
-        let dst_row_start = dst_pix_base.saturating_mul(4);
-        let cols = col_count.min(dst.len().saturating_sub(dst_row_start) / 4);
-        if cols == 0 {
-            continue;
-        }
-
-        if let Some(cm) = clip {
-            let dst_pxs = dst[dst_row_start..dst_row_start + cols * 4]
-                .as_chunks::<4>()
-                .0;
-            for (col, (&sx_i, dp)) in sx_slice[..cols].iter().zip(dst_pxs.iter()).enumerate() {
-                if sx_i < 0 {
-                    continue;
-                }
-                let cm_idx = dst_pix_base + col;
-                if cm_idx >= cm.len() || cm[cm_idx].get() == 0 {
-                    continue;
-                }
-                let si = (sx_i as usize) * 4;
-                if si + 3 >= src_row.len() {
-                    continue;
-                }
-                let sa = src_row[si + 3].get();
-                if sa == 0 {
-                    continue;
-                }
-                touched = true;
-                if opaque_ga && sa == 255 {
-                    dp[0].set(src_row[si].get());
-                    dp[1].set(src_row[si + 1].get());
-                    dp[2].set(src_row[si + 2].get());
-                    dp[3].set(255);
-                } else {
-                    blend_rgba_onto_cell(
-                        dp,
-                        src_row[si].get(),
-                        src_row[si + 1].get(),
-                        src_row[si + 2].get(),
-                        sa,
-                        ga,
-                    );
-                }
-            }
-            continue;
-        }
-
-        if prev_row_all_opaque && src_y == prev_src_y && cols == prev_cols {
-            let n_bytes = cols * 4;
-            let prev_row = &dst[prev_dst_row_start..prev_dst_row_start + n_bytes];
-            let cur_row = &dst[dst_row_start..dst_row_start + n_bytes];
-            for (d, s) in cur_row.iter().zip(prev_row.iter()) {
-                d.set(s.get());
-            }
-            touched = true;
-            continue;
-        }
-
-        let dst_pxs = dst[dst_row_start..dst_row_start + cols * 4]
-            .as_chunks::<4>()
-            .0;
-        let mut row_all_opaque = opaque_ga;
-
-        if let Some(s0) = identity_sx0
-            && (s0 + cols) * 4 <= src_row.len()
-        {
-            let src_pxs = src_row[s0 * 4..(s0 + cols) * 4].as_chunks::<4>().0;
-            for (sp, dp) in src_pxs.iter().zip(dst_pxs.iter()) {
-                let sa = sp[3].get();
-                if sa == 0 {
-                    row_all_opaque = false;
-                    continue;
-                }
-                touched = true;
-                if opaque_ga && sa == 255 {
-                    dp[0].set(sp[0].get());
-                    dp[1].set(sp[1].get());
-                    dp[2].set(sp[2].get());
-                    dp[3].set(255);
-                } else {
-                    row_all_opaque = false;
-                    blend_rgba_onto_cell(dp, sp[0].get(), sp[1].get(), sp[2].get(), sa, ga);
-                }
-            }
-        } else {
-            for (&sx_i, dp) in sx_slice[..cols].iter().zip(dst_pxs.iter()) {
-                if sx_i < 0 {
-                    row_all_opaque = false;
-                    continue;
-                }
-                let si = (sx_i as usize) * 4;
-                if si + 3 >= src_row.len() {
-                    row_all_opaque = false;
-                    continue;
-                }
-                let sa = src_row[si + 3].get();
-                if sa == 0 {
-                    row_all_opaque = false;
-                    continue;
-                }
-                touched = true;
-                if opaque_ga && sa == 255 {
-                    dp[0].set(src_row[si].get());
-                    dp[1].set(src_row[si + 1].get());
-                    dp[2].set(src_row[si + 2].get());
-                    dp[3].set(255);
-                } else {
-                    row_all_opaque = false;
-                    blend_rgba_onto_cell(
-                        dp,
-                        src_row[si].get(),
-                        src_row[si + 1].get(),
-                        src_row[si + 2].get(),
-                        sa,
-                        ga,
-                    );
-                }
-            }
-        }
-        prev_src_y = src_y;
-        prev_dst_row_start = dst_row_start;
-        prev_cols = cols;
-        prev_row_all_opaque = row_all_opaque;
-    }
-    touched
-}
-
-/// Fast 1:1 RGBA tile blit for `fillText`/`strokeText` glyph tiles.
-///
-/// Hoists row/column bounds outside the pixel loops, skips zero-alpha background
-/// pixels, directly copies opaque pixels without `f64` math, and uses exact
-/// `js_round` blending for anti-aliased glyph edges.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn c2d_blit_rgba_tile(
-    dst: &[Cell<u8>],
-    clip: Option<&[Cell<u8>]>,
-    w: i32,
-    h: i32,
-    tile: &[Cell<u8>],
-    tw: i32,
-    th: i32,
-    x0: i64,
-    y0: i64,
-    g_alpha: f64,
-) -> bool {
-    if w <= 0 || h <= 0 || tw <= 0 || th <= 0 || g_alpha <= 0.0 {
-        return false;
-    }
-    let ty_lo = y0.saturating_neg().clamp(0, th as i64) as usize;
-    let ty_hi = (h as i64).saturating_sub(y0).clamp(0, th as i64) as usize;
-    let tx_lo = x0.saturating_neg().clamp(0, tw as i64) as usize;
-    let tx_hi = (w as i64).saturating_sub(x0).clamp(0, tw as i64) as usize;
-    if ty_lo >= ty_hi || tx_lo >= tx_hi {
-        return false;
-    }
-
-    let wu = w as usize;
-    let src_stride = (tw as usize).saturating_mul(4);
-    let src_x_off = tx_lo.saturating_mul(4);
-    let dst_x_base = (x0 + tx_lo as i64) as usize;
-    let row_cols = tx_hi - tx_lo;
-    let row_bytes = row_cols.saturating_mul(4);
-    let opaque_ga = g_alpha >= 1.0;
-    let mut wrote = false;
-
-    if let Some(cm) = clip {
-        for ty in ty_lo..ty_hi {
-            let s_row = ty.saturating_mul(src_stride).saturating_add(src_x_off);
-            let dst_pix_base = ((y0 + ty as i64) as usize)
-                .saturating_mul(wu)
-                .saturating_add(dst_x_base);
-            let d_row = dst_pix_base.saturating_mul(4);
-            let valid_bytes = row_bytes
-                .min(tile.len().saturating_sub(s_row))
-                .min(dst.len().saturating_sub(d_row))
-                & !3;
-            if valid_bytes == 0 {
-                continue;
-            }
-            let src_pxs = tile[s_row..s_row + valid_bytes].as_chunks::<4>().0;
-            let dst_pxs = dst[d_row..d_row + valid_bytes].as_chunks::<4>().0;
-            for (col, (sp, dp)) in src_pxs.iter().zip(dst_pxs.iter()).enumerate() {
-                let sa = sp[3].get();
-                if sa == 0 {
-                    continue;
-                }
-                let cm_idx = dst_pix_base + col;
-                if cm_idx >= cm.len() || cm[cm_idx].get() == 0 {
-                    continue;
-                }
-                wrote = true;
-                if opaque_ga && sa == 255 {
-                    dp[0].set(sp[0].get());
-                    dp[1].set(sp[1].get());
-                    dp[2].set(sp[2].get());
-                    dp[3].set(255);
-                } else {
-                    blend_rgba_onto_cell(dp, sp[0].get(), sp[1].get(), sp[2].get(), sa, g_alpha);
-                }
-            }
-        }
-        return wrote;
-    }
-
-    for ty in ty_lo..ty_hi {
-        let s_row = ty.saturating_mul(src_stride).saturating_add(src_x_off);
-        let d_row = ((y0 + ty as i64) as usize)
-            .saturating_mul(wu)
-            .saturating_add(dst_x_base)
-            .saturating_mul(4);
-        let valid_bytes = row_bytes
-            .min(tile.len().saturating_sub(s_row))
-            .min(dst.len().saturating_sub(d_row))
-            & !3;
-        if valid_bytes == 0 {
-            continue;
-        }
-        let src_pxs = tile[s_row..s_row + valid_bytes].as_chunks::<4>().0;
-        let dst_pxs = dst[d_row..d_row + valid_bytes].as_chunks::<4>().0;
-        for (sp, dp) in src_pxs.iter().zip(dst_pxs.iter()) {
-            let sa = sp[3].get();
-            if sa == 0 {
-                continue;
-            }
-            wrote = true;
-            if opaque_ga && sa == 255 {
-                dp[0].set(sp[0].get());
-                dp[1].set(sp[1].get());
-                dp[2].set(sp[2].get());
-                dp[3].set(255);
-            } else {
-                blend_rgba_onto_cell(dp, sp[0].get(), sp[1].get(), sp[2].get(), sa, g_alpha);
-            }
-        }
-    }
-    wrote
-}
-
-/// Blit a cached pure-Rust RGBA byte slice tile onto the canvas backing store.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn c2d_blit_rgba_u8_tile(
-    dst: &[Cell<u8>],
-    clip: Option<&[Cell<u8>]>,
-    w: i32,
-    h: i32,
-    tile: &[u8],
-    tw: i32,
-    th: i32,
-    x0: i64,
-    y0: i64,
-    g_alpha: f64,
-) -> bool {
-    if w <= 0 || h <= 0 || tw <= 0 || th <= 0 || g_alpha <= 0.0 {
-        return false;
-    }
-    let ty_lo = y0.saturating_neg().clamp(0, th as i64);
-    let ty_hi = (h as i64).saturating_sub(y0).clamp(0, th as i64);
-    let tx_lo = x0.saturating_neg().clamp(0, tw as i64);
-    let tx_hi = (w as i64).saturating_sub(x0).clamp(0, tw as i64);
-    if ty_lo >= ty_hi || tx_lo >= tx_hi {
-        return false;
-    }
-    let wu = w as usize;
-    let twu = tw as usize;
-    let opaque_ga = g_alpha >= 1.0;
-    let mut wrote = false;
-    for ty in ty_lo..ty_hi {
-        let dy = (y0 + ty) as usize;
-        let dst_row = dy * wu;
-        let src_row = (ty as usize) * twu;
-        for tx in tx_lo..tx_hi {
-            let dpix = dst_row + (x0 + tx) as usize;
-            if let Some(cm) = clip
-                && (dpix >= cm.len() || cm[dpix].get() == 0)
-            {
-                continue;
-            }
-            let si = (src_row + tx as usize) * 4;
-            let di = dpix * 4;
-            if si + 3 >= tile.len() || di + 3 >= dst.len() {
-                continue;
-            }
-            let sa = tile[si + 3];
-            if sa == 0 {
-                continue;
-            }
-            wrote = true;
-            let Ok(dp) = <&[Cell<u8>; 4]>::try_from(&dst[di..di + 4]) else {
-                continue;
-            };
-            if opaque_ga && sa == 255 {
-                dp[0].set(tile[si]);
-                dp[1].set(tile[si + 1]);
-                dp[2].set(tile[si + 2]);
-                dp[3].set(255);
-            } else {
-                blend_rgba_onto_cell(dp, tile[si], tile[si + 1], tile[si + 2], sa, g_alpha);
-            }
-        }
-    }
-    wrote
+    stamp_seg_ref(buf, clip, w, h, p, q, rad, style.as_ref());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    #[allow(clippy::too_many_arguments)]
+    fn c2d_set_pixel(
+        buf: &[Cell<u8>],
+        clip: Option<&[u8]>,
+        w: i32,
+        h: i32,
+        global_alpha: f64,
+        x: i32,
+        y: i32,
+        rgba: [u8; 4],
+    ) {
+        if rgba[3] == 0 || global_alpha <= 0.0 || x < 0 || x >= w || y < 0 || y >= h {
+            return;
+        }
+        let pix = (y as usize) * (w as usize) + (x as usize);
+        if let Some(cm) = clip
+            && (pix >= cm.len() || cm[pix] == 0)
+        {
+            return;
+        }
+        let idx = pix * 4;
+        if idx + 3 >= buf.len() {
+            return;
+        }
+        if rgba[3] == 255 && global_alpha >= 1.0 {
+            buf[idx].set(rgba[0]);
+            buf[idx + 1].set(rgba[1]);
+            buf[idx + 2].set(rgba[2]);
+            buf[idx + 3].set(255);
+            return;
+        }
+        let alpha = if rgba[3] == 255 {
+            global_alpha
+        } else {
+            (f64::from(rgba[3]) / 255.0) * global_alpha
+        };
+        let inv = 1.0 - alpha;
+        buf[idx].set(js_round(f64::from(rgba[0]) * alpha + f64::from(buf[idx].get()) * inv) as u8);
+        buf[idx + 1]
+            .set(js_round(f64::from(rgba[1]) * alpha + f64::from(buf[idx + 1].get()) * inv) as u8);
+        buf[idx + 2]
+            .set(js_round(f64::from(rgba[2]) * alpha + f64::from(buf[idx + 2].get()) * inv) as u8);
+        let a_out = js_round(f64::from(rgba[3]) * alpha + f64::from(buf[idx + 3].get()) * inv)
+            .min(255.0) as u8;
+        buf[idx + 3].set(a_out);
+    }
 
     fn mk_buf(w: i32, h: i32, fill: [u8; 4]) -> Vec<Cell<u8>> {
         let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -1550,7 +1503,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn ref_set_pixel(
         buf: &[Cell<u8>],
-        clip: Option<&[Cell<u8>]>,
+        clip: Option<&[u8]>,
         w: i32,
         h: i32,
         global_alpha: f64,
@@ -1563,7 +1516,7 @@ mod tests {
         }
         let pix = (y as usize) * (w as usize) + (x as usize);
         if let Some(cm) = clip
-            && (pix >= cm.len() || cm[pix].get() == 0)
+            && (pix >= cm.len() || cm[pix] == 0)
         {
             return;
         }
@@ -1586,7 +1539,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn ref_stamp_seg(
         buf: &[Cell<u8>],
-        clip: Option<&[Cell<u8>]>,
+        clip: Option<&[u8]>,
         w: i32,
         h: i32,
         g_alpha: f64,
@@ -1642,8 +1595,8 @@ mod tests {
             }
             v
         };
-        let clip: Vec<Cell<u8>> = (0..(w * h))
-            .map(|i| Cell::new(if (i % 3) != 0 { 1 } else { 0 }))
+        let clip: Vec<u8> = (0..(w * h))
+            .map(|i| if (i % 3) != 0 { 1 } else { 0 })
             .collect();
 
         for (rgba, ga) in [
@@ -1683,12 +1636,12 @@ mod tests {
                 "set_pixel rgba={rgba:?} ga={ga}"
             );
 
-            // 2. Clipped style.set_pixel vs ref_set_pixel
+            // 2. Clipped style.set_pixel_mask vs ref_set_pixel
             let fast_clip = mk_gradient();
             let ref_clip = mk_gradient();
             for py in 0..h {
                 for px in 0..w {
-                    style.set_pixel(&fast_clip, Some(&clip), w, h, px, py);
+                    style.set_pixel_mask(&fast_clip, &clip, w, h, px, py);
                     ref_set_pixel(&ref_clip, Some(&clip), w, h, ga, px, py, rgba);
                 }
             }
@@ -1786,9 +1739,33 @@ mod tests {
     fn stamp_seg_matches_reference() {
         let (w, h) = (40, 32);
         let init = [15u8, 30, 45, 255];
-        let clip: Vec<Cell<u8>> = (0..(w * h))
-            .map(|i| Cell::new(if ((i / w) + (i % w)) % 2 == 0 { 1 } else { 0 }))
+        let clip_mask: Vec<u8> = (0..(w * h))
+            .map(|i| if ((i / w) + (i % w)) % 2 == 0 { 1 } else { 0 })
             .collect();
+        let rect_mask: Vec<u8> = (0..(w * h))
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                u8::from((6..30).contains(&x) && (5..24).contains(&y))
+            })
+            .collect();
+        let clip_modes = [
+            (C2dClip::None, None, "none"),
+            (
+                C2dClip::Rect {
+                    x0: 6,
+                    y0: 5,
+                    x1: 30,
+                    y1: 24,
+                },
+                Some(rect_mask.as_slice()),
+                "rect",
+            ),
+            (
+                C2dClip::Mask(Arc::new(clip_mask.clone())),
+                Some(clip_mask.as_slice()),
+                "mask",
+            ),
+        ];
 
         let segs = [
             ([2.5, 4.0], [35.5, 4.0]),   // horizontal
@@ -1801,17 +1778,91 @@ mod tests {
         for rad in [1, 2, 5] {
             for (rgba, ga) in [([220, 40, 90, 255], 1.0), ([30, 180, 250, 160], 0.55)] {
                 let style = BlendStyle::new(rgba, ga);
-                for use_clip in [false, true] {
-                    let cm = use_clip.then_some(clip.as_slice());
+                for (c2d_clip, ref_cm, label) in &clip_modes {
                     for &(p, q) in &segs {
                         let fast = mk_buf(w, h, init);
                         let ref_buf = mk_buf(w, h, init);
-                        stamp_seg(&fast, cm, w, h, p, q, rad, &style);
-                        ref_stamp_seg(&ref_buf, cm, w, h, ga, p, q, rad, rgba);
+                        stamp_seg(&fast, c2d_clip, w, h, p, q, rad, &style);
+                        ref_stamp_seg(&ref_buf, *ref_cm, w, h, ga, p, q, rad, rgba);
                         assert_eq!(
                             snap(&fast),
                             snap(&ref_buf),
-                            "rad={rad} rgba={rgba:?} ga={ga} clip={use_clip} p={p:?} q={q:?}"
+                            "rad={rad} rgba={rgba:?} ga={ga} clip={label} p={p:?} q={q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_seg_closed_form_exhaustive_parity() {
+        let (w, h) = (48, 36);
+        let init = [12u8, 24, 36, 255];
+        let rect_clip = C2dClip::Rect {
+            x0: 5,
+            y0: 4,
+            x1: 41,
+            y1: 31,
+        };
+        let rect_mask: Vec<u8> = (0..(w * h))
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                u8::from((5..41).contains(&x) && (4..31).contains(&y))
+            })
+            .collect();
+        let check_mask: Vec<u8> = (0..(w * h))
+            .map(|i| u8::from(((i / w) ^ (i % w)) % 3 != 0))
+            .collect();
+        let mask_clip = C2dClip::Mask(Arc::new(check_mask.clone()));
+
+        // Deterministic PRNG covering steep, shallow, tiny, integer-aligned,
+        // half-integer boundary, negative, and out-of-bounds segments.
+        let mut seed: u64 = 0x51a7_9b3c_2026_1228;
+        let mut next_f = || -> f64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 11) as f64) / ((1u64 << 53) as f64);
+            u * 60.0 - 6.0
+        };
+
+        let mut segs: Vec<([f64; 2], [f64; 2])> = vec![
+            ([10.0, 10.0], [10.0, 10.0]),      // zero-length
+            ([10.5, 10.5], [10.502, 10.503]),  // tiny diagonal
+            ([10.0, 10.0], [10.005, 30.0]),    // near-vertical
+            ([2.0, 15.0], [45.0, 15.004]),     // near-horizontal
+            ([10.5, 8.5], [30.5, 28.5]),       // exact 45 deg half-integer
+            ([30.5, 8.5], [10.5, 28.5]),       // reverse 45 deg half-integer
+            ([10.0, 8.0], [30.0, 18.0]),       // exact 2:1 integer
+            ([10.0, 8.0], [11.0, 9.0]),        // 1px diagonal
+            ([-20.0, -10.0], [70.0, 50.0]),    // spans across entire canvas
+            ([4.5, 3.5], [41.5, 31.5]),        // right on rect clip corners
+            ([12.0, 5.5], [36.0, 5.5000001]),  // sub-threshold tiny dy
+            ([12.0, 5.5], [12.0000001, 25.5]), // sub-threshold tiny dx
+        ];
+        for _ in 0..80 {
+            segs.push(([next_f(), next_f()], [next_f(), next_f()]));
+        }
+
+        let clips = [
+            (&C2dClip::None, None, "none"),
+            (&rect_clip, Some(rect_mask.as_slice()), "rect"),
+            (&mask_clip, Some(check_mask.as_slice()), "mask"),
+        ];
+        for (rgba, ga) in [([200, 60, 110, 255], 1.0), ([40, 190, 220, 140], 0.6)] {
+            let style = BlendStyle::new(rgba, ga);
+            for rad in [1, 2, 4] {
+                for &(c2d_clip, ref_cm, label) in &clips {
+                    for &(p, q) in &segs {
+                        let fast = mk_buf(w, h, init);
+                        let ref_buf = mk_buf(w, h, init);
+                        stamp_seg(&fast, c2d_clip, w, h, p, q, rad, &style);
+                        ref_stamp_seg(&ref_buf, ref_cm, w, h, ga, p, q, rad, rgba);
+                        assert_eq!(
+                            snap(&fast),
+                            snap(&ref_buf),
+                            "mismatch rad={rad} ga={ga} clip={label} p={p:?} q={q:?}"
                         );
                     }
                 }
@@ -1834,7 +1885,7 @@ mod tests {
             ([2.0, 2.0], [28.0, 14.0]),
         ] {
             let buf = mk_buf(w, h, init);
-            stamp_seg(&buf, None, w, h, p, q, 1, &style);
+            stamp_seg(&buf, &C2dClip::None, w, h, p, q, 1, &style);
             let mut blended = 0usize;
             for chunk in snap(&buf).as_chunks::<4>().0 {
                 if *chunk != init {
@@ -1882,24 +1933,42 @@ mod tests {
                 }
             }
         }
-        let clip: Vec<Cell<u8>> = (0..(w * h))
-            .map(|i| Cell::new(if i % 5 != 0 { 1 } else { 0 }))
+        let clip_mask: Vec<u8> = (0..(w * h))
+            .map(|i| if i % 5 != 0 { 1 } else { 0 })
             .collect();
+        let rect_mask: Vec<u8> = (0..(w * h))
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                u8::from((4..28).contains(&x) && (3..21).contains(&y))
+            })
+            .collect();
+        let c2d_rect = C2dClip::Rect {
+            x0: 4,
+            y0: 3,
+            x1: 28,
+            y1: 21,
+        };
+        let c2d_mask = C2dClip::Mask(Arc::new(clip_mask.clone()));
 
-        // Test drawImage: 1:1 unscaled, 2.5x upscale (row reuse!), downscale, cropped, clipped & partial alpha
+        // Test drawImage: 1:1 unscaled, 2.5x upscale (row reuse!), downscale, cropped, rect-clipped, mask-clipped & partial alpha
         for (src, name) in [(&src_mixed, "mixed"), (&src_opaque, "opaque")] {
-            for (sx, sy, rw, rh, dx, dy, dw, dh, ga, use_clip) in [
-                (0.0, 0.0, 12.0, 10.0, 4.0, 3.0, 12.0, 10.0, 1.0, false),
-                (0.0, 0.0, 12.0, 10.0, 2.0, 1.0, 30.0, 25.0, 1.0, false),
-                (2.0, 1.0, 8.0, 7.0, -3.0, -2.0, 20.0, 18.0, 0.65, false),
-                (0.0, 0.0, 12.0, 10.0, 5.0, 4.0, 24.0, 20.0, 1.0, true),
-                (0.0, 0.0, 12.0, 10.0, 1.0, 2.0, 6.0, 5.0, 0.8, true),
+            for (sx, sy, rw, rh, dx, dy, dw, dh, ga, clip_kind) in [
+                (0.0, 0.0, 12.0, 10.0, 4.0, 3.0, 12.0, 10.0, 1.0, 0),
+                (0.0, 0.0, 12.0, 10.0, 2.0, 1.0, 30.0, 25.0, 1.0, 0),
+                (2.0, 1.0, 8.0, 7.0, -3.0, -2.0, 20.0, 18.0, 0.65, 0),
+                (0.0, 0.0, 12.0, 10.0, 2.0, 1.0, 30.0, 25.0, 1.0, 1),
+                (0.0, 0.0, 12.0, 10.0, 5.0, 4.0, 24.0, 20.0, 1.0, 2),
+                (0.0, 0.0, 12.0, 10.0, 1.0, 2.0, 6.0, 5.0, 0.8, 2),
             ] {
                 let fast = mk_buf(w, h, [33, 66, 99, 200]);
                 let ref_buf = mk_buf(w, h, [33, 66, 99, 200]);
-                let cm = use_clip.then_some(clip.as_slice());
+                let (c2d_c, ref_cm) = match clip_kind {
+                    1 => (&c2d_rect, Some(rect_mask.as_slice())),
+                    2 => (&c2d_mask, Some(clip_mask.as_slice())),
+                    _ => (&C2dClip::None, None),
+                };
                 c2d_draw_image_blit(
-                    &fast, cm, w, h, src, sw, sh, sx, sy, rw, rh, dx, dy, dw, dh, ga,
+                    &fast, c2d_c, w, h, src, sw, sh, sx, sy, rw, rh, dx, dy, dw, dh, ga,
                 );
                 // Naive reference drawImage loop
                 let fx = rw / dw;
@@ -1920,7 +1989,7 @@ mod tests {
                             let si = ((src_y as usize) * (sw as usize) + (src_x as usize)) * 4;
                             ref_set_pixel(
                                 &ref_buf,
-                                cm,
+                                ref_cm,
                                 w,
                                 h,
                                 ga,
@@ -1939,29 +2008,38 @@ mod tests {
                 assert_eq!(
                     snap(&fast),
                     snap(&ref_buf),
-                    "drawImage {name} clip={use_clip} ga={ga}"
+                    "drawImage {name} clip_kind={clip_kind} ga={ga}"
                 );
             }
         }
 
-        // Test glyph tile blit (unclipped & clipped, partially off-canvas, partial alpha)
-        for (x0, y0, ga, use_clip) in [
-            (4i64, 5i64, 1.0, false),
-            (-3, -2, 0.7, false),
-            (30, 22, 1.0, true),
-            (6, 4, 0.45, true),
+        // Test glyph tile blit (unclipped, rect-clipped & mask-clipped, both Cell and u8 tiles)
+        let src_u8: Vec<u8> = src_mixed.iter().map(Cell::get).collect();
+        for (x0, y0, ga, clip_kind) in [
+            (4i64, 5i64, 1.0, 0),
+            (-3, -2, 0.7, 0),
+            (2, 1, 0.85, 1),
+            (22, 15, 1.0, 1),
+            (30, 22, 1.0, 2),
+            (6, 4, 0.45, 2),
         ] {
             let fast = mk_buf(w, h, [50, 80, 110, 255]);
+            let fast_u8 = mk_buf(w, h, [50, 80, 110, 255]);
             let ref_buf = mk_buf(w, h, [50, 80, 110, 255]);
-            let cm = use_clip.then_some(clip.as_slice());
-            c2d_blit_rgba_tile(&fast, cm, w, h, &src_mixed, sw, sh, x0, y0, ga);
+            let (c2d_c, ref_cm) = match clip_kind {
+                1 => (&c2d_rect, Some(rect_mask.as_slice())),
+                2 => (&c2d_mask, Some(clip_mask.as_slice())),
+                _ => (&C2dClip::None, None),
+            };
+            c2d_blit_rgba_tile(&fast, c2d_c, w, h, &src_mixed, sw, sh, x0, y0, ga);
+            c2d_blit_rgba_u8_tile(&fast_u8, c2d_c, w, h, &src_u8, sw, sh, x0, y0, ga);
             for ty in 0..sh {
                 for tx in 0..sw {
                     let si = ((ty * sw + tx) * 4) as usize;
                     if src_mixed[si + 3].get() != 0 {
                         ref_set_pixel(
                             &ref_buf,
-                            cm,
+                            ref_cm,
                             w,
                             h,
                             ga,
@@ -1980,7 +2058,12 @@ mod tests {
             assert_eq!(
                 snap(&fast),
                 snap(&ref_buf),
-                "tile x0={x0} y0={y0} ga={ga} clip={use_clip}"
+                "tile x0={x0} y0={y0} ga={ga} clip_kind={clip_kind}"
+            );
+            assert_eq!(
+                snap(&fast_u8),
+                snap(&ref_buf),
+                "u8 tile x0={x0} y0={y0} ga={ga} clip_kind={clip_kind}"
             );
         }
     }

@@ -72,7 +72,7 @@ impl<'a> DirectDom<'a> {
         let conn = self.0.is_connected(id);
         self.0
             .with_node_mut(id, |n| n.set_live_value(value.to_string()));
-        self.0.note_live_change();
+        self.0.note_live_change_for(id);
         Some(conn)
     }
 
@@ -83,7 +83,7 @@ impl<'a> DirectDom<'a> {
         let id = NodeId::new(nid as u32);
         let conn = self.0.is_connected(id);
         self.0.with_node_mut(id, |n| n.clear_live_value());
-        self.0.note_live_change();
+        self.0.note_live_change_for(id);
         Some(conn)
     }
 
@@ -103,7 +103,7 @@ impl<'a> DirectDom<'a> {
         let id = NodeId::new(nid as u32);
         let conn = self.0.is_connected(id);
         self.0.with_node_mut(id, |n| n.set_live_checked(checked));
-        self.0.note_live_change();
+        self.0.note_live_change_for(id);
         Some(conn)
     }
 
@@ -120,7 +120,7 @@ impl<'a> DirectDom<'a> {
         let conn = self.0.is_connected(id);
         self.0
             .with_node_mut(id, |n| n.set_live_indeterminate(indeterminate));
-        self.0.note_live_change();
+        self.0.note_live_change_for(id);
         Some(conn)
     }
 
@@ -141,7 +141,7 @@ impl<'a> DirectDom<'a> {
                 *live_checked = None;
             }
         });
-        self.0.note_live_change();
+        self.0.note_live_change_for(id);
         Some(conn)
     }
 
@@ -152,7 +152,7 @@ impl<'a> DirectDom<'a> {
         let id = NodeId::new(nid as u32);
         let conn = self.0.is_connected(id);
         self.0.set_popover_open(id, open);
-        self.0.note_live_change();
+        self.0.note_live_change_for(id);
         Some(conn)
     }
 

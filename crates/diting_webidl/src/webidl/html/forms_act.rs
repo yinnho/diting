@@ -246,10 +246,81 @@ fn is_form_control_disabled_impl(
     fieldset_disabled(scope, el)
 }
 
+fn node_is_radio_input_match(n: &diting_dom::tree::Node, require_form_attr: bool) -> bool {
+    let diting_dom::NodeData::Element { name, attrs, .. } = &n.data else {
+        return false;
+    };
+    if !name.local.as_str().eq_ignore_ascii_case("input") {
+        return false;
+    }
+    let (mut is_radio, mut has_form) = (false, !require_form_attr);
+    for a in attrs.iter().filter(|a| a.name.ns.is_empty()) {
+        if a.name.local.as_str().eq_ignore_ascii_case("type") {
+            is_radio = a.value.trim().eq_ignore_ascii_case("radio");
+        } else if require_form_attr && a.name.local.as_str().eq_ignore_ascii_case("form") {
+            has_form = true;
+        }
+    }
+    is_radio && has_form
+}
+
+fn subtree_has_radio_input(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    require_form_attr: bool,
+    include_self: bool,
+) -> bool {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) else {
+        return true;
+    };
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let root = diting_dom::NodeId::new(nid as u32);
+        let Some(rn) = rv.get(root) else {
+            return false;
+        };
+        if include_self && node_is_radio_input_match(rn, require_form_attr) {
+            return true;
+        }
+        if rn.first_child.is_none() {
+            return false;
+        }
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let mut ch = rv.get(id).and_then(|n| n.first_child);
+            while let Some(cid) = ch {
+                let Some(cn) = rv.get(cid) else {
+                    break;
+                };
+                if matches!(cn.data, diting_dom::NodeData::Element { .. }) {
+                    if node_is_radio_input_match(cn, require_form_attr) {
+                        return true;
+                    }
+                    if cn.first_child.is_some() {
+                        stack.push(cid);
+                    }
+                }
+                ch = cn.next_sibling;
+            }
+        }
+        false
+    })
+    .unwrap_or(true)
+}
+
 pub(crate) fn enforce_radio_group_exclusivity(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
+        && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            rv.get(diting_dom::NodeId::new(nid as u32))
+                .is_some_and(|n| node_is_radio_input_match(n, false))
+        }) == Some(false)
+    {
+        return;
+    }
     if !elem_tag(scope, el).eq_ignore_ascii_case("INPUT") {
         return;
     }
@@ -337,6 +408,9 @@ pub(crate) fn enforce_radio_group_on_inner_html(
     scope: &mut v8::PinScope<'_, '_>,
     container: Local<'_, v8::Object>,
 ) {
+    if !subtree_has_radio_input(scope, container, false, false) {
+        return;
+    }
     let q = v8_str(scope, "input[type=radio]");
     let Some(list) =
         call_method(scope, container, "querySelectorAll", &[q.into()]).and_then(as_obj)
@@ -357,6 +431,21 @@ pub(crate) fn enforce_radio_group_for_form_id_change(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
+        && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            rv.get(diting_dom::NodeId::new(nid as u32))
+                .is_some_and(|n| {
+                    matches!(
+                        &n.data,
+                        diting_dom::NodeData::Element { name, .. }
+                            if name.local.as_str().eq_ignore_ascii_case("form")
+                    )
+                })
+        }) == Some(false)
+    {
+        return;
+    }
     if !elem_tag(scope, el).eq_ignore_ascii_case("FORM") {
         return;
     }
@@ -366,6 +455,9 @@ pub(crate) fn enforce_radio_group_for_form_id_change(
     else {
         return;
     };
+    if !subtree_has_radio_input(scope, root, true, false) {
+        return;
+    }
     let q = v8_str(scope, "input[type=radio][form]");
     let Some(list) = call_method(scope, root, "querySelectorAll", &[q.into()]).and_then(as_obj)
     else {
@@ -388,6 +480,9 @@ pub(crate) fn enforce_radio_group_on_subtree_remove(
     scope: &mut v8::PinScope<'_, '_>,
     root: Local<'_, v8::Object>,
 ) {
+    if !subtree_has_radio_input(scope, root, true, true) {
+        return;
+    }
     if elem_tag(scope, root).eq_ignore_ascii_case("INPUT")
         && elem_has_attr(scope, root, "form")
         && prop_bool(scope, root, "checked")

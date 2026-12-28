@@ -7,9 +7,48 @@
 
 use crate::webidl::core::v8_helpers::priv_set_fn;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_f64, idx_obj, idx_str_lossy, priv_call, priv_get, priv_set, prop_bool,
-    prop_f64, prop_fn, prop_obj, prop_str, prop_str_lossy, prop_to_str, webidl_cb,
+    as_arr, as_obj, idx_f64, idx_obj, idx_str_lossy, istr, priv_call, priv_get, priv_set,
+    prop_bool, prop_f64, prop_fn, prop_obj, prop_str, prop_str_lossy, prop_to_str, webidl_cb,
 };
+
+#[inline]
+fn iget<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    let k = istr(scope, key);
+    obj.get(scope, k.into())
+}
+
+#[inline]
+fn iget_bool(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, key: &[u8]) -> bool {
+    iget(scope, obj, key).is_some_and(|v| v.boolean_value(scope))
+}
+
+#[inline]
+fn check_iframe_iface<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    args: &FunctionCallbackArguments<'s>,
+) -> Option<Local<'s, v8::Object>> {
+    let owned;
+    let iface: &str = if args.data().is_string() {
+        owned = args.data().to_rust_string_lossy(scope);
+        &owned
+    } else {
+        "HTMLIFrameElement"
+    };
+    check_svg_iface(scope, global, args.this().into(), iface)
+}
+
+#[inline]
+fn iframe_ready(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> bool {
+    (iget_bool(scope, this, b"isConnected") || in_iframe_doc(scope, this))
+        && iframe_owner_doc_has_browsing_context(scope, this)
+        && !iget_bool(scope, this, b"_ditingIframePending")
+        && !priv_get(scope, this, b"diting#iframeBlocked").is_some_and(|v| v.boolean_value(scope))
+}
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use super::htmlelem_core::{cb_resolved_src_get, def_own_hidden, html_interface_impl};
@@ -230,21 +269,21 @@ fn iframe_owner_doc_has_browsing_context(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    let Some(doc) = get_prop(scope, el, "ownerDocument")
+    let Some(doc) = iget(scope, el, b"ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
         .and_then(as_obj)
     else {
         return false;
     };
-    if prop_bool(scope, doc, "_detachedDoc") || prop_bool(scope, doc, "_isInertTemplateDoc") {
+    if iget_bool(scope, doc, b"_detachedDoc") || iget_bool(scope, doc, b"_isInertTemplateDoc") {
         return false;
     }
-    if get_prop(scope, doc, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
-        || get_prop(scope, doc, "_win").is_some_and(|v| v.is_object() && !v.is_null())
+    if priv_get(scope, doc, b"diting#iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
+        || iget(scope, doc, b"_win").is_some_and(|v| v.is_object() && !v.is_null())
     {
         return true;
     }
-    get_prop(scope, doc, "defaultView").is_some_and(|v| v.is_object() && !v.is_null())
+    iget(scope, doc, b"defaultView").is_some_and(|v| v.is_object() && !v.is_null())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1321,102 +1360,64 @@ fn ensure_lazy_iframe_pair(
 }
 
 webidl_cb!(pub(crate) fn cb_iframe_content_doc_get(scope, global, args, mut rv) -> Option<()> {
-    let iface_name = if args.data().is_string() {
-        args.data().to_rust_string_lossy(scope)
-    } else {
-        "HTMLIFrameElement".to_string()
-    };
-    let this = check_svg_iface(scope, global, args.this().into(), &iface_name)?;
-    if (!prop_bool(scope, this, "isConnected") && !in_iframe_doc(scope, this))
-        || !iframe_owner_doc_has_browsing_context(scope, this)
-        || prop_bool(scope, this, "_ditingIframePending")
-    {
+    let this = check_iframe_iface(scope, global, &args)?;
+    if !iframe_ready(scope, this) {
         rv.set_null();
         return None;
     }
-    if prop_bool(scope, this, "_iframeBlocked")
-        || crate::webidl::iframe::iframe_nav::is_sandboxed_opaque(scope, this)
-    {
-        rv.set_null();
-        return None;
-    }
-    if let Some(idoc) = get_prop(scope, this, "_iframeDoc")
+    let mut idoc = priv_get(scope, this, b"diting#iframeDoc")
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        .and_then(as_obj)
-    {
-        if crate::webidl::iframe::iframe_nav::is_same_origin_frame(scope, global, this) {
-            crate::webidl::dom::named_access::sync_detached_doc_named_items(scope, global, idoc);
-            rv.set(idoc.into());
-        } else {
+        .and_then(as_obj);
+    if idoc.is_none() {
+        if crate::webidl::iframe::iframe_nav::is_sandboxed_opaque(scope, this) {
             rv.set_null();
+            return None;
         }
-        return None;
+        ensure_lazy_iframe_pair(scope, global, this);
+        idoc = priv_get(scope, this, b"diting#iframeDoc").and_then(as_obj);
     }
-    ensure_lazy_iframe_pair(scope, global, this);
-    if !crate::webidl::iframe::iframe_nav::is_same_origin_frame(scope, global, this) {
-        rv.set_null();
-        return None;
-    }
-    if let Some(idoc) = get_prop(scope, this, "_iframeDoc") {
-        if let Some(idoc_o) = as_obj(idoc) {
-            crate::webidl::dom::named_access::sync_detached_doc_named_items(scope, global, idoc_o);
-        }
-        rv.set(idoc);
+    if let Some(idoc) = idoc
+        && crate::webidl::iframe::iframe_nav::is_same_origin_frame(scope, global, this)
+    {
+        crate::webidl::dom::named_access::sync_detached_doc_named_items(scope, global, idoc);
+        rv.set(idoc.into());
     } else {
         rv.set_null();
     }
 });
 
 webidl_cb!(pub(crate) fn cb_iframe_content_win_get(scope, global, args, mut rv) -> Option<()> {
-    let iface_name = if args.data().is_string() {
-        args.data().to_rust_string_lossy(scope)
-    } else {
-        "HTMLIFrameElement".to_string()
-    };
-    let this = check_svg_iface(scope, global, args.this().into(), &iface_name)?;
-    if prop_bool(scope, this, "_isAuxPopup") {
-        if prop_obj(scope, this, "_iframeWin").is_some_and(|w| prop_bool(scope, w, "closed")) {
+    let this = check_iframe_iface(scope, global, &args)?;
+    if priv_get(scope, this, b"diting#isAuxPopup").is_some_and(|v| v.boolean_value(scope)) {
+        if priv_get(scope, this, b"diting#iframeWin")
+            .and_then(as_obj)
+            .is_some_and(|w| iget_bool(scope, w, b"closed"))
+        {
             rv.set_null();
             return None;
         }
-        if let Some(ret) = get_prop(scope, this, "_auxPopupReturn")
+        let ret = iget(scope, this, b"_auxPopupReturn")
             .filter(|v| !v.is_null_or_undefined())
-            .or_else(|| get_prop(scope, this, "_iframeWin"))
-        {
-            rv.set(ret);
-        } else {
-            rv.set_null();
-        }
+            .or_else(|| priv_get(scope, this, b"diting#iframeWin"))
+            .unwrap_or_else(|| v8::null(scope).into());
+        rv.set(ret);
         return None;
     }
-    if (!prop_bool(scope, this, "isConnected") && !in_iframe_doc(scope, this))
-        || !iframe_owner_doc_has_browsing_context(scope, this)
-        || prop_bool(scope, this, "_ditingIframePending")
-    {
+    if !iframe_ready(scope, this) {
         rv.set_null();
         return None;
     }
-    if prop_bool(scope, this, "_iframeBlocked") {
-        rv.set_null();
-        return None;
-    }
-    if get_prop(scope, this, "_iframeWin")
+    if priv_get(scope, this, b"diting#iframeWin")
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .is_none()
     {
         ensure_lazy_iframe_pair(scope, global, this);
     }
-    if let Some(face) =
-        priv_call(scope, global, b"diting#g:frameWindowFace", &[this.into()])
-    {
+    if let Some(face) = priv_call(scope, global, b"diting#g:frameWindowFace", &[this.into()]) {
         rv.set(face);
         return None;
     }
-    if let Some(w) = get_prop(scope, this, "_iframeWin") {
-        rv.set(w);
-    } else {
-        rv.set_null();
-    }
+    rv.set(priv_get(scope, this, b"diting#iframeWin").unwrap_or_else(|| v8::null(scope).into()));
 });
 
 pub(crate) fn install_iframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

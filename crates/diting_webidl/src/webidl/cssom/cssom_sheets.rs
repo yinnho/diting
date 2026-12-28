@@ -22,7 +22,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_ext_sheets_map_set, cb_parse_sheet_rules, cb_sheet_from_css_text, cb_element_sheet,
     cb_sheet_list, cb_doc_adopted_get, cb_doc_adopted_set, cb_adopted_resync, cb_adopted_set,
     cb_adopted_wrap_method, cb_adopted_proxy_trap, cb_shadow_stylesheets_get,
-    cb_css_supports_v2, cb_elem_focus_hook, cb_elem_blur_hook, cb_dispatch_event_state_hook,
+    cb_css_supports_v2, cb_elem_focus_hook, cb_elem_blur_hook,
     cb_link_disabled_set_hook,
 );
 
@@ -43,8 +43,8 @@ webidl_cb!(fn cb_ext_sheets_map_set(scope, global, args) {
 
 pub(crate) use crate::webidl::core::v8_util::read_slot_obj;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj,
-    prop_str, set_prop_bool, set_prop_str, webidl_cb, wrap_proto_method,
+    as_arr, as_fn, as_obj, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str,
+    set_prop_bool, set_prop_str, webidl_cb, wrap_proto_method,
 };
 
 // ============================================================================
@@ -985,137 +985,6 @@ pub(crate) fn call_dom_state_op<'s>(
     res
 }
 
-webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Option<()> {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let this = args.this();
-    let orig = read_patch_slot(scope, global, slot).and_then(as_fn)?;
-    let mut is_reset = false;
-    let mut trusted_select_click_nid: Option<i32> = None;
-    let ev = args.get(0);
-    if let Some(ev_obj) = as_obj(ev)
-        && let Some(tv) = get_prop(scope, ev_obj, "type").and_then(as_str) {
-            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 64];
-            let etype = tv.to_rust_cow_lossy(scope, &mut buf);
-            match etype.as_ref() {
-                "input" | "change" | "blur" | "focusout" | "submit" => {
-                    super::css_state::on_dispatch_event_pre(scope, global, this, &etype);
-                    if etype == "blur" {
-                        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                            d.set_open_picker(-1)
-                        });
-                    }
-                }
-                "reset" => {
-                    is_reset = true;
-                }
-                "keydown" => {
-                    let key = prop_str(scope, ev_obj, "key").unwrap_or_default();
-                    if key == "Escape" {
-                        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                            d.set_open_picker(-1)
-                        });
-                    }
-                    let pure_mod = matches!(
-                        key.as_str(),
-                        "Shift"
-                            | "Control"
-                            | "Alt"
-                            | "Meta"
-                            | "AltGraph"
-                            | "CapsLock"
-                            | "NumLock"
-                            | "ScrollLock"
-                    );
-                    if !pure_mod {
-                        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-                            d.set_focus_visible(-1, true, false, 1)
-                        });
-                    }
-                }
-                "pointerover" | "mouseover" | "pointermove" | "mousemove" => {
-                    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
-                        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                            d.set_hovered_node(nid)
-                        });
-                    }
-                }
-                "pointerout" | "mouseout" => {
-                    let rel = get_prop(scope, ev_obj, "relatedTarget")
-                        .filter(|v| v.is_object() && !v.is_null())
-                        .and_then(as_obj)
-                        .and_then(|o| crate::dom_wrapper::dom_node_nid(scope, o));
-                    let next_nid = rel.unwrap_or(-1);
-                    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                        d.set_hovered_node(next_nid)
-                    });
-                }
-                "pointerdown" | "mousedown" => {
-                    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-                        d.set_focus_visible(-1, true, false, 0)
-                    });
-                    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
-                        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                            d.set_active_node(nid)
-                        });
-                        crate::webidl::dom::dom_shims_core::sync_active_label_control(scope, this);
-                    }
-                }
-                "pointerup" | "mouseup" | "pointercancel" => {
-                    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                        d.set_active_node(-1)
-                    });
-                }
-                "click"
-                    if prop_bool(scope, ev_obj, "isTrusted")
-                        && prop_str(scope, this, "localName").as_deref() == Some("select") =>
-                {
-                    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
-                        let mk = v8_str(scope, "multiple");
-                        let is_mult = call_method(scope, this, "hasAttribute", &[mk.into()])
-                            .is_some_and(|v| v.boolean_value(scope));
-                        let sk = v8_str(scope, "size");
-                        let size_gt1 = call_method(scope, this, "getAttribute", &[sk.into()])
-                            .filter(|v| v.is_string())
-                            .and_then(|v| v.to_rust_string_lossy(scope).trim().parse::<i32>().ok())
-                            .is_some_and(|n| n > 1);
-                        if !is_mult && !size_gt1 {
-                            trusted_select_click_nid = Some(nid);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    let res = if args.length() == 1 {
-        orig.call(scope, this.into(), &[ev])
-    } else if args.length() == 0 {
-        orig.call(scope, this.into(), &[])
-    } else {
-        let mut argv = Vec::with_capacity(args.length() as usize);
-        for i in 0..args.length() {
-            argv.push(args.get(i));
-        }
-        orig.call(scope, this.into(), &argv)
-    };
-    if let Some(res) = res {
-        if is_reset {
-            let ok = res.boolean_value(scope);
-            super::css_state::on_dispatch_event_post(scope, global, this, "reset", ok);
-        } else if let Some(nid) = trusted_select_click_nid
-            && res.boolean_value(scope) {
-                let was_open = crate::dom_direct::with_dom_tree_ref(scope, |d| {
-                    d.is_picker_open(nid)
-                })
-                .unwrap_or(false);
-                let next = if was_open { -1 } else { nid };
-                crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                    d.set_open_picker(next)
-                });
-            }
-        rv.set(res);
-    }
-});
-
 webidl_cb!(fn cb_link_disabled_set_hook(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let this = args.this();
@@ -1214,53 +1083,11 @@ pub(crate) fn install_css_and_state_hooks(
         }
     }
 
-    wrap_proto_method(scope, global, "HTMLElement", "focus", 0, cb_elem_focus_hook);
+    // Note: `HTMLElement.prototype.focus` no longer needs `cb_elem_focus_hook`
+    // (a no-op forwarding wrapper), and `EventTarget.prototype.dispatchEvent`
+    // invokes `css_state::on_dispatch_event_state_{pre,post}` directly inside
+    // `native::event_target_dispatch::dispatch_direct` with zero wrapper overhead.
     wrap_proto_method(scope, global, "HTMLElement", "blur", 0, cb_elem_blur_hook);
-    wrap_proto_method(
-        scope,
-        global,
-        "EventTarget",
-        "dispatchEvent",
-        1,
-        cb_dispatch_event_state_hook,
-    );
-    // Keep `window.dispatchEvent === EventTarget.prototype.dispatchEvent`:
-    // `dom_shims_d1d` copies `dispatchEvent` onto `global` and `apply_global_surface`
-    // relocates it onto `Object.getPrototypeOf(global)` (and `_IframeWindow.prototype`)
-    // before `install_adopted_sheets` runs.
-    if let Some(etp) = prop_obj(scope, global, "EventTarget")
-        .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(as_obj)
-        && let Some(etp_de) = get_prop(scope, etp, "dispatchEvent")
-    {
-        let dk = v8_str(scope, "dispatchEvent");
-        let mut cur = Some(global);
-        for _ in 0..8 {
-            let Some(obj) = cur else { break };
-            if obj.strict_equals(etp.into()) {
-                break;
-            }
-            if obj.has_own_property(scope, dk.into()) == Some(true) {
-                let _ =
-                    obj.define_own_property(scope, dk.into(), etp_de, v8::PropertyAttribute::NONE);
-            }
-            cur = obj.get_prototype(scope).and_then(as_obj);
-        }
-        for cname in ["Window", "_IframeWindow"] {
-            if let Some(proto) = prop_obj(scope, global, cname)
-                .and_then(|c| get_prop(scope, c, "prototype"))
-                .and_then(as_obj)
-                && proto.has_own_property(scope, dk.into()) == Some(true)
-            {
-                let _ = proto.define_own_property(
-                    scope,
-                    dk.into(),
-                    etp_de,
-                    v8::PropertyAttribute::NONE,
-                );
-            }
-        }
-    }
     super::css_state::install_phase9a_state_hooks(scope, global);
 }
 

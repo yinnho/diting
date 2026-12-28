@@ -7,9 +7,9 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_bool, idx_fn, idx_obj, idx_str, idx_u32, priv_get_obj, priv_set,
-    prop_bool, prop_f64, prop_fn, prop_obj, prop_str_lossy, prop_u32, read_slot_arr, set_prop_bool,
-    webidl_cb, wrap_proto_method,
+    as_arr, as_fn, as_obj, idx_bool, idx_fn, idx_obj, idx_str, idx_u32, istr, priv_get_obj,
+    priv_set, prop_bool, prop_f64, prop_fn, prop_obj, prop_str, prop_str_lossy, prop_u32,
+    read_slot_arr, set_prop_bool, webidl_cb, wrap_proto_method,
 };
 use v8::Local;
 
@@ -42,9 +42,65 @@ fn set_user_interacted_el(
     let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {
         return;
     };
+    if nid >= 0
+        && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            h.0.is_user_interacted(diting_dom::NodeId::new(nid as u32)) == interacted
+        }) == Some(true)
+    {
+        return;
+    }
     crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
         d.set_user_interacted(nid, interacted)
     });
+}
+
+/// Pure-Rust classification for packed native elements during `input`/`change`:
+/// returns `Some((is_form_control, is_immediate_input))` or `None` to fall back.
+fn classify_form_control_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<(bool, bool)> {
+    let (nid, brand) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)?;
+    if nid < 0 {
+        return None;
+    }
+    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+        return Some((false, false));
+    }
+    let tag_res = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let node = rv.get(diting_dom::NodeId::new(nid as u32))?;
+        let diting_dom::NodeData::Element { name, attrs, .. } = &node.data else {
+            return Some((0u8, false));
+        };
+        let loc = name.local.as_str();
+        if loc.eq_ignore_ascii_case("select") {
+            Some((1u8, true))
+        } else if loc.eq_ignore_ascii_case("textarea") {
+            Some((1u8, false))
+        } else if loc.eq_ignore_ascii_case("input") {
+            let t = attrs
+                .iter()
+                .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == "type")
+                .map(|a| a.value.as_str())
+                .unwrap_or("text");
+            let imm = t.eq_ignore_ascii_case("checkbox")
+                || t.eq_ignore_ascii_case("radio")
+                || t.eq_ignore_ascii_case("file")
+                || t.eq_ignore_ascii_case("color")
+                || t.eq_ignore_ascii_case("range");
+            Some((1u8, imm))
+        } else if loc.contains('-') {
+            Some((2u8, false))
+        } else {
+            Some((0u8, false))
+        }
+    })?;
+    match tag_res? {
+        (0, _) => Some((false, false)),
+        (1, imm) => Some((true, imm)),
+        _ => Some((prop_bool(scope, el, "_internalsAttached"), false)),
+    }
 }
 
 fn set_form_controls_interacted(
@@ -71,7 +127,7 @@ fn set_form_controls_interacted(
     }
 }
 
-/// Called from `cssom_sheets_d1h::cb_dispatch_event_state_hook` BEFORE the
+/// Called from `native::event_target_dispatch::dispatch_direct` BEFORE the
 /// event runs so `:user-valid`/`:user-invalid` reflect live interactions.
 pub(crate) fn on_dispatch_event_pre(
     scope: &mut v8::PinScope<'_, '_>,
@@ -81,6 +137,19 @@ pub(crate) fn on_dispatch_event_pre(
 ) {
     match etype {
         "input" => {
+            if let Some((is_ctrl, immediate)) = classify_form_control_fast(scope, target) {
+                if !is_ctrl {
+                    return;
+                }
+                if immediate {
+                    set_user_interacted_el(scope, global, target, true);
+                } else {
+                    let pk = istr(scope, b"_ditingPendingUserInteract");
+                    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+                    let _ = target.set(scope, pk.into(), tv);
+                }
+                return;
+            }
             if !is_form_control_el(scope, target) {
                 return;
             }
@@ -110,18 +179,53 @@ pub(crate) fn on_dispatch_event_pre(
             }
         }
         "change" => {
-            if is_form_control_el(scope, target) {
-                set_prop_bool(scope, target, "_ditingPendingUserInteract", false);
+            let is_ctrl = match classify_form_control_fast(scope, target) {
+                Some((c, _)) => c,
+                None => is_form_control_el(scope, target),
+            };
+            if is_ctrl {
+                let pk = istr(scope, b"_ditingPendingUserInteract");
+                if target.has_own_property(scope, pk.into()) == Some(true) {
+                    let fl: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+                    let _ = target.set(scope, pk.into(), fl);
+                }
                 set_user_interacted_el(scope, global, target, true);
             }
         }
         "blur" | "focusout" => {
-            if prop_bool(scope, target, "_ditingPendingUserInteract") {
-                set_prop_bool(scope, target, "_ditingPendingUserInteract", false);
+            let pk = istr(scope, b"_ditingPendingUserInteract");
+            if target.has_own_property(scope, pk.into()) == Some(true)
+                && target
+                    .get(scope, pk.into())
+                    .is_some_and(|v| v.boolean_value(scope))
+            {
+                let fl: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+                let _ = target.set(scope, pk.into(), fl);
                 set_user_interacted_el(scope, global, target, true);
             }
         }
         "submit" => {
+            // fast-path: non-packed / proxy elements (e.g. HTMLFormElement proxy) fall back to JS tagName below.
+            if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(target)
+                && nid >= 0
+            {
+                if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+                    return;
+                }
+                if let Some(is_form) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                    let rv = h.0.read_view();
+                    matches!(
+                        rv.get(diting_dom::NodeId::new(nid as u32)).map(|n| &n.data),
+                        Some(diting_dom::NodeData::Element { name, .. })
+                            if name.local.as_str().eq_ignore_ascii_case("form")
+                    )
+                }) {
+                    if is_form {
+                        set_form_controls_interacted(scope, global, target, true);
+                    }
+                    return;
+                }
+            }
             let tag = get_prop(scope, target, "tagName")
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
@@ -134,7 +238,7 @@ pub(crate) fn on_dispatch_event_pre(
     }
 }
 
-/// Called from `cssom_sheets_d1h::cb_dispatch_event_state_hook` AFTER the
+/// Called from `native::event_target_dispatch::dispatch_direct` AFTER the
 /// event runs (e.g. non-canceled `"reset"`).
 pub(crate) fn on_dispatch_event_post(
     scope: &mut v8::PinScope<'_, '_>,
@@ -151,6 +255,179 @@ pub(crate) fn on_dispatch_event_post(
         if tag == "form" {
             set_form_controls_interacted(scope, global, target, false);
         }
+    }
+}
+
+/// Direct pre-dispatch DOM/CSS live-state hook (replaces `cb_dispatch_event_state_hook`
+/// wrapper on `EventTarget.prototype.dispatchEvent`).
+/// Returns `(is_reset, trusted_select_click_nid)`.
+#[inline]
+pub(crate) fn on_dispatch_event_state_pre(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev_obj: Local<'_, v8::Object>,
+    is_trusted: bool,
+    etype: &str,
+) -> (bool, Option<i32>) {
+    match etype {
+        "click" => {
+            if !is_trusted {
+                return (false, None);
+            }
+            if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(target)
+                && nid >= 0
+            {
+                if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+                    return (false, None);
+                }
+                if let Some(is_dropdown_select) =
+                    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                        let rv = h.0.read_view();
+                        let Some(node) = rv.get(diting_dom::NodeId::new(nid as u32)) else {
+                            return false;
+                        };
+                        let diting_dom::NodeData::Element { name, attrs, .. } = &node.data else {
+                            return false;
+                        };
+                        if !name.local.as_str().eq_ignore_ascii_case("select") {
+                            return false;
+                        }
+                        let is_mult = attrs
+                            .iter()
+                            .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "multiple");
+                        if is_mult {
+                            return false;
+                        }
+                        let size_gt1 = attrs
+                            .iter()
+                            .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == "size")
+                            .and_then(|a| a.value.trim().parse::<i32>().ok())
+                            .is_some_and(|n| n > 1);
+                        !size_gt1
+                    })
+                {
+                    return (false, is_dropdown_select.then_some(nid));
+                }
+            }
+            if prop_str(scope, target, "localName").as_deref() == Some("select")
+                && let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, target)
+            {
+                let mk = istr(scope, b"multiple");
+                let is_mult = call_method(scope, target, "hasAttribute", &[mk.into()])
+                    .is_some_and(|v| v.boolean_value(scope));
+                let sk = istr(scope, b"size");
+                let size_gt1 = call_method(scope, target, "getAttribute", &[sk.into()])
+                    .filter(|v| v.is_string())
+                    .and_then(|v| v.to_rust_string_lossy(scope).trim().parse::<i32>().ok())
+                    .is_some_and(|n| n > 1);
+                if !is_mult && !size_gt1 {
+                    return (false, Some(nid));
+                }
+            }
+            (false, None)
+        }
+        "input" | "change" | "blur" | "focusout" | "submit" => {
+            on_dispatch_event_pre(scope, global, target, etype);
+            if etype == "blur" {
+                crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                    d.set_open_picker(-1)
+                });
+            }
+            (false, None)
+        }
+        "reset" => (true, None),
+        "keydown" => {
+            let key = crate::webidl::dom::uievent_api::keyboard_event_key_fast(scope, ev_obj)
+                .unwrap_or_else(|| prop_str(scope, ev_obj, "key").unwrap_or_default());
+            if key == "Escape" {
+                crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                    d.set_open_picker(-1)
+                });
+            }
+            let pure_mod = matches!(
+                key.as_str(),
+                "Shift"
+                    | "Control"
+                    | "Alt"
+                    | "Meta"
+                    | "AltGraph"
+                    | "CapsLock"
+                    | "NumLock"
+                    | "ScrollLock"
+            );
+            if !pure_mod {
+                let already_kbd_vis = crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                    let (fid, vis, was_kbd) = d.focus_state();
+                    was_kbd && (fid < 0 || vis)
+                })
+                .unwrap_or(false);
+                if !already_kbd_vis {
+                    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                        d.set_focus_visible(-1, true, false, 1)
+                    });
+                }
+            }
+            (false, None)
+        }
+        "pointerover" | "mouseover" | "pointermove" | "mousemove" => {
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, target) {
+                crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                    d.set_hovered_node(nid)
+                });
+            }
+            (false, None)
+        }
+        "pointerout" | "mouseout" => {
+            let rel = get_prop(scope, ev_obj, "relatedTarget")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(as_obj)
+                .and_then(|o| crate::dom_wrapper::dom_node_nid(scope, o));
+            let next_nid = rel.unwrap_or(-1);
+            crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                d.set_hovered_node(next_nid)
+            });
+            (false, None)
+        }
+        "pointerdown" | "mousedown" => {
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                d.set_focus_visible(-1, true, false, 0)
+            });
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, target) {
+                crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                    d.set_active_node(nid)
+                });
+                crate::webidl::dom::dom_shims_core::sync_active_label_control(scope, target);
+            }
+            (false, None)
+        }
+        "pointerup" | "mouseup" | "pointercancel" => {
+            crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_active_node(-1));
+            (false, None)
+        }
+        _ => (false, None),
+    }
+}
+
+/// Direct post-dispatch DOM/CSS live-state hook.
+#[inline]
+pub(crate) fn on_dispatch_event_state_post(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    is_reset: bool,
+    trusted_select_click_nid: Option<i32>,
+    not_canceled: bool,
+) {
+    if is_reset {
+        on_dispatch_event_post(scope, global, target, "reset", not_canceled);
+    } else if let Some(nid) = trusted_select_click_nid
+        && not_canceled
+    {
+        let was_open =
+            crate::dom_direct::with_dom_tree_ref(scope, |d| d.is_picker_open(nid)).unwrap_or(false);
+        let next = if was_open { -1 } else { nid };
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_open_picker(next));
     }
 }
 

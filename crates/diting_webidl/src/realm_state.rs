@@ -47,6 +47,7 @@ pub struct WebidlRealmState {
     pub active_css_anims: Rc<Cell<u32>>,
     pub raf_frame_ms: Cell<i32>,
     pub(crate) dom_wrappers: Rc<RefCell<DomWrapperTable>>,
+    pub(crate) fast_ptrs: Rc<crate::dom_wrapper::IsolateFastPtrs>,
     pub(crate) headers: RefCell<NativeArena<HeadersState>>,
     pub(crate) headers_iters: RefCell<NativeArena<HeadersIterState>>,
     pub(crate) urls: RefCell<NativeArena<UrlComponents>>,
@@ -161,6 +162,8 @@ impl WebidlRealmState {
 
     pub fn new() -> Self {
         let shared = RealmSharedHandles::default();
+        let dom_wrappers = DomWrapperTable::new();
+        let fast_ptrs = Rc::clone(&dom_wrappers.fast_ptrs);
         Self {
             dom_tree: RefCell::new(None),
             dom_core: RefCell::new(Rc::new(DomCore::new())),
@@ -173,7 +176,8 @@ impl WebidlRealmState {
             has_css_transitions: RefCell::new(shared.has_css_transitions),
             active_css_anims: Rc::new(Cell::new(0)),
             raf_frame_ms: Cell::new(8),
-            dom_wrappers: Rc::new(RefCell::new(DomWrapperTable::new())),
+            dom_wrappers: Rc::new(RefCell::new(dom_wrappers)),
+            fast_ptrs,
             headers: RefCell::new(NativeArena::new()),
             headers_iters: RefCell::new(NativeArena::new()),
             urls: RefCell::new(NativeArena::new()),
@@ -314,13 +318,21 @@ thread_local! {
 impl RealmAttachment for WebidlRealmState {
     fn activate(self: Rc<Self>, isolate_addr: usize) {
         ACTIVE_WEBIDL_REALM.with(|cell| {
-            *cell.borrow_mut() = Some((isolate_addr, self));
+            let mut slot = cell.borrow_mut();
+            if let Some((_, prev)) = slot.as_ref() {
+                prev.fast_ptrs.active.set(false);
+            }
+            self.fast_ptrs.active.set(true);
+            *slot = Some((isolate_addr, self));
         });
     }
 
     fn deactivate(&self) {
+        self.fast_ptrs.active.set(false);
         ACTIVE_WEBIDL_REALM.with(|cell| {
-            let _ = cell.borrow_mut().take();
+            if let Some((_, prev)) = cell.borrow_mut().take() {
+                prev.fast_ptrs.active.set(false);
+            }
         });
     }
 

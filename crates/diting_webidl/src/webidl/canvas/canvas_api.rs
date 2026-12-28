@@ -25,12 +25,14 @@ use v8::{Local, Name};
 const PRIV_C2D_GRAD: &[u8] = b"diting#c2d_grad";
 const PRIV_C2D_PAT: &[u8] = b"diting#c2d_pat";
 pub(crate) const PRIV_C2D_ATTR: &[u8] = b"diting#c2d_attr";
+const PRIV_C2D_STYLE: &[u8] = b"diting#c2d_style";
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_canvas_illegal_ctor, cb_gradient_add_stop, cb_ctx_linear_grad, cb_ctx_radial_grad,
     cb_ctx_conic_grad, cb_ctx_create_pattern, cb_pattern_set_transform, cb_ctx_state_get,
-    cb_ctx_state_set, cb_ctx_get_line_dash, cb_ctx_set_line_dash, cb_ctx_is_lost,
-    cb_ctx_get_attrs, cb_ctx_draw_focus, cb_ctx_reset, cb_ctx_round_rect,
+    cb_ctx_state_set, cb_ctx_hot_style_get, cb_ctx_hot_style_set, cb_ctx_get_line_dash,
+    cb_ctx_set_line_dash, cb_ctx_is_lost, cb_ctx_get_attrs, cb_ctx_draw_focus, cb_ctx_reset,
+    cb_ctx_round_rect,
 );
 
 // ---------------------------------------------------------------------------
@@ -500,7 +502,7 @@ webidl_cb!(fn cb_ctx_state_get(scope, args, mut rv) -> Option<()> {
         return None;
     };
     let st = get_or_init_ctx_state(scope, args.this())?;
-    let k = v8::String::new(scope, name).unwrap();
+    let k = istr(scope, name.as_bytes());
     rv_opt(&mut rv, st.get(scope, k.into()));
 });
 
@@ -547,21 +549,25 @@ webidl_cb!(fn cb_ctx_state_set(scope, args) -> Option<()> {
         illegal_invocation(scope);
         return None;
     };
-    let st = get_or_init_ctx_state(scope, args.this())?;
+    let this = args.this();
+    let st = get_or_init_ctx_state(scope, this)?;
     let v = args.get(0);
-    let k = v8::String::new(scope, name).unwrap();
+    let k = istr(scope, name.as_bytes());
     if let Some(allowed) = enum_allowed(name) {
         let s = v.to_string(scope)?;
         let rs = s.to_rust_string_lossy(scope);
         if allowed.contains(&rs.as_str()) {
             let _ = st.set(scope, k.into(), s.into());
+            super::canvas2d_raster::bump_c2d_attr_ver(scope, this);
         }
         return None;
     }
+    let mut changed = false;
     match name {
         "lang" => {
             if let Some(s) = v.to_string(scope) {
                 let _ = st.set(scope, k.into(), s.into());
+                changed = true;
             }
         }
         "letterSpacing" | "wordSpacing" => {
@@ -569,6 +575,7 @@ webidl_cb!(fn cb_ctx_state_set(scope, args) -> Option<()> {
             let rs = s.to_rust_string_lossy(scope);
             if is_css_length(&rs) {
                 let _ = st.set(scope, k.into(), s.into());
+                changed = true;
             }
         }
         "filter" => {
@@ -580,6 +587,7 @@ webidl_cb!(fn cb_ctx_state_set(scope, args) -> Option<()> {
                     k.into(),
                     v8::String::new(scope, &trimmed).unwrap().into(),
                 );
+                changed = true;
             }
         }
         "shadowColor" => {
@@ -591,31 +599,44 @@ webidl_cb!(fn cb_ctx_state_set(scope, args) -> Option<()> {
                     k.into(),
                     v8::String::new(scope, &trimmed).unwrap().into(),
                 );
+                changed = true;
             }
         }
         "imageSmoothingEnabled" => {
             let b = boolean(scope, v);
             let _ = st.set(scope, k.into(), v8::Boolean::new(scope, b).into());
+            changed = true;
         }
         "shadowOffsetX" | "shadowOffsetY" | "lineDashOffset" => {
             if let Some(n) = v.number_value(scope)
-                && n.is_finite() {
-                    let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
-                }
+                && n.is_finite()
+            {
+                let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
+                changed = true;
+            }
         }
         "shadowBlur" => {
             if let Some(n) = v.number_value(scope)
-                && n.is_finite() && n >= 0.0 {
-                    let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
-                }
+                && n.is_finite()
+                && n >= 0.0
+            {
+                let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
+                changed = true;
+            }
         }
         "miterLimit" => {
             if let Some(n) = v.number_value(scope)
-                && n.is_finite() && n > 0.0 {
-                    let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
-                }
+                && n.is_finite()
+                && n > 0.0
+            {
+                let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
+                changed = true;
+            }
         }
         _ => {}
+    }
+    if changed {
+        super::canvas2d_raster::bump_c2d_attr_ver(scope, this);
     }
 });
 
@@ -667,6 +688,262 @@ webidl_cb!(fn cb_ctx_set_line_dash(scope, args) -> Option<()> {
         }
     }
     set_istr(scope, st, b"lineDash", out.into());
+    if let Some(id) = super::canvas2d_raster::c2d_id_of(scope, args.this()) {
+        let has_dash = !nums.is_empty();
+        let _ = super::canvas2d_raster::with_c2d_native_mut(id, |ns| {
+            ns.has_line_dash = has_dash;
+            ns.attr_ver = ns.attr_ver.wrapping_add(1);
+        });
+    } else {
+        super::canvas2d_raster::bump_c2d_attr_ver(scope, args.this());
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Native-mirrored hot style accessors (`fillStyle`, `strokeStyle`,
+// `globalAlpha`, `lineWidth`, `globalCompositeOperation`)
+// ---------------------------------------------------------------------------
+
+const HOT_STYLE_ATTRS: [&str; 5] = [
+    "fillStyle",
+    "strokeStyle",
+    "globalAlpha",
+    "lineWidth",
+    "globalCompositeOperation",
+];
+
+#[rustfmt::skip]
+const COMPOSITE_OPS: &[&str] = &[
+    "source-over", "source-in", "source-out", "source-atop",
+    "destination-over", "destination-in", "destination-out", "destination-atop",
+    "lighter", "copy", "xor", "multiply", "screen", "overlay", "darken", "lighten",
+    "color-dodge", "color-burn", "hard-light", "soft-light", "difference",
+    "exclusion", "hue", "saturation", "color", "luminosity",
+];
+
+#[inline]
+fn get_or_init_style_slot<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(existing) = priv_get_obj(scope, this, PRIV_C2D_STYLE) {
+        return existing;
+    }
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    let s = v8::Object::with_prototype_and_properties(scope, null_v, &[], &[]);
+    priv_set(scope, this, PRIV_C2D_STYLE, s.into());
+    s
+}
+
+#[inline]
+fn set_native_paint_str(ns: &mut super::canvas2d_raster::NativeC2dState, is_fill: bool, raw: &str) {
+    if is_fill {
+        if !ns.fill_is_obj && ns.fill_rgba.is_some() && ns.last_fill_str == raw {
+            return;
+        }
+        let rgba = super::canvas2d_elem::parse_css_color(raw);
+        ns.last_fill_str.clear();
+        ns.last_fill_str.push_str(raw);
+        ns.last_fill_rgba = rgba;
+        ns.fill_rgba = Some(rgba);
+        ns.fill_is_obj = false;
+    } else {
+        if !ns.stroke_is_obj && ns.stroke_rgba.is_some() && ns.last_stroke_str == raw {
+            return;
+        }
+        let rgba = super::canvas2d_elem::parse_css_color(raw);
+        ns.last_stroke_str.clear();
+        ns.last_stroke_str.push_str(raw);
+        ns.last_stroke_rgba = rgba;
+        ns.stroke_rgba = Some(rgba);
+        ns.stroke_is_obj = false;
+    }
+}
+
+webidl_cb!(fn cb_ctx_hot_style_get(scope, args, mut rv) -> Option<()> {
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX);
+    if idx >= HOT_STYLE_ATTRS.len() as u32 {
+        illegal_invocation(scope);
+        return None;
+    }
+    let this = args.this();
+    let id_opt = super::canvas2d_raster::c2d_id_fast(this)
+        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this));
+    if let Some(id) = id_opt {
+        match idx {
+            0 | 1 => {
+                let is_fill = idx == 0;
+                let res = super::canvas2d_raster::with_c2d_native(id, |ns| {
+                    let is_obj = if is_fill { ns.fill_is_obj } else { ns.stroke_is_obj };
+                    if is_obj {
+                        None
+                    } else {
+                        Some(if is_fill {
+                            ns.last_fill_str.clone()
+                        } else {
+                            ns.last_stroke_str.clone()
+                        })
+                    }
+                });
+                match res {
+                    Some(Some(s)) => {
+                        if s == "#000000" {
+                            rv.set(istr(scope, b"#000000").into());
+                        } else if let Some(vs) = v8::String::new(scope, &s) {
+                            rv.set(vs.into());
+                        }
+                    }
+                    Some(None) => {
+                        let key = if is_fill { b"fillStyle".as_slice() } else { b"strokeStyle".as_slice() };
+                        if let Some(slot) = priv_get_obj(scope, this, PRIV_C2D_STYLE) {
+                            let k = istr(scope, key);
+                            rv_opt(&mut rv, slot.get(scope, k.into()));
+                        } else {
+                            rv.set(istr(scope, b"#000000").into());
+                        }
+                    }
+                    None => rv.set(istr(scope, b"#000000").into()),
+                }
+            }
+            2 => {
+                let ga = super::canvas2d_raster::with_c2d_native(id, |ns| ns.global_alpha)
+                    .unwrap_or(1.0);
+                rv.set_double(ga);
+            }
+            3 => {
+                let lw = super::canvas2d_raster::with_c2d_native(id, |ns| ns.line_width)
+                    .unwrap_or(1.0);
+                rv.set_double(lw);
+            }
+            4 => {
+                let op = super::canvas2d_raster::with_c2d_native(id, |ns| ns.global_composite_op)
+                    .unwrap_or("source-over");
+                rv.set(istr(scope, op.as_bytes()).into());
+            }
+            _ => {}
+        }
+        return None;
+    }
+    if !check_ctx_receiver(scope, this) {
+        return None;
+    }
+    let name = HOT_STYLE_ATTRS[idx as usize];
+    if let Some(slot) = priv_get_obj(scope, this, PRIV_C2D_STYLE) {
+        let k = istr(scope, name.as_bytes());
+        if let Some(v) = slot.get(scope, k.into())
+            && !v.is_undefined()
+        {
+            rv.set(v);
+            return None;
+        }
+    }
+    match idx {
+        0 | 1 => rv.set(istr(scope, b"#000000").into()),
+        2 | 3 => rv.set_double(1.0),
+        4 => rv.set(istr(scope, b"source-over").into()),
+        _ => {}
+    }
+});
+
+webidl_cb!(fn cb_ctx_hot_style_set(scope, args) -> Option<()> {
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX);
+    if idx >= HOT_STYLE_ATTRS.len() as u32 {
+        illegal_invocation(scope);
+        return None;
+    }
+    let this = args.this();
+    let id_opt = super::canvas2d_raster::c2d_id_fast(this)
+        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this));
+    let v = args.get(0);
+    if let Some(id) = id_opt {
+        match idx {
+            0 | 1 => {
+                let is_fill = idx == 0;
+                if let Ok(s) = Local::<v8::String>::try_from(v) {
+                    let mut buf = [0u8; 64];
+                    if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut buf)
+                    {
+                        let _ = super::canvas2d_raster::with_c2d_native_mut(id, |ns| {
+                            set_native_paint_str(ns, is_fill, ascii);
+                        });
+                    } else {
+                        let raw = s.to_rust_string_lossy(scope);
+                        let _ = super::canvas2d_raster::with_c2d_native_mut(id, |ns| {
+                            set_native_paint_str(ns, is_fill, &raw);
+                        });
+                    }
+                } else if v.is_object() {
+                    let slot = get_or_init_style_slot(scope, this);
+                    let key = if is_fill {
+                        b"fillStyle".as_slice()
+                    } else {
+                        b"strokeStyle".as_slice()
+                    };
+                    set_istr(scope, slot, key, v);
+                    let _ = super::canvas2d_raster::with_c2d_native_mut(id, |ns| {
+                        if is_fill {
+                            ns.fill_is_obj = true;
+                            ns.fill_rgba = None;
+                        } else {
+                            ns.stroke_is_obj = true;
+                            ns.stroke_rgba = None;
+                        }
+                    });
+                } else if let Some(s) = v.to_string(scope) {
+                    let raw = s.to_rust_string_lossy(scope);
+                    let _ = super::canvas2d_raster::with_c2d_native_mut(id, |ns| {
+                        set_native_paint_str(ns, is_fill, &raw);
+                    });
+                }
+            }
+            2 => {
+                if let Some(n) = v.number_value(scope)
+                    && n.is_finite()
+                    && (0.0..=1.0).contains(&n)
+                {
+                    let _ = super::canvas2d_raster::with_c2d_native_mut(id, |ns| {
+                        ns.global_alpha = n;
+                    });
+                }
+            }
+            3 => {
+                if let Some(n) = v.number_value(scope)
+                    && n.is_finite()
+                    && n > 0.0
+                {
+                    let _ = super::canvas2d_raster::with_c2d_native_mut(id, |ns| {
+                        ns.line_width = n;
+                    });
+                }
+            }
+            4 => {
+                let s = v.to_string(scope)?;
+                let mut buf = [0u8; 32];
+                let matched = if let Some(ascii) =
+                    crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut buf)
+                {
+                    COMPOSITE_OPS.iter().copied().find(|&op| op == ascii)
+                } else {
+                    let raw = s.to_rust_string_lossy(scope);
+                    COMPOSITE_OPS.iter().copied().find(|&op| op == raw)
+                };
+                if let Some(op) = matched {
+                    let _ = super::canvas2d_raster::with_c2d_native_mut(id, |ns| {
+                        ns.global_composite_op = op;
+                        ns.global_composite_default = op == "source-over";
+                    });
+                }
+            }
+            _ => {}
+        }
+        return None;
+    }
+    if !check_ctx_receiver(scope, this) {
+        return None;
+    }
+    let slot = get_or_init_style_slot(scope, this);
+    let name = HOT_STYLE_ATTRS[idx as usize];
+    set_istr(scope, slot, name.as_bytes(), v);
 });
 
 webidl_cb!(fn cb_ctx_is_lost(scope, args, mut rv) {
@@ -717,21 +994,24 @@ webidl_cb!(fn cb_ctx_reset(scope, args) -> Option<()> {
     priv_set(scope, this, PRIV_C2D_FONT, undef.into());
     if let Some(c2d_st) = super::canvas2d_raster::c2d_state(scope, global, this) {
         super::canvas2d_gpu::reset_gpu_canvas(scope, c2d_st);
-        if let Some(ab) = crate::webidl::fetch::blob_form::get_prop(scope, c2d_st, "ab")
-            .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
-        {
+        if let Some(ab) = super::canvas2d_raster::c2d_ab_of(scope, this, c2d_st) {
             let store = ab.get_backing_store();
-            for byte in store.iter() {
-                byte.set(0);
+            if !store.is_empty() {
+                // SAFETY: `store` is a `&[Cell<u8>]` on the single-threaded V8 isolate;
+                // `Cell<u8>` has identical layout to `u8`.
+                unsafe {
+                    std::ptr::write_bytes(store.as_ptr() as *mut u8, 0, store.len());
+                }
             }
             super::canvas2d_raster::mark_c2d_dirty(scope, c2d_st);
         }
-        super::canvas2d_raster::write_mat(scope, c2d_st, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        if let Some(c2d_id) = super::canvas2d_raster::c2d_id_of(scope, this) {
+            super::canvas2d_raster::reset_c2d_native(c2d_id);
+        }
         let null_v: Local<v8::Value> = v8::null(scope).into();
-        crate::webidl::fetch::blob_form::set_prop(scope, c2d_st, "p2d", null_v);
-        crate::webidl::fetch::blob_form::set_prop(scope, c2d_st, "clip", null_v);
+        set_istr(scope, c2d_st, b"attrSnap", null_v);
         let empty_stack = v8::Array::new(scope, 0);
-        crate::webidl::fetch::blob_form::set_prop(scope, c2d_st, "stack", empty_stack.into());
+        set_istr(scope, c2d_st, b"stack", empty_stack.into());
     }
     let props: [(&str, Local<v8::Value>); 8] = [
         ("fillStyle", istr(scope, b"#000000").into()),
@@ -972,6 +1252,17 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
                 None,
             );
         }
+    }
+
+    // CanvasRenderingContext2D native-mirrored hot style accessors
+    for (i, &name) in HOT_STYLE_ATTRS.iter().enumerate() {
+        let idx_v: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+        let gname = format!("get {name}");
+        let sname = format!("set {name}");
+        let gf = make_native_fn(scope, cb_ctx_hot_style_get, &gname, 0, Some(idx_v));
+        let sf = make_native_fn(scope, cb_ctx_hot_style_set, &sname, 1, Some(idx_v));
+        let fk: Local<Name> = v8::String::new(scope, name).unwrap().into();
+        define_accessor(scope, &h, ctx_proto, fk, gf, sf, true, true);
     }
 
     // CanvasRenderingContext2D state accessors & methods

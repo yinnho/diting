@@ -53,6 +53,204 @@ pub(crate) fn v8_str_ascii_fast<'b>(
     }
 }
 
+/// Re-entrancy-safe pooled `String` for large V8 strings (e.g. `innerHTML`),
+/// eliminating repeated heap allocations across 20 KB+ template writes via
+/// `v8::String::write_utf8_into` (single-pass `ValueView`, zero `utf8_length` FFI).
+pub(crate) struct PooledV8Str(String);
+
+thread_local! {
+    static V8_STR_UTF8_POOL: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+    static DETACHED_XML_TREES: std::cell::RefCell<std::collections::HashSet<u64>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+    static ANY_DETACHED_XML: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl PooledV8Str {
+    #[inline]
+    pub(crate) fn read(scope: &mut v8::PinScope<'_, '_>, s: Local<'_, v8::String>) -> Self {
+        let mut buf = V8_STR_UTF8_POOL
+            .try_with(|c| {
+                c.try_borrow_mut()
+                    .map(|mut v| std::mem::take(&mut *v))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        s.write_utf8_into(scope, &mut buf);
+        Self(buf)
+    }
+}
+
+impl std::ops::Deref for PooledV8Str {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for PooledV8Str {
+    fn drop(&mut self) {
+        if self.0.capacity() <= 262_144 {
+            let mut s = std::mem::take(&mut self.0);
+            s.clear();
+            let _ = V8_STR_UTF8_POOL.try_with(|c| {
+                if let Ok(mut slot) = c.try_borrow_mut() {
+                    *slot = s;
+                }
+            });
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn any_detached_xml_on_thread() -> bool {
+    ANY_DETACHED_XML.with(std::cell::Cell::get)
+}
+
+#[inline]
+pub(crate) fn tree_has_detached_xml(tree_id: u64) -> bool {
+    DETACHED_XML_TREES.with(|s| s.borrow().contains(&tree_id))
+}
+
+pub(crate) fn mark_tree_detached_xml(tree_id: u64) {
+    ANY_DETACHED_XML.with(|f| f.set(true));
+    DETACHED_XML_TREES.with(|s| {
+        s.borrow_mut().insert(tree_id);
+    });
+}
+
+pub(crate) const HTML_HAS_IMG: u16 = 1 << 0;
+pub(crate) const HTML_HAS_IFRAME: u16 = 1 << 1;
+pub(crate) const HTML_HAS_LINK: u16 = 1 << 2;
+pub(crate) const HTML_HAS_STYLE: u16 = 1 << 3;
+pub(crate) const HTML_HAS_SCRIPT: u16 = 1 << 4;
+pub(crate) const HTML_HAS_DETAILS: u16 = 1 << 5;
+pub(crate) const HTML_HAS_INPUT: u16 = 1 << 6;
+pub(crate) const HTML_HAS_SELECT_OPT: u16 = 1 << 7;
+pub(crate) const HTML_HAS_TEMPLATE: u16 = 1 << 8;
+pub(crate) const HTML_HAS_ANY_TAG: u16 = 1 << 9;
+pub(crate) const HTML_HAS_CUSTOM_ELEM: u16 = 1 << 10;
+pub(crate) const HTML_HAS_RADIO_INPUT: u16 = 1 << 11;
+
+/// True iff `haystack` contains ASCII-case-insensitive `needle` (all lowercase ASCII).
+#[inline]
+pub(crate) fn bytes_contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Conservative check for a customized built-in `is="..."` attribute in HTML bytes.
+#[inline]
+pub(crate) fn bytes_may_have_is_attr(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    let mut i = 1usize;
+    while i + 2 < len {
+        if (bytes[i] | 0x20) == b'i'
+            && (bytes[i + 1] | 0x20) == b's'
+            && matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' | b'/')
+        {
+            let mut j = i + 2;
+            while j < len && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b'\x0C') {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'=' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Single-pass zero-allocation ASCII-CI tag scanner over raw `innerHTML` bytes
+/// so plain markup (`<div>`, `<span>`, `<a>`, `<li>`, `<p>`, ...) skips all
+/// specialized post-parse JS global hooks and `querySelectorAll` sweeps.
+pub(crate) fn scan_inner_html_flags(bytes: &[u8]) -> u16 {
+    let mut flags = 0u16;
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if !b.is_ascii_alphabetic() {
+            continue;
+        }
+        flags |= HTML_HAS_ANY_TAG;
+        let start = i;
+        let mut has_hyphen = false;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+            if bytes[i] == b'-' {
+                has_hyphen = true;
+            }
+            i += 1;
+        }
+        if has_hyphen {
+            flags |= HTML_HAS_CUSTOM_ELEM;
+        }
+        let tag = &bytes[start..i];
+        match tag.len() {
+            3 if tag.eq_ignore_ascii_case(b"img") => flags |= HTML_HAS_IMG,
+            4 if tag.eq_ignore_ascii_case(b"link") => flags |= HTML_HAS_LINK,
+            5 => {
+                if tag.eq_ignore_ascii_case(b"style") {
+                    flags |= HTML_HAS_STYLE;
+                } else if tag.eq_ignore_ascii_case(b"input") {
+                    flags |= HTML_HAS_INPUT;
+                    if (flags & HTML_HAS_RADIO_INPUT) == 0 {
+                        let attr_start = i;
+                        let mut quote = 0u8;
+                        while i < len {
+                            let c = bytes[i];
+                            if quote != 0 {
+                                if c == quote {
+                                    quote = 0;
+                                }
+                            } else if c == b'"' || c == b'\'' {
+                                quote = c;
+                            } else if c == b'>' {
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if bytes_contains_ascii_ci(&bytes[attr_start..i], b"radio") {
+                            flags |= HTML_HAS_RADIO_INPUT;
+                        }
+                    }
+                } else if tag.eq_ignore_ascii_case(b"frame") {
+                    flags |= HTML_HAS_IFRAME;
+                }
+            }
+            6 => {
+                if tag.eq_ignore_ascii_case(b"iframe") {
+                    flags |= HTML_HAS_IFRAME;
+                } else if tag.eq_ignore_ascii_case(b"script") {
+                    flags |= HTML_HAS_SCRIPT;
+                } else if tag.eq_ignore_ascii_case(b"select") || tag.eq_ignore_ascii_case(b"option")
+                {
+                    flags |= HTML_HAS_SELECT_OPT;
+                }
+            }
+            7 if tag.eq_ignore_ascii_case(b"details") => flags |= HTML_HAS_DETAILS,
+            8 if tag.eq_ignore_ascii_case(b"template") => flags |= HTML_HAS_TEMPLATE,
+            15 if tag.eq_ignore_ascii_case(b"selectedcontent") => flags |= HTML_HAS_SELECT_OPT,
+            _ => {}
+        }
+    }
+    flags
+}
+
 /// High-byte magic tag in `InternalField(1)` that fits in a signed 31-bit V8
 /// Smi (`<= 0x3FFF_FFFF`) and is disjoint from WebIDL `dispatch.rs` brand IDs,
 /// `URLPattern`, and geometry objects.
@@ -243,26 +441,26 @@ define_known_html_tags!(
     (111, "frameset", "FRAMESET"),
 );
 
-#[inline]
+#[inline(always)]
 pub fn html_tag_pair(tag_id: u8) -> Option<(&'static str, &'static str)> {
     (tag_id > 0)
         .then(|| KNOWN_HTML_TAGS.get((tag_id - 1) as usize).copied())
         .flatten()
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn dom_brand_with_tag(brand: i32, tag_id: u8) -> i32 {
     (brand & !DOM_TAG_ID_MASK) | ((i32::from(tag_id)) << DOM_TAG_ID_SHIFT)
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn dom_brand_tag_id(brand: i32) -> u8 {
     ((brand >> DOM_TAG_ID_SHIFT) & 0xFF) as u8
 }
 
 /// Derive DOM `Node.nodeType` directly from `InternalField(1)` brand flags
 /// without touching `LayoutStyleHost` or `DomTree`. Returns `0` for untyped nodes.
-#[inline]
+#[inline(always)]
 pub(crate) fn dom_brand_to_node_type(brand: i32) -> i32 {
     if (brand & DOM_BRAND_ELEMENT) != 0 {
         1
@@ -449,6 +647,9 @@ pub fn write_dom_fields(
     nid: i32,
     brand_flags: i32,
 ) {
+    if (brand_flags & DOM_BRAND_DOCUMENT) != 0 {
+        table_gc::mark_non_html_doc_present(scope);
+    }
     if obj.internal_field_count() == DOM_PACKED_FIELD_COUNT {
         stamp_dom_packed(obj, (nid >= 0).then_some(nid), brand_flags);
         return;
@@ -1194,6 +1395,56 @@ mod tests {
         assert!(dom.get_node(root_id).is_none());
         vm.with_scope(|scope| {
             assert!(!is_doc_root_nid(scope, root_nid));
+        });
+    }
+
+    #[test]
+    fn creation_realm_dense_generational_batch_and_template_disposal() {
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let mut reg = creation_realm::CreationRealmRegistry::new();
+            let w1 = v8::Object::new(scope);
+            let m1 = v8::Map::new(scope);
+            let r1 = reg.register_realm(scope, w1, m1);
+
+            let nid_g1 = (1 << 24) | 9;
+            let nid_g2 = (2 << 24) | 9;
+            reg.set_node_realm_batch(&[100, nid_g1, 101], r1, Some(100));
+            assert_eq!(reg.node_realm(100), 0);
+            assert_eq!(reg.node_realm(nid_g1), r1);
+            assert_eq!(reg.node_realm(nid_g2), 0);
+            assert_eq!(reg.node_realm(101), r1);
+
+            // Cache a per-realm template and verify instances inherit `child_proto`.
+            let child_proto = v8::Object::new(scope);
+            let (tmpl, alloc_fn) = build_dom_obj_template(scope, child_proto).unwrap();
+            reg.store_html_tag_template(scope, r1, 5, tmpl, alloc_fn);
+            let hit = reg.cached_html_tag_template(scope, r1, 5).unwrap();
+            let inst = alloc_dom_node_from_template(
+                scope,
+                hit,
+                nid_g1,
+                dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, 5),
+            )
+            .unwrap();
+            assert!(
+                inst.get_prototype(scope)
+                    .is_some_and(|p| p.strict_equals(child_proto.into()))
+            );
+            assert_eq!(
+                dom_node_nid_and_brand_fast(inst).map(|(n, _)| n),
+                Some(nid_g1)
+            );
+
+            // Disposing the realm clears cached templates immediately while
+            // retaining `proto_map` until remaining nodes are purged.
+            reg.mark_disposed(r1);
+            assert!(reg.cached_html_tag_template(scope, r1, 5).is_none());
+            assert!(reg.lookup(scope, r1).is_some());
+
+            reg.purge_freed_nids(&[nid_g1, 101]);
+            assert!(reg.lookup(scope, r1).is_none());
+            assert!(!reg.is_active());
         });
     }
 }

@@ -810,12 +810,17 @@ pub(crate) fn needs_iframe_projection(
     enclosing_frame_el(scope, target_doc).is_some()
 }
 
-fn iframe_viewport_wh(
+pub(crate) fn iframe_viewport_wh_uncached(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     doc: Local<v8::Object>,
     el_in_doc: Local<v8::Object>,
 ) -> (f64, f64) {
+    if let Some((iw, ih, _)) =
+        super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, el_in_doc)
+    {
+        return (f64::from(iw), f64::from(ih));
+    }
     if let Some(ivp) =
         call_global(scope, global, "_ditingIframeViewport", &[el_in_doc.into()]).and_then(as_obj)
     {
@@ -837,57 +842,66 @@ fn iframe_viewport_wh(
     (300.0, 150.0)
 }
 
+pub(crate) fn eval_frame_cs_uncached(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    frame_el: Local<v8::Object>,
+    (fx, fy, fw, fh): (f64, f64, f64, f64),
+) -> super::intersection_api::observer_cache::FrameCsCache {
+    call_global(scope, global, "getComputedStyle", &[frame_el.into()])
+        .and_then(as_obj)
+        .map(|cs| {
+            let cb_l = cs_px(scope, cs, "borderLeftWidth") + cs_px(scope, cs, "paddingLeft");
+            let cb_t = cs_px(scope, cs, "borderTopWidth") + cs_px(scope, cs, "paddingTop");
+            let tf = cs_str(scope, cs, "transform");
+            let mat4 = parse_computed_transform_mat4(&tf);
+            let origin = if mat4.is_some() {
+                parse_transform_origin_xy(&cs_str(scope, cs, "transformOrigin"), fw, fh)
+            } else {
+                (0.0, 0.0)
+            };
+            let clip_path = elem_clip_path_bbox_from_cs(scope, cs, fx, fy, fw, fh);
+            super::intersection_api::observer_cache::FrameCsCache {
+                cb_l,
+                cb_t,
+                mat4,
+                origin,
+                clip_path,
+            }
+        })
+        .unwrap_or(super::intersection_api::observer_cache::FrameCsCache {
+            cb_l: 0.0,
+            cb_t: 0.0,
+            mat4: None,
+            origin: (0.0, 0.0),
+            clip_path: None,
+        })
+}
+
 fn clip_ancestors_in_doc(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     start_el: Local<v8::Object>,
     stop_root: Option<Local<v8::Object>>,
     scroll_margin: &str,
-    mut rect: (f64, f64, f64, f64),
+    rect: (f64, f64, f64, f64),
     cache: &mut super::intersection_api::IoPassCache,
 ) -> Option<(f64, f64, f64, f64)> {
     let target_fixed = cache.eval_target_style(scope, global, start_el).pos_fixed;
     if target_fixed && stop_root.is_none() {
         return Some(rect);
     }
-    let has_nonzero_sm = !scroll_margin.is_empty() && scroll_margin != "0px 0px 0px 0px";
-    let mut cur = super::intersection_root::containing_block_parent(scope, global, start_el);
-    for _ in 0..4096 {
-        let Some(anc) = cur else {
-            break;
-        };
-        if stop_root.is_some_and(|r| anc.strict_equals(r.into()))
-            || (stop_root.is_none() && super::domcore_elem_box::is_viewport_root(scope, anc))
-        {
-            break;
-        }
-        if super::intersection_root::body_propagates_overflow_to_viewport(scope, global, anc) {
-            cur = super::intersection_root::containing_block_parent(scope, global, anc);
-            continue;
-        }
-        let (deg_3d, cb_opt, cp_bbox) = cache.eval_ancestor_clip(scope, global, anc);
-        if deg_3d {
-            return None;
-        }
-        if let Some(cb) = cb_opt {
-            let (cx0, cy0, cx1, cy1) =
-                super::intersection_api::observer_cache::compute_ancestor_clip_box(
-                    &cb,
-                    cp_bbox,
-                    scroll_margin,
-                    has_nonzero_sm,
-                );
-            rect.0 = rect.0.max(cx0);
-            rect.1 = rect.1.max(cy0);
-            rect.2 = rect.2.min(cx1);
-            rect.3 = rect.3.min(cy1);
-            if cb.pos_fixed && stop_root.is_none() {
-                break;
-            }
-        }
-        cur = super::intersection_root::containing_block_parent(scope, global, anc);
-    }
-    Some(rect)
+    let Some(first_anc) = cache.containing_block_parent(scope, global, start_el) else {
+        return Some(rect);
+    };
+    let (ax0, ay0, ax1, ay1) =
+        cache.eval_ancestor_chain_clip(scope, global, first_anc, stop_root, scroll_margin)?;
+    Some((
+        rect.0.max(ax0),
+        rect.1.max(ay0),
+        rect.2.min(ax1),
+        rect.3.min(ay1),
+    ))
 }
 
 pub(crate) fn untransformed_frame_vp_box(
@@ -956,9 +970,9 @@ pub(crate) fn evaluate_iframe_chain_projection(
     let implicit_cross_origin = matches!(
         root_ctx.root_kind,
         super::intersection_root::RootKind::Implicit
-    ) && target_doc_opt.zip(top_doc_opt).is_some_and(|(td, topd)| {
-        !super::intersection_root::is_same_origin_domain(scope, global, td, topd)
-    });
+    ) && target_doc_opt
+        .zip(top_doc_opt)
+        .is_some_and(|(td, topd)| !cache.same_origin_domain(scope, global, td, topd));
     let empty = TargetGeom {
         active: true,
         rx,
@@ -1054,7 +1068,7 @@ pub(crate) fn evaluate_iframe_chain_projection(
         };
         // Clip against this iframe's own viewport `(0, 0, iw, ih)`, expanding by
         // `scrollMargin` while still within the target's same-origin-domain chain.
-        let (iw, ih) = iframe_viewport_wh(scope, global, cur_doc, cur_el);
+        let (iw, ih) = cache.iframe_viewport_wh_cached(scope, global, cur_doc, cur_el);
         let (vp_x0, vp_x1, vp_y0, vp_y1) = if sm_allowed
             && !root_ctx.scroll_margin.is_empty()
             && root_ctx.scroll_margin != "0px 0px 0px 0px"
@@ -1085,37 +1099,30 @@ pub(crate) fn evaluate_iframe_chain_projection(
             return empty;
         }
 
-        let (fx, fy, fw, fh) = untransformed_frame_vp_box(scope, global, frame_el);
-        let (cb_l, cb_t, tf_str, to_str, frame_cp) =
-            call_global(scope, global, "getComputedStyle", &[frame_el.into()])
-                .and_then(as_obj)
-                .map(|cs| {
-                    let bl = cs_px(scope, cs, "borderLeftWidth") + cs_px(scope, cs, "paddingLeft");
-                    let bt = cs_px(scope, cs, "borderTopWidth") + cs_px(scope, cs, "paddingTop");
-                    let tf = cs_str(scope, cs, "transform");
-                    let torig = cs_str(scope, cs, "transformOrigin");
-                    let cp = elem_clip_path_bbox_from_cs(scope, cs, fx, fy, fw, fh);
-                    (bl, bt, tf, torig, cp)
-                })
-                .unwrap_or((0.0, 0.0, String::new(), String::new(), None));
+        let (fx, fy, fw, fh) = cache.frame_vp_box(scope, global, frame_el);
+        let fcs = cache.frame_cs_cached(scope, global, frame_el, (fx, fy, fw, fh));
 
-        let local_in_frame = (rect.0 + cb_l, rect.1 + cb_t, rect.2 + cb_l, rect.3 + cb_t);
-        if let Some(m) = parse_computed_transform_mat4(&tf_str) {
+        let local_in_frame = (
+            rect.0 + fcs.cb_l,
+            rect.1 + fcs.cb_t,
+            rect.2 + fcs.cb_l,
+            rect.3 + fcs.cb_t,
+        );
+        if let Some(m) = fcs.mat4 {
             any_transformed = true;
-            let origin = parse_transform_origin_xy(&to_str, fw, fh);
-            let Some(proj) = project_rect_mat4(local_in_frame, origin, (fx, fy), &m) else {
+            let Some(proj) = project_rect_mat4(local_in_frame, fcs.origin, (fx, fy), &m) else {
                 return empty;
             };
             rect = proj;
         } else {
-            let dx = fx + cb_l;
-            let dy = fy + cb_t;
+            let dx = fx + fcs.cb_l;
+            let dy = fy + fcs.cb_t;
             total_dx += dx;
             total_dy += dy;
             rect = (rect.0 + dx, rect.1 + dy, rect.2 + dx, rect.3 + dy);
         }
 
-        if let Some((px0, py0, px1, py1)) = frame_cp {
+        if let Some((px0, py0, px1, py1)) = fcs.clip_path {
             rect = (
                 rect.0.max(px0),
                 rect.1.max(py0),
@@ -1136,11 +1143,7 @@ pub(crate) fn evaluate_iframe_chain_projection(
         let Some(parent_doc) = doc_of_node(scope, frame_el) else {
             break;
         };
-        if sm_allowed
-            && !super::intersection_root::is_same_origin_domain(
-                scope, global, target_doc, parent_doc,
-            )
-        {
+        if sm_allowed && !cache.same_origin_domain(scope, global, target_doc, parent_doc) {
             sm_allowed = false;
         }
         cur_doc = parent_doc;

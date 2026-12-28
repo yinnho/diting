@@ -78,7 +78,7 @@ fn dtl_el_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
 const PRIV_DTL_ALLOC_FN: &[u8] = b"diting#g:dtlAllocFn";
 
 #[inline]
-fn dtl_resolve<'s>(
+pub(super) fn dtl_resolve<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<(ArenaHandle, Local<'s, v8::Object>)> {
@@ -100,7 +100,7 @@ fn dtl_resolve<'s>(
     Some((h, el))
 }
 
-fn with_dtl<R>(
+pub(super) fn with_dtl<R>(
     scope: &v8::PinScope<'_, '_>,
     h: ArenaHandle,
     f: impl FnOnce(&DomTokenListState) -> R,
@@ -111,7 +111,10 @@ fn with_dtl<R>(
 }
 
 #[inline]
-fn dtl_elem_nid(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Option<i32> {
+pub(super) fn dtl_elem_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<i32> {
     crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
         .map(|(n, _)| n)
         .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
@@ -209,7 +212,7 @@ fn dtl_read_raw_attr(
     with_dtl_raw_attr(scope, el, attr, str::to_owned)
 }
 
-fn dtl_read_tokens(
+pub(super) fn dtl_read_tokens(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
     attr: &str,
@@ -332,7 +335,7 @@ fn dtl_write_str(
     }
 }
 
-fn dtl_write_tokens(
+pub(super) fn dtl_write_tokens(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
     attr: &str,
@@ -525,7 +528,7 @@ pub(crate) fn make_class_list_native<'s>(
     Some(inst)
 }
 
-fn validate_token(scope: &mut v8::PinScope<'_, '_>, tok: &str) -> bool {
+pub(super) fn validate_token(scope: &mut v8::PinScope<'_, '_>, tok: &str) -> bool {
     if tok.is_empty() {
         throw_dom_exception(
             scope,
@@ -1038,8 +1041,12 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
     define_method_on(scope, proto, "item", cb_dtl_item, 1, None);
     define_method_on(scope, proto, "contains", cb_dtl_contains, 1, None);
-    define_method_on(scope, proto, "add", cb_dtl_add, 0, None);
-    define_method_on(scope, proto, "remove", cb_dtl_remove, 0, None);
+    super::domcore_elem_fast_api::install_dtl_fast_add_remove(
+        scope,
+        proto,
+        cb_dtl_add,
+        cb_dtl_remove,
+    );
     define_method_on(scope, proto, "toggle", cb_dtl_toggle, 1, None);
     define_method_on(scope, proto, "replace", cb_dtl_replace, 2, None);
     define_method_on(scope, proto, "supports", cb_dtl_supports, 1, None);

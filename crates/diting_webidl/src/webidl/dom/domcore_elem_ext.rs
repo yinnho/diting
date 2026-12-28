@@ -88,9 +88,165 @@ pub(crate) fn record_file_chooser_if_intercepted(
     true
 }
 
+/// Pure-Rust check of form-control disabled state and `<input type="file">`
+/// directly in `DomTree` via `IsolateFastPtrs`, avoiding JS `_isFormControlDisabled`,
+/// `tagName`, and `getAttribute("type")` calls on every `el.click()`.
+/// Returns `Some((is_disabled, is_file_input))` for native DOM elements.
+pub(crate) fn click_dom_preflight_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+) -> Option<(bool, bool)> {
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let id = diting_dom::NodeId::new(nid as u32);
+        let node = rv.get(id)?;
+        let diting_dom::NodeData::Element { name, attrs, .. } = &node.data else {
+            return Some((false, false));
+        };
+        let loc = name.local.as_str();
+        let is_ctrl = loc.eq_ignore_ascii_case("input")
+            || loc.eq_ignore_ascii_case("button")
+            || loc.eq_ignore_ascii_case("select")
+            || loc.eq_ignore_ascii_case("textarea");
+        if !is_ctrl {
+            return Some((false, false));
+        }
+        let has_disabled = attrs
+            .iter()
+            .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "disabled");
+        if has_disabled {
+            return Some((true, false));
+        }
+        // Check ancestor `<fieldset disabled>` excluding its first `<legend>` child.
+        let mut child_id = id;
+        let mut cur = node.parent;
+        let mut depth = 0usize;
+        while let Some(pid) = cur {
+            depth += 1;
+            if depth > 256 {
+                break;
+            }
+            let Some(pnode) = rv.get(pid) else {
+                break;
+            };
+            if let diting_dom::NodeData::Element {
+                name: pname,
+                attrs: pattrs,
+                ..
+            } = &pnode.data
+                && pname.local.as_str().eq_ignore_ascii_case("fieldset")
+                && pattrs
+                    .iter()
+                    .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "disabled")
+            {
+                // Find first direct element child with localName == "legend".
+                let mut first_legend = None;
+                let mut fc = pnode.first_child;
+                while let Some(cid) = fc {
+                    if let Some(cn) = rv.get(cid) {
+                        if let diting_dom::NodeData::Element { name: cname, .. } = &cn.data
+                            && cname.local.as_str().eq_ignore_ascii_case("legend")
+                        {
+                            first_legend = Some(cid);
+                            break;
+                        }
+                        fc = cn.next_sibling;
+                    } else {
+                        break;
+                    }
+                }
+                if first_legend != Some(child_id) {
+                    return Some((true, false));
+                }
+            }
+            child_id = pid;
+            cur = pnode.parent;
+        }
+        let is_file = loc.eq_ignore_ascii_case("input")
+            && attrs.iter().any(|a| {
+                a.name.ns.is_empty()
+                    && a.name.local.as_str() == "type"
+                    && a.value.eq_ignore_ascii_case("file")
+            });
+        Some((false, is_file))
+    })
+    .flatten()
+}
+
+fn handle_file_input_click(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) -> bool {
+    if record_file_chooser_if_intercepted(scope, global, this) {
+        return true;
+    }
+    let fc_gen = prop_obj(scope, global, "__ditingFileChooser")
+        .and_then(|o| get_prop(scope, o, "gen"))
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .map(|n| n + 1.0)
+        .unwrap_or(1.0);
+    let now = prop_obj(scope, global, "Date")
+        .and_then(|d| call_method(scope, d, "now", &[]))
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let rec = v8::Object::new(scope);
+    set_prop(scope, rec, "el", this.into());
+    set_num(scope, rec, "at", now);
+    set_num(scope, rec, "gen", fc_gen);
+    set_prop(scope, global, "__ditingFileChooser", rec.into());
+    false
+}
+
+fn dispatch_el_click_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) {
+    let ev_opt = super::uievent_api::create_click_mouse_event_direct(scope, global).or_else(|| {
+        let me_ctor = prop_fn(scope, global, "MouseEvent")?;
+        let init = v8::Object::new(scope);
+        let tr: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+        let bk = crate::webidl::core::v8_util::istr(scope, b"bubbles");
+        let ck = crate::webidl::core::v8_util::istr(scope, b"cancelable");
+        let _ = init.set(scope, bk.into(), tr);
+        let _ = init.set(scope, ck.into(), tr);
+        let ct = crate::webidl::core::v8_util::istr(scope, b"click");
+        let ev = me_ctor.new_instance(scope, &[ct.into(), init.into()])?;
+        let fk = crate::webidl::core::v8_util::istr(scope, b"diting:from_el_click");
+        let pk = v8::Private::for_api(scope, Some(fk));
+        let _ = ev.set_private(scope, pk, tr);
+        Some(ev)
+    });
+    if let Some(ev) = ev_opt {
+        let _ = crate::native::event_target::dispatch_maybe_direct(scope, global, this, ev);
+    }
+}
+
 webidl_cb!(fn cb_el_click(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
+    // Fast-path for packed native DOM elements: pure-Rust disabled/file check +
+    // Hidden-Class-preserving `IsolateFastPtrs::in_click_nids` RAII guard.
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+        && nid >= 0
+        && let Some((is_disabled, is_file)) = click_dom_preflight_fast(scope, nid)
+    {
+        if is_disabled {
+            return;
+        }
+        if is_file && handle_file_input_click(scope, global, this) {
+            return;
+        }
+        let Some(_click_guard) = crate::dom_wrapper::try_push_in_click(scope, nid) else {
+            return;
+        };
+        dispatch_el_click_event(scope, global, this);
+        return;
+    }
+    // Slow fallback for non-packed / proxy / custom objects.
     if call_global(scope, global, "_isFormControlDisabled", &[this.into()])
         .is_some_and(|v| v.boolean_value(scope))
     {
@@ -105,25 +261,8 @@ webidl_cb!(fn cb_el_click(scope, args) {
             .filter(|v| v.boolean_value(scope))
             .and_then(|v| v.to_string(scope))
             .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("file"));
-        if is_file {
-            if record_file_chooser_if_intercepted(scope, global, this) {
-                return;
-            }
-            let fc_gen = prop_obj(scope, global, "__ditingFileChooser")
-                .and_then(|o| get_prop(scope, o, "gen"))
-                .and_then(|v| v.number_value(scope))
-                .filter(|n| !n.is_nan())
-                .map(|n| n + 1.0)
-                .unwrap_or(1.0);
-            let now = prop_obj(scope, global, "Date")
-                .and_then(|d| call_method(scope, d, "now", &[]))
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let rec = v8::Object::new(scope);
-            set_prop(scope, rec, "el", this.into());
-            set_num(scope, rec, "at", now);
-            set_num(scope, rec, "gen", fc_gen);
-            set_prop(scope, global, "__ditingFileChooser", rec.into());
+        if is_file && handle_file_input_click(scope, global, this) {
+            return;
         }
     }
     if prop_bool(scope, this, "_ditingInClick") {
@@ -133,24 +272,7 @@ webidl_cb!(fn cb_el_click(scope, args) {
     def_own_hidden(scope, this, "_ditingInClick", bt.into());
     {
         v8::tc_scope!(let tc, scope);
-        if let Some(me_ctor) = prop_fn(tc, global, "MouseEvent") {
-            let init = v8::Object::new(tc);
-            set_bool(tc, init, "bubbles", true);
-            set_bool(tc, init, "cancelable", true);
-            let ct = v8_str(tc, "click");
-            if let Some(ev) = me_ctor.new_instance(tc, &[ct.into(), init.into()]) {
-                let fk = v8::String::new_from_one_byte(
-                    tc,
-                    b"diting:from_el_click",
-                    v8::NewStringType::Internalized,
-                )
-                .unwrap();
-                let pk = v8::Private::for_api(tc, Some(fk));
-                let tr = v8::Boolean::new(tc, true);
-                let _ = ev.set_private(tc, pk, tr.into());
-                let _ = call_method(tc, this, "dispatchEvent", &[ev.into()]);
-            }
-        }
+        dispatch_el_click_event(tc, global, this);
         set_bool(tc, this, "_ditingInClick", false);
         if tc.has_caught() {
             tc.rethrow();
@@ -158,61 +280,263 @@ webidl_cb!(fn cb_el_click(scope, args) {
     }
 });
 
+struct FocusPreflight {
+    connected: bool,
+    disabled: bool,
+    has_shadow_root: bool,
+    is_label: bool,
+    focusable: bool,
+    needs_ce_check: bool,
+    is_text_entry: bool,
+}
+
+fn focus_dom_preflight_fast(scope: &mut v8::PinScope<'_, '_>, nid: i32) -> Option<FocusPreflight> {
+    let mut pf = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let connected = h.is_connected(nid);
+        let has_any_sr = h.0.has_shadow_roots();
+        let rv = h.0.read_view();
+        let id = diting_dom::NodeId::new(nid as u32);
+        let node = rv.get(id)?;
+        let diting_dom::NodeData::Element { name, attrs, .. } = &node.data else {
+            return None;
+        };
+        let loc = name.local.as_str();
+        let has_attr = |k: &str| {
+            attrs
+                .iter()
+                .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == k)
+        };
+        let get_attr = |k: &str| -> Option<&str> {
+            attrs
+                .iter()
+                .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == k)
+                .map(|a| a.value.as_str())
+        };
+        let has_disabled = has_attr("disabled");
+        let is_ctrl = loc.eq_ignore_ascii_case("input")
+            || loc.eq_ignore_ascii_case("button")
+            || loc.eq_ignore_ascii_case("select")
+            || loc.eq_ignore_ascii_case("textarea");
+        let mut disabled = has_disabled;
+        if !disabled && is_ctrl {
+            let mut child_id = id;
+            let mut cur = node.parent;
+            for _ in 0..256 {
+                let Some(pid) = cur else {
+                    break;
+                };
+                let Some(pnode) = rv.get(pid) else {
+                    break;
+                };
+                if let diting_dom::NodeData::Element {
+                    name: pname,
+                    attrs: pattrs,
+                    ..
+                } = &pnode.data
+                    && pname.local.as_str().eq_ignore_ascii_case("fieldset")
+                    && pattrs
+                        .iter()
+                        .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "disabled")
+                {
+                    let mut first_legend = None;
+                    let mut fc = pnode.first_child;
+                    while let Some(cid) = fc {
+                        let Some(cn) = rv.get(cid) else { break };
+                        if let diting_dom::NodeData::Element { name: cname, .. } = &cn.data
+                            && cname.local.as_str().eq_ignore_ascii_case("legend")
+                        {
+                            first_legend = Some(cid);
+                            break;
+                        }
+                        fc = cn.next_sibling;
+                    }
+                    if first_legend != Some(child_id) {
+                        disabled = true;
+                        break;
+                    }
+                }
+                child_id = pid;
+                cur = pnode.parent;
+            }
+        }
+        let has_shadow_root = has_any_sr && rv.shadow_root(id).is_some();
+        let is_label = loc == "label";
+        let (focusable, needs_ce_check) = if disabled
+            || (loc == "input"
+                && get_attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden")))
+        {
+            (false, false)
+        } else if get_attr("tabindex").is_some_and(|ti| {
+            ti.trim_matches(['\t', '\n', '\x0c', '\r', ' '])
+                .parse::<i32>()
+                .is_ok()
+        }) {
+            (true, false)
+        } else {
+            match loc {
+                "button" | "input" | "select" | "textarea" | "iframe" | "summary" | "embed"
+                | "object" => (true, false),
+                "a" | "area" => (has_attr("href"), !has_attr("href")),
+                "audio" | "video" => (has_attr("controls"), !has_attr("controls")),
+                _ => {
+                    if get_attr("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+                    {
+                        (true, false)
+                    } else {
+                        (false, true)
+                    }
+                }
+            }
+        };
+        let is_text_entry = if loc.eq_ignore_ascii_case("textarea") {
+            true
+        } else if loc.eq_ignore_ascii_case("input") {
+            let t = get_attr("type").unwrap_or("text");
+            !(t.eq_ignore_ascii_case("button")
+                || t.eq_ignore_ascii_case("submit")
+                || t.eq_ignore_ascii_case("reset")
+                || t.eq_ignore_ascii_case("image")
+                || t.eq_ignore_ascii_case("checkbox")
+                || t.eq_ignore_ascii_case("radio")
+                || t.eq_ignore_ascii_case("range")
+                || t.eq_ignore_ascii_case("color")
+                || t.eq_ignore_ascii_case("file")
+                || t.eq_ignore_ascii_case("hidden"))
+        } else {
+            get_attr("contenteditable").is_some_and(|v| {
+                let t = v.trim();
+                t.is_empty()
+                    || t.eq_ignore_ascii_case("true")
+                    || t.eq_ignore_ascii_case("plaintext-only")
+            })
+        };
+        Some(FocusPreflight {
+            connected,
+            disabled,
+            has_shadow_root,
+            is_label,
+            focusable,
+            needs_ce_check,
+            is_text_entry,
+        })
+    })
+    .flatten()?;
+    if !pf.connected {
+        pf.connected = crate::dom_wrapper::wrapper_is_in_live_iframe(scope, nid);
+    }
+    Some(pf)
+}
+
+fn dispatch_focus_family_direct<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'a, v8::Object>,
+    rel: Local<'a, v8::Value>,
+) {
+    for (ev_type, bubbles) in [(b"focus".as_slice(), false), (b"focusin".as_slice(), true)] {
+        let ev_opt = super::uievent_api::create_focus_event_direct(
+            scope, global, ev_type, bubbles, true, rel,
+        )
+        .or_else(|| {
+            let fe_ctor = prop_fn(scope, global, "FocusEvent")?;
+            let init = v8::Object::new(scope);
+            set_bool(scope, init, "bubbles", bubbles);
+            set_bool(scope, init, "composed", true);
+            set_prop(scope, init, "relatedTarget", rel);
+            let ft = crate::webidl::core::v8_util::istr(scope, ev_type);
+            fe_ctor.new_instance(scope, &[ft.into(), init.into()])
+        });
+        if let Some(ev) = ev_opt {
+            let _ = crate::native::event_target::dispatch_maybe_direct(scope, global, this, ev);
+        }
+    }
+}
+
 webidl_cb!(fn cb_el_focus(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    if !prop_bool(scope, this, "isConnected") {
-        return;
-    }
-    if call_global(scope, global, "_isFormControlDisabled", &[this.into()])
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        return;
-    }
-    // HTML §6.6.3 / Shadow DOM `delegatesFocus`: focusing a shadow host with
-    // `delegatesFocus: true` delegates focus to the first focusable descendant
-    // in its shadow tree instead of focusing the host itself.
-    if let Some(sr) = crate::webidl::html::html_dialog::shadow_root_delegates(scope, this) {
-        if let Some(target) =
-            crate::webidl::html::html_dialog::resolve_focus_delegate(scope, global, sr, 0)
-        {
-            let _ = call_method(scope, target, "focus", &[args.get(0)]);
+    // fast-path: non-packed / proxy elements fall through to the JS fallback branch below.
+    let fast_nid = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        .filter(|&(nid, brand)| nid >= 0 && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0)
+        .map(|(nid, _)| nid);
+    let fast_pf = fast_nid.and_then(|nid| focus_dom_preflight_fast(scope, nid));
+    if let Some(ref pf) = fast_pf {
+        if !pf.connected || pf.disabled {
+            return;
         }
-        return;
-    }
-    // HTML §4.10.4: focusing a non-focusable <label> forwards focus to its labeled control.
-    if prop_str_lossy(scope, this, "localName").as_deref() == Some("label") {
-        let tk = v8_str(scope, "tabindex");
-        let has_valid_tabindex = call_method(scope, this, "getAttribute", &[tk.into()])
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .is_some_and(|s| {
-                let t = s.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
-                let rest = t
-                    .strip_prefix('-')
-                    .or_else(|| t.strip_prefix('+'))
-                    .unwrap_or(t);
-                rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-            });
-        let is_hidden = prop_obj(scope, this, "style")
-            .and_then(|st| get_prop(scope, st, "display"))
-            .map(|v| v.to_rust_string_lossy(scope))
-            .is_some_and(|d| d.eq_ignore_ascii_case("none"));
-        if !has_valid_tabindex || is_hidden {
-            if let Some(ctrl) = prop_obj(scope, this, "control") {
-                let _ = call_method(scope, ctrl, "focus", &[args.get(0)]);
+        if pf.has_shadow_root
+            && let Some(sr) = crate::webidl::html::html_dialog::shadow_root_delegates(scope, this)
+        {
+            if let Some(target) =
+                crate::webidl::html::html_dialog::resolve_focus_delegate(scope, global, sr, 0)
+            {
+                let _ = call_method(scope, target, "focus", &[args.get(0)]);
             }
             return;
         }
-    }
-    // HTML §6.6.3: calling `.focus()` on a non-focusable element (e.g. `<body>`
-    // or a plain `<div>` without `tabindex` / `contenteditable`) is a no-op and
-    // must NOT blur the currently focused element.
-    if !crate::webidl::html::html_dialog::elem_focusability(scope, this).0 {
-        return;
+        if pf.is_label {
+            let is_hidden = prop_obj(scope, this, "style")
+                .and_then(|st| get_prop(scope, st, "display"))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .is_some_and(|d| d.eq_ignore_ascii_case("none"));
+            if !pf.focusable || is_hidden {
+                if let Some(ctrl) = prop_obj(scope, this, "control") {
+                    let _ = call_method(scope, ctrl, "focus", &[args.get(0)]);
+                }
+                return;
+            }
+        } else if !pf.focusable
+            && (!pf.needs_ce_check || !prop_bool(scope, this, "isContentEditable"))
+        {
+            return;
+        }
+    } else {
+        if !prop_bool(scope, this, "isConnected") {
+            return;
+        }
+        if call_global(scope, global, "_isFormControlDisabled", &[this.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            return;
+        }
+        if let Some(sr) = crate::webidl::html::html_dialog::shadow_root_delegates(scope, this) {
+            if let Some(target) =
+                crate::webidl::html::html_dialog::resolve_focus_delegate(scope, global, sr, 0)
+            {
+                let _ = call_method(scope, target, "focus", &[args.get(0)]);
+            }
+            return;
+        }
+        if prop_str_lossy(scope, this, "localName").as_deref() == Some("label") {
+            let tk = v8_str(scope, "tabindex");
+            let has_valid_tabindex = call_method(scope, this, "getAttribute", &[tk.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .is_some_and(|s| {
+                    let t = s.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+                    let rest = t
+                        .strip_prefix('-')
+                        .or_else(|| t.strip_prefix('+'))
+                        .unwrap_or(t);
+                    rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+                });
+            let is_hidden = prop_obj(scope, this, "style")
+                .and_then(|st| get_prop(scope, st, "display"))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .is_some_and(|d| d.eq_ignore_ascii_case("none"));
+            if !has_valid_tabindex || is_hidden {
+                if let Some(ctrl) = prop_obj(scope, this, "control") {
+                    let _ = call_method(scope, ctrl, "focus", &[args.get(0)]);
+                }
+                return;
+            }
+        }
+        if !crate::webidl::html::html_dialog::elem_focusability(scope, this).0 {
+            return;
+        }
     }
     let opt_arg = args.get(0);
-    let explicit_fv = if opt_arg.is_object() && !opt_arg.is_null() {
+    let explicit_fv = if args.length() > 0 && opt_arg.is_object() && !opt_arg.is_null() {
         as_obj(opt_arg)
             .and_then(|o| get_prop(scope, o, "focusVisible"))
             .filter(|v| !v.is_undefined())
@@ -220,12 +544,15 @@ webidl_cb!(fn cb_el_focus(scope, args) {
     } else {
         None
     };
-    let prev_state: (i32, bool, bool) =
-        crate::dom_direct::with_dom_tree_ref(scope, |d| d.focus_state()).unwrap_or((-1, false, true));
 
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:tiFocused", this.into());
-    if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused").is_some_and(|v| v.strict_equals(this.into())) {
-        if let (Some(fv), Some(nid)) = (explicit_fv, crate::dom_wrapper::dom_node_nid(scope, this)) {
+    let prev_focused_raw =
+        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused");
+    if prev_focused_raw.is_some_and(|v| v.strict_equals(this.into())) {
+        if let (Some(fv), Some(nid)) = (
+            explicit_fv,
+            fast_nid.or_else(|| crate::dom_wrapper::dom_node_nid(scope, this)),
+        ) {
             let wk = if !fv { -2 } else { -1 };
             crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
                 d.set_focus_visible(nid, true, fv, wk)
@@ -233,13 +560,20 @@ webidl_cb!(fn cb_el_focus(scope, args) {
         }
         return;
     }
-    let prev_focused =
-        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused").filter(|v| v.boolean_value(scope));
+    let prev_state: (i32, bool, bool) =
+        crate::dom_direct::with_dom_tree_ref(scope, |d| d.focus_state())
+            .unwrap_or((-1, false, true));
+    let prev_focused = prev_focused_raw.filter(|v| v.boolean_value(scope));
     if let Some(prev) = prev_focused {
         let _ = call_global(scope, global, "_fireBlurFamily", &[prev, this.into()]);
-        // HTML §6.6.3: if a `blur`/`focusout` handler moved focus elsewhere or
-        // disconnected `this`, abort committing focus to `this`.
-        if !prop_bool(scope, this, "isConnected")
+        let still_conn = fast_nid
+            .map(|nid| {
+                crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.is_connected(nid))
+                    .unwrap_or(false)
+                    || crate::dom_wrapper::wrapper_is_in_live_iframe(scope, nid)
+            })
+            .unwrap_or_else(|| prop_bool(scope, this, "isConnected"));
+        if !still_conn
             || crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
                 .is_some_and(|v| v.is_object() && !v.is_null())
         {
@@ -249,31 +583,30 @@ webidl_cb!(fn cb_el_focus(scope, args) {
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", this.into());
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
     crate::webidl::html::html_input_sanitize::record_focus_baseline(scope, this);
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
-        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_focused(nid, true));
-        // Set `:focus-visible` state BEFORE synchronously dispatching `focus` and
-        // `focusin` so event listeners reading `getComputedStyle(el)` or
-        // `el.matches(":focus-visible")` observe the updated state immediately.
+    let is_te = fast_pf
+        .as_ref()
+        .map(|pf| pf.is_text_entry)
+        .unwrap_or_else(|| crate::webidl::cssom::adopted_sheets::is_text_entry_element(scope, this));
+    if let Some(nid) = fast_nid.or_else(|| crate::dom_wrapper::dom_node_nid(scope, this)) {
+        // Atomically set focused_node + :focus-visible state BEFORE synchronously
+        // dispatching `focus` and `focusin` (single DomTree mutation + epoch bump!).
         let visible = match explicit_fv {
             Some(v) => v,
             None => {
                 if prev_state.0 == nid {
-                    prev_state.1 || crate::webidl::cssom::adopted_sheets::is_text_entry_element(scope, this)
+                    prev_state.1 || is_te
                 } else {
-                    crate::webidl::cssom::adopted_sheets::is_text_entry_element(scope, this) || prev_state.2
+                    is_te || prev_state.2
                 }
             }
         };
         let wk = if explicit_fv == Some(false) { -2 } else { -1 };
-        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
             d.set_focus_visible(nid, true, visible, wk)
         });
     }
 
-    if call_global(scope, global, "_ns_isTextEntry", &[this.into()])
-        .is_some_and(|v| v.boolean_value(scope))
-        && super::dom_wrap_sel::sel_start_get(scope, this).is_none()
-    {
+    if is_te && super::dom_wrap_sel::sel_start_get(scope, this).is_none() {
         let vlen = get_prop(scope, this, "value")
             .filter(|v| !v.is_null_or_undefined())
             .and_then(|v| v.to_string(scope))
@@ -283,28 +616,12 @@ webidl_cb!(fn cb_el_focus(scope, args) {
         super::dom_wrap_sel::sel_end_set(scope, this, vlen);
         let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
     }
-    if let Some(fe_ctor) = prop_fn(scope, global, "FocusEvent") {
-        let rel = prev_focused.unwrap_or_else(|| v8::null(scope).into());
-        let init1 = v8::Object::new(scope);
-        set_bool(scope, init1, "bubbles", false);
-        set_bool(scope, init1, "composed", true);
-        set_prop(scope, init1, "relatedTarget", rel);
-        let ft = v8_str(scope, "focus");
-        if let Some(ev1) = fe_ctor.new_instance(scope, &[ft.into(), init1.into()]) {
-            let _ = call_method(scope, this, "dispatchEvent", &[ev1.into()]);
-        }
-        let init = v8::Object::new(scope);
-        set_bool(scope, init, "bubbles", true);
-        set_bool(scope, init, "composed", true);
-        set_prop(scope, init, "relatedTarget", rel);
-        let fit = v8_str(scope, "focusin");
-        if let Some(ev2) = fe_ctor.new_instance(scope, &[fit.into(), init.into()]) {
-            let _ = call_method(scope, this, "dispatchEvent", &[ev2.into()]);
-        }
-    }
-    let prevent = as_obj(args.get(0))
-        .and_then(|o| get_prop(scope, o, "preventScroll"))
-        .is_some_and(|v| v.boolean_value(scope));
+    let rel = prev_focused.unwrap_or_else(|| v8::null(scope).into());
+    dispatch_focus_family_direct(scope, global, this, rel);
+    let prevent = args.length() > 0
+        && as_obj(opt_arg)
+            .and_then(|o| get_prop(scope, o, "preventScroll"))
+            .is_some_and(|v| v.boolean_value(scope));
     if !prevent {
         v8::tc_scope!(let tc, scope);
         let opts = v8::Object::new(tc);

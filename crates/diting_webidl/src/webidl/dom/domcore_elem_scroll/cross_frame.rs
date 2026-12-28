@@ -150,6 +150,112 @@ pub(super) fn propagate_scroll_into_view_to_parent<'s>(
         if !is_same_origin_with_parent_iframe(scope, global, iframe_el, cur_doc) {
             break;
         }
+        // Fast pure-Rust path for 1-level iframes connected to the main document:
+        // reuse `scroll_into_view_plan` for the enclosing `<iframe>` instead of
+        // walking JS `containing_block_step` and scanning `styleSheets`.
+        let main_plan_opt = super::super::domcore_node::nid_i32(scope, iframe_el)
+            .filter(|&fnid| {
+                crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(fnid)) == Some(true)
+            })
+            .and_then(|fnid| {
+                crate::layout_host::with_layout_host_ref(scope, |h| {
+                    h.scroll_into_view_plan(fnid, None)
+                })
+                .flatten()
+            });
+        if let Some(pplan) = main_plan_opt {
+            if !pplan.has_box {
+                break;
+            }
+            let [it, il, _, _] = pplan.target_rect;
+            let (ct_off, cl_off) = query_client_offset_geom(scope, global, iframe_el, false)
+                .map(|g| (g[0], g[1]))
+                .unwrap_or((0.0, 0.0));
+            target_rect = (
+                it + ct_off + target_rect.0,
+                il + cl_off + target_rect.1,
+                target_rect.2,
+                target_rect.3,
+            );
+            let Some(parent_doc) = get_prop(scope, iframe_el, "ownerDocument")
+                .filter(|v| v.is_object() && !v.is_null())
+                .or_else(|| get_prop(scope, global, "document"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                break;
+            };
+            let Some(root) = get_prop(scope, parent_doc, "scrollingElement")
+                .filter(|v| v.is_object() && !v.is_null())
+                .or_else(|| get_prop(scope, parent_doc, "documentElement"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                break;
+            };
+            let skip_sp = !pplan.has_scroll_snap_box_css;
+            for anc in &pplan.scroll_ancestors {
+                let Some(node) =
+                    super::super::dom_wrap_sel::wrap_el_nid_fast(scope, global, anc.nid)
+                else {
+                    continue;
+                };
+                if node.strict_equals(root.into()) || is_viewport_root(scope, node) {
+                    continue;
+                }
+                let [ct, cl, cw, ch] = anc.scrollport;
+                if cw > 0.0 || ch > 0.0 {
+                    let cfg = ScrollAlignCfg {
+                        is_root: false,
+                        scrollport: (ct, cl, cw, ch),
+                        sm: (0.0, 0.0, 0.0, 0.0),
+                        pending_shift,
+                        block,
+                        inline,
+                        behavior,
+                    };
+                    let (delta, started) = super::fast_walk::scroll_container_to_rect_opts(
+                        scope,
+                        global,
+                        node,
+                        target_rect,
+                        &cfg,
+                        Some(grp_pair),
+                        skip_sp,
+                        false,
+                    );
+                    if started {
+                        *smooth_count += 1;
+                        pending_shift.0 += delta.0;
+                        pending_shift.1 += delta.1;
+                    } else {
+                        target_rect.0 -= delta.1;
+                        target_rect.1 -= delta.0;
+                    }
+                }
+            }
+            if !pplan.hit_fixed {
+                let (pvw, pvh) = pplan.viewport;
+                let root_cfg = ScrollAlignCfg {
+                    is_root: true,
+                    scrollport: (0.0, 0.0, pvw, pvh),
+                    sm: (0.0, 0.0, 0.0, 0.0),
+                    pending_shift,
+                    block,
+                    inline,
+                    behavior,
+                };
+                let _ = super::fast_walk::scroll_container_to_rect_opts(
+                    scope,
+                    global,
+                    root,
+                    target_rect,
+                    &root_cfg,
+                    Some(grp_pair),
+                    skip_sp,
+                    !pplan.root_non_default_scroll,
+                );
+            }
+            break;
+        }
         let Some((it, il, _iw, _ih)) = rect_quad(scope, iframe_el) else {
             break;
         };
@@ -482,6 +588,7 @@ pub(super) fn clamp_neg_scroll_on_read<'s>(
     let clamped = neg_v.max(-mx).min(0.0);
     if (clamped - neg_v).abs() > 1e-9 {
         let _ = t.set_private(scope, pk, v8::Number::new(scope, clamped).into());
+        crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
         return clamped;
     }
     neg_v

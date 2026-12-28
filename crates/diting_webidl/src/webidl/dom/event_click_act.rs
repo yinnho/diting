@@ -5,6 +5,7 @@
 //! modular and under the god-file cap.
 
 use crate::webidl::core::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, webidl_cb};
+use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use v8::{Local, PropertyAttribute};
 
@@ -199,10 +200,127 @@ fn is_html_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bo
         .is_none_or(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml")
 }
 
+/// Pure-Rust activation classification on a `DomTree` node inside a single `DomReadView`.
+fn classify_dom_node(
+    rv: &diting_dom::DomReadView<'_>,
+    id: diting_dom::NodeId,
+    is_target: bool,
+) -> Option<ActKind> {
+    let node = rv.get(id)?;
+    let diting_dom::NodeData::Element { name, attrs, .. } = &node.data else {
+        return None;
+    };
+    let is_html = name.ns == diting_dom::diting_html5ever::ns!(html);
+    let loc = name.local.as_str();
+    let has_attr = |k: &str| {
+        attrs
+            .iter()
+            .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == k)
+    };
+    let get_attr = |k: &str| -> Option<&str> {
+        attrs
+            .iter()
+            .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == k)
+            .map(|a| a.value.as_str())
+    };
+    if !is_html {
+        if loc.eq_ignore_ascii_case("a") && has_attr("href") {
+            return Some(ActKind::Link);
+        }
+        return None;
+    }
+    match loc {
+        "input" => match get_attr("type") {
+            Some(t) if t.eq_ignore_ascii_case("checkbox") => Some(ActKind::Checkbox),
+            Some(t) if t.eq_ignore_ascii_case("radio") => Some(ActKind::Radio),
+            Some(t) if t.eq_ignore_ascii_case("submit") || t.eq_ignore_ascii_case("image") => {
+                Some(ActKind::Submit)
+            }
+            Some(t) if t.eq_ignore_ascii_case("reset") => Some(ActKind::Reset),
+            Some(t) if t.eq_ignore_ascii_case("file") => Some(ActKind::File),
+            _ => None,
+        },
+        "button" => match get_attr("type") {
+            Some(t) if t.eq_ignore_ascii_case("reset") => Some(ActKind::Reset),
+            Some(t) if t.eq_ignore_ascii_case("submit") => Some(ActKind::Submit),
+            Some(t) if t.eq_ignore_ascii_case("button") => {
+                if has_attr("commandfor") || has_attr("command") {
+                    Some(ActKind::Command)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                if has_attr("commandfor") || has_attr("command") {
+                    Some(ActKind::Command)
+                } else {
+                    Some(ActKind::Submit)
+                }
+            }
+        },
+        "a" | "area" if has_attr("href") => Some(ActKind::Link),
+        "summary" => {
+            let pid = node.parent?;
+            let pnode = rv.get(pid)?;
+            if let diting_dom::NodeData::Element { name: pn, .. } = &pnode.data
+                && pn.ns == diting_dom::diting_html5ever::ns!(html)
+                && pn.local.as_str() == "details"
+            {
+                let mut c = pnode.first_child;
+                while let Some(cid) = c {
+                    if let Some(cn) = rv.get(cid) {
+                        if let diting_dom::NodeData::Element { name: cn_name, .. } = &cn.data
+                            && cn_name.local.as_str() == "summary"
+                        {
+                            return (cid == id).then_some(ActKind::Summary);
+                        }
+                        c = cn.next_sibling;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            None
+        }
+        "label" => Some(ActKind::Label),
+        "details" if is_target => {
+            let mut c = node.first_child;
+            while let Some(cid) = c {
+                if let Some(cn) = rv.get(cid) {
+                    if let diting_dom::NodeData::Element { name: cn_name, .. } = &cn.data
+                        && cn_name.local.as_str() == "summary"
+                    {
+                        return None;
+                    }
+                    c = cn.next_sibling;
+                } else {
+                    break;
+                }
+            }
+            Some(ActKind::Summary)
+        }
+        _ => None,
+    }
+}
+
 fn classify_activation_el(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> Option<ActKind> {
+    // Fast-path via DomTree for packed native elements (falls back below for proxies/non-packed).
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        && nid >= 0
+    {
+        if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+            return None;
+        }
+        if let Some(res) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            classify_dom_node(&rv, diting_dom::NodeId::new(nid as u32), false)
+        }) {
+            return res;
+        }
+    }
     if crate::webidl::fetch::blob_form::get_prop(scope, el, "nodeType")
         .and_then(|v| v.int32_value(scope))
         != Some(1)
@@ -262,10 +380,48 @@ fn classify_activation_el(
 
 fn find_single_activation_target<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
     target: Local<'s, v8::Object>,
     bubbles: bool,
     composed: bool,
 ) -> Option<(Local<'s, v8::Object>, ActKind)> {
+    // Pure-Rust DomTree ancestor walk fast-path (zero V8 property gets per ancestor).
+    if let Some((start_nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(target)
+        && start_nid >= 0
+        && let Some(found) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            let mut cur = Some(diting_dom::NodeId::new(start_nid as u32));
+            let max_steps = if bubbles { 256 } else { 1 };
+            for step in 0..max_steps {
+                let Some(id) = cur else {
+                    break;
+                };
+                if let Some(kind) = classify_dom_node(&rv, id, step == 0) {
+                    return Some((id.raw() as i32, kind));
+                }
+                if !bubbles {
+                    break;
+                }
+                let Some(node) = rv.get(id) else {
+                    break;
+                };
+                cur = node
+                    .parent
+                    .or_else(|| if composed { rv.shadow_host(id) } else { None });
+            }
+            None
+        })
+    {
+        return found.and_then(|(nid, kind)| {
+            if nid == start_nid {
+                Some((target, kind))
+            } else if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, nid) {
+                Some((hit, kind))
+            } else {
+                as_obj(super::dom_wrap_sel::wrap_nid_fast(scope, global, nid)).map(|o| (o, kind))
+            }
+        });
+    }
     let mut cur: Option<Local<v8::Object>> = Some(target);
     let max_steps = if bubbles { 256 } else { 1 };
     for step in 0..max_steps {
@@ -299,6 +455,127 @@ fn find_single_activation_target<'s>(
         cur = next.filter(|p| !p.strict_equals(n.into()));
     }
     None
+}
+
+/// Pure-Rust checkbox pre-click flip directly on `DomTree`, returning
+/// `(nid, old_checked, old_indeterminate)` with zero V8 Object allocation.
+fn checkbox_pre_click_native_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<(i32, bool, bool)> {
+    let nid = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)?;
+    if super::domcore_elem_ext::click_dom_preflight_fast(scope, nid)
+        .is_none_or(|(is_dis, _)| is_dis)
+    {
+        return None;
+    }
+    let clean_after_reset =
+        crate::webidl::html::html_input_sanitize::is_checked_clean_after_reset(scope, el);
+    let (old_checked, old_ind) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let checked = if !clean_after_reset {
+            let lc = h.get_live_checked(nid);
+            if lc >= 0 {
+                lc == 1
+            } else {
+                h.has_attribute_ns(nid, "", "checked")
+            }
+        } else {
+            h.has_attribute_ns(nid, "", "checked")
+        };
+        let ind = h.get_live_indeterminate(nid);
+        (checked, ind)
+    })?;
+    crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+    if clean_after_reset {
+        crate::webidl::html::html_input_sanitize::set_checked_clean_after_reset(scope, el, false);
+    }
+    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+        let r = d.set_live_checked(nid, !old_checked);
+        if old_ind {
+            d.set_live_indeterminate(nid, false);
+        }
+        r
+    });
+    Some((nid, old_checked, old_ind))
+}
+
+fn checkbox_cancel_native_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    nid: i32,
+    oc: bool,
+    oi: bool,
+) {
+    crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+    crate::webidl::html::html_input_sanitize::set_checked_clean_after_reset(scope, el, false);
+    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+        let r = d.set_live_checked(nid, oc);
+        d.set_live_indeterminate(nid, oi);
+        r
+    });
+}
+
+fn checkbox_commit_native_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    nid: i32,
+    old_checked: bool,
+) -> bool {
+    let clean_after_reset =
+        crate::webidl::html::html_input_sanitize::is_checked_clean_after_reset(scope, el);
+    let (cur_checked, connected) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let checked = if !clean_after_reset {
+            let lc = h.get_live_checked(nid);
+            if lc >= 0 {
+                lc == 1
+            } else {
+                h.has_attribute_ns(nid, "", "checked")
+            }
+        } else {
+            h.has_attribute_ns(nid, "", "checked")
+        };
+        (checked, h.is_connected(nid))
+    })
+    .unwrap_or((old_checked, false));
+    if cur_checked == old_checked {
+        return false;
+    }
+    let is_conn = connected || crate::dom_wrapper::wrapper_is_in_live_iframe(scope, nid);
+    if is_conn {
+        for (ename, composed) in [(b"input".as_slice(), true), (b"change".as_slice(), false)] {
+            v8::tc_scope!(let tc, scope);
+            let ek = istr(tc, ename);
+            let ev_opt = crate::native::event::create_native_event_direct(
+                tc, global, ek, true, false, composed, true,
+            )
+            .or_else(|| {
+                let ev_ctor = crate::webidl::core::v8_util::prop_fn(tc, global, "Event")?;
+                let init = v8::Object::new(tc);
+                let tr: Local<v8::Value> = v8::Boolean::new(tc, true).into();
+                let k_bub = istr(tc, b"bubbles");
+                let _ = init.set(tc, k_bub.into(), tr);
+                if composed {
+                    let k_comp = istr(tc, b"composed");
+                    let _ = init.set(tc, k_comp.into(), tr);
+                }
+                let ev = ev_ctor.new_instance(tc, &[ek.into(), init.into()])?;
+                if let Some(st) = crate::native::event::state_of(tc, ev) {
+                    st.set_index(tc, crate::native::event::S_TRUSTED, tr);
+                }
+                Some(ev)
+            });
+            if let Some(ev) = ev_opt {
+                let _ = crate::native::event_target::dispatch_maybe_direct(tc, global, el, ev);
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+    true
 }
 
 fn pre_click_flip_allowing_disabled<'s>(
@@ -342,25 +619,113 @@ fn pre_click_flip_allowing_disabled<'s>(
     Some(st.into())
 }
 
+enum ClickFlip<'s> {
+    NativeCheckbox {
+        nid: i32,
+        old_checked: bool,
+        old_ind: bool,
+    },
+    JsFlip(Local<'s, v8::Value>),
+}
+
+/// Stack-allocated click activation token passed directly from pre-dispatch to
+/// post-dispatch in Rust (zero V8 Object allocations for native clicks).
+pub(crate) struct ClickActToken<'s> {
+    act_el: Local<'s, v8::Object>,
+    kind: ActKind,
+    orig_target: Local<'s, v8::Object>,
+    flip: Option<ClickFlip<'s>>,
+}
+
+pub(crate) fn act_pre_click_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'s, v8::Object>,
+    ev: Local<'_, v8::Object>,
+    bubbles: bool,
+    composed: bool,
+) -> Option<ClickActToken<'s>> {
+    let from_el_click = {
+        let fk = istr(scope, b"diting:from_el_click");
+        let pk = v8::Private::for_api(scope, Some(fk));
+        ev.get_private(scope, pk)
+            .is_some_and(|v| v.boolean_value(scope))
+    };
+    if !from_el_click
+        && !super::uievent_api::is_mouse_event_fast(scope, ev)
+        && !crate::webidl::core::value_families::is_instance_of_global(
+            scope,
+            global,
+            ev.into(),
+            "MouseEvent",
+        )
+    {
+        return None;
+    }
+    let (act_el, kind) = find_single_activation_target(scope, global, target, bubbles, composed)?;
+    let flip = if kind == ActKind::Checkbox {
+        if let Some((nid, old_checked, old_ind)) =
+            checkbox_pre_click_native_direct(scope, global, act_el)
+        {
+            Some(ClickFlip::NativeCheckbox {
+                nid,
+                old_checked,
+                old_ind,
+            })
+        } else {
+            pre_click_flip_allowing_disabled(scope, global, act_el, kind).map(ClickFlip::JsFlip)
+        }
+    } else if kind == ActKind::Radio {
+        pre_click_flip_allowing_disabled(scope, global, act_el, kind).map(ClickFlip::JsFlip)
+    } else {
+        None
+    };
+    Some(ClickActToken {
+        act_el,
+        kind,
+        orig_target: target,
+        flip,
+    })
+}
+
 pub(crate) fn act_pre_click<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     target: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let ev = peek_active_dispatch_ev(scope, global)?;
-    if !crate::webidl::core::value_families::is_instance_of_global(
-        scope,
-        global,
-        ev.into(),
-        "MouseEvent",
-    ) {
+    let from_el_click = {
+        let fk = istr(scope, b"diting:from_el_click");
+        let pk = v8::Private::for_api(scope, Some(fk));
+        ev.get_private(scope, pk)
+            .is_some_and(|v| v.boolean_value(scope))
+    };
+    if !from_el_click
+        && !crate::webidl::core::value_families::is_instance_of_global(
+            scope,
+            global,
+            ev.into(),
+            "MouseEvent",
+        )
+    {
         return None;
     }
-    let bubbles = crate::webidl::fetch::blob_form::get_prop(scope, ev, "bubbles")
-        .is_some_and(|v| v.boolean_value(scope));
-    let composed = crate::webidl::fetch::blob_form::get_prop(scope, ev, "composed")
-        .is_some_and(|v| v.boolean_value(scope));
-    let (act_el, kind) = find_single_activation_target(scope, target, bubbles, composed)?;
+    let (bubbles, composed) = if let Some(st) = crate::native::event::state_of(scope, ev) {
+        let b = st
+            .get_index(scope, crate::native::event::S_BUBBLES)
+            .is_some_and(|v| v.boolean_value(scope));
+        let c = st
+            .get_index(scope, crate::native::event::S_COMPOSED)
+            .is_some_and(|v| v.boolean_value(scope));
+        (b, c)
+    } else {
+        let b = crate::webidl::fetch::blob_form::get_prop(scope, ev, "bubbles")
+            .is_some_and(|v| v.boolean_value(scope));
+        let c = crate::webidl::fetch::blob_form::get_prop(scope, ev, "composed")
+            .is_some_and(|v| v.boolean_value(scope));
+        (b, c)
+    };
+    let (act_el, kind) = find_single_activation_target(scope, global, target, bubbles, composed)?;
     let flip = if matches!(kind, ActKind::Checkbox | ActKind::Radio) {
         pre_click_flip_allowing_disabled(scope, global, act_el, kind)
     } else {
@@ -398,6 +763,60 @@ fn run_single_activation_behavior(
             }
         }
         ActKind::Submit => {
+            // fast-path: non-packed / proxy elements fall through to the JS fallback checks below.
+            if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(act_el)
+                && nid >= 0
+                && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+                && let Some(skip) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                    let rv = h.0.read_view();
+                    let id = diting_dom::NodeId::new(nid as u32);
+                    let Some(node) = rv.get(id) else {
+                        return true;
+                    };
+                    let diting_dom::NodeData::Element { attrs, .. } = &node.data else {
+                        return true;
+                    };
+                    if attrs
+                        .iter()
+                        .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "disabled")
+                    {
+                        return true;
+                    }
+                    if classify_dom_node(&rv, id, false) != Some(ActKind::Submit) {
+                        return true;
+                    }
+                    let has_form_attr = attrs
+                        .iter()
+                        .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "form");
+                    if !has_form_attr {
+                        let mut cur = node.parent;
+                        let mut found_form = false;
+                        for _ in 0..256 {
+                            let Some(pid) = cur else {
+                                break;
+                            };
+                            let Some(pn) = rv.get(pid) else {
+                                break;
+                            };
+                            if let diting_dom::NodeData::Element { name, .. } = &pn.data
+                                && name.ns == diting_dom::diting_html5ever::ns!(html)
+                                && name.local.as_str() == "form"
+                            {
+                                found_form = true;
+                                break;
+                            }
+                            cur = pn.parent;
+                        }
+                        if !found_form {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                && skip
+            {
+                return;
+            }
             if el_is_disabled(scope, act_el)
                 || !crate::webidl::fetch::blob_form::get_prop(scope, act_el, "isConnected")
                     .is_some_and(|v| v.boolean_value(scope))
@@ -434,32 +853,27 @@ fn run_single_activation_behavior(
                         "MouseEvent",
                     );
                     if is_mouse_ev && !from_el_click {
-                        let cx = crate::webidl::fetch::blob_form::get_prop(scope, ev, "clientX")
+                        let cx = get_prop(scope, ev, "clientX")
                             .and_then(|v| v.number_value(scope))
                             .filter(|n| n.is_finite())
                             .unwrap_or(0.0);
-                        let cy = crate::webidl::fetch::blob_form::get_prop(scope, ev, "clientY")
+                        let cy = get_prop(scope, ev, "clientY")
                             .and_then(|v| v.number_value(scope))
                             .filter(|n| n.is_finite())
                             .unwrap_or(0.0);
                         let (left, top) = {
                             v8::tc_scope!(let tc, scope);
-                            let rect = crate::webidl::fetch::blob_form::call_method(
-                                tc,
-                                act_el,
-                                "getBoundingClientRect",
-                                &[],
-                            )
-                            .and_then(as_obj);
+                            let rect = call_method(tc, act_el, "getBoundingClientRect", &[])
+                                .and_then(as_obj);
                             if tc.has_caught() {
                                 tc.reset();
                             }
                             rect.map(|r| {
-                                let l = crate::webidl::fetch::blob_form::get_prop(tc, r, "left")
+                                let l = get_prop(tc, r, "left")
                                     .and_then(|v| v.number_value(tc))
                                     .filter(|n| n.is_finite())
                                     .unwrap_or(0.0);
-                                let t = crate::webidl::fetch::blob_form::get_prop(tc, r, "top")
+                                let t = get_prop(tc, r, "top")
                                     .and_then(|v| v.number_value(tc))
                                     .filter(|n| n.is_finite())
                                     .unwrap_or(0.0);
@@ -468,10 +882,10 @@ fn run_single_activation_behavior(
                             .unwrap_or((0.0, 0.0))
                         };
                         let (ox_f, oy_f) = match (
-                            crate::webidl::fetch::blob_form::get_prop(scope, ev, "offsetX")
+                            get_prop(scope, ev, "offsetX")
                                 .and_then(|v| v.number_value(scope))
                                 .filter(|n| n.is_finite()),
-                            crate::webidl::fetch::blob_form::get_prop(scope, ev, "offsetY")
+                            get_prop(scope, ev, "offsetY")
                                 .and_then(|v| v.number_value(scope))
                                 .filter(|n| n.is_finite()),
                         ) {
@@ -479,51 +893,23 @@ fn run_single_activation_behavior(
                             _ => (cx - left, cy - top),
                         };
                         let xy_s = format!("{},{}", ox_f.floor() as i64, oy_f.floor() as i64);
-                        let xyv = crate::webidl::fetch::blob_form::v8_str(scope, &xy_s);
-                        crate::webidl::fetch::blob_form::set_prop(
-                            scope,
-                            act_el,
-                            "_ditingLastClickXY",
-                            xyv.into(),
-                        );
+                        let xyv = v8_str(scope, &xy_s);
+                        set_prop(scope, act_el, "_ditingLastClickXY", xyv.into());
                         let dx_s = crate::webidl::svg::svg_values::fmt_num(scope, ox_f);
                         let dy_s = crate::webidl::svg::svg_values::fmt_num(scope, oy_f);
-                        let dxy_v = crate::webidl::fetch::blob_form::v8_str(
-                            scope,
-                            &format!("{dx_s},{dy_s}"),
-                        );
-                        crate::webidl::fetch::blob_form::set_prop(
-                            scope,
-                            act_el,
-                            "_ditingLastDialogClickXY",
-                            dxy_v.into(),
-                        );
+                        let dxy_v = v8_str(scope, &format!("{dx_s},{dy_s}"));
+                        set_prop(scope, act_el, "_ditingLastDialogClickXY", dxy_v.into());
                     }
                 }
                 v8::tc_scope!(let tc, scope);
-                let _ = crate::webidl::fetch::blob_form::call_method(
-                    tc,
-                    form,
-                    "requestSubmit",
-                    &[act_el.into()],
-                );
+                let _ = call_method(tc, form, "requestSubmit", &[act_el.into()]);
                 if tc.has_caught() {
                     tc.reset();
                 }
                 if is_img_input {
                     let undef = v8::undefined(tc);
-                    crate::webidl::fetch::blob_form::set_prop(
-                        tc,
-                        act_el,
-                        "_ditingLastClickXY",
-                        undef.into(),
-                    );
-                    crate::webidl::fetch::blob_form::set_prop(
-                        tc,
-                        act_el,
-                        "_ditingLastDialogClickXY",
-                        undef.into(),
-                    );
+                    set_prop(tc, act_el, "_ditingLastClickXY", undef.into());
+                    set_prop(tc, act_el, "_ditingLastDialogClickXY", undef.into());
                 }
             }
         }
@@ -531,52 +917,31 @@ fn run_single_activation_behavior(
             if el_is_disabled(scope, act_el) {
                 return;
             }
-            if let Some(form) =
-                crate::webidl::fetch::blob_form::get_prop(scope, act_el, "form").and_then(as_obj)
-            {
-                let _ = crate::webidl::fetch::blob_form::call_method(scope, form, "reset", &[]);
+            if let Some(form) = get_prop(scope, act_el, "form").and_then(as_obj) {
+                let _ = call_method(scope, form, "reset", &[]);
             }
         }
         ActKind::Command => {
             if el_is_disabled(scope, act_el) {
                 return;
             }
-            let target =
-                crate::webidl::fetch::blob_form::get_prop(scope, act_el, "commandForElement")
-                    .and_then(as_obj)
-                    .or_else(|| {
-                        let id = el_attr_str(scope, act_el, "commandfor")?;
-                        if id.is_empty() {
-                            return None;
-                        }
-                        let root = crate::webidl::fetch::blob_form::call_method(
-                            scope,
-                            act_el,
-                            "getRootNode",
-                            &[],
-                        )
+            let target = get_prop(scope, act_el, "commandForElement")
+                .and_then(as_obj)
+                .or_else(|| {
+                    let id = el_attr_str(scope, act_el, "commandfor")?;
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let root = call_method(scope, act_el, "getRootNode", &[])
                         .and_then(as_obj)
-                        .or_else(|| {
-                            crate::webidl::fetch::blob_form::get_prop(
-                                scope,
-                                act_el,
-                                "ownerDocument",
-                            )
-                            .and_then(as_obj)
-                        })?;
-                        let id_v = crate::webidl::fetch::blob_form::v8_str(scope, &id);
-                        crate::webidl::fetch::blob_form::call_method(
-                            scope,
-                            root,
-                            "getElementById",
-                            &[id_v.into()],
-                        )
-                        .and_then(as_obj)
-                    });
+                        .or_else(|| get_prop(scope, act_el, "ownerDocument").and_then(as_obj))?;
+                    let id_v = v8_str(scope, &id);
+                    call_method(scope, root, "getElementById", &[id_v.into()]).and_then(as_obj)
+                });
             let Some(target) = target else {
                 return;
             };
-            let cmd = crate::webidl::fetch::blob_form::get_prop(scope, act_el, "command")
+            let cmd = get_prop(scope, act_el, "command")
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .filter(|s| !s.is_empty())
@@ -586,30 +951,24 @@ fn run_single_activation_behavior(
                 return;
             }
             let mut allow_default = true;
-            if let Some(ce_ctor) =
-                crate::webidl::fetch::blob_form::get_prop(scope, global, "CommandEvent")
-                    .or_else(|| crate::webidl::fetch::blob_form::get_prop(scope, global, "Event"))
-                    .and_then(as_fn)
+            if let Some(ce_ctor) = get_prop(scope, global, "CommandEvent")
+                .or_else(|| get_prop(scope, global, "Event"))
+                .and_then(as_fn)
             {
                 let init = v8::Object::new(scope);
                 let tr = v8::Boolean::new(scope, true);
-                let cv = crate::webidl::fetch::blob_form::v8_str(scope, &cmd);
-                crate::webidl::fetch::blob_form::set_prop(scope, init, "cancelable", tr.into());
-                crate::webidl::fetch::blob_form::set_prop(scope, init, "source", act_el.into());
-                crate::webidl::fetch::blob_form::set_prop(scope, init, "command", cv.into());
-                let ty = crate::webidl::fetch::blob_form::v8_str(scope, "command");
+                let cv = v8_str(scope, &cmd);
+                set_prop(scope, init, "cancelable", tr.into());
+                set_prop(scope, init, "source", act_el.into());
+                set_prop(scope, init, "command", cv.into());
+                let ty = v8_str(scope, "command");
                 v8::tc_scope!(let tc, scope);
                 if let Some(cev) = ce_ctor.new_instance(tc, &[ty.into(), init.into()]) {
                     if let Some(st) = crate::native::event::state_of(tc, cev) {
                         let t2 = v8::Boolean::new(tc, true);
                         st.set_index(tc, crate::native::event::S_TRUSTED, t2.into());
                     }
-                    if let Some(r) = crate::webidl::fetch::blob_form::call_method(
-                        tc,
-                        target,
-                        "dispatchEvent",
-                        &[cev.into()],
-                    ) {
+                    if let Some(r) = call_method(tc, target, "dispatchEvent", &[cev.into()]) {
                         allow_default = r.boolean_value(tc);
                     }
                 }
@@ -632,15 +991,14 @@ fn run_single_activation_behavior(
                 "toggle-popover" | "show-popover" | "hide-popover"
             ) {
                 let opts = v8::Object::new(scope);
-                crate::webidl::fetch::blob_form::set_prop(scope, opts, "source", act_el.into());
+                set_prop(scope, opts, "source", act_el.into());
                 let mth = match cmd.as_str() {
                     "toggle-popover" => "togglePopover",
                     "show-popover" => "showPopover",
                     _ => "hidePopover",
                 };
                 v8::tc_scope!(let tc, scope);
-                let _ =
-                    crate::webidl::fetch::blob_form::call_method(tc, target, mth, &[opts.into()]);
+                let _ = call_method(tc, target, mth, &[opts.into()]);
                 if tc.has_caught() {
                     tc.reset();
                 }
@@ -650,13 +1008,9 @@ fn run_single_activation_behavior(
             let Some(href) = el_attr_str(scope, act_el, "href") else {
                 return;
             };
-            let trimmed = href.trim();
-            if trimmed.is_empty() {
+            if href.trim().is_empty() {
                 return;
             }
-            // Delegate `<a href>` and `<area href>` (including `javascript:` URLs)
-            // to the wrapped `_postClickActivation` so CSP `'unsafe-hashes'`,
-            // TrustedTypes, `target`, and `rel="opener"` semantics stay intact.
             let pk = orig_post_click_priv(scope);
             if let Some(orig_fn) = global.get_private(scope, pk).and_then(as_fn) {
                 let _ = orig_fn.call(scope, global.into(), &[act_el.into()]);
@@ -664,22 +1018,17 @@ fn run_single_activation_behavior(
         }
         ActKind::Summary => {
             if el_tag_upper(scope, act_el) == "DETAILS" {
-                let cur_open = crate::webidl::fetch::blob_form::get_prop(scope, act_el, "open")
-                    .is_some_and(|v| v.boolean_value(scope));
+                let cur_open =
+                    get_prop(scope, act_el, "open").is_some_and(|v| v.boolean_value(scope));
                 let next_open = v8::Boolean::new(scope, !cur_open);
-                crate::webidl::fetch::blob_form::set_prop(scope, act_el, "open", next_open.into());
+                set_prop(scope, act_el, "open", next_open.into());
             } else {
-                let _ = crate::webidl::fetch::blob_form::call_global(
-                    scope,
-                    global,
-                    "__summaryActivation",
-                    &[act_el.into()],
-                );
+                let _ = call_global(scope, global, "__summaryActivation", &[act_el.into()]);
             }
         }
         ActKind::Label => {
             const INTERACTIVE_SEL: &str = "a[href],area[href],audio[controls],button,details,embed,iframe,img[usemap],input:not([type=hidden]),label,select,textarea,video[controls]";
-            let sel_v = crate::webidl::fetch::blob_form::v8_str(scope, INTERACTIVE_SEL);
+            let sel_v = v8_str(scope, INTERACTIVE_SEL);
             let mut cur: Option<Local<v8::Object>> = Some(orig_target);
             let mut blocked = false;
             for _ in 0..256 {
@@ -689,35 +1038,24 @@ fn run_single_activation_behavior(
                 if n.strict_equals(act_el.into()) {
                     break;
                 }
-                if crate::webidl::fetch::blob_form::get_prop(scope, n, "nodeType")
-                    .and_then(|v| v.int32_value(scope))
-                    == Some(1)
+                if get_prop(scope, n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
                     && is_html_el(scope, n)
-                    && crate::webidl::fetch::blob_form::call_method(
-                        scope,
-                        n,
-                        "matches",
-                        &[sel_v.into()],
-                    )
-                    .is_some_and(|v| v.boolean_value(scope))
+                    && call_method(scope, n, "matches", &[sel_v.into()])
+                        .is_some_and(|v| v.boolean_value(scope))
                 {
                     blocked = true;
                     break;
                 }
-                cur = crate::webidl::fetch::blob_form::get_prop(scope, n, "parentNode")
-                    .and_then(as_obj);
+                cur = get_prop(scope, n, "parentNode").and_then(as_obj);
             }
             if !blocked
-                && let Some(ctrl) =
-                    crate::webidl::fetch::blob_form::get_prop(scope, act_el, "control")
-                        .and_then(as_obj)
+                && let Some(ctrl) = get_prop(scope, act_el, "control").and_then(as_obj)
                 && !ctrl.strict_equals(orig_target.into())
                 && !el_is_disabled(scope, ctrl)
             {
                 if let Some(orig_ev) = ev_opt {
-                    let is_trusted =
-                        crate::webidl::fetch::blob_form::get_prop(scope, orig_ev, "isTrusted")
-                            .is_some_and(|v| v.boolean_value(scope));
+                    let is_trusted = get_prop(scope, orig_ev, "isTrusted")
+                        .is_some_and(|v| v.boolean_value(scope));
                     let is_ptr = crate::webidl::core::value_families::is_instance_of_global(
                         scope,
                         global,
@@ -725,30 +1063,12 @@ fn run_single_activation_behavior(
                         "PointerEvent",
                     );
                     let ctor_name = if is_ptr { "PointerEvent" } else { "MouseEvent" };
-                    if let Some(ctor) =
-                        crate::webidl::fetch::blob_form::get_prop(scope, global, ctor_name)
-                            .and_then(as_fn)
-                    {
+                    if let Some(ctor) = get_prop(scope, global, ctor_name).and_then(as_fn) {
                         let init = v8::Object::new(scope);
                         let tr = v8::Boolean::new(scope, true);
-                        crate::webidl::fetch::blob_form::set_prop(
-                            scope,
-                            init,
-                            "bubbles",
-                            tr.into(),
-                        );
-                        crate::webidl::fetch::blob_form::set_prop(
-                            scope,
-                            init,
-                            "cancelable",
-                            tr.into(),
-                        );
-                        crate::webidl::fetch::blob_form::set_prop(
-                            scope,
-                            init,
-                            "composed",
-                            tr.into(),
-                        );
+                        set_prop(scope, init, "bubbles", tr.into());
+                        set_prop(scope, init, "cancelable", tr.into());
+                        set_prop(scope, init, "composed", tr.into());
                         for k in [
                             "view",
                             "detail",
@@ -769,31 +1089,25 @@ fn run_single_activation_behavior(
                             "height",
                             "pressure",
                         ] {
-                            if let Some(v) =
-                                crate::webidl::fetch::blob_form::get_prop(scope, orig_ev, k)
+                            if let Some(v) = get_prop(scope, orig_ev, k)
                                 && !v.is_undefined()
                             {
-                                crate::webidl::fetch::blob_form::set_prop(scope, init, k, v);
+                                set_prop(scope, init, k, v);
                             }
                         }
-                        let ck = crate::webidl::fetch::blob_form::v8_str(scope, "click");
+                        let ck = v8_str(scope, "click");
                         if let Some(fwd) = ctor.new_instance(scope, &[ck.into(), init.into()]) {
                             if is_trusted
                                 && let Some(st) = crate::native::event::state_of(scope, fwd)
                             {
                                 st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
                             }
-                            let _ = crate::webidl::fetch::blob_form::call_method(
-                                scope,
-                                ctrl,
-                                "dispatchEvent",
-                                &[fwd.into()],
-                            );
+                            let _ = call_method(scope, ctrl, "dispatchEvent", &[fwd.into()]);
                             return;
                         }
                     }
                 }
-                let _ = crate::webidl::fetch::blob_form::call_method(scope, ctrl, "click", &[]);
+                let _ = call_method(scope, ctrl, "click", &[]);
             }
         }
     }
@@ -842,6 +1156,210 @@ fn maybe_consume_picker_activation(
     }
 }
 
+fn post_click_no_token(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Object>,
+    dp: bool,
+) {
+    if dp {
+        return;
+    }
+    let ev_l = Local::new(scope, ev);
+    let Some(ev_target) = crate::native::event::state_of(scope, ev_l)
+        .and_then(|st| st.get_index(scope, crate::native::event::S_TARGET))
+        .and_then(as_obj)
+        .or_else(|| {
+            crate::webidl::fetch::blob_form::get_prop(scope, ev, "target").and_then(as_obj)
+        })
+    else {
+        return;
+    };
+    // fast-path: non-packed / proxy targets fall back to `el_tag_upper` in the `else` arm.
+    let is_input_or_btn = if let Some((nid, brand)) =
+        crate::dom_wrapper::dom_node_nid_and_brand_fast(ev_target)
+        && nid >= 0
+    {
+        if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+            false
+        } else {
+            crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                let rv = h.0.read_view();
+                matches!(
+                    rv.get(diting_dom::NodeId::new(nid as u32)).map(|n| &n.data),
+                    Some(diting_dom::NodeData::Element { name, .. })
+                        if name.local.as_str().eq_ignore_ascii_case("input")
+                            || name.local.as_str().eq_ignore_ascii_case("button")
+                )
+            })
+            .unwrap_or(false)
+        }
+    } else {
+        matches!(el_tag_upper(scope, ev_target).as_str(), "INPUT" | "BUTTON")
+    };
+    if is_input_or_btn {
+        maybe_consume_picker_activation(scope, global, ev_target);
+        if let Some(new_kind @ (ActKind::Submit | ActKind::Reset | ActKind::File)) =
+            classify_activation_el(scope, ev_target)
+        {
+            run_single_activation_behavior(scope, global, ev_target, new_kind, ev_target, Some(ev));
+        }
+    }
+}
+
+fn finish_js_flip_post(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Object>,
+    act_el: Local<'_, v8::Object>,
+    orig_target: Local<'_, v8::Object>,
+    flip: Local<'_, v8::Value>,
+    dp: bool,
+) -> Option<bool> {
+    if dp {
+        if let Some(fo) = as_obj(flip)
+            && crate::webidl::fetch::blob_form::get_prop(scope, fo, "disabledPre")
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, act_el) {
+                let oc = crate::webidl::fetch::blob_form::get_prop(scope, fo, "oldChecked")
+                    .is_some_and(|v| v.boolean_value(scope));
+                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                    d.set_live_checked(nid, oc)
+                });
+            }
+            return None;
+        }
+        let _ = crate::webidl::fetch::blob_form::call_global(
+            scope,
+            global,
+            "_cancelPreClickFlip",
+            &[flip],
+        );
+        return None;
+    }
+    match classify_activation_el(scope, act_el) {
+        Some(ActKind::Checkbox | ActKind::Radio) => {
+            let _ = crate::webidl::fetch::blob_form::call_global(
+                scope,
+                global,
+                "_commitPreClickFlip",
+                &[flip],
+            );
+            if let Some(fo) = as_obj(flip) {
+                let el_checked =
+                    crate::webidl::fetch::blob_form::get_prop(scope, act_el, "checked")
+                        .is_some_and(|v| v.boolean_value(scope));
+                let old_checked =
+                    crate::webidl::fetch::blob_form::get_prop(scope, fo, "oldChecked")
+                        .is_some_and(|v| v.boolean_value(scope));
+                if el_checked != old_checked {
+                    let dp2 =
+                        crate::webidl::fetch::blob_form::get_prop(scope, ev, "defaultPrevented")
+                            .is_some_and(|v| v.boolean_value(scope));
+                    return Some(!dp2);
+                }
+            }
+        }
+        Some(new_kind @ (ActKind::Submit | ActKind::Reset | ActKind::File)) => {
+            run_single_activation_behavior(scope, global, act_el, new_kind, orig_target, Some(ev));
+        }
+        _ => {
+            maybe_consume_picker_activation(scope, global, act_el);
+        }
+    }
+    None
+}
+
+pub(crate) fn act_post_click_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Object>,
+    dp: bool,
+    tok_opt: Option<ClickActToken<'_>>,
+) -> Option<bool> {
+    let Some(tok) = tok_opt else {
+        post_click_no_token(scope, global, ev, dp);
+        return None;
+    };
+    let ClickActToken {
+        act_el,
+        kind,
+        orig_target,
+        flip,
+    } = tok;
+    if let Some(f) = flip {
+        match f {
+            ClickFlip::NativeCheckbox {
+                nid,
+                old_checked,
+                old_ind,
+            } => {
+                if dp {
+                    checkbox_cancel_native_direct(scope, global, act_el, nid, old_checked, old_ind);
+                    return None;
+                }
+                match classify_activation_el(scope, act_el) {
+                    Some(ActKind::Checkbox | ActKind::Radio) => {
+                        if checkbox_commit_native_direct(scope, global, act_el, nid, old_checked) {
+                            let ev_l = Local::new(scope, ev);
+                            let dp2 = crate::native::event::state_of(scope, ev_l)
+                                .and_then(|st| {
+                                    st.get_index(scope, crate::native::event::S_PREVENTED)
+                                })
+                                .is_some_and(|v| v.is_true());
+                            return Some(!dp2);
+                        }
+                    }
+                    Some(new_kind @ (ActKind::Submit | ActKind::Reset | ActKind::File)) => {
+                        run_single_activation_behavior(
+                            scope,
+                            global,
+                            act_el,
+                            new_kind,
+                            orig_target,
+                            Some(ev),
+                        );
+                    }
+                    _ => {
+                        maybe_consume_picker_activation(scope, global, act_el);
+                    }
+                }
+                return None;
+            }
+            ClickFlip::JsFlip(fv) => {
+                return finish_js_flip_post(scope, global, ev, act_el, orig_target, fv, dp);
+            }
+        }
+    }
+    if dp {
+        return None;
+    }
+    let is_input = if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(act_el)
+        && nid >= 0
+    {
+        crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            matches!(
+                rv.get(diting_dom::NodeId::new(nid as u32)).map(|n| &n.data),
+                Some(diting_dom::NodeData::Element { name, .. })
+                    if name.local.as_str().eq_ignore_ascii_case("input")
+            )
+        })
+        .unwrap_or(false)
+    } else {
+        el_tag_upper(scope, act_el) == "INPUT"
+    };
+    let eff_kind = if is_input {
+        maybe_consume_picker_activation(scope, global, act_el);
+        classify_activation_el(scope, act_el).unwrap_or(kind)
+    } else {
+        kind
+    };
+    run_single_activation_behavior(scope, global, act_el, eff_kind, orig_target, Some(ev));
+    None
+}
+
 pub(crate) fn act_post_click(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -851,27 +1369,7 @@ pub(crate) fn act_post_click(
     let dp = crate::webidl::fetch::blob_form::get_prop(scope, ev, "defaultPrevented")
         .is_some_and(|v| v.boolean_value(scope));
     let Some(tok) = as_obj(tok_v) else {
-        if !dp
-            && let Some(ev_target) =
-                crate::webidl::fetch::blob_form::get_prop(scope, ev, "target").and_then(as_obj)
-        {
-            let ev_tag = el_tag_upper(scope, ev_target);
-            if matches!(ev_tag.as_str(), "INPUT" | "BUTTON") {
-                maybe_consume_picker_activation(scope, global, ev_target);
-                if let Some(new_kind @ (ActKind::Submit | ActKind::Reset | ActKind::File)) =
-                    classify_activation_el(scope, ev_target)
-                {
-                    run_single_activation_behavior(
-                        scope,
-                        global,
-                        ev_target,
-                        new_kind,
-                        ev_target,
-                        Some(ev),
-                    );
-                }
-            }
-        }
+        post_click_no_token(scope, global, ev, dp);
         return None;
     };
     let act_el = crate::webidl::fetch::blob_form::get_prop(scope, tok, "actEl").and_then(as_obj)?;
@@ -885,72 +1383,7 @@ pub(crate) fn act_post_click(
     if let Some(flip) = crate::webidl::fetch::blob_form::get_prop(scope, tok, "flip")
         .filter(|v| v.boolean_value(scope))
     {
-        if dp {
-            if let Some(fo) = as_obj(flip)
-                && crate::webidl::fetch::blob_form::get_prop(scope, fo, "disabledPre")
-                    .is_some_and(|v| v.boolean_value(scope))
-            {
-                if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, act_el) {
-                    let oc = crate::webidl::fetch::blob_form::get_prop(scope, fo, "oldChecked")
-                        .is_some_and(|v| v.boolean_value(scope));
-                    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-                        d.set_live_checked(nid, oc)
-                    });
-                }
-                return None;
-            }
-            let _ = crate::webidl::fetch::blob_form::call_global(
-                scope,
-                global,
-                "_cancelPreClickFlip",
-                &[flip],
-            );
-            return None;
-        }
-        // Only commit checkbox/radio if element is still checkbox/radio; if an
-        // `<input>` morphed to `submit`/`reset` inside `onclick`, execute its
-        // new activation behavior per HTML §4.10.5.
-        match classify_activation_el(scope, act_el) {
-            Some(ActKind::Checkbox | ActKind::Radio) => {
-                let _ = crate::webidl::fetch::blob_form::call_global(
-                    scope,
-                    global,
-                    "_commitPreClickFlip",
-                    &[flip],
-                );
-                if let Some(fo) = as_obj(flip) {
-                    let el_checked =
-                        crate::webidl::fetch::blob_form::get_prop(scope, act_el, "checked")
-                            .is_some_and(|v| v.boolean_value(scope));
-                    let old_checked =
-                        crate::webidl::fetch::blob_form::get_prop(scope, fo, "oldChecked")
-                            .is_some_and(|v| v.boolean_value(scope));
-                    if el_checked != old_checked {
-                        let dp2 = crate::webidl::fetch::blob_form::get_prop(
-                            scope,
-                            ev,
-                            "defaultPrevented",
-                        )
-                        .is_some_and(|v| v.boolean_value(scope));
-                        return Some(!dp2);
-                    }
-                }
-            }
-            Some(new_kind @ (ActKind::Submit | ActKind::Reset | ActKind::File)) => {
-                run_single_activation_behavior(
-                    scope,
-                    global,
-                    act_el,
-                    new_kind,
-                    orig_target,
-                    Some(ev),
-                );
-            }
-            _ => {
-                maybe_consume_picker_activation(scope, global, act_el);
-            }
-        }
-        return None;
+        return finish_js_flip_post(scope, global, ev, act_el, orig_target, flip, dp);
     }
     if dp {
         return None;
@@ -968,7 +1401,7 @@ pub(crate) fn act_post_click(
 webidl_cb!(pub(crate) fn cb_post_click_activation_v2(scope, global, args) -> Option<()> {
     let target = as_obj(args.get(0))?;
     let ev_opt = as_obj(args.get(1));
-    if let Some((act_el, kind)) = find_single_activation_target(scope, target, true, true)
+    if let Some((act_el, kind)) = find_single_activation_target(scope, global, target, true, true)
         && !matches!(kind, ActKind::Checkbox | ActKind::Radio) {
             run_single_activation_behavior(scope, global, act_el, kind, target, ev_opt);
         }

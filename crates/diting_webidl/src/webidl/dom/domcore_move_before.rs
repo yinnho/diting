@@ -12,10 +12,7 @@ use super::domcore_node::{
     FOREIGN_DOC_NONE, foreign_doc_state, has_proto_fast, is_native_shadow_root, nid_val, wrap_node,
 };
 use super::domcore_node_tree::collect_array_like;
-use crate::dom_wrapper::{
-    DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT, dom_node_brand, dom_node_nid,
-    drain_pending_gc, wrapper_promote_nids,
-};
+use crate::dom_wrapper::{DOM_BRAND_ELEMENT, dom_node_brand, dom_node_nid};
 use crate::layout_host::DomScanPayload;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
@@ -1355,9 +1352,6 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
     }
 }
 
-/// Bulk-append all plain children of a native `DocumentFragment` (`cnid`) into
-/// a native `Element` or `DocumentFragment` (`pnid`) in one Rust pass,
-/// returning `true` when handled and `false` to fall back to the general loop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_append_fragment_bulk(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1369,54 +1363,9 @@ pub(crate) fn try_append_fragment_bulk(
     cnid: i32,
     cbrand: i32,
 ) -> bool {
-    if pnid < 0 || cnid < 0 {
-        return false;
-    }
-    if (pbrand & (DOM_BRAND_ELEMENT | DOM_BRAND_FRAGMENT)) == 0
-        || (cbrand & DOM_BRAND_FRAGMENT) == 0
-        || (cbrand & DOM_BRAND_SHADOW_ROOT) != 0
-    {
-        return false;
-    }
-    if foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
-        || super::selection_text::has_live_ranges(scope, global)
-    {
-        return false;
-    }
-    let Some(res) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-        c.append_fragment_bulk(dom, h, pnid, cnid)
-    })
-    .flatten() else {
-        return false;
-    };
-    if !res.moved_any {
-        return true;
-    }
-    if !res.promote_nids.is_empty() {
-        wrapper_promote_nids(scope, &res.promote_nids, None);
-    }
-    if !res.nd.is_empty() {
-        let arr = v8::Array::new(scope, res.nd.len() as i32);
-        for (i, name) in res.nd.iter().enumerate() {
-            let s = v8_str(scope, name);
-            arr.set_index(scope, i as u32, s.into());
-        }
-        let _ = call_global(scope, global, "_namedDelta", &[arr.into()]);
-    }
-    if res.conn {
-        let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
-        let this_is_elem = (pbrand & DOM_BRAND_ELEMENT) != 0;
-        crate::webidl::anim::anim_lifecycle::schedule_anim_insert_direct(
-            scope,
-            global,
-            anim_st,
-            this.into(),
-            this_is_elem,
-        );
-    }
-    crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, this.into());
-    drain_pending_gc(scope);
-    true
+    super::domcore_scan::try_append_fragment_bulk_impl(
+        scope, global, sr_arr, this, pnid, pbrand, cnid, cbrand,
+    )
 }
 
 /// Consume a pure-Rust [`DomScanPayload`] after `appendChild` / `insertBefore`
@@ -1434,7 +1383,9 @@ pub(crate) fn finish_single_insert_native(
 ) {
     let c_v: Local<v8::Value> = c.into();
     if !payload.has_post_reactions()
-        && (payload.conn || foreign_doc_state(scope, global) == Some(FOREIGN_DOC_NONE))
+        && (payload.conn
+            || foreign_doc_state(scope, global) == Some(FOREIGN_DOC_NONE)
+            || super::domcore_scan::iframe_plain_insert_fast_skip(scope, global, c))
     {
         if payload.conn {
             super::domhit_subres::on_connected_fast_insert(scope, global, c, c_is_elem);

@@ -67,7 +67,7 @@ pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
 pub(crate) use super::event_target_cdp::has_any_listeners;
 pub(super) use super::event_target_cdp::sync_on_handler_listener as sync_on_handler_inner;
 use super::event_target_cdp::{get_listeners, order_map};
-use super::event_target_dispatch::dispatch;
+use super::event_target_dispatch::{dispatch, dispatch_direct};
 
 pub(crate) fn sync_on_handler_listener<'a>(
     scope: &mut v8::PinScope<'a, '_>,
@@ -153,6 +153,11 @@ pub(super) fn receiver<'a>(
         return Some(scope.get_current_context().global(scope));
     }
     let orig = Local::<v8::Object>::try_from(this).ok()?;
+    if !crate::dom_wrapper::has_membrane_objects(scope)
+        && crate::dom_wrapper::dom_node_brand_fast(orig).is_some()
+    {
+        return Some(orig);
+    }
     let global = scope.get_current_context().global(scope);
     if orig.is_proxy()
         && crate::webidl::iframe::iframe_proxy::is_same_origin_window_proxy(scope, global, orig)
@@ -270,11 +275,11 @@ pub(super) fn handler_incumbent<'a>(
             return Some(inc);
         }
     }
-    if has_iframes {
+    if has_iframes && crate::dom_wrapper::dom_node_brand_fast(target).is_none() {
         let global = scope.get_current_context().global(scope);
         if !target.strict_equals(global.into()) {
-            let fe_k = s(scope, "frameElement");
-            let u_k = s(scope, "_url");
+            let fe_k = crate::webidl::core::v8_util::istr(scope, b"frameElement");
+            let u_k = crate::webidl::core::v8_util::istr(scope, b"_url");
             if target.has_own_property(scope, fe_k.into()) == Some(true)
                 && target.has_own_property(scope, u_k.into()) == Some(true)
             {
@@ -290,17 +295,22 @@ pub(super) fn store<'a>(
     target: Local<'a, v8::Object>,
     create: bool,
 ) -> Option<Local<'a, v8::Object>> {
-    let target =
-        crate::webidl::core::dispatch::unwrap_platform_proxy(scope, target).unwrap_or(target);
-    let target = if let Some(win) =
-        crate::webidl::iframe::iframe_context::win_for_child_global(scope, target)
+    let target = if !target.is_proxy() && crate::dom_wrapper::dom_node_brand_fast(target).is_some()
     {
-        let top_global =
-            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, target)
-                .unwrap_or_else(|| scope.get_current_context().global(scope));
-        crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, top_global, win)
-    } else {
         target
+    } else {
+        let target =
+            crate::webidl::core::dispatch::unwrap_platform_proxy(scope, target).unwrap_or(target);
+        if let Some(win) =
+            crate::webidl::iframe::iframe_context::win_for_child_global(scope, target)
+        {
+            let top_global =
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, target)
+                    .unwrap_or_else(|| scope.get_current_context().global(scope));
+            crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, top_global, win)
+        } else {
+            target
+        }
     };
     let key = crate::realm_state::cached_ev_priv(scope, 1, b"diting#et-listeners");
     if let Some(o) = target
@@ -896,6 +906,35 @@ crate::webidl::core::v8_util::webidl_cb!(fn hooks_set(scope, args) {
     global.set_private(scope, key, args.get(0));
 });
 
+/// Dispatch `ev` on `target` directly in Rust when `target.dispatchEvent` is the
+/// unpatched native `EventTarget.prototype.dispatchEvent` and no isolated-world
+/// membrane is active; otherwise invoke the JS `dispatchEvent` method.
+pub(crate) fn dispatch_maybe_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Object>,
+) -> Option<bool> {
+    let dk = crate::webidl::core::v8_util::istr(scope, b"dispatchEvent");
+    let disp_val = target.get(scope, dk.into())?;
+    if !crate::dom_wrapper::has_membrane_objects(scope)
+        && let Some(native_fn) =
+            crate::webidl::core::v8_util::priv_get(scope, global, b"diting#et-dispatch-fn")
+        && disp_val.strict_equals(native_fn)
+    {
+        let target_l = Local::new(scope, target);
+        let ev_l = Local::new(scope, ev);
+        let Some(recv) = receiver(scope, target_l.into()) else {
+            throw_type(scope, "Illegal invocation");
+            return None;
+        };
+        return dispatch_direct(scope, recv, ev_l);
+    }
+    let f = Local::<v8::Function>::try_from(disp_val).ok()?;
+    let res = f.call(scope, target.into(), &[ev.into()])?;
+    Some(res.boolean_value(scope))
+}
+
 // ---- install -------------------------------------------------------------
 
 pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -931,6 +970,13 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let proto_obj = ctor_fn.get(scope, pk.into()).expect("prototype");
     let key = private(scope, "diting#et-proto");
     global.set_private(scope, key, proto_obj);
+    if let Ok(po) = Local::<v8::Object>::try_from(proto_obj) {
+        let dk = s(scope, "dispatchEvent");
+        if let Some(df) = po.get(scope, dk.into()) {
+            let dkey = private(scope, "diting#et-dispatch-fn");
+            global.set_private(scope, dkey, df);
+        }
+    }
     let k = s(scope, "EventTarget");
     global.define_own_property(
         scope,

@@ -428,6 +428,12 @@ pub(crate) fn evaluate_target_intersection(
     to: Local<v8::Object>,
     cache: &mut super::intersection_api::IoPassCache,
 ) -> TargetGeom {
+    if let Some(ref batch) = root_ctx.batch_results
+        && let Some(nid) = super::domcore_node::nid_i32(scope, to)
+        && let Some(&tg) = batch.get(&nid)
+    {
+        return tg;
+    }
     let active = is_target_in_active_document(scope, to);
     if !active {
         return TargetGeom {
@@ -561,8 +567,7 @@ pub(crate) fn evaluate_target_intersection(
     }
 
     if (!tstyle.pos_fixed || root_ctx.root_el.is_some())
-        && let Some(first_anc) =
-            super::intersection_root::containing_block_parent(scope, global, to)
+        && let Some(first_anc) = cache.containing_block_parent(scope, global, to)
     {
         match cache.eval_ancestor_chain_clip(
             scope,
@@ -800,22 +805,8 @@ pub(crate) fn query_local_geom_full(
     el: Local<v8::Object>,
 ) -> Option<[f64; 10]> {
     let nid = super::domcore_node::nid_i32(scope, el)?;
-    if crate::webidl::cssom::font_presence::is_iframe_doc_fast(scope, global, el) {
-        let ivp = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-        let iw = get_prop(scope, ivp, "w")
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(300.0) as f32;
-        let ih = get_prop(scope, ivp, "h")
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(150.0) as f32;
-        let no_scroll = crate::webidl::core::v8_util::prop_bool(scope, ivp, "noScroll");
-        return crate::layout_host::with_layout_host_ref(scope, |h| {
-            h.local_geom(nid, Some((iw, ih, no_scroll)))
-        })
-        .flatten();
-    }
-    crate::layout_host::with_layout_host_ref(scope, |h| h.local_geom(nid, None)).flatten()
+    let ivp = super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, el);
+    crate::layout_host::with_layout_host_ref(scope, |h| h.local_geom(nid, ivp)).flatten()
 }
 
 fn svg_attr_wh(
@@ -994,17 +985,18 @@ pub(crate) fn measure_resize_target(
                 cs_px(scope, c, "borderLeftWidth"),
             )
         });
-    let may_have_scrollbar = cs.is_none_or(|c| {
-        matches!(tag_lc.as_str(), "html" | "body" | "textarea" | "select")
-            || matches!(
-                cs_str(scope, c, "overflowX").as_str(),
-                "scroll" | "auto" | "hidden" | "overlay"
-            )
-            || matches!(
-                cs_str(scope, c, "overflowY").as_str(),
-                "scroll" | "auto" | "hidden" | "overlay"
-            )
-    });
+    let may_have_scrollbar = ns != "http://www.w3.org/2000/svg"
+        && cs.is_none_or(|c| {
+            matches!(tag_lc.as_str(), "html" | "body" | "textarea" | "select")
+                || matches!(
+                    cs_str(scope, c, "overflowX").as_str(),
+                    "scroll" | "auto" | "overlay"
+                )
+                || matches!(
+                    cs_str(scope, c, "overflowY").as_str(),
+                    "scroll" | "auto" | "overlay"
+                )
+        });
     let (sb_x, sb_y) = if may_have_scrollbar {
         super::domcore_elem_box::query_client_offset_geom(scope, global, target, false).map_or(
             (0.0, 0.0),

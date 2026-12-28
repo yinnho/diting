@@ -2,9 +2,37 @@
 //! `__ditingHitCandidates`), split out of `domhit_prep_d1j.rs`.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_f64, idx_obj, priv_get_arr, prop_arr, prop_bool, prop_f64, prop_fn,
-    prop_obj, prop_u32, read_slot_arr, webidl_cb,
+    as_arr, as_obj, idx_f64, idx_obj, istr, priv_get, priv_get_arr, priv_get_obj, prop_arr,
+    prop_f64, prop_fn, prop_obj, prop_u32, read_slot_arr, webidl_cb,
 };
+
+#[inline]
+fn iget<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    let k = istr(scope, key);
+    obj.get(scope, k.into())
+}
+
+#[inline]
+fn iget_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &[u8],
+) -> Option<Local<'s, v8::Object>> {
+    iget(scope, obj, key).and_then(as_obj)
+}
+
+#[inline]
+fn iget_f64(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &[u8],
+) -> Option<f64> {
+    iget(scope, obj, key).and_then(|v| v.number_value(scope))
+}
 use std::collections::HashMap;
 use v8::{self, Local};
 
@@ -123,10 +151,45 @@ fn hit_universe<'s>(
     out
 }
 
+#[inline]
+fn coerce_point_coord(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> Option<f64> {
+    if v.is_number() {
+        v.number_value(scope)
+    } else {
+        v.to_number(scope).map(|n| n.value())
+    }
+}
+
+pub(crate) fn validate_point_args(
+    scope: &mut v8::PinScope<'_, '_>,
+    name: &str,
+    argc: i32,
+    xv: Local<'_, v8::Value>,
+    yv: Local<'_, v8::Value>,
+) -> Option<(f64, f64)> {
+    if argc < 2 {
+        let msg = format!(
+            "Failed to execute '{name}' on 'Document': 2 arguments required, but only {argc} present."
+        );
+        throw_type_error(scope, &msg);
+        return None;
+    }
+    let x = coerce_point_coord(scope, xv)?;
+    let y = coerce_point_coord(scope, yv)?;
+    if !x.is_finite() || !y.is_finite() {
+        let msg = format!(
+            "Failed to execute '{name}' on 'Document': The provided double value is non-finite."
+        );
+        throw_type_error(scope, &msg);
+        return None;
+    }
+    Some((x, y))
+}
+
 webidl_cb!(pub(crate) fn cb_point_args(scope, args) {
-    let name = args.get(0).to_rust_string_lossy(scope);
     let n = args.get(1).number_value(scope).unwrap_or(0.0);
     if n < 2.0 {
+        let name = args.get(0).to_rust_string_lossy(scope);
         let msg = format!(
             "Failed to execute '{name}' on 'Document': 2 arguments required, but only {} present.",
             n as i64
@@ -134,15 +197,14 @@ webidl_cb!(pub(crate) fn cb_point_args(scope, args) {
         throw_type_error(scope, &msg);
         return;
     }
-    let x = match args.get(2).to_number(scope) {
-        Some(v) => v.value(),
-        None => return,
+    let Some(x) = coerce_point_coord(scope, args.get(2)) else {
+        return;
     };
-    let y = match args.get(3).to_number(scope) {
-        Some(v) => v.value(),
-        None => return,
+    let Some(y) = coerce_point_coord(scope, args.get(3)) else {
+        return;
     };
     if !x.is_finite() || !y.is_finite() {
+        let name = args.get(0).to_rust_string_lossy(scope);
         let msg = format!(
             "Failed to execute '{name}' on 'Document': The provided double value is non-finite."
         );
@@ -150,8 +212,34 @@ webidl_cb!(pub(crate) fn cb_point_args(scope, args) {
     }
 });
 
+#[inline]
+fn has_inert_attr_ancestor_view(view: &diting_dom::DomReadView<'_>, nid: i32) -> bool {
+    let mut cur = Some(diting_dom::NodeId::new(nid as u32));
+    for _ in 0..256 {
+        let Some(id) = cur else {
+            break;
+        };
+        let Some(n) = view.get(id) else {
+            break;
+        };
+        if n.is_element() && n.get_attribute("inert").is_some() {
+            return true;
+        }
+        cur = n.parent;
+    }
+    false
+}
+
 fn has_inert_attr_ancestor(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
-    let ik = v8_str(scope, "inert");
+    if let Some(nid) = super::domcore_node::nid_i32(scope, el)
+        && let Some(hit) = crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+            let view = dom.0.read_view();
+            has_inert_attr_ancestor_view(&view, nid)
+        })
+    {
+        return hit;
+    }
+    let ik = istr(scope, b"inert");
     let mut cur = Some(el);
     for _ in 0..256 {
         let Some(o) = cur else {
@@ -162,7 +250,7 @@ fn has_inert_attr_ancestor(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::O
         {
             return true;
         }
-        cur = prop_obj(scope, o, "parentElement");
+        cur = iget_obj(scope, o, b"parentElement");
     }
     false
 }
@@ -191,10 +279,14 @@ fn active_modal_dialogs<'s>(
     let Some(arr) = priv_get_arr(scope, global, b"diting#g:modalDialogs") else {
         return out;
     };
-    let ok = v8_str(scope, "open");
-    for i in 0..arr.length() {
+    let len = arr.length();
+    if len == 0 {
+        return out;
+    }
+    let ok = istr(scope, b"open");
+    for i in 0..len {
         if let Some(dlg) = idx_obj(scope, arr, i)
-            && prop_bool(scope, dlg, "isConnected")
+            && iget(scope, dlg, b"isConnected").is_some_and(|v| v.boolean_value(scope))
             && call_method(scope, dlg, "hasAttribute", &[ok.into()])
                 .is_some_and(|v| v.boolean_value(scope))
         {
@@ -204,29 +296,148 @@ fn active_modal_dialogs<'s>(
     out
 }
 
-fn filter_inert_and_order_modals<'s>(
+pub(crate) fn filter_inert_and_order_modals_vec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    items: Vec<Local<'s, v8::Object>>,
-) -> Local<'s, v8::Array> {
+    mut items: Vec<Local<'s, v8::Object>>,
+) -> Vec<Local<'s, v8::Object>> {
+    if items.is_empty() {
+        return items;
+    }
     let modals = active_modal_dialogs(scope, global);
+    if modals.is_empty() {
+        if items.len() == 1 {
+            if has_inert_attr_ancestor(scope, items[0]) {
+                items.clear();
+            }
+            return items;
+        }
+        let mut kept: Vec<Local<'s, v8::Object>> = Vec::with_capacity(items.len());
+        for el in items {
+            if !has_inert_attr_ancestor(scope, el) {
+                kept.push(el);
+            }
+        }
+        return kept;
+    }
     let mut kept: Vec<(i32, usize, Local<'s, v8::Object>)> = Vec::with_capacity(items.len());
     for (pos, el) in items.into_iter().enumerate() {
         if has_inert_attr_ancestor(scope, el) {
             continue;
         }
-        let mrank = if modals.is_empty() {
-            -1
-        } else {
-            modal_top_layer_rank(scope, &modals, el)
-        };
+        let mrank = modal_top_layer_rank(scope, &modals, el);
         kept.push((mrank, pos, el));
     }
-    if !modals.is_empty() {
-        kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    kept.into_iter().map(|(_, _, el)| el).collect()
+}
+
+/// Direct native `Document.prototype.elementFromPoint(x, y)` fast path over warm
+/// `LayoutRun` with zero JS `__ditingPointArgs` / `__ditingHitCandidates` calls.
+/// Returns `None` only when the Rust layout host cannot answer and the caller
+/// must fall back to `__ditingHitCandidates`.
+pub(crate) fn doc_elem_from_point_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    this: Local<'s, v8::Object>,
+    x: f64,
+    y: f64,
+) -> Option<Local<'s, v8::Value>> {
+    let is_iframe_doc = priv_get(scope, this, b"diting#iframeEl").is_some_and(|v| v.is_object());
+    let main_doc = !is_iframe_doc
+        && iget(scope, global, b"document").is_some_and(|d| d.strict_equals(this.into()));
+    let doc_el = iget_obj(scope, this, b"documentElement");
+    let iframe_vp_opt = if !main_doc {
+        doc_el.and_then(|de| super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, de))
+    } else {
+        None
+    };
+    let (w, h) = if main_doc {
+        let mw = iget_f64(scope, global, b"innerWidth")
+            .filter(|v| *v != 0.0 && !v.is_nan())
+            .unwrap_or(1280.0);
+        let mh = iget_f64(scope, global, b"innerHeight")
+            .filter(|v| *v != 0.0 && !v.is_nan())
+            .unwrap_or(720.0);
+        (mw, mh)
+    } else if let Some((iw, ih, _)) = iframe_vp_opt {
+        (f64::from(iw), f64::from(ih))
+    } else {
+        let ie = priv_get_obj(scope, this, b"diting#iframeEl");
+        let iw = ie
+            .and_then(|o| iget_f64(scope, o, b"clientWidth"))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(300.0);
+        let ih = ie
+            .and_then(|o| iget_f64(scope, o, b"clientHeight"))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(150.0);
+        (iw, ih)
+    };
+    if x < 0.0 || y < 0.0 || x > w || y > h {
+        return Some(v8::null(scope).into());
     }
+    let root_nid = doc_el.and_then(|de| super::domcore_node::nid_i32(scope, de))?;
+    if !main_doc && iframe_vp_opt.is_none() {
+        return None;
+    }
+    let hit_res = crate::layout_host::with_layout_host_ref(scope, |h| {
+        h.hit_test_point(root_nid, iframe_vp_opt, x as f32, y as f32, false)
+    })
+    .flatten()?;
+    match hit_res {
+        crate::layout_host::HitTestPointResult::RootHidden => Some(v8::null(scope).into()),
+        crate::layout_host::HitTestPointResult::Hits(ids) => {
+            if !ids.is_empty() {
+                let modals = active_modal_dialogs(scope, global);
+                if modals.is_empty() {
+                    let non_inert: Vec<i32> = crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+                        let view = dom.0.read_view();
+                        ids.iter()
+                            .copied()
+                            .filter(|&id| !has_inert_attr_ancestor_view(&view, id))
+                            .collect()
+                    })
+                    .unwrap_or(ids);
+                    for id in non_inert {
+                        if let Some(el) =
+                            crate::webidl::dom::dom_wrap_sel::wrap_el_nid_fast(scope, global, id)
+                        {
+                            return Some(el.into());
+                        }
+                    }
+                } else {
+                    let mut wrapped = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        if let Some(el) =
+                            crate::webidl::dom::dom_wrap_sel::wrap_el_nid_fast(scope, global, id)
+                        {
+                            wrapped.push(el);
+                        }
+                    }
+                    let kept = filter_inert_and_order_modals_vec(scope, global, wrapped);
+                    if let Some(first) = kept.into_iter().next() {
+                        return Some(first.into());
+                    }
+                }
+            }
+            let fb = iget(scope, this, b"body")
+                .filter(|v| v.boolean_value(scope))
+                .or_else(|| doc_el.map(Into::into))
+                .unwrap_or_else(|| v8::null(scope).into());
+            Some(fb)
+        }
+    }
+}
+
+fn filter_inert_and_order_modals<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    items: Vec<Local<'s, v8::Object>>,
+) -> Local<'s, v8::Array> {
+    let kept = filter_inert_and_order_modals_vec(scope, global, items);
     let out = v8::Array::new(scope, kept.len() as i32);
-    for (i, (_, _, el)) in kept.into_iter().enumerate() {
+    for (i, el) in kept.into_iter().enumerate() {
         out.set_index(scope, i as u32, el.into());
     }
     out
@@ -247,43 +458,34 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let is_iframe_doc = get_prop(scope, this, "_iframeEl").is_some_and(|v| v.is_object());
+    let is_iframe_doc = priv_get(scope, this, b"diting#iframeEl").is_some_and(|v| v.is_object());
     let main_doc = !is_iframe_doc
-        && get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()));
+        && iget(scope, global, b"document").is_some_and(|d| d.strict_equals(this.into()));
+    let doc_el = iget_obj(scope, this, b"documentElement");
+    let iframe_vp_opt = if !main_doc {
+        doc_el.and_then(|de| super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, de))
+    } else {
+        None
+    };
     let (w, h) = if main_doc {
-        let mw = prop_f64(scope, global, "innerWidth")
+        let mw = iget_f64(scope, global, b"innerWidth")
             .filter(|v| *v != 0.0 && !v.is_nan())
             .unwrap_or(1280.0);
-        let mh = prop_f64(scope, global, "innerHeight")
+        let mh = iget_f64(scope, global, b"innerHeight")
             .filter(|v| *v != 0.0 && !v.is_nan())
             .unwrap_or(720.0);
         (mw, mh)
+    } else if let Some((iw, ih, _)) = iframe_vp_opt {
+        (f64::from(iw), f64::from(ih))
     } else {
-        let ivp = get_prop(scope, this, "documentElement")
-            .filter(|v| v.is_object())
-            .and_then(|de| call_global(scope, global, "_ditingIframeViewport", &[de]))
-            .and_then(as_obj);
-        let iw = ivp
-            .and_then(|o| get_prop(scope, o, "w"))
-            .and_then(|v| v.number_value(scope))
+        let ie = priv_get_obj(scope, this, b"diting#iframeEl");
+        let iw = ie
+            .and_then(|o| iget_f64(scope, o, b"clientWidth"))
             .filter(|v| v.is_finite() && *v > 0.0)
-            .or_else(|| {
-                prop_obj(scope, this, "_iframeEl")
-                    .and_then(|ie| get_prop(scope, ie, "clientWidth"))
-                    .and_then(|v| v.number_value(scope))
-                    .filter(|v| v.is_finite() && *v > 0.0)
-            })
             .unwrap_or(300.0);
-        let ih = ivp
-            .and_then(|o| get_prop(scope, o, "h"))
-            .and_then(|v| v.number_value(scope))
+        let ih = ie
+            .and_then(|o| iget_f64(scope, o, b"clientHeight"))
             .filter(|v| v.is_finite() && *v > 0.0)
-            .or_else(|| {
-                prop_obj(scope, this, "_iframeEl")
-                    .and_then(|ie| get_prop(scope, ie, "clientHeight"))
-                    .and_then(|v| v.number_value(scope))
-                    .filter(|v| v.is_finite() && *v > 0.0)
-            })
             .unwrap_or(150.0);
         (iw, ih)
     };
@@ -292,35 +494,35 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
         return;
     }
 
-    // Fast path: native Rust hit-test op
-    if main_doc
-        && let Some(ops) = prop_obj(scope, global, "_OPS") {
-            let nx = v8::Number::new(scope, x);
-            let ny = v8::Number::new(scope, y);
-            let plural = v8::Boolean::new(scope, args.get(2).boolean_value(scope));
-            if let Some(res) = call_method(
-                scope,
-                ops,
-                "op_hit_test_point",
-                &[nx.into(), ny.into(), plural.into()],
-            )
-                && !res.is_null()
-                    && let Some(ids) = as_arr(res) {
-                        let len = ids.length();
-                        let mut wrapped = Vec::with_capacity(len as usize);
-                        for i in 0..len {
-                            if let Some(idv) = ids.get_index(scope, i)
-                                && let Some(el) =
-                                    crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, idv)
-                                {
-                                    wrapped.push(el);
-                                }
-                        }
-                        let out = filter_inert_and_order_modals(scope, global, wrapped);
-                        rv.set(out.into());
-                        return;
+    // Fast path: direct pure-Rust hit-test over warm LayoutRun (main doc & iframes).
+    let plural = args.get(2).boolean_value(scope);
+    if let Some(root_nid) = doc_el.and_then(|de| super::domcore_node::nid_i32(scope, de))
+        && (main_doc || iframe_vp_opt.is_some())
+        && let Some(hit_res) = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.hit_test_point(root_nid, iframe_vp_opt, x as f32, y as f32, plural)
+        })
+        .flatten()
+    {
+        match hit_res {
+            crate::layout_host::HitTestPointResult::RootHidden => {
+                rv.set_null();
+                return;
+            }
+            crate::layout_host::HitTestPointResult::Hits(ids) => {
+                let mut wrapped = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(el) =
+                        crate::webidl::dom::dom_wrap_sel::wrap_el_nid_fast(scope, global, id)
+                    {
+                        wrapped.push(el);
                     }
+                }
+                let out = filter_inert_and_order_modals(scope, global, wrapped);
+                rv.set(out.into());
+                return;
+            }
         }
+    }
 
     let (sx, sy) = if main_doc {
         let sx = prop_f64(scope, global, "scrollX")

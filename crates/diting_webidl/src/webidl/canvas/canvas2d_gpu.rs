@@ -14,14 +14,16 @@
 //! non-`source-over`) transparently flushes + reads back into the V8
 //! `ArrayBuffer` so Web Canvas2D semantics stay 100% exact.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use v8::Local;
 
-use super::canvas2d_raster::mark_c2d_dirty;
+use super::canvas2d_raster::{
+    NativeC2dState, c2d_id_of_st, mark_c2d_dirty, with_c2d_native, with_c2d_native_mut,
+};
 use crate::webidl::core::v8_util::{prop_f64, prop_i32, prop_str_lossy, set_prop_f64};
 use crate::webidl::fetch::blob_form::get_prop;
 
@@ -133,9 +135,14 @@ struct PendingGpuCanvas {
 
 thread_local! {
     static GPU_CANVASES: RefCell<HashMap<u64, PendingGpuCanvas>> = RefCell::new(HashMap::new());
+    static GPU_CANVAS_NONEMPTY: Cell<bool> = const { Cell::new(false) };
 }
 
+#[inline]
 fn gpu_id_of(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) -> Option<u64> {
+    if !GPU_CANVAS_NONEMPTY.get() {
+        return None;
+    }
     let raw = prop_f64(scope, st, "gpuId")?;
     (raw.is_finite() && raw >= 1.0).then_some(raw as u64)
 }
@@ -150,7 +157,9 @@ fn is_source_over(scope: &mut v8::PinScope<'_, '_>, ctx: Local<'_, v8::Object>) 
 
 #[inline]
 fn has_clip(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) -> bool {
-    get_prop(scope, st, "clip").is_some_and(|v| !v.is_null_or_undefined())
+    c2d_id_of_st(scope, st)
+        .and_then(|id| with_c2d_native(id, |ns| ns.clip.is_active()))
+        .unwrap_or(false)
 }
 
 #[inline]
@@ -186,15 +195,21 @@ pub(crate) fn init_gpu_canvas(
     scope: &mut v8::PinScope<'_, '_>,
     prev_st: Option<Local<'_, v8::Object>>,
     st: Local<'_, v8::Object>,
+    c2d_id: u64,
     w: i32,
     h: i32,
 ) {
     if let Some(old) = prev_st
         && let Some(old_id) = gpu_id_of(scope, old)
     {
-        GPU_CANVASES.with(|map| {
-            map.borrow_mut().remove(&old_id);
+        let empty = GPU_CANVASES.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.remove(&old_id);
+            guard.is_empty()
         });
+        if empty {
+            GPU_CANVAS_NONEMPTY.set(false);
+        }
         if let Some(host) = CANVAS_GPU_HOST.get() {
             (host.destroy)(old_id);
         }
@@ -207,6 +222,11 @@ pub(crate) fn init_gpu_canvas(
     };
     let id = NEXT_GPU_CANVAS_ID.fetch_add(1, Ordering::Relaxed);
     set_prop_f64(scope, st, "gpuId", id as f64);
+    let _ = with_c2d_native_mut(c2d_id, |ns| {
+        ns.gpu_id = Some(id);
+        ns.gpu_active = true;
+        ns.p2d_deferred = false;
+    });
     GPU_CANVASES.with(|map| {
         let mut m = map.borrow_mut();
         // Bound per-thread map in case detached canvases accumulate before GC.
@@ -227,6 +247,7 @@ pub(crate) fn init_gpu_canvas(
             },
         );
     });
+    GPU_CANVAS_NONEMPTY.set(true);
 }
 
 /// Reset GPU canvas state on `ctx.reset()` (clears to transparent on GPU).
@@ -234,7 +255,7 @@ pub(crate) fn reset_gpu_canvas(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v
     let Some(id) = gpu_id_of(scope, st) else {
         return;
     };
-    GPU_CANVASES.with(|map| {
+    let active = GPU_CANVASES.with(|map| {
         if let Some(entry) = map.borrow_mut().get_mut(&id) {
             entry.gpu_active = gpu_host().is_some();
             entry.gpu_has_content = false;
@@ -245,12 +266,68 @@ pub(crate) fn reset_gpu_canvas(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v
             }
             entry.fast_shape = None;
             entry.p2d_deferred = false;
+            entry.gpu_active
+        } else {
+            false
+        }
+    });
+    if let Some(cid) = c2d_id_of_st(scope, st) {
+        let _ = with_c2d_native_mut(cid, |ns| {
+            ns.gpu_active = active;
+            ns.p2d_deferred = false;
+        });
+    }
+}
+
+/// Pure-Rust materialization of a lazily deferred GPU `fast_shape` directly into `ns.path`.
+/// Never touches `C2D_NATIVE` or V8 — safe to call inside `with_c2d_native_mut`.
+#[inline]
+pub(crate) fn materialize_deferred_p2d_native(ns: &mut NativeC2dState) {
+    if !ns.p2d_deferred {
+        return;
+    }
+    ns.p2d_deferred = false;
+    let Some(id) = ns.gpu_id else {
+        return;
+    };
+    let deferred = GPU_CANVASES.with(|map| {
+        let mut guard = map.borrow_mut();
+        let entry = guard.get_mut(&id)?;
+        if !entry.p2d_deferred {
+            return None;
+        }
+        entry.p2d_deferred = false;
+        entry.fast_shape.take()
+    });
+    if let Some(shape) = deferred {
+        ns.fast_circle = None;
+        ns.path.clear();
+        match shape {
+            FastPathShape::Empty => {}
+            FastPathShape::Ellipse { cx, cy, rx, ry } => {
+                ns.path
+                    .ellipse(cx, cy, rx, ry, 0.0, 0.0, std::f64::consts::TAU, false);
+            }
+            FastPathShape::Rect { x, y, w, h } => {
+                ns.path.rect(x, y, w, h);
+            }
+        }
+    }
+}
+
+/// Clear cached GPU `fast_shape` when a direct native path op mutates `ns.path`.
+#[inline]
+pub(crate) fn clear_gpu_fast_shape(gpu_id: u64) {
+    GPU_CANVASES.with(|map| {
+        if let Some(entry) = map.borrow_mut().get_mut(&gpu_id) {
+            entry.fast_shape = None;
+            entry.p2d_deferred = false;
         }
     });
 }
 
-/// Replay a lazily deferred `fast_shape` into a real JS `Path2D` on `st.p2d`
-/// before any non-fast-path path op, `stroke`, `clip`, or hit-test reads `p2d`.
+/// Replay a lazily deferred `fast_shape` into `NativeC2dState.path`
+/// before any non-fast-path path op, `stroke`, `clip`, or hit-test reads it.
 pub(crate) fn materialize_deferred_p2d(
     scope: &mut v8::PinScope<'_, '_>,
     _global: Local<'_, v8::Object>,
@@ -266,15 +343,17 @@ pub(crate) fn materialize_deferred_p2d(
             return None;
         }
         entry.p2d_deferred = false;
-        entry.fast_shape
+        entry.fast_shape.take()
     });
     let Some(shape) = deferred else {
         return;
     };
-    let Some(c2d_id) = super::canvas2d_raster::c2d_id_of_st(scope, st) else {
+    let Some(c2d_id) = c2d_id_of_st(scope, st) else {
         return;
     };
-    let _ = super::canvas2d_raster::with_c2d_native_mut(c2d_id, |ns| {
+    let _ = with_c2d_native_mut(c2d_id, |ns| {
+        ns.p2d_deferred = false;
+        ns.fast_circle = None;
         ns.path.clear();
         match shape {
             FastPathShape::Empty => {}
@@ -315,6 +394,12 @@ pub(crate) fn try_defer_path_op(
                 entry.p2d_deferred = true;
             }
         });
+        if let Some(cid) = c2d_id_of_st(scope, st) {
+            let _ = with_c2d_native_mut(cid, |ns| {
+                ns.fast_circle = None;
+                ns.p2d_deferred = true;
+            });
+        }
         return true;
     }
 
@@ -434,6 +519,8 @@ fn push_op_and_maybe_flush(id: u64, op: Canvas2dGpuOp, re_activate_full_overwrit
             }
             entry.gpu_active = true;
             entry.gpu_executed_once = false;
+            entry.fast_shape = None;
+            entry.p2d_deferred = false;
             entry.ops.clear();
         } else if re_activate_full_overwrite {
             entry.gpu_executed_once = false;
@@ -539,6 +626,9 @@ pub(crate) fn try_gpu_fill_rect(
         },
         full_opaque,
     ) {
+        if full_opaque && let Some(cid) = c2d_id_of_st(scope, st) {
+            let _ = with_c2d_native_mut(cid, |ns| ns.gpu_active = true);
+        }
         mark_c2d_dirty(scope, st);
         true
     } else {
@@ -585,6 +675,9 @@ pub(crate) fn try_gpu_clear_rect(
         }
     };
     if push_op_and_maybe_flush(id, op, full_clear) {
+        if full_clear && let Some(cid) = c2d_id_of_st(scope, st) {
+            let _ = with_c2d_native_mut(cid, |ns| ns.gpu_active = true);
+        }
         mark_c2d_dirty(scope, st);
         true
     } else {
@@ -846,6 +939,8 @@ pub(crate) fn ensure_cpu_synced(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, 
             return None;
         }
         entry.gpu_active = false;
+        entry.fast_shape = None;
+        entry.p2d_deferred = false;
         let ops = std::mem::take(&mut entry.ops);
         Some((
             entry.width,
@@ -855,6 +950,9 @@ pub(crate) fn ensure_cpu_synced(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, 
             ops,
         ))
     });
+    if let Some(cid) = c2d_id_of_st(scope, st) {
+        let _ = with_c2d_native_mut(cid, |ns| ns.gpu_active = false);
+    }
     let Some((w, h, has_content, executed_once, ops)) = pending else {
         return;
     };
@@ -929,6 +1027,9 @@ pub(crate) fn flush_gpu_canvas(
                 entry.gpu_active = false;
             }
         });
+        if let Some(cid) = c2d_id_of_st(scope, st) {
+            let _ = with_c2d_native_mut(cid, |ns| ns.gpu_active = false);
+        }
         return None;
     }
     GPU_CANVASES.with(|map| {

@@ -379,30 +379,47 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
             && let Some(mut pn) =
                 crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(start_i))
         {
-            if pn < 0 {
-                return None;
+            let mut saw_doc = false;
+            let mut top_nid = start_i;
+            if pn >= 0 {
+                for _ in 0..255 {
+                    if pn < 0 {
+                        break;
+                    }
+                    top_nid = pn;
+                    if let Some(node_obj) = crate::dom_wrapper::wrapper_get_fast(scope, pn) {
+                        if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
+                            return Some(d);
+                        }
+                        if let Some(d) =
+                            crate::webidl::core::v8_util::owner_doc_get(scope, node_obj.into())
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            return Some(d);
+                        }
+                    }
+                    let Some((nt, next_pn)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                        (h.node_type(pn), h.parent_node(pn))
+                    }) else {
+                        break;
+                    };
+                    if nt == 9 {
+                        saw_doc = true;
+                        break;
+                    }
+                    pn = next_pn;
+                }
             }
-            for _ in 0..255 {
-                if pn < 0 {
-                    break;
+            if !saw_doc {
+                let rid = crate::dom_wrapper::node_creation_realm(scope, top_nid);
+                if rid != 0
+                    && let Some((_, Some(win))) =
+                        crate::dom_wrapper::lookup_creation_realm(scope, rid)
+                    && let Some(doc) = get_prop(scope, win, "document")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    return Some(doc);
                 }
-                if let Some(node_obj) = crate::dom_wrapper::wrapper_get_fast(scope, pn) {
-                    if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
-                        return Some(d);
-                    }
-                    if let Some(d) =
-                        crate::webidl::core::v8_util::owner_doc_get(scope, node_obj.into())
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        return Some(d);
-                    }
-                }
-                let Some(next_pn) =
-                    crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(pn))
-                else {
-                    break;
-                };
-                pn = next_pn;
             }
         }
         return None;
@@ -778,6 +795,36 @@ pub(super) fn node_parent_node_get_elem_fast(
     nid_i: i32,
     rv: &mut ReturnValue<v8::Value>,
 ) {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let realm_ptr = fp.realm_state.get();
+        if !realm_ptr.is_null() {
+            // SAFETY: `alive == true` guarantees `WebidlRealmState` is live.
+            let st = unsafe { &*realm_ptr };
+            if fp.foreign_doc_state.get() != 0 && st.dom_wrappers.borrow().is_doc_root_nid(nid_i) {
+                node_parent_node_get_impl_lazy(scope, this, rv);
+                return;
+            }
+            let p_opt = st
+                .dom_tree
+                .borrow()
+                .as_ref()
+                .map(|d| crate::dom_direct::DirectDom(d).parent_node(nid_i));
+            if let Some(p) = p_opt {
+                if p >= 0 {
+                    if let Some(obj) =
+                        crate::dom_wrapper::wrapper_get_from_tbl(scope, &st.dom_wrappers, p)
+                    {
+                        rv.set(obj.into());
+                    } else {
+                        rv.set(wrap_node_lazy(scope, p));
+                    }
+                } else {
+                    rv.set_null();
+                }
+                return;
+            }
+        }
+    }
     let no_foreign = matches!(
         crate::dom_wrapper::cached_realm_doc_flags(scope),
         Some((0, _))
@@ -888,6 +935,35 @@ pub(super) fn node_parent_elem_get_impl_lazy(
     rv: &mut ReturnValue<v8::Value>,
 ) {
     if let Some(nid) = nid_i32(scope, this) {
+        if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+            let realm_ptr = fp.realm_state.get();
+            if !realm_ptr.is_null() {
+                let st = unsafe { &*realm_ptr };
+                let maybe_root = fp.foreign_doc_state.get() != 0
+                    && st.dom_wrappers.borrow().is_doc_root_nid(nid);
+                if !maybe_root {
+                    let p_opt = st.dom_tree.borrow().as_ref().map(|d| {
+                        let h = crate::dom_direct::DirectDom(d);
+                        let p = h.parent_node(nid);
+                        if p >= 0 && h.node_type(p) == 1 { p } else { -1 }
+                    });
+                    if let Some(p) = p_opt {
+                        if p >= 0 {
+                            if let Some(obj) =
+                                crate::dom_wrapper::wrapper_get_from_tbl(scope, &st.dom_wrappers, p)
+                            {
+                                rv.set(obj.into());
+                            } else {
+                                rv.set(wrap_node_lazy(scope, p));
+                            }
+                        } else {
+                            rv.set_null();
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         let maybe_iframe_root = !matches!(
             crate::dom_wrapper::cached_realm_doc_flags(scope),
             Some((0, _))
@@ -947,6 +1023,35 @@ pub(super) fn node_rel_get_impl_nid(
     mode: i32,
     rv: &mut ReturnValue<v8::Value>,
 ) {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let realm_ptr = fp.realm_state.get();
+        if !realm_ptr.is_null() {
+            let st = unsafe { &*realm_ptr };
+            let rn_opt = st.dom_tree.borrow().as_ref().map(|d| {
+                let h = crate::dom_direct::DirectDom(d);
+                match mode {
+                    0 => h.first_child(nid_i),
+                    1 => h.last_child(nid_i),
+                    2 => h.next_sibling(nid_i),
+                    _ => h.prev_sibling(nid_i),
+                }
+            });
+            if let Some(rn) = rn_opt {
+                if rn >= 0 {
+                    if let Some(obj) =
+                        crate::dom_wrapper::wrapper_get_from_tbl(scope, &st.dom_wrappers, rn)
+                    {
+                        rv.set(obj.into());
+                    } else {
+                        rv.set(wrap_node_lazy(scope, rn));
+                    }
+                } else {
+                    rv.set_null();
+                }
+                return;
+            }
+        }
+    }
     if let Some(rn) = crate::dom_direct::with_dom_tree_ref(scope, |h| match mode {
         0 => h.first_child(nid_i),
         1 => h.last_child(nid_i),

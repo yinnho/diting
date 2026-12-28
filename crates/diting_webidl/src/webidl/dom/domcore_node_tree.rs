@@ -6,9 +6,7 @@
 //! production-line ceiling while `domcore_node_external_refs()` keeps its
 //! exact callback indices.
 
-use crate::webidl::core::v8_util::{
-    priv_call, priv_get_arr, priv_get_bool, priv_get_i32, priv_set_bool, webidl_cb,
-};
+use crate::webidl::core::v8_util::{priv_call, priv_get_arr, priv_set_bool, webidl_cb};
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use super::dom_wrap_sel::wrap_nid_fast;
@@ -22,14 +20,12 @@ use super::domcore_move_before::{
 use super::domcore_node::{
     ELEM_KIND_OTHER, ELEM_KIND_SCRIPT, ELEM_KIND_STYLE, elem_special_kind, has_proto_fast,
     is_style_elem_fast, maybe_mark_parser_script_started_before_mutation, nid_i32, nid_val,
-    notify_element_children_changed, sr_slot_arr, throw_dom_in_node_realm, wrap_node,
+    notify_element_children_changed, sr_slot_arr, throw_dom_in_node_realm,
 };
 pub(crate) use super::domcore_node_query::{
     cb_node_clone_node, cb_node_compare_doc_pos, cb_node_contains, cb_node_has_child_nodes,
 };
-use super::domcore_scan::{
-    ce_ever_fast, post_insert_scan_reactions_ex, post_remove_scan_reactions_ex, scan_bits_of,
-};
+use super::domcore_scan::{post_insert_scan_reactions_ex, scan_bits_of};
 pub(crate) use super::domcore_scan::{
     run_post_scan_csp_and_prefetch, run_pre_script_exec_hooks, scan_has_bit, sync_doc_base_uri,
 };
@@ -394,29 +390,7 @@ fn note_cross_doc_move_before_reparent(
     parent: Local<'_, v8::Object>,
     child: Local<'_, v8::Object>,
 ) {
-    if matches!(cached_realm_doc_flags(scope), Some((0, _))) {
-        return;
-    }
-    let has_multi_doc = priv_get_bool(scope, global, b"diting#g:hasForeignDoc")
-        || priv_get_i32(scope, global, b"diting#g:iframeDocCount").is_some_and(|n| n > 0);
-    if !has_multi_doc {
-        return;
-    }
-    let Some(old_doc) =
-        crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, child)
-    else {
-        return;
-    };
-    let Some(dest_doc) =
-        crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, parent)
-    else {
-        return;
-    };
-    if !old_doc.strict_equals(dest_doc.into()) {
-        crate::webidl::iframe::iframe_scripts::mark_subtree_moved_between_docs(
-            scope, global, child, old_doc, dest_doc,
-        );
-    }
+    super::domcore_scan::note_cross_doc_move_fast(scope, global, parent, child);
 }
 
 pub(super) fn is_iframe_doc_obj(
@@ -732,61 +706,6 @@ pub(crate) fn node_append_child_direct<'s>(
     rv.set(c_v);
 }
 
-/// Pure-Rust single-`DomReadView` probe checking whether a removed subtree
-/// contains any `<input form=...>` element (skipping JS `querySelectorAll`
-/// `"input[type=radio][form]"` on 99.99% of `removeChild` calls).
-#[inline]
-fn subtree_has_radio_form_input(scope: &mut v8::PinScope<'_, '_>, cnid: i32) -> bool {
-    if cnid < 0 {
-        return true;
-    }
-    crate::dom_direct::with_dom_tree_ref(scope, |h| {
-        let rv = h.0.read_view();
-        let root = diting_dom::NodeId::new(cnid as u32);
-        let Some(rn) = rv.get(root) else {
-            return false;
-        };
-        if let diting_dom::NodeData::Element { name, attrs, .. } = &rn.data
-            && str::eq_ignore_ascii_case(&name.local, "input")
-            && attrs
-                .iter()
-                .any(|a| str::eq_ignore_ascii_case(&a.name.local, "form"))
-        {
-            return true;
-        }
-        if rn.first_child.is_none() {
-            return false;
-        }
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if let Some(n) = rv.get(id) {
-                let mut ch = n.first_child;
-                while let Some(cid) = ch {
-                    if let Some(cn) = rv.get(cid) {
-                        if let diting_dom::NodeData::Element { name, attrs, .. } = &cn.data {
-                            if str::eq_ignore_ascii_case(&name.local, "input")
-                                && attrs
-                                    .iter()
-                                    .any(|a| str::eq_ignore_ascii_case(&a.name.local, "form"))
-                            {
-                                return true;
-                            }
-                            if cn.first_child.is_some() {
-                                stack.push(cid);
-                            }
-                        }
-                        ch = cn.next_sibling;
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        false
-    })
-    .unwrap_or(true)
-}
-
 webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Option<()> {
     let sr_arr = sr_slot_arr(scope, global);
     let ep = sr_arr
@@ -868,16 +787,18 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
         maybe_mark_parser_script_started_before_mutation(scope, global, this);
     }
     let is_batch = args.get(1).boolean_value(scope);
-    let scan_v = super::dom_tokens_life::run_scan_op(
+    let cnid_i = cnid.int32_value(scope)?;
+    let expected_parent_i = expected_parent.int32_value(scope).unwrap_or(-1);
+    let payload_opt = super::dom_tokens_life::run_scan_op_native(
         scope,
         global,
         2,
-        cnid,
-        expected_parent,
+        cnid_i,
+        expected_parent_i,
         is_batch,
         None,
     )?;
-    if scan_v.is_int32() && scan_v.int32_value(scope) == Some(-1) {
+    let Some(payload) = payload_opt else {
         throw_dom_in_node_realm(
             scope,
             this,
@@ -885,107 +806,20 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
             "NotFoundError",
         );
         return None;
-    }
-    if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
-        if ce_ever_fast(scope, global) {
-            let nv: Local<v8::Value> = v8::null(scope).into();
-            let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[c_v, nv]);
-        }
-        if c_is_elem {
-            crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, c_v);
-        }
-        let has_fs = crate::dom_wrapper::cached_main_doc_fast(scope).is_none_or(|d| {
-            crate::webidl::core::v8_util::priv_get(scope, d, b"diting#d:fullscreenEl")
-                .is_some_and(|v| v.is_object())
-        });
-        if has_fs
-            || priv_get_arr(scope, global, b"diting#g:openCloseables")
-                .is_some_and(|a| a.length() > 0)
-            || priv_get_arr(scope, global, b"diting#g:modalDialogs")
-                .is_some_and(|a| a.length() > 0)
-        {
-            crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
-        }
-        let c_tag_id = if c_brand != 0 {
-            crate::dom_wrapper::dom_brand_tag_id(c_brand)
-        } else {
-            0
-        };
-        if c_is_elem
-            && (c_tag_id == crate::dom_wrapper::HTML_TAG_STYLE
-                || (c_tag_id == 0 && elem_special_kind(scope, global, sr_arr, c) == ELEM_KIND_STYLE))
-        {
-            crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, c);
-        }
-        if this_kind == ELEM_KIND_STYLE {
-            crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, this);
-        }
-        // HTML §4.10.10: only `<textarea>` (tag_id 15) needs selection clamping.
-        if this_tag_id == 0 || this_tag_id == 15 {
-            crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
-                scope, this, false,
-            );
-        }
-        if c_is_elem && subtree_has_radio_form_input(scope, c_nid_fast.unwrap_or(-1)) {
-            crate::webidl::html::forms_act::enforce_radio_group_on_subtree_remove(scope, c);
-        }
-        rv.set(c_v);
-        return None;
-    }
-    let mut bits = 0i32;
-    let scan_ok = Local::<v8::Object>::try_from(scan_v).ok().filter(|o| {
-        if let Some(b) = scan_bits_of(scope, *o) {
-            bits = b;
-            true
-        } else {
-            bits = 0x7ff;
-            get_prop(scope, *o, "e").is_some_and(|e| e.is_array())
-        }
-    });
-    if (bits & 0x004) != 0 {
-        let _ = call_global(scope, global, "__moArm", &[]);
-    }
-    post_remove_scan_reactions_ex(scope, global, sr_arr, c_v, scan_ok, bits, c_is_elem);
-    crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(scope, this, false);
-    if c_is_elem {
-        crate::webidl::html::forms_act::enforce_radio_group_on_subtree_remove(scope, c);
-    }
-    crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
-    if (bits & 0x800) != 0 {
-        crate::webidl::html::html_controls_sel::maybe_ask_select_reset(scope, global, this, None);
-    }
-    if (bits & 0x1000) != 0 {
-        sync_doc_base_uri(scope, global);
-    }
-    if (bits & 0x2000) != 0 {
-        crate::webidl::cssom::css_state::clear_modal_if_dialog(scope, global, c);
-    }
-    if (bits & 0x4000) != 0 {
-        crate::webidl::cssom::css_state::on_link_removed(scope, global, c);
-    }
-    if c_is_elem && elem_special_kind(scope, global, sr_arr, c) == ELEM_KIND_STYLE {
-        crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, c);
-    } else if (bits & 0x020) != 0
-        && let Some(y_arr) = scan_ok
-            .and_then(|o| get_prop(scope, o, "y"))
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            for i in 0..y_arr.length() {
-                if let Some(nid_v) = y_arr.get_index(scope, i) {
-                    let w = nid_v
-                        .int32_value(scope)
-                        .map(|id| wrap_nid_fast(scope, global, id))
-                        .unwrap_or_else(|| wrap_node(scope, global, nid_v));
-                    if let Ok(st_el) = Local::<v8::Object>::try_from(w) {
-                        crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, st_el);
-                    }
-                }
-            }
-        }
-    if this_kind == ELEM_KIND_STYLE {
-        crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, this);
-    }
-    super::named_access::sync_node_non_main_doc_for_children(scope, this, &[c]);
+    };
+    super::domcore_scan::finish_remove_child_native(
+        scope,
+        global,
+        sr_arr,
+        this,
+        this_kind,
+        this_tag_id,
+        c,
+        cnid_i,
+        c_brand,
+        c_is_elem,
+        &payload,
+    );
     rv.set(c_v);
 });
 

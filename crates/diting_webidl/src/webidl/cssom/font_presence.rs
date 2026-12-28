@@ -351,6 +351,26 @@ webidl_cb!(fn cb_font_box(scope, global, args, mut rv) {
     }
 });
 
+fn next_shadow_crossing_parent<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    n: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(p) =
+        get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        && !p.strict_equals(n.into())
+    {
+        return Some(p);
+    }
+    if get_prop(scope, n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(11)
+        && let Some(h) =
+            get_prop(scope, n, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        && !h.strict_equals(n.into())
+    {
+        return Some(h);
+    }
+    None
+}
+
 fn iframe_doc_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -369,12 +389,15 @@ fn iframe_doc_impl<'s>(
         }
     }
     let mut cur = Some(el);
-    while let Some(n) = cur {
+    for _ in 0..4096 {
+        let Some(n) = cur else {
+            break;
+        };
         if get_prop(scope, n, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
             return get_prop(scope, n, "_ownerDoc")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         }
-        cur = get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = next_shadow_crossing_parent(scope, n);
     }
     None
 }
@@ -556,11 +579,14 @@ pub(crate) fn is_iframe_doc_fast(
         }
     }
     let mut cur = Some(el);
-    while let Some(n) = cur {
+    for _ in 0..4096 {
+        let Some(n) = cur else {
+            break;
+        };
         if get_prop(scope, n, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
             return get_prop(scope, n, "_ownerDoc").is_some_and(|v| v.is_object() && !v.is_null());
         }
-        cur = get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = next_shadow_crossing_parent(scope, n);
     }
     false
 }

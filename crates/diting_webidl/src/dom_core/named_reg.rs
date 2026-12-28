@@ -253,6 +253,9 @@ impl NamedRegistry {
     /// connectivity when `register` is requested separately; this helper is
     /// the unconditional strip half.
     pub(crate) fn unregister_subtree(&mut self, dom: &DomTree, root: NodeId) -> NamedDelta {
+        if self.by_nid.is_empty() {
+            return NamedDelta::default();
+        }
         let mut delta = NamedDelta::default();
         let mut walk = vec![root];
         walk.extend(dom.descendants(root));

@@ -82,6 +82,16 @@ fn sample_quad(x0: f64, y0: f64, cx: f64, cy: f64, x: f64, y: f64) -> [[f64; 2];
     pts
 }
 
+static UNIT_CIRCLE_64: std::sync::LazyLock<[(f64, f64); 64]> = std::sync::LazyLock::new(|| {
+    let mut out = [(0.0, 0.0); 64];
+    let inv_n = 1.0 / 64.0;
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let (sa, ca) = (std::f64::consts::TAU * ((idx + 1) as f64) * inv_n).sin_cos();
+        *slot = (ca, sa);
+    }
+    out
+});
+
 #[allow(clippy::too_many_arguments)]
 fn sample_ellipse_pts(
     x: f64,
@@ -107,6 +117,26 @@ fn sample_ellipse_pts(
         let d = (start - end).rem_euclid(tau);
         if d == 0.0 { 0.0 } else { -d }
     };
+    if rot == 0.0 {
+        if start == 0.0 && sweep == tau && (rx != 0.0 || ry != 0.0) {
+            for (slot, &(ca, sa)) in out[..64].iter_mut().zip(UNIT_CIRCLE_64.iter()) {
+                *slot = [x + rx * ca, y + ry * sa];
+            }
+            return ([x + rx, y], 64);
+        }
+        let (s0, c0) = start.sin_cos();
+        let p0 = [x + rx * c0, y + ry * s0];
+        if sweep == 0.0 || (rx == 0.0 && ry == 0.0) {
+            return (p0, 0);
+        }
+        let n = ((sweep.abs() / (std::f64::consts::PI / 32.0)).ceil() as usize).clamp(8, 256);
+        let inv_n = 1.0 / (n as f64);
+        for (idx, slot) in out[..n].iter_mut().enumerate() {
+            let (sa, ca) = (start + sweep * ((idx + 1) as f64) * inv_n).sin_cos();
+            *slot = [x + rx * ca, y + ry * sa];
+        }
+        return (p0, n);
+    }
     let (sin_r, cos_r) = rot.sin_cos();
     let pt_at = |a: f64| -> [f64; 2] {
         let (sa, ca) = a.sin_cos();
@@ -175,6 +205,7 @@ fn compute_arc_to(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NativePath2D {
     pub(crate) subs: Vec<SubPath>,
+    spare_pts: Vec<[f64; 2]>,
     pub(crate) cur_sub: Option<usize>,
     pub(crate) cx: f64,
     pub(crate) cy: f64,
@@ -188,7 +219,12 @@ pub(crate) struct NativePath2D {
 impl NativePath2D {
     #[inline]
     pub(crate) fn clear(&mut self) {
-        self.subs.clear();
+        if let Some(mut first) = self.subs.drain(..).next()
+            && first.pts.capacity() <= 4096
+        {
+            first.pts.clear();
+            self.spare_pts = first.pts;
+        }
         self.cur_sub = None;
         self.cx = 0.0;
         self.cy = 0.0;
@@ -208,7 +244,11 @@ impl NativePath2D {
     #[inline]
     pub(crate) fn move_to(&mut self, x: f64, y: f64) {
         if self.subs.len() < MAX_PATH_SUBS && self.total_pts < MAX_PATH_TOTAL_PTS {
-            let mut pts = Vec::with_capacity(8);
+            let mut pts = if self.spare_pts.capacity() > 0 {
+                std::mem::take(&mut self.spare_pts)
+            } else {
+                Vec::with_capacity(8)
+            };
             pts.push([x, y]);
             let idx = self.subs.len();
             self.subs.push(SubPath { pts, closed: false });
@@ -250,6 +290,10 @@ impl NativePath2D {
 
     #[inline]
     pub(crate) fn line_to(&mut self, x: f64, y: f64) {
+        if self.subs.is_empty() {
+            self.move_to(x, y);
+            return;
+        }
         self.ensure_cur();
         self.push_pts(&[[x, y]]);
         self.cx = x;

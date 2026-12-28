@@ -208,9 +208,12 @@ webidl_cb!(pub(super) fn cb_nodelevel_get(scope, args, mut rv) -> Option<()> {
     }
 });
 
-webidl_cb!(pub(super) fn cb_nodelevel_set(scope, args) -> Option<()> {
-    let this = args.this();
-    let data_v = args.data();
+pub(crate) fn nodelevel_set_from_data(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    data_v: Local<'_, v8::Value>,
+    val: Local<'_, v8::Value>,
+) {
     if data_v.is_int32()
         && let Some(packed) = data_v.int32_value(scope)
     {
@@ -220,34 +223,25 @@ webidl_cb!(pub(super) fn cb_nodelevel_set(scope, args) -> Option<()> {
         {
             if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
                 if tag == 15 {
-                    crate::webidl::dom::domcore_node::node_text_content_set_impl(
-                        scope,
-                        this,
-                        args.get(0),
-                    );
+                    crate::webidl::dom::domcore_node::node_text_content_set_impl(scope, this, val);
                 }
-                return None;
+                return;
             }
-            if (brand & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
+            if (brand
+                & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
                 != 0
                 && (brand & crate::dom_wrapper::DOM_BRAND_CDATA) == 0
             {
                 match tag {
                     15 => {
                         crate::webidl::dom::domcore_node::node_text_content_set_impl(
-                            scope,
-                            this,
-                            args.get(0),
+                            scope, this, val,
                         );
-                        return None;
+                        return;
                     }
                     16 => {
-                        crate::webidl::dom::domcore_node::node_value_set_impl(
-                            scope,
-                            this,
-                            args.get(0),
-                        );
-                        return None;
+                        crate::webidl::dom::domcore_node::node_value_set_impl(scope, this, val);
+                        return;
                     }
                     _ => {}
                 }
@@ -255,27 +249,31 @@ webidl_cb!(pub(super) fn cb_nodelevel_set(scope, args) -> Option<()> {
         }
     }
     let global = scope.get_current_context().global(scope);
-    let data = read_nl_slot(scope, global, data_v)?;
-    let entry = nl_resolve_entry(scope, data, this)?;
+    let Some(data) = read_nl_slot(scope, global, data_v) else {
+        return;
+    };
+    let Some(entry) = nl_resolve_entry(scope, data, this) else {
+        return;
+    };
     if entry.is_int32() {
         match entry.int32_value(scope) {
             Some(15) => {
-                crate::webidl::dom::domcore_node::node_text_content_set_impl(
-                    scope,
-                    this,
-                    args.get(0),
-                );
+                crate::webidl::dom::domcore_node::node_text_content_set_impl(scope, this, val);
             }
             Some(16) => {
-                crate::webidl::dom::domcore_node::node_value_set_impl(scope, this, args.get(0));
+                crate::webidl::dom::domcore_node::node_value_set_impl(scope, this, val);
             }
             _ => {}
         }
-        return None;
+        return;
     }
     if let Some(sf) = as_fn(entry) {
-        let _ = sf.call(scope, this.into(), &[args.get(0)]);
+        let _ = sf.call(scope, this.into(), &[val]);
     }
+}
+
+webidl_cb!(pub(super) fn cb_nodelevel_set(scope, args) {
+    nodelevel_set_from_data(scope, args.this(), args.data(), args.get(0));
 });
 
 webidl_cb!(pub(super) fn cb_nodelevel_method(scope, args, mut rv) -> Option<()> {
@@ -452,6 +450,7 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
             ("textContent", Some(12)) => {
                 Some(crate::webidl::dom::domcore_node::cb_nl_text_content_get)
             }
+            ("nodeValue", Some(13)) => Some(crate::webidl::dom::domcore_node::cb_nl_node_value_get),
             _ => None,
         };
         let get_cb = specialized_get.unwrap_or(cb_nodelevel_get);
@@ -472,13 +471,24 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
                     continue;
                 };
                 let gf = make_native_fn(scope, get_cb, &format!("get {name}"), 0, Some(slot));
-                let sf = make_native_fn(
-                    scope,
-                    cb_nodelevel_set,
-                    &format!("set {name}"),
-                    1,
-                    Some(set_slot),
-                );
+                let sf = if name == "nodeValue" && base_set.int32_value(scope) == Some(16) {
+                    crate::webidl::finalize::finalize_window::make_native_fn_fast(
+                        scope,
+                        cb_nodelevel_set,
+                        crate::webidl::dom::domcore_elem_fast_api::FAST_NODE_VALUE_SET.as_slice(),
+                        "set nodeValue",
+                        1,
+                        Some(set_slot),
+                    )
+                } else {
+                    make_native_fn(
+                        scope,
+                        cb_nodelevel_set,
+                        &format!("set {name}"),
+                        1,
+                        Some(set_slot),
+                    )
+                };
                 define_accessor(scope, h, np, k, gf, sf, true, true);
             }
             _ => {
