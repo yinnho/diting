@@ -130,6 +130,8 @@ jobs:
             -isystemthird_party/libc++/src/include \
             -isystemthird_party/libc++abi/src/include \
             -D_LIBCPP___TYPE_TRAITS_ALIGNED_UNION_H \
+            -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE \
+            -DV8_TYPED_ARRAY_MAX_SIZE_IN_HEAP=64 \
             --target=aarch64-linux-android \
             ${BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android} \
             src/binding.hpp
