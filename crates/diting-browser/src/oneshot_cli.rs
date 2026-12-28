@@ -324,6 +324,8 @@ fn subcommand_help(cmd: &str) -> &'static str {
              --wait-ms <MS>            extra settle delay in milliseconds\n  \
              --timeout <MS>            navigation timeout in milliseconds\n  \
              --max-chars <N>           character limit (0 = unlimited, default: 0)\n  \
+             --width <PX>              viewport width in CSS px (default: 1280)\n  \
+             --height <PX>             viewport height in CSS px (default: 800)\n  \
              --disable-css             skip external stylesheet downloads\n  \
              --proxy                   route via configured proxy\n  \
              --json                    wrap response as full JSON\n  \
@@ -343,6 +345,8 @@ fn subcommand_help(cmd: &str) -> &'static str {
              --wait-ms <MS>            extra settle delay in milliseconds\n  \
              --timeout <MS>            navigation timeout in milliseconds\n  \
              --max-chars <N>           character limit (0 = unlimited, default: 0)\n  \
+             --width <PX>              viewport width in CSS px (default: 1280)\n  \
+             --height <PX>             viewport height in CSS px (default: 800)\n  \
              --disable-css             skip external stylesheet downloads\n  \
              --raw                     keep unsanitized content\n  \
              --proxy                   route via configured proxy\n  \
@@ -360,6 +364,8 @@ fn subcommand_help(cmd: &str) -> &'static str {
              --wait-until <COND>       domcontentloaded | load | networkidle | domstable\n  \
              --timeout <MS>            navigation timeout in milliseconds\n  \
              --max-chars <N>           character limit (0 = unlimited, default: 0)\n  \
+             --width <PX>              viewport width in CSS px (default: 1280)\n  \
+             --height <PX>             viewport height in CSS px (default: 800)\n  \
              --proxy                   route via configured proxy\n  \
              --json                    wrap response as full JSON"
         }
@@ -1388,5 +1394,14 @@ mod tests {
         assert!(!is_subcommand("serve"));
         assert!(!is_subcommand("mcp"));
         assert!(!is_subcommand("--help"));
+    }
+
+    #[test]
+    fn fetch_like_help_documents_viewport_flags() {
+        for verb in ["html", "markdown", "md", "text"] {
+            let help = subcommand_help(verb);
+            assert!(help.contains("--width"), "{verb} help missing --width");
+            assert!(help.contains("--height"), "{verb} help missing --height");
+        }
     }
 }
