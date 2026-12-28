@@ -572,6 +572,9 @@ pub(super) struct BrowserSession {
     /// The session thread's id — the key of the engine's zombie verdict
     /// (`diting::diting_js::runtime::is_zombie_thread`).
     pub(super) thread: std::thread::ThreadId,
+    /// Numeric worker pool slot ID (`diting-iso-w{worker_id}`), exposed in
+    /// logs and `/session/list` so native thread samples map 1:1 to sessions.
+    pub(super) worker_id: u64,
     /// Last time a snapshot was captured for this session (drives debounced
     /// incremental crash-recovery snapshots for non-persistent sessions).
     pub(super) last_snapshot_at: Option<Instant>,

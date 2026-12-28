@@ -738,6 +738,23 @@ impl SessionActor {
                     .map(|f| in_flight_row(f, now_ms))
                     .collect::<Vec<_>>()
             );
+            // Live streaming fetches whose headers already landed (so `in_flight`
+            // is empty) while the response body reader stays alive on `bg-net-rt`.
+            let live_streams = page.inner.active_live_fetch_streams();
+            payload["live_streams"] = json!(
+                live_streams
+                    .iter()
+                    .map(|s| json!({
+                        "id": s.id,
+                        "url": s.url,
+                        "method": s.method,
+                        "status": s.status,
+                        "age_ms": now_ms.saturating_sub(s.started_ms),
+                        "received_bytes": s.received_bytes,
+                        "net_done": s.net_done,
+                    }))
+                    .collect::<Vec<_>>()
+            );
             // Anti-bot challenges answer 200, so they
             // hide among successful rows — surface the
             // count at the top level so an agent that

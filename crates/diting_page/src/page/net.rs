@@ -226,6 +226,15 @@ impl Page {
         self.http_client.scripted_in_flight()
     }
 
+    /// Live streaming fetches whose response headers already arrived (so
+    /// `scripted_in_flight()` is empty) while their body stream remains open.
+    pub fn active_live_fetch_streams(&self) -> Vec<diting_js::LiveFetchStreamInfo> {
+        self.js
+            .as_ref()
+            .map(diting_js::runtime::JsRuntime::active_live_fetch_streams)
+            .unwrap_or_default()
+    }
+
     /// Hard block from `Network.setBlockedURLs`: matched resources fail
     /// outright (Chrome semantics — no pause, no client round trip).
     /// `pub(crate)`: render-path fetchers outside this module (screenshot

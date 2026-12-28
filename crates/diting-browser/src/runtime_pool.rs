@@ -280,7 +280,7 @@ impl<T> IsolateWorkerPool<T> {
         dedicated: bool,
         max_contexts: usize,
         spawn_worker: F,
-    ) -> Result<std::thread::ThreadId, String>
+    ) -> Result<(std::thread::ThreadId, u64), String>
     where
         F: FnOnce(
             u64,
@@ -316,7 +316,7 @@ impl<T> IsolateWorkerPool<T> {
                         w.shared
                             .active_atomic
                             .store(w.active_sessions, Ordering::Release);
-                        return Ok(w.thread_id);
+                        return Ok((w.thread_id, w.id));
                     }
                     Err(mpsc::error::TrySendError::Closed(returned)) => {
                         inner.workers[idx].closing = true;
@@ -362,7 +362,7 @@ impl<T> IsolateWorkerPool<T> {
             return Err(format!("isolate worker {worker_id} launch failed: {err}"));
         }
         inner.workers.push(entry);
-        Ok(thread_id)
+        Ok((thread_id, worker_id))
     }
 
     /// Decrement `worker_id`'s active count under the pool lock. When it hits
@@ -387,7 +387,6 @@ impl<T> IsolateWorkerPool<T> {
         }
     }
 
-    #[cfg(test)]
     fn worker_count(&self) -> usize {
         self.inner
             .lock()
@@ -438,7 +437,7 @@ pub(crate) fn clear_session_quarantine(session_id: &str) {
 }
 
 /// Schedule `launch` onto an isolate worker thread and return that OS thread's
-/// [`std::thread::ThreadId`].
+/// `(ThreadId, worker_id)` (`diting-iso-w{worker_id}`).
 ///
 /// When `dedicated` is `true` or `DITING_CONTEXTS_PER_ISOLATE <= 1`, spawns a
 /// cordoned 1:1 worker thread (exact legacy behavior). Otherwise packs up to
@@ -446,7 +445,7 @@ pub(crate) fn clear_session_quarantine(session_id: &str) {
 pub(crate) fn spawn_session(
     launch: SessionLaunch,
     dedicated: bool,
-) -> Result<std::thread::ThreadId, String> {
+) -> Result<(std::thread::ThreadId, u64), String> {
     let max_contexts = diting::env_knobs::contexts_per_isolate();
     POOL.checkout_or_spawn(
         WorkerJob::Session(Box::new(launch)),
@@ -454,6 +453,11 @@ pub(crate) fn spawn_session(
         max_contexts,
         spawn_worker_thread,
     )
+}
+
+/// Number of currently live isolate worker threads (`diting-iso-w*`) in the pool.
+pub(crate) fn active_worker_count() -> usize {
+    POOL.worker_count()
 }
 
 /// Schedule a stateless oneshot V8 page future directly onto the unified
@@ -781,6 +785,7 @@ mod tests {
             },
         )
         .expect("mock worker spawn must succeed")
+        .0
     }
 
     #[test]
@@ -1023,5 +1028,35 @@ mod tests {
         );
         assert!(res.is_err(), "spawn error must propagate cleanly: {res:?}");
         assert_eq!(pool.worker_count(), 0);
+    }
+
+    #[test]
+    fn checkout_or_spawn_returns_matching_worker_id_for_diagnostics() {
+        let pool = IsolateWorkerPool::<String>::new();
+        let workers: Arc<Mutex<Vec<MockWorker>>> = Arc::new(Mutex::new(Vec::new()));
+        let w_clone = Arc::clone(&workers);
+        let (tid, wid) = pool
+            .checkout_or_spawn(
+                "s_diag".to_string(),
+                true,
+                4,
+                move |id, shared, launch_rx, shutdown_rx, use_shared_isolate| {
+                    let thread_id = fresh_thread_id();
+                    w_clone.lock().unwrap().push(MockWorker {
+                        id,
+                        thread_id,
+                        shared,
+                        launch_rx,
+                        shutdown_rx,
+                        use_shared_isolate,
+                    });
+                    Ok(thread_id)
+                },
+            )
+            .expect("spawn must succeed");
+        let w = workers.lock().unwrap();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].id, wid);
+        assert_eq!(w[0].thread_id, tid);
     }
 }

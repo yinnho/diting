@@ -674,14 +674,19 @@ impl SessionManager {
         if !diting::diting_js::runtime::is_zombie_realm(s.thread, s.nav_frame.realm_id()) {
             return false;
         }
+        let worker_id = s.worker_id;
         let account_shell = self.build_account_shell_from_live(session_id, true);
         crate::runtime_pool::quarantine_session_for_dedicated_worker(session_id);
         if account_shell.is_some() {
             tracing::warn!(
+                worker = %format!("diting-iso-w{worker_id}"),
                 "session {session_id}: zombie realm (terminate swallowed) — dropped (account recovery shell kept)"
             );
         } else {
-            tracing::warn!("session {session_id}: zombie realm (terminate swallowed) — dropped");
+            tracing::warn!(
+                worker = %format!("diting-iso-w{worker_id}"),
+                "session {session_id}: zombie realm (terminate swallowed) — dropped"
+            );
         }
         self.close_inner(session_id, false);
         if let Some(shell) = account_shell {

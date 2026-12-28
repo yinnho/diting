@@ -1086,6 +1086,8 @@ fn health_body() -> serde_json::Value {
         "ua": ua,
         "tls": tls,
         "rss_bytes": release_mem::current_rss_bytes(),
+        "isolate_workers": runtime_pool::active_worker_count(),
+        "bg_net": diting::diting_js::bg_net_stats(),
         "capabilities": {
             "screenshot": cfg!(feature = "screenshot"),
             "authoring": cfg!(feature = "authoring"),

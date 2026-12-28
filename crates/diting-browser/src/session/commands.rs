@@ -1161,4 +1161,11 @@ pub struct SessionListEntry {
     /// it, read-only probes report [`SessionError::Dormant`].
     #[serde(default)]
     pub dormant: bool,
+    /// OS thread name (`diting-iso-w<N>`) hosting this live session so native
+    /// CPU samples map directly to the offending session without guessing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_thread: Option<String>,
+    /// Active `SharedIsolate` realm id when known (non-zero).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realm_id: Option<u64>,
 }

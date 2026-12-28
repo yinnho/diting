@@ -118,9 +118,19 @@ impl Page {
             // the throttle into a burst-only loop at ~75% duty (measured).
             // One burst per 200ms of wall whatever the slicing: 50ms work
             // over a 200ms spacing is the same quarter core, churn-proof.
-            let burst_due = self
-                .throttled_burst_mark
-                .is_none_or(|m| m.elapsed() >= tokio::time::Duration::from_millis(200));
+            // Foreground frozen realms keep 50ms / 200ms (25% duty) so heavy
+            // interactive SPAs continue making steady progress. Backgrounded
+            // idle tabs (`timer_background_level >= 1`) tighten to 50ms / 1s
+            // (5%) and 50ms / 2s (2.5% at level >= 2) so 8+ long-lived seller
+            // tabs cannot stack to 165-200% CPU while nobody is driving them.
+            let burst_spacing_ms = match self.timer_background_level {
+                0 => 200,
+                1 => 1_000,
+                _ => 2_000,
+            };
+            let burst_due = self.throttled_burst_mark.is_none_or(|m| {
+                m.elapsed() >= tokio::time::Duration::from_millis(burst_spacing_ms)
+            });
             let work_ms = 50u64.min(ms);
             if burst_due {
                 self.throttled_burst_mark = Some(tokio::time::Instant::now());
@@ -318,7 +328,14 @@ impl Page {
         // on the very storm it exists for. The signal is SUSTAINED duty:
         // two-fifths of a 30s window inside poll_event_loop is half a core
         // burned for half a minute, which no legitimate idle page does.
-        let hot = gained as u128 >= elapsed.as_nanos() * 2 / 5;
+        // Foreground trips at >=40% sustained duty; backgrounded idle tabs
+        // (`timer_background_level >= 1`, no command for >=30s) trip at >=20%
+        // so multiple idle SPAs cannot each sit at 30% unthrottled.
+        let hot = if self.timer_background_level == 0 {
+            gained as u128 >= elapsed.as_nanos() * 2 / 5
+        } else {
+            gained as u128 >= elapsed.as_nanos() / 5
+        };
         self.busy_mark = Some(BusyMark {
             start: now,
             active_ns: active,
@@ -359,14 +376,20 @@ impl Page {
                 limit_secs.saturating_mul(u64::from(max_exemptions)),
             );
             // Background tabs (timer_background_level > 0) receive no deep-backlog
-            // exemptions: an idle background tab burning >=40% CPU should throttle
+            // exemptions: an idle background tab burning >=20% CPU should throttle
             // immediately after one window instead of running 60-90s unthrottled.
+            // Also guard against a single huge overdue window (e.g. a 186s 99%
+            // burn observed in production logs) slipping past `mark.exempt_elapsed
+            // < max_exempt_dur` merely because `exempt_elapsed` started at 0.
+            let next_elapsed = mark.exempt_elapsed.saturating_add(elapsed);
+            let max_single_exempt_dur =
+                max_exempt_dur.saturating_add(tokio::time::Duration::from_secs(15));
             if self.timer_background_level == 0 && self.realm_has_deep_backlog() {
                 if mark.consecutive_exemptions < max_exemptions
                     && mark.exempt_elapsed < max_exempt_dur
+                    && next_elapsed <= max_single_exempt_dur
                 {
                     let next_count = mark.consecutive_exemptions.saturating_add(1);
-                    let next_elapsed = mark.exempt_elapsed.saturating_add(elapsed);
                     self.busy_mark = Some(BusyMark {
                         start: now,
                         active_ns: active,
@@ -706,6 +729,59 @@ mod tests {
         assert!(
             page.eval_busy_window(30, t1, a1),
             "backgrounded tab must throttle immediately on first hot window"
+        );
+        assert!(page.js_busy_frozen());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn background_busy_window_trips_at_20pct_while_foreground_allows_30pct() {
+        let mut page = super::super::tests::test_page();
+        page.navigate("about:blank").await.unwrap();
+        let _ = page.evaluate("1");
+        let t0 = tokio::time::Instant::now();
+        let w = tokio::time::Duration::from_secs(30);
+
+        // Foreground at 30% duty (9s / 30s) stays unthrottled (threshold is 40%).
+        page.set_timer_background(0);
+        assert!(!page.eval_busy_window(30, t0, 0));
+        let t1 = t0 + w;
+        assert!(
+            !page.eval_busy_window(30, t1, 9_000_000_000),
+            "foreground 30% duty must not trip 40% freeze"
+        );
+        assert!(!page.js_busy_frozen());
+
+        // Background level 1 at 25% duty (7.5s / 30s) trips the tighter 20% threshold.
+        page.set_timer_background(1);
+        let t2 = t1 + w;
+        assert!(
+            page.eval_busy_window(30, t2, 9_000_000_000 + 7_500_000_000),
+            "backgrounded idle tab at 25% duty must trip 20% freeze"
+        );
+        assert!(page.js_busy_frozen());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oversized_single_99pct_window_does_not_get_deep_backlog_exemption() {
+        let mut page = super::super::tests::test_page();
+        page.navigate("about:blank").await.unwrap();
+        let _ = page.evaluate(
+            "for (let i = 0; i < 400; i++) setTimeout(() => { const t = Date.now(); while (Date.now() - t < 1); }, 0);",
+        );
+        if let Some(js) = page.js.as_mut() {
+            let _ = js.run_event_loop_bounded(50).await;
+            assert!(js.realm_macrotask_backlog() > 20);
+        }
+
+        let t0 = tokio::time::Instant::now();
+        assert!(!page.eval_busy_window(30, t0, 0));
+
+        // A single 186s 99% burn must throttle immediately instead of granting
+        // a grace exemption just because `mark.exempt_elapsed` started at 0.
+        let t1 = t0 + tokio::time::Duration::from_secs(186);
+        assert!(
+            page.eval_busy_window(30, t1, 184_000_000_000),
+            "186s 99% burn must throttle immediately without exemption"
         );
         assert!(page.js_busy_frozen());
     }

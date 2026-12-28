@@ -793,8 +793,8 @@ impl SessionManager {
             || account.is_some()
             || persistent
             || pool::is_session_quarantined(session_id);
-        let thread = match pool::spawn_session(launch, dedicated) {
-            Ok(tid) => tid,
+        let (thread, worker_id) = match pool::spawn_session(launch, dedicated) {
+            Ok(pair) => pair,
             Err(err) => {
                 tracing::error!(
                     session = session_id,
@@ -803,6 +803,13 @@ impl SessionManager {
                 return false;
             }
         };
+        tracing::info!(
+            session = session_id,
+            worker = %format!("diting-iso-w{worker_id}"),
+            dedicated,
+            account = account.as_ref().map(|(_, n)| n.as_str()).unwrap_or(""),
+            "session worker bound"
+        );
 
         self.sessions.insert(
             session_id.to_string(),
@@ -817,6 +824,7 @@ impl SessionManager {
                 account,
                 nav_frame: nav_shared,
                 thread,
+                worker_id,
                 last_snapshot_at: None,
                 cdp_context,
                 drop_snapshot_on_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
@@ -1413,6 +1421,11 @@ impl SessionManager {
                 persistent: s.persistent,
                 url: Some(s.nav_frame.live_url()),
                 dormant: false,
+                worker_thread: Some(format!("diting-iso-w{}", s.worker_id)),
+                realm_id: {
+                    let rid = s.nav_frame.realm_id();
+                    (rid > 0).then_some(rid)
+                },
             })
             .collect();
         out.extend(self.dormant.iter().map(|(id, d)| SessionListEntry {
@@ -1428,6 +1441,8 @@ impl SessionManager {
             persistent: d.persistent,
             url: d.url.clone(),
             dormant: true,
+            worker_thread: None,
+            realm_id: None,
         }));
         out.sort_by_key(|e| e.idle_secs);
         out
@@ -1464,6 +1479,7 @@ mod evict_idle_tests {
             account: None,
             nav_frame: std::sync::Arc::new(NavFrameShared::default()),
             thread: std::thread::current().id(),
+            worker_id: 0,
             last_snapshot_at: None,
             cdp_context: false,
             drop_snapshot_on_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
