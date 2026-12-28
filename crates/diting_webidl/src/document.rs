@@ -3,7 +3,7 @@
 //! `WebidlRealmState` via `Rc` — zero `LayoutStyleHost` vtable hops.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use diting_dom::NodeId;
@@ -189,8 +189,119 @@ pub struct ScriptCtxRegistry {
     by_referrer_opts: HashMap<String, diting_runtime::modules::ScriptHostOptions>,
     by_script_id: HashMap<i32, diting_runtime::modules::ScriptHostOptions>,
     script_sources: HashMap<i32, String>,
+    script_source_order: VecDeque<i32>,
+    script_source_bytes: usize,
     doc_base_override: Option<String>,
     render_blocking_urls: std::collections::HashSet<String>,
+}
+
+const MAX_SCRIPT_SOURCES_COUNT: usize = 256;
+const MAX_SCRIPT_SOURCES_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const IFRAME_TEARDOWN_SCRIPT_SOURCES_BYTES: usize = 512 * 1024;
+
+/// Return `old_url`'s directory prefix when `old_url` is a real document URL
+/// distinct from `main_url` and strictly narrower than `main_url`'s directory.
+pub(crate) fn iframe_sub_dir_prefix<'a>(
+    old_url: &'a str,
+    main_url: Option<&str>,
+) -> Option<&'a str> {
+    if old_url.is_empty()
+        || old_url == "about:blank"
+        || old_url == "about:srcdoc"
+        || main_url.is_some_and(|m| m == old_url)
+    {
+        return None;
+    }
+    let idir = url_dir_prefix(old_url)?;
+    let main_dir = main_url.and_then(url_dir_prefix);
+    main_dir
+        .is_none_or(|mdir| idir != mdir && (idir.len() > mdir.len() || !mdir.starts_with(idir)))
+        .then_some(idir)
+}
+
+pub(crate) fn url_dir_prefix(url: &str) -> Option<&str> {
+    let clean = url.split(['?', '#']).next()?;
+    let scheme_end = clean.find("://")?;
+    let after_scheme = scheme_end + 3;
+    let path_start = clean[after_scheme..].find('/')? + after_scheme;
+    let last_slash = clean.rfind('/')?;
+    (last_slash >= path_start).then_some(&clean[..=last_slash])
+}
+
+/// Extract `@import` target URLs from CSS text (`@import "..."` or `@import url(...)`).
+pub(crate) fn extract_css_import_urls(css: &str, out: &mut Vec<String>) {
+    if css.len() < 8
+        || !css
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"@import"))
+    {
+        return;
+    }
+    let lower = css.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("@import") {
+        let idx = pos + rel + 7;
+        let rest = css[idx..].trim_start();
+        let target = rest
+            .strip_prefix("url(")
+            .or_else(|| rest.strip_prefix("URL("))
+            .map(str::trim_start)
+            .unwrap_or(rest);
+        if let Some(&first) = target.as_bytes().first() {
+            let raw = if first == b'"' || first == b'\'' {
+                target[1..]
+                    .find(first as char)
+                    .map_or("", |e| &target[1..1 + e])
+            } else {
+                let end = target
+                    .find(|c: char| c == ')' || c == ';' || c.is_ascii_whitespace())
+                    .unwrap_or(target.len());
+                &target[..end]
+            };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && out.len() < 32 {
+                out.push(trimmed.to_string());
+            }
+        }
+        pos = idx;
+    }
+}
+
+/// Transitively expand a set of stylesheet URLs through `@import` rules
+/// stored in `sheets` (bounded at 128 total URLs).
+pub(crate) fn expand_css_imports_in_sheets(
+    urls: &mut std::collections::HashSet<String>,
+    sheets: &crate::dom_core::VersionedExtSheets,
+) {
+    let mut queue: Vec<String> = urls.iter().cloned().collect();
+    let mut raw_imports = Vec::new();
+    while let Some(cur) = queue.pop() {
+        if urls.len() >= 128 {
+            break;
+        }
+        let Some(css) = sheets.get(&cur) else {
+            continue;
+        };
+        raw_imports.clear();
+        extract_css_import_urls(css, &mut raw_imports);
+        if raw_imports.is_empty() {
+            continue;
+        }
+        let base = url::Url::parse(&cur).ok();
+        for raw in &raw_imports {
+            let resolved = base
+                .as_ref()
+                .and_then(|b| b.join(raw).ok())
+                .map(|u| u.to_string())
+                .or_else(|| url::Url::parse(raw).ok().map(|u| u.to_string()));
+            if let Some(abs) = resolved
+                && urls.insert(abs.clone())
+            {
+                queue.push(abs);
+            }
+        }
+    }
 }
 
 impl ScriptCtxRegistry {
@@ -288,8 +399,92 @@ impl ScriptCtxRegistry {
     }
 
     pub fn register_script_source(&mut self, script_id: i32, source: &str) {
-        if script_id > 0 && source.len() <= 65_536 && self.script_sources.len() < 512 {
-            self.script_sources.insert(script_id, source.to_string());
+        if script_id <= 0 || source.len() > 65_536 {
+            return;
+        }
+        if let Some(prev) = self.script_sources.remove(&script_id) {
+            self.script_source_bytes = self.script_source_bytes.saturating_sub(prev.len());
+            if let Some(pos) = self
+                .script_source_order
+                .iter()
+                .position(|&id| id == script_id)
+            {
+                self.script_source_order.remove(pos);
+            }
+        }
+        while self.script_sources.len() >= MAX_SCRIPT_SOURCES_COUNT
+            || self.script_source_bytes.saturating_add(source.len())
+                > MAX_SCRIPT_SOURCES_TOTAL_BYTES
+        {
+            let Some(oldest) = self.script_source_order.pop_front() else {
+                self.script_sources.clear();
+                self.script_source_bytes = 0;
+                break;
+            };
+            if let Some(removed) = self.script_sources.remove(&oldest) {
+                self.script_source_bytes = self.script_source_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.script_source_bytes = self.script_source_bytes.saturating_add(source.len());
+        self.script_source_order.push_back(script_id);
+        self.script_sources.insert(script_id, source.to_string());
+    }
+
+    fn remove_script_source(&mut self, script_id: i32) {
+        if let Some(removed) = self.script_sources.remove(&script_id) {
+            self.script_source_bytes = self.script_source_bytes.saturating_sub(removed.len());
+        }
+    }
+
+    /// Prune disposed iframe script IDs and iframe-scoped URLs so old suites'
+    /// raw JS sources and script-host option maps do not accumulate across runs.
+    pub fn prune_iframe_scripts(
+        &mut self,
+        script_ids: &[i32],
+        old_url: Option<&str>,
+        main_url: Option<&str>,
+    ) {
+        for &sid in script_ids {
+            self.by_script_id.remove(&sid);
+            self.remove_script_source(sid);
+        }
+        if let Some(url) = old_url.filter(|u| {
+            !u.is_empty()
+                && *u != "about:blank"
+                && *u != "about:srcdoc"
+                && main_url.is_none_or(|m| m != *u)
+        }) {
+            let sub_dir = iframe_sub_dir_prefix(url, main_url);
+            let matches_iframe =
+                |cand: &str| cand == url || sub_dir.is_some_and(|dir| cand.starts_with(dir));
+            self.by_referrer
+                .retain(|k, m| !matches_iframe(k) && !matches_iframe(&m.base_url));
+            self.by_referrer_opts
+                .retain(|k, o| !matches_iframe(k) && !matches_iframe(&o.base_url));
+            let mut dead_sids = Vec::new();
+            self.by_script_id.retain(|&sid, o| {
+                if matches_iframe(&o.base_url) {
+                    dead_sids.push(sid);
+                    false
+                } else {
+                    true
+                }
+            });
+            for sid in dead_sids {
+                self.remove_script_source(sid);
+            }
+        }
+        while self.script_source_bytes > IFRAME_TEARDOWN_SCRIPT_SOURCES_BYTES {
+            let Some(oldest) = self.script_source_order.pop_front() else {
+                self.script_sources.clear();
+                self.script_source_bytes = 0;
+                break;
+            };
+            self.remove_script_source(oldest);
+        }
+        if self.script_source_order.len() > self.script_sources.len().saturating_mul(2).max(64) {
+            self.script_source_order
+                .retain(|id| self.script_sources.contains_key(id));
         }
     }
 
@@ -654,6 +849,21 @@ pub fn register_script_source(scope: &v8::PinScope<'_, '_>, script_id: i32, sour
     });
 }
 
+pub(crate) fn prune_script_ctx_for_iframe(
+    scope: &v8::PinScope<'_, '_>,
+    script_ids: &[i32],
+    old_url: Option<&str>,
+) {
+    let main_url = document_url(scope);
+    let _ = with_realm(scope, |st| {
+        st.script_ctx.borrow().borrow_mut().prune_iframe_scripts(
+            script_ids,
+            old_url,
+            main_url.as_deref(),
+        );
+    });
+}
+
 pub(crate) fn lookup_script_source_line(
     scope: &v8::PinScope<'_, '_>,
     script_id: i32,
@@ -757,4 +967,60 @@ pub fn capture_active_script_options(
         None
     })
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_ctx_caps_sources_and_prunes_disposed_iframe_scripts() {
+        let mut reg = ScriptCtxRegistry::default();
+        let main = "https://speedometer.test/index.html";
+        let suite = "https://speedometer.test/resources/todomvc/react/index.html";
+        let suite_js = "https://speedometer.test/resources/todomvc/react/app.js";
+        let main_js = "https://speedometer.test/resources/main.mjs";
+
+        reg.register(main_js, main, "n-main");
+        reg.register(suite_js, suite, "n-suite");
+        reg.register_script_id_opts(
+            10,
+            diting_runtime::modules::ScriptHostOptions {
+                base_url: main.to_string(),
+                ..Default::default()
+            },
+        );
+        reg.register_script_id_opts(
+            20,
+            diting_runtime::modules::ScriptHostOptions {
+                base_url: suite.to_string(),
+                ..Default::default()
+            },
+        );
+        reg.register_script_source(10, "const mainRunner = 1;");
+        reg.register_script_source(20, "const suiteBundle = 2;");
+
+        // Register > 2 MiB of sources to verify FIFO byte cap.
+        let big = "x".repeat(40_000);
+        for sid in 100..180 {
+            reg.register_script_source(sid, &big);
+        }
+        assert!(
+            reg.script_source_bytes <= MAX_SCRIPT_SOURCES_TOTAL_BYTES,
+            "script_source_bytes={} exceeded cap",
+            reg.script_source_bytes
+        );
+
+        reg.prune_iframe_scripts(&[20], Some(suite), Some(main));
+        assert!(reg.options_for_script_ids(&[20]).is_none());
+        assert!(reg.lookup_script_source_line(20, 1).is_none());
+        assert!(reg.options_for_referrer(suite_js).is_none());
+        assert!(reg.options_for_script_ids(&[10]).is_some());
+        assert!(reg.options_for_referrer(main_js).is_some());
+        assert!(
+            reg.script_source_bytes <= IFRAME_TEARDOWN_SCRIPT_SOURCES_BYTES,
+            "teardown trim left {} bytes",
+            reg.script_source_bytes
+        );
+    }
 }

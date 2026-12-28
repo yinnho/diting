@@ -170,6 +170,29 @@ pub fn clear_thread_text_caches() {
     crate::scrollbars::reset();
 }
 
+/// Thresholded cross-suite trim of thread-local text shaping/token caches and
+/// global text raster cache on iframe teardown: keeps small single-suite
+/// working sets warm while preventing multi-suite RSS growth.
+pub fn trim_thread_text_caches() {
+    const ADVANCE_TRIM_BUCKETS: usize = 32;
+    const ADVANCE_TRIM_ENTRIES: usize = 8_192;
+    const RASTER_TRIM_BYTES: usize = 4 * 1024 * 1024;
+    ADVANCE_CACHE.with(|cache| {
+        let should_clear = {
+            let m = cache.borrow();
+            m.len() > ADVANCE_TRIM_BUCKETS
+                || m.values().map(FxHashMap::len).sum::<usize>() > ADVANCE_TRIM_ENTRIES
+        };
+        if should_clear {
+            let mut m = cache.borrow_mut();
+            m.clear();
+            m.shrink_to_fit();
+        }
+    });
+    wrap::trim_run_tokens_cache();
+    raster::trim_raster_cache_if_above(RASTER_TRIM_BYTES);
+}
+
 impl FontBook {
     /// Load a book from TTF/OTF bytes. Returns `None` if either face fails
     /// to parse (truncated file, wrong magic, …).
@@ -871,6 +894,28 @@ mod thread_cache_tests {
         assert_eq!(
             book.advance_width("hello world", 16.0, false, false, None),
             w_before
+        );
+    }
+
+    #[test]
+    fn trim_thread_text_caches_keeps_small_sets_and_evicts_oversized_sets() {
+        let _held = super::tests::isolated();
+        clear_thread_text_caches();
+        let book = crate::diting_fonts::font_book();
+        let _ = book.advance_width("small", 14.0, false, false, None);
+        trim_thread_text_caches();
+        assert!(
+            ADVANCE_CACHE.with(|c| !c.borrow().is_empty()),
+            "small single-suite working set must remain warm"
+        );
+        // Exceed bucket threshold (>32 buckets) and verify trim reclaims.
+        for i in 0..40 {
+            let _ = book.advance_width("tok", 10.0 + i as f32, false, false, None);
+        }
+        trim_thread_text_caches();
+        assert!(
+            ADVANCE_CACHE.with(|c| c.borrow().is_empty()),
+            "oversized cross-suite advance cache must be trimmed"
         );
     }
 }

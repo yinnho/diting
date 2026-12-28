@@ -4,11 +4,20 @@
 //! layering audit's god-file cap while keeping all dirty-tracking logic in one
 //! cohesive place.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::tree::NodeId;
+use diting_selectors::parser::{Combinator, Component, Selector, SelectorList};
+use rustc_hash::FxHashSet;
+
+use super::match_index::RuleMatchSets;
+use super::rule_compile::CompiledRule;
+use super::{DitingSelector, PseudoClass};
+use crate::tree::{DomTree, DomTreeInner, NodeId};
 
 const ZONE_ANCHOR_CAP: usize = 2048;
+/// Cap on per-window scoped state-node anchors (`state_nodes`). Exceeding it
+/// degrades cleanly to `state = true` (unscoped state re-match).
+const STATE_NODES_CAP: usize = 32;
 /// Cap on per-window dirty node vectors (`roots`, `purge_roots`). Sized high
 /// enough that repeated `innerHTML` churn on a single container (e.g. 100
 /// iterations of TodoMVC `Adding100Items` producing ~60k ephemeral nodes) stays
@@ -45,9 +54,20 @@ pub(crate) struct MatchDirty {
     /// A child list or a text node changed somewhere: structural rules
     /// re-match inside the parent zones.
     pub(crate) structure: bool,
-    /// Hover/active/focus moved: state rules re-match document-wide.
+    /// Unscoped state change (`:target`, live control validity, detached
+    /// state anchor, or `state_nodes` cap overflow): state rules fall back
+    /// to anchor-bounded or document-wide re-match.
     pub(crate) state: bool,
-    /// A form control's live value/checkedness changed: wild rules only.
+    /// Exact nodes whose interaction/element state flipped (`tree/state.rs`).
+    /// Consumed for bounded zone re-probing when `!self.state`.
+    pub(crate) state_nodes: Vec<NodeId>,
+    /// Bitmask of `MatchDirty::STATE_KIND_*` changed by `state_nodes`.
+    pub(crate) state_kinds: u8,
+    /// True when any recorded transition in `state_nodes` can flip an
+    /// ancestor-propagating pseudo-class (`:hover`, `:active`, `:focus-within`,
+    /// `<form>:valid`/`:invalid`).
+    pub(crate) state_ancestors: bool,
+    /// A form control's live value/checkedness changed: live-dependent rules only.
     pub(crate) live: bool,
     /// Lowercased class tokens, ids and attribute names attribute writes
     /// changed: the rules reading them re-match inside the write zones.
@@ -80,10 +100,18 @@ pub(crate) struct MatchDirty {
 }
 
 impl MatchDirty {
+    pub(crate) const STATE_KIND_FOCUS: u8 = 1 << 0;
+    pub(crate) const STATE_KIND_HOVER: u8 = 1 << 1;
+    pub(crate) const STATE_KIND_ACTIVE: u8 = 1 << 2;
+    pub(crate) const STATE_KIND_OTHER: u8 = 1 << 3;
+
     fn overflow_to_full(&mut self) {
         self.full = true;
         self.roots.clear();
         self.purge_roots.clear();
+        self.state_nodes.clear();
+        self.state_kinds = 0;
+        self.state_ancestors = false;
         self.classes.clear();
         self.ids.clear();
         self.attrs.clear();
@@ -101,11 +129,47 @@ impl MatchDirty {
         *self = Self::default();
     }
 
+    #[inline]
+    pub(crate) fn has_state_change(&self) -> bool {
+        self.state || !self.state_nodes.is_empty()
+    }
+
+    /// Record exact state-changed nodes with their `STATE_KIND_*` bitmask and
+    /// whether ancestor-propagating pseudos can flip. Overflows cleanly to
+    /// `self.state = true` past [`STATE_NODES_CAP`].
+    pub(crate) fn note_state_nodes(&mut self, nodes: &[NodeId], kinds: u8, ancestors: bool) {
+        if self.full || self.state {
+            return;
+        }
+        if nodes.is_empty() {
+            self.state = true;
+            self.state_nodes.clear();
+            self.state_kinds = 0;
+            self.state_ancestors = false;
+            return;
+        }
+        self.state_kinds |= kinds;
+        self.state_ancestors |= ancestors;
+        for &id in nodes {
+            if self.state_nodes.contains(&id) {
+                continue;
+            }
+            if self.state_nodes.len() >= STATE_NODES_CAP {
+                self.state = true;
+                self.state_nodes.clear();
+                self.state_kinds = 0;
+                self.state_ancestors = false;
+                return;
+            }
+            self.state_nodes.push(id);
+        }
+    }
+
     pub(crate) fn any(&self) -> bool {
         self.full
             || self.freed
             || self.structure
-            || self.state
+            || self.has_state_change()
             || self.live
             || !self.roots.is_empty()
             || !self.purge_roots.is_empty()
@@ -250,6 +314,900 @@ impl MatchDirty {
     }
 }
 
+/// Minimal candidate zone shape needed to re-match a state-dependent CSS rule
+/// around a known set of changed/active anchor node(s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StateRuleReach {
+    /// Rule does not depend on any state kind in the active mask.
+    None,
+    /// Re-probe only the anchor node(s) themselves.
+    Nodes,
+    /// Re-probe the anchor node(s) and their composed ancestors up to scope root.
+    Ancestors,
+    /// Re-probe the anchor node(s) and direct children of each anchor's parent.
+    ParentChildren,
+    /// Re-probe the anchor node(s) and their inclusive subtrees.
+    Subtree,
+    /// Re-probe composed ancestors of anchor(s) plus direct children of their parents.
+    AncestorsParentChildren,
+    /// Re-probe each anchor's parent subtree (or anchor's subtree if no parent in scope).
+    ParentSubtree,
+    /// Must fall back to wide document/iframe re-probe.
+    Wide,
+}
+
+impl StateRuleReach {
+    pub(super) const SCOPED: [Self; 6] = [
+        Self::Nodes,
+        Self::Ancestors,
+        Self::ParentChildren,
+        Self::Subtree,
+        Self::AncestorsParentChildren,
+        Self::ParentSubtree,
+    ];
+
+    #[inline]
+    pub(super) fn bucket_idx(self) -> usize {
+        match self {
+            Self::Nodes => 0,
+            Self::Ancestors => 1,
+            Self::ParentChildren => 2,
+            Self::Subtree => 3,
+            Self::AncestorsParentChildren => 4,
+            Self::ParentSubtree => 5,
+            Self::None | Self::Wide => unreachable!(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CombReach {
+    SelfOnly,
+    SibOnly,
+    DescOnly,
+    SibDesc,
+}
+
+impl CombReach {
+    #[inline]
+    fn step_desc(self) -> Self {
+        Self::DescOnly
+    }
+
+    #[inline]
+    fn step_sib(self) -> Self {
+        match self {
+            Self::SelfOnly | Self::SibOnly => Self::SibOnly,
+            Self::DescOnly | Self::SibDesc => Self::SibDesc,
+        }
+    }
+
+    #[inline]
+    fn bit(self) -> u8 {
+        match self {
+            Self::SelfOnly => 1 << 0,
+            Self::DescOnly => 1 << 1,
+            Self::SibOnly => 1 << 2,
+            Self::SibDesc => 1 << 3,
+        }
+    }
+}
+
+#[inline]
+fn state_pseudo_kind_and_anc(pc: &PseudoClass) -> (u8, bool) {
+    match pc {
+        PseudoClass::Focus | PseudoClass::FocusVisible => (MatchDirty::STATE_KIND_FOCUS, false),
+        PseudoClass::FocusWithin => (MatchDirty::STATE_KIND_FOCUS, true),
+        PseudoClass::Hover => (MatchDirty::STATE_KIND_HOVER, true),
+        PseudoClass::Active => (MatchDirty::STATE_KIND_ACTIVE, true),
+        PseudoClass::Valid | PseudoClass::Invalid => (MatchDirty::STATE_KIND_OTHER, true),
+        PseudoClass::Target
+        | PseudoClass::PopoverOpen
+        | PseudoClass::Modal
+        | PseudoClass::ToolFormActive
+        | PseudoClass::ToolSubmitActive
+        | PseudoClass::Defined
+        | PseudoClass::State(_)
+        | PseudoClass::UserValid
+        | PseudoClass::UserInvalid
+        | PseudoClass::Autofill
+        | PseudoClass::Fullscreen
+        | PseudoClass::PictureInPicture
+        | PseudoClass::Playing
+        | PseudoClass::Paused
+        | PseudoClass::Seeking
+        | PseudoClass::Buffering
+        | PseudoClass::Stalled
+        | PseudoClass::VolumeLocked
+        | PseudoClass::Muted
+        | PseudoClass::Open => (MatchDirty::STATE_KIND_OTHER, false),
+        _ => (0, false),
+    }
+}
+
+fn finish_state_reach(
+    force_wide: bool,
+    matched_any: bool,
+    needs_anc: bool,
+    reach_bits: u8,
+) -> StateRuleReach {
+    if force_wide {
+        return StateRuleReach::Wide;
+    }
+    if !matched_any {
+        return StateRuleReach::None;
+    }
+    const SELF_BIT: u8 = 1 << 0;
+    const DESC_BIT: u8 = 1 << 1;
+    const SIB_BIT: u8 = 1 << 2;
+    const SIB_DESC_BIT: u8 = 1 << 3;
+    if needs_anc {
+        if (reach_bits & (DESC_BIT | SIB_DESC_BIT)) != 0 {
+            StateRuleReach::Wide
+        } else if (reach_bits & SIB_BIT) != 0 {
+            StateRuleReach::AncestorsParentChildren
+        } else {
+            let _ = SELF_BIT;
+            StateRuleReach::Ancestors
+        }
+    } else if (reach_bits & SIB_DESC_BIT) != 0
+        || ((reach_bits & DESC_BIT) != 0 && (reach_bits & SIB_BIT) != 0)
+    {
+        StateRuleReach::ParentSubtree
+    } else if (reach_bits & DESC_BIT) != 0 {
+        StateRuleReach::Subtree
+    } else if (reach_bits & SIB_BIT) != 0 {
+        StateRuleReach::ParentChildren
+    } else {
+        StateRuleReach::Nodes
+    }
+}
+
+/// True iff `rule` can flip when a form control's live state (`live_value`,
+/// `live_checked`, `live_indeterminate`) changes. Excludes static attribute-only
+/// `wild` pseudos (`:disabled`, `:enabled`, `:read-only`, `:read-write`, `:lang`,
+/// `:link`, `:visited`, `:root`, `:required`, `:optional`, `:default`).
+pub(super) fn rule_depends_on_live_control(rule: &CompiledRule) -> bool {
+    if rule.dep_flags.zone_unsafe() {
+        return true;
+    }
+    fn list_reads_live(list: &SelectorList<DitingSelector>) -> bool {
+        list.slice().iter().any(sel_reads_live)
+    }
+    fn sel_reads_live(sel: &Selector<DitingSelector>) -> bool {
+        for c in sel.iter_raw_match_order() {
+            match c {
+                Component::NonTSPseudoClass(pc) => match pc {
+                    PseudoClass::Checked
+                    | PseudoClass::Indeterminate
+                    | PseudoClass::PlaceholderShown
+                    | PseudoClass::InRange
+                    | PseudoClass::OutOfRange
+                    | PseudoClass::Dir(_)
+                    | PseudoClass::Open
+                    | PseudoClass::Valid
+                    | PseudoClass::Invalid
+                    | PseudoClass::UserValid
+                    | PseudoClass::UserInvalid => return true,
+                    PseudoClass::HostContext(l) => {
+                        if list_reads_live(l) {
+                            return true;
+                        }
+                    }
+                    PseudoClass::HostHas(_) => return true,
+                    _ => {}
+                },
+                Component::Negation(l) | Component::Is(l) | Component::Where(l) => {
+                    if list_reads_live(l) {
+                        return true;
+                    }
+                }
+                Component::NthOf(nth) => {
+                    if nth.selectors().iter().any(sel_reads_live) {
+                        return true;
+                    }
+                }
+                Component::Has(_) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+    let mut found = false;
+    rule.for_each_selector_list(|list| {
+        if !found && list_reads_live(list) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Classify the minimal re-probe zone required for a non-`zone_unsafe` rule
+/// when only scoped `dirty.state_nodes` (with bitmask `active_kinds` and
+/// `ancestors_changed`) flipped.
+pub(super) fn classify_state_rule_for_kinds(
+    rule: &CompiledRule,
+    active_kinds: u8,
+    ancestors_changed: bool,
+) -> StateRuleReach {
+    if rule.dep_flags.zone_unsafe() {
+        return StateRuleReach::Wide;
+    }
+    struct Acc {
+        active_kinds: u8,
+        ancestors_changed: bool,
+        matched_any: bool,
+        needs_anc: bool,
+        reach_bits: u8,
+        force_wide: bool,
+    }
+    impl Acc {
+        fn visit_list(&mut self, list: &SelectorList<DitingSelector>, reach: CombReach) {
+            for sel in list.slice() {
+                self.visit_sel(sel, reach);
+                if self.force_wide {
+                    return;
+                }
+            }
+        }
+        fn visit_sel(&mut self, sel: &Selector<DitingSelector>, mut reach: CombReach) {
+            for c in sel.iter_raw_match_order() {
+                match c {
+                    Component::Combinator(comb) => match comb {
+                        Combinator::Child | Combinator::Descendant => reach = reach.step_desc(),
+                        Combinator::NextSibling | Combinator::LaterSibling => {
+                            reach = reach.step_sib()
+                        }
+                        Combinator::PseudoElement => {}
+                        Combinator::SlotAssignment | Combinator::Part => {
+                            self.force_wide = true;
+                            return;
+                        }
+                    },
+                    Component::Has(_) => {
+                        self.force_wide = true;
+                        return;
+                    }
+                    Component::Negation(l) | Component::Is(l) | Component::Where(l) => {
+                        self.visit_list(l, reach);
+                    }
+                    Component::NthOf(nth) => {
+                        let sib_reach = reach.step_sib();
+                        for s in nth.selectors() {
+                            self.visit_sel(s, sib_reach);
+                        }
+                    }
+                    Component::NonTSPseudoClass(pc) => {
+                        let (kind, anc) = state_pseudo_kind_and_anc(pc);
+                        if (kind & self.active_kinds) != 0 {
+                            self.matched_any = true;
+                            if anc && self.ancestors_changed {
+                                self.needs_anc = true;
+                            }
+                            self.reach_bits |= reach.bit();
+                        }
+                    }
+                    _ => {}
+                }
+                if self.force_wide {
+                    return;
+                }
+            }
+        }
+    }
+    let mut acc = Acc {
+        active_kinds,
+        ancestors_changed,
+        matched_any: false,
+        needs_anc: false,
+        reach_bits: 0,
+        force_wide: false,
+    };
+    rule.for_each_selector_list(|list| {
+        if !acc.force_wide {
+            acc.visit_list(list, CombReach::SelfOnly);
+        }
+    });
+    finish_state_reach(
+        acc.force_wide,
+        acc.matched_any,
+        acc.needs_anc,
+        acc.reach_bits,
+    )
+}
+
+/// For a rule whose `rule_req_state` already guarantees every sub-selector
+/// carries a top-level interaction pseudo for `anchor_kind`
+/// (`STATE_KIND_FOCUS`, `STATE_KIND_HOVER`, or `STATE_KIND_ACTIVE`), compute
+/// the exact candidate reach from the single live anchor node — even when
+/// `dirty.state == true` (unscoped).
+pub(super) fn classify_required_state_anchor(
+    rule: &CompiledRule,
+    anchor_kind: u8,
+    active_self_only: bool,
+) -> StateRuleReach {
+    if rule.dep_flags.zone_unsafe() {
+        return StateRuleReach::Wide;
+    }
+    let mut saw_any_sel = false;
+    let mut needs_anc = false;
+    let mut reach_bits = 0u8;
+    let mut force_wide = false;
+
+    rule.for_each_selector_list(|list| {
+        for sel in list.slice() {
+            if force_wide {
+                return;
+            }
+            saw_any_sel = true;
+            let mut reach = CombReach::SelfOnly;
+            let mut found_in_comp = false;
+            let mut comp_has_direct = false;
+            let mut comp_has_anc = false;
+            let mut found_reach = CombReach::SelfOnly;
+
+            for c in sel.iter_raw_match_order() {
+                match c {
+                    Component::Combinator(comb) => {
+                        if found_in_comp {
+                            break;
+                        }
+                        match comb {
+                            Combinator::Child | Combinator::Descendant => reach = reach.step_desc(),
+                            Combinator::NextSibling | Combinator::LaterSibling => {
+                                reach = reach.step_sib()
+                            }
+                            Combinator::PseudoElement => {}
+                            Combinator::SlotAssignment | Combinator::Part => {
+                                force_wide = true;
+                                return;
+                            }
+                        }
+                    }
+                    Component::NonTSPseudoClass(pc) => {
+                        let hit = match anchor_kind {
+                            MatchDirty::STATE_KIND_FOCUS => match pc {
+                                PseudoClass::Focus | PseudoClass::FocusVisible => Some(false),
+                                PseudoClass::FocusWithin => Some(true),
+                                _ => None,
+                            },
+                            MatchDirty::STATE_KIND_HOVER => {
+                                matches!(pc, PseudoClass::Hover).then_some(true)
+                            }
+                            MatchDirty::STATE_KIND_ACTIVE => {
+                                matches!(pc, PseudoClass::Active).then_some(!active_self_only)
+                            }
+                            _ => None,
+                        };
+                        if let Some(is_anc) = hit {
+                            found_in_comp = true;
+                            found_reach = reach;
+                            if is_anc {
+                                comp_has_anc = true;
+                            } else {
+                                comp_has_direct = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !found_in_comp {
+                force_wide = true;
+                return;
+            }
+            if !comp_has_direct && comp_has_anc {
+                needs_anc = true;
+            }
+            reach_bits |= found_reach.bit();
+        }
+    });
+
+    finish_state_reach(force_wide, saw_any_sel, needs_anc, reach_bits)
+}
+
+#[inline]
+fn is_live_inner(inner: &DomTreeInner, nid: NodeId) -> bool {
+    let i = nid.index();
+    inner.generations.get(i).copied() == Some(nid.generation())
+        && inner.nodes.get(i).is_some_and(Option::is_some)
+}
+
+fn attached_in_scope(inner: &DomTreeInner, nid: NodeId, scope_root: Option<NodeId>) -> bool {
+    let mut cur = Some(nid);
+    for _ in 0..=inner.nodes.len() {
+        let Some(c) = cur else { return false };
+        if inner.generations.get(c.index()).copied() != Some(c.generation()) {
+            return false;
+        }
+        let Some(node) = inner.nodes.get(c.index()).and_then(Option::as_ref) else {
+            return false;
+        };
+        match scope_root {
+            Some(r) if c == r => return true,
+            None if c == inner.document || inner.shadow_roots.contains_key(&c) => return true,
+            _ => {}
+        }
+        cur = node
+            .parent
+            .or_else(|| inner.shadow_roots.get(&c).map(|sr| sr.host));
+    }
+    false
+}
+
+/// Build the exact bounded `(seen_slots, sorted_node_ids)` probe zone for
+/// `seeds` under `reach` (scoped to `scope_root`, or main document when
+/// `None`). Returns `None` iff the zone exceeds `budget` or an enclosing
+/// ancestor outside a connected `scope_root` forces a wide re-probe.
+pub(super) fn collect_state_zone(
+    tree: &DomTree,
+    seeds: &[NodeId],
+    scope_root: Option<NodeId>,
+    root_is_detached: bool,
+    budget: usize,
+    reach: StateRuleReach,
+) -> Option<(FxHashSet<usize>, Vec<NodeId>)> {
+    if matches!(reach, StateRuleReach::Wide) {
+        return None;
+    }
+    if matches!(reach, StateRuleReach::None) || seeds.is_empty() {
+        return Some((FxHashSet::default(), Vec::new()));
+    }
+    let inner = tree.borrow_inner();
+    let max_nodes = inner.nodes.len();
+    let root_parent = match scope_root {
+        Some(r) if !root_is_detached => inner
+            .nodes
+            .get(r.index())
+            .and_then(Option::as_ref)
+            .and_then(|n| n.parent),
+        _ => None,
+    };
+
+    let mut base_nodes: Vec<NodeId> = Vec::new();
+    let mut base_seen: FxHashSet<usize> = FxHashSet::default();
+    let want_anc = matches!(
+        reach,
+        StateRuleReach::Ancestors | StateRuleReach::AncestorsParentChildren
+    );
+
+    for &seed in seeds {
+        if !is_live_inner(&inner, seed) {
+            continue;
+        }
+        if !attached_in_scope(&inner, seed, scope_root) {
+            if let Some(r) = scope_root
+                && !root_is_detached
+                && attached_in_scope(&inner, r, Some(seed))
+            {
+                match reach {
+                    StateRuleReach::Subtree | StateRuleReach::ParentSubtree => return None,
+                    StateRuleReach::ParentChildren | StateRuleReach::AncestorsParentChildren
+                        if root_parent == Some(seed) =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if want_anc {
+            let mut cur = Some(seed);
+            for _ in 0..=max_nodes {
+                let Some(c) = cur else { break };
+                let Some(node) = inner.nodes.get(c.index()).and_then(Option::as_ref) else {
+                    break;
+                };
+                if node.is_element() && base_seen.insert(c.index()) {
+                    base_nodes.push(c);
+                }
+                if Some(c) == scope_root || (scope_root.is_none() && c == inner.document) {
+                    break;
+                }
+                cur = node.parent.or_else(|| {
+                    inner
+                        .shadow_roots
+                        .get(&c)
+                        .map(|sr| sr.host)
+                        .filter(|&h| scope_root.is_some() || attached_in_scope(&inner, h, None))
+                });
+            }
+        } else if inner
+            .nodes
+            .get(seed.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|n| n.is_element())
+            && base_seen.insert(seed.index())
+        {
+            base_nodes.push(seed);
+        }
+    }
+
+    let mut seen: FxHashSet<usize> = FxHashSet::default();
+    let mut ids: Vec<NodeId> = Vec::new();
+    let mark_elem = |nid: NodeId, seen: &mut FxHashSet<usize>, ids: &mut Vec<NodeId>| -> bool {
+        if inner
+            .nodes
+            .get(nid.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|n| n.is_element())
+            && seen.insert(nid.index())
+        {
+            ids.push(nid);
+            if ids.len() > budget {
+                return false;
+            }
+        }
+        true
+    };
+
+    let push_subtree =
+        |start: NodeId, seen: &mut FxHashSet<usize>, ids: &mut Vec<NodeId>| -> bool {
+            if !mark_elem(start, seen, ids) {
+                return false;
+            }
+            let mut stack = Vec::new();
+            let mut shadow_queue = Vec::new();
+            let mut visited_sr: FxHashSet<NodeId> = FxHashSet::default();
+            if let Some(&sr) = inner.shadow_roots_by_host.get(&start) {
+                shadow_queue.push(sr);
+            }
+            let push_kids = |pid: NodeId, stack: &mut Vec<NodeId>| {
+                let mut c = inner
+                    .nodes
+                    .get(pid.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|n| n.last_child);
+                let mut steps = 0usize;
+                while let Some(cid) = c {
+                    steps += 1;
+                    if steps > max_nodes {
+                        break;
+                    }
+                    stack.push(cid);
+                    c = inner
+                        .nodes
+                        .get(cid.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|n| n.prev_sibling);
+                }
+            };
+            push_kids(start, &mut stack);
+            let mut steps = 0usize;
+            loop {
+                while let Some(cur) = stack.pop() {
+                    steps += 1;
+                    if steps > max_nodes {
+                        return false;
+                    }
+                    if !mark_elem(cur, seen, ids) {
+                        return false;
+                    }
+                    if let Some(&sr) = inner.shadow_roots_by_host.get(&cur) {
+                        shadow_queue.push(sr);
+                    }
+                    push_kids(cur, &mut stack);
+                }
+                let Some(sr) = shadow_queue.pop() else {
+                    break;
+                };
+                if !visited_sr.insert(sr) || !is_live_inner(&inner, sr) {
+                    continue;
+                }
+                push_kids(sr, &mut stack);
+            }
+            true
+        };
+
+    for &b in &base_nodes {
+        match reach {
+            StateRuleReach::Nodes | StateRuleReach::Ancestors => {
+                if !mark_elem(b, &mut seen, &mut ids) {
+                    return None;
+                }
+            }
+            StateRuleReach::ParentChildren | StateRuleReach::AncestorsParentChildren => {
+                if !mark_elem(b, &mut seen, &mut ids) {
+                    return None;
+                }
+                if Some(b) != scope_root
+                    && let Some(p) = inner
+                        .nodes
+                        .get(b.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|n| n.parent)
+                    && attached_in_scope(&inner, p, scope_root)
+                {
+                    let mut c = inner
+                        .nodes
+                        .get(p.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|n| n.first_child);
+                    let mut steps = 0usize;
+                    while let Some(cid) = c {
+                        steps += 1;
+                        if steps > max_nodes {
+                            break;
+                        }
+                        if !mark_elem(cid, &mut seen, &mut ids) {
+                            return None;
+                        }
+                        c = inner
+                            .nodes
+                            .get(cid.index())
+                            .and_then(Option::as_ref)
+                            .and_then(|n| n.next_sibling);
+                    }
+                }
+            }
+            StateRuleReach::Subtree => {
+                if !push_subtree(b, &mut seen, &mut ids) {
+                    return None;
+                }
+            }
+            StateRuleReach::ParentSubtree => {
+                let target = if Some(b) != scope_root
+                    && let Some(p) = inner
+                        .nodes
+                        .get(b.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|n| n.parent)
+                    && attached_in_scope(&inner, p, scope_root)
+                {
+                    p
+                } else {
+                    b
+                };
+                if !push_subtree(target, &mut seen, &mut ids) {
+                    return None;
+                }
+            }
+            StateRuleReach::None | StateRuleReach::Wide => {}
+        }
+    }
+
+    ids.sort_unstable_by_key(|n| n.index());
+    Some((seen, ids))
+}
+
+/// Resolve per-reach scoped state rule buckets into bounded `(rules, seen, ids)`
+/// reprobe zones, demoting any over-budget or enclosing-ancestor bucket to `wide`.
+pub(super) fn resolve_state_buckets(
+    tree: &DomTree,
+    seeds: &[NodeId],
+    scope_root: Option<NodeId>,
+    root_is_detached: bool,
+    budget: usize,
+    buckets: [Vec<usize>; 6],
+    wide: &mut Vec<usize>,
+) -> Vec<(Vec<usize>, FxHashSet<usize>, Vec<NodeId>)> {
+    let mut out = Vec::new();
+    for (i, mut rules) in buckets.into_iter().enumerate() {
+        if rules.is_empty() {
+            continue;
+        }
+        match collect_state_zone(
+            tree,
+            seeds,
+            scope_root,
+            root_is_detached,
+            budget,
+            StateRuleReach::SCOPED[i],
+        ) {
+            Some((seen, ids)) => {
+                if !ids.is_empty() {
+                    out.push((rules, seen, ids));
+                }
+            }
+            None => wide.append(&mut rules),
+        }
+    }
+    out
+}
+
+pub(super) type AnchoredStateBucket = (Vec<usize>, Vec<NodeId>);
+
+/// Partition wide rules (already filtered for live `active_state`) into
+/// anchor-bounded `(rules, sorted_candidates)` buckets around the tree's live
+/// focused/active/hovered target(s) plus the remaining un-anchorable wide rules.
+///
+/// `rules_req` yields `(rule_idx, req_kinds)` in strictly ascending `rule_idx`
+/// order, where `req_kinds` uses `MatchDirty::STATE_KIND_{FOCUS,ACTIVE,HOVER}`.
+pub(super) fn partition_anchored_state_rules(
+    tree: &DomTree,
+    rules_req: &[(usize, u8)],
+    rules_slice: &[CompiledRule],
+    scope_root: Option<NodeId>,
+    root_is_detached: bool,
+    budget: usize,
+) -> (Vec<AnchoredStateBucket>, Vec<usize>) {
+    let focus_seed = tree.focused_node();
+    let hover_seed = tree.hovered_node();
+    let active_self_only = tree.active_self_only();
+    let mut active_seeds = [NodeId::new(0); 2];
+    let mut active_len = 0usize;
+    if let Some(a) = tree.active_node() {
+        active_seeds[active_len] = a;
+        active_len += 1;
+    }
+    if !active_self_only
+        && let Some(c) = tree.active_control()
+        && (active_len == 0 || active_seeds[0] != c)
+    {
+        active_seeds[active_len] = c;
+        active_len += 1;
+    }
+
+    let mut buckets: [[Vec<usize>; 6]; 3] = Default::default();
+    let mut remaining_wide: Vec<usize> = Vec::new();
+    for &(r, req_kinds) in rules_req {
+        let (slot, kind) = if (req_kinds & MatchDirty::STATE_KIND_FOCUS) != 0 {
+            (0usize, MatchDirty::STATE_KIND_FOCUS)
+        } else if (req_kinds & MatchDirty::STATE_KIND_ACTIVE) != 0 {
+            (1usize, MatchDirty::STATE_KIND_ACTIVE)
+        } else if (req_kinds & MatchDirty::STATE_KIND_HOVER) != 0 {
+            (2usize, MatchDirty::STATE_KIND_HOVER)
+        } else {
+            remaining_wide.push(r);
+            continue;
+        };
+        match classify_required_state_anchor(&rules_slice[r], kind, active_self_only) {
+            StateRuleReach::Wide | StateRuleReach::None => remaining_wide.push(r),
+            reach => buckets[slot][reach.bucket_idx()].push(r),
+        }
+    }
+
+    let focus_slice = focus_seed.as_slice();
+    let active_slice = &active_seeds[..active_len];
+    let hover_slice = hover_seed.as_slice();
+    let seed_slices = [focus_slice, active_slice, hover_slice];
+
+    let mut anchored: Vec<(Vec<usize>, Vec<NodeId>)> = Vec::new();
+    for (slot, reach_buckets) in buckets.into_iter().enumerate() {
+        let seeds = seed_slices[slot];
+        for (i, mut rules) in reach_buckets.into_iter().enumerate() {
+            if rules.is_empty() {
+                continue;
+            }
+            match collect_state_zone(
+                tree,
+                seeds,
+                scope_root,
+                root_is_detached,
+                budget,
+                StateRuleReach::SCOPED[i],
+            ) {
+                Some((_, cands)) => anchored.push((rules, cands)),
+                None => remaining_wide.append(&mut rules),
+            }
+        }
+    }
+    if remaining_wide.len() > 1 {
+        remaining_wide.sort_unstable();
+    }
+    (anchored, remaining_wide)
+}
+
+/// Pass-2 rule routing buckets shared by main-document and within-root syncs.
+#[derive(Default)]
+pub(super) struct RoutedRules {
+    pub(super) wide: Vec<usize>,
+    pub(super) elem: Vec<usize>,
+    pub(super) subtree: Vec<usize>,
+    pub(super) parent: Vec<usize>,
+    pub(super) parent_sub: Vec<usize>,
+    pub(super) state_buckets: [Vec<usize>; 6],
+}
+
+/// Partition `affected` rules into wide, scoped-state, and attr/struct buckets.
+pub(super) fn route_affected_rules(
+    rules: &[CompiledRule],
+    dirty: &MatchDirty,
+    affected: &[usize],
+    fired_subj: &[bool],
+    fired_desc: &[bool],
+    fired_sib: &[bool],
+    has_attr_keys: bool,
+) -> RoutedRules {
+    let mut out = RoutedRules::default();
+    let scoped_state = !dirty.state && !dirty.state_nodes.is_empty();
+    for &r in affected {
+        let rule = &rules[r];
+        let flags = rule.dep_flags;
+        if flags.zone_unsafe()
+            || (dirty.state && flags.state())
+            || (dirty.live && flags.wild() && rule_depends_on_live_control(rule))
+        {
+            out.wide.push(r);
+            continue;
+        }
+        let mut routed_state = false;
+        if scoped_state && flags.state() {
+            match classify_state_rule_for_kinds(rule, dirty.state_kinds, dirty.state_ancestors) {
+                StateRuleReach::Wide => {
+                    out.wide.push(r);
+                    continue;
+                }
+                StateRuleReach::None => {}
+                reach => {
+                    out.state_buckets[reach.bucket_idx()].push(r);
+                    routed_state = true;
+                }
+            }
+        }
+        if (dirty.structure && flags.structural()) || fired_sib.get(r).copied().unwrap_or(false) {
+            if flags.has_desc() {
+                out.parent_sub.push(r);
+            } else {
+                out.parent.push(r);
+            }
+        } else if fired_desc.get(r).copied().unwrap_or(false)
+            || (has_attr_keys && flags.wild() && flags.wild_inherited())
+        {
+            out.subtree.push(r);
+        } else if !routed_state
+            || fired_subj.get(r).copied().unwrap_or(false)
+            || (has_attr_keys && flags.wild())
+        {
+            out.elem.push(r);
+        }
+    }
+    out
+}
+
+/// Emit opcodes `2` (normal), `3` (`::before`), and `4` (`::after`) for newly
+/// probed rule hits.
+pub(super) fn emit_scoped_hit_adds<F>(
+    sub_hits: &HashMap<usize, Vec<(usize, u32)>>,
+    sub_pseudo: &HashMap<usize, [Vec<(usize, u32)>; 2]>,
+    on_patch: &mut F,
+) where
+    F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
+{
+    let mut add_norm: Vec<(usize, usize, u32)> = Vec::new();
+    for (&ri, v) in sub_hits {
+        for &(hi, spec) in v {
+            add_norm.push((hi, ri, spec));
+        }
+    }
+    if !add_norm.is_empty() {
+        on_patch(2, &[], &[], &add_norm);
+    }
+    let mut add_p0: Vec<(usize, usize, u32)> = Vec::new();
+    let mut add_p1: Vec<(usize, usize, u32)> = Vec::new();
+    for (&ri, [a, b]) in sub_pseudo {
+        for &(hi, spec) in a {
+            add_p0.push((hi, ri, spec));
+        }
+        for &(hi, spec) in b {
+            add_p1.push((hi, ri, spec));
+        }
+    }
+    if !add_p0.is_empty() {
+        on_patch(3, &[], &[], &add_p0);
+    }
+    if !add_p1.is_empty() {
+        on_patch(4, &[], &[], &add_p1);
+    }
+}
+
+/// Append probed hit maps into `sets`.
+pub(super) fn extend_rule_match_sets(
+    sets: &mut RuleMatchSets,
+    sub_hits: HashMap<usize, Vec<(usize, u32)>>,
+    sub_pseudo: HashMap<usize, [Vec<(usize, u32)>; 2]>,
+) {
+    for (ri, v) in sub_hits {
+        sets.hits.entry(ri).or_default().extend(v);
+    }
+    for (ri, [a, b]) in sub_pseudo {
+        let t = sets.pseudo_hits.entry(ri).or_default();
+        t[0].extend(a);
+        t[1].extend(b);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +1243,155 @@ mod tests {
         assert!(d3.purge_roots.is_empty());
         d3.clear();
         assert!(!d3.any());
+    }
+
+    #[test]
+    fn state_nodes_dedup_and_overflow_degrades_to_unscoped_state() {
+        let mut d = MatchDirty::default();
+        assert!(!d.has_state_change());
+        d.note_state_nodes(
+            &[NodeId::new(1), NodeId::new(1)],
+            MatchDirty::STATE_KIND_FOCUS,
+            true,
+        );
+        assert!(d.has_state_change());
+        assert!(!d.state);
+        assert_eq!(d.state_nodes.len(), 1);
+        assert_eq!(d.state_kinds, MatchDirty::STATE_KIND_FOCUS);
+        assert!(d.state_ancestors);
+
+        for i in 2..=(STATE_NODES_CAP + 5) {
+            d.note_state_nodes(&[NodeId::new(i as u32)], MatchDirty::STATE_KIND_HOVER, true);
+        }
+        assert!(d.state);
+        assert!(d.state_nodes.is_empty());
+        assert_eq!(d.state_kinds, 0);
+        assert!(!d.state_ancestors);
+        assert!(d.any());
+    }
+
+    #[test]
+    fn state_rule_reach_and_live_control_classification() {
+        use super::super::rule_compile::compile_rule_for_probe;
+
+        let f = MatchDirty::STATE_KIND_FOCUS;
+        let h = MatchDirty::STATE_KIND_HOVER;
+        let a = MatchDirty::STATE_KIND_ACTIVE;
+
+        let r_focus = compile_rule_for_probe("input:focus");
+        assert_eq!(
+            classify_state_rule_for_kinds(&r_focus, f, true),
+            StateRuleReach::Nodes
+        );
+        assert_eq!(
+            classify_state_rule_for_kinds(&r_focus, h, true),
+            StateRuleReach::None
+        );
+        assert_eq!(
+            classify_required_state_anchor(&r_focus, f, false),
+            StateRuleReach::Nodes
+        );
+
+        let r_focus_sib = compile_rule_for_probe("input:focus + label");
+        assert_eq!(
+            classify_state_rule_for_kinds(&r_focus_sib, f, true),
+            StateRuleReach::ParentChildren
+        );
+        assert_eq!(
+            classify_required_state_anchor(&r_focus_sib, f, false),
+            StateRuleReach::ParentChildren
+        );
+
+        let r_focus_desc = compile_rule_for_probe(".box:focus .child");
+        assert_eq!(
+            classify_state_rule_for_kinds(&r_focus_desc, f, true),
+            StateRuleReach::Subtree
+        );
+        assert_eq!(
+            classify_required_state_anchor(&r_focus_desc, f, false),
+            StateRuleReach::Subtree
+        );
+
+        let r_focus_sib_desc = compile_rule_for_probe(".a:focus + .b .c");
+        assert_eq!(
+            classify_state_rule_for_kinds(&r_focus_sib_desc, f, true),
+            StateRuleReach::ParentSubtree
+        );
+        assert_eq!(
+            classify_required_state_anchor(&r_focus_sib_desc, f, false),
+            StateRuleReach::ParentSubtree
+        );
+
+        let r_fw = compile_rule_for_probe(".form:focus-within");
+        assert_eq!(
+            classify_state_rule_for_kinds(&r_fw, f, true),
+            StateRuleReach::Ancestors
+        );
+        assert_eq!(
+            classify_state_rule_for_kinds(&r_fw, f, false),
+            StateRuleReach::Nodes
+        );
+        assert_eq!(
+            classify_required_state_anchor(&r_fw, f, false),
+            StateRuleReach::Ancestors
+        );
+
+        let r_fw_desc = compile_rule_for_probe(".form:focus-within .err");
+        assert_eq!(
+            classify_state_rule_for_kinds(&r_fw_desc, f, true),
+            StateRuleReach::Wide
+        );
+        assert_eq!(
+            classify_required_state_anchor(&r_fw_desc, f, false),
+            StateRuleReach::Wide
+        );
+
+        let r_not_focus = compile_rule_for_probe("button:not(:focus)");
+        assert_eq!(
+            classify_state_rule_for_kinds(&r_not_focus, f, true),
+            StateRuleReach::Nodes
+        );
+
+        let r_active = compile_rule_for_probe("button:active");
+        assert_eq!(
+            classify_required_state_anchor(&r_active, a, true),
+            StateRuleReach::Nodes
+        );
+        assert_eq!(
+            classify_required_state_anchor(&r_active, a, false),
+            StateRuleReach::Ancestors
+        );
+
+        let r_has = compile_rule_for_probe("div:has(:focus)");
+        assert_eq!(
+            classify_state_rule_for_kinds(&r_has, f, true),
+            StateRuleReach::Wide
+        );
+
+        // Live control filter: skips static disabled/read-only/lang, keeps checked/valid/etc.
+        assert!(!rule_depends_on_live_control(&compile_rule_for_probe(
+            "button:disabled"
+        )));
+        assert!(!rule_depends_on_live_control(&compile_rule_for_probe(
+            "input:read-only"
+        )));
+        assert!(!rule_depends_on_live_control(&compile_rule_for_probe(
+            "p:lang(en)"
+        )));
+        assert!(rule_depends_on_live_control(&compile_rule_for_probe(
+            "input:checked + label"
+        )));
+        assert!(rule_depends_on_live_control(&compile_rule_for_probe(
+            "input:indeterminate"
+        )));
+        assert!(rule_depends_on_live_control(&compile_rule_for_probe(
+            "input:placeholder-shown"
+        )));
+        assert!(rule_depends_on_live_control(&compile_rule_for_probe(
+            "form:invalid"
+        )));
+        assert!(rule_depends_on_live_control(&compile_rule_for_probe(
+            "div:has(input:checked)"
+        )));
     }
 }

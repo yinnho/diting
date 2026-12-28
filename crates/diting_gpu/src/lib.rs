@@ -217,7 +217,8 @@ pub fn surface_scroll_shift(
 
 /// Read back the entire persistent VRAM surface into CPU RGBA8.
 pub fn surface_readback_full(surface_id: GpuSurfaceId) -> Option<(u32, u32, Vec<u8>)> {
-    context::with_renderer(|r| encoder::batch::readback_surface_full(r, surface_id)).flatten()
+    context::with_renderer_if_initialized(|r| encoder::batch::readback_surface_full(r, surface_id))
+        .flatten()
 }
 
 /// Execute a batch of Canvas 2D draw operations directly on a persistent VRAM
@@ -230,17 +231,18 @@ pub fn canvas2d_execute(canvas_id: u64, width: u32, height: u32, cmds: &[Canvas2
 /// Read back a GPU-resident Canvas 2D texture into CPU RGBA8 pixels on demand
 /// (for `getImageData`, `toDataURL`, `toBlob`, or CPU fallback).
 pub fn canvas2d_readback(canvas_id: u64) -> Option<(u32, u32, Vec<u8>)> {
-    context::with_renderer(|r| canvas2d::readback_canvas2d_gpu(r, canvas_id)).flatten()
+    context::with_renderer_if_initialized(|r| canvas2d::readback_canvas2d_gpu(r, canvas_id))
+        .flatten()
 }
 
 /// Destroy a GPU-resident Canvas 2D texture (called on canvas resize/reset).
 pub fn canvas2d_destroy(canvas_id: u64) {
-    let _ = context::with_renderer(|r| r.canvases.remove(canvas_id));
+    let _ = context::with_renderer_if_initialized(|r| r.canvases.remove(canvas_id));
 }
 
 /// Release a persistent VRAM surface owned by a closed compositor session.
 pub fn destroy_gpu_surface(surface_id: GpuSurfaceId) {
-    let _ = context::with_renderer(|r| r.surfaces.remove(surface_id));
+    let _ = context::with_renderer_if_initialized(|r| r.surfaces.remove(surface_id));
 }
 
 /// Release cached GPU textures, persistent surfaces, and offscreen render targets.

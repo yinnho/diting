@@ -131,6 +131,93 @@ fn state_change_scopes(
     (affects_main, affects_within)
 }
 
+/// Record exact state-node transitions into the affected `MatchDirty`
+/// scope(s) under the already-held mutable tree borrow, avoiding wide
+/// document/iframe scans for `:focus`/`:hover`/`:active`/etc.
+#[inline]
+fn record_state_nodes_scoped(
+    inner: &mut DomTreeInner,
+    affects_main: bool,
+    affects_within: bool,
+    nodes: &[NodeId],
+    kinds: u8,
+    ancestors: bool,
+) {
+    if affects_main && inner.match_cache.is_some() {
+        inner.match_dirty.note_state_nodes(nodes, kinds, ancestors);
+    }
+    if affects_within && inner.within_match_cache.is_some() {
+        inner
+            .within_match_dirty
+            .note_state_nodes(nodes, kinds, ancestors);
+    }
+}
+
+/// Shared tail for focus/hover/active/picker transitions: stamps dirty bits,
+/// bumps affected epochs, and records exact changed nodes in `MatchDirty`.
+fn finish_state_pair(
+    inner: &mut DomTreeInner,
+    old: Option<NodeId>,
+    new: Option<NodeId>,
+    extra: Option<NodeId>,
+    kinds: u8,
+    ancestors: bool,
+    mark_ancestor_chain: bool,
+) {
+    let (m1, w1) = state_change_scopes(inner, old, new);
+    let (m2, w2) = if extra.is_some() {
+        state_change_scopes(inner, extra, None)
+    } else {
+        (false, false)
+    };
+    let affects_main = m1 || m2;
+    let affects_within = w1 || w2;
+    if mark_ancestor_chain {
+        super::dirty_bits::mark_state_pair_dirty(inner, old, new, extra);
+    } else {
+        for nid in [old, new, extra].into_iter().flatten() {
+            super::dirty_bits::mark_dirty_inner(inner, nid, super::DIRTY_STYLE_SELF);
+        }
+    }
+    inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+    if affects_main {
+        inner.bump_main_layout_epoch();
+    }
+    if affects_within {
+        inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+    }
+    let mut nodes = [NodeId::new(0); 3];
+    let mut n = 0usize;
+    for nid in [old, new, extra].into_iter().flatten() {
+        if !nodes[..n].contains(&nid) {
+            nodes[n] = nid;
+            n += 1;
+        }
+    }
+    record_state_nodes_scoped(
+        inner,
+        affects_main,
+        affects_within,
+        &nodes[..n],
+        kinds,
+        ancestors,
+    );
+}
+
+/// Shared tail for single-node state flag writes (`:popover-open`, `:modal`,
+/// `:defined`, `:state(...)`, media pseudos, `:user-valid`/`:user-invalid`, etc.).
+#[inline]
+fn finish_single_node_state(
+    inner: &mut DomTreeInner,
+    id: NodeId,
+    bumps_structure: bool,
+    kinds: u8,
+    ancestors: bool,
+) {
+    let (m, w) = super::dirty_bits::on_node_state_scoped(inner, id, bumps_structure);
+    record_state_nodes_scoped(inner, m, w, &[id], kinds, ancestors);
+}
+
 #[inline]
 pub(super) fn is_focus_visible_inner(inner: &DomTreeInner, id: NodeId) -> bool {
     if inner.focused_node != Some(id) {
@@ -157,35 +244,31 @@ impl DomTree {
     }
 
     pub fn set_focused_node(&self, id: Option<NodeId>) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            if inner.focused_node == id {
-                return;
-            }
-            let old = inner.focused_node;
-            let (affects_main, affects_within) = state_change_scopes(&inner, old, id);
-            let vis = id.is_some_and(|nid| {
-                inner
-                    .nodes
-                    .get(nid.index())
-                    .and_then(|n| n.as_ref())
-                    .is_some_and(crate::selector::is_text_entry_node)
-            });
-            let doc = inner.document;
-            inner.focused_node = id;
-            super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, None);
-            set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE, vis);
-            set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE_EXPLICIT_FALSE, false);
-            inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-            if affects_main {
-                inner.bump_main_layout_epoch();
-            }
-            if affects_within {
-                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-            }
-            (affects_main, affects_within)
-        };
-        self.note_state_change_scoped(scopes.0, scopes.1);
+        let mut inner = self.inner.borrow_mut();
+        if inner.focused_node == id {
+            return;
+        }
+        let old = inner.focused_node;
+        let vis = id.is_some_and(|nid| {
+            inner
+                .nodes
+                .get(nid.index())
+                .and_then(|n| n.as_ref())
+                .is_some_and(crate::selector::is_text_entry_node)
+        });
+        let doc = inner.document;
+        inner.focused_node = id;
+        set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE, vis);
+        set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE_EXPLICIT_FALSE, false);
+        finish_state_pair(
+            &mut inner,
+            old,
+            id,
+            None,
+            super::MatchDirty::STATE_KIND_FOCUS,
+            true,
+            false,
+        );
     }
 
     /// True when `id` is the focused node and `:focus-visible` is active.
@@ -226,41 +309,32 @@ impl DomTree {
         was_kbd: Option<bool>,
         explicit_false: bool,
     ) {
-        let changed = {
-            let mut inner = self.inner.borrow_mut();
-            let doc = inner.document;
-            if let Some(wk) = was_kbd {
-                set_internal_flag(&mut inner, doc, KEY_LAST_INPUT_NOT_KBD, !wk);
-            }
-            let old = inner.focused_node;
-            let focus_changed = old != id;
-            inner.focused_node = id;
-            let vis_changed =
-                set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE, id.is_some() && visible);
-            let exp_changed = set_internal_flag(
+        let mut inner = self.inner.borrow_mut();
+        let doc = inner.document;
+        if let Some(wk) = was_kbd {
+            set_internal_flag(&mut inner, doc, KEY_LAST_INPUT_NOT_KBD, !wk);
+        }
+        let old = inner.focused_node;
+        let focus_changed = old != id;
+        inner.focused_node = id;
+        let vis_changed =
+            set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE, id.is_some() && visible);
+        let exp_changed = set_internal_flag(
+            &mut inner,
+            doc,
+            KEY_FOCUS_VISIBLE_EXPLICIT_FALSE,
+            id.is_some() && !visible && explicit_false,
+        );
+        if focus_changed || vis_changed || exp_changed {
+            finish_state_pair(
                 &mut inner,
-                doc,
-                KEY_FOCUS_VISIBLE_EXPLICIT_FALSE,
-                id.is_some() && !visible && explicit_false,
+                old,
+                id,
+                None,
+                super::MatchDirty::STATE_KIND_FOCUS,
+                focus_changed,
+                false,
             );
-            let any = focus_changed || vis_changed || exp_changed;
-            if any {
-                super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, None);
-                let (affects_main, affects_within) = state_change_scopes(&inner, old, id);
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                if affects_main {
-                    inner.bump_main_layout_epoch();
-                }
-                if affects_within {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                }
-                Some((affects_main, affects_within))
-            } else {
-                None
-            }
-        };
-        if let Some((m, w)) = changed {
-            self.note_state_change_scoped(m, w);
         }
     }
 
@@ -330,25 +404,27 @@ impl DomTree {
     /// Set or clear the user-interacted bit for `id` (set on user input/change/
     /// blur/submit; cleared on form reset).
     pub fn set_user_interacted(&self, id: NodeId, interacted: bool) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            set_internal_flag(&mut inner, id, KEY_USER_INTERACTED, interacted)
-                .then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
-        };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        let mut inner = self.inner.borrow_mut();
+        if set_internal_flag(&mut inner, id, KEY_USER_INTERACTED, interacted) {
+            finish_single_node_state(
+                &mut inner,
+                id,
+                false,
+                super::MatchDirty::STATE_KIND_OTHER,
+                false,
+            );
         }
     }
 
     /// Set or clear `<dialog>:modal` state for `id`.
     pub fn set_modal_dialog(&self, id: NodeId, is_modal: bool) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            set_internal_flag(&mut inner, id, KEY_MODAL_DIALOG, is_modal)
-                .then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, true))
-        };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        let mut inner = self.inner.borrow_mut();
+        if set_internal_flag(&mut inner, id, KEY_MODAL_DIALOG, is_modal) {
+            let all_kinds = super::MatchDirty::STATE_KIND_OTHER
+                | super::MatchDirty::STATE_KIND_FOCUS
+                | super::MatchDirty::STATE_KIND_HOVER
+                | super::MatchDirty::STATE_KIND_ACTIVE;
+            finish_single_node_state(&mut inner, id, true, all_kinds, true);
         }
     }
 
@@ -363,49 +439,62 @@ impl DomTree {
 
     /// Set (or clear when `None`) the active fullscreen element for this tree.
     pub fn set_fullscreen_node(&self, id: Option<NodeId>) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            let prev: Vec<NodeId> = inner
-                .custom_states
-                .iter()
-                .filter_map(|(&nid, s)| s.contains(KEY_FULLSCREEN).then_some(nid))
-                .collect();
-            let mut any = false;
-            for &pid in &prev {
-                if Some(pid) != id {
-                    any |= set_internal_flag(&mut inner, pid, KEY_FULLSCREEN, false);
-                }
+        let mut inner = self.inner.borrow_mut();
+        let prev: Vec<NodeId> = inner
+            .custom_states
+            .iter()
+            .filter_map(|(&nid, s)| s.contains(KEY_FULLSCREEN).then_some(nid))
+            .collect();
+        let mut any = false;
+        let mut nodes = Vec::with_capacity(prev.len() + 1);
+        for &pid in &prev {
+            if Some(pid) != id && set_internal_flag(&mut inner, pid, KEY_FULLSCREEN, false) {
+                any = true;
+                nodes.push(pid);
             }
-            if let Some(nid) = id {
-                any |= set_internal_flag(&mut inner, nid, KEY_FULLSCREEN, true);
-            }
-            any.then(|| super::dirty_bits::on_fullscreen_nodes_changed(&mut inner, &prev, id))
-        };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        }
+        if let Some(nid) = id
+            && set_internal_flag(&mut inner, nid, KEY_FULLSCREEN, true)
+        {
+            any = true;
+            nodes.push(nid);
+        }
+        if any {
+            let (m, w) = super::dirty_bits::on_fullscreen_nodes_changed(&mut inner, &prev, id);
+            record_state_nodes_scoped(
+                &mut inner,
+                m,
+                w,
+                &nodes,
+                super::MatchDirty::STATE_KIND_OTHER,
+                false,
+            );
         }
     }
 
     /// Sync CSS Selectors 4 media state flags for an `<audio>`/`<video>` element:
     /// bit0=playing, bit1=seeking, bit2=buffering, bit3=stalled, bit4=muted, bit5=muted_explicit.
     pub fn set_media_state_flags(&self, id: NodeId, bits: u8) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            let mut any = false;
-            for (bit, key) in [
-                (0x01u8, KEY_MEDIA_PLAYING),
-                (0x02u8, KEY_MEDIA_SEEKING),
-                (0x04u8, KEY_MEDIA_BUFFERING),
-                (0x08u8, KEY_MEDIA_STALLED),
-                (0x10u8, KEY_MEDIA_MUTED),
-                (0x20u8, KEY_MEDIA_MUTED_EXPLICIT),
-            ] {
-                any |= set_internal_flag(&mut inner, id, key, (bits & bit) != 0);
-            }
-            any.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, true))
-        };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        let mut inner = self.inner.borrow_mut();
+        let mut any = false;
+        for (bit, key) in [
+            (0x01u8, KEY_MEDIA_PLAYING),
+            (0x02u8, KEY_MEDIA_SEEKING),
+            (0x04u8, KEY_MEDIA_BUFFERING),
+            (0x08u8, KEY_MEDIA_STALLED),
+            (0x10u8, KEY_MEDIA_MUTED),
+            (0x20u8, KEY_MEDIA_MUTED_EXPLICIT),
+        ] {
+            any |= set_internal_flag(&mut inner, id, key, (bits & bit) != 0);
+        }
+        if any {
+            finish_single_node_state(
+                &mut inner,
+                id,
+                true,
+                super::MatchDirty::STATE_KIND_OTHER,
+                false,
+            );
         }
     }
 
@@ -451,25 +540,21 @@ impl DomTree {
     }
 
     pub fn set_hovered_node(&self, id: Option<NodeId>) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            if inner.hovered_node == id {
-                return;
-            }
-            let old = inner.hovered_node;
-            let (affects_main, affects_within) = state_change_scopes(&inner, old, id);
-            inner.hovered_node = id;
-            super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, None);
-            inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-            if affects_main {
-                inner.bump_main_layout_epoch();
-            }
-            if affects_within {
-                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-            }
-            (affects_main, affects_within)
-        };
-        self.note_state_change_scoped(scopes.0, scopes.1);
+        let mut inner = self.inner.borrow_mut();
+        if inner.hovered_node == id {
+            return;
+        }
+        let old = inner.hovered_node;
+        inner.hovered_node = id;
+        finish_state_pair(
+            &mut inner,
+            old,
+            id,
+            None,
+            super::MatchDirty::STATE_KIND_HOVER,
+            true,
+            false,
+        );
     }
 
     /// The element mid-press (#152): `:active` matches it and its ancestor
@@ -494,57 +579,46 @@ impl DomTree {
     }
 
     pub fn set_active_node_mode(&self, id: Option<NodeId>, self_only: bool) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            let eff_self_only = id.is_some() && self_only;
-            if inner.active_node == id
-                && inner.active_self_only == eff_self_only
-                && (id.is_some() || inner.active_control.is_none())
-            {
-                return;
-            }
-            let old = inner.active_node;
-            let old_ctrl = inner.active_control;
-            let (m1, w1) = state_change_scopes(&inner, old, id);
-            let (m2, w2) = state_change_scopes(&inner, old_ctrl, None);
-            let affects_main = m1 || m2;
-            let affects_within = w1 || w2;
-            inner.active_node = id;
-            inner.active_control = None;
-            inner.active_self_only = eff_self_only;
-            super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, old_ctrl);
-            inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-            if affects_main {
-                inner.bump_main_layout_epoch();
-            }
-            if affects_within {
-                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-            }
-            (affects_main, affects_within)
-        };
-        self.note_state_change_scoped(scopes.0, scopes.1);
+        let mut inner = self.inner.borrow_mut();
+        let eff_self_only = id.is_some() && self_only;
+        if inner.active_node == id
+            && inner.active_self_only == eff_self_only
+            && (id.is_some() || inner.active_control.is_none())
+        {
+            return;
+        }
+        let old = inner.active_node;
+        let old_ctrl = inner.active_control;
+        inner.active_node = id;
+        inner.active_control = None;
+        inner.active_self_only = eff_self_only;
+        finish_state_pair(
+            &mut inner,
+            old,
+            id,
+            old_ctrl,
+            super::MatchDirty::STATE_KIND_ACTIVE,
+            true,
+            false,
+        );
     }
 
     pub fn set_active_control(&self, id: Option<NodeId>) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            if inner.active_control == id {
-                return;
-            }
-            let old = inner.active_control;
-            let (affects_main, affects_within) = state_change_scopes(&inner, old, id);
-            inner.active_control = id;
-            super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, None);
-            inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-            if affects_main {
-                inner.bump_main_layout_epoch();
-            }
-            if affects_within {
-                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-            }
-            (affects_main, affects_within)
-        };
-        self.note_state_change_scoped(scopes.0, scopes.1);
+        let mut inner = self.inner.borrow_mut();
+        if inner.active_control == id {
+            return;
+        }
+        let old = inner.active_control;
+        inner.active_control = id;
+        finish_state_pair(
+            &mut inner,
+            old,
+            id,
+            None,
+            super::MatchDirty::STATE_KIND_ACTIVE,
+            true,
+            false,
+        );
     }
 
     /// The document's decoded URL fragment. `:target` matches the element
@@ -643,25 +717,21 @@ impl DomTree {
     }
 
     pub fn set_open_picker(&self, id: Option<NodeId>) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            if inner.open_picker == id {
-                return;
-            }
-            let old = inner.open_picker;
-            let (affects_main, affects_within) = state_change_scopes(&inner, old, id);
-            inner.open_picker = id;
-            super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, None);
-            inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-            if affects_main {
-                inner.bump_main_layout_epoch();
-            }
-            if affects_within {
-                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-            }
-            (affects_main, affects_within)
-        };
-        self.note_state_change_scoped(scopes.0, scopes.1);
+        let mut inner = self.inner.borrow_mut();
+        if inner.open_picker == id {
+            return;
+        }
+        let old = inner.open_picker;
+        inner.open_picker = id;
+        finish_state_pair(
+            &mut inner,
+            old,
+            id,
+            None,
+            super::MatchDirty::STATE_KIND_OTHER,
+            false,
+            true,
+        );
     }
 
     pub fn is_tool_active(&self, id: NodeId, submit: bool) -> bool {
@@ -687,43 +757,47 @@ impl DomTree {
     /// `:tool-submit-active`.
     pub fn set_tool_active(&self, id: NodeId, submit: bool, on: bool) {
         const MAX_TOOL_ACTIVE_NODES: usize = 512;
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            if on && !super::dirty_bits::is_live_slot(&inner, id) {
+        let mut inner = self.inner.borrow_mut();
+        if on && !super::dirty_bits::is_live_slot(&inner, id) {
+            return;
+        }
+        let set = if submit {
+            &mut inner.tool_submits
+        } else {
+            &mut inner.tool_forms
+        };
+        let changed = if on {
+            if set.len() >= MAX_TOOL_ACTIVE_NODES && !set.contains(&id) {
                 return;
             }
-            let set = if submit {
-                &mut inner.tool_submits
-            } else {
-                &mut inner.tool_forms
-            };
-            let changed = if on {
-                if set.len() >= MAX_TOOL_ACTIVE_NODES && !set.contains(&id) {
-                    return;
-                }
-                set.insert(id)
-            } else {
-                set.remove(&id)
-            };
-            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
+            set.insert(id)
+        } else {
+            set.remove(&id)
         };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        if changed {
+            finish_single_node_state(
+                &mut inner,
+                id,
+                false,
+                super::MatchDirty::STATE_KIND_OTHER,
+                false,
+            );
         }
     }
 
     pub fn set_popover_open(&self, id: NodeId, open: bool) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            let changed = if open {
-                inner.open_popovers.insert(id)
-            } else {
-                inner.open_popovers.remove(&id)
-            };
-            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, true))
+        let mut inner = self.inner.borrow_mut();
+        let changed = if open {
+            inner.open_popovers.insert(id)
+        } else {
+            inner.open_popovers.remove(&id)
         };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        if changed {
+            let all_kinds = super::MatchDirty::STATE_KIND_OTHER
+                | super::MatchDirty::STATE_KIND_FOCUS
+                | super::MatchDirty::STATE_KIND_HOVER
+                | super::MatchDirty::STATE_KIND_ACTIVE;
+            finish_single_node_state(&mut inner, id, true, all_kinds, true);
         }
     }
 
@@ -732,17 +806,20 @@ impl DomTree {
     }
 
     pub fn set_custom_element_defined(&self, id: NodeId, defined: bool) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            let changed = if defined {
-                inner.defined_custom_elements.insert(id)
-            } else {
-                inner.defined_custom_elements.remove(&id)
-            };
-            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
+        let mut inner = self.inner.borrow_mut();
+        let changed = if defined {
+            inner.defined_custom_elements.insert(id)
+        } else {
+            inner.defined_custom_elements.remove(&id)
         };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        if changed {
+            finish_single_node_state(
+                &mut inner,
+                id,
+                false,
+                super::MatchDirty::STATE_KIND_OTHER,
+                false,
+            );
         }
     }
 
@@ -761,17 +838,15 @@ impl DomTree {
         if state.starts_with('\0') {
             return;
         }
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            inner
-                .custom_states
-                .entry(id)
-                .or_default()
-                .insert(state)
-                .then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
-        };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        let mut inner = self.inner.borrow_mut();
+        if inner.custom_states.entry(id).or_default().insert(state) {
+            finish_single_node_state(
+                &mut inner,
+                id,
+                false,
+                super::MatchDirty::STATE_KIND_OTHER,
+                false,
+            );
         }
     }
 
@@ -779,37 +854,43 @@ impl DomTree {
         if state.starts_with('\0') {
             return;
         }
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            inner
-                .custom_states
-                .get_mut(&id)
-                .is_some_and(|s| s.remove(state))
-                .then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
-        };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        let mut inner = self.inner.borrow_mut();
+        if inner
+            .custom_states
+            .get_mut(&id)
+            .is_some_and(|s| s.remove(state))
+        {
+            finish_single_node_state(
+                &mut inner,
+                id,
+                false,
+                super::MatchDirty::STATE_KIND_OTHER,
+                false,
+            );
         }
     }
 
     pub fn clear_custom_states(&self, id: NodeId) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            let changed = if let Some(set) = inner.custom_states.get_mut(&id) {
-                let before = set.len();
-                set.retain(|k| k.starts_with('\0'));
-                let removed = set.len() != before;
-                if set.is_empty() {
-                    inner.custom_states.remove(&id);
-                }
-                removed
-            } else {
-                false
-            };
-            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
+        let mut inner = self.inner.borrow_mut();
+        let changed = if let Some(set) = inner.custom_states.get_mut(&id) {
+            let before = set.len();
+            set.retain(|k| k.starts_with('\0'));
+            let removed = set.len() != before;
+            if set.is_empty() {
+                inner.custom_states.remove(&id);
+            }
+            removed
+        } else {
+            false
         };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        if changed {
+            finish_single_node_state(
+                &mut inner,
+                id,
+                false,
+                super::MatchDirty::STATE_KIND_OTHER,
+                false,
+            );
         }
     }
 
@@ -818,17 +899,20 @@ impl DomTree {
     }
 
     pub fn set_form_associated(&self, id: NodeId, face: bool) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            let changed = if face {
-                inner.form_associated_elements.insert(id)
-            } else {
-                inner.form_associated_elements.remove(&id)
-            };
-            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
+        let mut inner = self.inner.borrow_mut();
+        let changed = if face {
+            inner.form_associated_elements.insert(id)
+        } else {
+            inner.form_associated_elements.remove(&id)
         };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        if changed {
+            finish_single_node_state(
+                &mut inner,
+                id,
+                false,
+                super::MatchDirty::STATE_KIND_OTHER,
+                true,
+            );
         }
     }
 
@@ -837,17 +921,20 @@ impl DomTree {
     }
 
     pub fn set_custom_invalid(&self, id: NodeId, invalid: bool) {
-        let scopes = {
-            let mut inner = self.inner.borrow_mut();
-            let changed = if invalid {
-                inner.custom_invalid_elements.insert(id)
-            } else {
-                inner.custom_invalid_elements.remove(&id)
-            };
-            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
+        let mut inner = self.inner.borrow_mut();
+        let changed = if invalid {
+            inner.custom_invalid_elements.insert(id)
+        } else {
+            inner.custom_invalid_elements.remove(&id)
         };
-        if let Some((m, w)) = scopes {
-            self.note_state_change_scoped(m, w);
+        if changed {
+            finish_single_node_state(
+                &mut inner,
+                id,
+                false,
+                super::MatchDirty::STATE_KIND_OTHER,
+                true,
+            );
         }
     }
 

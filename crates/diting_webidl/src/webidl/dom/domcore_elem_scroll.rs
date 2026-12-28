@@ -697,6 +697,57 @@ fn snap_near_int(v: f64) -> f64 {
     if (v - r).abs() <= 1e-3 { r } else { v }
 }
 
+/// Pure-Rust check that `el` is currently unscrolled (`(0, 0)` on both positive
+/// and negative scroll tracks) with no own JS `scrollLeft`/`scrollTop` override.
+/// Never reads `getComputedStyle` or forces a style/layout flush.
+fn is_unscrolled_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'s, v8::Object>,
+    is_vp: bool,
+) -> bool {
+    let sl_k = v8_str(scope, "scrollLeft");
+    let st_k = v8_str(scope, "scrollTop");
+    if el.has_own_property(scope, sl_k.into()).unwrap_or(true)
+        || el.has_own_property(scope, st_k.into()).unwrap_or(true)
+    {
+        return false;
+    }
+    let pk_x = neg_scroll_key(scope, true);
+    if el
+        .get_private(scope, pk_x)
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+        != 0.0
+    {
+        return false;
+    }
+    let pk_y = neg_scroll_key(scope, false);
+    if el
+        .get_private(scope, pk_y)
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+        != 0.0
+    {
+        return false;
+    }
+    let storage = if is_vp {
+        viewport_storage_el(scope, global, el)
+    } else {
+        el
+    };
+    let Some(ni) = crate::dom_wrapper::dom_node_nid(scope, storage) else {
+        return false;
+    };
+    let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, el);
+    let (px, py) =
+        crate::layout_host::with_layout_host_ref(scope, |h| h.scroll_pos(ni, is_main_vp))
+            .unwrap_or((0.0, 0.0));
+    (!px.is_finite() || px == 0.0) && (!py.is_finite() || py == 0.0)
+}
+
 pub(crate) fn perform_scroll_to_coords_ex<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -718,6 +769,24 @@ pub(crate) fn perform_scroll_to_coords_ex<'s>(
     }
     let root = root_scroller(scope, global, this);
     let is_vp = is_viewport_root(scope, root);
+    // Fast no-op exit for `scrollTo(0, 0)` on an already-unscrolled viewport or
+    // element with no active smooth scroll (hot path in SPA routers such as
+    // Next.js/Nuxt). Checked BEFORE `has_no_layout_box` /
+    // `is_explicitly_unscrollable_box` because both paths return the identical
+    // resolved promise with zero scroll events or side effects, avoiding a
+    // forced full style+layout flush.
+    if left_num.is_none_or(|v| !v.is_finite() || v == 0.0)
+        && top_num.is_none_or(|v| !v.is_finite() || v == 0.0)
+        && !is_smooth_active(scope, root)
+        && is_unscrolled_fast(scope, global, root, is_vp)
+    {
+        let p = if group_entry.is_none() {
+            promises::make_resolved_scroll_promise(scope, false)
+        } else {
+            None
+        };
+        return (p, (0.0, 0.0), false);
+    }
     if !is_vp
         && (has_no_layout_box(scope, global, root)
             || is_explicitly_unscrollable_box(scope, global, root))

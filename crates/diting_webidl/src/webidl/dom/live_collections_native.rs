@@ -14,7 +14,8 @@ mod cache;
 use v8::Local;
 
 use self::cache::{
-    HcCached, nids_to_array_buffer, read_hc_cached, store_hc_cached, try_hc_idx_fast,
+    HcCached, lazy_ab_nid_at, nids_to_array_buffer, read_hc_cached, store_hc_cached,
+    try_hc_idx_fast,
 };
 use super::dom_wrap_sel::wrap_nid_fast;
 use super::live_collections::{
@@ -30,7 +31,6 @@ use crate::dom_wrapper::{
     DOM_PTR_TAG, HC_PACKED_FIELD_COUNT, cached_live_hc_template, store_live_hc_template,
     v8_str_ascii_fast,
 };
-use crate::layout_host::has_layout_host;
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{as_obj, istr, prop_i32, prop_obj, prop_str};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
@@ -654,6 +654,41 @@ fn hc_reject(
 // IndexedPropertyHandler callbacks
 // ---------------------------------------------------------------------------
 
+/// Single-hop zero-TLS fast path for `hc_idx_getter` (`elems[i]`): checks
+/// `IsolateFastPtrs` ONCE, checks `ceil == -1` before borrowing `DomTree`, and
+/// delegates wrapper lookup + lazy instantiation to `hc_idx_lookup_or_wrap_fast`
+/// in a single `DomTree::read_view()` pass.
+#[inline]
+fn hc_idx_fast_single_hop<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    holder: Local<'_, v8::Object>,
+    packed: usize,
+    index: u32,
+) -> Option<Option<Local<'s, v8::Value>>> {
+    let fast_nid = hc_fast_nid(packed)?;
+    // SAFETY: `holder` has verified `HC_PACKED_FIELD_COUNT` (8); slots 5..=7
+    // hold either `0` (uncached) or `DOM_PTR_TAG` aligned-pointer stamps.
+    let s_ceil = unsafe { holder.get_aligned_pointer_from_internal_field(7, DOM_PTR_TAG) } as usize;
+    if s_ceil != pack_cache_ceil(-1) {
+        return None;
+    }
+    let s_dom = unsafe { holder.get_aligned_pointer_from_internal_field(5, DOM_PTR_TAG) } as usize;
+    let s_js = unsafe { holder.get_aligned_pointer_from_internal_field(6, DOM_PTR_TAG) } as usize;
+    let slot4 = hc_slot_val(scope, holder, 4)?;
+    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(slot4) {
+        let nid_opt = lazy_ab_nid_at(ab, index);
+        return crate::dom_wrapper::hc_idx_lookup_or_wrap_fast(
+            scope,
+            fast_nid,
+            nid_opt,
+            s_dom,
+            s_js,
+            pack_cache_ep,
+        );
+    }
+    try_hc_idx_fast(scope, holder, packed, index)
+}
+
 fn hc_idx_getter(
     scope: &mut v8::PinScope<'_, '_>,
     index: u32,
@@ -665,7 +700,7 @@ fn hc_idx_getter(
         let Some(packed) = read_hc_packed_field(holder) else {
             return v8::Intercepted::kNo;
         };
-        if let Some(fast_res) = try_hc_idx_fast(scope, holder, packed, index) {
+        if let Some(fast_res) = hc_idx_fast_single_hop(scope, holder, packed, index) {
             if let Some(v) = fast_res {
                 rv.set(v);
                 return v8::Intercepted::kYes;
@@ -1027,7 +1062,9 @@ fn get_or_build_live_hc_template<'s>(
     if let Some(cached) = cached_live_hc_template(scope) {
         return Some(cached);
     }
-    if !has_layout_host(scope) {
+    if crate::dom_wrapper::with_fast_realm(scope, |st| st.layout_host.borrow().is_some())
+        != Some(true)
+    {
         return None;
     }
     let hc_proto = prop_obj(scope, global, "HTMLCollection")
@@ -1153,6 +1190,9 @@ pub(crate) fn native_hc_item<'s>(
     idx: u32,
 ) -> Option<Local<'s, v8::Value>> {
     let (holder, packed) = unwrap_native_hc(scope, this)?;
+    if let Some(fast_res) = try_hc_idx_fast(scope, holder, packed, idx) {
+        return Some(fast_res.unwrap_or_else(|| v8::null(scope).into()));
+    }
     let global = scope.get_current_context().global(scope);
     let cached = native_hc_cached(scope, global, holder, packed);
     if let Some(v) = cached.get_index(scope, global, idx)

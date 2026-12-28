@@ -136,6 +136,49 @@ impl WebFontRegistry {
         !self.sheet_rules_cache.is_empty() || !self.layout_faces_cache.is_empty()
     }
 
+    /// Purge per-document font registrations, unreferenced decoded SFNT bytes,
+    /// and excess cross-suite font parse/data-URL caches when an iframe unloads.
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn purge_iframe_doc(&mut self, old_root_nid: u32) {
+        const TRIM_SHEET_RULES: usize = 64;
+        const TRIM_DATA_URL_BYTES: usize = 2 * 1024 * 1024;
+        if old_root_nid != 0 {
+            self.layout_faces_cache.remove(&old_root_nid);
+            if let Some(removed) = self.per_doc.remove(&old_root_nid) {
+                for sf in removed {
+                    let still_used = self
+                        .per_doc
+                        .values()
+                        .any(|faces| faces.iter().any(|f| f.id == sf.id));
+                    if !still_used {
+                        self.decoded.remove(&sf.id);
+                    }
+                }
+                self.sync_gen = self.sync_gen.wrapping_add(1);
+            }
+        }
+        while self.sheet_rules_cache.len() > TRIM_SHEET_RULES {
+            let Some(oldest) = self.sheet_rules_order.pop_front() else {
+                self.sheet_rules_cache.clear();
+                break;
+            };
+            self.sheet_rules_cache.remove(&oldest);
+        }
+        while self.data_url_bytes > TRIM_DATA_URL_BYTES {
+            let Some(oldest) = self.data_url_order.pop_front() else {
+                self.data_url_cache.clear();
+                self.data_url_bytes = 0;
+                break;
+            };
+            if let Some(removed) = self.data_url_cache.remove(&oldest) {
+                let bytes = oldest
+                    .len()
+                    .saturating_add(removed.as_ref().map(|b| b.len()).unwrap_or(0));
+                self.data_url_bytes = self.data_url_bytes.saturating_sub(bytes);
+            }
+        }
+    }
+
     #[cfg(feature = "screenshot")]
     pub(crate) fn record_doc0_hint(&mut self, epoch: u64, layout_rev: u64, hint_key: Option<u64>) {
         self.last_doc0_hint = hint_key.map(|k| (epoch, layout_rev, k));
@@ -1564,5 +1607,47 @@ mod tests {
             reg.sheet_parse_misses, 128,
             "128 stylesheets must stay resident across passes without FIFO thrashing"
         );
+    }
+
+    #[test]
+    fn purge_iframe_doc_releases_iframe_fonts_and_trims_caches() {
+        let mut reg = WebFontRegistry::new();
+        reg.decoded.insert(1, Some(Arc::new(vec![1u8; 1024])));
+        reg.decoded.insert(2, Some(Arc::new(vec![2u8; 2048])));
+        reg.per_doc.insert(
+            0,
+            vec![SyncedFace {
+                id: 1,
+                css_key: None,
+                family: "Main".to_string(),
+                weight: "400".to_string(),
+                stretch: "100%".to_string(),
+                style: "normal".to_string(),
+                unicode_range: String::new(),
+                is_manual: true,
+            }],
+        );
+        reg.per_doc.insert(
+            77,
+            vec![SyncedFace {
+                id: 2,
+                css_key: None,
+                family: "IframeFont".to_string(),
+                weight: "400".to_string(),
+                stretch: "100%".to_string(),
+                style: "normal".to_string(),
+                unicode_range: String::new(),
+                is_manual: true,
+            }],
+        );
+        for i in 0..90 {
+            let css = format!(".f-{i} {{ color: red; }}");
+            reg.parse_sheet_cached(&css, hash_str(&css), "https://example.test/", i as u64);
+        }
+        reg.purge_iframe_doc(77);
+        assert!(!reg.per_doc.contains_key(&77));
+        assert!(!reg.decoded.contains_key(&2));
+        assert!(reg.decoded.contains_key(&1));
+        assert!(reg.sheet_rules_cache.len() <= 64);
     }
 }

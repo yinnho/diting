@@ -579,26 +579,6 @@ impl<'a> DirectDom<'a> {
             .raw() as i32
     }
 
-    pub(crate) fn free_subtree(self, root: i32) -> bool {
-        if root < 0 {
-            return false;
-        }
-        let nid = NodeId::new(root as u32);
-        let Some(node) = self.0.get_node(nid) else {
-            return false;
-        };
-        if node.parent.is_some()
-            || nid == self.0.document()
-            || self.0.is_shadow_root(nid)
-            || self.0.template_host(nid).is_some()
-        {
-            return false;
-        }
-        self.0.set_subdoc_root(nid, false);
-        self.0.remove(nid);
-        true
-    }
-
     pub(crate) fn matches_selector(self, nid: i32, selector: &str) -> Result<bool, String> {
         self.0
             .matches_selector(NodeId::new(nid.max(0) as u32), selector)

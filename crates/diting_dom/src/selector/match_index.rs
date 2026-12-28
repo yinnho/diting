@@ -29,10 +29,159 @@ pub(crate) use probe::RuleIndex;
 pub use probe::RuleMatchSets;
 pub(super) use probe::{RuleBuckets, matched_selector_specificity};
 
+use rustc_hash::FxHashSet;
+
+use super::dirty::{
+    MatchDirty, StateRuleReach, classify_state_rule_for_kinds, emit_scoped_hit_adds,
+    extend_rule_match_sets, partition_anchored_state_rules, resolve_state_buckets,
+    route_affected_rules, rule_depends_on_live_control,
+};
 use super::rule_compile::{CompiledRule, compile_rule, compile_rule_for_probe};
 use super::rule_deps::RuleDepTablesBuilder;
 use crate::tree::{DomTree, NodeId};
+use fast_match::{STATE_ACTIVE, STATE_FOCUS, STATE_HOVER, active_tree_state};
 use probe::{SubBuckets, compact_hit_maps};
+
+/// Collect the sorted, deduplicated rule indices affected by `dirty`, along
+/// with per-rule dependency-side firing bitsets (`fired_subj`, `fired_desc`,
+/// `fired_sib`). Shared by main-document and within-root incremental syncs.
+pub(super) fn collect_affected_rules(
+    idx: &RuleIndex,
+    dirty: &MatchDirty,
+) -> (Vec<usize>, Vec<bool>, Vec<bool>, Vec<bool>) {
+    let mut affected: Vec<usize> = Vec::new();
+    if dirty.structure {
+        affected.extend(idx.deps.struct_rules.iter().map(|&r| r as usize));
+        affected.extend(idx.deps.zone_unsafe_rules.iter().map(|&r| r as usize));
+    }
+    if dirty.state {
+        affected.extend(idx.deps.state_rules.iter().map(|&r| r as usize));
+    } else if !dirty.state_nodes.is_empty() {
+        for &r in idx.deps.state_rules.iter() {
+            let r = r as usize;
+            let rule = &idx.rules[r];
+            if rule.dep_flags.zone_unsafe()
+                || classify_state_rule_for_kinds(rule, dirty.state_kinds, dirty.state_ancestors)
+                    != StateRuleReach::None
+            {
+                affected.push(r);
+            }
+        }
+    }
+    let has_attr_keys =
+        !dirty.classes.is_empty() || !dirty.ids.is_empty() || !dirty.attrs.is_empty();
+    let track_subj = has_attr_keys && !dirty.state && !dirty.state_nodes.is_empty();
+    let mut fired_subj = if track_subj {
+        vec![false; idx.rules.len()]
+    } else {
+        Vec::new()
+    };
+    let mut fired_desc = if has_attr_keys {
+        vec![false; idx.rules.len()]
+    } else {
+        Vec::new()
+    };
+    let mut fired_sib = if has_attr_keys {
+        vec![false; idx.rules.len()]
+    } else {
+        Vec::new()
+    };
+    if has_attr_keys {
+        for (subj, desc, sib, keys) in [
+            (
+                &idx.deps.dep_class,
+                &idx.deps.dep_class_desc,
+                &idx.deps.dep_class_sib,
+                &dirty.classes,
+            ),
+            (
+                &idx.deps.dep_id,
+                &idx.deps.dep_id_desc,
+                &idx.deps.dep_id_sib,
+                &dirty.ids,
+            ),
+            (
+                &idx.deps.dep_attr,
+                &idx.deps.dep_attr_desc,
+                &idx.deps.dep_attr_sib,
+                &dirty.attrs,
+            ),
+        ] {
+            for k in keys {
+                let k = k.as_str();
+                if let Some(rules) = desc.get(k) {
+                    for &r in rules.iter() {
+                        let r = r as usize;
+                        fired_desc[r] = true;
+                        affected.push(r);
+                    }
+                }
+                if let Some(rules) = sib.get(k) {
+                    for &r in rules.iter() {
+                        let r = r as usize;
+                        fired_sib[r] = true;
+                        affected.push(r);
+                    }
+                }
+                if let Some(rules) = subj.get(k) {
+                    for &r in rules.iter() {
+                        let r = r as usize;
+                        if track_subj {
+                            fired_subj[r] = true;
+                        }
+                        affected.push(r);
+                    }
+                }
+            }
+        }
+    }
+    if has_attr_keys {
+        affected.extend(idx.deps.wild_rules.iter().map(|&r| r as usize));
+    } else if dirty.live {
+        for &r in idx.deps.wild_rules.iter() {
+            let r = r as usize;
+            if rule_depends_on_live_control(&idx.rules[r]) {
+                affected.push(r);
+            }
+        }
+    }
+    affected.sort_unstable();
+    affected.dedup();
+    (affected, fired_subj, fired_desc, fired_sib)
+}
+
+/// Probe `ids` against a strictly ascending subset `rules`, using direct
+/// full-index filtering when `ids` is tiny and `SubBuckets` otherwise.
+pub(super) fn probe_rule_subset(
+    tree: &DomTree,
+    cache_index: &RuleIndex,
+    rules: &[usize],
+    ids: &[NodeId],
+    isolate_outer_shadow: bool,
+    sub_hits: &mut HashMap<usize, Vec<(usize, u32)>>,
+    sub_pseudo: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
+) {
+    if ids.len() <= 16 && rules.len() > ids.len() * 4 {
+        tree.probe_elements_into_view(
+            &cache_index.as_probe(),
+            ids.iter().copied(),
+            isolate_outer_shadow,
+            Some(rules),
+            sub_hits,
+            sub_pseudo,
+        );
+    } else {
+        let sub = SubBuckets::build(cache_index, rules);
+        tree.probe_elements_into_view(
+            &sub.as_probe(cache_index),
+            ids.iter().copied(),
+            isolate_outer_shadow,
+            None,
+            sub_hits,
+            sub_pseudo,
+        );
+    }
+}
 
 /// Independent 128-bit hash of one selector string using std's pre-optimized
 /// SipHash-1-3 (`DefaultHasher`) over two domain-separated lanes (so debug-mode
@@ -520,78 +669,11 @@ impl DomTree {
         // pseudo-class we do not scope. Those rules (usually a handful)
         // re-match inside the mutations' zone; every other rule's hits
         // outside the pass-1 subtrees cannot have moved.
-        let mut affected: Vec<usize> = Vec::new();
         let idx = &cache.index;
-        if dirty.structure {
-            affected.extend(idx.deps.struct_rules.iter().map(|&r| r as usize));
-            // Slot/shadow/`&`/invalid rules re-match on structure too —
-            // their flip surface is not describable with dep keys, and an
-            // inserted subtree can rewire slot assignment around itself.
-            affected.extend(idx.deps.zone_unsafe_rules.iter().map(|&r| r as usize));
-        }
-        if dirty.state {
-            affected.extend(idx.deps.state_rules.iter().map(|&r| r as usize));
-        }
-        // A descendant- or sibling-side dep firing decides the re-match
-        // zone (subtree / parent); a subject-side firing alone only ever
-        // flips the written element itself.
-        let mut fired_desc = vec![false; idx.rules.len()];
-        let mut fired_sib = vec![false; idx.rules.len()];
-        for (subj, desc, sib, keys) in [
-            (
-                &idx.deps.dep_class,
-                &idx.deps.dep_class_desc,
-                &idx.deps.dep_class_sib,
-                &dirty.classes,
-            ),
-            (
-                &idx.deps.dep_id,
-                &idx.deps.dep_id_desc,
-                &idx.deps.dep_id_sib,
-                &dirty.ids,
-            ),
-            (
-                &idx.deps.dep_attr,
-                &idx.deps.dep_attr_desc,
-                &idx.deps.dep_attr_sib,
-                &dirty.attrs,
-            ),
-        ] {
-            for k in keys {
-                let k = k.as_str();
-                if let Some(rules) = desc.get(k) {
-                    for &r in rules.iter() {
-                        let r = r as usize;
-                        fired_desc[r] = true;
-                        affected.push(r);
-                    }
-                }
-                if let Some(rules) = sib.get(k) {
-                    for &r in rules.iter() {
-                        let r = r as usize;
-                        fired_sib[r] = true;
-                        affected.push(r);
-                    }
-                }
-                if let Some(rules) = subj.get(k) {
-                    affected.extend(rules.iter().map(|&r| r as usize));
-                }
-            }
-        }
-        // Live control state can sit on any element; an attr write can
-        // flip a wild pseudo on the written element or below it (a `slot=`
-        // reassignment, inherited `:dir`). A pure structure/state window
-        // cannot — the inserted subtree re-probes in pass 1, and
-        // hover/focus on untouched elements did not move.
-        if dirty.live
-            || !dirty.classes.is_empty()
-            || !dirty.ids.is_empty()
-            || !dirty.attrs.is_empty()
-        {
-            affected.extend(idx.deps.wild_rules.iter().map(|&r| r as usize));
-        }
-        affected.sort_unstable();
-        affected.dedup();
+        let has_attr_keys =
+            !dirty.classes.is_empty() || !dirty.ids.is_empty() || !dirty.attrs.is_empty();
+        let scoped_state = !dirty.state && !dirty.state_nodes.is_empty();
+        let (affected, fired_subj, fired_desc, fired_sib) = collect_affected_rules(idx, &dirty);
         // Re-matching most of the sheet document-wide is a rebuild anyway.
         if affected.len() * 2 > idx.rules.len() {
             if trace {
@@ -677,31 +759,7 @@ impl DomTree {
                 &mut new_pseudo,
             );
             if emit_scoped {
-                let mut add_norm: Vec<(usize, usize, u32)> = Vec::new();
-                for (&ri, v) in &new_hits {
-                    for &(hi, spec) in v {
-                        add_norm.push((hi, ri, spec));
-                    }
-                }
-                if !add_norm.is_empty() {
-                    on_patch(2, &[], &[], &add_norm);
-                }
-                let mut add_p0: Vec<(usize, usize, u32)> = Vec::new();
-                let mut add_p1: Vec<(usize, usize, u32)> = Vec::new();
-                for (&ri, [a, b]) in &new_pseudo {
-                    for &(hi, spec) in a {
-                        add_p0.push((hi, ri, spec));
-                    }
-                    for &(hi, spec) in b {
-                        add_p1.push((hi, ri, spec));
-                    }
-                }
-                if !add_p0.is_empty() {
-                    on_patch(3, &[], &[], &add_p0);
-                }
-                if !add_p1.is_empty() {
-                    on_patch(4, &[], &[], &add_p1);
-                }
+                emit_scoped_hit_adds(&new_hits, &new_pseudo, &mut on_patch);
             }
             for (ri, v) in new_hits {
                 let dst = sets.hits.entry(ri).or_default();
@@ -735,6 +793,20 @@ impl DomTree {
             // matches elements other than the subject; slots, shadow, `&`),
             // and state/live windows, re-match document-wide, as does any
             // zone that grew to the document.
+            #[derive(Clone, Copy)]
+            enum ZoneMask<'a> {
+                Dense(&'a [bool]),
+                Sparse(&'a FxHashSet<usize>),
+            }
+            impl ZoneMask<'_> {
+                #[inline]
+                fn contains(self, i: usize) -> bool {
+                    match self {
+                        Self::Dense(v) => i < v.len() && v[i],
+                        Self::Sparse(s) => s.contains(&i),
+                    }
+                }
+            }
             #[allow(clippy::too_many_arguments)]
             fn reprobe_rules<F>(
                 tree: &DomTree,
@@ -742,7 +814,7 @@ impl DomTree {
                 sets: &mut RuleMatchSets,
                 rules: &[usize],
                 document_wide: bool,
-                zone_seen: &[bool],
+                zone_seen: ZoneMask<'_>,
                 zone_ids: &[NodeId],
                 isolate_outer_shadow: bool,
                 emit_scoped: bool,
@@ -754,56 +826,67 @@ impl DomTree {
                     return;
                 }
                 if document_wide {
-                    for r in rules {
-                        sets.hits.remove(r);
-                        sets.pseudo_hits.remove(r);
-                    }
-                } else {
-                    if emit_scoped {
-                        let zslots: Vec<usize> = zone_ids.iter().map(|id| id.index()).collect();
-                        on_patch(1, rules, &zslots, &[]);
-                    }
-                    // Outside the zone the affected rules' hits cannot have
-                    // moved (that is the zone invariant) — keep them;
-                    // inside, purge and re-probe.
-                    let in_zone = |v: &mut Vec<(usize, u32)>| {
-                        v.retain(|&(i, _)| !(i < zone_seen.len() && zone_seen[i]))
-                    };
-                    for r in rules {
-                        if let Some(v) = sets.hits.get_mut(r) {
-                            in_zone(v);
+                    let active_state = active_tree_state(tree);
+                    let mut live_req: Vec<(usize, u8)> = Vec::with_capacity(rules.len());
+                    for &r in rules {
+                        sets.hits.remove(&r);
+                        sets.pseudo_hits.remove(&r);
+                        let leader = cache_index.leader_of(r);
+                        let req_state = cache_index
+                            .rule_hashes
+                            .get(leader)
+                            .map_or(0, |rh| rh.rule_req_state);
+                        if (req_state & !active_state) != 0 {
+                            continue;
                         }
-                        if let Some(s) = sets.pseudo_hits.get_mut(r) {
-                            for v in s.iter_mut() {
-                                in_zone(v);
-                            }
+                        let mut req_kinds = 0u8;
+                        if (req_state & STATE_FOCUS) != 0 {
+                            req_kinds |= MatchDirty::STATE_KIND_FOCUS;
                         }
+                        if (req_state & STATE_ACTIVE) != 0 {
+                            req_kinds |= MatchDirty::STATE_KIND_ACTIVE;
+                        }
+                        if (req_state & STATE_HOVER) != 0 {
+                            req_kinds |= MatchDirty::STATE_KIND_HOVER;
+                        }
+                        live_req.push((r, req_kinds));
                     }
-                }
-                let mut sub_hits = HashMap::new();
-                let mut sub_pseudo = HashMap::new();
-                if !document_wide && zone_ids.len() <= 16 && rules.len() > zone_ids.len() * 4 {
-                    // Small-zone fast path: probe the existing full index
-                    // directly and binary-search `rules` instead of building
-                    // temporary bucket HashMaps for a handful of elements.
-                    tree.probe_elements_into_view(
-                        &cache_index.as_probe(),
-                        zone_ids.iter().copied(),
-                        isolate_outer_shadow,
-                        Some(rules),
-                        &mut sub_hits,
-                        &mut sub_pseudo,
+                    let budget = tree.node_slot_count().max(64) / 4;
+                    let (anchored, rem_wide) = partition_anchored_state_rules(
+                        tree,
+                        &live_req,
+                        &cache_index.rules,
+                        None,
+                        false,
+                        budget,
                     );
-                } else {
-                    let sub = SubBuckets::build(cache_index, rules);
-                    let probe_ids = if document_wide {
-                        if isolate_outer_shadow && !sub.has_part_rules {
-                            tree.descendants(tree.document())
-                        } else {
-                            tree.match_probe_all_ids()
+                    for (bucket_rules, cands) in anchored {
+                        if cands.is_empty() {
+                            continue;
                         }
+                        let mut sh = HashMap::new();
+                        let mut sp = HashMap::new();
+                        probe_rule_subset(
+                            tree,
+                            cache_index,
+                            &bucket_rules,
+                            &cands,
+                            isolate_outer_shadow,
+                            &mut sh,
+                            &mut sp,
+                        );
+                        extend_rule_match_sets(sets, sh, sp);
+                    }
+                    if rem_wide.is_empty() {
+                        return;
+                    }
+                    let mut sub_hits = HashMap::new();
+                    let mut sub_pseudo = HashMap::new();
+                    let sub = SubBuckets::build(cache_index, &rem_wide);
+                    let probe_ids = if isolate_outer_shadow && !sub.has_part_rules {
+                        tree.descendants(tree.document())
                     } else {
-                        zone_ids.to_vec()
+                        tree.match_probe_all_ids()
                     };
                     tree.probe_elements_into_view(
                         &sub.as_probe(cache_index),
@@ -813,55 +896,66 @@ impl DomTree {
                         &mut sub_hits,
                         &mut sub_pseudo,
                     );
+                    extend_rule_match_sets(sets, sub_hits, sub_pseudo);
+                    return;
                 }
-                if !document_wide && emit_scoped {
-                    let mut add_norm: Vec<(usize, usize, u32)> = Vec::new();
-                    for (&ri, v) in &sub_hits {
-                        for &(hi, spec) in v {
-                            add_norm.push((hi, ri, spec));
-                        }
-                    }
-                    if !add_norm.is_empty() {
-                        on_patch(2, &[], &[], &add_norm);
-                    }
-                    let mut add_p0: Vec<(usize, usize, u32)> = Vec::new();
-                    let mut add_p1: Vec<(usize, usize, u32)> = Vec::new();
-                    for (&ri, [a, b]) in &sub_pseudo {
-                        for &(hi, spec) in a {
-                            add_p0.push((hi, ri, spec));
-                        }
-                        for &(hi, spec) in b {
-                            add_p1.push((hi, ri, spec));
-                        }
-                    }
-                    if !add_p0.is_empty() {
-                        on_patch(3, &[], &[], &add_p0);
-                    }
-                    if !add_p1.is_empty() {
-                        on_patch(4, &[], &[], &add_p1);
-                    }
-                }
-                for (ri, v) in sub_hits {
-                    sets.hits.entry(ri).or_default().extend(v);
-                }
-                for (ri, [a, b]) in sub_pseudo {
-                    let t = sets.pseudo_hits.entry(ri).or_default();
-                    t[0].extend(a);
-                    t[1].extend(b);
-                }
-                if !document_wide {
-                    // A cold build's hit vecs come in document order (the
-                    // probe walks the tree); the zone merge interleaves
-                    // survivors with zone-order hits. Same set, different
-                    // order — sort back.
-                    for r in rules {
-                        if let Some(v) = sets.hits.get_mut(r) {
-                            v.sort_unstable_by_key(|&(i, _)| i);
-                        }
-                        if let Some(s) = sets.pseudo_hits.get_mut(r) {
-                            for v in s.iter_mut() {
-                                v.sort_unstable_by_key(|&(i, _)| i);
+                let mut purged_slots: Vec<usize> = Vec::new();
+                // Outside the zone the affected rules' hits cannot have
+                // moved (that is the zone invariant) — keep them;
+                // inside, purge and re-probe.
+                let mut in_zone = |v: &mut Vec<(usize, u32)>| {
+                    v.retain(|&(i, _)| {
+                        if zone_seen.contains(i) {
+                            if emit_scoped {
+                                purged_slots.push(i);
                             }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                };
+                for r in rules {
+                    if let Some(v) = sets.hits.get_mut(r) {
+                        in_zone(v);
+                    }
+                    if let Some(s) = sets.pseudo_hits.get_mut(r) {
+                        for v in s.iter_mut() {
+                            in_zone(v);
+                        }
+                    }
+                }
+                if emit_scoped && !purged_slots.is_empty() {
+                    purged_slots.sort_unstable();
+                    purged_slots.dedup();
+                    on_patch(1, rules, &purged_slots, &[]);
+                }
+                let mut sub_hits = HashMap::new();
+                let mut sub_pseudo = HashMap::new();
+                probe_rule_subset(
+                    tree,
+                    cache_index,
+                    rules,
+                    zone_ids,
+                    isolate_outer_shadow,
+                    &mut sub_hits,
+                    &mut sub_pseudo,
+                );
+                if emit_scoped {
+                    emit_scoped_hit_adds(&sub_hits, &sub_pseudo, on_patch);
+                }
+                extend_rule_match_sets(sets, sub_hits, sub_pseudo);
+                // A cold build's hit vecs come in document order (the
+                // probe walks the tree); the zone merge interleaves
+                // survivors with zone-order hits. Same set, different
+                // order — sort back.
+                for r in rules {
+                    if let Some(v) = sets.hits.get_mut(r) {
+                        v.sort_unstable_by_key(|&(i, _)| i);
+                    }
+                    if let Some(s) = sets.pseudo_hits.get_mut(r) {
+                        for v in s.iter_mut() {
+                            v.sort_unstable_by_key(|&(i, _)| i);
                         }
                     }
                 }
@@ -1005,39 +1099,33 @@ impl DomTree {
                 }
                 Some((seen, ids))
             }
-            let mut wide: Vec<usize> = Vec::new();
-            let mut elem: Vec<usize> = Vec::new();
-            let mut subtree: Vec<usize> = Vec::new();
-            let mut parent: Vec<usize> = Vec::new();
-            let mut parent_sub: Vec<usize> = Vec::new();
-            for &r in &affected {
-                let flags = cache_index.rules[r].dep_flags;
-                if flags.zone_unsafe()
-                    || (dirty.state && flags.state())
-                    || (dirty.live && flags.wild())
-                {
-                    wide.push(r);
-                } else if dirty.structure && flags.structural() || fired_sib[r] {
-                    // A structural flip lands on the change parent's
-                    // children (sibling subjects, `:empty` on the parent
-                    // itself); rules that keep walking down from those
-                    // children (`.a + .b .c`) need the whole subtree.
-                    if flags.has_desc() {
-                        parent_sub.push(r);
-                    } else {
-                        parent.push(r);
-                    }
-                } else if fired_desc[r] || (flags.wild() && flags.wild_inherited()) {
-                    subtree.push(r);
-                } else {
-                    // Subject-side fire only — including structural rules
-                    // whose sibling conditions did not move (a class write
-                    // on `:first-child`'s subject) and subject pseudos
-                    // (`:visited`, `:checked`): the flip is at the written
-                    // element itself.
-                    elem.push(r);
-                }
-            }
+            let routed = route_affected_rules(
+                &cache_index.rules,
+                &dirty,
+                &affected,
+                &fired_subj,
+                &fired_desc,
+                &fired_sib,
+                has_attr_keys,
+            );
+            let mut wide = routed.wide;
+            let mut elem = routed.elem;
+            let mut subtree = routed.subtree;
+            let mut parent = routed.parent;
+            let mut parent_sub = routed.parent_sub;
+            let state_zones = if scoped_state {
+                resolve_state_buckets(
+                    self,
+                    &dirty.state_nodes,
+                    None,
+                    false,
+                    slots / 4,
+                    routed.state_buckets,
+                    &mut wide,
+                )
+            } else {
+                Vec::new()
+            };
             // A zone is only built for the shapes that have rules waiting;
             // an overflowed zone demotes its rules to a document-wide re-match
             // while state/live-dependent rules were already routed to `wide`.
@@ -1097,10 +1185,15 @@ impl DomTree {
             }
             if !wide.is_empty() {
                 wide.sort_unstable();
+                wide.dedup();
                 emit_scoped = false;
             }
             #[cfg(test)]
-            let scoped_rules = elem.len() + subtree.len() + parent.len() + parent_sub.len();
+            let scoped_rules = elem.len()
+                + subtree.len()
+                + parent.len()
+                + parent_sub.len()
+                + state_zones.iter().map(|(r, _, _)| r.len()).sum::<usize>();
             if std::env::var("DITING_ZONE_DEBUG").is_ok() {
                 eprintln!(
                     "[zone-debug] affected={} wide={} elem={} ({} ids) subtree={} ({} ids) parent={} ({} ids) parent_sub={} ({} ids) elem_anchors={} parent_anchors={}",
@@ -1124,19 +1217,33 @@ impl DomTree {
                 &mut sets,
                 &wide,
                 true,
-                &[],
+                ZoneMask::Dense(&[]),
                 &[],
                 isolate_outer_shadow,
                 false,
                 &mut on_patch,
             );
+            for (rules, seen, ids) in &state_zones {
+                reprobe_rules(
+                    self,
+                    cache_index,
+                    &mut sets,
+                    rules,
+                    false,
+                    ZoneMask::Sparse(seen),
+                    ids,
+                    isolate_outer_shadow,
+                    emit_scoped,
+                    &mut on_patch,
+                );
+            }
             reprobe_rules(
                 self,
                 cache_index,
                 &mut sets,
                 &elem,
                 false,
-                &elem_seen,
+                ZoneMask::Dense(&elem_seen),
                 &elem_ids,
                 isolate_outer_shadow,
                 emit_scoped,
@@ -1148,7 +1255,7 @@ impl DomTree {
                 &mut sets,
                 &subtree,
                 false,
-                &subtree_seen,
+                ZoneMask::Dense(&subtree_seen),
                 &subtree_ids,
                 isolate_outer_shadow,
                 emit_scoped,
@@ -1160,7 +1267,7 @@ impl DomTree {
                 &mut sets,
                 &parent,
                 false,
-                &parent_seen,
+                ZoneMask::Dense(&parent_seen),
                 &parent_ids,
                 isolate_outer_shadow,
                 emit_scoped,
@@ -1172,7 +1279,7 @@ impl DomTree {
                 &mut sets,
                 &parent_sub,
                 false,
-                &parent_sub_seen,
+                ZoneMask::Dense(&parent_sub_seen),
                 &parent_sub_ids,
                 isolate_outer_shadow,
                 emit_scoped,
@@ -1187,7 +1294,11 @@ impl DomTree {
                         elem_ids.len()
                             + subtree_ids.len()
                             + parent_ids.len()
-                            + parent_sub_ids.len(),
+                            + parent_sub_ids.len()
+                            + state_zones
+                                .iter()
+                                .map(|(_, _, ids)| ids.len())
+                                .sum::<usize>(),
                     )
                 })
             });

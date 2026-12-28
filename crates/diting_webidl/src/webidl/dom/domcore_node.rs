@@ -298,6 +298,52 @@ pub(crate) const ELEM_KIND_SCRIPT: u8 = 1;
 pub(crate) const ELEM_KIND_STYLE: u8 = 2;
 pub(crate) const ELEM_KIND_INPUT: u8 = 3;
 
+#[inline]
+fn classify_dom_brand_fast(scope: &v8::PinScope<'_, '_>, nid: i32, brand: i32) -> Option<u8> {
+    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+        return Some(ELEM_KIND_OTHER);
+    }
+    let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
+    if tag_id != 0 {
+        return Some(match tag_id {
+            crate::dom_wrapper::HTML_TAG_SCRIPT => ELEM_KIND_SCRIPT,
+            crate::dom_wrapper::HTML_TAG_STYLE => ELEM_KIND_STYLE,
+            crate::dom_wrapper::HTML_TAG_INPUT => ELEM_KIND_INPUT,
+            _ => ELEM_KIND_OTHER,
+        });
+    }
+    if (brand & crate::dom_wrapper::DOM_BRAND_MATHML) != 0 {
+        return Some(ELEM_KIND_OTHER);
+    }
+    if nid >= 0 {
+        return crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            h.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                let Some(q) = n.as_element() else {
+                    return ELEM_KIND_OTHER;
+                };
+                if q.ns == diting_dom::diting_html5ever::ns!(svg) {
+                    if q.local.as_str() == "script" {
+                        ELEM_KIND_SCRIPT
+                    } else {
+                        ELEM_KIND_OTHER
+                    }
+                } else if q.ns == diting_dom::diting_html5ever::ns!(html) {
+                    match q.local.as_str() {
+                        "script" => ELEM_KIND_SCRIPT,
+                        "style" => ELEM_KIND_STYLE,
+                        "input" => ELEM_KIND_INPUT,
+                        _ => ELEM_KIND_OTHER,
+                    }
+                } else {
+                    ELEM_KIND_OTHER
+                }
+            })
+        })
+        .flatten();
+    }
+    None
+}
+
 /// Classify an element's direct prototype against the cached special-element
 /// slots (`HTMLScriptElement` / `SVGScriptElement` / `HTMLStyleElement` /
 /// `HTMLInputElement`) in a single `unwrap_platform_proxy` + `get_prototype`
@@ -308,16 +354,16 @@ pub(crate) fn elem_special_kind(
     sr_arr: Option<Local<'_, v8::Array>>,
     obj: Local<'_, v8::Object>,
 ) -> u8 {
-    if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, obj) {
-        let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
-        if tag_id != 0 {
-            return match tag_id {
-                crate::dom_wrapper::HTML_TAG_SCRIPT => ELEM_KIND_SCRIPT,
-                crate::dom_wrapper::HTML_TAG_STYLE => ELEM_KIND_STYLE,
-                crate::dom_wrapper::HTML_TAG_INPUT => ELEM_KIND_INPUT,
-                _ => ELEM_KIND_OTHER,
-            };
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(obj)
+        .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, obj))
+    {
+        if let Some(kind) = classify_dom_brand_fast(scope, nid, brand) {
+            return kind;
         }
+    } else if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, obj)
+        && let Some(kind) = classify_dom_brand_fast(scope, -1, brand)
+    {
+        return kind;
     }
     let Some(arr) = sr_arr.or_else(|| sr_slot_arr(scope, global)) else {
         return ELEM_KIND_OTHER;
@@ -357,86 +403,31 @@ pub(crate) fn elem_special_kind(
     ELEM_KIND_OTHER
 }
 
+#[inline]
 pub(crate) fn is_style_elem_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> bool {
-    if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, obj) {
-        let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
-        if tag_id != 0 {
-            return tag_id == crate::dom_wrapper::HTML_TAG_STYLE;
-        }
-    }
-    let Some(arr) = sr_slot_arr(scope, global) else {
-        return false;
-    };
-    ensure_children_changed_protos(scope, global, arr);
-    let Some(to) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj) else {
-        return false;
-    };
-    let Some(proto) = to.get_prototype(scope) else {
-        return false;
-    };
-    arr.get_index(scope, 11)
-        .filter(|v| v.is_object())
-        .is_some_and(|sp| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, sp))
+    elem_special_kind(scope, global, None, obj) == ELEM_KIND_STYLE
 }
 
+#[inline]
 pub(crate) fn is_input_elem_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> bool {
-    if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, obj) {
-        let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
-        if tag_id != 0 {
-            return tag_id == crate::dom_wrapper::HTML_TAG_INPUT;
-        }
-    }
-    let Some(arr) = sr_slot_arr(scope, global) else {
-        return false;
-    };
-    ensure_children_changed_protos(scope, global, arr);
-    let Some(to) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj) else {
-        return false;
-    };
-    let Some(proto) = to.get_prototype(scope) else {
-        return false;
-    };
-    arr.get_index(scope, 12)
-        .filter(|v| v.is_object())
-        .is_some_and(|ip| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, ip))
+    elem_special_kind(scope, global, None, obj) == ELEM_KIND_INPUT
 }
 
+#[inline]
 pub(crate) fn is_script_elem_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> bool {
-    if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, obj) {
-        let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
-        if tag_id != 0 {
-            return tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT;
-        }
-    }
-    let Some(arr) = sr_slot_arr(scope, global) else {
-        return false;
-    };
-    ensure_children_changed_protos(scope, global, arr);
-    let Some(to) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj) else {
-        return false;
-    };
-    let Some(proto) = to.get_prototype(scope) else {
-        return false;
-    };
-    arr.get_index(scope, 9)
-        .filter(|v| v.is_object())
-        .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
-        || arr
-            .get_index(scope, 10)
-            .filter(|v| v.is_object())
-            .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
+    elem_special_kind(scope, global, None, obj) == ELEM_KIND_SCRIPT
 }
 
 /// HTML §4.12.1.1: parser-inserted `<script>` elements that were initially
@@ -492,39 +483,19 @@ pub(crate) fn notify_element_children_changed(
     global: Local<'_, v8::Object>,
     parent: Local<'_, v8::Object>,
 ) {
-    let Some(arr) = sr_slot_arr(scope, global) else {
-        return;
-    };
-    ensure_children_changed_protos(scope, global, arr);
-    let Some(to) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, parent) else {
-        return;
-    };
-    let Some(proto) = to.get_prototype(scope) else {
-        return;
-    };
-    let is_script = arr
-        .get_index(scope, 9)
-        .filter(|v| v.is_object())
-        .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
-        || arr
-            .get_index(scope, 10)
-            .filter(|v| v.is_object())
-            .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p));
-    if is_script {
-        if !crate::webidl::security::trusted_types_sinks::ext::is_in_script_tt_rewrite()
-            && get_prop(scope, parent, "isConnected").is_some_and(|v| v.boolean_value(scope))
-        {
-            v8::tc_scope!(let tc, scope);
-            let _ = call_global(tc, global, "__prepareInsertedScript", &[parent.into()]);
+    match elem_special_kind(scope, global, None, parent) {
+        ELEM_KIND_SCRIPT => {
+            if !crate::webidl::security::trusted_types_sinks::ext::is_in_script_tt_rewrite()
+                && get_prop(scope, parent, "isConnected").is_some_and(|v| v.boolean_value(scope))
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_global(tc, global, "__prepareInsertedScript", &[parent.into()]);
+            }
         }
-        return;
-    }
-    if arr
-        .get_index(scope, 11)
-        .filter(|v| v.is_object())
-        .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
-    {
-        crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, parent);
+        ELEM_KIND_STYLE => {
+            crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, parent);
+        }
+        _ => {}
     }
 }
 

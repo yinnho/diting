@@ -713,6 +713,13 @@ pub fn clear_raster_cache() {
     RASTER_CACHE_BYTES.store(0, Ordering::Relaxed);
 }
 
+/// Lock-free thresholded trim for `RASTER_CACHE` on cross-suite iframe teardown.
+pub fn trim_raster_cache_if_above(max_bytes: usize) {
+    if RASTER_CACHE_BYTES.load(Ordering::Relaxed) > max_bytes {
+        clear_raster_cache();
+    }
+}
+
 const MAX_GLYPH_TILE_PX: usize = 1 << 26;
 /// Upper bound on font size (px) rasterized via `diting_swash` outline scaler.
 /// Without this cap, a zero-advance combining glyph at `font-size: 500000px`

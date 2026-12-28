@@ -32,10 +32,6 @@ use super::{LayoutIdentity, LayoutRun};
 #[cfg(feature = "screenshot")]
 const MAX_IFRAME_VP_CACHE: usize = 16;
 
-/// Maximum decoded RGBA8 byte budget enforced on iframe teardown.
-#[cfg(feature = "screenshot")]
-const MAX_IMAGE_RGBA_BYTES: usize = 32 * 1024 * 1024;
-
 /// Resolve any ShadowRoot or nested node inside an iframe to its owning iframe
 /// root (`<html>`) so iframe caches and `within_match_cache` never thrash per ShadowRoot.
 #[cfg(feature = "screenshot")]
@@ -374,9 +370,12 @@ pub(crate) fn purge_iframe_caches(gs: &JsState, old_root: NodeId) {
     if let Some(dom) = gs.dom.as_ref() {
         dom.invalidate_iframe_subtree_caches(old_root);
     }
-    if gs.image_decode_cache.rgba_cached_bytes() > MAX_IMAGE_RGBA_BYTES {
+    if gs.image_decode_cache.rgba_cached_bytes() > 0 {
         gs.image_decode_cache.clear_rgba();
     }
+    super::super::storage::trim_image_bytes_on_iframe_unload(gs);
+    gs.web_fonts.borrow_mut().purge_iframe_doc(old_root.raw());
+    diting_layout::text::trim_thread_text_caches();
 }
 
 #[cfg(feature = "screenshot")]
@@ -566,7 +565,7 @@ fn iframe_parse_css(
     });
     IFRAME_CSS_PARSE_LRU.with(|c| {
         let mut v = c.borrow_mut();
-        if v.len() >= 16 {
+        if v.len() >= 8 {
             v.remove(0);
         }
         v.push((key, std::sync::Arc::clone(&parsed)));

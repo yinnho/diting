@@ -9,6 +9,7 @@
 pub(crate) mod fast_html_parse;
 pub(crate) mod mo;
 pub(crate) mod mutate;
+mod mutate_bulk;
 mod mutate_html;
 pub(crate) mod named_reg;
 pub(crate) mod scan;

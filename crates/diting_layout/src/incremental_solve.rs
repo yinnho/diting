@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use diting_css::{ComputedStyle, Overflow};
+use diting_css::{ComputedStyle, Display as CssDisplay, Overflow};
 use diting_dom::tree::{DIRTY_LAYOUT_MASK, DomTree, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -498,8 +498,70 @@ impl PersistentLayoutSession {
             return None;
         }
 
-        // Gather all layout-dirty DOM nodes (accumulated StyleTree deltas + DOM dirty_bits).
+        // Fast pre-check for mass subtree replacements (e.g. SPA route switches):
+        // if `pending_dirty_layout` alone already has >25% active non-SVG,
+        // non-`display: none` nodes, bail before walking DOM dirty bits or
+        // building removed/partition tables.
+        let solved = self.solved.as_ref().expect("checked Some");
         let mut raw_dirty_nodes: Vec<NodeId> = self.pending_dirty_layout.clone();
+        let dirty_limit = styles.len().max(16);
+        if raw_dirty_nodes.len().saturating_mul(4) > dirty_limit
+            && !tree.subtree_has_shadow_roots(root_id)
+        {
+            raw_dirty_nodes.retain(|n| styles.contains_key(n));
+            raw_dirty_nodes.sort_unstable_by_key(|n| n.raw());
+            raw_dirty_nodes.dedup();
+            let view = tree.read_view();
+            let cap = view.node_slot_count().saturating_add(16);
+            let mut guaranteed = 0usize;
+            for &d in &raw_dirty_nodes {
+                let mut active =
+                    self.dom_to_taffy.contains_key(&d) || solved.flattened.contains_key(&d);
+                if !active
+                    && !styles
+                        .get(&d)
+                        .is_some_and(|s| s.display == Some(CssDisplay::None))
+                {
+                    let mut cur = view.get(d).and_then(|n| n.parent);
+                    active = true;
+                    for _ in 0..cap {
+                        let Some(c) = cur else { break };
+                        if self.dom_to_taffy.contains_key(&c) {
+                            if view
+                                .get(c)
+                                .and_then(|n| n.as_element())
+                                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
+                            {
+                                active = false;
+                            }
+                            break;
+                        }
+                        if solved.flattened.contains_key(&c) {
+                            break;
+                        }
+                        if styles
+                            .get(&c)
+                            .is_some_and(|s| s.display == Some(CssDisplay::None))
+                        {
+                            active = false;
+                            break;
+                        }
+                        if c == root_id {
+                            break;
+                        }
+                        cur = view.get(c).and_then(|n| n.parent);
+                    }
+                }
+                if active {
+                    guaranteed += 1;
+                    if guaranteed.saturating_mul(4) > dirty_limit {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        // Gather all layout-dirty DOM nodes (accumulated StyleTree deltas + DOM dirty_bits).
         collect_dom_layout_dirty_nodes(tree, root_anchor, &mut raw_dirty_nodes);
         raw_dirty_nodes.retain(|n| styles.contains_key(n));
         raw_dirty_nodes.sort_unstable_by_key(|n| n.raw());
@@ -509,7 +571,6 @@ impl PersistentLayoutSession {
         pending_removed.dedup();
         pending_removed.retain(|n| !styles.contains_key(n));
 
-        let solved = self.solved.as_ref().expect("checked Some");
         let style_dirty_layout_set: FxHashSet<NodeId> =
             self.pending_dirty_layout.iter().copied().collect();
         let (dirty_nodes, svg_visual_roots) = partition_raw_dirty_nodes(

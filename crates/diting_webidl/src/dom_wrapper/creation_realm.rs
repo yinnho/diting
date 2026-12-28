@@ -10,10 +10,15 @@
 //! live_attrs > 0`; `drain_pending_gc_for_state` purges freed DOM subtrees and
 //! drops the `v8::Global<v8::Map>` automatically the instant refcounts hit 0.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use v8::Local;
 
-use super::table::{DENSE_SLOT_CAP, with_fast_realm, with_wrappers_ref, with_wrappers_ref_mut};
+use super::table::{
+    DENSE_SLOT_CAP, DomWrapperTable, with_fast_dom_tree, with_fast_realm, with_wrappers_ref,
+    with_wrappers_ref_mut, wrapper_get_fast,
+};
 use super::{HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS};
 use crate::dom_direct::DirectDom;
 
@@ -38,13 +43,15 @@ pub(crate) struct RealmProtoEntry {
     /// contexts) so `new_instance` hits cached `ObjectTemplate`s from BOTH
     /// top-level and child-iframe execution contexts without context mismatch.
     ctx_templates: Vec<RealmCtxTemplates>,
+    last_ctx_idx: Cell<u8>,
     pub(crate) live_nodes: u32,
     pub(crate) live_attrs: u32,
     pub(crate) disposed: bool,
     /// Lazily populated on the first reap pass after disposal with the exact
     /// surviving `nid`s belonging to this realm, turning all subsequent reaps
-    /// from O(`node_dense.len()`) into O(surviving disposed nodes).
+    /// from O(`node_dense.len()`) into O(bounded cursor probe).
     disposed_nids: Option<Vec<i32>>,
+    reap_cursor: usize,
 }
 
 pub(crate) struct CreationRealmRegistry {
@@ -243,24 +250,61 @@ impl CreationRealmRegistry {
             return;
         }
 
+        const LIVE_PROBE_LIMIT: usize = 64;
+        const LIVE_BURST_STOP: usize = 256;
         let mut dead_nids: Vec<i32> = Vec::new();
         for &rid in &indexed_rids {
-            let Some(mut list) = self.proto_get_mut(rid).and_then(|e| e.disposed_nids.take())
+            let Some((mut list, cursor)) = self
+                .proto_get_mut(rid)
+                .and_then(|e| e.disposed_nids.take().map(|l| (l, e.reap_cursor)))
             else {
                 continue;
             };
-            list.retain(|&nid| {
-                if self.node_realm(nid) != rid {
-                    return false;
-                }
-                if view.get(diting_dom::NodeId::new(nid as u32)).is_none() {
+            let full_pass = list.len() <= LIVE_PROBE_LIMIT;
+            let mut i = if full_pass || cursor >= list.len() {
+                0
+            } else {
+                cursor
+            };
+            let mut found_dead = 0usize;
+            let mut consecutive_live = 0usize;
+            while i < list.len() {
+                let nid = list[i];
+                let still_ours = if let Some(didx) = Self::dense_index(nid) {
+                    self.node_dense
+                        .get(didx)
+                        .is_some_and(|&(sn, sr)| sr == rid && sn == nid)
+                } else {
+                    self.node_overflow.get(&nid).copied() == Some(rid)
+                };
+                if !still_ours {
+                    list.swap_remove(i);
+                    found_dead += 1;
+                    consecutive_live = 0;
+                } else if view.get(diting_dom::NodeId::new(nid as u32)).is_none() {
                     dead_nids.push(nid);
-                    return false;
+                    list.swap_remove(i);
+                    found_dead += 1;
+                    consecutive_live = 0;
+                } else {
+                    i += 1;
+                    consecutive_live += 1;
+                    if !full_pass {
+                        let limit = if found_dead == 0 {
+                            LIVE_PROBE_LIMIT
+                        } else {
+                            LIVE_BURST_STOP
+                        };
+                        if consecutive_live >= limit {
+                            break;
+                        }
+                    }
                 }
-                true
-            });
+            }
+            let next_cursor = if i >= list.len() { 0 } else { i };
             if let Some(entry) = self.proto_get_mut(rid) {
                 entry.disposed_nids = Some(list);
+                entry.reap_cursor = next_cursor;
             }
         }
 
@@ -343,10 +387,12 @@ impl CreationRealmRegistry {
             proto_map: v8::Global::new(scope, proto_map),
             live_win: Some(v8::Weak::new(scope, win)),
             ctx_templates: Vec::new(),
+            last_ctx_idx: Cell::new(0),
             live_nodes: 0,
             live_attrs: 0,
             disposed: false,
             disposed_nids: None,
+            reap_cursor: 0,
         };
         self.proto_insert(rid, entry);
         rid
@@ -388,7 +434,20 @@ impl CreationRealmRegistry {
             return None;
         }
         let cur_ctx = scope.get_current_context();
-        let ct = entry.ctx_templates.iter().find(|c| c.ctx == cur_ctx)?;
+        let li = entry.last_ctx_idx.get() as usize;
+        let ct = if let Some(c) = entry.ctx_templates.get(li)
+            && c.ctx == cur_ctx
+        {
+            c
+        } else {
+            let (idx, c) = entry
+                .ctx_templates
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.ctx == cur_ctx)?;
+            entry.last_ctx_idx.set(idx as u8);
+            c
+        };
         ct.html_tag_templates
             .get((tag_id - 1) as usize)
             .and_then(|o| o.as_ref())
@@ -455,7 +514,20 @@ impl CreationRealmRegistry {
             return None;
         }
         let cur_ctx = scope.get_current_context();
-        let ct = entry.ctx_templates.iter().find(|c| c.ctx == cur_ctx)?;
+        let li = entry.last_ctx_idx.get() as usize;
+        let ct = if let Some(c) = entry.ctx_templates.get(li)
+            && c.ctx == cur_ctx
+        {
+            c
+        } else {
+            let (idx, c) = entry
+                .ctx_templates
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.ctx == cur_ctx)?;
+            entry.last_ctx_idx.set(idx as u8);
+            c
+        };
         ct.leaf_templates[slot]
             .as_ref()
             .map(|(g, _)| Local::new(scope, g))
@@ -1140,7 +1212,9 @@ pub(crate) fn maybe_cache_realm_template_from_obj(
     nid_i32: i32,
     obj: Local<'_, v8::Object>,
 ) {
-    if !crate::layout_host::has_layout_host(scope) || !has_creation_realms(scope) {
+    if with_fast_realm(scope, |st| st.layout_host.borrow().is_some()) != Some(true)
+        || !has_creation_realms(scope)
+    {
         return;
     }
     let rid = node_creation_realm(scope, nid_i32);
@@ -1216,4 +1290,159 @@ pub(crate) fn needs_attr_realm_slow_path_by_addr(addr: usize, nid: i32) -> bool 
         dom_opt.is_none_or(|d| !DirectDom(&d).is_connected(nid))
     })
     .unwrap_or(false)
+}
+
+impl DomWrapperTable {
+    #[inline]
+    pub(super) fn resolve_wrap_template_inner<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        nid: i32,
+        tag_id: u8,
+        leaf_slot: Option<usize>,
+        in_main_doc: bool,
+        root_nid: i32,
+    ) -> Option<(Local<'s, v8::ObjectTemplate>, bool)> {
+        let creation_rid = self.creation_realms.node_realm(nid);
+        let in_iframe_root = !in_main_doc && root_nid >= 0 && self.is_iframe_root(root_nid);
+        let is_strong = in_main_doc || in_iframe_root;
+        let tmpl = if creation_rid != 0 {
+            if let Some(ls) = leaf_slot {
+                self.creation_realms
+                    .cached_leaf_template(scope, creation_rid, ls)
+            } else {
+                self.creation_realms
+                    .cached_html_tag_template(scope, creation_rid, tag_id)
+            }
+        } else if !in_iframe_root {
+            if let Some(ls) = leaf_slot {
+                self.leaf_dom_templates
+                    .get(ls)
+                    .and_then(|o| o.as_ref())
+                    .map(|(g, _)| Local::new(scope, g))
+            } else {
+                let idx = tag_id.checked_sub(1)? as usize;
+                self.html_tag_templates
+                    .get(idx)
+                    .and_then(|o| o.as_ref())
+                    .map(|(g, _)| Local::new(scope, g))
+            }
+        } else {
+            None
+        }?;
+        Some((tmpl, is_strong))
+    }
+}
+
+/// Single-borrow template + strength resolver for [`dom_wrap_sel::wrap_nid_fast`].
+#[inline]
+pub(crate) fn resolve_fast_wrap_template<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    nid: i32,
+    tag_id: u8,
+    leaf_slot: Option<usize>,
+    in_main_doc: bool,
+    root_nid: i32,
+) -> Option<(Local<'s, v8::ObjectTemplate>, bool)> {
+    with_wrappers_ref_mut(scope, |scope, tbl| {
+        tbl.borrow().resolve_wrap_template_inner(
+            scope,
+            nid,
+            tag_id,
+            leaf_slot,
+            in_main_doc,
+            root_nid,
+        )
+    })
+    .flatten()
+}
+
+#[inline]
+pub(crate) fn cached_iframe_root_realm(scope: &v8::PinScope<'_, '_>, root_nid: i32) -> Option<u32> {
+    if root_nid < 0 {
+        return None;
+    }
+    with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        t.is_iframe_root(root_nid)
+            .then(|| t.iframe_root_realms.get(&root_nid).copied())
+            .flatten()
+    })
+    .flatten()
+}
+
+#[inline]
+pub(crate) fn store_iframe_root_realm(scope: &v8::PinScope<'_, '_>, root_nid: i32, rid: u32) {
+    if root_nid < 0 || rid == 0 {
+        return;
+    }
+    let _ = with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        if t.is_iframe_root(root_nid) {
+            t.iframe_root_realms.insert(root_nid, rid);
+        }
+    });
+}
+
+/// Return all currently materialized live JS wrappers in the DOM subtree rooted at `root_nid`.
+pub(crate) fn collect_live_subtree_wrappers<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root_nid: i32,
+) -> Vec<Local<'s, v8::Object>> {
+    if root_nid < 0 {
+        return Vec::new();
+    }
+    let nids = with_fast_dom_tree(scope, |dom| {
+        super::table_gc::collect_subtree_nids(dom, root_nid)
+    })
+    .unwrap_or_else(|| vec![root_nid]);
+    let mut out = Vec::new();
+    for n in nids {
+        if let Some(w) = wrapper_get_fast(scope, n) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// RAII guard for `gc_defer_depth` so early returns or unwinds never leave DOM GC disabled.
+pub(crate) struct GcDeferGuard {
+    depth: Option<Rc<Cell<u32>>>,
+}
+
+impl Drop for GcDeferGuard {
+    fn drop(&mut self) {
+        if let Some(d) = self.depth.take() {
+            d.set(d.get().saturating_sub(1));
+        }
+    }
+}
+
+pub(crate) fn defer_pending_gc_guard(scope: &v8::PinScope<'_, '_>) -> GcDeferGuard {
+    let depth = with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        t.gc_defer_depth
+            .set(t.gc_defer_depth.get().saturating_add(1));
+        Rc::clone(&t.gc_defer_depth)
+    });
+    GcDeferGuard { depth }
+}
+
+/// Move MO-pinned subtree roots back onto `pending_gc` once MutationObserver records drain.
+pub(crate) fn requeue_deferred_mo_gc(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        let Ok(mut mo_q) = t.deferred_mo_gc.try_borrow_mut() else {
+            return;
+        };
+        if mo_q.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = t.pending_gc.queue.try_borrow_mut() {
+            q.extend(mo_q.drain(..));
+            t.pending_gc.flag.set(true);
+            t.pending_gc.auto_drain_ready.set(true);
+            t.pending_gc.needs_arm.set(true);
+        }
+    });
 }

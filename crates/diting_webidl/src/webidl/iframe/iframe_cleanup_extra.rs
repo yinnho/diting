@@ -652,12 +652,12 @@ pub(super) fn cleanup_iframe_misc_retainers(
         }
     }
 
-    // 6. Per-URL CSP / `pendingElemMeta` (`Map<url, Array<{el, ownerDoc, ownerWin, ...}>>`)
-    if let Some(old_url) = old_doc_opt
+    // 6. Per-URL CSP / `scriptPreloads` / `pendingElemMeta`
+    let old_url_opt = old_doc_opt
         .and_then(|d| prop_str(scope, d, "_url"))
-        .filter(|u| !u.is_empty() && u != "about:blank" && u != "about:srcdoc")
-    {
-        let uv = v8_str(scope, &old_url);
+        .filter(|u| !u.is_empty() && u != "about:blank" && u != "about:srcdoc");
+    if let Some(ref old_url) = old_url_opt {
+        let uv = v8_str(scope, old_url);
         for slot in [
             b"diting#g:iframeRespHeaders" as &[u8],
             b"diting#g:pendingIframeCsp",
@@ -666,6 +666,40 @@ pub(super) fn cleanup_iframe_misc_retainers(
                 && m.size() > 0
             {
                 let _ = m.delete(scope, uv.into());
+            }
+        }
+    }
+    if let Some(preloads) = priv_get_map(scope, top_global, b"diting#g:scriptPreloads")
+        && preloads.size() > 0
+    {
+        let main_url = crate::document::document_url(scope);
+        let sub_dir = old_url_opt
+            .as_deref()
+            .and_then(|u| crate::document::iframe_sub_dir_prefix(u, main_url.as_deref()));
+        let flat = preloads.as_array(scope);
+        let mut i = 0u32;
+        while i + 1 < flat.length() {
+            if let (Some(kv), Some(vv)) = (flat.get_index(scope, i), flat.get_index(scope, i + 1)) {
+                let dead = is_val_from_iframe(scope, top_global, vv, win_opt, child_ctx_opt)
+                    || ((old_url_opt.is_some() || sub_dir.is_some()) && {
+                        let ks = kv.to_rust_string_lossy(scope);
+                        let ku = ks.split('\0').next().unwrap_or(&ks);
+                        old_url_opt.as_deref().is_some_and(|u| ku == u)
+                            || sub_dir.is_some_and(|d| ku.starts_with(d))
+                    });
+                if dead {
+                    let _ = preloads.delete(scope, kv);
+                }
+            }
+            i += 2;
+        }
+        let excess = preloads.size().saturating_sub(64);
+        if excess > 0 {
+            let rem = preloads.as_array(scope);
+            for idx in 0..excess {
+                if let Some(kv) = rem.get_index(scope, (idx * 2) as u32) {
+                    let _ = preloads.delete(scope, kv);
+                }
             }
         }
     }
@@ -839,6 +873,26 @@ pub(super) fn collect_dead_iframe_sheet_urls(
                                 && let Ok(abs) = fb.join(href)
                             {
                                 dead.remove(abs.as_str());
+                            }
+                        } else if let diting_dom::NodeData::Element { name, .. } = &node.data
+                            && str::eq_ignore_ascii_case(&name.local, "style")
+                        {
+                            let mut imps = Vec::new();
+                            let mut tc = node.first_child;
+                            while let Some(tid) = tc {
+                                let Some(tn) = view.get(tid) else { break };
+                                if let diting_dom::NodeData::Text { contents: s } = &tn.data {
+                                    crate::document::extract_css_import_urls(s, &mut imps);
+                                }
+                                tc = tn.next_sibling;
+                            }
+                            for imp in imps {
+                                dead.remove(&imp);
+                                if let Some(ref fb) = fbase
+                                    && let Ok(abs) = fb.join(&imp)
+                                {
+                                    dead.remove(abs.as_str());
+                                }
                             }
                         }
                         let mut c = node.first_child;
@@ -1468,7 +1522,8 @@ mod tests {
                 .borrow_mut()
                 .insert(css_url.clone(), format!(".s{iter} {{ color: red; }}"));
             let js = format!(
-                r#"(() => {{
+                r#"
+                (() => {{
                     const f = document.createElement('iframe');
                     document.body.appendChild(f);
                     const fw = f.contentWindow;
@@ -1529,7 +1584,8 @@ mod tests {
                     globalThis.__curIframe = f;
                     globalThis.__curDoc = fd;
                     return 'ok';
-                }})()"#
+                }})()
+                "#
             );
             let out = vm.eval_string(&js).expect("iteration script must succeed");
             assert_eq!(out, "ok");
@@ -1654,7 +1710,8 @@ mod tests {
 
         for iter in 0..12 {
             let js = format!(
-                r#"(() => {{
+                r#"
+                (() => {{
                     const f = document.createElement('iframe');
                     document.body.appendChild(f);
                     const fw = f.contentWindow;
@@ -1674,7 +1731,8 @@ mod tests {
                     `);
                     f.remove();
                     return 'ok';
-                }})()"#
+                }})()
+                "#
             );
             assert_eq!(vm.eval_string(&js).unwrap(), "ok");
         }
@@ -1694,5 +1752,168 @@ mod tests {
         let live_ctxs =
             vm.with_scope(|s| crate::webidl::iframe::iframe_context::live_context_count(s));
         assert_eq!(live_ctxs, 0);
+    }
+
+    #[test]
+    fn cross_suite_html_iframe_shadow_and_ce_keep_fast_paths_and_clean_imports() {
+        let (mut vm, _dom, core) = boot_iframe_vm();
+
+        // Populate a linked stylesheet + nested @import child sheet for suite 1
+        // and a shared main-doc sheet that must survive iframe unload.
+        core.ext_sheets.borrow_mut().insert(
+            "https://speedometer.test/suite1/app.css".to_string(),
+            "@import url('./theme.css'); .a { color: red; }".to_string(),
+        );
+        core.ext_sheets.borrow_mut().insert(
+            "https://speedometer.test/suite1/theme.css".to_string(),
+            "@import './base.css'; .t { color: blue; }".to_string(),
+        );
+        core.ext_sheets.borrow_mut().insert(
+            "https://speedometer.test/suite1/base.css".to_string(),
+            ".b { color: green; }".to_string(),
+        );
+        core.ext_sheets.borrow_mut().insert(
+            "https://speedometer.test/main.css".to_string(),
+            ".main { color: black; }".to_string(),
+        );
+
+        let js = r#"
+        (() => {
+            const mainLink = document.createElement('link');
+            mainLink.setAttribute('rel', 'stylesheet');
+            mainLink.setAttribute('href', '/main.css');
+            document.head.appendChild(mainLink);
+
+            // Suite 1: WebComponents + ShadowRoot + FACE + @import stylesheet inside HTML iframe
+            const f1 = document.createElement('iframe');
+            document.body.appendChild(f1);
+            const fd1 = f1.contentDocument;
+            const fw1 = f1.contentWindow;
+            const l1 = fd1.createElement('link');
+            l1.setAttribute('rel', 'stylesheet');
+            l1.setAttribute('href', 'app.css');
+            fd1.head.appendChild(l1);
+            fw1.eval(`
+                class FaceWidget extends HTMLElement {
+                    static formAssociated = true;
+                    constructor() {
+                        super();
+                        const sr = this.attachShadow({ mode: 'open' });
+                        const d = document.createElement('div');
+                        sr.appendChild(d);
+                    }
+                }
+                customElements.define('x-face-widget', FaceWidget);
+                for (let i = 0; i < 10; i++) {
+                    const w = document.createElement('x-face-widget');
+                    document.body.appendChild(w);
+                    const plain = document.createElement('span');
+                    if (plain.tagName !== 'SPAN' || plain.customElementRegistry !== customElements) {
+                        throw new Error('suite1 plain elem mismatch');
+                    }
+                    document.body.appendChild(plain);
+                }
+            `);
+            globalThis.__f1 = f1;
+            globalThis.__fd1 = fd1;
+            return 'suite1-ok';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(js).unwrap(), "suite1-ok");
+
+        // Verify HTML iframe ShadowRoot kept foreign_doc_state <= FOREIGN_DOC_DETACHED (1)
+        // AND plain iframe elements did NOT pollute DomCore::ce_node_reg!
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            if let Some(fd1) = super::prop_obj(scope, g, "__fd1") {
+                let u = super::v8_str(scope, "https://speedometer.test/suite1/index.html");
+                super::set_prop(scope, fd1, "_url", u.into());
+            }
+            let fstate = crate::webidl::dom::domcore_node::foreign_doc_state(scope, g);
+            assert_eq!(
+                fstate,
+                Some(crate::webidl::dom::domcore_node::FOREIGN_DOC_DETACHED),
+                "HTML iframe ShadowRoot must NOT poison foreign_doc_state to FOREIGN_DOC_NATIVE (2)"
+            );
+            assert!(
+                core.ce_node_reg.borrow().is_empty(),
+                "plain/global-registry iframe elements must not pollute ce_node_reg"
+            );
+            assert!(
+                crate::webidl::core::v8_util::priv_get_bool(scope, g, b"diting#g:faceEver"),
+                "FACE widget should set faceEver while alive"
+            );
+        });
+
+        // Tear down Suite 1 iframe and check sticky-latch resets + @import sheet cleanup.
+        vm.eval_string("(() => { const f = globalThis.__f1; delete globalThis.__f1; delete globalThis.__fd1; f.remove(); })()").unwrap();
+
+        assert!(
+            !core
+                .ext_sheets
+                .borrow()
+                .contains_key("https://speedometer.test/suite1/app.css"),
+            "iframe link sheet must be evicted"
+        );
+        assert!(
+            !core
+                .ext_sheets
+                .borrow()
+                .contains_key("https://speedometer.test/suite1/theme.css"),
+            "iframe @import child sheet must be evicted"
+        );
+        assert!(
+            !core
+                .ext_sheets
+                .borrow()
+                .contains_key("https://speedometer.test/suite1/base.css"),
+            "iframe nested @import child sheet must be evicted"
+        );
+        assert!(
+            core.ext_sheets
+                .borrow()
+                .contains_key("https://speedometer.test/main.css"),
+            "main doc stylesheet must be preserved"
+        );
+
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            assert!(
+                !crate::webidl::core::v8_util::priv_get_bool(scope, g, b"diting#g:faceEver"),
+                "faceEver must reset once all iframe FACE elements unload"
+            );
+            assert!(
+                !crate::webidl::core::v8_util::priv_get_bool(scope, g, b"diting#g:ceEver"),
+                "ceEver must reset once all iframe CEs unload"
+            );
+            assert_eq!(
+                crate::webidl::dom::domcore_node::foreign_doc_state(scope, g),
+                Some(crate::webidl::dom::domcore_node::FOREIGN_DOC_DETACHED),
+            );
+        });
+
+        // Suite 2: subsequent iframe after a `new Document()` (which DOES call ce_bind)
+        // must still create plain HTML elements via fast path AND preserve new Document() null registry.
+        let js2 = r#"
+        (() => {
+            const detached = new Document();
+            const dEl = detached.createElement('div');
+            if (dEl.customElementRegistry !== null) throw new Error('detached doc must have null registry');
+            const f2 = document.createElement('iframe');
+            document.body.appendChild(f2);
+            const ok = f2.contentWindow.eval(`
+                const el = document.createElement('div');
+                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+                el.tagName === 'DIV'
+                    && el instanceof HTMLDivElement
+                    && el.customElementRegistry === customElements
+                    && svg.tagName === 'rect'
+                    && svg.customElementRegistry === customElements
+            `);
+            f2.remove();
+            return ok ? 'suite2-ok' : 'suite2-bad';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(js2).unwrap(), "suite2-ok");
     }
 }

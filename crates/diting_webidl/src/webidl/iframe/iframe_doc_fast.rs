@@ -362,6 +362,9 @@ fn can_skip_ce_bind(
     this: Local<'_, v8::Object>,
 ) -> bool {
     cached_ce_binds_ever_fast(scope) == Some(false)
+        || crate::webidl::dom::custom_elements_core::iframe_doc_can_skip_ce_for_known_tag(
+            scope, this,
+        )
         || get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()))
 }
 

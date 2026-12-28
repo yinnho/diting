@@ -25,16 +25,20 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_dialog_close_mth, cb_dialog_timer_fire, cb_dialog_focus_guard, cb_hit_inert_target,
 );
 
-fn push_modal_dialog(
+static ANY_MODAL_DIALOG_EVER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn priv_arr_push_unique(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
+    key: &[u8],
     el: Local<'_, v8::Object>,
 ) {
-    let arr = match priv_get_arr(scope, global, b"diting#g:modalDialogs") {
+    let arr = match priv_get_arr(scope, global, key) {
         Some(a) => a,
         None => {
             let a = v8::Array::new(scope, 0);
-            priv_set(scope, global, b"diting#g:modalDialogs", a.into());
+            priv_set(scope, global, key, a.into());
             a
         }
     };
@@ -52,15 +56,16 @@ fn push_modal_dialog(
     for (i, v) in kept.into_iter().enumerate() {
         next.set_index(scope, i as u32, v);
     }
-    priv_set(scope, global, b"diting#g:modalDialogs", next.into());
+    priv_set(scope, global, key, next.into());
 }
 
-fn remove_modal_dialog(
+fn priv_arr_remove_one(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
+    key: &[u8],
     el: Local<'_, v8::Object>,
 ) {
-    let Some(arr) = priv_get_arr(scope, global, b"diting#g:modalDialogs") else {
+    let Some(arr) = priv_get_arr(scope, global, key) else {
         return;
     };
     let len = arr.length();
@@ -83,8 +88,25 @@ fn remove_modal_dialog(
         for (i, v) in kept.into_iter().enumerate() {
             next.set_index(scope, i as u32, v);
         }
-        priv_set(scope, global, b"diting#g:modalDialogs", next.into());
+        priv_set(scope, global, key, next.into());
     }
+}
+
+fn push_modal_dialog(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    ANY_MODAL_DIALOG_EVER.store(true, std::sync::atomic::Ordering::Relaxed);
+    priv_arr_push_unique(scope, global, b"diting#g:modalDialogs", el);
+}
+
+fn remove_modal_dialog(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    priv_arr_remove_one(scope, global, b"diting#g:modalDialogs", el);
 }
 
 /// Unified per-document stack of open closeable elements (`<dialog>` and
@@ -95,29 +117,7 @@ pub(crate) fn push_open_closeable(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    let arr = match priv_get_arr(scope, global, b"diting#g:openCloseables") {
-        Some(a) => a,
-        None => {
-            let a = v8::Array::new(scope, 0);
-            priv_set(scope, global, b"diting#g:openCloseables", a.into());
-            a
-        }
-    };
-    let len = arr.length();
-    let mut kept = Vec::with_capacity(len as usize + 1);
-    for i in 0..len {
-        if let Some(v) = arr.get_index(scope, i)
-            && !v.strict_equals(el.into())
-        {
-            kept.push(v);
-        }
-    }
-    kept.push(el.into());
-    let next = v8::Array::new(scope, kept.len() as i32);
-    for (i, v) in kept.into_iter().enumerate() {
-        next.set_index(scope, i as u32, v);
-    }
-    priv_set(scope, global, b"diting#g:openCloseables", next.into());
+    priv_arr_push_unique(scope, global, b"diting#g:openCloseables", el);
 }
 
 pub(crate) fn remove_open_closeable(
@@ -128,31 +128,7 @@ pub(crate) fn remove_open_closeable(
     if crate::webidl::core::v8_util::priv_get_bool(scope, global, b"diting#g:inMoveBefore") {
         return;
     }
-    let Some(arr) = priv_get_arr(scope, global, b"diting#g:openCloseables") else {
-        return;
-    };
-    let len = arr.length();
-    if len == 0 {
-        return;
-    }
-    let mut kept = Vec::with_capacity(len as usize);
-    let mut removed = false;
-    for i in 0..len {
-        if let Some(v) = arr.get_index(scope, i) {
-            if v.strict_equals(el.into()) {
-                removed = true;
-            } else {
-                kept.push(v);
-            }
-        }
-    }
-    if removed {
-        let next = v8::Array::new(scope, kept.len() as i32);
-        for (i, v) in kept.into_iter().enumerate() {
-            next.set_index(scope, i as u32, v);
-        }
-        priv_set(scope, global, b"diting#g:openCloseables", next.into());
-    }
+    priv_arr_remove_one(scope, global, b"diting#g:openCloseables", el);
 }
 
 /// Remove any disconnected modal `<dialog>` from the top-layer modal stack
@@ -231,15 +207,45 @@ pub(crate) fn is_element_inert(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    let mut cur: Option<Local<v8::Object>> = Some(el);
-    for _ in 0..512 {
-        let Some(o) = cur else {
-            break;
-        };
-        if el_has_attr(scope, o, "inert") {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+        .filter(|&n| n >= 0)
+        && let Some(has_inert) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let view = h.0.read_view();
+            let mut cur = diting_dom::NodeId::new(nid as u32);
+            for _ in 0..512 {
+                let Some(node) = view.get(cur) else {
+                    break;
+                };
+                if node.get_attribute("inert").is_some() {
+                    return true;
+                }
+                let Some(p) = node.parent else {
+                    break;
+                };
+                cur = p;
+            }
+            false
+        })
+    {
+        if has_inert {
             return true;
         }
-        cur = prop_obj(scope, o, "parentNode");
+    } else {
+        let mut cur: Option<Local<v8::Object>> = Some(el);
+        for _ in 0..512 {
+            let Some(o) = cur else {
+                break;
+            };
+            if el_has_attr(scope, o, "inert") {
+                return true;
+            }
+            cur = prop_obj(scope, o, "parentNode");
+        }
+    }
+    if !ANY_MODAL_DIALOG_EVER.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
     }
     let el_doc = get_prop(scope, el, "ownerDocument");
     let check_arr = |sc: &mut v8::PinScope<'_, '_>, arr: Local<'_, v8::Array>| -> Option<bool> {

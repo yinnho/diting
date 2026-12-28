@@ -113,6 +113,83 @@ fn store_image_bytes_with_limits(
     gs.drop_layout();
 }
 
+/// Trim [`JsState::image_bytes`] on iframe teardown when fetched image bodies
+/// exceed a modest cross-suite budget (`16` entries / `4 MiB`), preferring to
+/// keep URLs still referenced by connected main-document `<img>` elements.
+#[cfg(feature = "screenshot")]
+pub(crate) fn trim_image_bytes_on_iframe_unload(gs: &JsState) {
+    const TRIM_CAP: usize = 16;
+    const TRIM_BYTES: usize = 4 * 1024 * 1024;
+    let mut map = gs.image_bytes.borrow_mut();
+    if map.is_empty() {
+        return;
+    }
+    let mut total_bytes: usize = map
+        .values()
+        .map(|v| v.len())
+        .fold(0usize, usize::saturating_add);
+    if map.len() <= TRIM_CAP && total_bytes <= TRIM_BYTES {
+        return;
+    }
+    let main_srcs: Vec<String> = gs
+        .dom
+        .as_ref()
+        .map(|dom| {
+            let mut srcs = Vec::new();
+            if let Ok(imgs) = dom.query_selector_all("img[src]") {
+                for id in imgs {
+                    if dom.is_connected(id)
+                        && let Some(src) = dom
+                            .with_node(id, |n| n.get_attribute("src").map(str::to_string))
+                            .flatten()
+                        && !src.is_empty()
+                    {
+                        srcs.push(src);
+                    }
+                }
+            }
+            srcs
+        })
+        .unwrap_or_default();
+    let is_main_img = |url: &str| {
+        main_srcs.iter().any(|s| {
+            let st = s.trim();
+            url == st || (!st.is_empty() && url.ends_with(st.trim_start_matches('.')))
+        })
+    };
+    let mut order = gs.image_order.borrow_mut();
+    // Pass 1: evict non-main-document image entries first.
+    if !main_srcs.is_empty() {
+        let mut i = 0usize;
+        while i < order.len() && (map.len() > TRIM_CAP || total_bytes > TRIM_BYTES) {
+            if !is_main_img(&order[i]) {
+                if let Some(u) = order.remove(i)
+                    && let Some(removed) = map.remove(&u)
+                {
+                    total_bytes = total_bytes.saturating_sub(removed.len());
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    // Pass 2: FIFO evict oldest entries until within budget.
+    while map.len() > TRIM_CAP || total_bytes > TRIM_BYTES {
+        let Some(oldest) = order.pop_front() else {
+            map.clear();
+            break;
+        };
+        if let Some(removed) = map.remove(&oldest) {
+            total_bytes = total_bytes.saturating_sub(removed.len());
+        }
+    }
+    if map.is_empty() {
+        map.shrink_to_fit();
+        order.clear();
+        order.shrink_to_fit();
+    }
+}
+
 fn resolve_cookie_url_with_site(
     realm_url_str: &str,
     doc_url_str: &str,
@@ -1579,6 +1656,38 @@ mod tests {
                 .borrow()
                 .contains_key("https://cdn.example/s4.png")
         );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[test]
+    fn trim_image_bytes_on_iframe_unload_preserves_main_imgs_and_bounds_budget() {
+        use super::{JsState, store_image_bytes_with_limits, trim_image_bytes_on_iframe_unload};
+
+        let mut gs = JsState::new();
+        gs.dom = Some(diting_dom::parse_html(
+            r#"<html><body><img src="/hero.png"></body></html>"#,
+        ));
+        store_image_bytes_with_limits(
+            &mut gs,
+            "https://example.test/hero.png".to_string(),
+            vec![7u8; 1024],
+            64,
+            16 * 1024 * 1024,
+        );
+        for i in 0..24 {
+            store_image_bytes_with_limits(
+                &mut gs,
+                format!("https://example.test/suite/pic{i}.png"),
+                vec![i as u8; 300 * 1024],
+                64,
+                16 * 1024 * 1024,
+            );
+        }
+        trim_image_bytes_on_iframe_unload(&gs);
+        let map = gs.image_bytes.borrow();
+        let total: usize = map.values().map(|v| v.len()).sum();
+        assert!(map.contains_key("https://example.test/hero.png"));
+        assert!(map.len() <= 16 && total <= 4 * 1024 * 1024);
     }
 
     #[test]

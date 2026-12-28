@@ -271,10 +271,87 @@ pub fn install_mirror_select(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 // 4. document_membership.js
 // ---------------------------------------------------------------------------
 
+enum NodeInDocFast {
+    True,
+    False,
+    CheckRoot(i32),
+    Fallback,
+}
+
 webidl_cb!(fn cb_node_in_document(scope, args, mut rv) {
+    let arg0 = args.get(0);
+    // fast-path: proxy-aware `dom_node_nid_and_brand` + JS `parentNode` fallback below
+    if let Some(obj) = as_obj(arg0)
+        && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(obj)
+            .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, obj))
+    {
+        if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0 {
+            rv.set_bool(true);
+            return;
+        }
+        if nid >= 0
+            && let Some(res) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                let step = {
+                    let view = h.0.read_view();
+                    let mut cur = diting_dom::NodeId::new(nid as u32);
+                    let mut steps = 0u32;
+                    let mut out = NodeInDocFast::False;
+                    while steps < 200 {
+                        steps += 1;
+                        let Some(node) = view.get(cur) else {
+                            break;
+                        };
+                        if matches!(node.data, diting_dom::NodeData::Document) {
+                            out = NodeInDocFast::True;
+                            break;
+                        }
+                        if let Some(p) = node.parent {
+                            cur = p;
+                            continue;
+                        }
+                        if steps < 200 {
+                            out = if matches!(node.data, diting_dom::NodeData::Doctype { .. }) {
+                                NodeInDocFast::Fallback
+                            } else {
+                                NodeInDocFast::CheckRoot(cur.raw() as i32)
+                            };
+                        }
+                        break;
+                    }
+                    out
+                };
+                match step {
+                    NodeInDocFast::CheckRoot(top_nid)
+                        if h.0.is_subdoc_root(diting_dom::NodeId::new(top_nid as u32)) =>
+                    {
+                        NodeInDocFast::True
+                    }
+                    other => other,
+                }
+            })
+        {
+            match res {
+                NodeInDocFast::True => {
+                    rv.set_bool(true);
+                    return;
+                }
+                NodeInDocFast::False => {
+                    rv.set_bool(false);
+                    return;
+                }
+                NodeInDocFast::CheckRoot(top_nid)
+                    if !crate::dom_wrapper::is_doc_root_nid(scope, top_nid) =>
+                {
+                    rv.set_bool(false);
+                    return;
+                }
+                NodeInDocFast::CheckRoot(_) | NodeInDocFast::Fallback => {}
+            }
+        }
+    }
     let ntk = istr(scope, b"nodeType");
     let pk = istr(scope, b"parentNode");
-    let mut cur = args.get(0);
+    let mut cur = arg0;
     let mut steps = 0;
     let mut found = false;
     while steps < 200 {

@@ -17,8 +17,8 @@ use crate::webidl::core::convert::{new_dom_exception, throw_dom_exception, throw
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, idx_bool, idx_f64, idx_fn, idx_obj, idx_str, priv_call, priv_get_arr,
-    priv_get_fn, priv_set, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy,
-    prop_u32, webidl_cb,
+    priv_get_fn, priv_set, priv_set_bool, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj,
+    prop_str_lossy, prop_u32, webidl_cb,
 };
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
@@ -26,11 +26,12 @@ use crate::webidl::finalize::finalize_window::make_native_fn;
 use v8::Local;
 
 use super::custom_elements_core::{
-    ST_BINDS_EVER, ST_ORIG_CREATE, ST_ORIG_NS, ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET,
-    alloc_slot, call_method, ce_bind, ce_ever, ce_get, ce_get_binding, ce_name_registered,
-    ce_option, ce_process_el, ce_registry_id, ce_set_upgraded, ce_upgrade_from, fire_disconnected,
-    get_state, is_constructor_ce, is_instance_of, is_valid_ce_name, mk_fn, pack_data, unpack_op,
-    unpack_slot, upgrade_element,
+    PRIV_CER_HAS_DEFS, PRIV_CER_HAS_EXTENDS, ST_BINDS_EVER, ST_ORIG_CREATE, ST_ORIG_NS,
+    ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET, alloc_slot, call_method, ce_bind,
+    ce_binds_active_fast, ce_ever, ce_get, ce_get_binding, ce_name_registered, ce_option,
+    ce_process_el, ce_registry_id, ce_set_upgraded, ce_upgrade_from, cer_has_defs,
+    fire_disconnected, get_state, iframe_doc_has_no_ce_definitions, is_constructor_ce,
+    is_instance_of, is_valid_ce_name, mk_fn, pack_data, unpack_op, unpack_slot, upgrade_element,
 };
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -184,7 +185,9 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     && let Some(ext_map) = prop_obj(tc, this, "_extendsByCtor")
                 {
                     let _ = call_method(tc, ext_map, "set", &[cls, ext_s.into()]);
+                    priv_set_bool(tc, this, PRIV_CER_HAS_EXTENDS, true);
                 }
+                priv_set_bool(tc, this, PRIV_CER_HAS_DEFS, true);
                 let bt = v8::Boolean::new(tc, true);
                 priv_set(tc, global, b"diting#g:ceEver", bt.into());
                 let _ = call_method(tc, this, "_defineInner", &[name_v, cls, opts]);
@@ -205,6 +208,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
             let name_v = args.get(0);
             let want_name = name_v.to_rust_string_lossy(scope);
             let cls = args.get(1);
+            priv_set_bool(scope, this, PRIV_CER_HAS_DEFS, true);
             if let Some(reg) = prop_obj(scope, this, "_registry") {
                 let _ = call_method(scope, reg, "set", &[name_v, cls]);
             }
@@ -749,7 +753,7 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
         let t = args.get(0);
         let options = args.get(1);
         if options.is_undefined()
-            && crate::dom_wrapper::cached_ce_binds_ever_fast(scope) == Some(false)
+            && !ce_binds_active_fast(scope)
             && let Ok(ts) = Local::<v8::String>::try_from(t) {
                 let len = ts.length();
                 if len <= 32 && ts.contains_only_onebyte() {
@@ -778,7 +782,7 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
         let options = args.get(2);
         if options.is_undefined()
             && (ns.is_null_or_undefined() || ns.is_string())
-            && crate::dom_wrapper::cached_ce_binds_ever_fast(scope) == Some(false)
+            && !ce_binds_active_fast(scope)
             && !maybe_has_hyphen(scope, t)
         {
             rv_opt(&mut rv, super::domcore_doc::doc_create_elem_ns_direct(scope, this, ns, t));
@@ -808,8 +812,13 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
                 )?
             };
             let el_v = super::domcore_doc::doc_create_elem_direct(scope, this, t)?;
+            if chosen.is_none() && iframe_doc_has_no_ce_definitions(scope, this) {
+                rv.set(el_v);
+                return None;
+            }
+            let has_hyphen = maybe_has_hyphen(scope, t);
             let binds_ever = idx_bool(scope, st, ST_BINDS_EVER);
-            if options.is_undefined() && !binds_ever && !maybe_has_hyphen(scope, t) {
+            if options.is_undefined() && !binds_ever && !has_hyphen {
                 rv.set(el_v);
                 return None;
             }
@@ -817,14 +826,24 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
                 chosen.unwrap_or_else(|| ce_get_binding(scope, global, slot, this.into()));
             let win_ce = get_prop(scope, global, "customElements")
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            if chosen.is_some() || !inherited.same_value(win_ce) {
+            // Nodes minted for an `_IframeDocument` inherit its own non-null
+            // `_customElementRegistry` via `ownerDocument._customElementRegistry`,
+            // so skip per-element `ce_bind` unless an explicit scoped/null registry
+            // applies (`chosen.is_some()` or detached `new Document()`).
+            let inherited_from_doc_cer = chosen.is_none()
+                && prop_obj(scope, this, "_customElementRegistry")
+                    .is_some_and(|cer| inherited.strict_equals(cer.into()));
+            if chosen.is_some() || (!inherited_from_doc_cer && !inherited.same_value(win_ce)) {
                 ce_bind(scope, global, slot, el_v, inherited);
             }
-            if inherited.boolean_value(scope)
-                && let Some(el) = as_obj(el_v) {
-                    let ts = t.to_rust_string_lossy(scope);
-                    ce_upgrade_from(scope, global, el, inherited, &ts);
-                }
+            if (!options.is_undefined() || has_hyphen)
+                && let Some(reg_o) = as_obj(inherited)
+                && cer_has_defs(scope, reg_o)
+                && let Some(el) = as_obj(el_v)
+            {
+                let ts = t.to_rust_string_lossy(scope);
+                ce_upgrade_from(scope, global, el, inherited, &ts);
+            }
             rv.set(el_v);
         }
         1 => {
@@ -845,8 +864,13 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
                 )?
             };
             let el_v = super::domcore_doc::doc_create_elem_ns_direct(scope, this, ns, t)?;
+            if chosen.is_none() && iframe_doc_has_no_ce_definitions(scope, this) {
+                rv.set(el_v);
+                return None;
+            }
+            let has_hyphen = maybe_has_hyphen(scope, t);
             let binds_ever = idx_bool(scope, st, ST_BINDS_EVER);
-            if options.is_undefined() && !binds_ever && !maybe_has_hyphen(scope, t) {
+            if options.is_undefined() && !binds_ever && !has_hyphen {
                 rv.set(el_v);
                 return None;
             }
@@ -854,19 +878,28 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
                 chosen.unwrap_or_else(|| ce_get_binding(scope, global, slot, this.into()));
             let win_ce = get_prop(scope, global, "customElements")
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            if chosen.is_some() || !inherited.same_value(win_ce) {
+            let inherited_from_doc_cer = chosen.is_none()
+                && prop_obj(scope, this, "_customElementRegistry")
+                    .is_some_and(|cer| inherited.strict_equals(cer.into()));
+            if chosen.is_some() || (!inherited_from_doc_cer && !inherited.same_value(win_ce)) {
                 ce_bind(scope, global, slot, el_v, inherited);
             }
-            let ns_s = if ns.is_null_or_undefined() {
-                String::new()
-            } else {
-                ns.to_rust_string_lossy(scope)
-            };
-            if inherited.boolean_value(scope) && ns_s == "http://www.w3.org/1999/xhtml"
-                && let Some(el) = as_obj(el_v) {
+            if (!options.is_undefined() || has_hyphen)
+                && let Some(reg_o) = as_obj(inherited)
+                && cer_has_defs(scope, reg_o)
+            {
+                let ns_s = if ns.is_null_or_undefined() {
+                    String::new()
+                } else {
+                    ns.to_rust_string_lossy(scope)
+                };
+                if ns_s == "http://www.w3.org/1999/xhtml"
+                    && let Some(el) = as_obj(el_v)
+                {
                     let ts = t.to_rust_string_lossy(scope);
                     ce_upgrade_from(scope, global, el, inherited, &ts);
                 }
+            }
             rv.set(el_v);
         }
         2 => {

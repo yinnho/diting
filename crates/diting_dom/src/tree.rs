@@ -605,6 +605,7 @@ impl DomTreeInner {
 }
 
 // Persisted match/cascade caches: tree/caches.rs (god-file ratchet).
+mod bulk_free;
 mod caches;
 mod dirty_bits;
 mod slots;

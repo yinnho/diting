@@ -1133,302 +1133,6 @@ impl DomTree {
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         true
     }
-
-    /// Single-borrow bulk arena free for already-detached GC-dead subtree roots.
-    ///
-    /// Preserves 100% of [`Self::remove`] + `set_subdoc_root(root, false)`
-    /// invariants (generational slot advance, `id_index`, `subdoc_roots`,
-    /// `within_match_cache` purge stamps, state anchors, side tables, and exact
-    /// epoch isolation so freeing dead detached subtrees never busts live
-    /// iframe layout/sheet caches).
-    pub fn free_detached_subtrees_bulk(&self, roots: &[NodeId]) -> bool {
-        if roots.is_empty() {
-            return false;
-        }
-        let mut fallback_roots: Vec<NodeId> = Vec::new();
-        let mut freed_any = false;
-        {
-            let mut inner = self.inner.borrow_mut();
-            let has_shadow =
-                !inner.shadow_roots.is_empty() || !inner.shadow_roots_by_host.is_empty();
-            let has_tmpl = !inner.template_hosts_by_contents.is_empty();
-            if has_shadow || has_tmpl {
-                // Collect valid roots and delegate to the full shadow/template path.
-                let doc = inner.document;
-                for &root in roots {
-                    if super::dirty_bits::is_live_slot(&inner, root)
-                        && root != doc
-                        && !inner.shadow_roots.contains_key(&root)
-                        && !inner.template_hosts_by_contents.contains_key(&root)
-                        && inner
-                            .nodes
-                            .get(root.index())
-                            .and_then(Option::as_ref)
-                            .is_some_and(|n| n.parent.is_none())
-                    {
-                        fallback_roots.push(root);
-                    }
-                }
-            } else {
-                let doc = inner.document;
-                struct BulkFreeCfg {
-                    has_ids: bool,
-                    has_subdoc: bool,
-                    has_within_id: bool,
-                    has_any_state: bool,
-                    has_picker: bool,
-                    has_side_tables: bool,
-                    has_match_cache: bool,
-                }
-                struct BulkFreeState {
-                    freed_count: usize,
-                    was_subdoc_root: bool,
-                    cleared_within_cache: bool,
-                    had_live_state: bool,
-                    has_within_match: bool,
-                }
-                #[inline]
-                fn free_taken_node(
-                    inner: &mut super::DomTreeInner,
-                    cfg: &BulkFreeCfg,
-                    st: &mut BulkFreeState,
-                    id: NodeId,
-                    node: Node,
-                ) {
-                    let idx = id.index();
-                    if cfg.has_ids
-                        && let Some(id_val) = node.get_attribute_ns("", "id")
-                        && inner.id_index.get(id_val) == Some(&id)
-                    {
-                        inner.id_index.remove(id_val);
-                    }
-                    let is_state = cfg.has_any_state
-                        && (inner.hovered_node == Some(id)
-                            || inner.focused_node == Some(id)
-                            || inner.active_node == Some(id));
-                    st.had_live_state |= is_state;
-                    let was_cached_within = st.has_within_match
-                        && !inner.within_match_dirty.full
-                        && inner
-                            .within_match_cache
-                            .as_ref()
-                            .is_some_and(|c| c.cached_nodes.contains(&id));
-                    if let Some(b) = inner.dirty_bits.get_mut(idx) {
-                        *b = 0;
-                    }
-                    let is_subdoc = cfg.has_subdoc && inner.subdoc_roots.remove(&id);
-                    st.was_subdoc_root |= is_subdoc;
-                    if cfg.has_within_id
-                        && inner.within_id_cache.as_ref().is_some_and(|c| c.root == id)
-                    {
-                        inner.within_id_cache = None;
-                        st.cleared_within_cache = true;
-                    }
-                    if st.has_within_match
-                        && inner
-                            .within_match_cache
-                            .as_ref()
-                            .is_some_and(|c| c.root == id)
-                    {
-                        inner.within_match_cache = None;
-                        inner.within_match_dirty.clear();
-                        st.cleared_within_cache = true;
-                        st.has_within_match = false;
-                    }
-                    if cfg.has_any_state {
-                        if inner.focused_node == Some(id) {
-                            inner.focused_node = None;
-                        }
-                        if inner.hovered_node == Some(id) {
-                            inner.hovered_node = None;
-                        }
-                        if inner.active_node == Some(id) {
-                            inner.active_node = None;
-                            inner.active_control = None;
-                            inner.active_self_only = false;
-                        } else if inner.active_control == Some(id) {
-                            inner.active_control = None;
-                        }
-                    }
-                    if cfg.has_match_cache && (is_subdoc || is_state || was_cached_within) {
-                        super::dirty_bits::stamp_match_dirty_scoped(inner, false, |d| {
-                            d.note_purge(id);
-                            if is_state {
-                                d.state = true;
-                            }
-                        });
-                    }
-                    inner.free_list.push(idx as u32);
-                    let g = &mut inner.generations[idx];
-                    *g = g.wrapping_add(1) & crate::tree::GEN_MASK_U8;
-                    if let Some(rev) = inner.attr_revs.get_mut(idx) {
-                        *rev = rev.wrapping_add(1);
-                    }
-                    if cfg.has_picker && inner.open_picker == Some(id) {
-                        inner.open_picker = None;
-                    }
-                    if cfg.has_side_tables {
-                        inner.scroll_offsets.remove(&id);
-                        if let Some(bid) = inner.node_to_backend.remove(&id) {
-                            inner.backend_to_node.remove(&bid);
-                        }
-                        inner.open_popovers.remove(&id);
-                        inner.cdata_nodes.remove(&id);
-                        inner.tool_forms.remove(&id);
-                        inner.tool_submits.remove(&id);
-                        inner.defined_custom_elements.remove(&id);
-                        inner.custom_states.remove(&id);
-                        inner.form_associated_elements.remove(&id);
-                        inner.hidden_nonces.remove(&id);
-                        if !inner.parser_form_owners.is_empty() {
-                            if let Some(form) = inner.parser_form_owners.remove(&id)
-                                && let Some(vec) = inner.parser_form_by_form.get_mut(&form)
-                            {
-                                vec.retain(|&c| c != id);
-                                if vec.is_empty() {
-                                    inner.parser_form_by_form.remove(&form);
-                                }
-                            }
-                            if let Some(ctrls) = inner.parser_form_by_form.remove(&id) {
-                                for c in ctrls {
-                                    inner.parser_form_owners.remove(&c);
-                                }
-                            }
-                        }
-                        inner.custom_invalid_elements.remove(&id);
-                        inner.shadow_root_flags.remove(&id);
-                        inner.manual_slot_assignments.remove(&id);
-                        for assigned in inner.manual_slot_assignments.values_mut() {
-                            assigned.retain(|&n| n != id);
-                        }
-                    }
-                    st.freed_count += 1;
-                }
-
-                let cfg = BulkFreeCfg {
-                    has_ids: !inner.id_index.is_empty(),
-                    has_subdoc: !inner.subdoc_roots.is_empty(),
-                    has_within_id: inner.within_id_cache.is_some(),
-                    has_any_state: inner.hovered_node.is_some()
-                        || inner.focused_node.is_some()
-                        || inner.active_node.is_some()
-                        || inner.active_control.is_some(),
-                    has_picker: inner.open_picker.is_some(),
-                    has_side_tables: !inner.scroll_offsets.is_empty()
-                        || !inner.node_to_backend.is_empty()
-                        || !inner.open_popovers.is_empty()
-                        || !inner.cdata_nodes.is_empty()
-                        || !inner.tool_forms.is_empty()
-                        || !inner.tool_submits.is_empty()
-                        || !inner.defined_custom_elements.is_empty()
-                        || !inner.custom_states.is_empty()
-                        || !inner.form_associated_elements.is_empty()
-                        || !inner.hidden_nonces.is_empty()
-                        || !inner.parser_form_owners.is_empty()
-                        || !inner.custom_invalid_elements.is_empty()
-                        || !inner.shadow_root_flags.is_empty()
-                        || !inner.manual_slot_assignments.is_empty(),
-                    has_match_cache: inner.has_any_match_cache(),
-                };
-                let mut st = BulkFreeState {
-                    freed_count: 0,
-                    was_subdoc_root: false,
-                    cleared_within_cache: false,
-                    had_live_state: false,
-                    has_within_match: inner.within_match_cache.is_some(),
-                };
-                let mut stack: Vec<NodeId> = Vec::with_capacity(16);
-
-                for &root in roots {
-                    if root == doc || !super::dirty_bits::is_live_slot(&inner, root) {
-                        continue;
-                    }
-                    let r_idx = root.index();
-                    if inner.nodes[r_idx]
-                        .as_ref()
-                        .is_none_or(|n| n.parent.is_some())
-                    {
-                        continue;
-                    }
-                    // Mirror `set_subdoc_root(root, false)` before freeing.
-                    if cfg.has_subdoc && inner.subdoc_roots.remove(&root) {
-                        st.was_subdoc_root = true;
-                        if cfg.has_within_id
-                            && inner
-                                .within_id_cache
-                                .as_ref()
-                                .is_some_and(|c| c.root == root)
-                        {
-                            inner.within_id_cache = None;
-                            st.cleared_within_cache = true;
-                        }
-                        if st.has_within_match
-                            && inner
-                                .within_match_cache
-                                .as_ref()
-                                .is_some_and(|c| c.root == root)
-                        {
-                            inner.within_match_cache = None;
-                            inner.within_match_dirty.clear();
-                            st.cleared_within_cache = true;
-                            st.has_within_match = false;
-                        } else if st.has_within_match {
-                            inner.within_match_dirty.set_full();
-                        }
-                    }
-
-                    let Some(root_node) = inner.nodes[r_idx].take() else {
-                        continue;
-                    };
-                    let first_child = root_node.first_child;
-                    free_taken_node(&mut inner, &cfg, &mut st, root, root_node);
-                    let Some(fc) = first_child else {
-                        // Leaf detached root (e.g. whitespace Text): zero stack ops!
-                        continue;
-                    };
-                    stack.push(fc);
-                    while let Some(id) = stack.pop() {
-                        if !super::dirty_bits::is_live_slot(&inner, id) {
-                            continue;
-                        }
-                        let Some(node) = inner.nodes[id.index()].take() else {
-                            continue;
-                        };
-                        if let Some(ns) = node.next_sibling {
-                            stack.push(ns);
-                        }
-                        if let Some(child) = node.first_child {
-                            stack.push(child);
-                        }
-                        free_taken_node(&mut inner, &cfg, &mut st, id, node);
-                    }
-                }
-
-                if st.freed_count > 0 {
-                    freed_any = true;
-                    inner.live_nodes -= st.freed_count;
-                    inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                    inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
-                    if st.was_subdoc_root || st.cleared_within_cache || st.had_live_state {
-                        inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                        inner.within_structure_epoch_gen =
-                            inner.within_structure_epoch_gen.wrapping_add(1);
-                        inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
-                        if st.was_subdoc_root {
-                            inner.within_stylesheet_epoch_gen =
-                                inner.within_stylesheet_epoch_gen.wrapping_add(1);
-                        }
-                    }
-                }
-            }
-        }
-        for root in fallback_roots {
-            self.set_subdoc_root(root, false);
-            self.remove(root);
-            freed_any = true;
-        }
-        freed_any
-    }
 }
 
 #[cfg(test)]
@@ -1786,5 +1490,56 @@ mod tests {
         assert!(tree.get_node(det_host).is_none());
         assert!(tree.get_node(sr).is_none());
         assert!(tree.get_node(sr_child).is_none());
+    }
+
+    #[test]
+    fn free_detached_subtrees_bulk_clears_side_tables_and_within_caches() {
+        let tree = parse_html("<html><body><div id='keep'>ok</div></body></html>");
+        let keep = tree.get_element_by_id("keep").unwrap();
+
+        let subdoc = make_el(&tree, "div", &[("id", "subdoc-root")]);
+        let child_el = make_el(&tree, "section", &[("id", "sub-child")]);
+        let cdata = tree.new_node(NodeData::Text {
+            contents: "cdata".into(),
+        });
+        tree.append_child(subdoc, child_el);
+        tree.append_child(child_el, cdata);
+
+        // Populate single-entry fast-paths (`subdoc_roots`, `scroll_offsets`) plus
+        // additional side tables (`open_popovers`, `cdata_nodes`, `within_id_cache`).
+        tree.set_subdoc_root(subdoc, true);
+        {
+            let mut inner = tree.inner.borrow_mut();
+            inner.scroll_offsets.insert(child_el, [12.0, 34.0]);
+            inner.open_popovers.insert(child_el);
+            inner.cdata_nodes.insert(cdata);
+            inner.focused_node = Some(child_el);
+        }
+        assert_eq!(
+            tree.get_element_by_id_within(subdoc, "sub-child"),
+            Some(child_el)
+        );
+        assert!(tree.inner.borrow().within_id_cache.is_some());
+
+        let we0 = tree.within_epoch();
+        let wse0 = tree.within_stylesheet_epoch();
+        assert!(tree.free_detached_subtrees_bulk(&[subdoc]));
+
+        assert!(tree.get_node(subdoc).is_none());
+        assert!(tree.get_node(child_el).is_none());
+        assert!(tree.get_node(cdata).is_none());
+        assert_eq!(tree.get_element_by_id("keep"), Some(keep));
+        assert_eq!(tree.get_element_by_id("subdoc-root"), None);
+        assert_eq!(tree.get_element_by_id("sub-child"), None);
+        assert_ne!(tree.within_epoch(), we0);
+        assert_ne!(tree.within_stylesheet_epoch(), wse0);
+
+        let inner = tree.inner.borrow();
+        assert!(inner.subdoc_roots.is_empty());
+        assert!(inner.scroll_offsets.is_empty());
+        assert!(inner.open_popovers.is_empty());
+        assert!(inner.cdata_nodes.is_empty());
+        assert!(inner.focused_node.is_none());
+        assert!(inner.within_id_cache.is_none());
     }
 }

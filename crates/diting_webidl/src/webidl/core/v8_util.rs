@@ -1165,13 +1165,29 @@ pub(crate) fn owner_doc_set(
                 let k = istr(scope, name);
                 doc_obj.has_own_property(scope, k.into()) == Some(true)
             };
+            let is_detached_foreign = priv_has(scope, doc_obj, b"diting#iframeEl")
+                || has_own(scope, b"_isInertTemplateDoc")
+                || (has_own(scope, b"_root") && !has_own(scope, b"_detachedDoc"));
             let is_sr =
                 crate::webidl::dom::domcore_node::is_native_shadow_root(scope, global, node);
-            let level = if !is_sr
-                && (priv_has(scope, doc_obj, b"diting#iframeEl")
-                    || has_own(scope, b"_isInertTemplateDoc")
-                    || (has_own(scope, b"_root") && !has_own(scope, b"_detachedDoc")))
-            {
+            // ShadowRoots inside detached HTML iframes / HTML `<template>` docs are
+            // not connected to the main `DomTree` and preserve HTML tag casing, so
+            // keep `FOREIGN_DOC_DETACHED` (1) instead of permanently poisoning the
+            // realm's `.tagName`/`.nodeName` fast paths to `FOREIGN_DOC_NATIVE` (2).
+            let sr_blocks_fast = is_sr && {
+                let doc_is_html = priv_get_bool(scope, doc_obj, b"diting#iframeIsHtml")
+                    || (has_own(scope, b"_isInertTemplateDoc")
+                        && crate::webidl::dom::live_collections::is_html_document(scope, doc_obj));
+                let connected_to_main = as_obj(node)
+                    .and_then(|o| crate::dom_wrapper::dom_node_nid(scope, o))
+                    .filter(|&n| n >= 0)
+                    .is_some_and(|n| {
+                        crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(n))
+                            .unwrap_or(true)
+                    });
+                !doc_is_html || connected_to_main
+            };
+            let level = if is_detached_foreign && !sr_blocks_fast {
                 crate::webidl::dom::domcore_node::FOREIGN_DOC_DETACHED
             } else {
                 crate::webidl::dom::domcore_node::FOREIGN_DOC_NATIVE

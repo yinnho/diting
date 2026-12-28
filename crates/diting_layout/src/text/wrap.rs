@@ -34,6 +34,25 @@ pub(crate) fn clear_run_tokens_cache() {
     });
 }
 
+/// Trim `RUN_TOKENS_CACHE` on cross-suite iframe teardown when entries grow
+/// past a modest budget so multi-suite runs stay flat in RSS while single-suite
+/// loops keep warm shaping hits.
+pub(crate) fn trim_run_tokens_cache() {
+    const TRIM_BUCKETS: usize = 24;
+    const TRIM_ENTRIES: usize = 2_048;
+    RUN_TOKENS_CACHE.with(|c| {
+        let should_clear = {
+            let m = c.borrow();
+            m.len() > TRIM_BUCKETS || m.values().map(FxHashMap::len).sum::<usize>() > TRIM_ENTRIES
+        };
+        if should_clear {
+            let mut m = c.borrow_mut();
+            m.clear();
+            m.shrink_to_fit();
+        }
+    });
+}
+
 #[inline]
 fn run_tokens_flags(
     bold: bool,

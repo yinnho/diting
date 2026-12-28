@@ -18,7 +18,7 @@ pub(crate) use super::path2d::{
     C2dPathCmd, NativePath2D, SubPath, extract_p2d_subs as extract_subs,
 };
 use crate::webidl::core::v8_util::{
-    istr, priv_get, priv_get_obj, priv_set, prop_f64, set_prop_f64,
+    istr, priv_get, priv_get_obj, priv_set, prop_f64, prop_obj, set_prop_f64,
 };
 use crate::webidl::fetch::blob_form::{set_prop, v8_str};
 
@@ -56,6 +56,7 @@ pub(crate) struct CachedC2dFont {
 pub(crate) struct NativeC2dState {
     pub(crate) w: i32,
     pub(crate) h: i32,
+    pub(crate) canvas_nid: i32,
     pub(crate) backing_store: Option<v8::SharedRef<v8::BackingStore>>,
     pub(crate) mat: [f64; 6],
     pub(crate) mat_stack: Vec<[f64; 6]>,
@@ -92,10 +93,16 @@ pub(crate) struct NativeC2dState {
 }
 
 impl NativeC2dState {
-    fn new(w: i32, h: i32, backing_store: Option<v8::SharedRef<v8::BackingStore>>) -> Self {
+    fn new(
+        w: i32,
+        h: i32,
+        canvas_nid: i32,
+        backing_store: Option<v8::SharedRef<v8::BackingStore>>,
+    ) -> Self {
         Self {
             w,
             h,
+            canvas_nid,
             backing_store,
             mat: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             mat_stack: Vec::new(),
@@ -134,7 +141,7 @@ impl NativeC2dState {
 
     #[cfg(test)]
     pub(crate) fn new_for_test(w: i32, h: i32) -> Self {
-        Self::new(w, h, None)
+        Self::new(w, h, -1, None)
     }
 
     #[inline]
@@ -246,10 +253,145 @@ impl C2dNativeTable {
             self.last_idx.set(idx);
         }
     }
+
+    fn remove(&mut self, id: u64) -> Option<NativeC2dState> {
+        let idx = self.index.remove(&id)?;
+        let (_, removed) = self.entries.swap_remove(idx);
+        if let Some(&(moved_id, _)) = self.entries.get(idx) {
+            self.index.insert(moved_id, idx);
+            if self.last_id.get() == moved_id {
+                self.last_idx.set(idx);
+            }
+        }
+        if self.last_id.get() == id {
+            self.last_id.set(0);
+            self.last_idx.set(0);
+        }
+        Some(removed)
+    }
 }
 
 thread_local! {
     static C2D_NATIVE: RefCell<C2dNativeTable> = RefCell::new(C2dNativeTable::default());
+    static DEAD_C2D_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static C2D_HAS_DEAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Queue a GC-collected `c2d_id` for deferred removal from `C2D_NATIVE` (safe inside V8 GC callbacks).
+#[inline]
+pub(crate) fn enqueue_dead_c2d_id(id: u64) {
+    if id != 0 {
+        let _ = DEAD_C2D_IDS.try_with(|q| {
+            if let Ok(mut v) = q.try_borrow_mut() {
+                v.push(id);
+                let _ = C2D_HAS_DEAD.try_with(|f| f.set(true));
+            }
+        });
+    }
+}
+
+#[inline(always)]
+pub(crate) fn has_dead_c2d_ids() -> bool {
+    C2D_HAS_DEAD.try_with(Cell::get).unwrap_or(false)
+}
+
+#[inline]
+pub(crate) fn take_dead_c2d_ids() -> Vec<u64> {
+    if !has_dead_c2d_ids() {
+        return Vec::new();
+    }
+    let _ = C2D_HAS_DEAD.try_with(|f| f.set(false));
+    DEAD_C2D_IDS
+        .try_with(|q| {
+            q.try_borrow_mut()
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+#[inline]
+pub(crate) fn remove_c2d_native(id: u64) {
+    if id != 0 {
+        remove_c2d_native_batch(&[id]);
+    }
+}
+
+pub(crate) fn remove_c2d_native_batch(ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let _ = C2D_NATIVE.try_with(|map| {
+        if let Ok(mut tbl) = map.try_borrow_mut() {
+            for &id in ids {
+                let _ = tbl.remove(id);
+            }
+        }
+    });
+}
+
+/// Drop `NativeC2dState` (and its `BackingStore`) for any canvas whose owning `DomTree` node was freed.
+pub(crate) fn purge_dead_c2d_native_in_dom(dom: &diting_dom::DomTree) -> Vec<u64> {
+    let mut dead: Vec<u64> = Vec::new();
+    let _ = C2D_NATIVE.try_with(|map| {
+        let Ok(tbl) = map.try_borrow() else { return };
+        if tbl.entries.is_empty() {
+            return;
+        }
+        let view = dom.read_view();
+        for &(id, ref st) in &tbl.entries {
+            if st.canvas_nid >= 0
+                && view
+                    .get(diting_dom::NodeId::new(st.canvas_nid as u32))
+                    .is_none()
+            {
+                dead.push(id);
+            }
+        }
+    });
+    remove_c2d_native_batch(&dead);
+    dead
+}
+
+/// Synchronously drop `NativeC2dState` (and its multi-MB `BackingStore`) for canvases in `dead_nids`.
+pub(crate) fn purge_c2d_native_for_nids(dead_nids: &[i32]) {
+    if dead_nids.is_empty() {
+        return;
+    }
+    let mut dead: Vec<u64> = Vec::new();
+    let _ = C2D_NATIVE.try_with(|map| {
+        let Ok(tbl) = map.try_borrow() else { return };
+        let active: Vec<(i32, u64)> = tbl
+            .entries
+            .iter()
+            .filter_map(|&(id, ref st)| (st.canvas_nid >= 0).then_some((st.canvas_nid, id)))
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        if active.len() <= 16 {
+            for &dn in dead_nids {
+                if dn >= 0 {
+                    dead.extend(
+                        active
+                            .iter()
+                            .filter_map(|&(cn, id)| (cn == dn).then_some(id)),
+                    );
+                }
+            }
+        } else {
+            let mut by_nid: HashMap<i32, Vec<u64>> = HashMap::with_capacity(active.len());
+            for (cn, id) in active {
+                by_nid.entry(cn).or_default().push(id);
+            }
+            for &dn in dead_nids {
+                if let Some(ids) = by_nid.remove(&dn) {
+                    dead.extend(ids);
+                }
+            }
+        }
+    });
+    remove_c2d_native_batch(&dead);
 }
 
 #[inline(always)]
@@ -447,8 +589,28 @@ pub(crate) fn init_c2d_state(
     h: i32,
     reset_comp: bool,
 ) {
+    crate::dom_wrapper::drain_dead_c2d_native_for_scope(scope);
     let prev_st = c2d_state(scope, _global, ctx);
     let old_id = c2d_id_of(scope, ctx);
+    let (old_had_gpu, old_canvas_nid) = old_id
+        .and_then(|id| {
+            with_c2d_native(id, |ns| {
+                (ns.gpu_id.is_some_and(|gid| gid != 0), ns.canvas_nid)
+            })
+        })
+        .unwrap_or((false, -1));
+    let canvas_nid = if old_canvas_nid >= 0 {
+        old_canvas_nid
+    } else {
+        priv_get_obj(
+            scope,
+            ctx,
+            crate::webidl::core::runtime_shims::PRIV_LIFT_SLOT,
+        )
+        .and_then(|ls| prop_obj(scope, ls, "canvas"))
+        .and_then(|c| crate::dom_wrapper::dom_node_nid(scope, c))
+        .unwrap_or(-1)
+    };
     let w = w.clamp(0, 16384);
     let h = h.clamp(0, 16384);
     let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
@@ -471,24 +633,31 @@ pub(crate) fn init_c2d_state(
     let c2d_id = if let Some(id) = old_id {
         C2D_NATIVE.with(|map| {
             map.borrow_mut()
-                .insert(id, NativeC2dState::new(w, h, backing));
+                .insert(id, NativeC2dState::new(w, h, canvas_nid, backing));
         });
         id
     } else {
         let id = NEXT_C2D_ID.fetch_add(1, Ordering::Relaxed);
         C2D_NATIVE.with(|map| {
             map.borrow_mut()
-                .insert(id, NativeC2dState::new(w, h, backing));
+                .insert(id, NativeC2dState::new(w, h, canvas_nid, backing));
         });
         let id_v = v8::Number::new(scope, id as f64);
         priv_set(scope, ctx, PRIV_C2D_ID, id_v.into());
         id
     };
+    crate::dom_wrapper::register_c2d_weak(scope, c2d_id, ctx);
     set_prop_f64(scope, st, "c2dId", c2d_id as f64);
 
     let stack = v8::Array::new(scope, 0);
     set_prop(scope, st, "stack", stack.into());
-    super::canvas2d_gpu::init_gpu_canvas(scope, prev_st, st, c2d_id, w, h);
+    // Skip `init_gpu_canvas` destruction path when no GPU backing was ever allocated (`gpu_id == 0`/`None`).
+    let gpu_prev_st = if old_id.is_some() && !old_had_gpu {
+        None
+    } else {
+        prev_st
+    };
+    super::canvas2d_gpu::init_gpu_canvas(scope, gpu_prev_st, st, c2d_id, w, h);
 
     if ctx.internal_field_count() == C2D_PACKED_FIELD_COUNT {
         stamp_c2d_id_fast(ctx, c2d_id);
@@ -2066,5 +2235,91 @@ mod tests {
                 "u8 tile x0={x0} y0={y0} ga={ga} clip_kind={clip_kind}"
             );
         }
+    }
+
+    #[test]
+    fn c2d_native_remove_purge_and_gc_weak_reclaim() {
+        use diting_dom::DomTree;
+        use diting_runtime::vm::Vm;
+
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let c1 = dom.new_plain_html_element(
+            diting_dom::diting_html5ever::LocalName::from("canvas"),
+            false,
+        );
+        let c2 = dom.new_plain_html_element(
+            diting_dom::diting_html5ever::LocalName::from("canvas"),
+            false,
+        );
+        let c3 = dom.new_plain_html_element(
+            diting_dom::diting_html5ever::LocalName::from("canvas"),
+            false,
+        );
+        let c4 = dom.new_plain_html_element(
+            diting_dom::diting_html5ever::LocalName::from("canvas"),
+            false,
+        );
+        let (n1, n2, n3, n4) = (
+            c1.raw() as i32,
+            c2.raw() as i32,
+            c3.raw() as i32,
+            c4.raw() as i32,
+        );
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom.clone()));
+
+        let (id1, id2, id3, id4) = vm.with_scope(|scope| {
+            crate::dom_wrapper::sync_isolate_fast_ptrs(scope);
+            let mk = |nid: i32| -> u64 {
+                let id = NEXT_C2D_ID.fetch_add(1, Ordering::Relaxed);
+                let ab = v8::ArrayBuffer::new(scope, 64);
+                let bs = ab.get_backing_store();
+                C2D_NATIVE.with(|t| {
+                    t.borrow_mut()
+                        .insert(id, NativeC2dState::new(4, 4, nid, Some(bs)));
+                });
+                id
+            };
+            let id1 = mk(n1);
+            let id2 = mk(n2);
+            let id3 = mk(n3);
+            let id4 = mk(n4);
+
+            // Bind `id4` to a transient JS object via `register_c2d_weak`.
+            let ctx = v8::Object::new(scope);
+            crate::dom_wrapper::register_c2d_weak(scope, id4, ctx);
+            (id1, id2, id3, id4)
+        });
+
+        let has_id = |id: u64| C2D_NATIVE.with(|t| t.borrow().get(id).is_some());
+        assert!(has_id(id1) && has_id(id2) && has_id(id3) && has_id(id4));
+
+        // 1. Direct removal drops `id1` and preserves remaining entries (swap_remove index sync).
+        remove_c2d_native(id1);
+        assert!(!has_id(id1) && has_id(id2) && has_id(id3) && has_id(id4));
+
+        // 2. Explicit nid purge drops `id2` synchronously (iframe teardown path).
+        purge_c2d_native_for_nids(&[n2]);
+        assert!(!has_id(id2) && has_id(id3) && has_id(id4));
+
+        // 3. DOM-liveness purge drops `id3` once `c3` is freed from `DomTree`.
+        dom.remove(c3);
+        assert_eq!(purge_dead_c2d_native_in_dom(&dom), vec![id3]);
+        assert!(!has_id(id3) && has_id(id4));
+
+        // 4. V8 GC fires the guaranteed weak finalizer for `ctx`, then drain drops `id4`.
+        for _ in 0..3 {
+            vm.shrink_heap();
+            if !has_id(id4) || has_dead_c2d_ids() {
+                break;
+            }
+        }
+        vm.with_scope(|scope| {
+            crate::dom_wrapper::drain_dead_c2d_native_for_scope(scope);
+        });
+        assert!(
+            !has_id(id4),
+            "GC weak finalizer must reclaim C2D_NATIVE entry"
+        );
     }
 }

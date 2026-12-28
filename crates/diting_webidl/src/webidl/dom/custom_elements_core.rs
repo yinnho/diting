@@ -2,9 +2,14 @@
 
 use crate::webidl::core::convert::throw_type_error;
 pub(crate) use crate::webidl::core::v8_util::{pack_data, unpack_op, unpack_slot};
-use crate::webidl::core::v8_util::{priv_call, priv_get_fn};
+use crate::webidl::core::v8_util::{
+    priv_call, priv_get_arr, priv_get_bool, priv_get_fn, priv_set_bool,
+};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, v8_str};
 use v8::Local;
+
+pub(crate) const PRIV_CER_HAS_DEFS: &[u8] = b"diting#cerHasDefs";
+pub(crate) const PRIV_CER_HAS_EXTENDS: &[u8] = b"diting#cerHasExtends";
 
 pub(crate) const CE_RESERVED: &[&str] = &[
     "annotation-xml",
@@ -199,6 +204,105 @@ pub(crate) fn ce_set_upgraded(
 
 pub(crate) fn ce_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
     super::domcore_scan::ce_ever_fast(scope, global)
+}
+
+#[inline]
+pub(crate) fn cer_has_defs(scope: &mut v8::PinScope<'_, '_>, cer: Local<'_, v8::Object>) -> bool {
+    priv_get_bool(scope, cer, PRIV_CER_HAS_DEFS)
+}
+
+#[inline]
+pub(crate) fn cer_has_extends(
+    scope: &mut v8::PinScope<'_, '_>,
+    cer: Local<'_, v8::Object>,
+) -> bool {
+    priv_get_bool(scope, cer, PRIV_CER_HAS_EXTENDS)
+}
+
+/// Fast check for whether any node in the realm currently holds an explicit
+/// `ce_node_reg` custom-element registry binding. Falls back to `DomCore`
+/// after `ce_binds_ever` has latched so iframe teardowns recover the hot path.
+#[inline]
+pub(crate) fn ce_binds_active_fast(scope: &v8::PinScope<'_, '_>) -> bool {
+    if crate::dom_wrapper::cached_ce_binds_ever_fast(scope) == Some(false) {
+        return false;
+    }
+    crate::dom_core::with_dom_core_ref(scope, |c| !c.ce_node_reg.borrow().is_empty())
+        .unwrap_or(true)
+}
+
+/// True when `doc` carries an own non-null `CustomElementRegistry` with zero
+/// defined custom elements.
+#[inline]
+pub(crate) fn iframe_doc_has_no_ce_definitions(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+) -> bool {
+    prop_obj(scope, doc, "_customElementRegistry").is_some_and(|cer| !cer_has_defs(scope, cer))
+}
+
+/// True when an `_IframeDocument` can safely skip `ce_bind` and `ce_upgrade_from`
+/// for a known non-hyphenated HTML/SVG tag created with `options === undefined`:
+/// `doc._customElementRegistry` is a non-null registry object (so newly minted
+/// nodes inherit it via `ownerDocument._customElementRegistry`) and that registry
+/// has no customized built-ins (`{ extends: ... }`).
+#[inline]
+pub(crate) fn iframe_doc_can_skip_ce_for_known_tag(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+) -> bool {
+    prop_obj(scope, doc, "_customElementRegistry").is_some_and(|cer| !cer_has_extends(scope, cer))
+}
+
+/// Reset sticky custom-element / FACE realm latches (`ST_BINDS_EVER`,
+/// `diting#g:ceEver`, and `diting#g:faceEver`) when an iframe tears down and
+/// no corresponding live entries remain in `DomCore` / `DomTree`.
+pub(crate) fn reset_ce_binds_ever_if_empty(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+) {
+    let had_face_ever = priv_get_bool(scope, top_global, b"diting#g:faceEver");
+    let Some((node_reg_empty, state_empty, obs_empty, remaining_ce_nids)) =
+        crate::dom_core::with_dom_core_ref(scope, |c| {
+            let nr_empty = c.ce_node_reg.borrow().is_empty();
+            let cs = c.ce_state.borrow();
+            let st_empty = cs.is_empty();
+            let ob_empty = c.ce_observed.borrow().values().all(|m| m.is_empty());
+            let rem_nids: Vec<diting_dom::NodeId> = if !st_empty && had_face_ever {
+                cs.keys().copied().collect()
+            } else {
+                Vec::new()
+            };
+            (nr_empty, st_empty, ob_empty, rem_nids)
+        })
+    else {
+        return;
+    };
+    if node_reg_empty {
+        if let Some(st) = priv_get_arr(scope, top_global, b"diting#g:ceState") {
+            let fv = v8::Boolean::new(scope, false);
+            st.set_index(scope, ST_BINDS_EVER, fv.into());
+        }
+        crate::dom_wrapper::reset_ce_binds_ever(scope);
+    }
+    if state_empty
+        && obs_empty
+        && prop_obj(scope, top_global, "customElements").is_none_or(|mc| !cer_has_defs(scope, mc))
+    {
+        priv_set_bool(scope, top_global, b"diting#g:ceEver", false);
+    }
+    if had_face_ever {
+        let any_face = !remaining_ce_nids.is_empty()
+            && crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+                remaining_ce_nids
+                    .iter()
+                    .any(|&nid| dom.0.is_form_associated(nid))
+            })
+            .unwrap_or(true);
+        if !any_face {
+            priv_set_bool(scope, top_global, b"diting#g:faceEver", false);
+        }
+    }
 }
 
 /// Pure-Rust single-borrow pre-scan returning `true` only if the shadow-including
@@ -537,6 +641,9 @@ pub(crate) fn ce_upgrade_from(
     let Some(reg) = as_obj(reg_v) else {
         return;
     };
+    if !cer_has_defs(scope, reg) {
+        return;
+    }
     let Some(map) = prop_obj(scope, reg, "_registry") else {
         return;
     };

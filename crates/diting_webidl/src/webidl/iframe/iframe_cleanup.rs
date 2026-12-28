@@ -82,6 +82,15 @@ fn collect_iframe_subtree_info(scope: &v8::PinScope<'_, '_>, root_nid: i32) -> S
                         && !href.is_empty()
                     {
                         info.link_hrefs.push(href.to_string());
+                    } else if str::eq_ignore_ascii_case(&name.local, "style") {
+                        let mut tc = node.first_child;
+                        while let Some(tid) = tc {
+                            let Some(tn) = view.get(tid) else { break };
+                            if let NodeData::Text { contents: s } = &tn.data {
+                                crate::document::extract_css_import_urls(s, &mut info.link_hrefs);
+                            }
+                            tc = tn.next_sibling;
+                        }
                     }
                 }
             }
@@ -1076,14 +1085,14 @@ fn ext_sheet_key_node_id(key: &str) -> Option<u32> {
 }
 
 /// Purge dead per-node Rust side-tables (`DomCore` maps, `ext_sheets` per-node
-/// keys & unreferenced iframe stylesheet URLs, and `LayoutStyleHost` canvas
-/// pixel buffers) for an unloaded iframe's DOM subtree and custom-element
-/// registries.
+/// keys & unreferenced iframe stylesheet URLs including `@import` children,
+/// GPU canvas textures, and `LayoutStyleHost` canvas pixel buffers).
 fn purge_iframe_dom_side_tables_with_urls(
     scope: &v8::PinScope<'_, '_>,
     subtree_nids: &HashSet<u32>,
     dead_rids: &[u32],
     extra_dead_urls: &HashSet<String>,
+    disposed_rid: u32,
 ) -> HashSet<String> {
     let mut evicted_urls: HashSet<String> = HashSet::new();
     if !subtree_nids.is_empty() || !dead_rids.is_empty() || !extra_dead_urls.is_empty() {
@@ -1123,6 +1132,7 @@ fn purge_iframe_dom_side_tables_with_urls(
                     }
                 }
                 let mut dead_sheet_urls: HashSet<String> = extra_dead_urls.clone();
+                let mut active_claim_urls: HashSet<String> = HashSet::new();
                 {
                     let mut claims = core.sheet_link_claims.borrow_mut();
                     if !claims.is_empty() {
@@ -1136,45 +1146,85 @@ fn purge_iframe_dom_side_tables_with_urls(
                         if !dead_sheet_urls.is_empty() {
                             for active_url in claims.values() {
                                 dead_sheet_urls.remove(active_url);
+                                active_claim_urls.insert(active_url.clone());
                             }
                         }
                     }
                 }
-                if !dead_sheet_urls.is_empty() {
-                    let main_hrefs: Vec<String> =
-                        crate::dom_direct::with_dom_tree_ref(scope, |dom| {
-                            let mut out = Vec::new();
-                            if let Ok(links) = dom.0.query_selector_all("link[href]") {
-                                for lid in links {
-                                    if dom.0.is_connected(lid)
-                                        && let Some(href) = dom
-                                            .0
-                                            .with_node(lid, |n| {
-                                                n.get_attribute("href").map(str::to_string)
-                                            })
-                                            .flatten()
-                                        && !href.is_empty()
-                                    {
-                                        out.push(href);
-                                    }
+                let main_doc_url = crate::document::document_url(scope);
+                let main_base = main_doc_url
+                    .as_deref()
+                    .and_then(|b| url::Url::parse(b).ok());
+                let main_hrefs: Vec<String> = if !dead_sheet_urls.is_empty() {
+                    crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+                        let mut out = Vec::new();
+                        if let Ok(links) = dom.0.query_selector_all("link[href]") {
+                            for lid in links {
+                                if dom.0.is_connected(lid)
+                                    && let Some(href) = dom
+                                        .0
+                                        .with_node(lid, |n| {
+                                            n.get_attribute("href").map(str::to_string)
+                                        })
+                                        .flatten()
+                                    && !href.is_empty()
+                                {
+                                    out.push(href);
                                 }
                             }
-                            out
-                        })
-                        .unwrap_or_default();
-                    if !main_hrefs.is_empty() {
-                        dead_sheet_urls.retain(|u| {
-                            !main_hrefs.iter().any(|h| {
-                                let ht = h.trim();
-                                u == ht
-                                    || (!ht.is_empty() && u.ends_with(ht.trim_start_matches('.')))
-                            })
-                        });
-                    }
-                }
+                        }
+                        if let Ok(styles) = dom.0.query_selector_all("style") {
+                            for sid in styles {
+                                if dom.0.is_connected(sid) {
+                                    crate::document::extract_css_import_urls(
+                                        &dom.0.text_content(sid),
+                                        &mut out,
+                                    );
+                                }
+                            }
+                        }
+                        out
+                    })
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 {
                     let mut sheets = core.ext_sheets.borrow_mut();
                     if !sheets.is_empty() {
+                        if !dead_sheet_urls.is_empty() {
+                            crate::document::expand_css_imports_in_sheets(
+                                &mut dead_sheet_urls,
+                                &sheets,
+                            );
+                            for h in &main_hrefs {
+                                let ht = h.trim();
+                                if let Some(ref b) = main_base
+                                    && let Ok(abs) = b.join(ht)
+                                {
+                                    active_claim_urls.insert(abs.to_string());
+                                } else if !ht.is_empty() {
+                                    active_claim_urls.insert(ht.to_string());
+                                }
+                            }
+                            if !active_claim_urls.is_empty() {
+                                crate::document::expand_css_imports_in_sheets(
+                                    &mut active_claim_urls,
+                                    &sheets,
+                                );
+                                dead_sheet_urls.retain(|u| !active_claim_urls.contains(u));
+                            }
+                            if !main_hrefs.is_empty() {
+                                dead_sheet_urls.retain(|u| {
+                                    !main_hrefs.iter().any(|h| {
+                                        let ht = h.trim();
+                                        u == ht
+                                            || (!ht.is_empty()
+                                                && u.ends_with(ht.trim_start_matches('.')))
+                                    })
+                                });
+                            }
+                        }
                         sheets.retain(|k, _| {
                             if !dead_sheet_urls.is_empty() {
                                 if dead_sheet_urls.contains(k) {
@@ -1202,7 +1252,16 @@ fn purge_iframe_dom_side_tables_with_urls(
             }
         });
     }
+    if !subtree_nids.is_empty() || disposed_rid != 0 {
+        crate::webidl::canvas::canvas2d_gpu::purge_gpu_canvases_for_iframe(
+            scope,
+            subtree_nids,
+            disposed_rid,
+        );
+    }
     if !subtree_nids.is_empty() {
+        let dead_c2d_nids: Vec<i32> = subtree_nids.iter().map(|&n| n as i32).collect();
+        crate::webidl::canvas::canvas2d_raster::purge_c2d_native_for_nids(&dead_c2d_nids);
         crate::webidl::cssom::computed_style::cs_cache_evict_nids(scope, subtree_nids);
         let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
             h.purge_dead_canvas_nodes(Some(subtree_nids));
@@ -1359,6 +1418,7 @@ fn cleanup_iframe_runtime_in_top_ctx(
             &subtree.all_nids,
             &dead_rids,
             &extra_dead_urls,
+            disposed_rid,
         );
         super::iframe_cleanup_extra::evict_js_ext_sheets_map(scope, top_global, &evicted);
         if let Some(root) = old_root_opt
@@ -1368,6 +1428,10 @@ fn cleanup_iframe_runtime_in_top_ctx(
             priv_set(scope, root, PRIV_IFRAME_DOM_PURGED, tv.into());
         }
     }
+    crate::webidl::dom::custom_elements_core::reset_ce_binds_ever_if_empty(scope, top_global);
+    let old_url =
+        old_doc_opt.and_then(|d| crate::webidl::core::v8_util::prop_str(scope, d, "_url"));
+    crate::document::prune_script_ctx_for_iframe(scope, &[], old_url.as_deref());
     crate::dom_wrapper::reap_stale_disposed_creation_realms(scope);
     if let Some(rnid) = old_root_opt
         .and_then(|r| crate::dom_wrapper::dom_node_nid(scope, r))

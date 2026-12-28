@@ -58,12 +58,25 @@ pub(crate) fn v8_str_ascii_fast<'b>(
 /// `v8::String::write_utf8_into` (single-pass `ValueView`, zero `utf8_length` FFI).
 pub(crate) struct PooledV8Str(String);
 
+static ANY_DETACHED_XML_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct DetachedXmlSet(std::collections::HashSet<u64>);
+
+impl Drop for DetachedXmlSet {
+    fn drop(&mut self) {
+        let n = self.0.len();
+        if n > 0 {
+            ANY_DETACHED_XML_COUNT.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 thread_local! {
     static V8_STR_UTF8_POOL: std::cell::RefCell<String> =
         const { std::cell::RefCell::new(String::new()) };
-    static DETACHED_XML_TREES: std::cell::RefCell<std::collections::HashSet<u64>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-    static ANY_DETACHED_XML: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DETACHED_XML_TREES: std::cell::RefCell<DetachedXmlSet> =
+        std::cell::RefCell::new(DetachedXmlSet(std::collections::HashSet::new()));
 }
 
 impl PooledV8Str {
@@ -105,18 +118,166 @@ impl Drop for PooledV8Str {
 
 #[inline(always)]
 pub(crate) fn any_detached_xml_on_thread() -> bool {
-    ANY_DETACHED_XML.with(std::cell::Cell::get)
+    ANY_DETACHED_XML_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
 #[inline]
 pub(crate) fn tree_has_detached_xml(tree_id: u64) -> bool {
-    DETACHED_XML_TREES.with(|s| s.borrow().contains(&tree_id))
+    DETACHED_XML_TREES.with(|s| s.borrow().0.contains(&tree_id))
 }
 
 pub(crate) fn mark_tree_detached_xml(tree_id: u64) {
-    ANY_DETACHED_XML.with(|f| f.set(true));
-    DETACHED_XML_TREES.with(|s| {
-        s.borrow_mut().insert(tree_id);
+    let inserted = DETACHED_XML_TREES.with(|s| s.borrow_mut().0.insert(tree_id));
+    if inserted {
+        ANY_DETACHED_XML_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn clear_tree_detached_xml(tree_id: u64) {
+    let removed = DETACHED_XML_TREES.with(|s| s.borrow_mut().0.remove(&tree_id));
+    if removed {
+        ANY_DETACHED_XML_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Tie a `CanvasRenderingContext2D` native backing entry (`C2D_NATIVE[c2d_id]`)
+/// to `ctx`'s V8 GC lifetime via the realm's `DomWrapperTable::c2d_weaks` (so
+/// `SharedIsolate` teardown safely cancels all weak handles before isolate drop).
+pub(crate) fn register_c2d_weak(
+    scope: &mut v8::PinScope<'_, '_>,
+    c2d_id: u64,
+    ctx: Local<'_, v8::Object>,
+) {
+    if c2d_id == 0 {
+        return;
+    }
+    let _ = table::with_wrappers_ref_mut(scope, |scope, tbl| {
+        let mut t = tbl.borrow_mut();
+        if t.c2d_weaks.contains_key(&c2d_id) {
+            return;
+        }
+        let pg = std::rc::Rc::clone(&t.pending_gc);
+        let weak = v8::Weak::with_guaranteed_finalizer(
+            scope,
+            ctx,
+            Box::new(move || {
+                diting_runtime::op_reg::guard_v8_boundary((), || {
+                    crate::webidl::canvas::canvas2d_raster::enqueue_dead_c2d_id(c2d_id);
+                    pg.flag.set(true);
+                    pg.auto_drain_ready.set(true);
+                });
+            }),
+        );
+        t.c2d_weaks.insert(c2d_id, weak);
+    });
+}
+
+/// Drain any GC-collected `c2d_id`s from `C2D_NATIVE` and this realm's `c2d_weaks`.
+pub(crate) fn drain_dead_c2d_native_for_scope(scope: &v8::PinScope<'_, '_>) {
+    let dead = crate::webidl::canvas::canvas2d_raster::take_dead_c2d_ids();
+    if dead.is_empty() {
+        return;
+    }
+    crate::webidl::canvas::canvas2d_raster::remove_c2d_native_batch(&dead);
+    let _ = table::with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        for id in dead {
+            t.c2d_weaks.remove(&id);
+        }
+    });
+}
+
+pub(crate) struct InClickGuard {
+    fp: std::rc::Rc<table::IsolateFastPtrs>,
+    nid: i32,
+}
+
+impl Drop for InClickGuard {
+    fn drop(&mut self) {
+        if let Ok(mut nids) = self.fp.in_click_nids.try_borrow_mut()
+            && let Some(pos) = nids.iter().rposition(|&v| v == self.nid)
+        {
+            nids.swap_remove(pos);
+        }
+    }
+}
+
+pub(crate) fn try_push_in_click(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+) -> Option<InClickGuard> {
+    let fp = table::with_wrappers_ref(scope, |tbl| std::rc::Rc::clone(&tbl.borrow().fast_ptrs))?;
+    let mut nids = fp.in_click_nids.borrow_mut();
+    if nids.contains(&nid) {
+        return None;
+    }
+    nids.push(nid);
+    drop(nids);
+    Some(InClickGuard { fp, nid })
+}
+
+#[inline]
+pub(crate) fn has_surrogate_attrs_by_addr(addr: usize) -> bool {
+    crate::realm_state::with_active_realm_addr(addr, |st| {
+        st.dom_wrappers.borrow().has_surrogate_attrs
+    })
+    .unwrap_or(true)
+}
+
+/// Reset sticky custom-element bind latch once no custom elements remain after iframe teardown.
+pub(crate) fn reset_ce_binds_ever(scope: &v8::PinScope<'_, '_>) {
+    let _ = table::with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        t.ce_binds_ever = false;
+        t.fast_ptrs.clear_flag(table::FP_CE_BINDS);
+    });
+}
+
+/// Reset sticky capture-listener latch when no capture listeners remain after iframe teardown.
+#[allow(dead_code)] // Wired by iframe teardown (Track 4D / integration).
+pub(crate) fn reset_capture_listeners_flag(scope: &v8::PinScope<'_, '_>) {
+    let _ = table::with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        t.has_capture_listeners = false;
+        t.fast_ptrs.clear_flag(table::FP_HAS_CAPTURE);
+    });
+}
+
+/// Reset sticky surrogate-attribute latch when no surrogate attributes remain after iframe teardown.
+#[allow(dead_code)] // Wired by iframe teardown (Track 4D / integration).
+pub(crate) fn reset_surrogate_attrs_flag(scope: &v8::PinScope<'_, '_>) {
+    let _ = table::with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        t.has_surrogate_attrs = false;
+        t.fast_ptrs.clear_flag(table::FP_HAS_SURROGATE);
+    });
+}
+
+/// Downgrade sticky foreign-document / XML latches on iframe teardown once no
+/// live non-HTML/XML or detached non-iframe documents remain in the realm.
+#[allow(dead_code)] // Wired by iframe teardown (Track 4D / integration).
+pub(crate) fn reset_foreign_doc_flags_on_iframe_teardown(
+    scope: &v8::PinScope<'_, '_>,
+    has_live_non_html_docs: bool,
+    has_live_detached_non_iframe_docs: bool,
+) {
+    if !has_live_non_html_docs
+        && let Some(tree_id) = table::with_fast_dom_tree(scope, |h| h.0.tree_id())
+    {
+        clear_tree_detached_xml(tree_id);
+    }
+    let _ = table::with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        if !has_live_non_html_docs {
+            t.has_non_html_doc = false;
+        }
+        if !has_live_non_html_docs && !has_live_detached_non_iframe_docs {
+            let next = i8::from(!t.iframe_roots.is_empty());
+            if t.foreign_doc_state > next {
+                t.foreign_doc_state = next;
+                t.fast_ptrs.foreign_doc_state.set(next);
+            }
+        }
     });
 }
 
@@ -1845,6 +2006,117 @@ mod tests {
             assert!(reg.lookup(scope, r1).is_none());
             assert!(!reg.has_disposed_realms());
             assert!(reg.lookup(scope, r2).is_some());
+        });
+    }
+
+    #[test]
+    fn sticky_latch_reset_helpers_and_cached_html_tag_str_with_foreign_doc_2() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let tree_id = dom.tree_id();
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom));
+
+        vm.with_scope(|scope| {
+            sync_isolate_fast_ptrs(scope);
+            set_cached_main_doc_is_html(scope, true);
+            set_cached_ce_binds_ever(scope);
+            mark_capture_listeners_present(scope);
+            mark_surrogate_attrs_present(scope);
+            let _ = table::with_wrappers_ref(scope, |tbl| {
+                tbl.borrow_mut().has_non_html_doc = true;
+            });
+            set_cached_foreign_doc_state(scope, 2);
+            mark_tree_detached_xml(tree_id);
+
+            let div_tid = known_html_tag_id("div");
+            assert!(tree_has_detached_xml(tree_id));
+            assert!(
+                cached_html_tag_str_if_main(scope, div_tid).is_none(),
+                "has_non_html_doc must disable HTML uppercase fast path"
+            );
+
+            // Reset sticky latches and verify fast_ptrs bits clear.
+            reset_ce_binds_ever(scope);
+            reset_capture_listeners_flag(scope);
+            reset_surrogate_attrs_flag(scope);
+            reset_foreign_doc_flags_on_iframe_teardown(scope, false, false);
+
+            assert!(!tree_has_detached_xml(tree_id));
+            let fp = fast_ptrs_from_iso(scope).unwrap();
+            assert_eq!(
+                fp.flags.get() & (FP_CE_BINDS | FP_HAS_CAPTURE | FP_HAS_SURROGATE),
+                0
+            );
+            assert_eq!(fp.foreign_doc_state.get(), 0);
+
+            // Even with `foreign_doc_state == 2`, HTML-only realms
+            // (`!has_non_html_doc && !tree_has_detached_xml`) still hit `cached_html_tag_str_if_main`.
+            set_cached_foreign_doc_state(scope, 2);
+            let tag = cached_html_tag_str_if_main(scope, div_tid)
+                .expect("HTML tag fast path succeeds with foreign_doc_state=2 when no XML doc");
+            assert_eq!(tag.to_rust_string_lossy(scope), "DIV");
+
+            // With an active iframe root, downgrade stops at 1 (not 0).
+            let _ = table::with_wrappers_ref(scope, |tbl| {
+                tbl.borrow_mut().iframe_roots.insert(999);
+            });
+            reset_foreign_doc_flags_on_iframe_teardown(scope, false, false);
+            assert_eq!(
+                fast_ptrs_from_iso(scope).unwrap().foreign_doc_state.get(),
+                1
+            );
+            let _ = table::with_wrappers_ref(scope, |tbl| {
+                tbl.borrow_mut().iframe_roots.remove(&999);
+            });
+            reset_foreign_doc_flags_on_iframe_teardown(scope, false, false);
+            assert_eq!(
+                fast_ptrs_from_iso(scope).unwrap().foreign_doc_state.get(),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn creation_realm_reap_cursor_sweeps_over_budget_incrementally() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let nodes: Vec<_> = (0..150)
+            .map(|_| dom.new_node(NodeData::DocumentFragment))
+            .collect();
+        vm.with_scope(|scope| {
+            let mut reg = creation_realm::CreationRealmRegistry::new();
+            let w1 = v8::Object::new(scope);
+            let m1 = v8::Map::new(scope);
+            let r1 = reg.register_realm(scope, w1, m1);
+            for &n in &nodes {
+                reg.set_node_realm(n.raw() as i32, r1);
+            }
+            reg.mark_disposed(r1);
+
+            // Reap #1 builds `disposed_nids`; Reap #2 probes at most 64 live nodes and stops.
+            for _ in 0..2 {
+                let view = dom.read_view();
+                reg.reap_stale_disposed_realms(&view);
+            }
+            assert!(reg.lookup(scope, r1).is_some());
+            assert!(reg.has_disposed_realms());
+
+            // Free all 150 nodes and sweep until disposed realm is fully reclaimed.
+            for &n in &nodes {
+                dom.remove(n);
+            }
+            for _ in 0..4 {
+                let view = dom.read_view();
+                reg.reap_stale_disposed_realms(&view);
+                if !reg.has_disposed_realms() {
+                    break;
+                }
+            }
+            assert!(!reg.has_disposed_realms());
+            assert!(reg.lookup(scope, r1).is_none());
+            for &n in &nodes {
+                assert_eq!(reg.node_realm(n.raw() as i32), 0);
+            }
         });
     }
 }

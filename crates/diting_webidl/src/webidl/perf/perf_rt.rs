@@ -5,8 +5,9 @@
 use v8::Local;
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_obj, prop_arr, prop_fn, prop_obj, prop_str, prop_str_lossy, prop_u32,
-    set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_obj, istr, owner_doc_get, priv_get, priv_get_bool, priv_get_obj, prop_arr,
+    prop_fn, prop_obj, prop_str, prop_str_lossy, set_prop_bool, set_prop_f64, set_prop_i32,
+    set_prop_str, webidl_cb,
 };
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
@@ -14,6 +15,149 @@ use crate::webidl::fetch::fetch_helpers::decode_base64_clean;
 use crate::webidl::finalize::finalize_window::make_native_fn;
 
 crate::webidl::core::v8_util::ext_refs!(cb_record_fetch_timing_ex);
+
+#[inline]
+fn iget<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    bytes: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    let k = istr(scope, bytes);
+    obj.get(scope, k.into())
+}
+
+#[inline]
+fn resolve_doc_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(fe) = priv_get_obj(scope, doc, b"diting#iframeEl")
+        && !priv_get_bool(scope, fe, b"diting#isAuxPopup")
+        && let Some(iw) = priv_get_obj(scope, fe, b"diting#iframeWin")
+    {
+        return iw;
+    }
+    iget(scope, doc, b"defaultView")
+        .and_then(as_obj)
+        .or_else(|| {
+            priv_get_obj(scope, doc, b"diting#iframeEl")
+                .and_then(|el| priv_get_obj(scope, el, b"diting#iframeWin"))
+        })
+        .unwrap_or_else(|| Local::new(scope, global))
+}
+
+#[inline]
+fn top_win_for<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if !crate::dom_wrapper::has_child_iframes(scope) {
+        return Local::new(scope, global);
+    }
+    crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+        .unwrap_or_else(|| Local::new(scope, global))
+}
+
+fn resolve_packed_node_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+    nid: i32,
+    brand: i32,
+) -> Local<'s, v8::Object> {
+    if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0 {
+        if crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.is_main_document(nid)) == Some(true)
+        {
+            return top_win_for(scope, global);
+        }
+        return resolve_doc_win(scope, global, node);
+    }
+    if let Some(d) = owner_doc_get(scope, node.into()).and_then(as_obj) {
+        return resolve_doc_win(scope, global, d);
+    }
+    if let Some(walk) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        if h.is_connected(nid) {
+            return (true, -1i32, 0i32);
+        }
+        let view = h.0.read_view();
+        let mut cur = diting_dom::NodeId::new(nid as u32);
+        for _ in 0..256 {
+            let Some(p) = view.get(cur).and_then(|n| n.parent) else {
+                break;
+            };
+            cur = p;
+        }
+        let top_nid = cur.raw() as i32;
+        let top_nt = view.get(cur).map_or(0, |n| match &n.data {
+            diting_dom::NodeData::Document => 9,
+            diting_dom::NodeData::DocumentFragment => 11,
+            _ => 1,
+        });
+        (false, top_nid, top_nt)
+    }) {
+        if walk.0 {
+            return top_win_for(scope, global);
+        }
+        if walk.2 == 9 {
+            return Local::new(scope, global);
+        }
+        if walk.1 >= 0 && crate::dom_wrapper::is_doc_root_nid(scope, walk.1) {
+            if let Some(root_el) = crate::dom_wrapper::wrapper_get_fast(scope, walk.1)
+                && let Some(od) = iget(scope, root_el, b"_ownerDoc").and_then(as_obj)
+            {
+                return resolve_doc_win(scope, global, od);
+            }
+        } else if walk.2 != 11 {
+            let rid = crate::dom_wrapper::node_creation_realm(scope, walk.1);
+            if rid != 0
+                && let Some((_, Some(w))) = crate::dom_wrapper::lookup_creation_realm(scope, rid)
+            {
+                return w;
+            }
+            if rid == 0
+                && matches!(
+                    crate::dom_wrapper::cached_realm_doc_flags(scope),
+                    Some((0, _))
+                )
+            {
+                return top_win_for(scope, global);
+            }
+        }
+    }
+    iget(scope, node, b"ownerDocument")
+        .and_then(as_obj)
+        .map(|d| resolve_doc_win(scope, global, d))
+        .unwrap_or_else(|| Local::new(scope, global))
+}
+
+fn fast_iframe_href_origin(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+) -> Option<(String, String)> {
+    priv_get_obj(scope, win, b"diting#iframeLoc")?;
+    let u = priv_get(scope, win, b"diting#iframeUrl")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))?;
+    let is_http = u
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || u.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if !is_http {
+        return None;
+    }
+    let parsed = url::Url::parse(&u).ok()?;
+    let href = parsed.as_str().to_string();
+    let origin = if crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, win)
+        .is_some_and(|fe| crate::webidl::iframe::iframe_nav::is_sandboxed_opaque(scope, fe))
+    {
+        "null".to_string()
+    } else {
+        parsed.origin().ascii_serialization()
+    };
+    Some((href, origin))
+}
 
 /// Resolve `(targetPerf, pageOrigin, pageHref)` for a DOM node, Document, or
 /// Window so subresource Resource Timing entries attribute to the initiating
@@ -23,44 +167,78 @@ pub(crate) fn owner_rt_context<'s>(
     global: Local<'_, v8::Object>,
     node_or_doc_or_win: Local<'_, v8::Object>,
 ) -> (Option<Local<'s, v8::Object>>, String, String) {
-    let win = if get_prop(scope, node_or_doc_or_win, "document")
+    let mut known_perf: Option<Local<'s, v8::Object>> = None;
+    let win = if node_or_doc_or_win.strict_equals(global.into()) {
+        Local::new(scope, global)
+    } else if let Some(bp) = priv_get_obj(
+        scope,
+        node_or_doc_or_win,
+        crate::webidl::iframe::iframe_runner::PRIV_IFRAME_BACKING_PERF,
+    ) {
+        known_perf = Some(bp);
+        Local::new(scope, node_or_doc_or_win)
+    // fast-path: non-packed/proxy objects fall back to `dom_node_nid_and_brand` and Window/Document checks below
+    } else if let Some((nid, brand)) =
+        crate::dom_wrapper::dom_node_nid_and_brand_fast(node_or_doc_or_win)
+            .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, node_or_doc_or_win))
+    {
+        resolve_packed_node_win(scope, global, node_or_doc_or_win, nid, brand)
+    } else if priv_get_obj(scope, node_or_doc_or_win, b"diting#iframeEl").is_some() {
+        resolve_doc_win(scope, global, node_or_doc_or_win)
+    } else if iget(scope, node_or_doc_or_win, b"document")
         .is_some_and(|v| v.is_object() && !v.is_null())
-        && (get_prop(scope, node_or_doc_or_win, "performance")
+        && (iget(scope, node_or_doc_or_win, b"performance")
             .is_some_and(|v| v.is_object() && !v.is_null())
-            || crate::webidl::iframe::iframe_runner::iframe_backing_perf(scope, node_or_doc_or_win)
-                .is_some())
+            || {
+                known_perf = crate::webidl::iframe::iframe_runner::iframe_backing_perf(
+                    scope,
+                    node_or_doc_or_win,
+                );
+                known_perf.is_some()
+            })
     {
         Local::new(scope, node_or_doc_or_win)
     } else {
-        let doc = if prop_u32(scope, node_or_doc_or_win, "nodeType") == Some(9) {
+        let doc = if iget(scope, node_or_doc_or_win, b"nodeType")
+            .and_then(|v| v.uint32_value(scope))
+            == Some(9)
+        {
             Some(Local::new(scope, node_or_doc_or_win))
         } else {
-            crate::webidl::core::v8_util::owner_doc_get(scope, node_or_doc_or_win.into())
+            owner_doc_get(scope, node_or_doc_or_win.into())
                 .and_then(as_obj)
-                .or_else(|| prop_obj(scope, node_or_doc_or_win, "ownerDocument"))
+                .or_else(|| iget(scope, node_or_doc_or_win, b"ownerDocument").and_then(as_obj))
         };
-        doc.and_then(|d| {
-            prop_obj(scope, d, "defaultView").or_else(|| {
-                prop_obj(scope, d, "_iframeEl").and_then(|el| prop_obj(scope, el, "_iframeWin"))
-            })
-        })
-        .unwrap_or_else(|| Local::new(scope, global))
+        doc.map(|d| resolve_doc_win(scope, global, d))
+            .unwrap_or_else(|| Local::new(scope, global))
     };
-    let target_perf = crate::webidl::iframe::iframe_runner::iframe_backing_perf(scope, win)
+    let target_perf = known_perf
         .or_else(|| {
-            prop_obj(scope, win, "performance").map(|p| {
-                crate::webidl::core::v8_util::priv_get_obj(scope, p, b"diting#rawPerf").unwrap_or(p)
-            })
+            priv_get_obj(
+                scope,
+                win,
+                crate::webidl::iframe::iframe_runner::PRIV_IFRAME_BACKING_PERF,
+            )
+        })
+        .or_else(|| {
+            iget(scope, win, b"performance")
+                .and_then(as_obj)
+                .map(|p| priv_get_obj(scope, p, b"diting#rawPerf").unwrap_or(p))
         });
-    let loc = prop_obj(scope, win, "location");
+    if let Some((page_href, page_origin)) = fast_iframe_href_origin(scope, win) {
+        return (target_perf, page_origin, page_href);
+    }
+    let loc = priv_get_obj(scope, win, b"diting#iframeLoc")
+        .or_else(|| iget(scope, win, b"location").and_then(as_obj));
     let mut page_href = loc
-        .and_then(|l| get_prop(scope, l, "href"))
+        .and_then(|l| iget(scope, l, b"href"))
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     if (page_href.is_empty() || page_href == "about:srcdoc" || page_href == "about:blank")
-        && let Some(base) = prop_obj(scope, win, "document")
-            .and_then(|d| get_prop(scope, d, "baseURI"))
+        && let Some(base) = iget(scope, win, b"document")
+            .and_then(as_obj)
+            .and_then(|d| iget(scope, d, b"baseURI"))
             .filter(|v| v.is_string() && v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| s.contains("://"))
@@ -68,7 +246,7 @@ pub(crate) fn owner_rt_context<'s>(
         page_href = base;
     }
     let page_origin = loc
-        .and_then(|l| get_prop(scope, l, "origin"))
+        .and_then(|l| iget(scope, l, b"origin"))
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty() && s != "undefined")

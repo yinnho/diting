@@ -1088,8 +1088,12 @@ impl DomTree {
             return false;
         }
         let mut inner = self.inner.borrow_mut();
-        if !inner.shadow_roots.is_empty()
-            || !inner.template_hosts_by_contents.is_empty()
+        if (!inner.shadow_roots.is_empty()
+            && (inner.shadow_roots_by_host.contains_key(&parent_id)
+                || inner.shadow_roots.contains_key(&parent_id)
+                || inner.shadow_roots.contains_key(&frag_id)))
+            || (!inner.template_hosts_by_contents.is_empty()
+                && inner.template_hosts_by_contents.contains_key(&frag_id))
             || inner.generations.get(parent_id.index()).copied() != Some(parent_id.generation())
             || inner.generations.get(frag_id.index()).copied() != Some(frag_id.generation())
         {

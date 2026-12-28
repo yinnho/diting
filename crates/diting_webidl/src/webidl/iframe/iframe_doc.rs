@@ -11,8 +11,8 @@ use super::iframe_html::{
 use super::iframe_nav::cb_frame_window_face;
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
-    as_obj, idx_obj, priv_get_i32, priv_set_i32, prop_arr, prop_bool, prop_fn, prop_obj, prop_str,
-    prop_str_lossy, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+    as_obj, idx_obj, istr, priv_get, priv_get_i32, priv_get_obj, priv_set_i32, prop_arr, prop_bool,
+    prop_fn, prop_obj, prop_str, prop_str_lossy, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 use crate::webidl::core::value_families::{build_iface, call_method, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
@@ -198,22 +198,24 @@ webidl_cb!(fn cb_iframe_doc_ctor(scope, global, args, mut rv) {
     set_prop(scope, this, "_url", url);
 
     let v9 = v8::Integer::new(scope, 9);
-    let doc_name = v8_str(scope, "#document");
     let complete = v8_str(scope, "complete");
-    let utf8 = v8_str(scope, "UTF-8");
     let ctype = v8_str(scope, &ct_s);
-    let vis = v8_str(scope, "visible");
     let fls = v8::Boolean::new(scope, false);
     let null_v = v8::null(scope);
     def_own_val(scope, global, this, "nodeType", v9.into());
-    def_own_val(scope, global, this, "nodeName", doc_name.into());
+    for (k, val) in [
+        ("nodeName", "#document"),
+        ("characterSet", "UTF-8"),
+        ("inputEncoding", "UTF-8"),
+        ("charset", "UTF-8"),
+        ("visibilityState", "visible"),
+    ] {
+        let vs = v8_str(scope, val);
+        def_own_val(scope, global, this, k, vs.into());
+    }
     set_prop(scope, this, "_readyState", complete.into());
-    def_own_val(scope, global, this, "characterSet", utf8.into());
-    def_own_val(scope, global, this, "inputEncoding", utf8.into());
-    def_own_val(scope, global, this, "charset", utf8.into());
     def_own_val(scope, global, this, "contentType", ctype.into());
     set_prop(scope, this, "_contentType", ctype.into());
-    def_own_val(scope, global, this, "visibilityState", vis.into());
     def_own_val(scope, global, this, "hidden", fls.into());
     set_prop(scope, this, "_currentScript", null_v.into());
 
@@ -244,6 +246,124 @@ webidl_cb!(fn cb_iframe_doc_ctor(scope, global, args, mut rv) {
     rv.set(this.into());
 });
 
+#[inline]
+fn iget<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    bytes: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    let k = istr(scope, bytes);
+    obj.get(scope, k.into())
+}
+
+fn find_iframe_root_child_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    root: Local<'_, v8::Object>,
+    is_head: bool,
+) -> Option<Option<i32>> {
+    let (rnid, _) = crate::dom_wrapper::dom_node_nid_and_brand_fast(root)
+        .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, root))?;
+    if rnid < 0 {
+        return None;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let view = h.0.read_view();
+        let mut cur = view.get(diting_dom::NodeId::new(rnid as u32))?.first_child;
+        let cap = view.node_slot_count();
+        let mut steps = 0usize;
+        while let Some(cid) = cur {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let Some(node) = view.get(cid) else {
+                break;
+            };
+            if let Some(q) = node.as_element()
+                && q.prefix.as_deref().is_none_or(str::is_empty)
+            {
+                let loc = q.local.as_str();
+                let hit = if is_head {
+                    loc.eq_ignore_ascii_case("head")
+                } else {
+                    loc.eq_ignore_ascii_case("body") || loc.eq_ignore_ascii_case("frameset")
+                };
+                if hit {
+                    return Some(Some(cid.raw() as i32));
+                }
+            }
+            cur = node.next_sibling;
+        }
+        Some(None)
+    })
+    .flatten()
+}
+
+fn resolve_iframe_cookie_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    is_set: bool,
+) -> Option<String> {
+    let verb = if is_set { "set" } else { "read" };
+    let prep = if is_set { "on" } else { "from" };
+    if let Some(fe) = priv_get_obj(scope, this, b"diting#iframeEl") {
+        if prop_obj(scope, fe, "_iframeDoc").is_some_and(|cur| !cur.strict_equals(this.into())) {
+            return Some(String::new());
+        }
+        if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
+            crate::webidl::core::convert::throw_dom_exception(
+                scope,
+                &format!(
+                    "Failed to {verb} the 'cookie' property {prep} 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag."
+                ),
+                "SecurityError",
+            );
+            return None;
+        }
+    }
+    let raw_url = get_prop(scope, this, "_url")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let effective_url = if super::iframe_nav::url_inherits_parent_origin(&raw_url) {
+        if super::iframe_nav::page_origin(scope, global, "null") == "null" {
+            crate::webidl::core::convert::throw_dom_exception(
+                scope,
+                &format!(
+                    "Failed to {verb} the 'cookie' property {prep} 'Document': Access is denied for this document."
+                ),
+                "SecurityError",
+            );
+            return None;
+        }
+        call_global(scope, global, "_docBase", &[])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or(raw_url)
+    } else if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        raw_url
+    } else {
+        crate::webidl::core::convert::throw_dom_exception(
+            scope,
+            &format!(
+                "Failed to {verb} the 'cookie' property {prep} 'Document': Access is denied for this document."
+            ),
+            "SecurityError",
+        );
+        return None;
+    };
+    let gate_arg = v8::Boolean::new(scope, is_set);
+    call_global(scope, global, "__cookieGate", &[gate_arg.into()])?;
+    let fe_opt = priv_get_obj(scope, this, b"diting#iframeEl");
+    let chain = super::iframe_proxy::collect_ancestor_chain_urls(scope, global, fe_opt, None);
+    Some(if chain.is_empty() {
+        effective_url
+    } else {
+        format!("{effective_url}\0{chain}")
+    })
+}
+
 // _IframeDocument accessors:
 // 0: documentElement, 1: parentNode, 2: head, 3: body, 4: get title, 5: set title,
 // 6: URL, 7: documentURI, 8: location, 9: defaultView, 10: ownerDocument,
@@ -254,17 +374,44 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
     let op = args.data().int32_value(scope).unwrap_or(-1);
     match op {
         0 => {
-            rv_opt(&mut rv, get_prop(scope, this, "_root"));
+            rv_opt(&mut rv, iget(scope, this, b"_root"));
         }
         1 | 10 => rv.set_null(),
-        2 => {
-            if let Some(root) = prop_obj(scope, this, "_root")
-                && let Some(ch) = prop_obj(scope, root, "children") {
-                    let len = prop_u32(scope, ch, "length").unwrap_or(0);
+        2 | 3 => {
+            let is_head = op == 2;
+            if let Some(root) = iget(scope, this, b"_root").and_then(as_obj) {
+                if let Some(found) = find_iframe_root_child_nid(scope, root, is_head) {
+                    match found {
+                        Some(nid) => {
+                            if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, nid) {
+                                rv.set(hit.into());
+                            } else {
+                                let top_g =
+                                    super::iframe_context::top_global_for_child_global(scope, global)
+                                        .unwrap_or(global);
+                                rv.set(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                                    scope, top_g, nid,
+                                ));
+                            }
+                        }
+                        None => rv.set_null(),
+                    }
+                    return;
+                }
+                if let Some(ch) = iget(scope, root, b"children").and_then(as_obj) {
+                    let len = iget(scope, ch, b"length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
                     for i in 0..len {
                         if let Some(el) = idx_obj(scope, ch, i) {
                             let tn = prop_str_lossy(scope, el, "tagName").unwrap_or_default();
-                            if tn.eq_ignore_ascii_case("HEAD") {
+                            let hit = if is_head {
+                                tn.eq_ignore_ascii_case("HEAD")
+                            } else {
+                                tn.eq_ignore_ascii_case("BODY")
+                                    || tn.eq_ignore_ascii_case("FRAMESET")
+                            };
+                            if hit {
                                 rv.set(el.into());
                                 return;
                             }
@@ -273,61 +420,85 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
                     rv.set_null();
                     return;
                 }
-            rv_opt(&mut rv, get_prop(scope, this, "_head"));
-        }
-        3 => {
-            if let Some(root) = prop_obj(scope, this, "_root")
-                && let Some(ch) = prop_obj(scope, root, "children") {
-                    let len = prop_u32(scope, ch, "length").unwrap_or(0);
-                    for i in 0..len {
-                        if let Some(el) = idx_obj(scope, ch, i) {
-                            let tn = prop_str_lossy(scope, el, "tagName").unwrap_or_default();
-                            if tn.eq_ignore_ascii_case("BODY")
-                                || tn.eq_ignore_ascii_case("FRAMESET")
-                            {
-                                rv.set(el.into());
-                                return;
-                            }
-                        }
-                    }
-                    rv.set_null();
-                    return;
-                }
-            rv_opt(&mut rv, get_prop(scope, this, "_body"));
+            }
+            rv_opt(&mut rv, iget(scope, this, if is_head { b"_head" } else { b"_body" }));
         }
         12 => {
             if let Some(ae) =
-                get_prop(scope, this, "_activeEl").filter(|v| v.is_object() && !v.is_null())
+                iget(scope, this, b"_activeEl").filter(|v| v.is_object() && !v.is_null())
             {
                 rv.set(ae);
                 return;
             }
-            if let Some(focused) = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
+            if let Some(focused) = priv_get(scope, global, b"diting#g:focused")
                 .filter(|v| v.is_object() && !v.is_null())
                 .and_then(as_obj)
             {
-                let my_root = get_prop(scope, this, "_root");
-                let mut cur = Some(focused);
-                let mut hit = Some(focused);
-                for _ in 0..128 {
-                    let Some(c) = cur else { break };
-                    if my_root.is_some_and(|mr| mr.strict_equals(c.into()))
-                        && let Some(h) = hit {
+                let my_root = iget(scope, this, b"_root");
+                let mut need_js_walk = true;
+                if let Some(mr_obj) = my_root.and_then(as_obj)
+                    && let (Some(fnid), Some(rnid)) = (
+                        crate::dom_wrapper::dom_node_nid_and_brand_fast(focused)
+                            .map(|(n, _)| n)
+                            .or_else(|| crate::dom_wrapper::dom_node_nid(scope, focused)),
+                        crate::dom_wrapper::dom_node_nid_and_brand_fast(mr_obj)
+                            .map(|(n, _)| n)
+                            .or_else(|| crate::dom_wrapper::dom_node_nid(scope, mr_obj)),
+                    )
+                    && fnid >= 0
+                    && rnid >= 0
+                    && let Some(res) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                        let root_id = diting_dom::NodeId::new(rnid as u32);
+                        let mut cur = diting_dom::NodeId::new(fnid as u32);
+                        let view = h.0.read_view();
+                        let mut out = 0i8; // 0 = not found, 1 = direct match, 2 = cross-iframe fallback
+                        for _ in 0..128 {
+                            if cur == root_id {
+                                out = 1;
+                                break;
+                            }
+                            if h.0.is_subdoc_root(cur) {
+                                out = 2;
+                                break;
+                            }
+                            let Some(p) = view.get(cur).and_then(|n| n.parent) else {
+                                break;
+                            };
+                            cur = p;
+                        }
+                        out
+                    })
+                {
+                    if res == 1 {
+                        rv.set(focused.into());
+                        return;
+                    }
+                    need_js_walk = res == 2;
+                }
+                if need_js_walk {
+                    let mut cur = Some(focused);
+                    let mut hit = Some(focused);
+                    for _ in 0..128 {
+                        let Some(c) = cur else { break };
+                        if my_root.is_some_and(|mr| mr.strict_equals(c.into()))
+                            && let Some(h) = hit
+                        {
                             rv.set(h.into());
                             return;
                         }
-                    if prop_bool(scope, c, "_isIframeDocRoot") {
-                        let next_ifr = prop_obj(scope, c, "_ownerDoc")
-                            .and_then(|d| get_prop(scope, d, "_iframeEl"))
-                            .and_then(as_obj);
-                        hit = next_ifr;
-                        cur = next_ifr;
-                        continue;
+                        if prop_bool(scope, c, "_isIframeDocRoot") {
+                            let next_ifr = iget(scope, c, b"_ownerDoc")
+                                .and_then(as_obj)
+                                .and_then(|d| priv_get_obj(scope, d, b"diting#iframeEl"));
+                            hit = next_ifr;
+                            cur = next_ifr;
+                            continue;
+                        }
+                        cur = iget(scope, c, b"parentNode").and_then(as_obj);
                     }
-                    cur = prop_obj(scope, c, "parentNode");
                 }
             }
-            rv_opt(&mut rv, get_prop(scope, this, "_body"));
+            rv_opt(&mut rv, iget(scope, this, b"_body"));
         }
         4 => {
             rv.set(crate::webidl::dom::domcore_doc::iframe_doc_title_get(
@@ -338,146 +509,59 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
             crate::webidl::dom::domcore_doc::iframe_doc_title_set(scope, global, this, args.get(0));
         }
         6 | 7 => {
-            rv_opt(&mut rv, get_prop(scope, this, "_url"));
+            if let Some(v) = priv_get(scope, this, b"diting#iframeUrl") {
+                rv.set(v);
+            } else {
+                rv_opt(&mut rv, iget(scope, this, b"_url"));
+            }
         }
         8 => {
-            let loc = prop_obj(scope, this, "_iframeEl")
-                .and_then(|el| get_prop(scope, el, "contentWindow"))
+            let loc = priv_get_obj(scope, this, b"diting#iframeEl")
+                .and_then(|el| iget(scope, el, b"contentWindow"))
                 .and_then(as_obj)
-                .and_then(|w| get_prop(scope, w, "location"));
+                .and_then(|w| iget(scope, w, b"location"));
             rv_opt(&mut rv, loc);
         }
         27 => {
-            if let Some(loc) = prop_obj(scope, this, "_iframeEl")
-                .and_then(|el| get_prop(scope, el, "contentWindow"))
+            if let Some(loc) = priv_get_obj(scope, this, b"diting#iframeEl")
+                .and_then(|el| iget(scope, el, b"contentWindow"))
                 .and_then(as_obj)
-                .and_then(|w| get_prop(scope, w, "location"))
+                .and_then(|w| iget(scope, w, b"location"))
                 .and_then(as_obj)
             {
                 set_prop(scope, loc, "href", args.get(0));
             }
         }
         9 => {
-            let cw = prop_obj(scope, this, "_iframeEl")
-                .and_then(|el| get_prop(scope, el, "contentWindow"));
+            let cw = priv_get_obj(scope, this, b"diting#iframeEl")
+                .and_then(|el| iget(scope, el, b"contentWindow"));
             rv_opt(&mut rv, cw);
         }
         11 => {
-            let cm = get_prop(scope, this, "_compatMode")
+            let cm = iget(scope, this, b"_compatMode")
                 .filter(|v| v.is_string())
-                .unwrap_or_else(|| v8_str(scope, "CSS1Compat").into());
+                .unwrap_or_else(|| istr(scope, b"CSS1Compat").into());
             rv.set(cm);
         }
         13 => {
-            if let Some(fe) = prop_obj(scope, this, "_iframeEl") {
-                if prop_obj(scope, fe, "_iframeDoc")
-                    .is_some_and(|cur| !cur.strict_equals(this.into()))
-                {
-                    rv.set(v8_str(scope, "").into());
-                    return;
-                }
-                if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
-                    crate::webidl::core::convert::throw_dom_exception(
-                        scope,
-                        "Failed to read the 'cookie' property from 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.",
-                        "SecurityError",
-                    );
-                    return;
-                }
-            }
-            let raw_url = get_prop(scope, this, "_url")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let effective_url = if super::iframe_nav::url_inherits_parent_origin(&raw_url) {
-                let top_u = super::iframe_nav::page_origin(scope, global, "null");
-                if top_u == "null" {
-                    crate::webidl::core::convert::throw_dom_exception(
-                        scope,
-                        "Failed to read the 'cookie' property from 'Document': Access is denied for this document.",
-                        "SecurityError",
-                    );
-                    return;
-                }
-                call_global(scope, global, "_docBase", &[])
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or(raw_url)
-            } else if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-                raw_url
-            } else {
-                crate::webidl::core::convert::throw_dom_exception(
-                    scope,
-                    "Failed to read the 'cookie' property from 'Document': Access is denied for this document.",
-                    "SecurityError",
-                );
+            let Some(packed) = resolve_iframe_cookie_target(scope, global, this, false) else {
                 return;
             };
-            let fl = v8::Boolean::new(scope, false);
-            if call_global(scope, global, "__cookieGate", &[fl.into()]).is_none() {
+            if packed.is_empty() {
+                rv.set(v8_str(scope, "").into());
                 return;
             }
             if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                let fe_opt = prop_obj(scope, this, "_iframeEl");
-                let chain = super::iframe_proxy::collect_ancestor_chain_urls(
-                    scope, global, fe_opt, None,
-                );
-                let packed = if chain.is_empty() {
-                    effective_url
-                } else {
-                    format!("{effective_url}\0{chain}")
-                };
                 let doc_url = v8_str(scope, &packed);
                 let res = call_method(scope, ops, "op_get_cookies_for", &[doc_url.into()]);
                 rv_opt(&mut rv, res);
             }
         }
         14 => {
-            if let Some(fe) = prop_obj(scope, this, "_iframeEl") {
-                if prop_obj(scope, fe, "_iframeDoc")
-                    .is_some_and(|cur| !cur.strict_equals(this.into()))
-                {
-                    return;
-                }
-                if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
-                    crate::webidl::core::convert::throw_dom_exception(
-                        scope,
-                        "Failed to set the 'cookie' property on 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.",
-                        "SecurityError",
-                    );
-                    return;
-                }
-            }
-            let raw_url = get_prop(scope, this, "_url")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let effective_url = if super::iframe_nav::url_inherits_parent_origin(&raw_url) {
-                let top_u = super::iframe_nav::page_origin(scope, global, "null");
-                if top_u == "null" {
-                    crate::webidl::core::convert::throw_dom_exception(
-                        scope,
-                        "Failed to set the 'cookie' property on 'Document': Access is denied for this document.",
-                        "SecurityError",
-                    );
-                    return;
-                }
-                call_global(scope, global, "_docBase", &[])
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or(raw_url)
-            } else if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-                raw_url
-            } else {
-                crate::webidl::core::convert::throw_dom_exception(
-                    scope,
-                    "Failed to set the 'cookie' property on 'Document': Access is denied for this document.",
-                    "SecurityError",
-                );
+            let Some(packed) = resolve_iframe_cookie_target(scope, global, this, true) else {
                 return;
             };
-            let tr = v8::Boolean::new(scope, true);
-            if call_global(scope, global, "__cookieGate", &[tr.into()]).is_none() {
+            if packed.is_empty() {
                 return;
             }
             let v = args.get(0);
@@ -485,15 +569,6 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
                 return;
             }
             if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                let fe_opt = prop_obj(scope, this, "_iframeEl");
-                let chain = super::iframe_proxy::collect_ancestor_chain_urls(
-                    scope, global, fe_opt, None,
-                );
-                let packed = if chain.is_empty() {
-                    effective_url
-                } else {
-                    format!("{effective_url}\0{chain}")
-                };
                 let doc_url = v8_str(scope, &packed);
                 let _ = call_method(scope, ops, "op_set_cookie_for", &[doc_url.into(), v]);
             }
@@ -666,31 +741,30 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
             }
         }
         18 => {
-            let cs =
-                get_prop(scope, this, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
+            let cs = iget(scope, this, b"_currentScript").unwrap_or_else(|| v8::null(scope).into());
             rv.set(cs);
         }
         19 => {
-            let rs = get_prop(scope, this, "_readyState")
+            let rs = iget(scope, this, b"_readyState")
                 .filter(|v| v.is_string())
-                .unwrap_or_else(|| v8_str(scope, "complete").into());
+                .unwrap_or_else(|| istr(scope, b"complete").into());
             rv.set(rs);
         }
         20 => {
-            let dt = get_prop(scope, this, "_doctype").unwrap_or_else(|| v8::null(scope).into());
+            let dt = iget(scope, this, b"_doctype").unwrap_or_else(|| v8::null(scope).into());
             rv.set(dt);
         }
         21 => {
             let arr = v8::Array::new(scope, 0);
             let mut idx = 0u32;
             if let Some(dt) =
-                get_prop(scope, this, "_doctype").filter(|v| v.is_object() && !v.is_null())
+                iget(scope, this, b"_doctype").filter(|v| v.is_object() && !v.is_null())
             {
                 arr.set_index(scope, idx, dt);
                 idx += 1;
             }
             if let Some(root) =
-                get_prop(scope, this, "_root").filter(|v| v.is_object() && !v.is_null())
+                iget(scope, this, b"_root").filter(|v| v.is_object() && !v.is_null())
             {
                 arr.set_index(scope, idx, root);
             }
@@ -700,19 +774,17 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
             rv.set_null();
         }
         23 => {
-            let first = get_prop(scope, this, "_doctype")
+            let first = iget(scope, this, b"_doctype")
                 .filter(|v| v.is_object() && !v.is_null())
-                .or_else(|| {
-                    get_prop(scope, this, "_root").filter(|v| v.is_object() && !v.is_null())
-                })
+                .or_else(|| iget(scope, this, b"_root").filter(|v| v.is_object() && !v.is_null()))
                 .unwrap_or_else(|| v8::null(scope).into());
             rv.set(first);
         }
         24 => {
-            let last = get_prop(scope, this, "_root")
+            let last = iget(scope, this, b"_root")
                 .filter(|v| v.is_object() && !v.is_null())
                 .or_else(|| {
-                    get_prop(scope, this, "_doctype").filter(|v| v.is_object() && !v.is_null())
+                    iget(scope, this, b"_doctype").filter(|v| v.is_object() && !v.is_null())
                 })
                 .unwrap_or_else(|| v8::null(scope).into());
             rv.set(last);
@@ -773,6 +845,46 @@ fn iframe_root_matches_fast(
     m
 }
 
+fn wrap_iframe_nodelist<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    top_g: Local<'_, v8::Object>,
+    arr: Local<'_, v8::Array>,
+) -> Option<Local<'s, v8::Value>> {
+    let nl = call_global(scope, global, "_nodeList", &[arr.into()])?;
+    if let Some(nlo) = as_obj(nl) {
+        if let Some(win) = iget(scope, this, b"_win").and_then(as_obj) {
+            super::iframe_proto::reproto_host_obj_to_iframe(scope, top_g, win, nlo);
+        } else {
+            let rid = super::iframe_proto::doc_realm_id(scope, this);
+            if rid != 0 {
+                super::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, nlo);
+            }
+        }
+    }
+    Some(nl)
+}
+
+fn prepend_root_nodelist<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    top_g: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+    ro: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let len = prop_u32(scope, ro, "length").unwrap_or(0);
+    let arr = v8::Array::new(scope, (len + 1) as i32);
+    arr.set_index(scope, 0, root.into());
+    for i in 0..len {
+        if let Some(item) = ro.get_index(scope, i) {
+            arr.set_index(scope, i + 1, item);
+        }
+    }
+    wrap_iframe_nodelist(scope, global, this, top_g, arr)
+}
+
 // _IframeDocument methods:
 // 0: getElementById, 1: querySelector, 2: querySelectorAll, 3: elementFromPoint,
 // 4: elementsFromPoint, 5: getElementsByTagName, 6: getElementsByClassName,
@@ -812,32 +924,13 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
             let Some(root) = prop_obj(scope, this, "_root") else { return; };
             let sel_str = sel_s.to_rust_string_lossy(scope);
             let top_g = super::iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
-            let set_nl = |scope: &mut v8::PinScope<'_, '_>,
-                          rv: &mut v8::ReturnValue<'_, v8::Value>,
-                          arr: Local<'_, v8::Array>| {
-                let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()]) else {
-                    return false;
-                };
-                if let Some(nlo) = as_obj(nl) {
-                    if let Some(win) = prop_obj(scope, this, "_win") {
-                        super::iframe_proto::reproto_host_obj_to_iframe(scope, top_g, win, nlo);
-                    } else {
-                        let rid = super::iframe_proto::doc_realm_id(scope, this);
-                        if rid != 0 {
-                            super::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, nlo);
-                        }
-                    }
-                }
-                rv.set(nl);
-                true
-            };
             if sel_str.trim() == ":root" {
                 if !is_all {
                     rv.set(root.into());
                 } else {
                     let arr = v8::Array::new(scope, 1);
                     arr.set_index(scope, 0, root.into());
-                    let _ = set_nl(scope, &mut rv, arr);
+                    rv_opt(&mut rv, wrap_iframe_nodelist(scope, global, this, top_g, arr));
                 }
                 return;
             }
@@ -858,16 +951,13 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 call_method(scope, root, name, &[sel_s.into()])
             };
             if let Some(r) = res {
-                if is_all && root_matches && let Some(ro) = as_obj(r) {
-                    let len = prop_u32(scope, ro, "length").unwrap_or(0);
-                    let arr = v8::Array::new(scope, (len + 1) as i32);
-                    arr.set_index(scope, 0, root.into());
-                    for i in 0..len {
-                        if let Some(item) = ro.get_index(scope, i) {
-                            arr.set_index(scope, i + 1, item);
-                        }
-                    }
-                    if set_nl(scope, &mut rv, arr) { return; }
+                if is_all
+                    && root_matches
+                    && let Some(ro) = as_obj(r)
+                    && let Some(nl) = prepend_root_nodelist(scope, global, this, top_g, root, ro)
+                {
+                    rv.set(nl);
+                    return;
                 }
                 rv.set(r);
             }
@@ -886,38 +976,16 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 }
         }
         5 => {
-            if let Some(root) = prop_obj(scope, this, "_root") {
+            if let Some(root) = iget(scope, this, b"_root").and_then(as_obj) {
                 let tag_s = args.get(0).to_rust_string_lossy(scope);
                 let include_root = tag_s == "*" || tag_s.eq_ignore_ascii_case("html");
                 if let Some(r) = call_method(scope, root, "querySelectorAll", &[args.get(0)]) {
                     if include_root && let Some(ro) = as_obj(r) {
-                        let len = prop_u32(scope, ro, "length").unwrap_or(0);
-                        let arr = v8::Array::new(scope, (len + 1) as i32);
-                        arr.set_index(scope, 0, root.into());
-                        for i in 0..len {
-                            if let Some(item) = ro.get_index(scope, i) {
-                                arr.set_index(scope, i + 1, item);
-                            }
-                        }
-                        if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()]) {
-                            if let Some(nlo) = as_obj(nl) {
-                                let top_g = super::iframe_context::top_global_for_child_global(
-                                    scope, global,
-                                )
-                                .unwrap_or(global);
-                                if let Some(win) = prop_obj(scope, this, "_win") {
-                                    super::iframe_proto::reproto_host_obj_to_iframe(
-                                        scope, top_g, win, nlo,
-                                    );
-                                } else {
-                                    let rid = super::iframe_proto::doc_realm_id(scope, this);
-                                    if rid != 0 {
-                                        super::iframe_proto::reproto_host_obj_to_realm(
-                                            scope, top_g, rid, nlo,
-                                        );
-                                    }
-                                }
-                            }
+                        let top_g = super::iframe_context::top_global_for_child_global(scope, global)
+                            .unwrap_or(global);
+                        if let Some(nl) =
+                            prepend_root_nodelist(scope, global, this, top_g, root, ro)
+                        {
                             rv.set(nl);
                             return;
                         }
@@ -1251,71 +1319,58 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
             }
             rv.set(node.into());
         }
-        21 => {
-            // removeChild(child)
-            let Some(child) = as_obj(args.get(0)) else {
-                crate::webidl::core::convert::throw_type_error(
-                    scope,
-                    "Failed to execute 'removeChild' on 'Node': parameter 1 is not of type 'Node'.",
-                );
-                return;
+        21 | 22 => {
+            let is_replace = op == 22;
+            let (new_child, old_child) = if is_replace {
+                let (Some(n), Some(o)) = (as_obj(args.get(0)), as_obj(args.get(1))) else {
+                    crate::webidl::core::convert::throw_type_error(
+                        scope,
+                        "Failed to execute 'replaceChild' on 'Node': 2 Node arguments required.",
+                    );
+                    return;
+                };
+                (Some(n), o)
+            } else {
+                let Some(c) = as_obj(args.get(0)) else {
+                    crate::webidl::core::convert::throw_type_error(
+                        scope,
+                        "Failed to execute 'removeChild' on 'Node': parameter 1 is not of type 'Node'.",
+                    );
+                    return;
+                };
+                (None, c)
             };
-            let nl = v8::null(scope);
-            if prop_obj(scope, this, "_root").is_some_and(|r| r.strict_equals(child.into())) {
-                set_prop(scope, this, "_root", nl.into());
-                set_prop(scope, this, "_head", nl.into());
-                set_prop(scope, this, "_body", nl.into());
-                crate::dom_wrapper::set_iframe_doc_root_flag(scope, child, false);
-                rv.set(child.into());
-                return;
-            }
-            if prop_obj(scope, this, "_doctype").is_some_and(|d| d.strict_equals(child.into())) {
-                set_prop(scope, this, "_doctype", nl.into());
-                rv.set(child.into());
-                return;
-            }
-            crate::webidl::core::convert::throw_dom_exception(
-                scope,
-                "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.",
-                "NotFoundError",
-            );
-        }
-        22 => {
-            // replaceChild(newChild, oldChild)
-            let (Some(new_child), Some(old_child)) = (as_obj(args.get(0)), as_obj(args.get(1)))
-            else {
-                crate::webidl::core::convert::throw_type_error(
-                    scope,
-                    "Failed to execute 'replaceChild' on 'Node': 2 Node arguments required.",
-                );
-                return;
-            };
-            let nl = v8::null(scope);
-            let removed = if prop_obj(scope, this, "_root")
+            let nl: Local<v8::Value> = v8::null(scope).into();
+            let removed = if iget(scope, this, b"_root")
+                .and_then(as_obj)
                 .is_some_and(|r| r.strict_equals(old_child.into()))
             {
-                set_prop(scope, this, "_root", nl.into());
-                set_prop(scope, this, "_head", nl.into());
-                set_prop(scope, this, "_body", nl.into());
+                set_prop(scope, this, "_root", nl);
+                set_prop(scope, this, "_head", nl);
+                set_prop(scope, this, "_body", nl);
                 crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_child, false);
                 true
-            } else if prop_obj(scope, this, "_doctype")
+            } else if iget(scope, this, b"_doctype")
+                .and_then(as_obj)
                 .is_some_and(|d| d.strict_equals(old_child.into()))
             {
-                set_prop(scope, this, "_doctype", nl.into());
+                set_prop(scope, this, "_doctype", nl);
                 true
             } else {
                 false
             };
             if !removed {
-                crate::webidl::core::convert::throw_dom_exception(
-                    scope,
-                    "Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.",
-                    "NotFoundError",
-                );
+                let msg = if is_replace {
+                    "Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node."
+                } else {
+                    "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node."
+                };
+                crate::webidl::core::convert::throw_dom_exception(scope, msg, "NotFoundError");
                 return;
             }
-            let _ = call_method(scope, this, "appendChild", &[new_child.into()]);
+            if let Some(nc) = new_child {
+                let _ = call_method(scope, this, "appendChild", &[nc.into()]);
+            }
             rv.set(old_child.into());
         }
         _ => {}
@@ -1343,61 +1398,57 @@ pub(crate) fn install_iframe_doc_and_xo<'s>(
     let tag_sym = v8::Symbol::get_to_string_tag(scope);
     let _ = proto.delete(scope, tag_sym.into());
 
-    let obj_ctor = prop_obj(scope, global, "Object");
-    if let Some(oc) = obj_ctor {
-        let accs: [(&str, i32, Option<i32>); 25] = [
-            ("documentElement", 0, None),
-            ("parentNode", 1, None),
-            ("head", 2, None),
-            ("body", 3, None),
-            ("title", 4, Some(5)),
-            ("URL", 6, None),
-            ("documentURI", 7, None),
-            ("referrer", 28, None),
-            ("baseURI", 17, None),
-            ("domain", 25, Some(26)),
-            ("currentScript", 18, None),
-            ("readyState", 19, None),
-            ("doctype", 20, None),
-            ("childNodes", 21, None),
-            ("nodeValue", 22, None),
-            ("firstChild", 23, None),
-            ("lastChild", 24, None),
-            ("location", 8, Some(27)),
-            ("defaultView", 9, None),
-            ("ownerDocument", 10, None),
-            ("compatMode", 11, None),
-            ("activeElement", 12, None),
-            ("cookie", 13, Some(14)),
-            ("implementation", 15, None),
-            ("styleSheets", 16, None),
-        ];
-        for (name, gop, sop) in accs {
-            let dv = v8::Integer::new(scope, gop);
-            let gn = format!("get {name}");
-            if let Some(gf) = make_native_fn(scope, cb_iframe_doc_acc, &gn, 0, Some(dv.into())) {
-                let desc = v8::Object::new(scope);
-                let tr = v8::Boolean::new(scope, true);
-                set_prop(scope, desc, "get", gf.into());
-                if let Some(so) = sop {
-                    let sdv = v8::Integer::new(scope, so);
-                    let sn = format!("set {name}");
-                    if let Some(sf) =
-                        make_native_fn(scope, cb_iframe_doc_acc, &sn, 1, Some(sdv.into()))
-                    {
-                        set_prop(scope, desc, "set", sf.into());
-                    }
-                }
-                set_prop(scope, desc, "enumerable", tr.into());
-                set_prop(scope, desc, "configurable", tr.into());
-                let k = v8_str(scope, name);
-                let _ = call_method(
+    let accs: [(&str, i32, Option<i32>); 25] = [
+        ("documentElement", 0, None),
+        ("parentNode", 1, None),
+        ("head", 2, None),
+        ("body", 3, None),
+        ("title", 4, Some(5)),
+        ("URL", 6, None),
+        ("documentURI", 7, None),
+        ("referrer", 28, None),
+        ("baseURI", 17, None),
+        ("domain", 25, Some(26)),
+        ("currentScript", 18, None),
+        ("readyState", 19, None),
+        ("doctype", 20, None),
+        ("childNodes", 21, None),
+        ("nodeValue", 22, None),
+        ("firstChild", 23, None),
+        ("lastChild", 24, None),
+        ("location", 8, Some(27)),
+        ("defaultView", 9, None),
+        ("ownerDocument", 10, None),
+        ("compatMode", 11, None),
+        ("activeElement", 12, None),
+        ("cookie", 13, Some(14)),
+        ("implementation", 15, None),
+        ("styleSheets", 16, None),
+    ];
+    for (name, gop, sop) in accs {
+        let dv = v8::Integer::new(scope, gop);
+        let gn = format!("get {name}");
+        if let Some(gf) = make_native_fn(scope, cb_iframe_doc_acc, &gn, 0, Some(dv.into())) {
+            let sf = sop.and_then(|so| {
+                let sdv = v8::Integer::new(scope, so);
+                make_native_fn(
                     scope,
-                    oc,
-                    "defineProperty",
-                    &[proto.into(), k.into(), desc.into()],
-                );
-            }
+                    cb_iframe_doc_acc,
+                    &format!("set {name}"),
+                    1,
+                    Some(sdv.into()),
+                )
+            });
+            let k: Local<v8::Name> = v8_str(scope, name).into();
+            let mut desc = match sf {
+                Some(s) => v8::PropertyDescriptor::new_from_get_set(gf.into(), s.into()),
+                None => {
+                    v8::PropertyDescriptor::new_from_get_set(gf.into(), v8::undefined(scope).into())
+                }
+            };
+            desc.set_enumerable(true);
+            desc.set_configurable(true);
+            let _ = proto.define_property(scope, k, &desc);
         }
     }
 

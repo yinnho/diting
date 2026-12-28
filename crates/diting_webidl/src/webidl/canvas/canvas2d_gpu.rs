@@ -119,6 +119,10 @@ enum FastPathShape {
 struct PendingGpuCanvas {
     width: u32,
     height: u32,
+    /// Owning `<canvas>` element's DOM `NodeId` (lazily bound on first draw so
+    /// iframe teardown can destroy Metal/Vulkan textures immediately).
+    canvas_nid: Option<u32>,
+    canvas_nid_checked: bool,
     /// True when the GPU VRAM texture (plus `ops`) holds the authoritative pixels.
     gpu_active: bool,
     /// True once at least one draw has been executed or queued on GPU.
@@ -227,17 +231,22 @@ pub(crate) fn init_gpu_canvas(
         ns.gpu_active = true;
         ns.p2d_deferred = false;
     });
-    GPU_CANVASES.with(|map| {
+    let evicted_ids: Vec<u64> = GPU_CANVASES.with(|map| {
         let mut m = map.borrow_mut();
-        // Bound per-thread map in case detached canvases accumulate before GC.
-        if m.len() >= 128 {
-            m.clear();
-        }
+        // Bound per-thread map in case detached canvases accumulate before GC,
+        // and destroy evicted VRAM textures outside the borrow.
+        let evicted = if m.len() >= 128 {
+            m.drain().map(|(old_id, _)| old_id).collect()
+        } else {
+            Vec::new()
+        };
         m.insert(
             id,
             PendingGpuCanvas {
                 width: w as u32,
                 height: h as u32,
+                canvas_nid: None,
+                canvas_nid_checked: false,
                 gpu_active: true,
                 gpu_has_content: false,
                 gpu_executed_once: false,
@@ -246,8 +255,85 @@ pub(crate) fn init_gpu_canvas(
                 p2d_deferred: false,
             },
         );
+        evicted
     });
     GPU_CANVAS_NONEMPTY.set(true);
+    if !evicted_ids.is_empty()
+        && let Some(host) = CANVAS_GPU_HOST.get()
+    {
+        for old_id in evicted_ids {
+            (host.destroy)(old_id);
+        }
+    }
+}
+
+#[inline]
+fn maybe_bind_canvas_nid(scope: &mut v8::PinScope<'_, '_>, ctx: Local<'_, v8::Object>, id: u64) {
+    let need =
+        GPU_CANVASES.with(|map| map.borrow().get(&id).is_some_and(|e| !e.canvas_nid_checked));
+    if !need {
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let nid = crate::webidl::media::webrtc_media::lift_slot(scope, global, ctx)
+        .and_then(|ls| get_prop(scope, ls, "canvas"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| crate::dom_wrapper::dom_node_nid(scope, c))
+        .and_then(|n| u32::try_from(n).ok());
+    GPU_CANVASES.with(|map| {
+        if let Some(entry) = map.borrow_mut().get_mut(&id) {
+            entry.canvas_nid = nid;
+            entry.canvas_nid_checked = true;
+        }
+    });
+}
+
+/// Immediately destroy GPU VRAM textures belonging to canvases in an unloaded
+/// iframe (`subtree_nids` or `disposed_rid`).
+pub(crate) fn purge_gpu_canvases_for_iframe(
+    scope: &v8::PinScope<'_, '_>,
+    nids: &std::collections::HashSet<u32>,
+    disposed_rid: u32,
+) {
+    if !GPU_CANVAS_NONEMPTY.get() || (nids.is_empty() && disposed_rid == 0) {
+        return;
+    }
+    let candidates: Vec<(u64, u32)> = GPU_CANVASES.with(|map| {
+        map.borrow()
+            .iter()
+            .filter_map(|(&gid, e)| e.canvas_nid.map(|cnid| (gid, cnid)))
+            .collect()
+    });
+    if candidates.is_empty() {
+        return;
+    }
+    let dead_ids: Vec<u64> = candidates
+        .into_iter()
+        .filter_map(|(gid, cnid)| {
+            let hit = nids.contains(&cnid)
+                || (disposed_rid != 0
+                    && crate::dom_wrapper::node_creation_realm(scope, cnid as i32) == disposed_rid);
+            hit.then_some(gid)
+        })
+        .collect();
+    if dead_ids.is_empty() {
+        return;
+    }
+    let empty = GPU_CANVASES.with(|map| {
+        let mut m = map.borrow_mut();
+        for &gid in &dead_ids {
+            m.remove(&gid);
+        }
+        m.is_empty()
+    });
+    if empty {
+        GPU_CANVAS_NONEMPTY.set(false);
+    }
+    if let Some(host) = CANVAS_GPU_HOST.get() {
+        for gid in dead_ids {
+            (host.destroy)(gid);
+        }
+    }
 }
 
 /// Reset GPU canvas state on `ctx.reset()` (clears to transparent on GPU).
@@ -576,6 +662,7 @@ pub(crate) fn try_gpu_fill_rect(
     let Some(id) = gpu_id_of(scope, st) else {
         return false;
     };
+    maybe_bind_canvas_nid(scope, ctx, id);
     if has_clip(scope, st) || !is_source_over(scope, ctx) {
         return false;
     }
@@ -703,6 +790,7 @@ pub(crate) fn try_gpu_stroke_rect(
     let Some(id) = gpu_id_of(scope, st) else {
         return false;
     };
+    maybe_bind_canvas_nid(scope, ctx, id);
     if has_clip(scope, st) || !is_source_over(scope, ctx) || m[1] != 0.0 || m[2] != 0.0 {
         return false;
     }
@@ -749,6 +837,7 @@ pub(crate) fn try_gpu_fill_fast_path(
     let Some(id) = gpu_id_of(scope, st) else {
         return false;
     };
+    maybe_bind_canvas_nid(scope, ctx, id);
     if has_clip(scope, st) || !is_source_over(scope, ctx) {
         return false;
     }
@@ -846,6 +935,7 @@ pub(crate) fn try_gpu_blit_rgba(
     let Some(id) = gpu_id_of(scope, st) else {
         return false;
     };
+    maybe_bind_canvas_nid(scope, ctx, id);
     if has_clip(scope, st) || !is_source_over(scope, ctx) || tw <= 0 || th <= 0 {
         return false;
     }
@@ -894,6 +984,7 @@ pub(crate) fn try_gpu_blit_rgba_u8(
     let Some(id) = gpu_id_of(scope, st) else {
         return false;
     };
+    maybe_bind_canvas_nid(scope, ctx, id);
     if has_clip(scope, st) || !is_source_over(scope, ctx) || tw <= 0 || th <= 0 {
         return false;
     }
@@ -1387,5 +1478,56 @@ fn replay_ops_to_cpu(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn dummy_pending(canvas_nid: Option<u32>) -> PendingGpuCanvas {
+        PendingGpuCanvas {
+            width: 300,
+            height: 200,
+            canvas_nid,
+            canvas_nid_checked: canvas_nid.is_some(),
+            gpu_active: true,
+            gpu_has_content: false,
+            gpu_executed_once: false,
+            ops: Vec::new(),
+            fast_shape: None,
+            p2d_deferred: false,
+        }
+    }
+
+    #[test]
+    fn purge_gpu_canvases_removes_matching_nids_and_preserves_live_ones() {
+        GPU_CANVASES.with(|map| {
+            let mut m = map.borrow_mut();
+            m.clear();
+            m.insert(9001, dummy_pending(Some(42)));
+            m.insert(9002, dummy_pending(Some(99)));
+            m.insert(9003, dummy_pending(None));
+        });
+        GPU_CANVAS_NONEMPTY.set(true);
+
+        let mut vm = diting_runtime::vm::Vm::new();
+        let dead: HashSet<u32> = [42].into_iter().collect();
+        vm.with_scope(|scope| {
+            purge_gpu_canvases_for_iframe(scope, &dead, 0);
+        });
+
+        GPU_CANVASES.with(|map| {
+            let m = map.borrow();
+            assert!(
+                !m.contains_key(&9001),
+                "unloaded iframe canvas must be purged"
+            );
+            assert!(m.contains_key(&9002), "surviving canvas must stay");
+            assert!(m.contains_key(&9003), "unbound canvas must stay");
+        });
+        GPU_CANVASES.with(|map| map.borrow_mut().clear());
+        GPU_CANVAS_NONEMPTY.set(false);
     }
 }

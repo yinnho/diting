@@ -780,6 +780,25 @@ fn global_slot() -> &'static Mutex<GlobalGpu> {
     })
 }
 
+#[inline]
+fn with_lock_if_initialized<R>(
+    lock: &OnceLock<Mutex<GlobalGpu>>,
+    f: impl FnOnce(&mut GpuRenderer) -> R,
+) -> Option<R> {
+    let slot = lock.get()?;
+    let mut guard = slot.lock().ok()?;
+    let renderer = guard.renderer.as_mut()?;
+    Some(f(renderer))
+}
+
+/// Run `f` against the global [`GpuRenderer`] ONLY if one-time GPU
+/// initialization has already completed. Never triggers `OnceLock::get_or_init`,
+/// so cleanup/readback calls on an uninitialized GPU return `None` immediately
+/// without blocking the main thread on adapter enumeration or shader compilation.
+pub(crate) fn with_renderer_if_initialized<R>(f: impl FnOnce(&mut GpuRenderer) -> R) -> Option<R> {
+    with_lock_if_initialized(&GLOBAL_GPU, f)
+}
+
 pub(crate) fn with_renderer<R>(f: impl FnOnce(&mut GpuRenderer) -> R) -> Option<R> {
     // Allow tests or runtime checks to observe DITING_GPU=0 cleanly before init.
     if GpuMode::from_env() == GpuMode::Disabled {
@@ -827,5 +846,42 @@ pub(crate) fn clear_caches() {
         // backing stores released via `destroy_gpu_surface` / `canvas2d_destroy`.
         r.tex_cache.clear();
         r.targets.clear();
+    }
+}
+
+#[cfg(test)]
+mod uninit_guard_tests {
+    use super::*;
+
+    #[test]
+    fn with_lock_if_initialized_never_triggers_init_on_empty_lock() {
+        let local_lock: OnceLock<Mutex<GlobalGpu>> = OnceLock::new();
+        let mut called = false;
+        let res = with_lock_if_initialized(&local_lock, |_| {
+            called = true;
+            42u32
+        });
+        assert_eq!(res, None);
+        assert!(!called);
+        assert!(
+            local_lock.get().is_none(),
+            "with_lock_if_initialized must never populate an uninitialized OnceLock"
+        );
+    }
+
+    #[test]
+    fn canvas2d_and_surface_cleanup_on_uninitialized_gpu_does_not_init() {
+        let was_init = crate::gpu_is_initialized();
+        let sid = crate::GpuSurfaceId::alloc();
+        crate::canvas2d_destroy(u64::MAX);
+        crate::destroy_gpu_surface(sid);
+        assert!(crate::canvas2d_readback(u64::MAX).is_none());
+        assert!(crate::surface_readback_full(sid).is_none());
+        if !was_init {
+            assert!(
+                !crate::gpu_is_initialized(),
+                "canvas2d_destroy / destroy_gpu_surface / readback must not cold-initialize GPU"
+            );
+        }
     }
 }

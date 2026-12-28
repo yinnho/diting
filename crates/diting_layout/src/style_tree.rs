@@ -718,6 +718,8 @@ impl StyleTree {
                     is_uncacheable,
                     elem_has_inline_inherit,
                     share_flags,
+                    live_attr_rev,
+                    is_checkable,
                 ) = {
                     let view = tree.read_view();
                     let Some(node) = view.get(frame.nid) else {
@@ -735,6 +737,11 @@ impl StyleTree {
                     } else {
                         node.get_attribute("style").map(str::to_string)
                     };
+                    let checkable = node.first_child.is_none()
+                        && tag_local.as_str().eq_ignore_ascii_case("input")
+                        && node.get_attribute_ns("", "type").is_some_and(|ty| {
+                            ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
+                        });
                     (
                         tag_local,
                         is_html,
@@ -742,6 +749,8 @@ impl StyleTree {
                         uncacheable,
                         inline_inh,
                         sf.map(|(la, _)| la),
+                        view.attr_rev(frame.nid),
+                        checkable,
                     )
                 };
                 let tag_str = tag_local.as_str();
@@ -916,22 +925,9 @@ impl StyleTree {
                 };
                 let new_layout_hash = style_memo::style_layout_fields_hash(&cs);
                 let new_inherited_hash = style_inherited_hash(&cs);
-                let live_attr_rev = tree.attr_rev(frame.nid);
 
                 let (inherited_changed, non_inh_changed) = match (&existing_cs, &existing_meta) {
                     (Some(old_cs), Some(old_meta)) => {
-                        let is_checkable = tree
-                            .with_node(frame.nid, |n| {
-                                n.first_child.is_none()
-                                    && n.as_element().is_some_and(|e| {
-                                        e.local.as_str().eq_ignore_ascii_case("input")
-                                            && n.get_attribute_ns("", "type").is_some_and(|ty| {
-                                                ty.eq_ignore_ascii_case("checkbox")
-                                                    || ty.eq_ignore_ascii_case("radio")
-                                            })
-                                    })
-                            })
-                            .unwrap_or(false);
                         let any_diff = if old_meta.layout_hash != new_layout_hash
                             || (is_checkable
                                 && old_meta.attr_rev != live_attr_rev
@@ -2131,5 +2127,75 @@ mod tests {
             );
         }
         assert!((st.styles()[&spin].opacity.unwrap_or(-1.0) - 0.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn focus_transition_on_deep_leaf_skips_clean_ancestors_and_preserves_focus_within_parity() {
+        // 10-deep nesting + 100 sibling rows: focusing the leaf `<input>` must
+        // re-cascade ONLY the leaf (and any ancestor that actually matches `:focus-within`),
+        // NOT every clean ancestor in the chain.
+        let mut rows = String::new();
+        for i in 0..100 {
+            rows.push_str(&format!(r#"<div class="row" id="r{i}">row {i}</div>"#));
+        }
+        let html = format!(
+            "<!doctype html><html><body>\
+             <div class='d1'><div class='d2'><div class='d3'><div class='d4'>\
+             <div class='d5' id='fw'><div class='d6'><div class='d7'><div class='d8'>\
+             <input id='inp' type='text' /><button id='btn'>ok</button>\
+             </div></div></div></div></div></div></div></div>\
+             {rows}</body></html>"
+        );
+        let css = "\
+            .row { padding: 4px; color: #222; } \
+            .d1, .d2, .d3, .d4, .d5, .d6, .d7, .d8 { padding: 2px; } \
+            #inp:focus { color: #00f; } \
+            #inp:focus-visible { opacity: 0.9; } \
+            #fw:focus-within { background-color: #ff0; } \
+            .row:hover { color: #0f0; }";
+        let tree = parse_html(&html);
+        let inp = tree.query_selector("#inp").unwrap().unwrap();
+        let fw = tree.query_selector("#fw").unwrap().unwrap();
+        let vp = (1280.0, 800.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let mut st = StyleTree::new(None);
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(7001));
+
+        tree.set_focus_visible(Some(inp), true, Some(true));
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(7001));
+        assert!(!st.full_rebuild_last_sync);
+        assert!(
+            st.last_incremental_visited() <= 4,
+            "focusing deep leaf should visit only touched nodes (#inp + #fw), visited={}",
+            st.last_incremental_visited()
+        );
+        assert_eq!(
+            st.styles()[&inp].color,
+            Some(diting_css::Color(0, 0, 255, 255))
+        );
+        assert_eq!(
+            st.styles()[&fw].background_color,
+            Some(diting_css::Color(255, 255, 0, 255))
+        );
+        let oracle = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, None);
+        assert_eq!(st.styles().len(), oracle.len());
+        for (nid, expected) in &oracle {
+            assert_eq!(st.styles()[nid].as_ref(), expected);
+        }
+
+        // Blur back to None: again O(1) visited and 100% cold parity.
+        tree.set_focus_visible(None, false, Some(false));
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(7001));
+        assert!(!st.full_rebuild_last_sync);
+        assert!(
+            st.last_incremental_visited() <= 4,
+            "blurring deep leaf should visit only touched nodes, visited={}",
+            st.last_incremental_visited()
+        );
+        let oracle2 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, None);
+        for (nid, expected) in &oracle2 {
+            assert_eq!(st.styles()[nid].as_ref(), expected);
+        }
     }
 }
