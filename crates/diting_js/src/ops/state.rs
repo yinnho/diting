@@ -527,7 +527,7 @@ pub struct JsState {
     /// External stylesheet bodies fetched at navigation (absolute URL →
     /// decoded CSS text). Joined into the cascade by [`layout_run_all`]
     /// and served to the JS side as `document.styleSheets` rule content.
-    pub(crate) ext_sheets: Rc<std::cell::RefCell<std::collections::HashMap<String, String>>>,
+    pub(crate) ext_sheets: Rc<std::cell::RefCell<diting_webidl::dom_core::VersionedExtSheets>>,
     pub(crate) web_fonts: std::cell::RefCell<super::fonts::WebFontRegistry>,
     /// Document-scoped script preloads (`<link rel="preload" as="script">` and
     /// already-fetched parser `<script src>` responses) keyed by

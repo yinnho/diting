@@ -13,9 +13,13 @@ mod mutate_html;
 pub(crate) mod named_reg;
 pub(crate) mod scan;
 
+use std::borrow::Borrow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use diting_dom::{DomTree, NodeId};
 
@@ -23,6 +27,139 @@ use crate::layout_host::{
     DomAttrWrite, DomBulkInsertResult, DomDetachedHtmlResult, DomHtmlWrite, DomMoBatch,
     DomMoObserve, DomMoRecord, DomNamedBatchItem, DomScanPayload, LayoutStyleHost,
 };
+
+static NEXT_EXT_SHEETS_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonically versioned stylesheet body map shared between `DomCore` and
+/// `diting_js::JsState`.
+///
+/// Implements `Deref<Target = HashMap<String, String>>` so all read-only callers
+/// work unchanged while mutators maintain exact `total_bytes` and bump `rev`
+/// only when an entry actually changes, turning `ext_sheets_fingerprint` into
+/// an O(1) integer read.
+#[derive(Clone, Debug)]
+pub struct VersionedExtSheets {
+    map: HashMap<String, String>,
+    total_bytes: usize,
+    rev: u64,
+}
+
+impl Default for VersionedExtSheets {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VersionedExtSheets {
+    pub fn new() -> Self {
+        let id = NEXT_EXT_SHEETS_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        Self {
+            map: HashMap::new(),
+            total_bytes: 0,
+            rev: id << 32,
+        }
+    }
+
+    pub fn from_map(map: HashMap<String, String>) -> Self {
+        let id = NEXT_EXT_SHEETS_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let total_bytes = map.values().map(String::len).sum();
+        Self {
+            map,
+            total_bytes,
+            rev: id << 32,
+        }
+    }
+
+    #[inline]
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn insert(&mut self, key: String, value: String) -> Option<String> {
+        if self.map.get(&key).is_some_and(|old| old == &value) {
+            return Some(value);
+        }
+        let new_len = value.len();
+        let prev = self.map.insert(key, value);
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(prev.as_ref().map_or(0, String::len))
+            .saturating_add(new_len);
+        self.rev = self.rev.wrapping_add(1);
+        prev
+    }
+
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<String>
+    where
+        String: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let prev = self.map.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+        self.rev = self.rev.wrapping_add(1);
+        Some(prev)
+    }
+
+    pub fn clear(&mut self) {
+        if !self.map.is_empty() {
+            self.map.clear();
+            self.total_bytes = 0;
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
+
+    pub fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&String, &mut String) -> bool,
+    {
+        let before_len = self.map.len();
+        let mut bytes = 0usize;
+        self.map.retain(|k, v| {
+            let keep = f(k, v);
+            if keep {
+                bytes = bytes.saturating_add(v.len());
+            }
+            keep
+        });
+        if self.map.len() != before_len || bytes != self.total_bytes {
+            self.total_bytes = bytes;
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
+
+    pub fn replace_all(&mut self, map: HashMap<String, String>) {
+        if self.map.is_empty() && map.is_empty() {
+            return;
+        }
+        self.total_bytes = map.values().map(String::len).sum();
+        self.map = map;
+        self.rev = self.rev.wrapping_add(1);
+    }
+}
+
+impl Deref for VersionedExtSheets {
+    type Target = HashMap<String, String>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<'a> IntoIterator for &'a VersionedExtSheets {
+    type Item = (&'a String, &'a String);
+    type IntoIter = std::collections::hash_map::Iter<'a, String, String>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct CeNodeState {
@@ -43,7 +180,7 @@ pub struct DomCore {
     pub mo_registry: RefCell<mo::MoRegistry>,
     pub has_mo: Cell<bool>,
     pub already_started_scripts: RefCell<HashSet<NodeId>>,
-    pub ext_sheets: Rc<RefCell<HashMap<String, String>>>,
+    pub ext_sheets: Rc<RefCell<VersionedExtSheets>>,
     pub sheet_link_claims: Rc<RefCell<HashMap<NodeId, String>>>,
 }
 
@@ -66,7 +203,7 @@ impl DomCore {
             mo_registry: RefCell::new(mo::MoRegistry::new()),
             has_mo: Cell::new(false),
             already_started_scripts: RefCell::new(HashSet::new()),
-            ext_sheets: Rc::new(RefCell::new(HashMap::new())),
+            ext_sheets: Rc::new(RefCell::new(VersionedExtSheets::new())),
             sheet_link_claims: Rc::new(RefCell::new(HashMap::new())),
         }
     }
@@ -633,4 +770,69 @@ pub(crate) fn with_dom_core_tree_host<R>(
         &dom,
         host.as_deref(),
     ))
+}
+
+#[cfg(test)]
+mod versioned_ext_sheets_tests {
+    use super::VersionedExtSheets;
+    use std::collections::HashMap;
+
+    #[test]
+    fn versioned_ext_sheets_tracks_rev_and_total_bytes_without_noop_bumps() {
+        let mut s = VersionedExtSheets::new();
+        let r0 = s.rev();
+        assert_eq!(s.total_bytes(), 0);
+        assert!(s.is_empty());
+
+        // Real insert bumps rev and updates total_bytes.
+        assert_eq!(s.insert("a.css".into(), "body{}".into()), None);
+        let r1 = s.rev();
+        assert_ne!(r1, r0);
+        assert_eq!(s.total_bytes(), 6);
+
+        // Identical re-insert is a no-op (rev unchanged, total_bytes unchanged).
+        assert_eq!(
+            s.insert("a.css".into(), "body{}".into()),
+            Some("body{}".into())
+        );
+        assert_eq!(s.rev(), r1);
+        assert_eq!(s.total_bytes(), 6);
+
+        // Updating value bumps rev and adjusts total_bytes.
+        s.insert("a.css".into(), "body{color:red}".into());
+        let r2 = s.rev();
+        assert_ne!(r2, r1);
+        assert_eq!(s.total_bytes(), 15);
+
+        // Removing missing key is a no-op.
+        assert_eq!(s.remove("missing.css"), None);
+        assert_eq!(s.rev(), r2);
+
+        // Removing present key bumps rev and decrements total_bytes.
+        assert_eq!(s.remove("a.css"), Some("body{color:red}".into()));
+        let r3 = s.rev();
+        assert_ne!(r3, r2);
+        assert_eq!(s.total_bytes(), 0);
+
+        // Clearing empty map is a no-op.
+        s.clear();
+        assert_eq!(s.rev(), r3);
+
+        // replace_all updates rev and total_bytes; retain only bumps on actual removal.
+        let mut m = HashMap::new();
+        m.insert("x".into(), "1234".into());
+        m.insert("y".into(), "56789".into());
+        s.replace_all(m);
+        let r4 = s.rev();
+        assert_ne!(r4, r3);
+        assert_eq!(s.total_bytes(), 9);
+
+        s.retain(|_, _| true);
+        assert_eq!(s.rev(), r4);
+        assert_eq!(s.total_bytes(), 9);
+
+        s.retain(|k, _| k == "x");
+        assert_ne!(s.rev(), r4);
+        assert_eq!(s.total_bytes(), 4);
+    }
 }

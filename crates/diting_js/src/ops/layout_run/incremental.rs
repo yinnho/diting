@@ -75,8 +75,6 @@ pub(crate) struct IncrementalSessionSlot {
     packed_revs: Option<(u64, u64)>,
     cached_rects: Option<Rc<HashMap<NodeId, [f32; 4]>>>,
     cached_local: Option<LocalGeomMapRc>,
-    overrides_revs: Option<(u64, u64)>,
-    cached_style_overrides: FxHashMap<NodeId, std::sync::Arc<diting_css::ComputedStyle>>,
     pub(crate) dirty_visual_rects: Vec<[f32; 4]>,
 }
 
@@ -99,8 +97,6 @@ impl IncrementalSessionSlot {
             packed_revs: None,
             cached_rects: None,
             cached_local: None,
-            overrides_revs: None,
-            cached_style_overrides: FxHashMap::default(),
             dirty_visual_rects: Vec::new(),
         }
     }
@@ -118,30 +114,21 @@ impl IncrementalSessionSlot {
         self.packed_revs = None;
         self.cached_rects = None;
         self.cached_local = None;
-        self.overrides_revs = None;
-        self.cached_style_overrides.clear();
         self.dirty_visual_rects.clear();
-    }
-
-    pub(crate) fn sync_style_overrides(&mut self, output_unchanged: bool) {
-        let st = self.session.style_tree();
-        let revs = (st.style_revision, st.layout_revision);
-        if output_unchanged && self.overrides_revs == Some(revs) {
-            return;
-        }
-        self.cached_style_overrides = self.session.style_overrides();
-        self.overrides_revs = Some(revs);
     }
 
     #[inline]
     pub(crate) fn shared_styles(&self) -> SharedStylesRef<'_> {
-        SharedStylesRef::new(self.session.styles(), Some(&self.cached_style_overrides))
+        SharedStylesRef::new(
+            self.session.styles(),
+            Some(self.session.cached_style_overrides()),
+        )
     }
 
     #[inline]
     pub(crate) fn styles_for_epoch(&self, epoch: u64) -> SharedStylesRef<'_> {
-        let ov =
-            (self.layout_ready && self.last_epoch == epoch).then_some(&self.cached_style_overrides);
+        let ov = (self.layout_ready && self.last_epoch == epoch)
+            .then_some(self.session.cached_style_overrides());
         SharedStylesRef::new(self.session.styles(), ov)
     }
 
@@ -190,6 +177,17 @@ impl IncrementalSessionSlot {
             && let (Some(r), Some(l)) = (&self.cached_rects, &self.cached_local)
         {
             (Rc::clone(r), Rc::clone(l))
+        } else if self.session.last_used_incremental_solve()
+            && !self.session.last_size_changed()
+            && self.packed_revs.is_some()
+            && self.last_viewport == (vwb, vhb)
+            && let (Some(r_rc), Some(l_rc)) = (&mut self.cached_rects, &mut self.cached_local)
+            && let (Some(rmap), Some(lmap)) = (Rc::get_mut(r_rc), Rc::get_mut(l_rc))
+        {
+            let (dirty_doms, removed_doms) = self.session.last_dirty_output_doms();
+            out.patch_packed_maps(dirty_doms, removed_doms, rmap, lmap);
+            self.packed_revs = Some(revs);
+            (Rc::clone(r_rc), Rc::clone(l_rc))
         } else {
             let r = pack_fx_rects_rc(&out.rects);
             let l = pack_fx_local_geom_rc(&out.local_geom);

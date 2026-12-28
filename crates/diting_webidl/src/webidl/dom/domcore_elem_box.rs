@@ -4,6 +4,9 @@
 //! Animation (`animate`/`getAnimations`) and `ParentNode`/`ChildNode` mutators
 //! live in `domcore_elem_mut_d2.rs`.
 
+#[path = "domcore_elem_box_fast.rs"]
+mod fast;
+
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::webidl_cb;
 use v8::Local;
@@ -21,7 +24,7 @@ use super::domcore_elem_scroll::{
 use super::domcore_node::nid_i32;
 use crate::webidl::cssom::font_presence::{
     clean_f32_coord, clean_rect4, display_none_rust, font_box_wh, has_element_child_fast,
-    inline_px_rust, is_iframe_doc_fast,
+    inline_px_rust,
 };
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 use crate::webidl::svg::svg_values::{svg_dacc, svg_dmth};
@@ -36,16 +39,14 @@ crate::webidl::core::v8_util::ext_refs!(=>
 
 pub(crate) fn query_node_css_zoom(
     scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<'_, v8::Object>,
+    global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> f64 {
     let Some(nid) = nid_i32(scope, el) else {
         return 1.0;
     };
-    match crate::layout_host::with_layout_host(scope, |h| h.css_zoom(nid)) {
-        Some(z) if z.is_finite() && z > 0.0 => clean_f32_coord(z),
-        _ => 1.0,
-    }
+    let ivp = fast::resolve_iframe_vp_status(scope, global, el, nid).vp();
+    fast::query_node_css_zoom_with_ivp(scope, nid, ivp)
 }
 
 pub(crate) fn query_current_css_zoom(
@@ -53,11 +54,11 @@ pub(crate) fn query_current_css_zoom(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> f64 {
-    let conn = get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope));
-    if !conn || super::intersection_geom::has_display_none_in_chain(scope, global, el) {
+    let Some(nid) = nid_i32(scope, el) else {
         return 1.0;
-    }
-    query_node_css_zoom(scope, global, el)
+    };
+    let ivp = fast::resolve_iframe_vp_status(scope, global, el, nid).vp();
+    fast::query_current_css_zoom_with_ivp(scope, global, el, nid, ivp)
 }
 
 fn check_elem_brand(
@@ -214,59 +215,7 @@ pub(crate) fn resolve_iframe_vp_cached(
     el: Local<'_, v8::Object>,
 ) -> Option<(f32, f32, bool)> {
     let nid = nid_i32(scope, el)?;
-    match crate::layout_host::with_layout_host_ref(scope, |h| h.cached_iframe_viewport(nid))
-        .flatten()
-    {
-        Some(crate::layout_host::IframeVpLookup::MainDoc) => return None,
-        Some(crate::layout_host::IframeVpLookup::CachedIframe {
-            w, h, no_scroll, ..
-        }) => return Some((w, h, no_scroll)),
-        Some(crate::layout_host::IframeVpLookup::UncachedSubtree { root_nid }) => {
-            if !is_iframe_doc_fast(scope, global, el) {
-                return None;
-            }
-            let ivp = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-            let iw = get_prop(scope, ivp, "w")
-                .and_then(|v| v.number_value(scope))
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(300.0) as f32;
-            let ih = get_prop(scope, ivp, "h")
-                .and_then(|v| v.number_value(scope))
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(150.0) as f32;
-            let no_scroll = crate::webidl::core::v8_util::prop_bool(scope, ivp, "noScroll");
-            let host_is_main_connected = get_prop(scope, el, "ownerDocument")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|d| get_prop(scope, d, "_iframeEl"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|fe| nid_i32(scope, fe))
-                .and_then(|fnid| crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(fnid)))
-                == Some(true);
-            if host_is_main_connected {
-                crate::layout_host::with_layout_host_ref(scope, |h| {
-                    h.store_iframe_viewport(root_nid, iw, ih, no_scroll);
-                });
-            }
-            return Some((iw, ih, no_scroll));
-        }
-        None => {}
-    }
-    if !is_iframe_doc_fast(scope, global, el) {
-        return None;
-    }
-    let ivp = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let iw = get_prop(scope, ivp, "w")
-        .and_then(|v| v.number_value(scope))
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(300.0) as f32;
-    let ih = get_prop(scope, ivp, "h")
-        .and_then(|v| v.number_value(scope))
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(150.0) as f32;
-    let no_scroll = crate::webidl::core::v8_util::prop_bool(scope, ivp, "noScroll");
-    Some((iw, ih, no_scroll))
+    fast::resolve_iframe_vp_status(scope, global, el, nid).vp()
 }
 
 pub(crate) fn query_client_offset_geom(
@@ -276,19 +225,16 @@ pub(crate) fn query_client_offset_geom(
     need_offset_parent: bool,
 ) -> Option<[f64; 6]> {
     let nid = nid_i32(scope, el)?;
-    let mut op_arg = if need_offset_parent {
-        offset_parent_native(scope, global, el)
-            .and_then(|o| nid_i32(scope, o))
-            .map(|i| i.to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    if let Some((iw, ih, no_scroll)) = resolve_iframe_vp_cached(scope, global, el) {
-        op_arg.push('@');
-        op_arg.push_str(&format_iframe_vp_arg(iw, ih, no_scroll));
-    }
-    crate::layout_host::with_layout_host(scope, |h| h.client_offset_geom(nid, &op_arg)).flatten()
+    let status = fast::resolve_iframe_vp_status(scope, global, el, nid);
+    fast::query_client_offset_geom_with_ivp(
+        scope,
+        global,
+        el,
+        nid,
+        status.vp(),
+        status.is_fast_connected(),
+        need_offset_parent,
+    )
 }
 
 pub(crate) fn root_scroller<'s>(
@@ -495,77 +441,9 @@ pub(crate) fn el_extent(
     axis_w: bool,
     fallback: f64,
 ) -> f64 {
-    let axis_k = if axis_w { "w" } else { "h" };
-    if is_viewport_root(scope, el) {
-        if let Some((iw, ih, _)) = resolve_iframe_vp_cached(scope, global, el) {
-            return if axis_w { f64::from(iw) } else { f64::from(ih) };
-        }
-        return win_dim(scope, global, axis_w);
-    }
-    if display_none_rust(scope, global, el) {
-        return 0.0;
-    }
-    if let Some((fw, fh)) = font_box_wh(scope, global, el) {
-        return if axis_w { fw } else { fh };
-    }
-    if let Some(nid) = nid_i32(scope, el) {
-        if let Some(ivp) = resolve_iframe_vp_cached(scope, global, el) {
-            let box_opt = crate::layout_host::with_layout_host_ref(scope, |h| {
-                h.local_geom(nid, Some(ivp))
-                    .map(|g| (g[2], g[3]))
-                    .or_else(|| h.layout_rect(nid, Some(ivp)).map(|r| (r[2], r[3])))
-            })
-            .flatten();
-            if let Some((w, h)) = box_opt {
-                let n = if axis_w { w } else { h };
-                if n.is_finite() {
-                    let z = query_current_css_zoom(scope, global, el);
-                    let unzoomed = if (z - 1.0).abs() > 1e-6 { n / z } else { n };
-                    return unzoomed.round();
-                }
-            }
-            for helper in ["_ditingLocalBox", "_ditingLayoutBox"] {
-                if let Some(lb) = call_global(scope, global, helper, &[el.into()])
-                    .filter(|v| v.boolean_value(scope))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    && let Some(n) = get_prop(scope, lb, axis_k).and_then(|v| v.number_value(scope))
-                {
-                    let z = query_current_css_zoom(scope, global, el);
-                    let unzoomed = if (z - 1.0).abs() > 1e-6 { n / z } else { n };
-                    return unzoomed.round();
-                }
-            }
-        } else if let Some((_, _, w, h)) =
-            query_local_rect_fast(scope, nid).or_else(|| query_layout_rect_fast(scope, nid))
-        {
-            let raw = if axis_w { w } else { h };
-            let z = query_current_css_zoom(scope, global, el);
-            let unzoomed = if (z - 1.0).abs() > 1e-6 { raw / z } else { raw };
-            return unzoomed.round();
-        }
-    }
-    let eff_fallback = if axis_w
-        && fallback == 100.0
-        && is_mock_block_container_tag_checked(scope, global, el, false)
-    {
-        match query_mock_box_info(scope, el).width {
-            MockBoxWidth::Explicit(px) => px,
-            MockBoxWidth::Shrink => fallback,
-            MockBoxWidth::Block | MockBoxWidth::Unknown => {
-                (win_dim(scope, global, true) - 20.0).max(100.0)
-            }
-        }
-    } else {
-        fallback
-    };
-    inline_px_rust(
-        scope,
-        global,
-        el,
-        if axis_w { "width" } else { "height" },
-        eff_fallback,
-    )
-    .round()
+    let nid_opt = nid_i32(scope, el);
+    let ivp = nid_opt.and_then(|nid| fast::resolve_iframe_vp_status(scope, global, el, nid).vp());
+    fast::el_extent_with_ivp(scope, global, el, nid_opt, ivp, axis_w, fallback)
 }
 
 pub(crate) fn is_native_scroll_container(
@@ -589,35 +467,22 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
     }
     let this = args.this();
     let mode = args.data().int32_value(scope).unwrap_or(0);
-    if !check_elem_brand(scope, this, mode <= 4) {
+    let Some(nid_opt) = fast::check_elem_brand_nid(scope, this, mode <= 4) else {
         return;
-    }
+    };
     let global = scope.get_current_context().global(scope);
     match mode {
         0 | 1 => {
-            let axis_w = args.data().int32_value(scope).unwrap_or(0) == 0;
-            let conn = get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
-                || call_global(scope, global, "_ditingIframeDoc", &[this.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|d| get_prop(scope, d, "_iframeEl"))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|ie| get_prop(scope, ie, "isConnected"))
-                    .is_some_and(|v| v.boolean_value(scope));
-            let n = if conn {
-                el_extent(
-                    scope,
-                    global,
-                    this,
-                    axis_w,
-                    if axis_w { 100.0 } else { 20.0 },
-                )
-            } else {
-                0.0
-            };
-            rv.set_double(n);
+            rv.set_double(fast::cb_geom_offset_extent(
+                scope,
+                global,
+                this,
+                nid_opt,
+                mode == 0,
+            ));
         }
         2 | 3 => {
-            let is_top = args.data().int32_value(scope).unwrap_or(2) == 2;
+            let is_top = mode == 2;
             let n = if let Some(g) = query_client_offset_geom(scope, global, this, true) {
                 if is_top {
                     g[4]
@@ -665,75 +530,13 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
             rv.set(v);
         }
         5 | 6 => {
-            let axis_w = args.data().int32_value(scope).unwrap_or(5) == 5;
-            let is_non_replaced_inline = !is_viewport_root(scope, this)
-                && get_prop(scope, this, "localName")
-                    .filter(|v| v.is_string())
-                    .is_some_and(|v| {
-                        let ln = v.to_rust_string_lossy(scope).to_ascii_lowercase();
-                        !matches!(
-                            ln.as_str(),
-                            "img"
-                                | "iframe"
-                                | "input"
-                                | "textarea"
-                                | "select"
-                                | "button"
-                                | "canvas"
-                                | "video"
-                                | "audio"
-                                | "svg"
-                                | "object"
-                                | "embed"
-                        )
-                    })
-                && nid_i32(scope, this)
-                    .and_then(|nid| {
-                        crate::layout_host::with_layout_host(scope, |h| {
-                            h.computed_style_prop(nid, "display|style_only")
-                        })
-                    })
-                    .filter(|d| !d.is_empty())
-                    .or_else(|| {
-                        call_global(scope, global, "getComputedStyle", &[this.into()])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            .and_then(|cs| get_prop(scope, cs, "display"))
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
-                    })
-                    .is_some_and(|d| d == "inline" || d == "inline list-item");
-            let n = if is_non_replaced_inline {
-                0.0
-            } else if !is_viewport_root(scope, this) {
-                if let Some(g) = query_client_offset_geom(scope, global, this, false) {
-                    let val = if axis_w { g[2] } else { g[3] };
-                    if val > 0.0 {
-                        font_box_wh(scope, global, this)
-                            .map(|(fw, fh)| if axis_w { fw } else { fh })
-                            .unwrap_or(val)
-                    } else {
-                        0.0
-                    }
-                } else {
-                    el_extent(
-                        scope,
-                        global,
-                        this,
-                        axis_w,
-                        if axis_w { 100.0 } else { 20.0 },
-                    )
-                }
-            } else {
-                let base = el_extent(
-                    scope,
-                    global,
-                    this,
-                    axis_w,
-                    if axis_w { 100.0 } else { 20.0 },
-                );
-                (base - viewport_bar(scope, global, this, axis_w)).max(0.0)
-            };
-            rv.set_double(n);
+            rv.set_double(fast::cb_geom_client_extent(
+                scope,
+                global,
+                this,
+                nid_opt,
+                mode == 5,
+            ));
         }
         7 => {
             let extent_el = viewport_storage_el(scope, global, this);
@@ -1061,12 +864,11 @@ fn offset_parent_native<'s>(
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     if let Some(nid) = nid_i32(scope, el) {
-        let iframe_vp = resolve_iframe_vp_cached(scope, global, el);
-        let fast_connected = if iframe_vp.is_some() {
-            get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope))
-        } else {
-            crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)) == Some(true)
-        };
+        let status = fast::resolve_iframe_vp_status(scope, global, el, nid);
+        let iframe_vp = status.vp();
+        let fast_connected = status.is_fast_connected()
+            || (iframe_vp.is_some()
+                && get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)));
         if !fast_connected {
             if iframe_vp.is_some()
                 || !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope))

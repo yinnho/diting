@@ -497,6 +497,39 @@ pub trait LayoutStyleHost {
     fn dom_custom_props_all_for(&self, nid: i32, arg2: &str) -> Vec<(String, String)>;
     fn registered_prop_query(&self, name: Option<&str>) -> RegisteredPropReply;
     fn css_zoom(&self, nid: i32) -> f64;
+    /// Zero-clone accumulated CSS `zoom` lookup supporting both main-document
+    /// (`iframe_vp == None`) and iframe subdocuments (`iframe_vp == Some(...)`).
+    fn css_zoom_in(&self, nid: i32, _iframe_vp: Option<(f32, f32, bool)>) -> f64 {
+        self.css_zoom(nid)
+    }
+    /// Pure-Rust check for whether `nid`'s computed `display` is `"inline"` or
+    /// `"inline list-item"` (non-blockified, non-contents), using zero-clone
+    /// `SharedStylesRef` for both main-document and iframe subdocuments.
+    fn is_inline_display(&self, _nid: i32, _iframe_vp: Option<(f32, f32, bool)>) -> Option<bool> {
+        None
+    }
+    /// Pure-Rust check for whether `nid`'s computed `display` is `"none"`,
+    /// supporting both main-document and iframe subdocuments with zero cloning.
+    fn is_display_none_in(&self, _nid: i32, _iframe_vp: Option<(f32, f32, bool)>) -> Option<bool> {
+        None
+    }
+    /// Pure-Rust flat-tree ancestor check for `display: none` on `nid` or any
+    /// ancestor, supporting both main-document and iframe subdocuments.
+    fn has_display_none_chain_in(
+        &self,
+        _nid: i32,
+        _iframe_vp: Option<(f32, f32, bool)>,
+    ) -> Option<bool> {
+        None
+    }
+    /// Single-call pure-Rust fast path for `offsetWidth` (`0`), `offsetHeight`
+    /// (`1`), `clientWidth` (`5`), and `clientHeight` (`6`) on connected
+    /// main-document and cached-iframe elements, returning `None` when the V8
+    /// fallback (viewport root, inline `font-family` probe, uncached iframe,
+    /// mock layout, or SVG fallback) must run.
+    fn fast_elem_box_size(&self, _nid: i32, _mode: u8) -> Option<f64> {
+        None
+    }
     fn anim_candidate_selectors(&self) -> Option<(String, String)>;
     fn set_live_css_time(&self, _t: Option<f64>) -> bool {
         false

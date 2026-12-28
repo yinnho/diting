@@ -964,21 +964,23 @@ fn ensure_iframe_layout_inc(
             let slot = sessions.iframe_slot_mut(root);
             slot.ensure_full_env(sb_hidden, web_fonts_key, 0);
             let t_st = trace.then(std::time::Instant::now);
-            diting_css::props::with_session_props(Some(&parsed.2), &[], || {
-                slot.session.sync_styles(
-                    dom,
-                    &parsed.0,
-                    &parsed.1,
-                    None,
-                    &[],
-                    (vw, vh),
-                    Some(css_key),
-                );
-            });
+            if slot.style_epoch != epoch
+                || slot.style_viewport != (raw_vwb, vhb)
+                || slot.session.last_css_key() != Some(css_key)
+            {
+                diting_css::props::with_session_props(Some(&parsed.2), &[], || {
+                    slot.session.sync_styles(
+                        dom,
+                        &parsed.0,
+                        &parsed.1,
+                        None,
+                        &[],
+                        (vw, vh),
+                        Some(css_key),
+                    );
+                });
+            }
             let d_st = t_st.map(|t| t.elapsed());
-            let had_solved = slot.session.solved_geometry().is_some();
-            let dom_layout_dirty =
-                dom.has_dirty_in_subtree(root, diting_dom::tree::DIRTY_LAYOUT_MASK);
             let t_ly = trace.then(std::time::Instant::now);
             diting_layout::with_scrollbars_hidden(sb_hidden, || {
                 slot.session.sync_layout_incremental(
@@ -990,22 +992,21 @@ fn ensure_iframe_layout_inc(
                 );
             });
             let d_ly = t_ly.map(|t| t.elapsed());
-            let output_unchanged =
-                had_solved && !dom_layout_dirty && slot.session.last_used_incremental_solve();
             let t_pk = trace.then(std::time::Instant::now);
-            slot.sync_style_overrides(output_unchanged);
+            slot.session.sync_style_overrides();
             slot.last_epoch = epoch;
             slot.last_viewport = (vwb, vhb);
             slot.layout_ready = true;
             slot.style_epoch = epoch;
             slot.style_viewport = (raw_vwb, vhb);
-            slot.dirty_visual_rects = slot
-                .session
-                .output()
-                .dirty_visual_rects
-                .iter()
-                .map(|r| [r.x, r.y, r.width, r.height])
-                .collect();
+            slot.dirty_visual_rects.clear();
+            slot.dirty_visual_rects.extend(
+                slot.session
+                    .output()
+                    .dirty_visual_rects
+                    .iter()
+                    .map(|r| [r.x, r.y, r.width, r.height]),
+            );
             let d_pk = t_pk.map(|t| t.elapsed());
             let out = slot.session.output();
             if let Some(t0) = t0 {

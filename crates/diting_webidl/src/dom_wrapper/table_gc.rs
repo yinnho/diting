@@ -5,7 +5,34 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hasher};
 use v8::Local;
+
+/// Minimal non-cryptographic Fx-style hasher for internal `i32` node-ID sets
+/// (avoids SipHash-1-3 overhead during `drain_pending_gc_for_state` sweeps).
+#[derive(Default)]
+struct FxIntHasher(u64);
+
+impl Hasher for FxIntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u32 as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FxIntSet = HashSet<i32, BuildHasherDefault<FxIntHasher>>;
 
 use super::table::{
     DomWrapperTable, WrapperSlot, with_fast_dom_tree, with_wrappers_ref, with_wrappers_ref_mut,
@@ -560,7 +587,8 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
         };
     }
     let mut deferred_mo: Vec<i32> = Vec::new();
-    let mut checked_roots: HashSet<i32> = HashSet::with_capacity(pending.len().min(64));
+    let mut checked_roots: FxIntSet =
+        HashSet::with_capacity_and_hasher(pending.len().min(64), BuildHasherDefault::default());
     let mut roots_to_free: Vec<i32> = Vec::new();
     {
         let view = dom_tree.read_view();
@@ -569,15 +597,16 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
         let has_tmpl = view.has_template_hosts();
         let mut tbl = state.dom_wrappers.borrow_mut();
         let has_cr = tbl.creation_realms.has_any_tracked_nodes_or_attrs();
+        let mut last_parent: i32 = -1;
         for nid in pending {
             if nid < 0 || tbl.is_live(nid) {
                 continue;
             }
-            // Fast path for already-freed nodes and unnested detached leaves.
-            if !has_shadow && !has_tmpl {
-                let Some(node) = view.get(diting_dom::NodeId::new(nid as u32)) else {
-                    continue;
-                };
+            let Some(node) = view.get(diting_dom::NodeId::new(nid as u32)) else {
+                continue;
+            };
+            // Fast path for unnested detached leaves & sibling-leaf dedup.
+            let root = if !has_shadow && !has_tmpl {
                 if node.parent.is_none() && node.first_child.is_none() {
                     if !checked_roots.insert(nid) || nid == doc_nid || tbl.is_iframe_root(nid) {
                         continue;
@@ -593,8 +622,27 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
                     roots_to_free.push(nid);
                     continue;
                 }
-            }
-            let root = dom_subtree_root_view(&view, nid, has_shadow, has_tmpl);
+                match node.parent {
+                    None => nid,
+                    Some(p) => {
+                        let p_raw = p.raw() as i32;
+                        if p_raw == last_parent {
+                            continue;
+                        }
+                        last_parent = p_raw;
+                        dom_subtree_root_view(&view, p_raw, false, false)
+                    }
+                }
+            } else {
+                if let Some(p) = node.parent {
+                    let p_raw = p.raw() as i32;
+                    if p_raw == last_parent {
+                        continue;
+                    }
+                    last_parent = p_raw;
+                }
+                dom_subtree_root_view(&view, nid, has_shadow, has_tmpl)
+            };
             if !checked_roots.insert(root) || root == doc_nid || tbl.is_iframe_root(root) {
                 continue;
             }
@@ -788,7 +836,8 @@ pub(crate) fn cached_parser_ceil_key<'s>(
 /// Single-borrow template + strength resolver for [`dom_wrap_sel::wrap_nid_fast`]:
 /// returns `Some((tmpl, is_strong))` when `nid` can be instantiated directly
 /// from either the main realm's or its creation realm's cached C++
-/// `ObjectTemplate` with zero `set_prototype` and zero `reproto_host_obj_to_realm`.
+/// `ObjectTemplate` with zero `set_prototype`, zero `reproto_host_obj_to_realm`,
+/// and zero synchronous `drain_pending_gc` thrashing inside hot wrapper loops.
 #[inline]
 pub(crate) fn resolve_fast_wrap_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -798,30 +847,119 @@ pub(crate) fn resolve_fast_wrap_template<'s>(
     in_main_doc: bool,
     root_nid: i32,
 ) -> Option<(Local<'s, v8::ObjectTemplate>, bool)> {
-    let first = with_wrappers_ref_mut(scope, |scope, tbl| {
-        let t = tbl.borrow();
+    with_wrappers_ref_mut(scope, |scope, tbl| {
+        tbl.borrow().resolve_wrap_template_inner(
+            scope,
+            nid,
+            tag_id,
+            leaf_slot,
+            in_main_doc,
+            root_nid,
+        )
+    })
+    .flatten()
+}
+
+/// Zero-`ContextScope`, zero-`drain_pending_gc` element wrapper for hot live
+/// `HTMLCollection` indexed traversal (`hc_idx_getter`): uses `owner_nid` to
+/// resolve the owning tree root in minimal parent hops and inserts directly
+/// into `DomWrapperTable` without bumping `dom_mutation_epoch`.
+#[inline]
+pub(crate) fn try_wrap_hc_elem_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    nid: i32,
+    owner_nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let (tag_id, in_main_doc, root_nid) = with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let id = diting_dom::NodeId::new(nid as u32);
+        let node = rv.get(id)?;
+        let tag_id = match &node.data {
+            diting_dom::NodeData::Element { name, .. }
+                if name.ns == diting_dom::diting_html5ever::ns!(html) && name.prefix.is_none() =>
+            {
+                let tid = super::known_html_tag_id(name.local.as_str());
+                if tid == 0
+                    || tid == super::HTML_TAG_FORM
+                    || tid == super::HTML_TAG_SELECT
+                    || tid == super::HTML_TAG_SCRIPT
+                {
+                    return None;
+                }
+                tid
+            }
+            _ => return None,
+        };
+        let has_shadow = rv.has_shadow_roots();
+        let has_tmpl = rv.has_template_hosts();
+        let doc_nid = h.0.document().raw() as i32;
+        let start = if owner_nid >= 0 && rv.get(diting_dom::NodeId::new(owner_nid as u32)).is_some()
+        {
+            owner_nid
+        } else {
+            nid
+        };
+        let root_nid = dom_subtree_root_view(&rv, start, has_shadow, has_tmpl);
+        Some((tag_id, root_nid == doc_nid, root_nid))
+    })??;
+    let (tmpl, is_strong) =
+        resolve_fast_wrap_template(scope, nid, tag_id, None, in_main_doc, root_nid)?;
+    let brand = super::dom_brand_with_tag(super::DOM_BRAND_ELEMENT | super::DOM_BRAND_HTML, tag_id);
+    let el = super::alloc_dom_node_from_template(scope, tmpl, nid, brand)?;
+    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+        let mut t = tbl.borrow_mut();
+        if is_strong {
+            t.insert_strong(scope, nid, el);
+        } else {
+            t.insert_weak(scope, nid, el);
+        }
+    });
+    Some(el)
+}
+
+/// Insert a weak wrapper for a brand-new iframe node AND record its creation
+/// realm `rid` in a single `DomWrapperTable` borrow.
+#[inline]
+pub(crate) fn wrapper_insert_weak_with_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+    obj: Local<'_, v8::Object>,
+    rid: u32,
+) {
+    let need_drain = with_wrappers_ref_mut(scope, |scope, tbl| {
+        let mut t = tbl.borrow_mut();
         if t.has_pending_gc() {
-            return Err(());
+            true
+        } else {
+            t.insert_weak(scope, nid, obj);
+            if rid != 0 {
+                t.creation_realms.set_node_realm(nid, rid);
+            }
+            false
         }
-        Ok(t.resolve_wrap_template_inner(scope, nid, tag_id, leaf_slot, in_main_doc, root_nid))
-    })?;
-    match first {
-        Ok(res) => res,
-        Err(()) => {
-            super::table::drain_pending_gc(scope);
-            with_wrappers_ref_mut(scope, |scope, tbl| {
-                tbl.borrow().resolve_wrap_template_inner(
-                    scope,
-                    nid,
-                    tag_id,
-                    leaf_slot,
-                    in_main_doc,
-                    root_nid,
-                )
-            })
-            .flatten()
-        }
+    });
+    if need_drain == Some(true) {
+        super::table::drain_pending_gc(scope);
+        let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+            let mut t = tbl.borrow_mut();
+            t.insert_weak(scope, nid, obj);
+            if rid != 0 {
+                t.creation_realms.set_node_realm(nid, rid);
+            }
+        });
     }
+}
+
+/// Enqueue unmaterialized detached subtree roots into `pending_gc` and drain
+/// them immediately at an existing mutation boundary (e.g. `innerHTML`), so
+/// unreferenced detached leaves are reclaimed once instead of stalling later
+/// read-only `HTMLCollection` traversals.
+pub(crate) fn queue_detached_roots_and_drain(scope: &v8::PinScope<'_, '_>, roots: &[i32]) {
+    if roots.is_empty() {
+        return;
+    }
+    queue_detached_roots_for_gc(scope, roots);
+    let _ = super::table::drain_pending_gc(scope);
 }
 
 /// Enqueue unmaterialized detached subtree roots into `pending_gc` so
@@ -874,9 +1012,9 @@ pub(crate) fn queue_pending_gc_by_addr(addr: usize, nids: &[i32]) {
 pub(crate) fn prune_dead_doc_root_nids_and_drain(
     scope: &mut v8::PinScope<'_, '_>,
     unloaded_root_nid: i32,
-) {
+) -> bool {
     let Some(state) = crate::realm_state::realm_from_scope(scope) else {
-        return;
+        return false;
     };
     let dom_tree_opt = state.dom_tree.borrow().clone();
     {
@@ -912,7 +1050,7 @@ pub(crate) fn prune_dead_doc_root_nids_and_drain(
             t.pending_gc.flag.set(true);
         }
     }
-    drain_pending_gc_for_state(&state);
+    drain_pending_gc_for_state(&state)
 }
 
 /// Return the count of `Strong` wrapper entries currently rooted in

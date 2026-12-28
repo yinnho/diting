@@ -5,7 +5,7 @@
 //! `remove` also frees the slot and every shadow tree the subtree owns.
 //! A self-cycle is a no-op so a later walk cannot hang.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use super::{DomTree, NodeId};
 
@@ -485,16 +485,48 @@ impl DomTree {
     }
 
     /// Collect an ordinary subtree plus every shadow tree owned by a host in
-    /// that subtree. This is used only by the arena-freeing path; normal DOM
-    /// traversal must remain tree-scoped and therefore never follows host edges.
-    fn inclusive_owned_subtrees(&self, node_id: NodeId) -> Vec<NodeId> {
+    /// that subtree, along with pre-detach root attachment metadata. Used only
+    /// by the arena-freeing path; normal DOM traversal remains tree-scoped.
+    fn inclusive_owned_subtrees_meta(&self, node_id: NodeId) -> (Vec<NodeId>, bool, bool, bool) {
         let inner = self.inner.borrow();
         if !super::dirty_bits::is_live_slot(&inner, node_id) {
-            return Vec::new();
+            return (Vec::new(), false, false, false);
+        }
+        let Some(root_node) = inner
+            .nodes
+            .get(node_id.index())
+            .and_then(|entry| entry.as_ref())
+        else {
+            return (Vec::new(), false, false, false);
+        };
+        let had_parent = root_node.parent.is_some();
+        let was_connected = Self::is_connected_inner(&inner, node_id);
+        let was_shadow_root_direct = inner.shadow_roots.contains_key(&node_id);
+
+        // Fast path: leaf node with no children, no shadow root, and no owned
+        // template contents — zero FxHashSet or DFS stack allocation.
+        let has_owned_tc = matches!(
+            &root_node.data,
+            super::NodeData::Element {
+                template_contents: Some(tc),
+                ..
+            } if !inner.shadow_roots.contains_key(tc)
+                && inner.template_hosts_by_contents.get(tc) == Some(&node_id)
+        );
+        if root_node.first_child.is_none()
+            && !inner.shadow_roots_by_host.contains_key(&node_id)
+            && !has_owned_tc
+        {
+            return (
+                vec![node_id],
+                had_parent,
+                was_connected,
+                was_shadow_root_direct,
+            );
         }
 
         let mut result = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen: FxHashSet<NodeId> = FxHashSet::default();
         let mut stack = vec![node_id];
         while let Some(current) = stack.pop() {
             if !seen.insert(current) || !super::dirty_bits::is_live_slot(&inner, current) {
@@ -522,31 +554,33 @@ impl DomTree {
                 stack.push(*tc);
             }
 
-            let mut children = Vec::new();
-            let mut child = node.first_child;
+            let mut child = node.last_child;
+            let mut steps = 0usize;
             while let Some(child_id) = child {
-                children.push(child_id);
-                if children.len() > inner.nodes.len() {
+                steps += 1;
+                if steps > inner.nodes.len() {
                     break;
                 }
+                stack.push(child_id);
                 child = inner
                     .nodes
                     .get(child_id.index())
                     .and_then(|entry| entry.as_ref())
-                    .and_then(|entry| entry.next_sibling);
+                    .and_then(|entry| entry.prev_sibling);
             }
-            stack.extend(children.into_iter().rev());
         }
-        result
+        (result, had_parent, was_connected, was_shadow_root_direct)
     }
 
     pub fn remove(&self, node_id: NodeId) {
-        let nodes_to_remove = self.inclusive_owned_subtrees(node_id);
+        let (nodes_to_remove, had_parent, was_connected, was_shadow_root_direct) =
+            self.inclusive_owned_subtrees_meta(node_id);
         if nodes_to_remove.is_empty() {
             return;
         }
-        let was_connected = self.is_connected(node_id);
-        self.detach(node_id);
+        if had_parent {
+            self.detach(node_id);
+        }
         let mut inner = self.inner.borrow_mut();
         // If `node_id` remained connected after `detach` (e.g., direct removal
         // of a connected ShadowRoot), update style counters before clearing
@@ -558,18 +592,6 @@ impl DomTree {
                 node_id,
                 anc.inside_style,
             );
-        }
-        // Every removal frees at least the root's slot (the guard above
-        // returned for dead nodes), so the epoch always moves (#124).
-        inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-        if was_connected {
-            inner.bump_main_layout_epoch();
-            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
-        } else {
-            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-            inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            inner.within_stylesheet_epoch_gen = inner.within_stylesheet_epoch_gen.wrapping_add(1);
-            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
         }
 
         let mut ids_to_remove: Vec<(NodeId, String)> = Vec::new();
@@ -590,8 +612,10 @@ impl DomTree {
         // Remove both shadow-registry and template-host directions before
         // freeing any arena slot. Otherwise a reused NodeId could inherit an
         // old host/root relationship.
+        let mut removed_any_shadow = false;
         for &id in &nodes_to_remove {
             if let Some(root) = inner.shadow_roots.remove(&id) {
+                removed_any_shadow = true;
                 inner.shadow_root_flags.remove(&id);
                 if inner.shadow_roots_by_host.get(&root.host) == Some(&id) {
                     inner.shadow_roots_by_host.remove(&root.host);
@@ -603,6 +627,7 @@ impl DomTree {
                 );
             }
             if let Some(root_id) = inner.shadow_roots_by_host.remove(&id) {
+                removed_any_shadow = true;
                 inner.shadow_roots.remove(&root_id);
                 inner.shadow_root_flags.remove(&root_id);
             }
@@ -623,6 +648,10 @@ impl DomTree {
                 inner.template_hosts_by_contents.remove(&contents_id);
             }
         }
+        if removed_any_shadow {
+            inner.connected_shadow_cache.set(None);
+            inner.subtree_shadow_cache.set([None, None]);
+        }
 
         // Only free slots that are currently live. Freeing an out-of-range id
         // panics on direct indexing, and freeing an already-freed slot pushes it
@@ -634,17 +663,27 @@ impl DomTree {
         // freed subtree (including owned shadow trees) without forcing a full
         // stylesheet rebuild. Generation-checked probing in `match_index.rs`
         // keeps same-window slot recycling exact.
+        let mut was_subdoc_root = false;
+        let mut cleared_within_cache = false;
+        let mut had_live_state = false;
         for id in nodes_to_remove {
             if super::dirty_bits::is_live_slot(&inner, id) {
                 let is_state = inner.hovered_node == Some(id)
                     || inner.focused_node == Some(id)
                     || inner.active_node == Some(id);
+                had_live_state |= is_state;
+                let was_cached_within = !was_connected
+                    && inner
+                        .within_match_cache
+                        .as_ref()
+                        .is_some_and(|c| c.cached_nodes.contains(&id));
                 inner.nodes[id.index()] = None;
                 super::dirty_bits::clear_slot(&mut inner, id.index());
                 inner.live_nodes -= 1;
-                inner.subdoc_roots.remove(&id);
+                was_subdoc_root |= inner.subdoc_roots.remove(&id);
                 if inner.within_id_cache.as_ref().is_some_and(|c| c.root == id) {
                     inner.within_id_cache = None;
+                    cleared_within_cache = true;
                 }
                 if inner
                     .within_match_cache
@@ -653,6 +692,7 @@ impl DomTree {
                 {
                     inner.within_match_cache = None;
                     inner.within_match_dirty.clear();
+                    cleared_within_cache = true;
                 }
                 if inner.focused_node == Some(id) {
                     inner.focused_node = None;
@@ -667,7 +707,14 @@ impl DomTree {
                 } else if inner.active_control == Some(id) {
                     inner.active_control = None;
                 }
-                if inner.has_any_match_cache() {
+                if inner.has_any_match_cache()
+                    && (was_connected
+                        || had_parent
+                        || was_subdoc_root
+                        || was_shadow_root_direct
+                        || is_state
+                        || was_cached_within)
+                {
                     super::dirty_bits::stamp_match_dirty_scoped(&mut inner, was_connected, |d| {
                         d.note_purge(id);
                         if is_state {
@@ -721,6 +768,43 @@ impl DomTree {
                 for assigned in inner.manual_slot_assignments.values_mut() {
                     assigned.retain(|&n| n != id);
                 }
+            }
+        }
+
+        // Every removal frees at least the root's slot (the guard above
+        // returned for dead nodes), so the arena epoch always moves (#124).
+        // Already-detached dead subtrees freed by GC (`!was_connected &&
+        // !had_parent && !was_subdoc_root && !was_shadow_root_direct &&
+        // !cleared_within_cache && !had_live_state`) must NOT bump live
+        // iframe `within_*` epochs or bust `IFRAME_SHEET_FAST_CACHE`.
+        inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+        if !had_parent {
+            inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        }
+        if was_connected {
+            inner.bump_main_layout_epoch();
+            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
+        } else if had_parent {
+            // `self.detach(node_id)` already bumped `within_epoch_gen`,
+            // `within_structure_epoch_gen`, `within_id_struct_gen`, and
+            // conditionally `within_stylesheet_epoch_gen` if stylesheets were
+            // affected; only bump stylesheet epoch additionally for subdoc or
+            // shadow-root teardown.
+            if was_subdoc_root || was_shadow_root_direct {
+                inner.within_stylesheet_epoch_gen =
+                    inner.within_stylesheet_epoch_gen.wrapping_add(1);
+            }
+        } else if was_subdoc_root
+            || was_shadow_root_direct
+            || cleared_within_cache
+            || had_live_state
+        {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+            inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            if was_subdoc_root || was_shadow_root_direct {
+                inner.within_stylesheet_epoch_gen =
+                    inner.within_stylesheet_epoch_gen.wrapping_add(1);
             }
         }
     }

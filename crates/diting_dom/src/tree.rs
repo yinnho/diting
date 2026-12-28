@@ -350,6 +350,8 @@ pub struct DomTree {
     inner: Rc<RefCell<DomTreeInner>>,
 }
 
+pub(crate) type SubtreeShadowCacheSlot = Option<(u64, u64, NodeId, bool)>;
+
 pub(crate) struct DomTreeInner {
     pub(crate) nodes: Vec<Option<Node>>,
     live_nodes: usize,
@@ -383,6 +385,11 @@ pub(crate) struct DomTreeInner {
     pub(crate) within_id_cache: Option<Box<WithinIdCache>>,
     /// Cached `(structure_epoch_gen, is_xml)` for `is_xml_document()`.
     pub(crate) xml_doc_cache: std::cell::Cell<Option<(u64, bool)>>,
+    /// Cached `(structure_epoch_gen, has_connected_shadow_roots)` for O(1) queries.
+    pub(crate) connected_shadow_cache: std::cell::Cell<Option<(u64, bool)>>,
+    /// 2-slot cache of `(structure_epoch_gen, within_structure_epoch_gen, root, has_shadows)`
+    /// for O(1) `subtree_has_shadow_roots(root)`.
+    pub(crate) subtree_shadow_cache: std::cell::Cell<[SubtreeShadowCacheSlot; 2]>,
     /// Shadow roots are arena nodes with their own child list. They are kept
     /// outside the ordinary parent links so light-tree traversal never crosses
     /// into a shadow tree by accident.
@@ -618,6 +625,7 @@ pub use dirty_bits::{
     DIRTY_ALL_MASK, DIRTY_LAYOUT_DESCENDANT, DIRTY_LAYOUT_MASK, DIRTY_LAYOUT_SELF,
     DIRTY_STYLE_DESCENDANT, DIRTY_STYLE_MASK, DIRTY_STYLE_SELF, DIRTY_STYLE_SUBTREE,
 };
+pub use fragment::BatchNode;
 pub use read_view::DomReadView;
 pub use shadow::{
     AttachShadowError, ShadowRoot, ShadowRootFlags, ShadowRootMode, is_valid_custom_element_name,
@@ -651,6 +659,8 @@ impl DomTree {
                 within_id_struct_gen: 0,
                 within_id_cache: None,
                 xml_doc_cache: std::cell::Cell::new(None),
+                connected_shadow_cache: std::cell::Cell::new(None),
+                subtree_shadow_cache: std::cell::Cell::new([None, None]),
                 shadow_roots: FxHashMap::default(),
                 shadow_root_flags: FxHashMap::default(),
                 manual_slot_assignments: FxHashMap::default(),
@@ -1014,14 +1024,24 @@ impl DomTree {
 
     /// True when at least one shadow root is hosted on an element connected
     /// to the main document (ignoring shadow roots inside orphan/iframe
-    /// subtrees).
+    /// subtrees). O(1) cached per `structure_epoch_gen`.
     pub fn has_connected_shadow_roots(&self) -> bool {
         let inner = self.inner.borrow();
-        !inner.shadow_roots.is_empty()
-            && inner
-                .shadow_roots
-                .values()
-                .any(|sr| Self::is_connected_inner(&inner, sr.host))
+        if inner.shadow_roots.is_empty() {
+            return false;
+        }
+        let sgen = inner.structure_epoch_gen;
+        if let Some((cached_gen, cached_val)) = inner.connected_shadow_cache.get()
+            && cached_gen == sgen
+        {
+            return cached_val;
+        }
+        let val = inner
+            .shadow_roots
+            .values()
+            .any(|sr| Self::is_connected_inner(&inner, sr.host));
+        inner.connected_shadow_cache.set(Some((sgen, val)));
+        val
     }
 
     pub fn set_subdoc_root(&self, node: NodeId, active: bool) {
@@ -1280,7 +1300,42 @@ impl DomTree {
             return None;
         }
         let track_id = inner.id_index_complete || inner.within_id_cache.is_some();
-        let (was_style_attr, was_ss_elem, was_text, was_id_hash) = {
+        let check_input_digest = |node: &Node| -> Option<(Option<bool>, bool, u64)> {
+            let NodeData::Element {
+                name,
+                attrs,
+                live_value,
+                live_checked,
+                live_indeterminate,
+                ..
+            } = &node.data
+            else {
+                return None;
+            };
+            if !name.local.as_str().eq_ignore_ascii_case("input") {
+                return None;
+            }
+            let is_check_or_radio = attrs.iter().any(|a| {
+                a.name.ns.is_empty()
+                    && a.name.local.as_str().eq_ignore_ascii_case("type")
+                    && (a.value.eq_ignore_ascii_case("checkbox")
+                        || a.value.eq_ignore_ascii_case("radio"))
+            });
+            if !is_check_or_radio {
+                return None;
+            }
+            use std::hash::{Hash, Hasher};
+            let mut h = rustc_hash::FxHasher::default();
+            attrs.len().hash(&mut h);
+            for a in attrs {
+                a.name.ns.as_str().hash(&mut h);
+                a.name.local.as_str().hash(&mut h);
+                a.value.hash(&mut h);
+            }
+            live_value.hash(&mut h);
+            Some((*live_checked, *live_indeterminate, h.finish()))
+        };
+        let (was_style_attr, was_ss_elem, was_text, was_id_hash, was_check_digest) = {
             let node = inner.nodes.get(id.index())?.as_ref()?;
             let id_hash = if track_id {
                 node.get_attribute_ns("", "id").map(id_index::fnv1a_64)
@@ -1292,13 +1347,11 @@ impl DomTree {
                 style_epoch::is_stylesheet_element(node),
                 node.is_text(),
                 id_hash,
+                check_input_digest(node),
             )
         };
         let out = inner.nodes.get_mut(id.index())?.as_mut().map(f)?;
-        if let Some(rev) = inner.attr_revs.get_mut(id.index()) {
-            *rev = rev.wrapping_add(1);
-        }
-        let (now_style_attr, now_ss_elem, now_text, now_id_hash) = {
+        let (now_style_attr, now_ss_elem, now_text, now_id_hash, now_check_digest) = {
             let node = inner.nodes.get(id.index())?.as_ref()?;
             let id_hash = if track_id {
                 node.get_attribute_ns("", "id").map(id_index::fnv1a_64)
@@ -1310,8 +1363,16 @@ impl DomTree {
                 style_epoch::is_stylesheet_element(node),
                 node.is_text(),
                 id_hash,
+                check_input_digest(node),
             )
         };
+        let pure_check_toggle = matches!(
+            (was_check_digest, now_check_digest),
+            (Some((_, _, wh)), Some((_, _, nh))) if wh == nh
+        );
+        if !pure_check_toggle && let Some(rev) = inner.attr_revs.get_mut(id.index()) {
+            *rev = rev.wrapping_add(1);
+        }
         if was_id_hash != now_id_hash {
             if inner.id_index_complete {
                 inner.id_index_complete = false;
@@ -1322,7 +1383,12 @@ impl DomTree {
         let ss_elem_touched = was_ss_elem || now_ss_elem;
         let text_may_affect_style = (was_text || now_text) && inner.stylesheet_elem_count > 0;
         let has_subdocs = !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();
-        dirty_bits::mark_dirty_inner(&mut inner, id, DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF);
+        let dirty_flags = if pure_check_toggle {
+            DIRTY_STYLE_SELF
+        } else {
+            DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF
+        };
+        dirty_bits::mark_dirty_inner(&mut inner, id, dirty_flags);
         if (was_text || now_text)
             && let Some(pid) = inner
                 .nodes

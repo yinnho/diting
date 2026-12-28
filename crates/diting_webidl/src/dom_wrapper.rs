@@ -132,16 +132,25 @@ pub(crate) const HTML_HAS_TEMPLATE: u16 = 1 << 8;
 pub(crate) const HTML_HAS_ANY_TAG: u16 = 1 << 9;
 pub(crate) const HTML_HAS_CUSTOM_ELEM: u16 = 1 << 10;
 pub(crate) const HTML_HAS_RADIO_INPUT: u16 = 1 << 11;
+pub(crate) const HTML_HAS_STYLE_ATTR: u16 = 1 << 12;
 
 /// True iff `haystack` contains ASCII-case-insensitive `needle` (all lowercase ASCII).
 #[inline]
 pub(crate) fn bytes_contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
+    let nlen = needle.len();
+    if nlen == 0 || haystack.len() < nlen {
         return false;
     }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
+    let first = needle[0] | 0x20;
+    let last = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= last {
+        if (haystack[i] | 0x20) == first && haystack[i..i + nlen].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Conservative check for a customized built-in `is="..."` attribute in HTML bytes.
@@ -175,7 +184,18 @@ pub(crate) fn scan_inner_html_flags(bytes: &[u8]) -> u16 {
     let len = bytes.len();
     let mut i = 0usize;
     while i < len {
-        if bytes[i] != b'<' {
+        let ch = bytes[i];
+        if ch != b'<' {
+            if (flags & HTML_HAS_STYLE_ATTR) == 0
+                && (ch | 0x20) == b's'
+                && i + 5 <= len
+                && (bytes[i + 1] | 0x20) == b't'
+                && (bytes[i + 2] | 0x20) == b'y'
+                && (bytes[i + 3] | 0x20) == b'l'
+                && (bytes[i + 4] | 0x20) == b'e'
+            {
+                flags |= HTML_HAS_STYLE_ATTR;
+            }
             i += 1;
             continue;
         }
@@ -226,6 +246,11 @@ pub(crate) fn scan_inner_html_flags(bytes: &[u8]) -> u16 {
                         }
                         if bytes_contains_ascii_ci(&bytes[attr_start..i], b"radio") {
                             flags |= HTML_HAS_RADIO_INPUT;
+                        }
+                        if (flags & HTML_HAS_STYLE_ATTR) == 0
+                            && bytes_contains_ascii_ci(&bytes[attr_start..i], b"style")
+                        {
+                            flags |= HTML_HAS_STYLE_ATTR;
                         }
                     }
                 } else if tag.eq_ignore_ascii_case(b"frame") {
@@ -497,6 +522,12 @@ pub(super) fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<
 #[inline]
 fn dom_alloc_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = istr(scope, b"diting::domAlloc");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn dom_alloc3_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting::domAlloc3");
     v8::Private::for_api(scope, Some(k))
 }
 
@@ -885,14 +916,19 @@ crate::webidl::core::v8_util::webidl_cb!(
     /// the 48-bit aligned pointer `(nid, brand)` into `InternalField(0)`.
     pub(crate) fn cb_dom_alloc(scope, args) {
     let this = args.this();
-    let a0 = args.get(0);
-    let a1 = args.get(1);
     if this.internal_field_count() == DOM_PACKED_FIELD_COUNT {
+        if args.length() == 0 {
+            return;
+        }
+        let a0 = args.get(0);
+        let a1 = args.get(1);
         let nid_opt = a0.is_int32().then(|| a0.int32_value(scope)).flatten();
         let brand = a1.int32_value(scope).unwrap_or(0);
         stamp_dom_packed(this, nid_opt, brand);
         return;
     }
+    let a0 = args.get(0);
+    let a1 = args.get(1);
     this.set_internal_field(0, a0.into());
     this.set_internal_field(1, a1.into());
 });
@@ -1003,9 +1039,58 @@ pub fn alloc_dom_node_no_nid<'s>(
     alloc_fn.new_instance(scope, &[undef, brand_v])
 }
 
+/// Build a 3-internal-field packed DOM allocator `Function` whose `.prototype`
+/// is `proto`. Calling `alloc_fn.new_instance(scope, &[])` mints a packed
+/// 3-field wrapper inheriting `proto` directly with ZERO `set_prototype`.
+pub(crate) fn build_dom_packed_alloc_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proto: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Function>> {
+    let tmpl = v8::FunctionTemplate::builder_raw(cb_dom_alloc).build(scope);
+    tmpl.instance_template(scope)
+        .set_internal_field_count(DOM_PACKED_FIELD_COUNT);
+    let alloc_fn = tmpl.get_function(scope)?;
+    let pk = istr(scope, b"prototype");
+    alloc_fn.set(scope, pk.into(), proto.into());
+    Some(alloc_fn)
+}
+
+#[inline]
+fn get_or_attach_dom_packed_allocator<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proto: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Function>> {
+    let key = dom_alloc3_priv_key(scope);
+    if let Some(existing) = proto
+        .get_private(scope, key)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        return Some(existing);
+    }
+    let alloc_fn = build_dom_packed_alloc_fn(scope, proto)?;
+    let _ = proto.set_private(scope, key, alloc_fn.into());
+    Some(alloc_fn)
+}
+
+/// Mint a packed 3-field native DOM node wrapper inheriting `proto` directly
+/// (used for SVG, MathML, Custom Elements, ShadowRoot, DocumentType, etc. so
+/// `dom_node_nid_and_brand_fast` hits on 100% of runtime DOM nodes).
+#[inline]
+pub(crate) fn alloc_dom_node_packed<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proto: Local<'_, v8::Object>,
+    nid: i32,
+    brand_flags: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let alloc_fn = get_or_attach_dom_packed_allocator(scope, proto)?;
+    let obj = alloc_fn.new_instance(scope, &[])?;
+    stamp_dom_packed(obj, (nid >= 0).then_some(nid), brand_flags);
+    Some(obj)
+}
+
 /// Mint a native DOM node wrapper given a DOM interface constructor `ctor`
-/// (resolving its `.prototype` once to its private native allocator — NEVER
-/// invoking `ctor`!).
+/// (resolving its `.prototype` once to its private packed 3-field native
+/// allocator — NEVER invoking `ctor`!).
 #[inline]
 pub(crate) fn alloc_dom_node_from_ctor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1017,7 +1102,7 @@ pub(crate) fn alloc_dom_node_from_ctor<'s>(
     let proto = ctor
         .get(scope, pk.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    alloc_dom_node(scope, proto, nid, brand_flags)
+    alloc_dom_node_packed(scope, proto, nid, brand_flags)
 }
 
 /// Build and attach a private 0-internal-field allocator `Function` onto
@@ -1445,6 +1530,43 @@ mod tests {
             reg.purge_freed_nids(&[nid_g1, 101]);
             assert!(reg.lookup(scope, r1).is_none());
             assert!(!reg.is_active());
+        });
+    }
+
+    #[test]
+    fn scan_inner_html_flags_style_attr_and_packed_svg_alloc() {
+        assert_eq!(
+            scan_inner_html_flags(b"<li data-id=\"1\"><div class=\"view\"><input class=\"toggle\" type=\"checkbox\"><label>Buy</label><button class=\"destroy\"></button></div></li>")
+                & (HTML_HAS_STYLE_ATTR | HTML_HAS_RADIO_INPUT | HTML_HAS_STYLE),
+            0
+        );
+        assert_ne!(
+            scan_inner_html_flags(b"<div style=\"animation: a 1s\"></div>") & HTML_HAS_STYLE_ATTR,
+            0
+        );
+        assert_ne!(
+            scan_inner_html_flags(b"<input type=\"RADIO\" STYLE=\"opacity:0\">")
+                & (HTML_HAS_STYLE_ATTR | HTML_HAS_RADIO_INPUT),
+            0
+        );
+        assert!(bytes_contains_ascii_ci(b"fooBar123", b"bar1"));
+        assert!(!bytes_contains_ascii_ci(b"foo", b"foobar"));
+        assert!(bytes_contains_ascii_ci(b"a-B-c", b"-b-"));
+
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let svg_proto = v8::Object::new(scope);
+            let el = alloc_dom_node_packed(scope, svg_proto, 77, DOM_BRAND_ELEMENT | DOM_BRAND_SVG)
+                .unwrap();
+            assert_eq!(el.internal_field_count(), DOM_PACKED_FIELD_COUNT);
+            assert!(
+                el.get_prototype(scope)
+                    .is_some_and(|p| p.strict_equals(svg_proto.into()))
+            );
+            assert_eq!(
+                dom_node_nid_and_brand_fast(el),
+                Some((77, DOM_BRAND_NODE | DOM_BRAND_ELEMENT | DOM_BRAND_SVG))
+            );
         });
     }
 }

@@ -118,12 +118,25 @@ enum FastKind {
     SingleClass(String),
     /// Single lowercase `tag` selector (stackless walk, pointer-size `LocalName` compare).
     SingleTag(LocalName),
+    /// Single `tag.class` selector (checks tag atom BEFORE touching attrs).
+    TagAndClass { tag: LocalName, cls: String },
+    /// Single `[attr]` presence selector.
+    SinglePresentAttr(LocalName),
     /// Single `[attr="val"]` selector.
     SingleExactAttr {
         name: LocalName,
         val: String,
         html_ci: bool,
     },
+    /// Single `tag[attr="val"]` selector (checks tag atom BEFORE scanning attrs).
+    TagAndExactAttr {
+        tag: LocalName,
+        name: LocalName,
+        val: String,
+        html_ci: bool,
+    },
+    /// Single 2-part child combinator `anc > child` (`.todo-list > li`, `.view > label`).
+    ChildPair,
     /// General compiled chain(s) without `#id`, evaluated via stackless preorder walk.
     General,
 }
@@ -187,6 +200,132 @@ impl QueryLru {
 
 thread_local! {
     static QUERY_LRU: RefCell<QueryLru> = RefCell::new(QueryLru::new());
+    static ATOM_CACHE: RefCell<Vec<(String, LocalName)>> = RefCell::new(Vec::with_capacity(8));
+}
+
+#[inline]
+fn fast_local_name(s: &str) -> LocalName {
+    match s {
+        "div" => local_name!("div"),
+        "span" => local_name!("span"),
+        "li" => local_name!("li"),
+        "ul" => local_name!("ul"),
+        "input" => local_name!("input"),
+        "button" => local_name!("button"),
+        "label" => local_name!("label"),
+        "a" => local_name!("a"),
+        "p" => local_name!("p"),
+        "section" => local_name!("section"),
+        "type" => local_name!("type"),
+        "name" => local_name!("name"),
+        "href" => local_name!("href"),
+        "value" => local_name!("value"),
+        "class" => local_name!("class"),
+        "id" => local_name!("id"),
+        "style" => local_name!("style"),
+        "for" => local_name!("for"),
+        "role" => local_name!("role"),
+        "checked" => local_name!("checked"),
+        _ => ATOM_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(pos) = cache.iter().position(|(k, _)| k == s) {
+                if pos > 0 {
+                    cache.swap(0, pos);
+                }
+                return cache[0].1.clone();
+            }
+            let atom = LocalName::from(s);
+            if cache.len() >= 8 {
+                cache.pop();
+            }
+            cache.insert(0, (s.to_string(), atom.clone()));
+            atom
+        }),
+    }
+}
+
+/// Zero-allocation fast parser for `[attr="val"]`, `[attr='val']`, `[attr=val]`,
+/// `tag[attr="val"]`, `tag[attr='val']`, and `tag[attr=val]` (ASCII lowercase
+/// tag/attr, no escapes/newlines). Bypassing `QUERY_LRU` prevents dynamic
+/// queries like `[data-id="1"]`..`[data-id="100"]` from thrashing the 64-entry
+/// LRU cache and eliminates per-call `String`/`Vec` allocations.
+#[inline]
+fn try_parse_direct_exact_attr(sel: &str) -> Option<(Option<&str>, &str, &str)> {
+    let b = sel.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && is_css_ws(b[i]) {
+        i += 1;
+    }
+    let mut end = b.len();
+    while end > i && is_css_ws(b[end - 1]) {
+        end -= 1;
+    }
+    if i >= end || b[end - 1] != b']' {
+        return None;
+    }
+    let slice = &b[i..end];
+    let mut pos = 0usize;
+    let tag = if slice[0] == b'[' {
+        None
+    } else if slice[0].is_ascii_lowercase() {
+        let t = parse_ident(slice, &mut pos)?;
+        if t.bytes().any(|c| c.is_ascii_uppercase()) {
+            return None;
+        }
+        if pos >= slice.len() || slice[pos] != b'[' {
+            return None;
+        }
+        Some(t)
+    } else {
+        return None;
+    };
+    pos += 1; // skip '['
+    while pos < slice.len() && is_css_ws(slice[pos]) {
+        pos += 1;
+    }
+    let attr = parse_ident(slice, &mut pos)?;
+    if attr.bytes().any(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    while pos < slice.len() && is_css_ws(slice[pos]) {
+        pos += 1;
+    }
+    if pos >= slice.len() || slice[pos] != b'=' {
+        return None;
+    }
+    pos += 1;
+    while pos < slice.len() && is_css_ws(slice[pos]) {
+        pos += 1;
+    }
+    if pos >= slice.len() {
+        return None;
+    }
+    let val = if slice[pos] == b'"' || slice[pos] == b'\'' {
+        let q = slice[pos];
+        pos += 1;
+        let vs = pos;
+        while pos < slice.len() && slice[pos] != q {
+            if slice[pos] == b'\\' || slice[pos] == b'\n' || slice[pos] == b'\r' {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos >= slice.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&slice[vs..pos]).ok()?;
+        pos += 1;
+        s
+    } else {
+        parse_ident(slice, &mut pos)?
+    };
+    while pos < slice.len() && is_css_ws(slice[pos]) {
+        pos += 1;
+    }
+    if pos + 1 != slice.len() || slice[pos] != b']' {
+        return None;
+    }
+    Some((tag, attr, val))
 }
 
 #[inline]
@@ -448,7 +587,24 @@ fn compile_selector(sel: &str) -> QueryPlan {
             && p.attrs.is_empty()
         {
             FastKind::SingleTag(tag.clone())
-        } else if p.tag.is_none()
+        } else if let Some(ref tag) = p.tag
+            && p.classes.len() == 1
+            && p.attrs.is_empty()
+        {
+            FastKind::TagAndClass {
+                tag: tag.clone(),
+                cls: p.classes[0].clone(),
+            }
+        } else if p.tag.is_none() && p.classes.is_empty() && p.attrs.len() == 1 {
+            match &p.attrs[0] {
+                AttrPred::Present(name) => FastKind::SinglePresentAttr(name.clone()),
+                AttrPred::Exact { name, val, html_ci } => FastKind::SingleExactAttr {
+                    name: name.clone(),
+                    val: val.clone(),
+                    html_ci: *html_ci,
+                },
+            }
+        } else if let Some(ref tag) = p.tag
             && p.classes.is_empty()
             && p.attrs.len() == 1
             && let AttrPred::Exact {
@@ -457,7 +613,8 @@ fn compile_selector(sel: &str) -> QueryPlan {
                 html_ci,
             } = p.attrs[0]
         {
-            FastKind::SingleExactAttr {
+            FastKind::TagAndExactAttr {
+                tag: tag.clone(),
                 name: name.clone(),
                 val: val.clone(),
                 html_ci,
@@ -467,6 +624,11 @@ fn compile_selector(sel: &str) -> QueryPlan {
         }
     } else if has_any_id {
         FastKind::HasId
+    } else if chains.len() == 1
+        && chains[0].parts.len() == 2
+        && chains[0].combinators[0] == Combinator::Child
+    {
+        FastKind::ChildPair
     } else {
         FastKind::General
     };
@@ -504,11 +666,49 @@ fn has_class_token(class_val: &str, want: &str) -> bool {
     false
 }
 
-#[inline]
-fn matches_compound(rv: &DomReadView<'_>, id: NodeId, c: &CompoundSel) -> bool {
-    let Some(node) = rv.get(id) else {
+#[inline(always)]
+fn attrs_has_exact_cs(attrs: &[diting_dom::tree::Attribute], k: &LocalName, val: &str) -> bool {
+    if attrs.is_empty() {
         return false;
-    };
+    }
+    let vbytes = val.as_bytes();
+    for a in attrs {
+        if a.name.local == *k && a.name.ns.is_empty() && a.value.as_bytes() == vbytes {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(always)]
+fn attrs_has_exact_ci(
+    ns: &diting_dom::diting_html5ever::Namespace,
+    attrs: &[diting_dom::tree::Attribute],
+    k: &LocalName,
+    val: &str,
+) -> bool {
+    if attrs.is_empty() {
+        return false;
+    }
+    if *ns == ns!(html) {
+        for a in attrs {
+            if a.name.local == *k && a.name.ns.is_empty() && a.value.eq_ignore_ascii_case(val) {
+                return true;
+            }
+        }
+    } else {
+        let vbytes = val.as_bytes();
+        for a in attrs {
+            if a.name.local == *k && a.name.ns.is_empty() && a.value.as_bytes() == vbytes {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn matches_compound_node(node: &diting_dom::tree::Node, c: &CompoundSel) -> bool {
     let NodeData::Element { name, attrs, .. } = &node.data else {
         return false;
     };
@@ -517,9 +717,12 @@ fn matches_compound(rv: &DomReadView<'_>, id: NodeId, c: &CompoundSel) -> bool {
     {
         return false;
     }
+    if attrs.is_empty() {
+        return c.id.is_none() && c.classes.is_empty() && c.attrs.is_empty();
+    }
     if let Some(ref want_id) = c.id {
         let hit = attrs.iter().any(|a| {
-            a.name.ns.is_empty() && a.name.local == local_name!("id") && a.value == *want_id
+            a.name.local == local_name!("id") && a.name.ns.is_empty() && a.value == *want_id
         });
         if !hit {
             return false;
@@ -528,7 +731,7 @@ fn matches_compound(rv: &DomReadView<'_>, id: NodeId, c: &CompoundSel) -> bool {
     if !c.classes.is_empty() {
         let Some(cls_attr) = attrs
             .iter()
-            .find(|a| a.name.ns.is_empty() && a.name.local == local_name!("class"))
+            .find(|a| a.name.local == local_name!("class") && a.name.ns.is_empty())
         else {
             return false;
         };
@@ -542,23 +745,17 @@ fn matches_compound(rv: &DomReadView<'_>, id: NodeId, c: &CompoundSel) -> bool {
         let ok = match pred {
             AttrPred::Present(k) => attrs
                 .iter()
-                .any(|a| a.name.ns.is_empty() && a.name.local == *k),
+                .any(|a| a.name.local == *k && a.name.ns.is_empty()),
             AttrPred::Exact {
                 name: k,
                 val,
-                html_ci,
-            } => {
-                let ci = *html_ci && name.ns == ns!(html);
-                attrs.iter().any(|a| {
-                    a.name.ns.is_empty()
-                        && a.name.local == *k
-                        && if ci {
-                            a.value.eq_ignore_ascii_case(val)
-                        } else {
-                            a.value == *val
-                        }
-                })
-            }
+                html_ci: false,
+            } => attrs_has_exact_cs(attrs, k, val),
+            AttrPred::Exact {
+                name: k,
+                val,
+                html_ci: true,
+            } => attrs_has_exact_ci(&name.ns, attrs, k, val),
         };
         if !ok {
             return false;
@@ -567,26 +764,39 @@ fn matches_compound(rv: &DomReadView<'_>, id: NodeId, c: &CompoundSel) -> bool {
     true
 }
 
-fn matches_chain_from(rv: &DomReadView<'_>, id: NodeId, chain: &ChainSel, idx: usize) -> bool {
-    if !matches_compound(rv, id, &chain.parts[idx]) {
+#[inline]
+fn matches_compound(rv: &DomReadView<'_>, id: NodeId, c: &CompoundSel) -> bool {
+    rv.get(id)
+        .is_some_and(|node| matches_compound_node(node, c))
+}
+
+fn matches_chain_from_node(
+    rv: &DomReadView<'_>,
+    node: &diting_dom::tree::Node,
+    chain: &ChainSel,
+    idx: usize,
+) -> bool {
+    if !matches_compound_node(node, &chain.parts[idx]) {
         return false;
     }
     if idx == 0 {
         return true;
     }
     let comb = chain.combinators[idx - 1];
-    let Some(node) = rv.get(id) else {
-        return false;
-    };
     let mut parent_opt = node.parent;
     match comb {
-        Combinator::Child => parent_opt.is_some_and(|p| matches_chain_from(rv, p, chain, idx - 1)),
+        Combinator::Child => parent_opt
+            .and_then(|p| rv.get(p))
+            .is_some_and(|pn| matches_chain_from_node(rv, pn, chain, idx - 1)),
         Combinator::Descendant => {
             while let Some(p) = parent_opt {
-                if matches_chain_from(rv, p, chain, idx - 1) {
+                let Some(pn) = rv.get(p) else {
+                    return false;
+                };
+                if matches_chain_from_node(rv, pn, chain, idx - 1) {
                     return true;
                 }
-                parent_opt = rv.get(p).and_then(|n| n.parent);
+                parent_opt = pn.parent;
             }
             false
         }
@@ -594,9 +804,13 @@ fn matches_chain_from(rv: &DomReadView<'_>, id: NodeId, chain: &ChainSel, idx: u
 }
 
 #[inline]
-fn matches_any_chain(rv: &DomReadView<'_>, id: NodeId, chains: &[ChainSel]) -> bool {
+fn matches_any_chain_node(
+    rv: &DomReadView<'_>,
+    node: &diting_dom::tree::Node,
+    chains: &[ChainSel],
+) -> bool {
     for chain in chains {
-        if matches_chain_from(rv, id, chain, chain.parts.len() - 1) {
+        if matches_chain_from_node(rv, node, chain, chain.parts.len() - 1) {
             return true;
         }
     }
@@ -628,19 +842,30 @@ fn walk_elements_stackless(
             cur = child;
             continue;
         }
+        if let Some(next) = node.next_sibling
+            && next != cur
+        {
+            cur = next;
+            continue;
+        }
+        let mut parent = node.parent;
         loop {
-            if cur == root {
+            let Some(p) = parent else {
+                return;
+            };
+            if p == root {
                 return;
             }
-            let n = rv.get(cur);
-            if let Some(next) = n.and_then(|x| x.next_sibling) {
+            let Some(pn) = rv.get(p) else {
+                return;
+            };
+            if let Some(next) = pn.next_sibling
+                && next != p
+            {
                 cur = next;
                 break;
             }
-            match n.and_then(|x| x.parent) {
-                Some(p) if p != cur => cur = p,
-                _ => return,
-            }
+            parent = pn.parent.filter(|&gp| gp != p);
         }
     }
 }
@@ -663,15 +888,18 @@ fn walk_descendant_pair_stackless(
         if hops > 65_536 {
             break;
         }
-        if matches_compound(rv, aid, anc_sel) {
+        let Some(anode) = rv.get(aid) else {
+            break;
+        };
+        if matches_compound_node(anode, anc_sel) {
             anc_above_root = true;
             break;
         }
-        up = rv.get(aid).and_then(|n| n.parent);
+        up = anode.parent;
     }
     if anc_above_root {
-        walk_elements_stackless(rv, root, |id, _| {
-            matches_compound(rv, id, desc_sel) && on_match(id)
+        walk_elements_stackless(rv, root, |id, node| {
+            matches_compound_node(node, desc_sel) && on_match(id)
         });
         return;
     }
@@ -684,13 +912,12 @@ fn walk_descendant_pair_stackless(
         let Some(node) = rv.get(cur) else {
             return;
         };
-        let is_el = matches!(node.data, NodeData::Element { .. });
-        if is_el {
+        if matches!(node.data, NodeData::Element { .. }) {
             if matched_depth > 0 {
-                if matches_compound(rv, cur, desc_sel) && on_match(cur) {
+                if matches_compound_node(node, desc_sel) && on_match(cur) {
                     return;
                 }
-            } else if node.first_child.is_some() && matches_compound(rv, cur, anc_sel) {
+            } else if node.first_child.is_some() && matches_compound_node(node, anc_sel) {
                 matched_depth = depth;
             }
         }
@@ -701,64 +928,205 @@ fn walk_descendant_pair_stackless(
             depth += 1;
             continue;
         }
+        if matched_depth == depth {
+            matched_depth = 0;
+        }
+        if let Some(next) = node.next_sibling
+            && next != cur
+        {
+            cur = next;
+            continue;
+        }
+        let mut parent = node.parent;
         loop {
-            if cur == root {
+            let Some(p) = parent else {
+                return;
+            };
+            depth = depth.saturating_sub(1);
+            if p == root {
                 return;
             }
             if matched_depth == depth {
                 matched_depth = 0;
             }
-            let n = rv.get(cur);
-            if let Some(next) = n.and_then(|x| x.next_sibling) {
+            let Some(pn) = rv.get(p) else {
+                return;
+            };
+            if let Some(next) = pn.next_sibling
+                && next != p
+            {
                 cur = next;
                 break;
             }
-            match n.and_then(|x| x.parent) {
-                Some(p) if p != cur => {
-                    cur = p;
-                    depth = depth.saturating_sub(1);
+            parent = pn.parent.filter(|&gp| gp != p);
+        }
+    }
+}
+
+#[inline(always)]
+fn elem_has_class(node: &diting_dom::tree::Node, cls: &str) -> bool {
+    let NodeData::Element { attrs, .. } = &node.data else {
+        return false;
+    };
+    if attrs.is_empty() {
+        return false;
+    }
+    attrs
+        .iter()
+        .find(|a| a.name.local == local_name!("class") && a.name.ns.is_empty())
+        .is_some_and(|a| has_class_token(&a.value, cls))
+}
+
+#[inline]
+fn walk_exact_attr_direct(
+    rv: &DomReadView<'_>,
+    root: NodeId,
+    tag_opt: Option<&LocalName>,
+    attr_local: &LocalName,
+    val: &str,
+    html_ci: bool,
+    mut on_match: impl FnMut(NodeId) -> bool,
+) {
+    match (tag_opt, html_ci) {
+        (None, false) => {
+            walk_elements_stackless(rv, root, |id, node| {
+                if let NodeData::Element { attrs, .. } = &node.data
+                    && attrs_has_exact_cs(attrs, attr_local, val)
+                {
+                    return on_match(id);
                 }
-                _ => return,
-            }
+                false
+            });
+        }
+        (None, true) => {
+            walk_elements_stackless(rv, root, |id, node| {
+                if let NodeData::Element { name, attrs, .. } = &node.data
+                    && attrs_has_exact_ci(&name.ns, attrs, attr_local, val)
+                {
+                    return on_match(id);
+                }
+                false
+            });
+        }
+        (Some(tag), false) => {
+            walk_elements_stackless(rv, root, |id, node| {
+                if let NodeData::Element { name, attrs, .. } = &node.data
+                    && name.local == *tag
+                    && attrs_has_exact_cs(attrs, attr_local, val)
+                {
+                    return on_match(id);
+                }
+                false
+            });
+        }
+        (Some(tag), true) => {
+            walk_elements_stackless(rv, root, |id, node| {
+                if let NodeData::Element { name, attrs, .. } = &node.data
+                    && name.local == *tag
+                    && attrs_has_exact_ci(&name.ns, attrs, attr_local, val)
+                {
+                    return on_match(id);
+                }
+                false
+            });
         }
     }
 }
 
 #[inline]
-fn elem_has_class(node: &diting_dom::tree::Node, cls: &str) -> bool {
-    let NodeData::Element { attrs, .. } = &node.data else {
-        return false;
-    };
-    attrs
-        .iter()
-        .find(|a| a.name.ns.is_empty() && a.name.local == local_name!("class"))
-        .is_some_and(|a| has_class_token(&a.value, cls))
+fn exec_kind_walk(
+    rv: &DomReadView<'_>,
+    root: NodeId,
+    chains: &[ChainSel],
+    kind: &FastKind,
+    mut on_match: impl FnMut(NodeId) -> bool,
+) {
+    match kind {
+        FastKind::SingleClass(cls) => {
+            walk_elements_stackless(rv, root, |id, node| {
+                elem_has_class(node, cls) && on_match(id)
+            });
+        }
+        FastKind::SingleTag(tag) => {
+            walk_elements_stackless(rv, root, |id, node| {
+                matches!(&node.data, NodeData::Element { name, .. } if name.local == *tag)
+                    && on_match(id)
+            });
+        }
+        FastKind::TagAndClass { tag, cls } => {
+            walk_elements_stackless(rv, root, |id, node| {
+                if let NodeData::Element { name, attrs, .. } = &node.data
+                    && name.local == *tag
+                    && !attrs.is_empty()
+                    && attrs
+                        .iter()
+                        .find(|a| a.name.local == local_name!("class") && a.name.ns.is_empty())
+                        .is_some_and(|a| has_class_token(&a.value, cls))
+                {
+                    return on_match(id);
+                }
+                false
+            });
+        }
+        FastKind::SinglePresentAttr(attr_local) => {
+            walk_elements_stackless(rv, root, |id, node| {
+                if let NodeData::Element { attrs, .. } = &node.data
+                    && !attrs.is_empty()
+                    && attrs
+                        .iter()
+                        .any(|a| a.name.local == *attr_local && a.name.ns.is_empty())
+                {
+                    return on_match(id);
+                }
+                false
+            });
+        }
+        FastKind::SingleExactAttr { name, val, html_ci } => {
+            walk_exact_attr_direct(rv, root, None, name, val, *html_ci, on_match);
+        }
+        FastKind::TagAndExactAttr {
+            tag,
+            name,
+            val,
+            html_ci,
+        } => {
+            walk_exact_attr_direct(rv, root, Some(tag), name, val, *html_ci, on_match);
+        }
+        FastKind::ChildPair => {
+            let anc_sel = &chains[0].parts[0];
+            let child_sel = &chains[0].parts[1];
+            walk_elements_stackless(rv, root, |id, node| {
+                matches_compound_node(node, child_sel)
+                    && node
+                        .parent
+                        .is_some_and(|p| matches_compound(rv, p, anc_sel))
+                    && on_match(id)
+            });
+        }
+        FastKind::General
+            if chains.len() == 1
+                && chains[0].parts.len() == 2
+                && chains[0].combinators[0] == Combinator::Descendant =>
+        {
+            walk_descendant_pair_stackless(
+                rv,
+                root,
+                &chains[0].parts[0],
+                &chains[0].parts[1],
+                on_match,
+            );
+        }
+        _ => {
+            walk_elements_stackless(rv, root, |id, node| {
+                matches_any_chain_node(rv, node, chains) && on_match(id)
+            });
+        }
+    }
 }
 
-#[inline]
-fn elem_has_exact_attr(
-    node: &diting_dom::tree::Node,
-    k: &LocalName,
-    val: &str,
-    html_ci: bool,
-) -> bool {
-    let NodeData::Element { name, attrs, .. } = &node.data else {
-        return false;
-    };
-    let ci = html_ci && name.ns == ns!(html);
-    attrs.iter().any(|a| {
-        a.name.ns.is_empty()
-            && a.name.local == *k
-            && if ci {
-                a.value.eq_ignore_ascii_case(val)
-            } else {
-                a.value == val
-            }
-    })
-}
-
-/// Fast preorder `querySelector` using the 64-entry compiled selector LRU,
-/// O(1) `#id` lookups, pre-interned `LocalName` atoms, and stackless traversal.
+/// Fast preorder `querySelector` using zero-LRU direct exact-attr fast path,
+/// 64-entry compiled selector LRU, O(1) `#id` lookups, pre-interned `LocalName`
+/// atoms, and stackless traversal.
 /// Returns `Some(Some(id))` on hit, `Some(None)` on guaranteed miss, or `None`
 /// when full `DomTree::query_selector` fallback is required.
 pub(crate) fn try_query_selector_fast(
@@ -768,6 +1136,29 @@ pub(crate) fn try_query_selector_fast(
 ) -> Option<Option<NodeId>> {
     if dom.is_xml_document() {
         return None;
+    }
+    if let Some((tag_s, attr_s, val)) = try_parse_direct_exact_attr(sel) {
+        let rv = dom.read_view();
+        if rv.get(root)?.first_child.is_none() {
+            return Some(None);
+        }
+        let tag_atom = tag_s.map(fast_local_name);
+        let attr_atom = fast_local_name(attr_s);
+        let html_ci = is_ascii_case_insensitive_html_attr(attr_s);
+        let mut hit: Option<NodeId> = None;
+        walk_exact_attr_direct(
+            &rv,
+            root,
+            tag_atom.as_ref(),
+            &attr_atom,
+            val,
+            html_ci,
+            |id| {
+                hit = Some(id);
+                true
+            },
+        );
+        return Some(hit);
     }
     let is_quirks = dom.is_quirks();
     QUERY_LRU.with(|cell| {
@@ -783,79 +1174,25 @@ pub(crate) fn try_query_selector_fast(
         if is_quirks && *uses_class_or_id {
             return None;
         }
-        match kind {
-            FastKind::BareId(_) | FastKind::HasId => {
-                return dom.query_selector_from(root, sel).ok();
-            }
-            _ => {}
+        if matches!(kind, FastKind::BareId(_) | FastKind::HasId) {
+            return dom.query_selector_from(root, sel).ok();
         }
         let rv = dom.read_view();
         if rv.get(root)?.first_child.is_none() {
             return Some(None);
         }
         let mut hit: Option<NodeId> = None;
-        match kind {
-            FastKind::SingleClass(cls) => {
-                walk_elements_stackless(&rv, root, |id, node| {
-                    if elem_has_class(node, cls) {
-                        hit = Some(id);
-                        return true;
-                    }
-                    false
-                });
-            }
-            FastKind::SingleTag(tag) => {
-                walk_elements_stackless(&rv, root, |id, node| {
-                    if let NodeData::Element { name, .. } = &node.data
-                        && name.local == *tag
-                    {
-                        hit = Some(id);
-                        return true;
-                    }
-                    false
-                });
-            }
-            FastKind::SingleExactAttr { name, val, html_ci } => {
-                walk_elements_stackless(&rv, root, |id, node| {
-                    if elem_has_exact_attr(node, name, val, *html_ci) {
-                        hit = Some(id);
-                        return true;
-                    }
-                    false
-                });
-            }
-            FastKind::General
-                if chains.len() == 1
-                    && chains[0].parts.len() == 2
-                    && chains[0].combinators[0] == Combinator::Descendant =>
-            {
-                walk_descendant_pair_stackless(
-                    &rv,
-                    root,
-                    &chains[0].parts[0],
-                    &chains[0].parts[1],
-                    |id| {
-                        hit = Some(id);
-                        true
-                    },
-                );
-            }
-            _ => {
-                walk_elements_stackless(&rv, root, |id, _| {
-                    if matches_any_chain(&rv, id, chains) {
-                        hit = Some(id);
-                        return true;
-                    }
-                    false
-                });
-            }
-        }
+        exec_kind_walk(&rv, root, chains, kind, |id| {
+            hit = Some(id);
+            true
+        });
         Some(hit)
     })
 }
 
-/// Fast preorder `querySelectorAll` using the 64-entry compiled selector LRU,
-/// O(1) `#id` lookups, pre-interned `LocalName` atoms, and stackless traversal.
+/// Fast preorder `querySelectorAll` using zero-LRU direct exact-attr fast path,
+/// 64-entry compiled selector LRU, O(1) `#id` lookups, pre-interned `LocalName`
+/// atoms, and stackless traversal.
 pub(crate) fn try_query_selector_all_fast(
     dom: &DomTree,
     root: NodeId,
@@ -863,6 +1200,29 @@ pub(crate) fn try_query_selector_all_fast(
 ) -> Option<Vec<NodeId>> {
     if dom.is_xml_document() {
         return None;
+    }
+    if let Some((tag_s, attr_s, val)) = try_parse_direct_exact_attr(sel) {
+        let rv = dom.read_view();
+        if rv.get(root)?.first_child.is_none() {
+            return Some(Vec::new());
+        }
+        let tag_atom = tag_s.map(fast_local_name);
+        let attr_atom = fast_local_name(attr_s);
+        let html_ci = is_ascii_case_insensitive_html_attr(attr_s);
+        let mut out = Vec::new();
+        walk_exact_attr_direct(
+            &rv,
+            root,
+            tag_atom.as_ref(),
+            &attr_atom,
+            val,
+            html_ci,
+            |id| {
+                out.push(id);
+                false
+            },
+        );
+        return Some(out);
     }
     let is_quirks = dom.is_quirks();
     QUERY_LRU.with(|cell| {
@@ -886,66 +1246,39 @@ pub(crate) fn try_query_selector_all_fast(
             return Some(Vec::new());
         }
         let mut out = Vec::new();
-        match kind {
-            FastKind::SingleClass(cls) => {
-                walk_elements_stackless(&rv, root, |id, node| {
-                    if elem_has_class(node, cls) {
-                        out.push(id);
-                    }
-                    false
-                });
-            }
-            FastKind::SingleTag(tag) => {
-                walk_elements_stackless(&rv, root, |id, node| {
-                    if let NodeData::Element { name, .. } = &node.data
-                        && name.local == *tag
-                    {
-                        out.push(id);
-                    }
-                    false
-                });
-            }
-            FastKind::SingleExactAttr { name, val, html_ci } => {
-                walk_elements_stackless(&rv, root, |id, node| {
-                    if elem_has_exact_attr(node, name, val, *html_ci) {
-                        out.push(id);
-                    }
-                    false
-                });
-            }
-            FastKind::General
-                if chains.len() == 1
-                    && chains[0].parts.len() == 2
-                    && chains[0].combinators[0] == Combinator::Descendant =>
-            {
-                walk_descendant_pair_stackless(
-                    &rv,
-                    root,
-                    &chains[0].parts[0],
-                    &chains[0].parts[1],
-                    |id| {
-                        out.push(id);
-                        false
-                    },
-                );
-            }
-            _ => {
-                walk_elements_stackless(&rv, root, |id, _| {
-                    if matches_any_chain(&rv, id, chains) {
-                        out.push(id);
-                    }
-                    false
-                });
-            }
-        }
+        exec_kind_walk(&rv, root, chains, kind, |id| {
+            out.push(id);
+            false
+        });
         Some(out)
     })
 }
 
-/// Fast `Element.prototype.matches` using the 64-entry compiled selector LRU.
+/// Fast `Element.prototype.matches` using direct exact-attr fast path and 64-entry LRU.
 pub(crate) fn try_matches_selector_fast(dom: &DomTree, target: NodeId, sel: &str) -> Option<bool> {
     if dom.is_xml_document() {
         return None;
+    }
+    if let Some((tag_s, attr_s, val)) = try_parse_direct_exact_attr(sel) {
+        let rv = dom.read_view();
+        let Some(node) = rv.get(target) else {
+            return Some(false);
+        };
+        let NodeData::Element { name, attrs, .. } = &node.data else {
+            return Some(false);
+        };
+        if let Some(ts) = tag_s
+            && name.local != fast_local_name(ts)
+        {
+            return Some(false);
+        }
+        let attr_atom = fast_local_name(attr_s);
+        let hit = if is_ascii_case_insensitive_html_attr(attr_s) {
+            attrs_has_exact_ci(&name.ns, attrs, &attr_atom, val)
+        } else {
+            attrs_has_exact_cs(attrs, &attr_atom, val)
+        };
+        return Some(hit);
     }
     let is_quirks = dom.is_quirks();
     QUERY_LRU.with(|cell| {
@@ -962,7 +1295,10 @@ pub(crate) fn try_matches_selector_fast(dom: &DomTree, target: NodeId, sel: &str
             return None;
         }
         let rv = dom.read_view();
-        Some(matches_any_chain(&rv, target, chains))
+        Some(
+            rv.get(target)
+                .is_some_and(|node| matches_any_chain_node(&rv, node, chains)),
+        )
     })
 }
 
@@ -1252,5 +1588,59 @@ mod tests {
             try_query_selector_fast(&dom, outer_dup, "#dup").unwrap(),
             Some(outer_dup)
         );
+    }
+
+    #[test]
+    fn direct_exact_attr_bypasses_lru_and_matches_reference() {
+        let mut html = String::from("<!DOCTYPE html><html><body><ul class=\"todo-list\">");
+        for i in 0..120 {
+            html.push_str(&format!(
+                "<li data-id=\"{i}\"><div class=\"view\"><input class=\"toggle\" type=\"checkbox\"><label>Item {i}</label><button class=\"destroy\"></button></div></li>"
+            ));
+        }
+        html.push_str("</ul></body></html>");
+        let dom = diting_dom::parse_html(&html);
+        let doc = dom.document();
+
+        // Prime a static selector in QUERY_LRU, then issue 120 dynamic `[data-id="i"]`
+        // and `li[data-id="i"]` queries: static selector must NOT be evicted.
+        let _ = try_query_selector_fast(&dom, doc, ".todo-list");
+        let lru_len_before = QUERY_LRU.with(|c| c.borrow().entries.len());
+
+        for i in 0..120 {
+            for sel in [
+                format!(r#"[data-id="{i}"]"#),
+                format!(r#"li[data-id="{i}"]"#),
+                format!(r#"li[data-id='{i}']"#),
+            ] {
+                let got = try_query_selector_fast(&dom, doc, &sel).expect(&sel);
+                let expected = dom.query_selector_from(doc, &sel).unwrap();
+                assert_eq!(got, expected, "mismatch for {sel}");
+                if let Some(hit) = got {
+                    assert_eq!(try_matches_selector_fast(&dom, hit, &sel), Some(true));
+                }
+            }
+        }
+        let lru_len_after = QUERY_LRU.with(|c| c.borrow().entries.len());
+        assert_eq!(
+            lru_len_before, lru_len_after,
+            "dynamic exact-attr selectors must not pollute QUERY_LRU"
+        );
+        // Case-insensitive flag `[data-id="1" i]` must still fall back safely.
+        assert!(try_query_selector_fast(&dom, doc, r#"[data-id="1" i]"#).is_none());
+        // Compound with tag+class and child pair parity.
+        for sel in [
+            "ul.todo-list > li",
+            "input.toggle",
+            "button.destroy",
+            ".view > label",
+            "div[data-id=\"1\"]",
+        ] {
+            assert_eq!(
+                try_query_selector_all_fast(&dom, doc, sel),
+                Some(dom.query_selector_all_from(doc, sel).unwrap()),
+                "all mismatch for {sel}"
+            );
+        }
     }
 }

@@ -397,7 +397,7 @@ fn nids_to_v8_array<'s>(scope: &mut v8::PinScope<'s, '_>, ids: &[i32]) -> Local<
 use crate::dom_wrapper::{
     HTML_HAS_ANY_TAG, HTML_HAS_CUSTOM_ELEM, HTML_HAS_DETAILS, HTML_HAS_IFRAME, HTML_HAS_IMG,
     HTML_HAS_LINK, HTML_HAS_RADIO_INPUT, HTML_HAS_SCRIPT, HTML_HAS_SELECT_OPT, HTML_HAS_STYLE,
-    HTML_HAS_TEMPLATE, bytes_contains_ascii_ci, bytes_may_have_is_attr, scan_inner_html_flags,
+    HTML_HAS_STYLE_ATTR, HTML_HAS_TEMPLATE, bytes_may_have_is_attr, scan_inner_html_flags,
 };
 
 /// Find registered descendant `<iframe>` / `<frame>` elements under `root_nid`
@@ -835,7 +835,7 @@ pub(crate) fn set_element_html_native_with_cmd(
                     .and_then(|a| a.get_index(scope, 4))
                     .and_then(crate::webidl::core::v8_util::as_arr);
                 let skip_anim = !this_has_style_attr
-                    && (flags & (HTML_HAS_STYLE | HTML_HAS_LINK)) == 0
+                    && (flags & (HTML_HAS_STYLE | HTML_HAS_LINK | HTML_HAS_STYLE_ATTR)) == 0
                     && !this_is_style
                     && !has_dsd_tpl
                     && anim_st.is_some_and(|st| {
@@ -850,8 +850,7 @@ pub(crate) fn set_element_html_native_with_cmd(
                             )
                             .as_deref()
                                 == Some("")
-                    })
-                    && !bytes_contains_ascii_ci(html_rust.as_bytes(), b"style");
+                    });
                 if !skip_anim {
                     crate::webidl::anim::anim_lifecycle::schedule_anim_insert_direct(
                         scope,
@@ -877,7 +876,7 @@ pub(crate) fn set_element_html_native_with_cmd(
         );
     }
     if !hw.detached_roots.is_empty() {
-        crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
+        crate::dom_wrapper::queue_detached_roots_and_drain(scope, &hw.detached_roots);
     }
     if (flags & HTML_HAS_DETAILS) != 0 {
         super::dom_shims_events::on_details_inserted_subtree(scope, global, this, true);

@@ -381,7 +381,7 @@ impl Default for RealmSharedHandles {
 /// Canonical external-stylesheet / link-claim mutator with DoS size/count caps.
 /// Returns `true` when layout caches should be invalidated.
 pub fn ext_sheet_put_raw(
-    ext_sheets: &RefCell<HashMap<String, String>>,
+    ext_sheets: &RefCell<crate::dom_core::VersionedExtSheets>,
     sheet_link_claims: &RefCell<HashMap<NodeId, String>>,
     key: &str,
     value: &str,
@@ -396,7 +396,8 @@ pub fn ext_sheet_put_raw(
         return false;
     }
     if value.is_empty()
-        && (key.starts_with("\u{0}adopted_shadow:")
+        && (key == "\u{0}adopted"
+            || key.starts_with("\u{0}adopted_shadow:")
             || key.starts_with("\u{0}adopted_iframe:")
             || key.starts_with("\u{0}iframe_base:")
             || key.starts_with("\u{0}style:")
@@ -408,7 +409,7 @@ pub fn ext_sheet_put_raw(
     } else if value.len() <= MAX_EXT_SHEET_BYTES {
         let mut map = ext_sheets.borrow_mut();
         let existing_len = map.get(key).map_or(0, String::len);
-        let total_bytes: usize = map.values().map(String::len).sum();
+        let total_bytes = map.total_bytes();
         let new_total = total_bytes.saturating_sub(existing_len) + value.len();
         let within_count = existing_len > 0 || map.contains_key(key) || map.len() < MAX_EXT_SHEETS;
         if within_count && new_total <= MAX_EXT_SHEETS_TOTAL_BYTES {

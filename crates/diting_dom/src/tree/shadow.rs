@@ -224,13 +224,31 @@ impl DomTree {
 
     /// True when at least one shadow root is hosted on an element at or below
     /// `root` (via parent or shadow-root-to-host edges). O(1) when no shadow
-    /// roots exist anywhere in the tree.
+    /// roots exist anywhere in the tree or on cache hit for `(structure_epoch_gen,
+    /// within_structure_epoch_gen, root)`.
     pub fn subtree_has_shadow_roots(&self, root: NodeId) -> bool {
         let inner = self.inner.borrow();
         if inner.shadow_roots.is_empty() {
             return false;
         }
-        inner.shadow_roots.values().any(|sr| {
+        let sgen = inner.structure_epoch_gen;
+        let wgen = inner.within_structure_epoch_gen;
+        let slots = inner.subtree_shadow_cache.get();
+        if let Some((sg, wg, r, v)) = slots[0]
+            && sg == sgen
+            && wg == wgen
+            && r == root
+        {
+            return v;
+        }
+        if let Some((sg, wg, r, v)) = slots[1]
+            && sg == sgen
+            && wg == wgen
+            && r == root
+        {
+            return v;
+        }
+        let val = inner.shadow_roots.values().any(|sr| {
             let mut cur = Some(sr.host);
             for _ in 0..=inner.nodes.len() {
                 let Some(c) = cur else { return false };
@@ -248,7 +266,11 @@ impl DomTree {
                 cur = next_parent.or_else(|| inner.shadow_roots.get(&c).map(|r| r.host));
             }
             false
-        })
+        });
+        inner
+            .subtree_shadow_cache
+            .set([Some((sgen, wgen, root, val)), slots[0]]);
+        val
     }
 
     /// Return the native root hosted by `host`, including closed roots. Web API

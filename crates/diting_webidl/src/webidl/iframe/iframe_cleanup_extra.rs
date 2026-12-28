@@ -8,14 +8,24 @@ use std::collections::HashSet;
 
 use v8::Local;
 
-use super::iframe_cleanup::{is_node_in_unloaded_iframe, is_val_from_iframe};
+use super::iframe_cleanup::{
+    is_node_in_unloaded_iframe, is_val_from_iframe, timer_handler_belongs_to_iframe,
+};
+use crate::webidl::anim::anim_api::PRIV_ANIM_CTX;
+use crate::webidl::anim::anim_lifecycle::{
+    ST_ANIM_TRACKED, ST_ANIM_WALK, ST_TRANS_TRACKED, st_arr, st_map,
+};
 use crate::webidl::core::v8_util::{
-    as_arr, as_map, as_obj, as_set, idx_map, idx_obj, istr, priv_delete, priv_get, priv_get_arr,
-    priv_set, prop_arr, prop_obj,
+    as_arr, as_map, as_obj, as_set, idx_arr, idx_bool, idx_fn, idx_map, idx_obj, idx_set, istr,
+    priv_delete, priv_get, priv_get_arr, priv_get_map, priv_get_obj, priv_get_set, priv_set,
+    prop_arr, prop_map, prop_obj, prop_set, prop_str, prop_u32, set_prop_i32,
 };
 use crate::webidl::core::value_families::call_method;
-use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
+use crate::webidl::dom::custom_elements_core::ST_REG_OBJECTS;
+use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
+use crate::webidl::finalize::finalize_window::read_patch_slot;
 use crate::webidl::perf::nav_core::PRIV_NAV_WRAPPER;
+use crate::webidl::perf::timer_wheel::{ST_MT_QUEUE, ST_NOOP, ST_SCALARS};
 
 const PRIV_SCROLLED_ELS: &[u8] = b"diting#s:scrolled_els";
 
@@ -25,8 +35,9 @@ pub(super) fn cleanup_scrolled_els(
     top_global: Local<'_, v8::Object>,
     old_doc_opt: Option<Local<'_, v8::Object>>,
     subtree_nids: &HashSet<u32>,
+    disposed_rid: u32,
 ) {
-    if subtree_nids.is_empty() && old_doc_opt.is_none() {
+    if subtree_nids.is_empty() && old_doc_opt.is_none() && disposed_rid == 0 {
         return;
     }
     let Some(set) = priv_get(scope, top_global, PRIV_SCROLLED_ELS)
@@ -40,7 +51,7 @@ pub(super) fn cleanup_scrolled_els(
     let arr = set.as_array(scope);
     for i in 0..arr.length() {
         if let Some(el) = idx_obj(scope, arr, i)
-            && is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt)
+            && is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt, disposed_rid)
         {
             let _ = set.delete(scope, el.into());
         }
@@ -54,8 +65,9 @@ pub(super) fn cleanup_modal_and_closeables(
     top_global: Local<'_, v8::Object>,
     old_doc_opt: Option<Local<'_, v8::Object>>,
     subtree_nids: &HashSet<u32>,
+    disposed_rid: u32,
 ) {
-    if subtree_nids.is_empty() && old_doc_opt.is_none() {
+    if subtree_nids.is_empty() && old_doc_opt.is_none() && disposed_rid == 0 {
         return;
     }
     for slot in [
@@ -75,8 +87,9 @@ pub(super) fn cleanup_modal_and_closeables(
             let Some(v) = arr.get_index(scope, i) else {
                 continue;
             };
-            let dead = as_obj(v)
-                .is_some_and(|el| is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt));
+            let dead = as_obj(v).is_some_and(|el| {
+                is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt, disposed_rid)
+            });
             if dead {
                 removed = true;
             } else {
@@ -104,6 +117,7 @@ pub(super) fn cleanup_live_ranges_and_node_iters(
     child_ctx_opt: Option<Local<'_, v8::Context>>,
     old_doc_opt: Option<Local<'_, v8::Object>>,
     subtree_nids: &HashSet<u32>,
+    disposed_rid: u32,
 ) {
     if let Some(map) = crate::webidl::dom::domcore_node::sr_slot_arr(scope, top_global)
         .and_then(|arr| idx_map(scope, arr, 6))
@@ -123,9 +137,12 @@ pub(super) fn cleanup_live_ranges_and_node_iters(
             };
             let set_v = flat.get_index(scope, i + 1);
             i += 2;
-            let nid_dead = key_v
-                .int32_value(scope)
-                .is_some_and(|n| n >= 0 && subtree_nids.contains(&(n as u32)));
+            let nid_dead = key_v.int32_value(scope).is_some_and(|n| {
+                n >= 0
+                    && (subtree_nids.contains(&(n as u32))
+                        || (disposed_rid != 0
+                            && crate::dom_wrapper::node_creation_realm(scope, n) == disposed_rid))
+            });
             if nid_dead {
                 let _ = map.delete(scope, key_v);
                 if let Some(mo) = max_off_map {
@@ -150,9 +167,21 @@ pub(super) fn cleanup_live_ranges_and_node_iters(
                                     win_opt,
                                     child_ctx_opt,
                                 ) || prop_obj(scope, rng, "_sc").is_some_and(|n| {
-                                    is_node_in_unloaded_iframe(scope, n, subtree_nids, old_doc_opt)
+                                    is_node_in_unloaded_iframe(
+                                        scope,
+                                        n,
+                                        subtree_nids,
+                                        old_doc_opt,
+                                        disposed_rid,
+                                    )
                                 }) || prop_obj(scope, rng, "_ec").is_some_and(|n| {
-                                    is_node_in_unloaded_iframe(scope, n, subtree_nids, old_doc_opt)
+                                    is_node_in_unloaded_iframe(
+                                        scope,
+                                        n,
+                                        subtree_nids,
+                                        old_doc_opt,
+                                        disposed_rid,
+                                    )
                                 })
                             }
                         }
@@ -174,14 +203,18 @@ pub(super) fn cleanup_live_ranges_and_node_iters(
         if let Some(mo) = max_off_map {
             if map.size() == 0 {
                 mo.clear();
-            } else if mo.size() > 0 && !subtree_nids.is_empty() {
+            } else if mo.size() > 0 && (!subtree_nids.is_empty() || disposed_rid != 0) {
                 let mo_flat = mo.as_array(scope);
                 let mut k = 0u32;
                 while k < mo_flat.length() {
                     if let Some(kv) = mo_flat.get_index(scope, k)
-                        && kv
-                            .int32_value(scope)
-                            .is_some_and(|n| n >= 0 && subtree_nids.contains(&(n as u32)))
+                        && kv.int32_value(scope).is_some_and(|n| {
+                            n >= 0
+                                && (subtree_nids.contains(&(n as u32))
+                                    || (disposed_rid != 0
+                                        && crate::dom_wrapper::node_creation_realm(scope, n)
+                                            == disposed_rid))
+                        })
                     {
                         let _ = mo.delete(scope, kv);
                     }
@@ -214,9 +247,21 @@ pub(super) fn cleanup_live_ranges_and_node_iters(
                     None => true,
                     Some(st) => {
                         prop_obj(scope, st, "root").is_some_and(|n| {
-                            is_node_in_unloaded_iframe(scope, n, subtree_nids, old_doc_opt)
+                            is_node_in_unloaded_iframe(
+                                scope,
+                                n,
+                                subtree_nids,
+                                old_doc_opt,
+                                disposed_rid,
+                            )
                         }) || prop_obj(scope, st, "ref").is_some_and(|n| {
-                            is_node_in_unloaded_iframe(scope, n, subtree_nids, old_doc_opt)
+                            is_node_in_unloaded_iframe(
+                                scope,
+                                n,
+                                subtree_nids,
+                                old_doc_opt,
+                                disposed_rid,
+                            )
                         })
                     }
                 };
@@ -235,6 +280,872 @@ pub(super) fn cleanup_live_ranges_and_node_iters(
             }
         }
     }
+}
+
+/// Close and evict all `MessagePort` instances owned by an unloaded iframe
+/// (including React/Next scheduler `new MessageChannel()` ports whose
+/// `port1.onmessage` handler otherwise pins the entire `child_ctx`, React
+/// Fiber tree, and DOM subtree in `diting:mp_slot`'s `port_reg` Set forever).
+pub(super) fn cleanup_iframe_message_ports(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    child_ctx_opt: Option<Local<'_, v8::Context>>,
+    old_doc_opt: Option<Local<'_, v8::Object>>,
+) {
+    let mp_pk = {
+        let k = istr(scope, b"diting:mp_slot");
+        v8::Private::for_api(scope, Some(k))
+    };
+    if let Some(slot_v) = top_global.get_private(scope, mp_pk)
+        && slot_v.is_int32()
+        && let Some(st) = read_patch_slot(scope, slot_v).and_then(as_arr)
+        && let Some(reg) = idx_set(scope, st, 1)
+        && reg.size() > 0
+    {
+        let arr = reg.as_array(scope);
+        let nl: Local<v8::Value> = v8::null(scope).into();
+        let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+        for i in 0..arr.length() {
+            let Some(port) = idx_obj(scope, arr, i) else {
+                continue;
+            };
+            let rec_opt = priv_get_arr(scope, port, b"diting#mp_rec");
+            let dead = is_val_from_iframe(scope, top_global, port.into(), win_opt, child_ctx_opt)
+                || rec_opt.is_some_and(|rec| {
+                    let win_dead = idx_obj(scope, rec, 10).is_some_and(|iw| {
+                        win_opt.is_some_and(|w| iw.strict_equals(w.into()))
+                            || !super::iframe_proxy::is_iframe_win_live(scope, iw)
+                    });
+                    let doc_dead = old_doc_opt.is_some_and(|od| {
+                        idx_obj(scope, rec, 13).is_some_and(|id| id.strict_equals(od.into()))
+                    });
+                    let handler_dead = [1u32, 2, 12].into_iter().any(|idx| {
+                        rec.get_index(scope, idx).is_some_and(|hv| {
+                            is_val_from_iframe(scope, top_global, hv, win_opt, child_ctx_opt)
+                        })
+                    });
+                    win_dead || doc_dead || handler_dead
+                });
+            if !dead {
+                continue;
+            }
+            crate::webidl::streams::message_port::close_port_internal(scope, top_global, port);
+            if let Some(rec) = rec_opt {
+                let empty_q = v8::Array::new(scope, 0);
+                rec.set_index(scope, 1, nl);
+                rec.set_index(scope, 2, nl);
+                rec.set_index(scope, 3, nl);
+                rec.set_index(scope, 5, tv);
+                rec.set_index(scope, 6, empty_q.into());
+                if let Some(pend) = idx_arr(scope, rec, 7) {
+                    set_prop_i32(scope, pend.into(), "length", 0);
+                }
+                rec.set_index(scope, 10, nl);
+                rec.set_index(scope, 11, tv);
+                rec.set_index(scope, 12, nl);
+                rec.set_index(scope, 13, nl);
+            }
+            priv_delete(scope, port, b"diting#et-listeners");
+            let _ = reg.delete(scope, port.into());
+        }
+        if reg.size() == 0 && idx_bool(scope, st, 2) {
+            if let Some(tid) = st.get_index(scope, 5).filter(|v| !v.is_null_or_undefined()) {
+                let _ = call_global(scope, top_global, "clearInterval", &[tid]);
+            }
+            let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+            st.set_index(scope, 2, fv);
+            st.set_index(scope, 5, nl);
+        }
+    }
+
+    if let Some(rmap) = priv_get_map(scope, top_global, b"diting#g:remotePorts")
+        && rmap.size() > 0
+    {
+        let flat = rmap.as_array(scope);
+        let mut dead_keys: Vec<Local<v8::Value>> = Vec::new();
+        let mut i = 0u32;
+        while i + 1 < flat.length() {
+            let kv = flat.get_index(scope, i);
+            let pv = flat.get_index(scope, i + 1);
+            i += 2;
+            let (Some(k), Some(port)) = (kv, pv.and_then(as_obj)) else {
+                continue;
+            };
+            let dead = is_val_from_iframe(scope, top_global, port.into(), win_opt, child_ctx_opt)
+                || priv_get_arr(scope, port, b"diting#mp_rec").is_some_and(|rec| {
+                    idx_bool(scope, rec, 5)
+                        || idx_obj(scope, rec, 10).is_some_and(|iw| {
+                            win_opt.is_some_and(|w| iw.strict_equals(w.into()))
+                                || !super::iframe_proxy::is_iframe_win_live(scope, iw)
+                        })
+                        || old_doc_opt.is_some_and(|od| {
+                            idx_obj(scope, rec, 13).is_some_and(|id| id.strict_equals(od.into()))
+                        })
+                });
+            if dead {
+                dead_keys.push(k);
+            }
+        }
+        for k in dead_keys {
+            let _ = rmap.delete(scope, k);
+        }
+    }
+}
+
+/// Close and evict any unclosed `BroadcastChannel` instances owned by an
+/// unloaded iframe from `diting#s:bc_reg`.
+pub(super) fn cleanup_iframe_broadcast_channels(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    child_ctx_opt: Option<Local<'_, v8::Context>>,
+    old_doc_opt: Option<Local<'_, v8::Object>>,
+) {
+    let Some(reg) = priv_get_map(scope, top_global, b"diting#s:bc_reg") else {
+        return;
+    };
+    if reg.size() == 0 {
+        return;
+    }
+    let flat = reg.as_array(scope);
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let mut empty_buckets: Vec<Local<v8::Value>> = Vec::new();
+    let mut i = 0u32;
+    while i + 1 < flat.length() {
+        let bk = flat.get_index(scope, i);
+        let sv = flat.get_index(scope, i + 1);
+        i += 2;
+        let (Some(bucket_k), Some(set)) = (bk, sv.and_then(as_set)) else {
+            continue;
+        };
+        let arr = set.as_array(scope);
+        let bucket_rust = bucket_k.to_rust_string_lossy(scope);
+        for j in 0..arr.length() {
+            let Some(ch) = idx_obj(scope, arr, j) else {
+                continue;
+            };
+            let win_dead = priv_get_obj(scope, ch, b"diting#bc:incWin").is_some_and(|iw| {
+                win_opt.is_some_and(|w| iw.strict_equals(w.into()))
+                    || !super::iframe_proxy::is_iframe_win_live(scope, iw)
+            });
+            let doc_dead = old_doc_opt.is_some_and(|od| {
+                priv_get_obj(scope, ch, b"diting#bc:incDoc")
+                    .is_some_and(|id| id.strict_equals(od.into()))
+            });
+            let realm_dead =
+                is_val_from_iframe(scope, top_global, ch.into(), win_opt, child_ctx_opt);
+            if win_dead || doc_dead || realm_dead {
+                priv_set(scope, ch, b"diting#bc:closed", tv);
+                priv_set(scope, ch, b"diting#bc:incWin", nl);
+                priv_set(scope, ch, b"diting#bc:incDoc", nl);
+                priv_delete(scope, ch, b"diting#et-listeners");
+                crate::webidl::worker::worker_port_bc::on_bc_close(scope, &bucket_rust);
+                let _ = set.delete(scope, ch.into());
+            }
+        }
+        if set.size() == 0 {
+            empty_buckets.push(bucket_k);
+        }
+    }
+    for bk in empty_buckets {
+        let _ = reg.delete(scope, bk);
+    }
+}
+
+/// Replace any pending macrotask callbacks in `_mtQueue` owned by the unloaded
+/// iframe with `ST_NOOP` so dead closures cannot fire or pin `child_ctx`.
+pub(super) fn cleanup_iframe_macrotask_queue(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    child_ctx_opt: Option<Local<'_, v8::Context>>,
+) {
+    if win_opt.is_none() && child_ctx_opt.is_none() {
+        return;
+    }
+    let Some((_, st, sc)) = crate::webidl::perf::timer_belt::lookup_timer_belt(scope, top_global)
+    else {
+        return;
+    };
+    let Some(q) = idx_arr(scope, st, ST_MT_QUEUE) else {
+        return;
+    };
+    let len = q.length();
+    if len == 0 {
+        return;
+    }
+    let head = idx_obj(scope, st, ST_SCALARS)
+        .and_then(|s| prop_u32(scope, s, "mtHead"))
+        .or_else(|| prop_u32(scope, sc, "mtHead"))
+        .unwrap_or(0);
+    if head >= len {
+        return;
+    }
+    let Some(noop) = idx_fn(scope, st, ST_NOOP) else {
+        return;
+    };
+    for i in head..len {
+        if let Some(cb) = q.get_index(scope, i)
+            && !cb.strict_equals(noop.into())
+            && timer_handler_belongs_to_iframe(scope, top_global, cb, win_opt, child_ctx_opt)
+        {
+            q.set_index(scope, i, noop.into());
+        }
+    }
+}
+
+/// Prune remaining top-realm side containers (`diting:trans_seeded_els`,
+/// `ST_ANIM_WALK`, `WebidlRealmState` animation/transition flags, `cdataNids`,
+/// `pendingSlotChange`, `parserStyledNids`, `onStop`, `liveES`,
+/// `lightDismissDownInfo`, `scriptPreloads`, and CSP response-header caches).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cleanup_iframe_misc_retainers(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    child_ctx_opt: Option<Local<'_, v8::Context>>,
+    old_doc_opt: Option<Local<'_, v8::Object>>,
+    subtree_nids: &HashSet<u32>,
+    disposed_rid: u32,
+) {
+    // 1. `diting:trans_seeded_els` (Set<Element>)
+    if let Some(seeded) = priv_get_set(scope, top_global, b"diting:trans_seeded_els")
+        && seeded.size() > 0
+    {
+        let arr = seeded.as_array(scope);
+        for i in 0..arr.length() {
+            if let Some(el) = idx_obj(scope, arr, i)
+                && is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt, disposed_rid)
+            {
+                let _ = seeded.delete(scope, el.into());
+            }
+        }
+    }
+
+    // 2. `ST_ANIM_WALK` + sync `WebidlRealmState` animation/transition fast flags
+    let mut anim_tracked_empty = true;
+    let mut trans_tracked_empty = true;
+    if let Some(state) = priv_get_arr(scope, top_global, b"diting#g:anim_state") {
+        if let Some(walk) = st_arr(scope, state, ST_ANIM_WALK)
+            && walk.length() > 0
+        {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            for i in 0..walk.length() {
+                if let Some(el) = idx_obj(scope, walk, i)
+                    && is_node_in_unloaded_iframe(
+                        scope,
+                        el,
+                        subtree_nids,
+                        old_doc_opt,
+                        disposed_rid,
+                    )
+                {
+                    walk.set_index(scope, i, undef);
+                }
+            }
+        }
+        anim_tracked_empty = st_map(scope, state, ST_ANIM_TRACKED).is_none_or(|m| m.size() == 0);
+        trans_tracked_empty = st_map(scope, state, ST_TRANS_TRACKED).is_none_or(|m| m.size() == 0);
+    }
+    let waapi_live_empty = priv_get_arr(scope, top_global, PRIV_ANIM_CTX)
+        .and_then(|a| idx_arr(scope, a, 5))
+        .is_none_or(|l| l.length() == 0);
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        if waapi_live_empty {
+            st.live_anim_nids.borrow_mut().clear();
+            st.live_anim_has_non_nid.set(false);
+            st.has_live_custom_prop_anim.set(false);
+        } else if !subtree_nids.is_empty() {
+            let mut nids = st.live_anim_nids.borrow_mut();
+            if !nids.is_empty() {
+                for &raw in subtree_nids {
+                    nids.remove(&(raw as i32));
+                }
+            }
+        }
+        if anim_tracked_empty {
+            st.active_css_anims.set(0);
+        }
+        if trans_tracked_empty {
+            st.has_css_transitions.borrow().set(false);
+        }
+    });
+
+    // 3. Numeric NodeId Sets (`cdataNids`, `pendingSlotChange`, `parserStyledNids`)
+    if !subtree_nids.is_empty() || disposed_rid != 0 {
+        for slot in [
+            b"diting#g:cdataNids" as &[u8],
+            b"diting#g:pendingSlotChange",
+            b"diting#g:parserStyledNids",
+        ] {
+            if let Some(set) = priv_get_set(scope, top_global, slot)
+                && set.size() > 0
+            {
+                let arr = set.as_array(scope);
+                for i in 0..arr.length() {
+                    if let Some(v) = arr.get_index(scope, i)
+                        && let Some(n) = v.int32_value(scope)
+                        && n >= 0
+                        && (subtree_nids.contains(&(n as u32))
+                            || (disposed_rid != 0
+                                && crate::dom_wrapper::node_creation_realm(scope, n)
+                                    == disposed_rid))
+                    {
+                        let _ = set.delete(scope, v);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. `diting#g:onStop` (Set<Function> from XHR/fetch) and `diting#g:liveES` (Set<EventSource>)
+    if win_opt.is_some() || child_ctx_opt.is_some() {
+        if let Some(hooks) = priv_get_set(scope, top_global, b"diting#g:onStop")
+            && hooks.size() > 0
+        {
+            let arr = hooks.as_array(scope);
+            for i in 0..arr.length() {
+                if let Some(cb) = arr.get_index(scope, i)
+                    && is_val_from_iframe(scope, top_global, cb, win_opt, child_ctx_opt)
+                {
+                    let _ = hooks.delete(scope, cb);
+                }
+            }
+        }
+        if let Some(live_es) = priv_get_set(scope, top_global, b"diting#g:liveES")
+            && live_es.size() > 0
+        {
+            let arr = live_es.as_array(scope);
+            for i in 0..arr.length() {
+                if let Some(es) = idx_obj(scope, arr, i)
+                    && is_val_from_iframe(scope, top_global, es.into(), win_opt, child_ctx_opt)
+                {
+                    {
+                        v8::tc_scope!(let tc, scope);
+                        let _ = call_method(tc, es, "close", &[]);
+                        if tc.has_caught() {
+                            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                        }
+                    }
+                    let _ = live_es.delete(scope, es.into());
+                }
+            }
+        }
+    }
+
+    // 5. `diting#g:lightDismissDownInfo` (Array holding last pointerdown target)
+    if let Some(info) = priv_get_arr(scope, top_global, b"diting#g:lightDismissDownInfo") {
+        let mut dead = false;
+        for i in 0..info.length() {
+            if let Some(el) = idx_obj(scope, info, i)
+                && is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt, disposed_rid)
+            {
+                dead = true;
+                break;
+            }
+        }
+        if dead {
+            let nl: Local<v8::Value> = v8::null(scope).into();
+            priv_set(scope, top_global, b"diting#g:lightDismissDownInfo", nl);
+        }
+    }
+
+    // 6. Per-URL CSP / `pendingElemMeta` (`Map<url, Array<{el, ownerDoc, ownerWin, ...}>>`)
+    if let Some(old_url) = old_doc_opt
+        .and_then(|d| prop_str(scope, d, "_url"))
+        .filter(|u| !u.is_empty() && u != "about:blank" && u != "about:srcdoc")
+    {
+        let uv = v8_str(scope, &old_url);
+        for slot in [
+            b"diting#g:iframeRespHeaders" as &[u8],
+            b"diting#g:pendingIframeCsp",
+        ] {
+            if let Some(m) = priv_get_map(scope, top_global, slot)
+                && m.size() > 0
+            {
+                let _ = m.delete(scope, uv.into());
+            }
+        }
+    }
+    if let Some(pm) = priv_get_map(scope, top_global, b"diting#g:pendingElemMeta")
+        && pm.size() > 0
+    {
+        let flat = pm.as_array(scope);
+        let mut dead_keys: Vec<Local<v8::Value>> = Vec::new();
+        let mut i = 0u32;
+        while i + 1 < flat.length() {
+            let kv = flat.get_index(scope, i);
+            let vv = flat.get_index(scope, i + 1);
+            i += 2;
+            let (Some(k), Some(v)) = (kv, vv) else {
+                continue;
+            };
+            let is_meta_dead =
+                |sc: &mut v8::PinScope<'_, '_>, meta: Local<'_, v8::Object>| -> bool {
+                    if prop_obj(sc, meta, "ownerWin").is_some_and(|ow| {
+                        win_opt.is_some_and(|w| ow.strict_equals(w.into()))
+                            || !super::iframe_proxy::is_iframe_win_live(sc, ow)
+                    }) {
+                        return true;
+                    }
+                    if old_doc_opt.is_some_and(|od| {
+                        prop_obj(sc, meta, "ownerDoc").is_some_and(|d| d.strict_equals(od.into()))
+                    }) {
+                        return true;
+                    }
+                    if prop_obj(sc, meta, "el").is_some_and(|el| {
+                        is_node_in_unloaded_iframe(sc, el, subtree_nids, old_doc_opt, disposed_rid)
+                            || is_val_from_iframe(sc, top_global, el.into(), win_opt, child_ctx_opt)
+                    }) {
+                        return true;
+                    }
+                    is_node_in_unloaded_iframe(sc, meta, subtree_nids, old_doc_opt, disposed_rid)
+                        || is_val_from_iframe(sc, top_global, meta.into(), win_opt, child_ctx_opt)
+                };
+            if let Some(q) = as_arr(v) {
+                let len = q.length();
+                let mut write_i = 0u32;
+                for j in 0..len {
+                    let Some(item) = q.get_index(scope, j) else {
+                        continue;
+                    };
+                    if as_obj(item).is_some_and(|meta| is_meta_dead(scope, meta)) {
+                        continue;
+                    }
+                    if write_i != j {
+                        q.set_index(scope, write_i, item);
+                    }
+                    write_i += 1;
+                }
+                if write_i == 0 {
+                    dead_keys.push(k);
+                } else if write_i < len {
+                    set_prop_i32(scope, q.into(), "length", write_i as i32);
+                }
+            } else if as_obj(v).is_some_and(|meta| is_meta_dead(scope, meta))
+                || as_obj(k).is_some_and(|ko| {
+                    is_node_in_unloaded_iframe(scope, ko, subtree_nids, old_doc_opt, disposed_rid)
+                })
+            {
+                dead_keys.push(k);
+            }
+        }
+        for k in dead_keys {
+            let _ = pm.delete(scope, k);
+        }
+    }
+}
+
+/// Resolve an unloaded iframe's `<link href>` URLs against its document base URL
+/// and collect any still-referenced `<link href>` URLs from other live iframes,
+/// so `purge_iframe_dom_side_tables` can evict orphaned iframe external
+/// stylesheets from `core.ext_sheets` and `global._extSheetsMap` without
+/// touching stylesheets still used by the main document or other live iframes.
+pub(super) fn collect_dead_iframe_sheet_urls(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    old_doc_opt: Option<Local<'_, v8::Object>>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    iframe_link_hrefs: &[String],
+) -> HashSet<String> {
+    let mut dead: HashSet<String> = HashSet::new();
+    if iframe_link_hrefs.is_empty() {
+        return dead;
+    }
+    let base_url = old_doc_opt
+        .and_then(|d| prop_str(scope, d, "_url"))
+        .filter(|u| !u.is_empty() && u != "about:blank" && u != "about:srcdoc")
+        .or_else(|| crate::document::document_url(scope));
+    let base_parsed = base_url.as_deref().and_then(|b| url::Url::parse(b).ok());
+    for raw in iframe_link_hrefs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ref b) = base_parsed
+            && let Ok(resolved) = b.join(trimmed)
+        {
+            dead.insert(resolved.to_string());
+        } else if url::Url::parse(trimmed).is_ok() {
+            dead.insert(trimmed.to_string());
+        }
+    }
+    if dead.is_empty() {
+        return dead;
+    }
+    // Preserve any URL still referenced by another live iframe.
+    if let Some(ir_st) = crate::webidl::dom::domcore_node::sr_slot_arr(scope, top_global)
+        .and_then(|a| idx_arr(scope, a, 5))
+        && let Some(fregs) = idx_set(scope, ir_st, 1)
+        && fregs.size() > 0
+    {
+        let regs_arr = fregs.as_array(scope);
+        let mut live_roots: Vec<(i32, Option<url::Url>)> = Vec::new();
+        for ri in 0..regs_arr.length() {
+            let Some(reg) = idx_arr(scope, regs_arr, ri) else {
+                continue;
+            };
+            for fi in 0..reg.length() {
+                let Some(fe) = idx_obj(scope, reg, fi) else {
+                    continue;
+                };
+                let Some(fdoc) = prop_obj(scope, fe, "_iframeDoc") else {
+                    continue;
+                };
+                if old_doc_opt.is_some_and(|od| fdoc.strict_equals(od.into())) {
+                    continue;
+                }
+                if let Some(fwin) = prop_obj(scope, fe, "_iframeWin")
+                    && win_opt.is_some_and(|w| fwin.strict_equals(w.into()))
+                {
+                    continue;
+                }
+                if let Some(root) = prop_obj(scope, fdoc, "_root")
+                    && let Some(rnid) = crate::dom_wrapper::dom_node_nid(scope, root)
+                    && rnid >= 0
+                {
+                    let fbase =
+                        prop_str(scope, fdoc, "_url").and_then(|u| url::Url::parse(&u).ok());
+                    live_roots.push((rnid, fbase));
+                }
+            }
+        }
+        if !live_roots.is_empty() {
+            let _ = crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+                let view = dom.0.read_view();
+                for (rnid, fbase) in live_roots {
+                    let mut stack = vec![diting_dom::NodeId::new(rnid as u32)];
+                    let mut steps = 0usize;
+                    while let Some(id) = stack.pop() {
+                        steps += 1;
+                        if steps > 50_000 {
+                            break;
+                        }
+                        let Some(node) = view.get(id) else {
+                            continue;
+                        };
+                        if let diting_dom::NodeData::Element { name, attrs, .. } = &node.data
+                            && str::eq_ignore_ascii_case(&name.local, "link")
+                            && let Some(href) = attrs
+                                .iter()
+                                .find(|a| str::eq_ignore_ascii_case(&a.name.local, "href"))
+                                .map(|a| a.value.trim())
+                            && !href.is_empty()
+                        {
+                            dead.remove(href);
+                            if let Some(ref fb) = fbase
+                                && let Ok(abs) = fb.join(href)
+                            {
+                                dead.remove(abs.as_str());
+                            }
+                        }
+                        let mut c = node.first_child;
+                        while let Some(cid) = c {
+                            if cid == id {
+                                break;
+                            }
+                            stack.push(cid);
+                            c = view.get(cid).and_then(|cn| cn.next_sibling);
+                        }
+                    }
+                }
+            });
+        }
+    }
+    dead
+}
+
+/// Remove evicted external stylesheet URLs from `global._extSheetsMap` and
+/// `diting#g:scriptPreloads` (cached preload `Promise`s).
+pub(super) fn evict_js_ext_sheets_map(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    dead_urls: &HashSet<String>,
+) {
+    if dead_urls.is_empty() {
+        return;
+    }
+    if let Some(map_obj) = prop_obj(scope, top_global, "_extSheetsMap") {
+        if let Some(m) = as_map(map_obj) {
+            for url in dead_urls {
+                let k = v8_str(scope, url);
+                let _ = m.delete(scope, k.into());
+            }
+        } else {
+            for url in dead_urls {
+                let k = v8_str(scope, url);
+                let _ = map_obj.delete(scope, k.into());
+            }
+        }
+    }
+    if let Some(preloads) = priv_get_map(scope, top_global, b"diting#g:scriptPreloads")
+        && preloads.size() > 0
+    {
+        let flat = preloads.as_array(scope);
+        let mut dead_keys: Vec<Local<v8::Value>> = Vec::new();
+        let mut i = 0u32;
+        while i < flat.length() {
+            if let Some(kv) = flat.get_index(scope, i) {
+                let ks = kv.to_rust_string_lossy(scope);
+                if dead_urls
+                    .iter()
+                    .any(|u| ks == *u || ks.ends_with(u.as_str()) || ks.contains(u.as_str()))
+                {
+                    dead_keys.push(kv);
+                }
+            }
+            i += 2;
+        }
+        for k in dead_keys {
+            let _ = preloads.delete(scope, k);
+        }
+    }
+}
+
+/// Remove unloaded iframe owners (documents & shadow roots) from
+/// `diting#g:adoptedState`, resetting global `\0adopted` and
+/// `has_adopted_sheets` cleanly when no owners remain.
+pub(super) fn cleanup_adopted_stylesheets(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    old_doc_opt: Option<Local<'_, v8::Object>>,
+    subtree_nids: &HashSet<u32>,
+    shadow_host_nids: &[u32],
+    disposed_rid: u32,
+) {
+    let Some(state) = priv_get_obj(scope, top_global, b"diting#g:adoptedState") else {
+        return;
+    };
+    let mut dead_owners: Vec<Local<v8::Object>> = Vec::new();
+    let mut removed_shadow_owner = false;
+    let mut owners_empty = true;
+    if let Some(owners) = prop_set(scope, state, "owners")
+        && owners.size() > 0
+    {
+        let arr = owners.as_array(scope);
+        for i in 0..arr.length() {
+            let Some(owner) = idx_obj(scope, arr, i) else {
+                continue;
+            };
+            if is_node_in_unloaded_iframe(scope, owner, subtree_nids, old_doc_opt, disposed_rid) {
+                if prop_obj(scope, owner, "host").is_some() {
+                    removed_shadow_owner = true;
+                }
+                dead_owners.push(owner);
+            }
+        }
+        for &owner in &dead_owners {
+            let _ = owners.delete(scope, owner.into());
+        }
+        owners_empty = owners.size() == 0;
+    }
+    if !dead_owners.is_empty()
+        && let Some(sheet_owners) = prop_map(scope, state, "sheetOwners")
+        && sheet_owners.size() > 0
+    {
+        let active_doc = prop_set(scope, state, "activeDocSheets");
+        let active_shadow = prop_set(scope, state, "activeShadowSheets");
+        let flat = sheet_owners.as_array(scope);
+        let mut i = 0u32;
+        while i + 1 < flat.length() {
+            let sh_v = flat.get_index(scope, i);
+            let oset_v = flat.get_index(scope, i + 1);
+            i += 2;
+            let (Some(sh), Some(oset)) = (sh_v, oset_v.and_then(as_set)) else {
+                continue;
+            };
+            let mut touched = false;
+            for &owner in &dead_owners {
+                if oset.delete(scope, owner.into()).unwrap_or(false) {
+                    touched = true;
+                }
+            }
+            if touched && oset.size() == 0 {
+                let _ = sheet_owners.delete(scope, sh);
+                if let Some(s) = active_doc {
+                    let _ = s.delete(scope, sh);
+                }
+                if let Some(s) = active_shadow {
+                    let _ = s.delete(scope, sh);
+                }
+            }
+        }
+    }
+    if let Some(last_shadow) = prop_map(scope, state, "lastShadowByHost")
+        && last_shadow.size() > 0
+    {
+        for &hnid in shadow_host_nids {
+            let hk: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, hnid).into();
+            let _ = last_shadow.delete(scope, hk);
+        }
+        for &owner in &dead_owners {
+            if let Some(host) = prop_obj(scope, owner, "host")
+                && let Some(hnid) = crate::dom_wrapper::dom_node_nid(scope, host)
+                && hnid >= 0
+            {
+                let hk: Local<v8::Value> =
+                    v8::Integer::new_from_unsigned(scope, hnid as u32).into();
+                let _ = last_shadow.delete(scope, hk);
+                crate::document::ext_sheet_put(scope, &format!("\u{0}adopted_shadow:{hnid}"), "");
+            }
+        }
+        if disposed_rid != 0 && last_shadow.size() > 0 {
+            let flat = last_shadow.as_array(scope);
+            let mut i = 0u32;
+            while i < flat.length() {
+                if let Some(hk) = flat.get_index(scope, i)
+                    && let Some(hnid) = hk.int32_value(scope)
+                    && hnid >= 0
+                    && crate::dom_wrapper::node_creation_realm(scope, hnid) == disposed_rid
+                {
+                    let _ = last_shadow.delete(scope, hk);
+                    crate::document::ext_sheet_put(
+                        scope,
+                        &format!("\u{0}adopted_shadow:{hnid}"),
+                        "",
+                    );
+                }
+                i += 2;
+            }
+        }
+    }
+    if !dead_owners.is_empty() && owners_empty {
+        // `__adoptedResync` is a no-op when `owners.size === 0`; explicitly reset
+        // global adopted state and `\0adopted` so stale iframe `:host` CSS and
+        // `has_adopted_sheets` never leak across iterations.
+        for map_k in ["sheetOwners", "lastShadowByHost", "hostGroupTokens"] {
+            if let Some(m) = prop_map(scope, state, map_k) {
+                m.clear();
+            }
+        }
+        for set_k in ["activeDocSheets", "activeShadowSheets", "emittedHostTokens"] {
+            if let Some(s) = prop_set(scope, state, set_k) {
+                s.clear();
+            }
+        }
+        let empty = v8::String::empty(scope);
+        set_prop(scope, state, "lastText", empty.into());
+        set_prop_i32(scope, state, "hostSeq", 0);
+        crate::document::ext_sheet_put(scope, "\0adopted", "");
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.has_adopted_sheets.set(false);
+        });
+    } else if removed_shadow_owner || !dead_owners.is_empty() {
+        v8::tc_scope!(let tc, scope);
+        let _ = call_global(tc, top_global, "__adoptedResync", &[]);
+        if tc.has_caught() {
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+        }
+    }
+}
+
+/// Remove unloaded iframe `CustomElementRegistry` instances and their
+/// registered constructor classes from `diting#g:ceState` and `diting#g:ceDefsMap`.
+pub(super) fn cleanup_iframe_custom_elements(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    child_ctx_opt: Option<Local<'_, v8::Context>>,
+    old_doc_opt: Option<Local<'_, v8::Object>>,
+) -> Vec<u32> {
+    let mut dead_rids: Vec<u32> = Vec::new();
+    let mut dead_regs: Vec<Local<v8::Object>> = Vec::new();
+    let main_ce = prop_obj(scope, top_global, "customElements");
+    let main_rid = main_ce
+        .and_then(|c| get_prop(scope, c, "_ceRid"))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let win_ce = win_opt.and_then(|w| prop_obj(scope, w, "customElements"));
+    if let Some(wce) = win_ce
+        && main_ce.is_none_or(|mc| !wce.strict_equals(mc.into()))
+        && let Some(rid) = get_prop(scope, wce, "_ceRid").and_then(|v| v.uint32_value(scope))
+        && rid != 0
+        && rid != main_rid
+    {
+        dead_rids.push(rid);
+        dead_regs.push(wce);
+    }
+    if let Some(st) = priv_get_arr(scope, top_global, b"diting#g:ceState")
+        && let Some(reg_map) = idx_obj(scope, st, ST_REG_OBJECTS).and_then(as_map)
+        && reg_map.size() > 0
+    {
+        let flat = reg_map.as_array(scope);
+        let mut to_delete: Vec<Local<v8::Value>> = Vec::new();
+        let mut i = 0u32;
+        while i + 1 < flat.length() {
+            let rid_v = flat.get_index(scope, i);
+            let reg_v = flat.get_index(scope, i + 1);
+            i += 2;
+            let (Some(rid_v), Some(reg_o)) = (rid_v, reg_v.and_then(as_obj)) else {
+                continue;
+            };
+            if main_ce.is_some_and(|mc| reg_o.strict_equals(mc.into())) {
+                continue;
+            }
+            let rid_u = rid_v.uint32_value(scope).unwrap_or(0);
+            if rid_u != 0 && rid_u == main_rid {
+                continue;
+            }
+            let owner_doc_hit = old_doc_opt.is_some_and(|od| {
+                prop_obj(scope, reg_o, "_ownerDoc").is_some_and(|d| d.strict_equals(od.into()))
+            });
+            let hit = win_ce.is_some_and(|wc| reg_o.strict_equals(wc.into()))
+                || owner_doc_hit
+                || is_val_from_iframe(scope, top_global, reg_o.into(), win_opt, child_ctx_opt);
+            if hit {
+                to_delete.push(rid_v);
+                dead_regs.push(reg_o);
+                if rid_u != 0 && !dead_rids.contains(&rid_u) {
+                    dead_rids.push(rid_u);
+                }
+            }
+        }
+        for key in to_delete {
+            let _ = reg_map.delete(scope, key);
+        }
+    }
+    if let Some(defs_map) = priv_get(scope, top_global, b"diting#g:ceDefsMap").and_then(as_map)
+        && defs_map.size() > 0
+    {
+        for reg_o in &dead_regs {
+            if let Some(reg_entries) = prop_map(scope, *reg_o, "_registry")
+                && reg_entries.size() > 0
+            {
+                let flat = reg_entries.as_array(scope);
+                let mut j = 1u32;
+                while j < flat.length() {
+                    if let Some(cls) = flat.get_index(scope, j) {
+                        let _ = defs_map.delete(scope, cls);
+                    }
+                    j += 2;
+                }
+                reg_entries.clear();
+            }
+            if let Some(by_ctor) = prop_map(scope, *reg_o, "_byCtor") {
+                by_ctor.clear();
+            }
+            if let Some(ext_by_ctor) = prop_map(scope, *reg_o, "_extendsByCtor") {
+                ext_by_ctor.clear();
+            }
+        }
+        let flat = defs_map.as_array(scope);
+        let mut dead_cls: Vec<Local<v8::Value>> = Vec::new();
+        let mut i = 0u32;
+        while i + 1 < flat.length() {
+            if let Some(cls) = flat.get_index(scope, i)
+                && is_val_from_iframe(scope, top_global, cls, win_opt, child_ctx_opt)
+            {
+                dead_cls.push(cls);
+            }
+            i += 2;
+        }
+        for cls in dead_cls {
+            let _ = defs_map.delete(scope, cls);
+        }
+    }
+    dead_rids
 }
 
 /// Clear `PRIV_NAV_WRAPPER` on every session history stack entry (except an
@@ -374,5 +1285,414 @@ pub(crate) fn post_replace_dispose_old_win(
     };
     if should_gc {
         super::iframe_context::run_iframe_gc_pressure(scope);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use diting_dom::DomTree;
+    use diting_runtime::vm::Vm;
+
+    use crate::layout_host::{
+        DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle, DomIoStyleProps, DomSyncedFontFace,
+        LayoutStyleHost, RegisteredPropReply, WritePlacement,
+    };
+    use crate::webidl::core::v8_util::{
+        as_arr, idx_bool, idx_set, istr, priv_get_map, priv_get_obj, prop_map, prop_set,
+    };
+    use crate::webidl::finalize::finalize_window::read_patch_slot;
+
+    struct DummyLayoutHost;
+
+    impl LayoutStyleHost for DummyLayoutHost {
+        fn scroll_pos(&self, _: i32, _: bool) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+        fn set_scroll_axis(&self, _: i32, _: bool, _: bool, _: f64) -> bool {
+            false
+        }
+        fn has_layout_observers(&self) -> bool {
+            false
+        }
+        fn invalidate_layout(&self, _: bool) {}
+        fn invalidate_attr_layout(&self, _: i32, _: &str, _: Option<&str>, _: Option<&str>) {}
+        fn csp_meta(&self, _: Option<&str>) -> bool {
+            false
+        }
+        fn set_viewport(&self, _: f32, _: f32) {}
+        fn set_media_env(&self, _: Vec<(String, String)>, _: bool) {}
+        fn document_base_url(&self) -> String {
+            "https://speedometer.test/".to_string()
+        }
+        fn document_write(&self, _: Option<&str>) -> Vec<WritePlacement> {
+            Vec::new()
+        }
+        fn computed_style_prop(&self, _: i32, _: &str) -> String {
+            String::new()
+        }
+        fn computed_style_entries(&self, _: i32, _: &str) -> Option<Vec<(String, String)>> {
+            None
+        }
+        fn io_style_props(&self, _: i32) -> Option<DomIoStyleProps> {
+            None
+        }
+        fn dom_custom_prop_for(&self, _: i32, _: &str, _: &str) -> String {
+            String::new()
+        }
+        fn dom_custom_props_all_for(&self, _: i32, _: &str) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn registered_prop_query(&self, _: Option<&str>) -> RegisteredPropReply {
+            RegisteredPropReply::Entries(Vec::new())
+        }
+        fn css_zoom(&self, _: i32) -> f64 {
+            1.0
+        }
+        fn anim_candidate_selectors(&self) -> Option<(String, String)> {
+            None
+        }
+        fn add_css_transition(&self, _: i32, _: &str, _: &str, _: &str, _: f64, _: f64, _: &str) {}
+        fn layout_rect(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 4]> {
+            None
+        }
+        fn local_geom(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 10]> {
+            None
+        }
+        fn iframe_host_geom(&self, _: i32, _: &str) -> Option<[f64; 15]> {
+            None
+        }
+        fn client_offset_geom(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn viewport_bars(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn scroll_extent(&self, _: i32, _: &str) -> Option<[f64; 2]> {
+            None
+        }
+        fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
+            Some((1280.0, 720.0))
+        }
+        fn fallback_box_geom(&self, _: i32, _: bool) -> DomFallbackBoxGeom {
+            DomFallbackBoxGeom::default()
+        }
+        fn is_viewport_fixed(&self, _: i32) -> bool {
+            false
+        }
+        fn is_scroll_container(&self, _: i32, _: &str) -> bool {
+            false
+        }
+        fn scrollbar_hit(&self, _: i32, _: f32, _: f32, _: &str) -> Option<(u8, f64)> {
+            None
+        }
+        fn text_elem_rects(&self, _: bool, _: i32, _: u32, _: u32) -> Option<Vec<[f64; 4]>> {
+            None
+        }
+        fn paint_order(&self) -> Vec<i32> {
+            Vec::new()
+        }
+        fn event_offset(&self, _: i32, _: f32, _: f32) -> Option<[f64; 2]> {
+            None
+        }
+        fn observer_geom_stamp(&self) -> String {
+            "0".to_string()
+        }
+        fn inner_text(&self, _: i32) -> Option<String> {
+            None
+        }
+        fn inner_text_style(&self, _: i32) -> Option<DomInnerTextStyle> {
+            None
+        }
+        fn font_validate(&self, _: u64, _: &str) -> bool {
+            false
+        }
+        fn font_sync(&self, _: u32, _: Vec<DomSyncedFontFace>) {}
+        fn font_css_rules(&self, _: u32, _: &str) -> Vec<DomFontCssRule> {
+            Vec::new()
+        }
+    }
+
+    fn boot_iframe_vm() -> (Vm, DomTree, Rc<crate::DomCore>) {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let html = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("html"), false);
+        let head = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("head"), false);
+        let body = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("body"), false);
+        dom.append_child(dom.document(), html);
+        dom.append_child(html, head);
+        dom.append_child(html, body);
+        let doc = crate::Document::new();
+        doc.set_url("https://speedometer.test/index.html");
+        crate::set_document_ref(&vm, doc);
+        let core = Rc::new(crate::DomCore::new());
+        crate::set_dom_tree(&mut vm, Some(dom.clone()));
+        crate::set_dom_core(&mut vm, Rc::clone(&core));
+        crate::set_layout_host(&mut vm, Rc::new(DummyLayoutHost));
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            crate::webidl::install_core_bootstrap(scope, g);
+            crate::webidl::install_dom_core(scope, g);
+            crate::webidl::install_html_core(scope, g);
+            crate::webidl::install_streams_and_async(scope, g);
+            crate::webidl::install_cssom_and_elements(scope, g);
+            crate::webidl::install_fetch_and_forms_early(scope, g);
+            crate::webidl::install_persona_and_timers(scope, g);
+            crate::webidl::install_canvas_and_media_early(scope, g);
+            crate::webidl::install_workers_iframes_storage(scope, g);
+            crate::webidl::install_dom_html_apis(scope, g);
+            crate::webidl::install_crypto_net_perf(scope, g);
+            crate::webidl::apply_surface_stage(scope, g);
+            crate::webidl::apply_interface_sweep_stage(scope, g);
+            crate::webidl::install_cssom_svg_gaps(scope, g);
+            crate::webidl::install_tail_and_security(scope, g);
+            crate::webidl::apply_prototype_ladders_and_mixins(scope, g);
+            crate::webidl::apply_final_chrome_shape(scope, g);
+            crate::webidl::run_diting_init(scope, g, true);
+        });
+        (vm, dom, core)
+    }
+
+    #[test]
+    fn speedometer_multi_suite_iframe_retainers_fully_reclaim_across_iterations() {
+        let (mut vm, dom, core) = boot_iframe_vm();
+        let baseline_nodes = dom.len();
+
+        for iter in 0..8 {
+            let css_url = format!("https://speedometer.test/suite-{iter}.css");
+            core.ext_sheets
+                .borrow_mut()
+                .insert(css_url.clone(), format!(".s{iter} {{ color: red; }}"));
+            let js = format!(
+                r#"(() => {{
+                    const f = document.createElement('iframe');
+                    document.body.appendChild(f);
+                    const fw = f.contentWindow;
+                    const fd = f.contentDocument;
+                    const lnk = fd.createElement('link');
+                    lnk.setAttribute('rel', 'stylesheet');
+                    lnk.setAttribute('href', '../suite-{iter}.css');
+                    fd.head.appendChild(lnk);
+                    // Simulate React MessageChannel + Angular zone.js prototype patch +
+                    // Lit adoptedStyleSheets + CustomElement + BroadcastChannel all inside child_ctx.
+                    fw.eval(`
+                        globalThis.__big = new Uint8Array(512 * 1024);
+                        // 1. React scheduler unclosed MessageChannel with onmessage closure
+                        const mc = new MessageChannel();
+                        mc.port1.onmessage = () => globalThis.__big.length;
+                        mc.port2.postMessage('react-work');
+
+                        // 2. Angular zone.js prototype patching on EventTarget / Node / HTMLElement
+                        const etProto = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(document.createElement('div')))));
+                        if (typeof EventTarget !== 'undefined') {{
+                            const origAdd = EventTarget.prototype.addEventListener;
+                            EventTarget.prototype.addEventListener = function(t, fn, o) {{
+                                return origAdd.call(this, t, fn, o);
+                            }};
+                            EventTarget.prototype.__zone_symbol__big = () => globalThis.__big;
+                        }}
+                        etProto.__zone_symbol__et = () => globalThis.__big;
+                        Node.prototype.__zone_symbol__node = () => globalThis.__big;
+                        HTMLElement.prototype.__zone_symbol__el = () => globalThis.__big;
+
+                        // 3. Lit custom element + ShadowRoot.adoptedStyleSheets + detached shadow host
+                        class LitCard extends HTMLElement {{}}
+                        customElements.define('x-lit-{iter}', LitCard);
+                        const sheet = new CSSStyleSheet();
+                        sheet.replaceSync(':host {{ display: block; color: rgb(1,2,3); }} .row {{ padding: 4px; }}');
+                        for (let i = 0; i < 40; i++) {{
+                            const card = document.createElement('x-lit-{iter}');
+                            const sr = card.attachShadow({{ mode: 'open' }});
+                            sr.adoptedStyleSheets = [sheet];
+                            const sp = document.createElement('span');
+                            sp.textContent = 'item-' + i;
+                            sr.appendChild(sp);
+                            document.body.appendChild(card);
+                            if (i === 0) card.remove(); // detached before unload
+                        }}
+
+                        // 4. Unclosed BroadcastChannel
+                        const bc = new BroadcastChannel('sp3-chan-{iter}');
+                        bc.onmessage = () => globalThis.__big.length;
+
+                        // 5. Focused element + ResizeObserver created inside iframe
+                        const btn = document.createElement('button');
+                        document.body.appendChild(btn);
+                        btn.focus();
+                        const ro = new ResizeObserver(() => globalThis.__big.length);
+                        ro.observe(btn);
+                    `);
+                    globalThis.__curIframe = f;
+                    globalThis.__curDoc = fd;
+                    return 'ok';
+                }})()"#
+            );
+            let out = vm.eval_string(&js).expect("iteration script must succeed");
+            assert_eq!(out, "ok");
+            vm.with_scope(|scope| {
+                let g = scope.get_current_context().global(scope);
+                if let Some(fd) = super::prop_obj(scope, g, "__curDoc") {
+                    let u = super::v8_str(
+                        scope,
+                        &format!("https://speedometer.test/suite-{iter}/index.html"),
+                    );
+                    super::set_prop(scope, fd, "_url", u.into());
+                }
+            });
+            vm.eval_string(
+                "(() => { const f = globalThis.__curIframe; delete globalThis.__curIframe; delete globalThis.__curDoc; f.remove(); })()",
+            )
+            .expect("iframe detach must succeed");
+        }
+
+        vm.with_scope(|scope| {
+            diting_runtime::vm::perform_current_microtask_checkpoint(scope);
+        });
+        for _ in 0..3 {
+            vm.with_scope(|scope| {
+                scope.low_memory_notification();
+                crate::dom_wrapper::drain_pending_gc(scope);
+            });
+        }
+
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            // 1. MessagePort registry must be completely empty and sweep timer disarmed.
+            let mp_pk = {
+                let k = istr(scope, b"diting:mp_slot");
+                v8::Private::for_api(scope, Some(k))
+            };
+            if let Some(slot_v) = g.get_private(scope, mp_pk)
+                && let Some(st) = read_patch_slot(scope, slot_v).and_then(as_arr)
+            {
+                let reg_sz = idx_set(scope, st, 1).map(|s| s.size()).unwrap_or(0);
+                assert_eq!(reg_sz, 0, "MessagePort port_reg leaked across iterations");
+                assert!(
+                    !idx_bool(scope, st, 2),
+                    "MessagePort sweep interval must disarm when port_reg is empty"
+                );
+            }
+            // 2. BroadcastChannel registry must be empty.
+            if let Some(bc_reg) = priv_get_map(scope, g, b"diting#s:bc_reg") {
+                assert_eq!(
+                    bc_reg.size(),
+                    0,
+                    "BroadcastChannel registry leaked across iterations"
+                );
+            }
+            // 3. adoptedStyleSheets state & realm flag must be fully reset.
+            if let Some(ast) = priv_get_obj(scope, g, b"diting#g:adoptedState") {
+                assert_eq!(
+                    prop_set(scope, ast, "owners").map(|s| s.size()).unwrap_or(0),
+                    0
+                );
+                assert_eq!(
+                    prop_map(scope, ast, "sheetOwners")
+                        .map(|m| m.size())
+                        .unwrap_or(0),
+                    0
+                );
+                assert_eq!(
+                    prop_map(scope, ast, "lastShadowByHost")
+                        .map(|m| m.size())
+                        .unwrap_or(0),
+                    0
+                );
+            }
+            let has_adopted =
+                crate::realm_state::with_active_realm_ref(scope, |st| st.has_adopted_sheets.get())
+                    .unwrap_or(true);
+            assert!(
+                !has_adopted,
+                "realm.has_adopted_sheets must reset to false once all owners unload"
+            );
+            // 4. CreationRealmRegistry must drop to 0 active realms & 0 tracked nodes.
+            let (active_realms, tracked_nodes) = crate::dom_wrapper::creation_realm_stats(scope);
+            assert_eq!(
+                active_realms, 0,
+                "CreationRealmRegistry leaked disposed RealmProtoEntry (active={active_realms}, nodes={tracked_nodes})"
+            );
+            assert_eq!(
+                tracked_nodes, 0,
+                "CreationRealmRegistry leaked tracked nodes"
+            );
+            // 5. All iframe V8 contexts must be disposed.
+            assert_eq!(
+                crate::webidl::iframe::iframe_context::live_context_count(scope),
+                0
+            );
+        });
+
+        // 6. DomCore & DomTree must be completely clean.
+        assert!(
+            !core.has_ce.get(),
+            "DomCore::has_ce must reset to false when all iframe CEs unload"
+        );
+        assert!(core.ce_state.borrow().is_empty());
+        assert!(core.ce_observed.borrow().is_empty());
+        assert!(
+            core.ext_sheets.borrow().is_empty(),
+            "ext_sheets leaked iframe/adopted CSS: {:?}",
+            core.ext_sheets.borrow().keys().collect::<Vec<_>>()
+        );
+        assert_eq!(dom.shadow_root_count(), 0);
+        assert!(
+            dom.len() <= baseline_nodes + 4,
+            "DomTree leaked nodes: baseline={baseline_nodes}, now={}",
+            dom.len()
+        );
+    }
+
+    #[test]
+    fn iframe_repeated_cycles_reclaim_dom_nodes_without_manual_gc() {
+        let (mut vm, dom, _core) = boot_iframe_vm();
+        let baseline_nodes = dom.len();
+
+        for iter in 0..12 {
+            let js = format!(
+                r#"(() => {{
+                    const f = document.createElement('iframe');
+                    document.body.appendChild(f);
+                    const fw = f.contentWindow;
+                    fw.eval(`
+                        const wrap = document.createElement('div');
+                        document.body.appendChild(wrap);
+                        for (let i = 0; i < 500; i++) {{
+                            const d = document.createElement('div');
+                            d.className = 'row';
+                            d.id = 'r-{iter}-' + i;
+                            if (i < 5) {{
+                                const sr = d.attachShadow({{ mode: 'open' }});
+                                sr.appendChild(document.createElement('span'));
+                            }}
+                            wrap.appendChild(d);
+                        }}
+                    `);
+                    f.remove();
+                    return 'ok';
+                }})()"#
+            );
+            assert_eq!(vm.eval_string(&js).unwrap(), "ok");
+        }
+
+        // NO manual low_memory_notification() here: tiered iframe GC pressure must
+        // keep DomTree nodes & shadow roots bounded automatically across 12 x ~515 nodes!
+        let live_nodes = dom.len();
+        let live_shadows = dom.shadow_root_count();
+        assert!(
+            live_nodes < baseline_nodes + 2_200,
+            "automatic iframe GC pressure did not reclaim DOM nodes across 12 cycles: baseline={baseline_nodes}, live={live_nodes}"
+        );
+        assert!(
+            live_shadows <= 20,
+            "automatic iframe GC pressure did not reclaim shadow roots across 12 cycles: live_shadows={live_shadows}"
+        );
+        let live_ctxs =
+            vm.with_scope(|s| crate::webidl::iframe::iframe_context::live_context_count(s));
+        assert_eq!(live_ctxs, 0);
     }
 }

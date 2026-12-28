@@ -8,8 +8,6 @@ use diting_dom::{DomTree, NodeId};
 
 use super::JsState;
 #[cfg(feature = "screenshot")]
-use super::cssom_value;
-#[cfg(feature = "screenshot")]
 use super::dom::parse_nid;
 #[cfg(feature = "screenshot")]
 pub(crate) use super::dom_style_custom::{
@@ -133,6 +131,53 @@ fn padding_sides_px(style: &diting_css::ComputedStyle) -> [f32; 4] {
 }
 
 #[cfg(feature = "screenshot")]
+#[inline]
+fn is_ua_non_inline_tag(local: &str) -> bool {
+    local.eq_ignore_ascii_case("table")
+        || local.eq_ignore_ascii_case("tr")
+        || local.eq_ignore_ascii_case("td")
+        || local.eq_ignore_ascii_case("th")
+        || local.eq_ignore_ascii_case("thead")
+        || local.eq_ignore_ascii_case("tbody")
+        || local.eq_ignore_ascii_case("tfoot")
+        || local.eq_ignore_ascii_case("col")
+        || local.eq_ignore_ascii_case("colgroup")
+        || local.eq_ignore_ascii_case("caption")
+        || local.eq_ignore_ascii_case("li")
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn computed_display_is_inline_for_client(
+    dom: &DomTree,
+    nid: NodeId,
+    style: &diting_css::ComputedStyle,
+) -> bool {
+    if style.display != Some(diting_css::Display::Inline) || style.display_contents {
+        return false;
+    }
+    if matches!(
+        style.position,
+        Some(diting_css::PositionMode::Absolute | diting_css::PositionMode::Fixed)
+    ) || style.float_side.is_some()
+        || style.parent_blockifies
+    {
+        return false;
+    }
+    if style.display_from_ua
+        && dom
+            .with_node(nid, |n| {
+                n.as_element()
+                    .map(|e| is_ua_non_inline_tag(e.local.as_str()))
+            })
+            .flatten()
+            == Some(true)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(feature = "screenshot")]
 pub(super) fn is_non_replaced_inline(
     dom: &DomTree,
     nid: NodeId,
@@ -150,35 +195,30 @@ pub(super) fn is_non_replaced_inline(
     {
         return false;
     }
-    let tag = dom
-        .with_node(nid, |n| {
-            n.as_element()
-                .map(|e| e.local.to_ascii_lowercase().to_string())
-        })
-        .flatten();
-    let Some(t) = tag.as_deref() else {
-        return false;
-    };
-    if style.display_from_ua && cssom_value::ua_display_cssom(Some(t)).is_some() {
-        return false;
-    }
-    !matches!(
-        t,
-        "img"
-            | "input"
-            | "button"
-            | "select"
-            | "textarea"
-            | "canvas"
-            | "video"
-            | "iframe"
-            | "object"
-            | "embed"
-            | "svg"
-            | "audio"
-            | "progress"
-            | "meter"
-    )
+    dom.with_node(nid, |n| {
+        let t = n.as_element()?.local.as_str();
+        if style.display_from_ua && is_ua_non_inline_tag(t) {
+            return Some(false);
+        }
+        Some(
+            !(t.eq_ignore_ascii_case("img")
+                || t.eq_ignore_ascii_case("input")
+                || t.eq_ignore_ascii_case("button")
+                || t.eq_ignore_ascii_case("select")
+                || t.eq_ignore_ascii_case("textarea")
+                || t.eq_ignore_ascii_case("canvas")
+                || t.eq_ignore_ascii_case("video")
+                || t.eq_ignore_ascii_case("iframe")
+                || t.eq_ignore_ascii_case("object")
+                || t.eq_ignore_ascii_case("embed")
+                || t.eq_ignore_ascii_case("svg")
+                || t.eq_ignore_ascii_case("audio")
+                || t.eq_ignore_ascii_case("progress")
+                || t.eq_ignore_ascii_case("meter")),
+        )
+    })
+    .flatten()
+    .unwrap_or(false)
 }
 
 #[cfg(feature = "screenshot")]
@@ -367,6 +407,59 @@ where
     let ot = ((ly - oy) * inv_z).round() as i32;
     let ol = ((lx - ox) * inv_z).round() as i32;
     [ct, cl, cw, ch, ot, ol]
+}
+
+/// Fast client-box width/height calculation avoiding `sticky_shifts`,
+/// `scroll_offsets`, and `offsetParent` lookups when only `clientWidth` /
+/// `clientHeight` are requested.
+#[cfg(feature = "screenshot")]
+pub(super) fn compute_client_wh_only(
+    dom: &DomTree,
+    nid: NodeId,
+    bw: f32,
+    bh: f32,
+    style: Option<&diting_css::ComputedStyle>,
+) -> (i32, i32) {
+    let zoom = style
+        .map(|s| s.zoom_accum)
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .unwrap_or(1.0);
+    let inv_z = if (zoom - 1.0).abs() > 1e-6 {
+        1.0 / zoom
+    } else {
+        1.0
+    };
+    match style {
+        Some(st) if is_non_replaced_inline(dom, nid, st) => (0, 0),
+        Some(st) => {
+            let [bt, br, bb, bl] = if matches!(st.display, Some(diting_css::Display::Table)) {
+                [0.0; 4]
+            } else {
+                border_sides_px(st)
+            };
+            let [ut, ur, ub, ul] = st
+                .used_scrollbar
+                .map_or([0.0; 4], |u| [u.top, u.right, u.bottom, u.left]);
+            let (in_pt, in_pr, in_pb, in_pl) = if is_text_clip_input(dom, nid) {
+                let [pt, pr, pb, pl] = padding_sides_px(st);
+                if is_vertical_writing_mode(st) {
+                    (pt, 0.0, pb, 0.0)
+                } else {
+                    (0.0, pr, 0.0, pl)
+                }
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            (
+                ((bw - bl - br - ul - ur - in_pl - in_pr).max(0.0) * inv_z).round() as i32,
+                ((bh - bt - bb - ut - ub - in_pt - in_pb).max(0.0) * inv_z).round() as i32,
+            )
+        }
+        None => (
+            (bw.max(0.0) * inv_z).round() as i32,
+            (bh.max(0.0) * inv_z).round() as i32,
+        ),
+    }
 }
 
 #[cfg(feature = "screenshot")]

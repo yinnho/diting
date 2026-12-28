@@ -3,7 +3,20 @@
 //! `fragment_root` is the node whose children are the fragment as written.
 //! `template_contents` is the separate document behind a `<template>`.
 
-use super::{DomTree, NodeData, NodeId};
+use super::{DomTree, Node, NodeData, NodeId};
+
+/// Descriptor for one pre-linked detached node in
+/// [`DomTree::materialize_nodes_batch`]. Relative indices (`usize::MAX` for
+/// none) refer to positions in the input batch slice.
+pub struct BatchNode {
+    pub data: NodeData,
+    pub parent: usize,
+    pub first_child: usize,
+    pub last_child: usize,
+    pub prev_sibling: usize,
+    pub next_sibling: usize,
+    pub child_count: u32,
+}
 
 impl DomTree {
     /// The node whose children are a parsed fragment's top-level nodes: the
@@ -475,7 +488,19 @@ impl DomTree {
             p.child_count = new_children.len() as u32;
         }
 
-        // 4. Update counters, incremental match stamps, and epochs once.
+        // 4. Update counters, dirty bits, incremental match stamps, and epochs once.
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            parent_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+        );
+        for &cid in new_children {
+            super::dirty_bits::mark_dirty_inner(
+                &mut inner,
+                cid,
+                super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF,
+            );
+        }
         if anc.connected {
             inner.inline_style_count = inner
                 .inline_style_count
@@ -513,6 +538,116 @@ impl DomTree {
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         Some((old_children, anc.connected))
+    }
+
+    /// Allocate and link a pre-built forest of detached nodes in a single
+    /// `RefCell` borrow, translating relative indices (`usize::MAX` for none)
+    /// into the newly allocated [`NodeId`]s.
+    ///
+    /// Drains `nodes` (preserving its allocation for caller scratch reuse),
+    /// populates `ids_out` parallel to the drained input, and appends every
+    /// top-level root (`parent == usize::MAX`) to `top_roots_out`.
+    pub fn materialize_nodes_batch(
+        &self,
+        nodes: &mut Vec<BatchNode>,
+        ids_out: &mut Vec<NodeId>,
+        top_roots_out: &mut Vec<NodeId>,
+    ) {
+        ids_out.clear();
+        top_roots_out.clear();
+        let n = nodes.len();
+        if n == 0 {
+            return;
+        }
+        ids_out.reserve(n);
+        let mut inner = self.inner.borrow_mut();
+
+        // Pass 1: reserve/pop all `n` arena slots up front so Pass 2 can wire
+        // parent/child/sibling links directly without a second borrow or
+        // per-node `with_node_mut` churn.
+        let need_fresh = n.saturating_sub(inner.free_list.len());
+        if need_fresh > 0 {
+            inner.nodes.reserve(need_fresh);
+            inner.generations.reserve(need_fresh);
+            inner.attr_revs.reserve(need_fresh);
+            inner.dirty_bits.reserve(need_fresh);
+        }
+        for _ in 0..n {
+            let slot = if let Some(slot) = inner.free_list.pop() {
+                super::dirty_bits::clear_slot(&mut inner, slot as usize);
+                slot
+            } else {
+                let idx = inner.nodes.len() as u32;
+                inner.nodes.push(None);
+                inner.generations.push(0);
+                inner.attr_revs.push(0);
+                super::dirty_bits::ensure_slot(&mut inner, idx as usize);
+                idx
+            };
+            let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
+            ids_out.push(id);
+        }
+
+        // Pass 2: move `NodeData` into arena slots with wired relative links
+        // and maintain `base_ever` + `id_index` parity with `new_node`.
+        for (i, spec) in nodes.drain(..).enumerate() {
+            let id = ids_out[i];
+            if let NodeData::Element { ref name, .. } = spec.data
+                && name.local.as_str() == "base"
+            {
+                inner.base_ever = true;
+            }
+            if let NodeData::Element { ref attrs, .. } = spec.data
+                && let Some(id_attr) = attrs
+                    .iter()
+                    .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == "id")
+                && !id_attr.value.is_empty()
+            {
+                if let Some(&existing) = inner.id_index.get(&id_attr.value) {
+                    if existing != id {
+                        inner.id_index.remove(&id_attr.value);
+                        inner.dup_ids.insert(id_attr.value.clone());
+                    }
+                } else if !inner.dup_ids.contains(&id_attr.value) {
+                    inner.id_index.insert(id_attr.value.clone(), id);
+                }
+            }
+            let resolve = |idx: usize| -> Option<NodeId> {
+                if idx == usize::MAX {
+                    None
+                } else {
+                    ids_out.get(idx).copied()
+                }
+            };
+            let parent = resolve(spec.parent);
+            if parent.is_none() {
+                top_roots_out.push(id);
+            }
+            let first_child = resolve(spec.first_child);
+            let last_child = resolve(spec.last_child);
+            let prev_sibling = if parent.is_some() {
+                resolve(spec.prev_sibling)
+            } else {
+                None
+            };
+            let next_sibling = if parent.is_some() {
+                resolve(spec.next_sibling)
+            } else {
+                None
+            };
+            inner.nodes[id.index()] = Some(Node {
+                parent,
+                first_child,
+                last_child,
+                prev_sibling,
+                next_sibling,
+                child_count: spec.child_count,
+                data: spec.data,
+            });
+        }
+        inner.live_nodes += n;
+        inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
 }
 
@@ -602,5 +737,149 @@ mod tests {
         let with_id = make_el(&tree, "div", &[("id", "named")]);
         assert!(tree.replace_children_fast(box_el, &[with_id]).is_none());
         assert_eq!(tree.children(box_el), orig);
+    }
+
+    #[test]
+    fn materialize_nodes_batch_wires_hierarchy_ids_and_reuses_free_slots() {
+        let tree = parse_html("<html><body><div id='keep'></div></body></html>");
+        let tmp = make_el(&tree, "span", &[]);
+        tree.free_subtree(tmp);
+
+        let mk_el_data = |tag: &str, id: Option<&str>| -> NodeData {
+            let mut attrs = Vec::new();
+            if let Some(idv) = id {
+                attrs.push(crate::tree::Attribute {
+                    name: QualName::new(None, ns!(), LocalName::from("id")),
+                    value: idv.to_string(),
+                });
+            }
+            NodeData::Element {
+                name: QualName::new(None, ns!(html), LocalName::from(tag)),
+                attrs,
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            }
+        };
+
+        // Two top-level roots: [0]=<section id="s1"> with children [1]=<p> and [2]=text,
+        // and [3]=<div id="s2"> (empty).
+        let mut specs = vec![
+            BatchNode {
+                data: mk_el_data("section", Some("s1")),
+                parent: usize::MAX,
+                first_child: 1,
+                last_child: 2,
+                prev_sibling: usize::MAX,
+                next_sibling: usize::MAX,
+                child_count: 2,
+            },
+            BatchNode {
+                data: mk_el_data("p", Some("p1")),
+                parent: 0,
+                first_child: usize::MAX,
+                last_child: usize::MAX,
+                prev_sibling: usize::MAX,
+                next_sibling: 2,
+                child_count: 0,
+            },
+            BatchNode {
+                data: NodeData::Text {
+                    contents: "hello".into(),
+                },
+                parent: 0,
+                first_child: usize::MAX,
+                last_child: usize::MAX,
+                prev_sibling: 1,
+                next_sibling: usize::MAX,
+                child_count: 0,
+            },
+            BatchNode {
+                data: mk_el_data("div", Some("s2")),
+                parent: usize::MAX,
+                first_child: usize::MAX,
+                last_child: usize::MAX,
+                prev_sibling: usize::MAX,
+                next_sibling: usize::MAX,
+                child_count: 0,
+            },
+        ];
+        let mut ids = Vec::new();
+        let mut roots = Vec::new();
+        tree.materialize_nodes_batch(&mut specs, &mut ids, &mut roots);
+        assert_eq!(ids.len(), 4);
+        assert_eq!(roots, vec![ids[0], ids[3]]);
+        assert_eq!(tree.children(ids[0]), vec![ids[1], ids[2]]);
+        assert_eq!(tree.get_node(ids[1]).unwrap().parent, Some(ids[0]));
+        assert_eq!(tree.get_node(ids[2]).unwrap().prev_sibling, Some(ids[1]));
+        assert_eq!(tree.get_element_by_id("s1"), None);
+        let body = tree.query_selector("body").unwrap().unwrap();
+        for &r in &roots {
+            tree.append_child(body, r);
+        }
+        assert_eq!(tree.get_element_by_id("s1"), Some(ids[0]));
+        assert_eq!(tree.get_element_by_id("p1"), Some(ids[1]));
+        assert_eq!(tree.get_element_by_id("s2"), Some(ids[3]));
+    }
+
+    #[test]
+    fn cached_shadow_queries_and_detached_free_subtree_epochs_stay_exact() {
+        let tree = parse_html("<html><body><div id='host'></div></body></html>");
+        let host = tree.get_element_by_id("host").unwrap();
+        let html = tree.query_selector("html").unwrap().unwrap();
+        assert!(!tree.has_connected_shadow_roots());
+        assert!(!tree.subtree_has_shadow_roots(html));
+
+        // Attach shadow root to connected host -> both queries flip to true.
+        let sr = tree
+            .attach_shadow_root(host, crate::ShadowRootMode::Open)
+            .unwrap();
+        assert!(tree.has_connected_shadow_roots());
+        assert!(tree.subtree_has_shadow_roots(html));
+
+        // Detached subdoc with its own shadow root.
+        let sub_html = make_el(&tree, "html", &[]);
+        let sub_host = make_el(&tree, "div", &[]);
+        tree.append_child(sub_html, sub_host);
+        assert!(!tree.subtree_has_shadow_roots(sub_html));
+        let _sub_sr = tree
+            .attach_shadow_root(sub_host, crate::ShadowRootMode::Open)
+            .unwrap();
+        assert!(tree.subtree_has_shadow_roots(sub_html));
+
+        // Detach connected host -> has_connected_shadow_roots flips back to false,
+        // while sub_html still reports true.
+        tree.remove(host);
+        assert!(!tree.has_connected_shadow_roots());
+        assert!(!tree.subtree_has_shadow_roots(html));
+        assert!(tree.subtree_has_shadow_roots(sub_html));
+        let _ = sr;
+
+        // Freeing an already-detached dead node must NOT bump within_epoch or
+        // within_stylesheet_epoch (preserving live iframe layout/sheet caches!).
+        let dead = make_el(&tree, "div", &[]);
+        let dead_child = make_el(&tree, "span", &[]);
+        tree.append_child(dead, dead_child);
+        let we_before = tree.within_epoch();
+        let wse_before = tree.within_stylesheet_epoch();
+        let wst_before = tree.within_structure_epoch();
+        tree.free_subtree(dead);
+        assert_eq!(tree.within_epoch(), we_before);
+        assert_eq!(tree.within_stylesheet_epoch(), wse_before);
+        assert_eq!(tree.within_structure_epoch(), wst_before);
+
+        // Pure checkbox live_checked toggle via with_node_mut must stamp
+        // DIRTY_STYLE_SELF only (not DIRTY_LAYOUT_SELF).
+        let chk = make_el(&tree, "input", &[("type", "checkbox")]);
+        let body = tree.query_selector("body").unwrap().unwrap();
+        tree.append_child(body, chk);
+        tree.clear_dirty_subtree(tree.document(), crate::tree::DIRTY_ALL_MASK);
+        tree.with_node_mut(chk, |n| {
+            n.set_live_checked(true);
+        });
+        assert_ne!(tree.dirty_bits(chk) & crate::tree::DIRTY_STYLE_SELF, 0);
+        assert_eq!(tree.dirty_bits(chk) & crate::tree::DIRTY_LAYOUT_SELF, 0);
     }
 }

@@ -121,6 +121,7 @@ pub(crate) struct IframeContextRegistry {
     disposed_since_gc: u32,
     disposed_dom_nodes: usize,
     last_pressure_at: Option<std::time::Instant>,
+    pending_gc_critical: bool,
 }
 
 impl IframeContextRegistry {
@@ -129,6 +130,7 @@ impl IframeContextRegistry {
         self.disposed_since_gc = 0;
         self.disposed_dom_nodes = 0;
         self.last_pressure_at = None;
+        self.pending_gc_critical = false;
         let drained: Vec<v8::Global<v8::Context>> = self.contexts.drain().map(|(_, c)| c).collect();
         for ctx_g in drained {
             let local_ctx = Local::new(scope, &ctx_g);
@@ -151,16 +153,19 @@ impl IframeContextRegistry {
         self.disposed_since_gc = 0;
         self.disposed_dom_nodes = 0;
         self.last_pressure_at = None;
+        self.pending_gc_critical = false;
     }
 
     fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) -> bool {
         const HIGH_MEM_BYTES: usize = 256 * 1024 * 1024;
-        const MID_MEM_BYTES: usize = 96 * 1024 * 1024;
-        const DOM_NODE_PRESSURE: usize = 1_500;
-        const DOM_NODE_FORCE: usize = 3_500;
-        const DISPOSED_CTX_PRESSURE: u32 = 4;
-        const MID_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(120);
-        const HIGH_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
+        const MID_MEM_BYTES: usize = 160 * 1024 * 1024;
+        const DOM_NODE_MODERATE: usize = 1_500;
+        const DOM_NODE_MODERATE_FORCE: usize = 2_000;
+        const DOM_NODE_CRITICAL: usize = 25_000;
+        const DISPOSED_CTX_MODERATE: u32 = 10;
+        const MODERATE_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(120);
+        const CTX_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(400);
+        const HIGH_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(750);
         self.modules.remove(&id);
         let mut should_pressure = false;
         if let Some(ctx_g) = self.contexts.remove(&id) {
@@ -171,23 +176,29 @@ impl IframeContextRegistry {
             }
             drop(ctx_g);
             scope.context_disposed_notification(v8::ContextDependants::SomeDependants);
+            // Always drain already-collected DOM subtrees cheaply without STW GC.
+            let _ = crate::dom_wrapper::drain_pending_gc(scope);
             self.disposed_since_gc = self.disposed_since_gc.saturating_add(1);
             let hs = scope.get_heap_statistics();
             let live_bytes = hs.used_heap_size().saturating_add(hs.external_memory());
-            let pressure_bytes = live_bytes.max(hs.total_heap_size());
             let elapsed_ok =
                 |cd: std::time::Duration| self.last_pressure_at.is_none_or(|t| t.elapsed() >= cd);
-            if self.disposed_dom_nodes >= DOM_NODE_FORCE
-                || (self.disposed_dom_nodes >= DOM_NODE_PRESSURE && elapsed_ok(MID_COOLDOWN))
-                || (self.disposed_since_gc >= DISPOSED_CTX_PRESSURE && elapsed_ok(MID_COOLDOWN))
-                || (self.disposed_since_gc >= 2
-                    && pressure_bytes > MID_MEM_BYTES
-                    && elapsed_ok(MID_COOLDOWN))
-                || (live_bytes > HIGH_MEM_BYTES && elapsed_ok(HIGH_COOLDOWN))
-            {
+            let critical = self.disposed_dom_nodes >= DOM_NODE_CRITICAL
+                || (live_bytes > HIGH_MEM_BYTES && elapsed_ok(HIGH_COOLDOWN));
+            let moderate = !critical
+                && (self.disposed_dom_nodes >= DOM_NODE_MODERATE_FORCE
+                    || (self.disposed_dom_nodes >= DOM_NODE_MODERATE
+                        && elapsed_ok(MODERATE_COOLDOWN))
+                    || (self.disposed_since_gc >= DISPOSED_CTX_MODERATE
+                        && elapsed_ok(CTX_COOLDOWN))
+                    || (self.disposed_since_gc >= 3
+                        && live_bytes > MID_MEM_BYTES
+                        && elapsed_ok(CTX_COOLDOWN)));
+            if critical || moderate {
                 self.disposed_since_gc = 0;
                 self.disposed_dom_nodes = 0;
                 self.last_pressure_at = Some(std::time::Instant::now());
+                self.pending_gc_critical |= critical;
                 should_pressure = true;
             }
         }
@@ -1062,15 +1073,29 @@ pub(super) fn note_disposed_iframe_dom_nodes(scope: &v8::PinScope<'_, '_>, count
     }
 }
 
-/// Run full V8 compaction + `DomTree::free_subtree` drain + OS allocator
-/// reclamation after an inner `HandleScope` holding disposed iframe objects has
-/// dropped.
+/// Run tiered V8 GC pressure + `DomTree::free_subtree` drain after an inner
+/// `HandleScope` holding disposed iframe objects has dropped. Uses lightweight
+/// `MemoryPressureLevel::Moderate` (preserving compiled JIT/TurboFan code) by
+/// default, escalating to full `low_memory_notification()` + allocator release
+/// only under genuine high-memory / extreme-node pressure.
 pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
-    scope.low_memory_notification();
-    let _ = crate::dom_wrapper::drain_pending_gc(scope);
-    let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
-        h.release_allocator_memory();
+    let critical = iframe_ctx_reg(scope).is_some_and(|reg| {
+        let mut borrow = reg.borrow_mut();
+        std::mem::take(&mut borrow.pending_gc_critical)
     });
+    if critical {
+        scope.low_memory_notification();
+        crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.release_allocator_memory();
+        });
+    } else {
+        scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+        if !crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1) {
+            scope.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+            let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+        }
+    }
 }
 
 /// Deterministically clear all V8 slots and dispose the child `v8::Context`

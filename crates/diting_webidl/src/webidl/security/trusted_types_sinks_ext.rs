@@ -4,7 +4,15 @@
 //! `TrustedTypePolicy` `DOMString` coercion, `Document.{open,write,writeln}`,
 //! and dynamic `<meta http-equiv="Content-Security-Policy">` enforcement.
 
+#[path = "trusted_types_sinks_fast.rs"]
+mod fast;
+
 use super::{get_proto_obj, wrap_accessor_getter, wrap_accessor_setter, wrap_method};
+pub(super) use fast::scan_head_meta_csp;
+use fast::{
+    is_clean_tt_insert_arg, is_clean_tt_insert_parent, is_non_script_zero_tid_elem,
+    scan_iframe_head_meta_csp, tt_zero_tid_pair_clean,
+};
 use std::cell::Cell;
 
 thread_local! {
@@ -31,7 +39,7 @@ fn with_script_tt_rewrite<R>(f: impl FnOnce() -> R) -> R {
 use crate::dom_wrapper::{
     DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
     DOM_BRAND_TEXT, HTML_TAG_HEAD, HTML_TAG_IFRAME, HTML_TAG_LINK, HTML_TAG_SCRIPT,
-    dom_brand_tag_id, dom_node_brand,
+    dom_brand_tag_id,
 };
 use crate::webidl::core::convert::{illegal_invocation, new_dom_exception};
 use crate::webidl::core::v8_util::{
@@ -57,7 +65,6 @@ use crate::webidl::worker::worker_core::call_method;
 use v8::Local;
 
 const PRIV_NNM_OWNER: &[u8] = b"diting#tt_nnm_owner";
-const PRIV_META_CSP_APPLIED: &str = "diting#meta_csp_applied";
 const PRIV_CACHED_HEAD: &str = "diting#tt_cached_head";
 const PRIV_IFRAME_TT_FACTORY: &str = "diting#iframe_tt_factory";
 
@@ -94,101 +101,6 @@ pub(super) fn is_doc_head(
     };
     let _ = global.set_private(scope, pk, head);
     el.strict_equals(head)
-}
-
-pub(super) fn scan_head_meta_csp(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    head: Local<'_, v8::Object>,
-) {
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
-    let sel = v8_str(scope, "meta[http-equiv]");
-    let Some(metas) = call_method(scope, head, "querySelectorAll", &[sel.into()]).and_then(as_obj)
-    else {
-        return;
-    };
-    let len = prop_u32(scope, metas, "length").unwrap_or(0);
-    if len == 0 {
-        return;
-    }
-    let applied_pk = priv_key(scope, PRIV_META_CSP_APPLIED);
-    let he_k = v8_str(scope, "http-equiv");
-    let ct_k = v8_str(scope, "content");
-    let tv = v8::Boolean::new(scope, true);
-    for i in 0..len {
-        let Some(m) = idx_obj(scope, metas, i) else {
-            continue;
-        };
-        if m.has_private(scope, applied_pk) == Some(true) {
-            continue;
-        }
-        let he = call_method(scope, m, "getAttribute", &[he_k.into()])
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        if !he.trim().eq_ignore_ascii_case("content-security-policy") {
-            continue;
-        }
-        let content = call_method(scope, m, "getAttribute", &[ct_k.into()])
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let _ = m.set_private(scope, applied_pk, tv.into());
-        if !content.trim().is_empty() {
-            let cv = v8_str(scope, &content);
-            let nid = crate::dom_wrapper::dom_node_nid(scope, m).unwrap_or(0) as u32;
-            let nv = v8::Integer::new_from_unsigned(scope, nid);
-            let _ = call_method(scope, ops, "op_csp_add_meta", &[cv.into(), nv.into()]);
-        }
-    }
-}
-
-fn scan_iframe_head_meta_csp(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    iframe_doc: Local<'_, v8::Object>,
-    head: Local<'_, v8::Object>,
-) {
-    let sel = v8_str(scope, "meta[http-equiv]");
-    let Some(metas) = call_method(scope, head, "querySelectorAll", &[sel.into()]).and_then(as_obj)
-    else {
-        return;
-    };
-    let len = prop_u32(scope, metas, "length").unwrap_or(0);
-    if len == 0 {
-        return;
-    }
-    let applied_pk = priv_key(scope, PRIV_META_CSP_APPLIED);
-    let he_k = v8_str(scope, "http-equiv");
-    let ct_k = v8_str(scope, "content");
-    let tv = v8::Boolean::new(scope, true);
-    for i in 0..len {
-        let Some(m) = idx_obj(scope, metas, i) else {
-            continue;
-        };
-        if m.has_private(scope, applied_pk) == Some(true) {
-            continue;
-        }
-        let he = call_method(scope, m, "getAttribute", &[he_k.into()])
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        if !he.trim().eq_ignore_ascii_case("content-security-policy") {
-            continue;
-        }
-        let content = call_method(scope, m, "getAttribute", &[ct_k.into()])
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let _ = m.set_private(scope, applied_pk, tv.into());
-        if !content.trim().is_empty() {
-            crate::webidl::security::csp_report::append_iframe_meta_csp(
-                scope, global, iframe_doc, &content,
-            );
-        }
-    }
 }
 
 pub(super) fn lookup_nnm_owner<'s>(
@@ -257,39 +169,6 @@ fn unpack_tt_slot<'s>(
 ) -> Local<'s, v8::Value> {
     let packed = data_v.int32_value(scope).unwrap_or(0);
     v8::Integer::new(scope, packed & 0xF_FFFF).into()
-}
-
-#[inline]
-fn is_clean_tt_insert_parent(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> bool {
-    let Some(b) = dom_node_brand(scope, obj) else {
-        return false;
-    };
-    if (b & DOM_BRAND_FRAGMENT) != 0 && (b & DOM_BRAND_SHADOW_ROOT) == 0 {
-        return true;
-    }
-    if (b & DOM_BRAND_ELEMENT) != 0 {
-        let tid = dom_brand_tag_id(b);
-        return tid != 0 && tid != HTML_TAG_SCRIPT && tid != HTML_TAG_HEAD;
-    }
-    false
-}
-
-#[inline]
-fn is_clean_tt_insert_arg(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
-    let Ok(obj) = Local::<v8::Object>::try_from(val) else {
-        return false;
-    };
-    let Some(b) = dom_node_brand(scope, obj) else {
-        return false;
-    };
-    if (b & DOM_BRAND_ELEMENT) != 0 {
-        let tid = dom_brand_tag_id(b);
-        return tid != 0
-            && tid != HTML_TAG_SCRIPT
-            && tid != HTML_TAG_IFRAME
-            && tid != HTML_TAG_LINK;
-    }
-    (b & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT | DOM_BRAND_FRAGMENT)) != 0
 }
 
 fn wrap_accessor_setter_tagged(
@@ -388,7 +267,9 @@ fn fast_tt_node_text_content_set_slow(
         && (brand & DOM_BRAND_ELEMENT) != 0
     {
         let tid = dom_brand_tag_id(brand);
-        if tid != 0 && tid != HTML_TAG_SCRIPT {
+        if (tid != 0 && tid != HTML_TAG_SCRIPT)
+            || (tid == 0 && is_non_script_zero_tid_elem(scope, nid))
+        {
             crate::webidl::dom::domcore_node::node_text_content_set_elem_packed(
                 scope, recv, nid, tid, val,
             );
@@ -413,8 +294,7 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
             && nid >= 0
         {
             let tid = dom_brand_tag_id(brand);
-            if tid != 0
-                && tid != HTML_TAG_SCRIPT
+            if tid != HTML_TAG_SCRIPT
                 && tid != crate::dom_wrapper::HTML_TAG_STYLE
                 && let Ok(s) = Local::<v8::String>::try_from(val)
             {
@@ -426,6 +306,18 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
                     let addr = diting_runtime::isolate_identity(isolate);
                     let mut detached_text = Vec::new();
                     if crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
+                        if tid == 0
+                            && dom.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                                matches!(
+                                    &n.data,
+                                    diting_dom::NodeData::Element { name, .. }
+                                        if !name.local.as_str().eq_ignore_ascii_case("script")
+                                            && !name.local.as_str().eq_ignore_ascii_case("style")
+                                )
+                            }) != Some(true)
+                        {
+                            return false;
+                        }
                         c.set_element_text_fast_checked(
                             dom,
                             h,
@@ -473,19 +365,22 @@ webidl_cb!(
     pub(crate) fn cb_tt_node_text_content_set(scope, args) {
         let this = args.this();
         if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-            && (brand & DOM_BRAND_ELEMENT) != 0 {
-                let tid = dom_brand_tag_id(brand);
-                if tid != 0 && tid != HTML_TAG_SCRIPT {
-                    crate::webidl::dom::domcore_node::node_text_content_set_elem_packed(
-                        scope,
-                        this,
-                        nid,
-                        tid,
-                        args.get(0),
-                    );
-                    return;
-                }
+            && (brand & DOM_BRAND_ELEMENT) != 0
+        {
+            let tid = dom_brand_tag_id(brand);
+            if (tid != 0 && tid != HTML_TAG_SCRIPT)
+                || (tid == 0 && is_non_script_zero_tid_elem(scope, nid))
+            {
+                crate::webidl::dom::domcore_node::node_text_content_set_elem_packed(
+                    scope,
+                    this,
+                    nid,
+                    tid,
+                    args.get(0),
+                );
+                return;
             }
+        }
         tt_drop_script_trust_slow(scope, this, args.data(), args.get(0));
     }
 );
@@ -989,22 +884,35 @@ webidl_cb!(
                     crate::dom_wrapper::dom_node_nid_and_brand_fast(this),
                     crate::dom_wrapper::dom_node_nid_and_brand_fast(child_obj),
                 ) {
+                    let mut p_zero_nid = None;
                     let clean_parent = ((pbrand & DOM_BRAND_FRAGMENT) != 0
                         && (pbrand & DOM_BRAND_SHADOW_ROOT) == 0)
                         || ((pbrand & DOM_BRAND_ELEMENT) != 0 && {
                             let tid = dom_brand_tag_id(pbrand);
-                            tid != 0 && tid != HTML_TAG_SCRIPT && tid != HTML_TAG_HEAD
+                            if tid != 0 {
+                                tid != HTML_TAG_SCRIPT && tid != HTML_TAG_HEAD
+                            } else {
+                                p_zero_nid = Some(pnid);
+                                true
+                            }
                         });
+                    let mut c_zero_nid = None;
                     let clean_child = if (cbrand & DOM_BRAND_ELEMENT) != 0 {
                         let tid = dom_brand_tag_id(cbrand);
-                        tid != 0
-                            && tid != HTML_TAG_SCRIPT
-                            && tid != HTML_TAG_IFRAME
-                            && tid != HTML_TAG_LINK
+                        if tid != 0 {
+                            tid != HTML_TAG_SCRIPT && tid != HTML_TAG_IFRAME && tid != HTML_TAG_LINK
+                        } else {
+                            c_zero_nid = Some(cnid);
+                            true
+                        }
                     } else {
                         (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT | DOM_BRAND_FRAGMENT)) != 0
                     };
-                    if clean_parent && clean_child {
+                    if clean_parent
+                        && clean_child
+                        && ((p_zero_nid.is_none() && c_zero_nid.is_none())
+                            || tt_zero_tid_pair_clean(scope, p_zero_nid, c_zero_nid))
+                    {
                         if crate::webidl::dom::dom_tokens_life::try_append_child_detached_packed(
                             scope, pnid, pbrand, cnid, cbrand,
                         ) {

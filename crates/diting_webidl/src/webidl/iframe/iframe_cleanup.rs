@@ -22,12 +22,11 @@ use crate::webidl::anim::anim_lifecycle::{
 };
 use crate::webidl::anim::anim_state::eff_slot_of;
 use crate::webidl::core::v8_util::{
-    as_arr, as_map, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_map, idx_obj, idx_set,
-    priv_delete, priv_get, priv_get_arr, priv_get_map, priv_get_obj, priv_get_val_obj, priv_has,
-    priv_set, prop_arr, prop_fn, prop_map, prop_obj, prop_set, set_prop_bool, set_prop_i32,
+    as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_map, idx_obj, idx_set, priv_delete, priv_get,
+    priv_get_arr, priv_get_map, priv_get_obj, priv_get_val_obj, priv_has, priv_set, prop_arr,
+    prop_fn, prop_map, prop_obj, prop_set, set_prop_bool, set_prop_i32,
 };
 use crate::webidl::core::value_families::call_method;
-use crate::webidl::dom::custom_elements_core::ST_REG_OBJECTS;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::perf::perf_entries::{ST_PO_LIVE, read_st as read_perf_st};
 use crate::webidl::perf::timer_wheel::{
@@ -41,6 +40,7 @@ const PRIV_IFRAME_DOM_PURGED: &[u8] = b"diting#iframeDomPurged";
 struct SubtreeInfo {
     all_nids: HashSet<u32>,
     shadow_host_nids: Vec<u32>,
+    link_hrefs: Vec<String>,
 }
 
 fn collect_iframe_subtree_info(scope: &v8::PinScope<'_, '_>, root_nid: i32) -> SubtreeInfo {
@@ -65,11 +65,24 @@ fn collect_iframe_subtree_info(scope: &v8::PinScope<'_, '_>, root_nid: i32) -> S
                     child = view.get(cid).and_then(|c| c.next_sibling);
                 }
                 if let NodeData::Element {
-                    template_contents: Some(tc),
+                    name,
+                    attrs,
+                    template_contents,
                     ..
                 } = &node.data
                 {
-                    stack.push(*tc);
+                    if let Some(tc) = template_contents {
+                        stack.push(*tc);
+                    }
+                    if str::eq_ignore_ascii_case(&name.local, "link")
+                        && let Some(href) = attrs
+                            .iter()
+                            .find(|a| str::eq_ignore_ascii_case(&a.name.local, "href"))
+                            .map(|a| a.value.trim())
+                        && !href.is_empty()
+                    {
+                        info.link_hrefs.push(href.to_string());
+                    }
                 }
             }
             if let Some(sr) = view.shadow_root(id) {
@@ -91,6 +104,18 @@ pub(super) fn is_val_from_iframe<'s>(
     let Some(obj) = as_obj(val) else {
         return false;
     };
+    if let Some(win) = win_opt {
+        if obj.strict_equals(win.into()) {
+            return true;
+        }
+        if priv_get_obj(scope, obj, super::iframe_win_native::PRIV_FN_REALM_WIN).is_some_and(|w| {
+            w.strict_equals(win.into())
+                || priv_get(scope, w, super::iframe_context::PRIV_IFRAME_DISPOSED)
+                    .is_some_and(|v| v.boolean_value(scope))
+        }) {
+            return true;
+        }
+    }
     if let Some(child_ctx) = child_ctx_opt
         && obj
             .get_creation_context(scope)
@@ -112,13 +137,19 @@ pub(super) fn is_node_in_unloaded_iframe(
     node_obj: Local<'_, v8::Object>,
     subtree_nids: &HashSet<u32>,
     old_doc_opt: Option<Local<'_, v8::Object>>,
+    disposed_rid: u32,
 ) -> bool {
-    if !subtree_nids.is_empty()
+    if (!subtree_nids.is_empty() || disposed_rid != 0)
         && let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, node_obj)
         && nid >= 0
-        && subtree_nids.contains(&(nid as u32))
     {
-        return true;
+        if !subtree_nids.is_empty() && subtree_nids.contains(&(nid as u32)) {
+            return true;
+        }
+        if disposed_rid != 0 && crate::dom_wrapper::node_creation_realm(scope, nid) == disposed_rid
+        {
+            return true;
+        }
     }
     if let Some(old_doc) = old_doc_opt {
         if node_obj.strict_equals(old_doc.into()) {
@@ -132,12 +163,18 @@ pub(super) fn is_node_in_unloaded_iframe(
         }
     }
     if let Some(host) = prop_obj(scope, node_obj, "host") {
-        if !subtree_nids.is_empty()
+        if (!subtree_nids.is_empty() || disposed_rid != 0)
             && let Some(hnid) = crate::dom_wrapper::dom_node_nid(scope, host)
             && hnid >= 0
-            && subtree_nids.contains(&(hnid as u32))
         {
-            return true;
+            if !subtree_nids.is_empty() && subtree_nids.contains(&(hnid as u32)) {
+                return true;
+            }
+            if disposed_rid != 0
+                && crate::dom_wrapper::node_creation_realm(scope, hnid) == disposed_rid
+            {
+                return true;
+            }
         }
         if let Some(old_doc) = old_doc_opt
             && prop_obj(scope, host, "_ownerDoc")
@@ -219,6 +256,7 @@ fn cleanup_resize_observers(
     child_ctx_opt: Option<Local<'_, v8::Context>>,
     old_doc_opt: Option<Local<'_, v8::Object>>,
     subtree_nids: &HashSet<u32>,
+    disposed_rid: u32,
 ) {
     let Some(ctx) = priv_get_arr(scope, top_global, b"diting#g:ro_ctx") else {
         return;
@@ -256,7 +294,7 @@ fn cleanup_resize_observers(
             continue;
         }
         let mut drop_ro = false;
-        if (!subtree_nids.is_empty() || old_doc_opt.is_some())
+        if (!subtree_nids.is_empty() || old_doc_opt.is_some() || disposed_rid != 0)
             && let Some(targets) = prop_set(scope, ro, "_targets")
             && targets.size() > 0
         {
@@ -264,7 +302,13 @@ fn cleanup_resize_observers(
             let mut dead_els: Vec<Local<v8::Value>> = Vec::new();
             for j in 0..tarr.length() {
                 if let Some(el) = idx_obj(scope, tarr, j)
-                    && is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt)
+                    && is_node_in_unloaded_iframe(
+                        scope,
+                        el,
+                        subtree_nids,
+                        old_doc_opt,
+                        disposed_rid,
+                    )
                 {
                     dead_els.push(el.into());
                 }
@@ -333,6 +377,7 @@ fn cleanup_intersection_observers(
     child_ctx_opt: Option<Local<'_, v8::Context>>,
     old_doc_opt: Option<Local<'_, v8::Object>>,
     subtree_nids: &HashSet<u32>,
+    disposed_rid: u32,
 ) {
     let Some(ctx_arr) = priv_get_arr(scope, top_global, b"diting#g:io_ctx") else {
         return;
@@ -364,8 +409,9 @@ fn cleanup_intersection_observers(
             is_val_from_iframe(scope, top_global, cb.into(), win_opt, child_ctx_opt)
         });
         let obs_matches = is_val_from_iframe(scope, top_global, obs.into(), win_opt, child_ctx_opt);
-        let root_matches = prop_obj(scope, st, "root")
-            .is_some_and(|r| is_node_in_unloaded_iframe(scope, r, subtree_nids, old_doc_opt));
+        let root_matches = prop_obj(scope, st, "root").is_some_and(|r| {
+            is_node_in_unloaded_iframe(scope, r, subtree_nids, old_doc_opt, disposed_rid)
+        });
         if owner_matches || cb_matches || obs_matches || root_matches {
             set_prop_bool(scope, st, "connected", false);
             set_prop_bool(scope, st, "queued", false);
@@ -387,7 +433,7 @@ fn cleanup_intersection_observers(
             continue;
         }
         let mut drop_io = false;
-        if (!subtree_nids.is_empty() || old_doc_opt.is_some())
+        if (!subtree_nids.is_empty() || old_doc_opt.is_some() || disposed_rid != 0)
             && let Some(tset) = prop_set(scope, st, "targets")
             && tset.size() > 0
         {
@@ -395,7 +441,13 @@ fn cleanup_intersection_observers(
             let mut dead_els: Vec<Local<v8::Value>> = Vec::new();
             for j in 0..tarr.length() {
                 if let Some(el) = idx_obj(scope, tarr, j)
-                    && is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt)
+                    && is_node_in_unloaded_iframe(
+                        scope,
+                        el,
+                        subtree_nids,
+                        old_doc_opt,
+                        disposed_rid,
+                    )
                 {
                     dead_els.push(el.into());
                 }
@@ -587,93 +639,6 @@ fn cleanup_media_query_lists(
     }
 }
 
-fn cleanup_adopted_stylesheets(
-    scope: &mut v8::PinScope<'_, '_>,
-    top_global: Local<'_, v8::Object>,
-    old_doc_opt: Option<Local<'_, v8::Object>>,
-    subtree_nids: &HashSet<u32>,
-    shadow_host_nids: &[u32],
-) {
-    let Some(state) = priv_get_obj(scope, top_global, b"diting#g:adoptedState") else {
-        return;
-    };
-    let mut dead_owners: Vec<Local<v8::Object>> = Vec::new();
-    let mut removed_shadow_owner = false;
-    if let Some(owners) = prop_set(scope, state, "owners")
-        && owners.size() > 0
-    {
-        let arr = owners.as_array(scope);
-        for i in 0..arr.length() {
-            let Some(owner) = idx_obj(scope, arr, i) else {
-                continue;
-            };
-            if is_node_in_unloaded_iframe(scope, owner, subtree_nids, old_doc_opt) {
-                if prop_obj(scope, owner, "host").is_some() {
-                    removed_shadow_owner = true;
-                }
-                dead_owners.push(owner);
-            }
-        }
-        for &owner in &dead_owners {
-            let _ = owners.delete(scope, owner.into());
-        }
-    }
-    if !dead_owners.is_empty()
-        && let Some(sheet_owners) = prop_map(scope, state, "sheetOwners")
-        && sheet_owners.size() > 0
-    {
-        let active_doc = prop_set(scope, state, "activeDocSheets");
-        let active_shadow = prop_set(scope, state, "activeShadowSheets");
-        let flat = sheet_owners.as_array(scope);
-        let mut i = 0u32;
-        while i + 1 < flat.length() {
-            let sh_v = flat.get_index(scope, i);
-            let oset_v = flat.get_index(scope, i + 1);
-            i += 2;
-            let (Some(sh), Some(oset)) = (sh_v, oset_v.and_then(as_set)) else {
-                continue;
-            };
-            let mut touched = false;
-            for &owner in &dead_owners {
-                if oset.delete(scope, owner.into()).unwrap_or(false) {
-                    touched = true;
-                }
-            }
-            if touched && oset.size() == 0 {
-                let _ = sheet_owners.delete(scope, sh);
-                if let Some(s) = active_doc {
-                    let _ = s.delete(scope, sh);
-                }
-                if let Some(s) = active_shadow {
-                    let _ = s.delete(scope, sh);
-                }
-            }
-        }
-    }
-    if let Some(last_shadow) = prop_map(scope, state, "lastShadowByHost")
-        && last_shadow.size() > 0
-    {
-        for &hnid in shadow_host_nids {
-            let hk: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, hnid).into();
-            let _ = last_shadow.delete(scope, hk);
-        }
-        for &owner in &dead_owners {
-            if let Some(host) = prop_obj(scope, owner, "host")
-                && let Some(hnid) = crate::dom_wrapper::dom_node_nid(scope, host)
-                && hnid >= 0
-            {
-                let hk: Local<v8::Value> =
-                    v8::Integer::new_from_unsigned(scope, hnid as u32).into();
-                let _ = last_shadow.delete(scope, hk);
-            }
-        }
-    }
-    if removed_shadow_owner {
-        v8::tc_scope!(let tc, scope);
-        let _ = call_global(tc, top_global, "__adoptedResync", &[]);
-    }
-}
-
 fn cleanup_animations_and_transitions(
     scope: &mut v8::PinScope<'_, '_>,
     top_global: Local<'_, v8::Object>,
@@ -681,6 +646,7 @@ fn cleanup_animations_and_transitions(
     win_opt: Option<Local<'_, v8::Object>>,
     child_ctx_opt: Option<Local<'_, v8::Context>>,
     subtree_nids: &HashSet<u32>,
+    disposed_rid: u32,
 ) {
     if let Some(state) = priv_get_arr(scope, top_global, b"diting#g:anim_state") {
         // 1. ST_ANIM_TRACKED (Map<nid, entry>)
@@ -700,7 +666,13 @@ fn cleanup_animations_and_transitions(
                     .uint32_value(scope)
                     .is_some_and(|n| subtree_nids.contains(&n))
                     || prop_obj(scope, entry, "el").is_some_and(|el| {
-                        is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt)
+                        is_node_in_unloaded_iframe(
+                            scope,
+                            el,
+                            subtree_nids,
+                            old_doc_opt,
+                            disposed_rid,
+                        )
                     });
                 if !hit {
                     continue;
@@ -733,7 +705,13 @@ fn cleanup_animations_and_transitions(
                     .uint32_value(scope)
                     .is_some_and(|n| subtree_nids.contains(&n))
                     || prop_obj(scope, tr, "el").is_some_and(|el| {
-                        is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt)
+                        is_node_in_unloaded_iframe(
+                            scope,
+                            el,
+                            subtree_nids,
+                            old_doc_opt,
+                            disposed_rid,
+                        )
                     });
                 if !hit {
                     continue;
@@ -766,6 +744,10 @@ fn cleanup_animations_and_transitions(
             }
         }
 
+        let detached_frame_el = old_doc_opt
+            .and_then(|d| prop_obj(scope, d, "_iframeEl"))
+            .filter(|fe| !crate::webidl::core::v8_util::prop_bool(scope, *fe, "isConnected"));
+
         // 3. Pending / Deferred / Capped-tail Sets
         for slot_idx in [
             ST_ANIM_DEFERRED,
@@ -776,12 +758,23 @@ fn cleanup_animations_and_transitions(
             if let Some(set) = st_set(scope, state, slot_idx)
                 && set.size() > 0
             {
-                let arr = set.as_array(scope);
-                for i in 0..arr.length() {
-                    if let Some(el) = idx_obj(scope, arr, i)
-                        && is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt)
-                    {
-                        let _ = set.delete(scope, el.into());
+                if let Some(fe) = detached_frame_el {
+                    let _ = set.delete(scope, fe.into());
+                }
+                if set.size() > 0 {
+                    let arr = set.as_array(scope);
+                    for i in 0..arr.length() {
+                        if let Some(el) = idx_obj(scope, arr, i)
+                            && is_node_in_unloaded_iframe(
+                                scope,
+                                el,
+                                subtree_nids,
+                                old_doc_opt,
+                                disposed_rid,
+                            )
+                        {
+                            let _ = set.delete(scope, el.into());
+                        }
                     }
                 }
             }
@@ -797,7 +790,17 @@ fn cleanup_animations_and_transitions(
                     continue;
                 };
                 let target = prop_obj(scope, item, "_animSolo").unwrap_or(item);
-                if is_node_in_unloaded_iframe(scope, target, subtree_nids, old_doc_opt) {
+                let is_detached_fe =
+                    detached_frame_el.is_some_and(|fe| target.strict_equals(fe.into()));
+                if is_detached_fe
+                    || is_node_in_unloaded_iframe(
+                        scope,
+                        target,
+                        subtree_nids,
+                        old_doc_opt,
+                        disposed_rid,
+                    )
+                {
                     work.set_index(scope, i, undef);
                 }
             }
@@ -818,7 +821,9 @@ fn cleanup_animations_and_transitions(
             };
             let target_dead = eff_slot_of(scope, actx, a)
                 .and_then(|es| prop_obj(scope, es, "target"))
-                .is_some_and(|el| is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt));
+                .is_some_and(|el| {
+                    is_node_in_unloaded_iframe(scope, el, subtree_nids, old_doc_opt, disposed_rid)
+                });
             let self_dead = prop_obj(scope, a, "self").is_some_and(|s| {
                 is_val_from_iframe(scope, top_global, s.into(), win_opt, child_ctx_opt)
             });
@@ -880,83 +885,7 @@ fn cleanup_nested_frame_regs(
     }
 }
 
-fn cleanup_iframe_custom_elements(
-    scope: &mut v8::PinScope<'_, '_>,
-    top_global: Local<'_, v8::Object>,
-    win_opt: Option<Local<'_, v8::Object>>,
-    child_ctx_opt: Option<Local<'_, v8::Context>>,
-) -> Vec<u32> {
-    let mut dead_rids: Vec<u32> = Vec::new();
-    let main_ce = prop_obj(scope, top_global, "customElements");
-    let main_rid = main_ce
-        .and_then(|c| get_prop(scope, c, "_ceRid"))
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let win_ce = win_opt.and_then(|w| prop_obj(scope, w, "customElements"));
-    if let Some(wce) = win_ce
-        && main_ce.is_none_or(|mc| !wce.strict_equals(mc.into()))
-        && let Some(rid) = get_prop(scope, wce, "_ceRid").and_then(|v| v.uint32_value(scope))
-        && rid != 0
-        && rid != main_rid
-    {
-        dead_rids.push(rid);
-    }
-    if let Some(st) = priv_get_arr(scope, top_global, b"diting#g:ceState")
-        && let Some(reg_map) = idx_obj(scope, st, ST_REG_OBJECTS).and_then(as_map)
-        && reg_map.size() > 0
-    {
-        let flat = reg_map.as_array(scope);
-        let mut to_delete: Vec<Local<v8::Value>> = Vec::new();
-        let mut i = 0u32;
-        while i + 1 < flat.length() {
-            let rid_v = flat.get_index(scope, i);
-            let reg_v = flat.get_index(scope, i + 1);
-            i += 2;
-            let (Some(rid_v), Some(reg_o)) = (rid_v, reg_v.and_then(as_obj)) else {
-                continue;
-            };
-            if main_ce.is_some_and(|mc| reg_o.strict_equals(mc.into())) {
-                continue;
-            }
-            let rid_u = rid_v.uint32_value(scope).unwrap_or(0);
-            if rid_u != 0 && rid_u == main_rid {
-                continue;
-            }
-            let hit = win_ce.is_some_and(|wc| reg_o.strict_equals(wc.into()))
-                || is_val_from_iframe(scope, top_global, reg_o.into(), win_opt, child_ctx_opt);
-            if hit {
-                to_delete.push(rid_v);
-                if rid_u != 0 && !dead_rids.contains(&rid_u) {
-                    dead_rids.push(rid_u);
-                }
-            }
-        }
-        for key in to_delete {
-            let _ = reg_map.delete(scope, key);
-        }
-    }
-    if let Some(defs_map) = priv_get(scope, top_global, b"diting#g:ceDefsMap").and_then(as_map)
-        && defs_map.size() > 0
-    {
-        let flat = defs_map.as_array(scope);
-        let mut dead_cls: Vec<Local<v8::Value>> = Vec::new();
-        let mut i = 0u32;
-        while i + 1 < flat.length() {
-            if let Some(cls) = flat.get_index(scope, i)
-                && is_val_from_iframe(scope, top_global, cls, win_opt, child_ctx_opt)
-            {
-                dead_cls.push(cls);
-            }
-            i += 2;
-        }
-        for cls in dead_cls {
-            let _ = defs_map.delete(scope, cls);
-        }
-    }
-    dead_rids
-}
-
-fn timer_handler_belongs_to_iframe(
+pub(super) fn timer_handler_belongs_to_iframe(
     scope: &mut v8::PinScope<'_, '_>,
     top_global: Local<'_, v8::Object>,
     handler: Local<'_, v8::Value>,
@@ -1004,10 +933,8 @@ fn cleanup_iframe_timers_and_raf(
             let Some(entry) = idx_obj(scope, heap, i) else {
                 continue;
             };
-            let is_dead = entry
-                .get_index(scope, 3)
-                .and_then(as_arr)
-                .is_some_and(|fcfg| {
+            let is_dead = entry.get_index(scope, 3).is_some_and(|fv| {
+                if let Some(fcfg) = as_arr(fv) {
                     let is_iv = idx_bool(scope, fcfg, 1);
                     let id_v_opt = fcfg.get_index(scope, 2);
                     let already_cleared = if let Some(id_v) = id_v_opt {
@@ -1040,7 +967,10 @@ fn cleanup_iframe_timers_and_raf(
                         let _ = iv_set.delete(scope, id_v);
                     }
                     hit
-                });
+                } else {
+                    timer_handler_belongs_to_iframe(scope, top_global, fv, win_opt, child_ctx_opt)
+                }
+            });
             if is_dead {
                 removed_any = true;
             } else {
@@ -1146,41 +1076,53 @@ fn ext_sheet_key_node_id(key: &str) -> Option<u32> {
 }
 
 /// Purge dead per-node Rust side-tables (`DomCore` maps, `ext_sheets` per-node
-/// keys, and `LayoutStyleHost` canvas pixel buffers) for an unloaded iframe's
-/// DOM subtree and custom-element registries.
-pub(crate) fn purge_iframe_dom_side_tables(
+/// keys & unreferenced iframe stylesheet URLs, and `LayoutStyleHost` canvas
+/// pixel buffers) for an unloaded iframe's DOM subtree and custom-element
+/// registries.
+fn purge_iframe_dom_side_tables_with_urls(
     scope: &v8::PinScope<'_, '_>,
     subtree_nids: &HashSet<u32>,
     dead_rids: &[u32],
-) {
-    if !subtree_nids.is_empty() || !dead_rids.is_empty() {
+    extra_dead_urls: &HashSet<String>,
+) -> HashSet<String> {
+    let mut evicted_urls: HashSet<String> = HashSet::new();
+    if !subtree_nids.is_empty() || !dead_rids.is_empty() || !extra_dead_urls.is_empty() {
         let _ = crate::dom_core::with_dom_core_ref(scope, |core| {
-            if !subtree_nids.is_empty() {
-                {
-                    let mut ce_state = core.ce_state.borrow_mut();
-                    if !ce_state.is_empty() {
-                        for &raw in subtree_nids {
-                            ce_state.remove(&NodeId::new(raw));
+            if !subtree_nids.is_empty() || !extra_dead_urls.is_empty() {
+                if !subtree_nids.is_empty() || !dead_rids.is_empty() {
+                    {
+                        let mut ce_state = core.ce_state.borrow_mut();
+                        if !ce_state.is_empty() {
+                            for &raw in subtree_nids {
+                                ce_state.remove(&NodeId::new(raw));
+                            }
+                            if !dead_rids.is_empty() {
+                                ce_state.retain(|_, st| !dead_rids.contains(&st.registry));
+                            }
+                        }
+                        core.has_ce.set(!ce_state.is_empty());
+                    }
+                    {
+                        let mut ce_node_reg = core.ce_node_reg.borrow_mut();
+                        if !ce_node_reg.is_empty() {
+                            for &raw in subtree_nids {
+                                ce_node_reg.remove(&NodeId::new(raw));
+                            }
+                            if !dead_rids.is_empty() {
+                                ce_node_reg.retain(|_, rid| !dead_rids.contains(rid));
+                            }
+                        }
+                    }
+                    if !subtree_nids.is_empty() {
+                        let mut started = core.already_started_scripts.borrow_mut();
+                        if !started.is_empty() {
+                            for &raw in subtree_nids {
+                                started.remove(&NodeId::new(raw));
+                            }
                         }
                     }
                 }
-                {
-                    let mut ce_node_reg = core.ce_node_reg.borrow_mut();
-                    if !ce_node_reg.is_empty() {
-                        for &raw in subtree_nids {
-                            ce_node_reg.remove(&NodeId::new(raw));
-                        }
-                    }
-                }
-                {
-                    let mut started = core.already_started_scripts.borrow_mut();
-                    if !started.is_empty() {
-                        for &raw in subtree_nids {
-                            started.remove(&NodeId::new(raw));
-                        }
-                    }
-                }
-                let mut dead_sheet_urls: HashSet<String> = HashSet::new();
+                let mut dead_sheet_urls: HashSet<String> = extra_dead_urls.clone();
                 {
                     let mut claims = core.sheet_link_claims.borrow_mut();
                     if !claims.is_empty() {
@@ -1201,7 +1143,6 @@ pub(crate) fn purge_iframe_dom_side_tables(
                 if !dead_sheet_urls.is_empty() {
                     let main_hrefs: Vec<String> =
                         crate::dom_direct::with_dom_tree_ref(scope, |dom| {
-                            let doc_id = dom.0.document();
                             let mut out = Vec::new();
                             if let Ok(links) = dom.0.query_selector_all("link[href]") {
                                 for lid in links {
@@ -1218,7 +1159,6 @@ pub(crate) fn purge_iframe_dom_side_tables(
                                     }
                                 }
                             }
-                            let _ = doc_id;
                             out
                         })
                         .unwrap_or_default();
@@ -1236,13 +1176,23 @@ pub(crate) fn purge_iframe_dom_side_tables(
                     let mut sheets = core.ext_sheets.borrow_mut();
                     if !sheets.is_empty() {
                         sheets.retain(|k, _| {
-                            if !dead_sheet_urls.is_empty() && dead_sheet_urls.contains(k) {
-                                return false;
+                            if !dead_sheet_urls.is_empty() {
+                                if dead_sheet_urls.contains(k) {
+                                    return false;
+                                }
+                                if let Some(u) = k
+                                    .strip_prefix("\0dirty_sheet:")
+                                    .or_else(|| k.strip_prefix("\0rejected_sheet:"))
+                                    && dead_sheet_urls.contains(u)
+                                {
+                                    return false;
+                                }
                             }
                             ext_sheet_key_node_id(k).is_none_or(|nid| !subtree_nids.contains(&nid))
                         });
                     }
                 }
+                evicted_urls = dead_sheet_urls;
             }
             if !dead_rids.is_empty() {
                 let mut obs = core.ce_observed.borrow_mut();
@@ -1258,6 +1208,7 @@ pub(crate) fn purge_iframe_dom_side_tables(
             h.purge_dead_canvas_nodes(Some(subtree_nids));
         });
     }
+    evicted_urls
 }
 
 fn cleanup_iframe_runtime_in_top_ctx(
@@ -1271,6 +1222,15 @@ fn cleanup_iframe_runtime_in_top_ctx(
         win_opt.map(|w| super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, w)));
     let child_ctx_opt =
         win_opt.and_then(|w| super::iframe_context::existing_child_context_for_win(scope, w));
+    let disposed_rid = win_opt
+        .map(|w| super::iframe_proto::win_realm_id(scope, w))
+        .filter(|&r| r != 0)
+        .or_else(|| {
+            old_doc_opt
+                .map(|d| super::iframe_proto::doc_realm_id(scope, d))
+                .filter(|&r| r != 0)
+        })
+        .unwrap_or(0);
 
     let already_purged_dom =
         old_root_opt.is_some_and(|r| priv_has(scope, r, PRIV_IFRAME_DOM_PURGED));
@@ -1291,6 +1251,7 @@ fn cleanup_iframe_runtime_in_top_ctx(
         child_ctx_opt,
         old_doc_opt,
         &subtree.all_nids,
+        disposed_rid,
     );
     cleanup_intersection_observers(
         scope,
@@ -1299,15 +1260,17 @@ fn cleanup_iframe_runtime_in_top_ctx(
         child_ctx_opt,
         old_doc_opt,
         &subtree.all_nids,
+        disposed_rid,
     );
     cleanup_perf_observers(scope, top_global, win_opt, child_ctx_opt);
     cleanup_media_query_lists(scope, top_global, win_opt);
-    cleanup_adopted_stylesheets(
+    super::iframe_cleanup_extra::cleanup_adopted_stylesheets(
         scope,
         top_global,
         old_doc_opt,
         &subtree.all_nids,
         &subtree.shadow_host_nids,
+        disposed_rid,
     );
     cleanup_animations_and_transitions(
         scope,
@@ -1316,22 +1279,51 @@ fn cleanup_iframe_runtime_in_top_ctx(
         win_opt,
         child_ctx_opt,
         &subtree.all_nids,
+        disposed_rid,
     );
     cleanup_nested_frame_regs(scope, top_global, win_opt);
-    let dead_rids = cleanup_iframe_custom_elements(scope, top_global, win_opt, child_ctx_opt);
+    let dead_rids = super::iframe_cleanup_extra::cleanup_iframe_custom_elements(
+        scope,
+        top_global,
+        win_opt,
+        child_ctx_opt,
+        old_doc_opt,
+    );
     cleanup_iframe_timers_and_raf(scope, top_global, win_opt, child_ctx_opt);
     cleanup_iframe_threaded_workers(scope, top_global, win_opt, child_ctx_opt);
+    super::iframe_cleanup_extra::cleanup_iframe_message_ports(
+        scope,
+        top_global,
+        win_opt,
+        child_ctx_opt,
+        old_doc_opt,
+    );
+    super::iframe_cleanup_extra::cleanup_iframe_broadcast_channels(
+        scope,
+        top_global,
+        win_opt,
+        child_ctx_opt,
+        old_doc_opt,
+    );
+    super::iframe_cleanup_extra::cleanup_iframe_macrotask_queue(
+        scope,
+        top_global,
+        win_opt,
+        child_ctx_opt,
+    );
     super::iframe_cleanup_extra::cleanup_scrolled_els(
         scope,
         top_global,
         old_doc_opt,
         &subtree.all_nids,
+        disposed_rid,
     );
     super::iframe_cleanup_extra::cleanup_modal_and_closeables(
         scope,
         top_global,
         old_doc_opt,
         &subtree.all_nids,
+        disposed_rid,
     );
     super::iframe_cleanup_extra::cleanup_live_ranges_and_node_iters(
         scope,
@@ -1340,12 +1332,35 @@ fn cleanup_iframe_runtime_in_top_ctx(
         child_ctx_opt,
         old_doc_opt,
         &subtree.all_nids,
+        disposed_rid,
+    );
+    super::iframe_cleanup_extra::cleanup_iframe_misc_retainers(
+        scope,
+        top_global,
+        win_opt,
+        child_ctx_opt,
+        old_doc_opt,
+        &subtree.all_nids,
+        disposed_rid,
     );
     super::iframe_cleanup_extra::cleanup_iframe_nav_state(scope, win_opt);
 
+    let extra_dead_urls = super::iframe_cleanup_extra::collect_dead_iframe_sheet_urls(
+        scope,
+        top_global,
+        old_doc_opt,
+        win_opt,
+        &subtree.link_hrefs,
+    );
     let disposed_nodes = subtree.all_nids.len();
-    if !already_purged_dom || !dead_rids.is_empty() {
-        purge_iframe_dom_side_tables(scope, &subtree.all_nids, &dead_rids);
+    if !already_purged_dom || !dead_rids.is_empty() || !extra_dead_urls.is_empty() {
+        let evicted = purge_iframe_dom_side_tables_with_urls(
+            scope,
+            &subtree.all_nids,
+            &dead_rids,
+            &extra_dead_urls,
+        );
+        super::iframe_cleanup_extra::evict_js_ext_sheets_map(scope, top_global, &evicted);
         if let Some(root) = old_root_opt
             && !already_purged_dom
         {
@@ -1353,6 +1368,7 @@ fn cleanup_iframe_runtime_in_top_ctx(
             priv_set(scope, root, PRIV_IFRAME_DOM_PURGED, tv.into());
         }
     }
+    crate::dom_wrapper::reap_stale_disposed_creation_realms(scope);
     if let Some(rnid) = old_root_opt
         .and_then(|r| crate::dom_wrapper::dom_node_nid(scope, r))
         .filter(|&n| n >= 0)

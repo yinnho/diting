@@ -160,6 +160,76 @@ impl CreationRealmRegistry {
     }
 
     #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn active_realm_count(&self) -> usize {
+        self.active_realm_count
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn tracked_node_count(&self) -> usize {
+        self.node_count
+    }
+
+    /// Reap any stale `node_dense`/`node_overflow` entries belonging to
+    /// already-disposed realms whose `NodeId` has already been freed from
+    /// `DomTree`, dropping any disposed `RealmProtoEntry` whose refcounts reach 0.
+    /// Cost is O(1) when no disposed realms remain in the registry.
+    pub(crate) fn reap_stale_disposed_realms(&mut self, view: &diting_dom::DomReadView<'_>) {
+        if self.active_realm_count == 0 {
+            return;
+        }
+        let mut disposed_rids: Vec<u32> = Vec::new();
+        for (idx, slot) in self.realm_dense.iter().enumerate() {
+            if let Some(entry) = slot
+                && entry.disposed
+            {
+                disposed_rids.push(idx as u32);
+            }
+        }
+        for (&rid, entry) in &self.realm_overflow {
+            if entry.disposed {
+                disposed_rids.push(rid);
+            }
+        }
+        if disposed_rids.is_empty() {
+            return;
+        }
+        if self.node_count > 0 {
+            let mut dead_nids: Vec<i32> = Vec::new();
+            for &(nid, rid) in &self.node_dense {
+                if rid != 0
+                    && disposed_rids.contains(&rid)
+                    && view.get(diting_dom::NodeId::new(nid as u32)).is_none()
+                {
+                    dead_nids.push(nid);
+                }
+            }
+            if !self.node_overflow.is_empty() {
+                for (&nid, &rid) in &self.node_overflow {
+                    if rid != 0
+                        && disposed_rids.contains(&rid)
+                        && view.get(diting_dom::NodeId::new(nid as u32)).is_none()
+                    {
+                        dead_nids.push(nid);
+                    }
+                }
+            }
+            for nid in dead_nids {
+                self.purge_single_nid(nid);
+            }
+        }
+        for rid in disposed_rids {
+            let drop_now = self
+                .proto_get(rid)
+                .is_some_and(|e| e.disposed && e.live_nodes == 0 && e.live_attrs == 0);
+            if drop_now {
+                self.proto_remove(rid);
+            }
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn has_any_tracked_nodes_or_attrs(&self) -> bool {
         self.node_count > 0 || !self.attr_creation_realm.is_empty()
     }
@@ -465,30 +535,45 @@ impl CreationRealmRegistry {
                 if (include_root || n != root_nid) && self.stamp_one_unchecked(n, rid) {
                     added = added.saturating_add(1);
                 }
-                if let Some(child) = view.get(cur).and_then(|nd| nd.first_child)
+                let Some(cur_node) = view.get(cur) else {
+                    break;
+                };
+                if let Some(child) = cur_node.first_child
                     && child != cur
                 {
                     cur = child;
                     continue;
                 }
+                if cur == root_id {
+                    break;
+                }
+                if let Some(next) = cur_node.next_sibling
+                    && next != cur
+                {
+                    cur = next;
+                    continue;
+                }
+                let mut parent = cur_node.parent;
                 loop {
-                    if cur == root_id {
+                    let Some(p) = parent else {
+                        cur = root_id;
+                        break;
+                    };
+                    if p == root_id {
+                        cur = root_id;
                         break;
                     }
-                    let node = view.get(cur);
-                    if let Some(next) = node.and_then(|nd| nd.next_sibling)
-                        && next != cur
+                    let Some(pnode) = view.get(p) else {
+                        cur = root_id;
+                        break;
+                    };
+                    if let Some(next) = pnode.next_sibling
+                        && next != p
                     {
                         cur = next;
                         break;
                     }
-                    match node.and_then(|nd| nd.parent) {
-                        Some(p) if p != cur => cur = p,
-                        _ => {
-                            cur = root_id;
-                            break;
-                        }
-                    }
+                    parent = pnode.parent.filter(|&gp| gp != p);
                 }
                 if cur == root_id {
                     break;
@@ -681,30 +766,45 @@ impl CreationRealmRegistry {
                     break;
                 }
                 self.purge_single_nid(cur.raw() as i32);
-                if let Some(child) = view.get(cur).and_then(|nd| nd.first_child)
+                let Some(cur_node) = view.get(cur) else {
+                    break;
+                };
+                if let Some(child) = cur_node.first_child
                     && child != cur
                 {
                     cur = child;
                     continue;
                 }
+                if cur == root_id {
+                    break;
+                }
+                if let Some(next) = cur_node.next_sibling
+                    && next != cur
+                {
+                    cur = next;
+                    continue;
+                }
+                let mut parent = cur_node.parent;
                 loop {
-                    if cur == root_id {
+                    let Some(p) = parent else {
+                        cur = root_id;
+                        break;
+                    };
+                    if p == root_id {
+                        cur = root_id;
                         break;
                     }
-                    let node = view.get(cur);
-                    if let Some(next) = node.and_then(|nd| nd.next_sibling)
-                        && next != cur
+                    let Some(pnode) = view.get(p) else {
+                        cur = root_id;
+                        break;
+                    };
+                    if let Some(next) = pnode.next_sibling
+                        && next != p
                     {
                         cur = next;
                         break;
                     }
-                    match node.and_then(|nd| nd.parent) {
-                        Some(p) if p != cur => cur = p,
-                        _ => {
-                            cur = root_id;
-                            break;
-                        }
-                    }
+                    parent = pnode.parent.filter(|&gp| gp != p);
                 }
                 if cur == root_id {
                     break;
@@ -762,6 +862,34 @@ impl CreationRealmRegistry {
 #[inline]
 pub(crate) fn has_creation_realms(scope: &v8::PinScope<'_, '_>) -> bool {
     with_wrappers_ref(scope, |tbl| tbl.borrow().creation_realms.is_active()).unwrap_or(false)
+}
+
+/// Reap any stale `node_dense`/`node_overflow` entries for already-disposed
+/// creation realms whose `DomTree` nodes are already gone.
+pub(crate) fn reap_stale_disposed_creation_realms(scope: &v8::PinScope<'_, '_>) {
+    if !has_creation_realms(scope) {
+        return;
+    }
+    let _ = with_fast_realm(scope, |st| {
+        let dom_g = st.dom_tree.borrow();
+        let Some(dom) = dom_g.as_ref() else {
+            return;
+        };
+        let view = dom.read_view();
+        st.dom_wrappers
+            .borrow_mut()
+            .creation_realms
+            .reap_stale_disposed_realms(&view);
+    });
+}
+
+#[allow(dead_code)]
+pub(crate) fn creation_realm_stats(scope: &v8::PinScope<'_, '_>) -> (usize, usize) {
+    with_wrappers_ref(scope, |tbl| {
+        let cr = &tbl.borrow().creation_realms;
+        (cr.active_realm_count(), cr.tracked_node_count())
+    })
+    .unwrap_or((0, 0))
 }
 
 pub(crate) fn register_creation_realm(

@@ -19,6 +19,13 @@ use crate::style_map::side_px;
 use crate::style_tree::SharedStyleMap;
 use crate::text_run::TextLeaf;
 
+#[path = "incremental_solve_oof.rs"]
+mod oof;
+pub(crate) use oof::{
+    IncrementalStyleOverrides, OofToggleOp, compute_style_overrides, detect_oof_child_toggles,
+    partition_raw_dirty_nodes, purge_taffy_subtree_side_maps,
+};
+
 pub(crate) fn taffy_ancestor_matches(
     taffy_tree: &FlowTree<TextLeaf>,
     mut cur: Option<diting_taffy::tree::NodeId>,
@@ -230,18 +237,31 @@ fn establishes_bfc(s: &ComputedStyle) -> bool {
     )
 }
 
-fn style_core_incremental_safe(s: &ComputedStyle, allow_abs: bool, allow_float: bool) -> bool {
+#[inline]
+pub(crate) fn has_definite_oof_insets(s: &ComputedStyle) -> bool {
+    (s.left.is_some() || s.right.is_some()) && (s.top.is_some() || s.bottom.is_some())
+}
+
+fn style_core_incremental_safe(
+    s: &ComputedStyle,
+    allow_abs: bool,
+    allow_float: bool,
+    allow_fixed: bool,
+) -> bool {
     use diting_css::Length as L;
+    let check_scrollbars =
+        !crate::scrollbars::active_bars_suppressed() || s.scrollbar_gutter_kw().stable;
     if (!allow_float && s.float_side.is_some())
         || s.display_contents
         || s.width_expr.is_some()
         || s.min_width_expr.is_some()
         || s.max_width_expr.is_some()
         || is_table_display(s.display)
-        || matches!(s.position, Some(PositionMode::Fixed))
+        || (!allow_fixed && matches!(s.position, Some(PositionMode::Fixed)))
         || (!allow_abs && matches!(s.position, Some(PositionMode::Absolute)))
-        || matches!(s.overflow_x, Some(Overflow::Scroll | Overflow::Auto))
-        || matches!(s.overflow_y, Some(Overflow::Scroll | Overflow::Auto))
+        || (check_scrollbars
+            && (matches!(s.overflow_x, Some(Overflow::Scroll | Overflow::Auto))
+                || matches!(s.overflow_y, Some(Overflow::Scroll | Overflow::Auto))))
     {
         return false;
     }
@@ -481,18 +501,24 @@ fn style_is_incremental_safe(
             || match within_sr {
                 Some(sr) if id != sr => find_oof_cb_dom(tree, styles, id, root_id)
                     .is_some_and(|cb| cb == sr || is_descendant_of_single(tree, cb, sr, root_id)),
-                Some(_) => {
-                    (s.left.is_some() || s.right.is_some())
-                        && (s.top.is_some() || s.bottom.is_some())
-                        && composed_parent_of(tree, id)
-                            .is_some_and(|p| find_oof_cb_dom(tree, styles, id, root_id) == Some(p))
+                Some(_) => has_definite_oof_insets(s),
+                None => {
+                    has_definite_oof_insets(s)
+                        || find_oof_cb_dom(tree, styles, id, root_id)
+                            .is_some_and(|cb| cb != root_id)
                 }
-                None => find_oof_cb_dom(tree, styles, id, root_id).is_some_and(|cb| cb != root_id),
             });
+    let allow_fixed = s.position == Some(PositionMode::Fixed)
+        && (allow_external_abs
+            || (has_definite_oof_insets(s)
+                && match within_sr {
+                    None => true,
+                    Some(sr) => id == sr,
+                }));
     let allow_float = s.float_side.is_some()
         && !matches!(within_sr, Some(sr) if id == sr)
         && local_float_is_safe(tree, styles, id);
-    if !style_core_incremental_safe(s, allow_abs, allow_float) {
+    if !style_core_incremental_safe(s, allow_abs, allow_float, allow_fixed) {
         return false;
     }
     if let Some(pp) = s.pseudos.as_deref() {
@@ -500,7 +526,7 @@ fn style_is_incremental_safe(
             .into_iter()
             .flatten()
         {
-            if !style_core_incremental_safe(ps, true, false) {
+            if !style_core_incremental_safe(ps, true, false, false) {
                 return false;
             }
         }
@@ -533,7 +559,7 @@ fn node_is_incremental_safe_ext(
                 return Some(2u8);
             }
             if is_replaced_tag(tag) {
-                let simple = matches!(tag, "textarea" | "select" | "svg")
+                let simple = matches!(tag, "textarea" | "select" | "svg" | "canvas")
                     || (tag == "input"
                         && !n
                             .get_attribute("type")
@@ -580,6 +606,7 @@ pub(crate) fn is_valid_splice_root(
     styles: &SharedStyleMap,
     solved: &SolvedGeometry,
     dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
     cur: NodeId,
     root_id: NodeId,
 ) -> bool {
@@ -589,14 +616,25 @@ pub(crate) fn is_valid_splice_root(
     let Some(&tnid) = dom_to_taffy.get(&cur) else {
         return false;
     };
-    let Some(p_dom) = composed_parent_of(tree, cur) else {
-        return false;
+    let expected_parent = if let Some(st) = styles.get(&cur)
+        && is_oof_pos(st)
+        && has_definite_oof_insets(st)
+        && !solved.static_pos.contains_key(&cur)
+    {
+        find_oof_cb_dom(tree, styles, cur, root_id)
+            .and_then(|cb| dom_to_taffy.get(&cb).copied())
+            .unwrap_or(icb_node)
+    } else {
+        let Some(p_dom) = composed_parent_of(tree, cur) else {
+            return false;
+        };
+        let Some(&p_tnid) = dom_to_taffy.get(&p_dom) else {
+            return false;
+        };
+        p_tnid
     };
-    let Some(&p_tnid) = dom_to_taffy.get(&p_dom) else {
-        return false;
-    };
-    solved.taffy_tree.parent(tnid) == Some(p_tnid)
-        && !solved.run_wrappers.contains(&p_tnid)
+    solved.taffy_tree.parent(tnid) == Some(expected_parent)
+        && !solved.run_wrappers.contains(&expected_parent)
         && node_is_incremental_safe(tree, styles, cur, root_id, Some(cur))
 }
 
@@ -612,11 +650,13 @@ pub(crate) fn prune_nested_splice_roots(
     splice_roots.retain(|&sr| find_strict_ancestor_in(tree, sr, &set, root_id).is_none());
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn choose_splice_root(
     tree: &DomTree,
     styles: &SharedStyleMap,
     solved: &SolvedGeometry,
     dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
     dirty_dom: NodeId,
     root_id: NodeId,
     structural_change: bool,
@@ -626,13 +666,22 @@ pub(crate) fn choose_splice_root(
     }
     let dirty_st = styles.get(&dirty_dom);
     let parent_dom = composed_parent_of(tree, dirty_dom)?;
-    let abs_needs_cb_lift = dirty_st.is_some_and(|s| {
-        s.position == Some(PositionMode::Absolute)
-            && !((s.left.is_some() || s.right.is_some())
-                && (s.top.is_some() || s.bottom.is_some())
-                && find_oof_cb_dom(tree, styles, dirty_dom, root_id) == Some(parent_dom))
+    let can_direct_oof_splice = dirty_st.is_some_and(|s| {
+        is_oof_pos(s)
+            && has_definite_oof_insets(s)
+            && !solved.static_pos.contains_key(&dirty_dom)
+            && dom_to_taffy.get(&dirty_dom).is_some_and(|&t| {
+                let cb_t = find_oof_cb_dom(tree, styles, dirty_dom, root_id)
+                    .and_then(|c| dom_to_taffy.get(&c).copied())
+                    .unwrap_or(icb_node);
+                solved.taffy_tree.parent(t) == Some(cb_t)
+            })
     });
-    let mut cur = if abs_needs_cb_lift {
+    let abs_needs_cb_lift = !can_direct_oof_splice
+        && dirty_st.is_some_and(|s| s.position == Some(PositionMode::Absolute));
+    let mut cur = if can_direct_oof_splice {
+        dirty_dom
+    } else if abs_needs_cb_lift {
         find_oof_cb_dom(tree, styles, dirty_dom, root_id)?
     } else if dirty_st
         .is_some_and(|s| s.display == Some(CssDisplay::None) || s.float_side.is_some())
@@ -641,9 +690,7 @@ pub(crate) fn choose_splice_root(
         || structural_change
     {
         parent_dom
-    } else if styles.get(&parent_dom).is_some_and(|s| is_flex_or_grid(s))
-        || dirty_st.is_some_and(|s| s.position == Some(PositionMode::Absolute))
-    {
+    } else if styles.get(&parent_dom).is_some_and(|s| is_flex_or_grid(s)) {
         dirty_dom
     } else if parent_dom != root_id && dom_to_taffy.contains_key(&parent_dom) {
         parent_dom
@@ -655,7 +702,7 @@ pub(crate) fn choose_splice_root(
         if cur == root_id {
             return None;
         }
-        if is_valid_splice_root(tree, styles, solved, dom_to_taffy, cur, root_id) {
+        if is_valid_splice_root(tree, styles, solved, dom_to_taffy, icb_node, cur, root_id) {
             return Some(cur);
         }
         cur = composed_parent_of(tree, cur)?;
@@ -703,7 +750,7 @@ pub(crate) fn validate_and_collect_splice_doms(
             if st.is_some_and(|s| s.display == Some(CssDisplay::None)) {
                 out_oof_swaps.push((nid, old_t, old_cb_t));
                 allow_ext_abs = true;
-            } else if st.is_some_and(|s| s.position == Some(PositionMode::Absolute)) {
+            } else if st.is_some_and(|s| is_oof_pos(s)) {
                 let new_cb_t = find_oof_cb_dom(tree, styles, nid, root_id)
                     .and_then(|c| dom_to_taffy.get(&c).copied())
                     .unwrap_or(icb_node);
@@ -767,21 +814,6 @@ pub(crate) fn validate_and_collect_splice_doms(
     true
 }
 
-/// Direct child-level toggle for a definite-inset `position: absolute` box whose
-/// containing block is its live composed parent (e.g. dropdown `display: none <-> flex`).
-pub(crate) enum OofToggleOp {
-    Hide {
-        d_dom: NodeId,
-        old_tnid: diting_taffy::tree::NodeId,
-        parent_tnid: diting_taffy::tree::NodeId,
-    },
-    Show {
-        d_dom: NodeId,
-        parent_tnid: diting_taffy::tree::NodeId,
-        insert_idx: usize,
-    },
-}
-
 /// Collect all element DOM IDs in `root`'s composed subtree (for purging
 /// flattened inline entries when hiding an OOF subtree).
 pub(crate) fn collect_composed_subtree_elements(
@@ -828,207 +860,6 @@ pub(crate) fn collect_composed_subtree_elements(
         }
         stack.extend(render_children(tree, nid));
     }
-}
-
-/// Detect whether `dirty_nodes` consists exclusively of one or more definite-inset
-/// `position: absolute` child toggles (`display: none <-> visible`) directly under
-/// live, clean containing-block parents so we can insert/remove ONLY those OOF
-/// children without rebuilding their parent (or re-running local OOF harvest).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn detect_oof_child_toggles(
-    tree: &DomTree,
-    styles: &SharedStyleMap,
-    solved: &SolvedGeometry,
-    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
-    dirty_nodes: &[NodeId],
-    root_id: NodeId,
-) -> Option<Vec<OofToggleOp>> {
-    if dirty_nodes.is_empty() {
-        return None;
-    }
-    let has_shadows = tree.subtree_has_shadow_roots(root_id);
-    let mut cand_roots: Vec<NodeId> = Vec::new();
-    for &d in dirty_nodes {
-        if d == root_id {
-            return None;
-        }
-        let st = styles.get(&d)?;
-        let is_hide = st.display == Some(CssDisplay::None)
-            && dom_to_taffy.get(&d).is_some_and(|&t| {
-                !solved.static_pos.contains_key(&d)
-                    && solved
-                        .taffy_tree
-                        .style(t)
-                        .is_ok_and(|ts| ts.position == diting_taffy::style::Position::Absolute)
-            });
-        let is_show = st.display != Some(CssDisplay::None)
-            && !st.display_contents
-            && st.position == Some(PositionMode::Absolute)
-            && (st.left.is_some() || st.right.is_some())
-            && (st.top.is_some() || st.bottom.is_some())
-            && !dom_to_taffy.contains_key(&d)
-            && !solved.flattened.contains_key(&d);
-        if is_hide || is_show {
-            cand_roots.push(d);
-        }
-    }
-    if cand_roots.is_empty() {
-        return None;
-    }
-    prune_nested_splice_roots(tree, &mut cand_roots, root_id);
-    let cand_set: FxHashSet<NodeId> = cand_roots.iter().copied().collect();
-    for &d in dirty_nodes {
-        if !cand_set.contains(&d) && find_strict_ancestor_in(tree, d, &cand_set, root_id).is_none()
-        {
-            return None;
-        }
-    }
-
-    let mut ops = Vec::with_capacity(cand_roots.len());
-    let mut used_parents: FxHashSet<diting_taffy::tree::NodeId> = FxHashSet::default();
-    for d in cand_roots {
-        let p = if has_shadows {
-            composed_parent_of(tree, d)?
-        } else {
-            parent_of(tree, d)?
-        };
-        if p == root_id
-            || solved.flattened.contains_key(&p)
-            || is_opaque_replaced_leaf(tree, p)
-            || tree
-                .with_node(p, |n| {
-                    n.as_element()
-                        .is_some_and(|e| is_table_tag(e.local.as_str()))
-                })
-                .unwrap_or(false)
-        {
-            return None;
-        }
-        let &p_tnid = dom_to_taffy.get(&p)?;
-        if !used_parents.insert(p_tnid) || solved.run_wrappers.contains(&p_tnid) {
-            return None;
-        }
-        let p_st = styles.get(&p)?;
-        if is_table_display(p_st.display) {
-            return None;
-        }
-        let p_taffy_st = solved.taffy_tree.style(p_tnid).ok()?;
-        if crate::text_run::is_alignment_promote(p_taffy_st, p_st) {
-            return None;
-        }
-        if !splice_ancestry_isolated(tree, styles, p, root_id) {
-            return None;
-        }
-        for &bar_dom in solved.used_scrollbars.keys() {
-            if bar_dom != root_id
-                && (bar_dom == p
-                    || is_descendant_of_single(tree, bar_dom, p, root_id)
-                    || is_descendant_of_single(tree, p, bar_dom, root_id))
-            {
-                return None;
-            }
-        }
-
-        // Gather `p`'s composed children and verify no float children (float zone).
-        let p_children: Vec<NodeId> = if has_shadows {
-            render_children(tree, p)
-        } else {
-            let view = tree.read_view();
-            let mut kids = Vec::new();
-            let mut c = view.get(p).and_then(|n| n.first_child);
-            while let Some(cid) = c {
-                kids.push(cid);
-                c = view.get(cid).and_then(|cn| cn.next_sibling);
-            }
-            kids
-        };
-        let d_pos = p_children.iter().position(|&c| c == d)?;
-        for &sib in &p_children {
-            if styles.get(&sib).is_some_and(|s| s.float_side.is_some()) {
-                return None;
-            }
-        }
-        let p_taffy_kids = solved.taffy_tree.children_slice(p_tnid);
-        let p_has_run_wrapper = p_taffy_kids.iter().any(|k| solved.run_wrappers.contains(k));
-        let is_block_p = !is_flex_or_grid(p_st);
-        if p_has_run_wrapper || is_block_p {
-            // Require no rendered sibling strictly after `d` so toggling `d`
-            // never splits/merges a run wrapper or alters `windows(2)` margin collapse.
-            let view = tree.read_view();
-            for &sib in &p_children[d_pos + 1..] {
-                let Some(n) = view.get(sib) else { continue };
-                if n.is_element() {
-                    if styles
-                        .get(&sib)
-                        .is_none_or(|s| s.display != Some(CssDisplay::None))
-                    {
-                        return None;
-                    }
-                } else if n
-                    .text_content_of_text_node()
-                    .is_some_and(|t| !t.trim().is_empty())
-                {
-                    return None;
-                }
-            }
-        }
-
-        let st = styles.get(&d)?;
-        if st.display == Some(CssDisplay::None) {
-            let &old_tnid = dom_to_taffy.get(&d)?;
-            if solved.taffy_tree.parent(old_tnid) != Some(p_tnid) {
-                return None;
-            }
-            // Reject if any static_pos OOF lives inside `d` (could be reparented outside).
-            for &oof_dom in solved.static_pos.keys() {
-                if oof_dom == d || is_descendant_of_single(tree, oof_dom, d, root_id) {
-                    return None;
-                }
-            }
-            ops.push(OofToggleOp::Hide {
-                d_dom: d,
-                old_tnid,
-                parent_tnid: p_tnid,
-            });
-        } else {
-            if find_oof_cb_dom(tree, styles, d, root_id) != Some(p) {
-                return None;
-            }
-            // Compute exact cold-build child slot inside `p_tnid`: after any
-            // leading `::before`, after any prior direct siblings (and any
-            // `run_wrapper`s, which all precede `d` since no rendered sibling
-            // follows `d`), and BEFORE any reparented deeper OOF descendants.
-            let mut insert_idx = 0usize;
-            while insert_idx < p_taffy_kids.len()
-                && matches!(
-                    solved.taffy_tree.get_node_context(p_taffy_kids[insert_idx]),
-                    Some(TextLeaf::Pseudo { before: true, .. })
-                )
-            {
-                insert_idx += 1;
-            }
-            if p_has_run_wrapper {
-                for (i, &k) in p_taffy_kids.iter().enumerate() {
-                    if solved.run_wrappers.contains(&k) {
-                        insert_idx = insert_idx.max(i + 1);
-                    }
-                }
-            }
-            for &sib in &p_children[..d_pos] {
-                if let Some(&stnid) = dom_to_taffy.get(&sib)
-                    && let Some(pos) = p_taffy_kids.iter().position(|&k| k == stnid)
-                {
-                    insert_idx = insert_idx.max(pos + 1);
-                }
-            }
-            ops.push(OofToggleOp::Show {
-                d_dom: d,
-                parent_tnid: p_tnid,
-                insert_idx,
-            });
-        }
-    }
-    Some(ops)
 }
 
 fn find_composed_ancestor_matching(

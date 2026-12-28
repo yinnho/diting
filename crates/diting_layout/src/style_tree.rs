@@ -95,6 +95,7 @@ pub struct StyleTree {
     pub(super) pseudo_nodes: FxHashSet<NodeId>,
     pub dirty_layout_nodes: Vec<NodeId>,
     pub dirty_paint_nodes: Vec<NodeId>,
+    pub(crate) pure_live_check_nodes: Vec<NodeId>,
     pub removed_nodes: Vec<NodeId>,
     pub structural_change: bool,
     pub style_revision: u64,
@@ -141,6 +142,7 @@ impl StyleTree {
             pseudo_nodes: FxHashSet::default(),
             dirty_layout_nodes: Vec::new(),
             dirty_paint_nodes: Vec::new(),
+            pure_live_check_nodes: Vec::new(),
             removed_nodes: Vec::new(),
             structural_change: false,
             style_revision: 0,
@@ -177,6 +179,7 @@ impl StyleTree {
         self.pseudo_nodes.clear();
         self.dirty_layout_nodes.clear();
         self.dirty_paint_nodes.clear();
+        self.pure_live_check_nodes.clear();
         self.removed_nodes.clear();
         self.structural_change = false;
         self.full_rebuild_last_sync = false;
@@ -230,6 +233,7 @@ impl StyleTree {
         tree.enable_dirty_tracking();
         self.dirty_layout_nodes.clear();
         self.dirty_paint_nodes.clear();
+        self.pure_live_check_nodes.clear();
         self.removed_nodes.clear();
         self.structural_change = false;
         self.full_rebuild_last_sync = false;
@@ -426,11 +430,15 @@ impl StyleTree {
         }
 
         // Mark any live node whose matched rule list was touched by the patch.
+        let mut patch_touched_in_scope = false;
         if !patch_touched_slots.is_empty() {
             patch_touched_slots.sort_unstable();
             patch_touched_slots.dedup();
-            for slot in patch_touched_slots {
+            for &slot in &patch_touched_slots {
                 if let Some(nid) = tree.live_node_id_at_slot(slot) {
+                    if self.styles.contains_key(&nid) {
+                        patch_touched_in_scope = true;
+                    }
                     tree.mark_style_dirty(nid, false);
                 }
             }
@@ -459,6 +467,20 @@ impl StyleTree {
 
         // Check if we actually have any dirty style nodes to visit.
         if !tree.has_dirty_in_subtree(root_anchor, DIRTY_STYLE_MASK) {
+            // Detached/iframe `within_structure_epoch` is shared across every
+            // detached fragment in `DomTree`. When nothing inside `root_anchor`
+            // is style-dirty, layout-dirty, purged, or touched by selector
+            // matching, an unrelated detached mutation must not mark this
+            // iframe structurally changed or trigger a cold rebuild.
+            if self.within_root.is_some()
+                && !tree.has_dirty_in_subtree(root_anchor, DIRTY_LAYOUT_MASK)
+                && self.removed_nodes.is_empty()
+                && !patch_touched_in_scope
+            {
+                self.structural_change = false;
+                self.record_dom_stamps(tree, css_time, has_shadows);
+                return &self.styles;
+            }
             if has_shadows && self.structural_change {
                 return self.recalc_full_shared_with_buckets(
                     tree,
@@ -894,17 +916,43 @@ impl StyleTree {
                 };
                 let new_layout_hash = style_memo::style_layout_fields_hash(&cs);
                 let new_inherited_hash = style_inherited_hash(&cs);
+                let live_attr_rev = tree.attr_rev(frame.nid);
 
                 let (inherited_changed, non_inh_changed) = match (&existing_cs, &existing_meta) {
                     (Some(old_cs), Some(old_meta)) => {
-                        let any_diff = if old_meta.layout_hash != new_layout_hash {
+                        let is_checkable = tree
+                            .with_node(frame.nid, |n| {
+                                n.first_child.is_none()
+                                    && n.as_element().is_some_and(|e| {
+                                        e.local.as_str().eq_ignore_ascii_case("input")
+                                            && n.get_attribute_ns("", "type").is_some_and(|ty| {
+                                                ty.eq_ignore_ascii_case("checkbox")
+                                                    || ty.eq_ignore_ascii_case("radio")
+                                            })
+                                    })
+                            })
+                            .unwrap_or(false);
+                        let any_diff = if old_meta.layout_hash != new_layout_hash
+                            || (is_checkable
+                                && old_meta.attr_rev != live_attr_rev
+                                && (bits & DIRTY_LAYOUT_MASK) != 0)
+                        {
                             staged_dirty_layout.push(frame.nid);
                             staged_dirty_paint.push(frame.nid);
                             true
                         } else if !Arc::ptr_eq(old_cs, &cs) && old_cs.as_ref() != cs.as_ref() {
+                            if is_checkable && old_meta.attr_rev == live_attr_rev {
+                                self.pure_live_check_nodes.push(frame.nid);
+                            }
                             staged_dirty_paint.push(frame.nid);
                             true
                         } else {
+                            if is_checkable
+                                && old_meta.attr_rev == live_attr_rev
+                                && (bits & DIRTY_LAYOUT_MASK) != 0
+                            {
+                                self.pure_live_check_nodes.push(frame.nid);
+                            }
                             false
                         };
                         let inh = old_meta.inherited_hash != new_inherited_hash
@@ -934,7 +982,7 @@ impl StyleTree {
                         inherited_hash: new_inherited_hash,
                         child_root_fs_bits: child_root_fs.to_bits(),
                         zoom_accum_bits: z.to_bits(),
-                        attr_rev: tree.attr_rev(frame.nid),
+                        attr_rev: live_attr_rev,
                         nid_raw: frame.nid.raw(),
                         has_pseudo: elem_has_pseudo,
                         is_uncacheable,

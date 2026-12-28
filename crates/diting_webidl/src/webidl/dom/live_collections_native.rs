@@ -8,9 +8,14 @@
 //! internal fields (`HC_PACKED_FIELD_COUNT = 8`), eliminating string/number/array
 //! allocations on O(N) indexed traversal (e.g. jQuery `cleanData(getAll(elem))`).
 
+#[path = "live_collections_native_cache.rs"]
+mod cache;
+
 use v8::Local;
 
-use super::collections_api::{lookup_single, supported_names};
+use self::cache::{
+    HcCached, nids_to_array_buffer, read_hc_cached, store_hc_cached, try_hc_idx_fast,
+};
 use super::dom_wrap_sel::wrap_nid_fast;
 use super::live_collections::{
     collect_descendant_nids_stackless, hc_cache_stamp_for_nid, is_html_document, is_html_ns,
@@ -27,7 +32,7 @@ use crate::dom_wrapper::{
 };
 use crate::layout_host::has_layout_host;
 use crate::webidl::core::convert::throw_type_error;
-use crate::webidl::core::v8_util::{as_arr, as_obj, istr, prop_i32, prop_obj, prop_str};
+use crate::webidl::core::v8_util::{as_obj, istr, prop_i32, prop_obj, prop_str};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 
 /// 48-bit aligned pointer packing in `InternalField(1)` of native 8-field
@@ -138,15 +143,6 @@ fn hc_slot_val<'s>(
     Local::<v8::Value>::try_from(raw).ok()
 }
 
-/// Cached backing for a native `HTMLCollection`: either an eagerly wrapped
-/// `v8::Array` (fallback/parser-ceiling paths) or a GC-managed `v8::ArrayBuffer`
-/// holding packed little-endian `i32` node IDs whose DOM wrappers are minted
-/// lazily on indexed/named access.
-enum HcCached<'s> {
-    Array(Local<'s, v8::Array>),
-    LazyNids(Local<'s, v8::ArrayBuffer>),
-}
-
 #[inline]
 fn hc_cache_stamp_fast(
     scope: &mut v8::PinScope<'_, '_>,
@@ -154,292 +150,6 @@ fn hc_cache_stamp_fast(
     fast_nid: Option<i32>,
 ) -> Option<(u64, u64, i32)> {
     hc_cache_stamp_for_nid(scope, global, fast_nid)
-}
-
-#[inline]
-fn nids_to_array_buffer<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ids: &[i32],
-) -> Local<'s, v8::ArrayBuffer> {
-    let byte_len = ids.len().saturating_mul(std::mem::size_of::<i32>());
-    let ab = v8::ArrayBuffer::new(scope, byte_len);
-    if byte_len > 0
-        && let Some(ptr) = ab.data()
-    {
-        // SAFETY: `ab` owns `byte_len` contiguous bytes for the duration of this copy.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                ids.as_ptr() as *const u8,
-                ptr.as_ptr() as *mut u8,
-                byte_len,
-            );
-        }
-    }
-    ab
-}
-
-#[inline]
-fn lazy_ab_len(ab: Local<'_, v8::ArrayBuffer>) -> u32 {
-    (ab.byte_length() / std::mem::size_of::<i32>()) as u32
-}
-
-#[inline]
-fn lazy_ab_nid_at(ab: Local<'_, v8::ArrayBuffer>, index: u32) -> Option<i32> {
-    let off = (index as usize).checked_mul(std::mem::size_of::<i32>())?;
-    if off + std::mem::size_of::<i32>() > ab.byte_length() {
-        return None;
-    }
-    let ptr = ab.data()?.as_ptr() as *const u8;
-    // SAFETY: Bounds checked above; `read_unaligned` avoids alignment assumptions.
-    Some(unsafe { (ptr.add(off) as *const i32).read_unaligned() })
-}
-
-#[inline]
-fn lazy_ab_as_nids(ab: Local<'_, v8::ArrayBuffer>) -> Vec<i32> {
-    let count = ab.byte_length() / std::mem::size_of::<i32>();
-    if count == 0 {
-        return Vec::new();
-    }
-    let Some(ptr) = ab.data() else {
-        return Vec::new();
-    };
-    let mut out = vec![0i32; count];
-    // SAFETY: `ab` has `count * 4` valid bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            ptr.as_ptr() as *const u8,
-            out.as_mut_ptr() as *mut u8,
-            count * std::mem::size_of::<i32>(),
-        );
-    }
-    out
-}
-
-impl<'s> HcCached<'s> {
-    #[inline]
-    fn len(&self) -> u32 {
-        match self {
-            HcCached::Array(a) => a.length(),
-            HcCached::LazyNids(ab) => lazy_ab_len(*ab),
-        }
-    }
-
-    #[inline]
-    fn get_index<'a>(
-        &self,
-        scope: &mut v8::PinScope<'a, '_>,
-        global: Local<'_, v8::Object>,
-        index: u32,
-    ) -> Option<Local<'a, v8::Value>> {
-        match self {
-            HcCached::Array(arr) => {
-                if index < arr.length() {
-                    arr.get_index(scope, index)
-                } else {
-                    None
-                }
-            }
-            HcCached::LazyNids(ab) => {
-                let nid = lazy_ab_nid_at(*ab, index)?;
-                let w = wrap_nid_fast(scope, global, nid);
-                (!w.is_null_or_undefined()).then_some(w)
-            }
-        }
-    }
-
-    fn lookup_named<'a>(
-        &self,
-        scope: &mut v8::PinScope<'a, '_>,
-        global: Local<'_, v8::Object>,
-        name: &str,
-    ) -> Option<Local<'a, v8::Value>> {
-        if name.is_empty() {
-            return None;
-        }
-        match self {
-            HcCached::Array(arr) => lookup_single(scope, *arr, name),
-            HcCached::LazyNids(ab) => {
-                if lazy_ab_len(*ab) == 0 {
-                    return None;
-                }
-                if !crate::dom_wrapper::has_surrogate_attrs(scope) {
-                    let ids = lazy_ab_as_nids(*ab);
-                    let found_nid = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-                        let rv = h.0.read_view();
-                        for &nid in &ids {
-                            if nid < 0 {
-                                continue;
-                            }
-                            let Some(node) = rv.get(diting_dom::NodeId::new(nid as u32)) else {
-                                continue;
-                            };
-                            let diting_dom::NodeData::Element {
-                                name: el_qn, attrs, ..
-                            } = &node.data
-                            else {
-                                continue;
-                            };
-                            if attrs.iter().any(|a| {
-                                a.name.ns.is_empty()
-                                    && a.name.local.as_str() == "id"
-                                    && a.value == name
-                            }) {
-                                return Some(nid);
-                            }
-                            if el_qn.ns == diting_dom::diting_html5ever::ns!(html)
-                                && attrs.iter().any(|a| {
-                                    a.name.ns.is_empty()
-                                        && a.name.local.as_str() == "name"
-                                        && a.value == name
-                                })
-                            {
-                                return Some(nid);
-                            }
-                        }
-                        None
-                    })
-                    .flatten();
-                    if let Some(nid) = found_nid {
-                        let w = wrap_nid_fast(scope, global, nid);
-                        return (!w.is_null_or_undefined()).then_some(w);
-                    }
-                    return None;
-                }
-                let arr = self.materialize_array(scope, global);
-                lookup_single(scope, arr, name)
-            }
-        }
-    }
-
-    fn supported_names(
-        &self,
-        scope: &mut v8::PinScope<'_, '_>,
-        global: Local<'_, v8::Object>,
-    ) -> Vec<String> {
-        match self {
-            HcCached::Array(arr) => supported_names(scope, *arr),
-            HcCached::LazyNids(ab) => {
-                if !crate::dom_wrapper::has_surrogate_attrs(scope) {
-                    let ids = lazy_ab_as_nids(*ab);
-                    if let Some(names) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-                        let rv = h.0.read_view();
-                        let mut seen = std::collections::HashSet::new();
-                        let mut out = Vec::new();
-                        for &nid in &ids {
-                            if nid < 0 {
-                                continue;
-                            }
-                            let Some(node) = rv.get(diting_dom::NodeId::new(nid as u32)) else {
-                                continue;
-                            };
-                            let diting_dom::NodeData::Element {
-                                name: el_qn, attrs, ..
-                            } = &node.data
-                            else {
-                                continue;
-                            };
-                            if let Some(id_a) = attrs
-                                .iter()
-                                .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == "id")
-                                && !id_a.value.is_empty()
-                                && seen.insert(id_a.value.clone())
-                            {
-                                out.push(id_a.value.clone());
-                            }
-                            if el_qn.ns == diting_dom::diting_html5ever::ns!(html)
-                                && let Some(nm_a) = attrs.iter().find(|a| {
-                                    a.name.ns.is_empty() && a.name.local.as_str() == "name"
-                                })
-                                && !nm_a.value.is_empty()
-                                && seen.insert(nm_a.value.clone())
-                            {
-                                out.push(nm_a.value.clone());
-                            }
-                        }
-                        out
-                    }) {
-                        return names;
-                    }
-                }
-                let arr = self.materialize_array(scope, global);
-                supported_names(scope, arr)
-            }
-        }
-    }
-
-    fn materialize_array<'a>(
-        &self,
-        scope: &mut v8::PinScope<'a, '_>,
-        global: Local<'_, v8::Object>,
-    ) -> Local<'a, v8::Array> {
-        match self {
-            HcCached::Array(arr) => Local::new(scope, *arr),
-            HcCached::LazyNids(ab) => {
-                let ids = lazy_ab_as_nids(*ab);
-                let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
-                for id in ids {
-                    let w = crate::dom_wrapper::wrapper_get_fast(scope, id)
-                        .map(Local::<v8::Value>::from)
-                        .unwrap_or_else(|| wrap_nid_fast(scope, global, id));
-                    if w.boolean_value(scope) {
-                        elems.push(w);
-                    }
-                }
-                v8::Array::new_with_elements(scope, &elems)
-            }
-        }
-    }
-}
-
-#[inline]
-fn read_hc_cached<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    holder: Local<'_, v8::Object>,
-    stamp: (u64, u64, i32),
-) -> Option<HcCached<'s>> {
-    // SAFETY: `holder` has verified `HC_PACKED_FIELD_COUNT` (8); slots 5..=7
-    // hold either `0` (initial uncached nullptr) or aligned-pointer stamps.
-    let s_dom = unsafe { holder.get_aligned_pointer_from_internal_field(5, DOM_PTR_TAG) } as usize;
-    if s_dom != pack_cache_ep(stamp.0) {
-        return None;
-    }
-    let s_js = unsafe { holder.get_aligned_pointer_from_internal_field(6, DOM_PTR_TAG) } as usize;
-    if s_js != pack_cache_ep(stamp.1) {
-        return None;
-    }
-    let s_ceil = unsafe { holder.get_aligned_pointer_from_internal_field(7, DOM_PTR_TAG) } as usize;
-    if s_ceil != pack_cache_ceil(stamp.2) {
-        return None;
-    }
-    let val = hc_slot_val(scope, holder, 4)?;
-    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
-        return Some(HcCached::LazyNids(ab));
-    }
-    as_arr(val).map(HcCached::Array)
-}
-
-#[inline]
-fn store_hc_cached(holder: Local<'_, v8::Object>, stamp: (u64, u64, i32), cached: &HcCached<'_>) {
-    let val: Local<v8::Value> = match cached {
-        HcCached::Array(a) => (*a).into(),
-        HcCached::LazyNids(ab) => (*ab).into(),
-    };
-    holder.set_internal_field(4, val.into());
-    holder.set_aligned_pointer_in_internal_field(
-        5,
-        pack_cache_ep(stamp.0) as *const std::ffi::c_void,
-        DOM_PTR_TAG,
-    );
-    holder.set_aligned_pointer_in_internal_field(
-        6,
-        pack_cache_ep(stamp.1) as *const std::ffi::c_void,
-        DOM_PTR_TAG,
-    );
-    holder.set_aligned_pointer_in_internal_field(
-        7,
-        pack_cache_ceil(stamp.2) as *const std::ffi::c_void,
-        DOM_PTR_TAG,
-    );
 }
 
 /// Fast pure-Rust ID collection for common live `HTMLCollection` kinds when no
@@ -588,7 +298,16 @@ fn eval_hc_uncached<'s>(
         }
         HC_KIND_TAG_NAME => {
             let root_nid = fast_nid.or_else(|| direct_dom_root_nid(scope, owner));
-            if (packed & HC_STAR_TAG_BIT) != 0 {
+            let qn_opt = if (packed & HC_STAR_TAG_BIT) != 0 {
+                None
+            } else {
+                let qn = hc_slot_val(scope, holder, 2)
+                    .filter(|v| !v.is_undefined())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                (qn != "*").then_some(qn)
+            };
+            let Some(qn) = qn_opt else {
                 if let Some(rnid) = root_nid
                     && let Some(ids) = collect_descendant_nids_stackless(scope, rnid, |_, _| true)
                     && let Some(arr) = wrap_nids_to_v8_array(scope, global, ids)
@@ -596,20 +315,7 @@ fn eval_hc_uncached<'s>(
                     return arr;
                 }
                 return vec_to_v8_array(collect_descendant_elements(scope, global, owner), scope);
-            }
-            let qn = hc_slot_val(scope, holder, 2)
-                .filter(|v| !v.is_undefined())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            if qn == "*" {
-                if let Some(rnid) = root_nid
-                    && let Some(ids) = collect_descendant_nids_stackless(scope, rnid, |_, _| true)
-                    && let Some(arr) = wrap_nids_to_v8_array(scope, global, ids)
-                {
-                    return arr;
-                }
-                return vec_to_v8_array(collect_descendant_elements(scope, global, owner), scope);
-            }
+            };
             let is_html_doc = (packed & HC_HTML_DOC_BIT) != 0;
             let qn_ascii_lower = qn.to_ascii_lowercase();
             if let Some(rnid) = root_nid
@@ -717,17 +423,6 @@ fn eval_hc_uncached<'s>(
                     let Some(cls_str) = node.get_attribute("class") else {
                         return false;
                     };
-                    if tokens.len() == 1 {
-                        let want = tokens[0];
-                        return cls_str.split(['\t', '\n', '\x0C', '\r', ' ']).any(|et| {
-                            !et.is_empty()
-                                && if quirks {
-                                    et.eq_ignore_ascii_case(want)
-                                } else {
-                                    et == want
-                                }
-                        });
-                    }
                     tokens.iter().all(|&want| {
                         cls_str.split(['\t', '\n', '\x0C', '\r', ' ']).any(|et| {
                             !et.is_empty()
@@ -960,14 +655,35 @@ fn hc_idx_getter(
         let Some(packed) = read_hc_packed_field(holder) else {
             return v8::Intercepted::kNo;
         };
-        with_hc_holder_realm(scope, holder, |rscope, global| {
+        if let Some(fast_res) = try_hc_idx_fast(scope, holder, packed, index) {
+            if let Some(v) = fast_res {
+                rv.set(v);
+                return v8::Intercepted::kYes;
+            }
+            return v8::Intercepted::kNo;
+        }
+        let mut missed_nid: i32 = -1;
+        let hit = with_hc_holder_realm(scope, holder, |rscope, global| {
             let cached = native_hc_cached(rscope, global, holder, packed);
             if let Some(v) = cached.get_index(rscope, global, index) {
+                if let Ok(el_obj) = Local::<v8::Object>::try_from(v)
+                    && let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el_obj)
+                {
+                    missed_nid = nid;
+                }
                 rv.set(v);
                 return v8::Intercepted::kYes;
             }
             v8::Intercepted::kNo
-        })
+        });
+        if missed_nid >= 0
+            && !crate::dom_wrapper::has_membrane_objects(scope)
+            && let Some(el_obj) = crate::dom_wrapper::wrapper_get_fast(scope, missed_nid)
+        {
+            // fast-path: cache per-ctx realm template so subsequent `try_hc_idx_fast` calls skip ContextScope.
+            crate::dom_wrapper::maybe_cache_realm_template_from_obj(scope, missed_nid, el_obj);
+        }
+        hit
     })
 }
 

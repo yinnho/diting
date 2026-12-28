@@ -193,14 +193,14 @@ pub(crate) fn post_remove_scan_reactions_ex(
     is_elem_known: bool,
 ) {
     if let Some(sc) = scan {
-        let ce_active = (bits & 0x080) == 0 && ce_ever_fast(scope, global);
-        let check_frames = (bits & 0x040) == 0;
-        let sub_flags = if check_frames || ce_active {
-            subtree_frame_and_ce_flags(scope, node_w)
-        } else {
-            None
-        };
-        if (bits & 0x040) != 0 || sub_flags.is_none_or(|(hf, _)| hf) {
+        let is_text_or_comment = as_obj(node_w)
+            .and_then(crate::dom_wrapper::dom_node_brand_fast)
+            .is_some_and(|b| {
+                (b & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
+                    != 0
+            });
+        if !is_text_or_comment {
+            let ce_active = (bits & 0x080) == 0 && ce_ever_fast(scope, global);
             let has_frames = sr_arr
                 .and_then(|a| a.get_index(scope, 5))
                 .and_then(as_arr)
@@ -218,20 +218,26 @@ pub(crate) fn post_remove_scan_reactions_ex(
                         > 0
                 })
                 || has_iframe_docs_fast(scope, global);
-            if has_frames {
+            let check_frames = (bits & 0x040) == 0 && has_frames;
+            let sub_flags = if check_frames || ce_active {
+                subtree_frame_and_ce_flags(scope, node_w)
+            } else {
+                None
+            };
+            if has_frames && ((bits & 0x040) != 0 || sub_flags.is_none_or(|(hf, _)| hf)) {
                 let _ = priv_call(scope, global, b"diting#g:pruneRemovedFrames", &[sc.into()]);
             }
-        }
-        if (bits & 0x080) != 0 {
-            let _ = call_global(
-                scope,
-                global,
-                "__disconnectCustomElementsIn",
-                &[node_w, sc.into()],
-            );
-        } else if ce_active && sub_flags.is_none_or(|(_, hc)| hc) {
-            let nv: Local<v8::Value> = v8::null(scope).into();
-            let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[node_w, nv]);
+            if (bits & 0x080) != 0 {
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__disconnectCustomElementsIn",
+                    &[node_w, sc.into()],
+                );
+            } else if ce_active && sub_flags.is_none_or(|(_, hc)| hc) {
+                let nv: Local<v8::Value> = v8::null(scope).into();
+                let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[node_w, nv]);
+            }
         }
         if (bits & 0x200) != 0 {
             let k_nd = istr(scope, b"nd");
@@ -975,7 +981,7 @@ pub(crate) fn finish_text_content_remove_native(
     payload: &crate::layout_host::DomScanPayload,
 ) {
     let bits = payload.bits();
-    if bits == 0 {
+    if (bits & !0x400) == 0 {
         let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
         let need_anim = has_active_anims_or_transitions(scope, anim_st);
         let need_ce = ce_ever_fast(scope, global);
@@ -1016,8 +1022,9 @@ pub(crate) fn finish_remove_child_native(
     let c_v: Local<v8::Value> = c.into();
     let bits = payload.bits();
     let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
-    if bits == 0 && !has_active_anims_or_transitions(scope, anim_st) {
-        let check_ce = ce_ever_fast(scope, global);
+    if (bits & !(0x400 | 0x080)) == 0 && !has_active_anims_or_transitions(scope, anim_st) {
+        let has_ce_bits = (bits & 0x080) != 0;
+        let check_ce = !has_ce_bits && ce_ever_fast(scope, global);
         let check_frames = !payload.e.is_empty()
             && (has_iframe_docs_fast(scope, global)
                 || sr_arr
@@ -1034,7 +1041,22 @@ pub(crate) fn finish_remove_child_native(
             (false, false)
         };
         if !has_frame {
-            if check_ce && has_ce {
+            if has_ce_bits {
+                let ce_arr = v8::Array::new(scope, payload.ce.len() as i32);
+                for (i, &(nid, _)) in payload.ce.iter().enumerate() {
+                    let nv = v8::Integer::new(scope, nid);
+                    ce_arr.set_index(scope, i as u32, nv.into());
+                }
+                let ce_scan = v8::Object::new(scope);
+                let ck = istr(scope, b"ce");
+                let _ = ce_scan.set(scope, ck.into(), ce_arr.into());
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__disconnectCustomElementsIn",
+                    &[c_v, ce_scan.into()],
+                );
+            } else if check_ce && has_ce {
                 let nv: Local<v8::Value> = v8::null(scope).into();
                 let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[c_v, nv]);
             }

@@ -217,69 +217,42 @@ pub(crate) fn blockifies_for_block_child<S: StyleLookup>(
     if styles.get_style(&id).and_then(|s| s.display) != Some(CssDisplay::Inline) {
         return false;
     }
-    // Fast zero-allocation light-DOM walk when `id` has no shadow roots or
-    // `<slot>`/`<noscript>` children (99%+ of `<span>`/`<a>`/`<label>`).
-    if !tree.has_connected_shadow_roots() {
+    // Fast zero-allocation light-DOM walk whenever `id` and its walked inline
+    // descendants have no shadow roots or HTML `<slot>` children (99%+ of
+    // `<span>`/`<a>`/`<label>`, even when shadow roots exist elsewhere in the
+    // document or iframe).
+    {
         let view = tree.read_view();
-        let Some(first) = view.get(id).and_then(|n| n.first_child) else {
-            return false;
-        };
-        // Common case: single text child (e.g. `<span>Label</span>`).
-        if view
-            .get(first)
-            .is_some_and(|n| n.is_text() && n.next_sibling.is_none())
-        {
-            return false;
-        }
-        let mut stack: Vec<(NodeId, usize)> = Vec::new();
-        let mut cur = Some(first);
-        while let Some(cid) = cur {
-            let Some(cn) = view.get(cid) else { break };
-            if let Some(el) = cn.as_element() {
-                let local = el.local.as_str();
-                if local == "noscript" && &*el.ns == "http://www.w3.org/1999/xhtml" {
-                    cur = cn.next_sibling;
-                    continue;
-                }
-                if !is_replaced_tag(local)
-                    && let Some(cs) = styles.get_style(&cid)
-                    && !matches!(
-                        cs.position,
-                        Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
-                    )
-                    && cs.float_side.is_none()
-                {
-                    match cs.display {
-                        None
-                        | Some(CssDisplay::Block)
-                        | Some(CssDisplay::Flex)
-                        | Some(CssDisplay::Grid)
-                        | Some(CssDisplay::Table) => return true,
-                        Some(CssDisplay::Inline) if cn.first_child.is_some() => {
-                            stack.push((cid, 1));
-                        }
-                        _ => {}
-                    }
-                }
+        let has_shadows = view.has_shadow_roots();
+        let mut need_composed = has_shadows && view.shadow_root(id).is_some();
+        if !need_composed {
+            let Some(first) = view.get(id).and_then(|n| n.first_child) else {
+                return false;
+            };
+            // Common case: single text child (e.g. `<span>Label</span>`).
+            if view
+                .get(first)
+                .is_some_and(|n| n.is_text() && n.next_sibling.is_none())
+            {
+                return false;
             }
-            cur = cn.next_sibling;
-        }
-        let mut visited = 0usize;
-        while let Some((inline_id, depth)) = stack.pop() {
-            if depth >= MAX_BLOCKIFY_DEPTH {
-                continue;
-            }
-            let mut c = view.get(inline_id).and_then(|n| n.first_child);
-            while let Some(cid) = c {
-                visited += 1;
-                if visited > MAX_BLOCKIFY_VISITED {
-                    return false;
-                }
+            let mut stack: Vec<(NodeId, usize)> = Vec::new();
+            let mut cur = Some(first);
+            while let Some(cid) = cur {
                 let Some(cn) = view.get(cid) else { break };
                 if let Some(el) = cn.as_element() {
                     let local = el.local.as_str();
-                    if !(local == "noscript" && &*el.ns == "http://www.w3.org/1999/xhtml")
-                        && !is_replaced_tag(local)
+                    if &*el.ns == "http://www.w3.org/1999/xhtml" {
+                        if local == "noscript" {
+                            cur = cn.next_sibling;
+                            continue;
+                        }
+                        if local == "slot" {
+                            need_composed = true;
+                            break;
+                        }
+                    }
+                    if !is_replaced_tag(local)
                         && let Some(cs) = styles.get_style(&cid)
                         && !matches!(
                             cs.position,
@@ -293,17 +266,79 @@ pub(crate) fn blockifies_for_block_child<S: StyleLookup>(
                             | Some(CssDisplay::Flex)
                             | Some(CssDisplay::Grid)
                             | Some(CssDisplay::Table) => return true,
-                            Some(CssDisplay::Inline) if cn.first_child.is_some() => {
-                                stack.push((cid, depth + 1));
+                            Some(CssDisplay::Inline) => {
+                                if has_shadows && view.shadow_root(cid).is_some() {
+                                    need_composed = true;
+                                    break;
+                                }
+                                if cn.first_child.is_some() {
+                                    stack.push((cid, 1));
+                                }
                             }
                             _ => {}
                         }
                     }
                 }
-                c = cn.next_sibling;
+                cur = cn.next_sibling;
+            }
+            let mut visited = 0usize;
+            while !need_composed && let Some((inline_id, depth)) = stack.pop() {
+                if depth >= MAX_BLOCKIFY_DEPTH {
+                    continue;
+                }
+                let mut c = view.get(inline_id).and_then(|n| n.first_child);
+                while let Some(cid) = c {
+                    visited += 1;
+                    if visited > MAX_BLOCKIFY_VISITED {
+                        return false;
+                    }
+                    let Some(cn) = view.get(cid) else { break };
+                    if let Some(el) = cn.as_element() {
+                        let local = el.local.as_str();
+                        if &*el.ns == "http://www.w3.org/1999/xhtml" {
+                            if local == "noscript" {
+                                c = cn.next_sibling;
+                                continue;
+                            }
+                            if local == "slot" {
+                                need_composed = true;
+                                break;
+                            }
+                        }
+                        if !is_replaced_tag(local)
+                            && let Some(cs) = styles.get_style(&cid)
+                            && !matches!(
+                                cs.position,
+                                Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
+                            )
+                            && cs.float_side.is_none()
+                        {
+                            match cs.display {
+                                None
+                                | Some(CssDisplay::Block)
+                                | Some(CssDisplay::Flex)
+                                | Some(CssDisplay::Grid)
+                                | Some(CssDisplay::Table) => return true,
+                                Some(CssDisplay::Inline) => {
+                                    if has_shadows && view.shadow_root(cid).is_some() {
+                                        need_composed = true;
+                                        break;
+                                    }
+                                    if cn.first_child.is_some() {
+                                        stack.push((cid, depth + 1));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    c = cn.next_sibling;
+                }
+            }
+            if !need_composed {
+                return false;
             }
         }
-        return false;
     }
     let mut stack: Vec<(NodeId, usize)> = Vec::new();
     for cid in render_children(tree, id) {
@@ -1570,4 +1605,48 @@ pub(crate) fn take_shy_run_leaf(
         small_caps,
         han,
     ))
+}
+
+#[cfg(test)]
+mod blockify_shadow_tests {
+    use super::blockifies_for_block_child;
+    use crate::compute_styles_timed;
+    use diting_css::{CssMediaType, parse_stylesheet_full};
+    use diting_dom::ShadowRootMode;
+    use diting_dom::tree_sink::parse_html;
+    use diting_html5ever::LocalName;
+
+    #[test]
+    fn blockifies_for_block_child_handles_plain_and_shadow_inlines_with_remote_shadows() {
+        let tree = parse_html(
+            "<html><body>\
+             <div id='remote-host'></div>\
+             <span id='plain'><em>hi</em></span>\
+             <span id='has-div'><div>block</div></span>\
+             <span id='inline-host'></span>\
+             </body></html>",
+        );
+        let remote = tree.get_element_by_id("remote-host").unwrap();
+        let _ = tree
+            .attach_shadow_root(remote, ShadowRootMode::Open)
+            .unwrap();
+
+        let inline_host = tree.get_element_by_id("inline-host").unwrap();
+        let sr = tree
+            .attach_shadow_root(inline_host, ShadowRootMode::Open)
+            .unwrap();
+        let shadow_div = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.append_child(sr, shadow_div);
+
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full("", vp, CssMediaType::Screen, &Default::default());
+        let styles = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, None);
+
+        let plain = tree.get_element_by_id("plain").unwrap();
+        let has_div = tree.get_element_by_id("has-div").unwrap();
+        assert!(!blockifies_for_block_child(&tree, plain, &styles));
+        assert!(blockifies_for_block_child(&tree, has_div, &styles));
+        assert!(blockifies_for_block_child(&tree, inline_host, &styles));
+    }
 }

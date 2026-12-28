@@ -956,30 +956,28 @@ pub(crate) fn ensure_cpu_synced(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, 
     let Some((w, h, has_content, executed_once, ops)) = pending else {
         return;
     };
-    let Some(host) = CANVAS_GPU_HOST.get() else {
-        if !executed_once && !ops.is_empty() {
+    if !executed_once {
+        // Nothing has been executed in VRAM yet: all drawing history since
+        // creation/reset/full-clear sits in `ops`. Replay directly on CPU
+        // without cold-initializing wgpu/Metal or stalling on GPU->CPU readback.
+        // When `!has_content`, `st.ab` is already zeroed from creation/`reset()`.
+        if has_content && !ops.is_empty() {
             replay_ops_to_cpu(scope, st, w, h, &ops);
         }
+        return;
+    }
+    let Some(host) = CANVAS_GPU_HOST.get() else {
         return;
     };
     let gpu_ok = if ops.is_empty() {
-        executed_once
+        true
     } else {
         (host.execute)(id, w, h, &ops)
     };
-    if !gpu_ok {
-        if !executed_once && !ops.is_empty() {
-            replay_ops_to_cpu(scope, st, w, h, &ops);
-        }
-        return;
-    }
-    if !has_content {
+    if !gpu_ok || !has_content {
         return;
     }
     let Some((rw, rh, pixels)) = (host.readback)(id) else {
-        if !executed_once && !ops.is_empty() {
-            replay_ops_to_cpu(scope, st, w, h, &ops);
-        }
         return;
     };
     if rw != w || rh != h {

@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use diting_dom::diting_html5ever::{LocalName, Namespace, QualName, local_name};
-use diting_dom::tree::Attribute;
+use diting_dom::tree::{Attribute, BatchNode};
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use crate::layout_host::DomDetachedHtmlResult;
@@ -24,20 +24,85 @@ use crate::layout_host::DomDetachedHtmlResult;
 const HTML_NS_STR: &str = "http://www.w3.org/1999/xhtml";
 const MAX_NESTING_DEPTH: usize = 128;
 
+const TAG_FLAG_P: u8 = 1 << 0;
+const TAG_FLAG_A: u8 = 1 << 1;
+const TAG_FLAG_BTN: u8 = 1 << 2;
+const TAG_FLAG_HEADING: u8 = 1 << 3;
+const TAG_FLAG_CLOSES_P: u8 = 1 << 4;
+const TAG_FLAG_LI: u8 = 1 << 5;
+const TAG_FLAG_DD_DT: u8 = 1 << 6;
+
+const ATTR_FLAG_NAMED: u8 = 1 << 0;
+const ATTR_FLAG_STYLE: u8 = 1 << 1;
+
+/// 256-byte lookup table for tag-name characters:
+/// `0` = stop, `1` = lowercase/digit/hyphen, `2` = ASCII uppercase.
+const TAG_CHAR_TABLE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut b = b'a';
+    while b <= b'z' {
+        t[b as usize] = 1;
+        b += 1;
+    }
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] = 1;
+        b += 1;
+    }
+    t[b'-' as usize] = 1;
+    let mut b = b'A';
+    while b <= b'Z' {
+        t[b as usize] = 2;
+        b += 1;
+    }
+    t
+};
+
+/// 256-byte lookup table for attribute-name characters:
+/// `0` = valid lowercase ASCII, `1` = uppercase ASCII, `2` = terminator, `3` = reject.
+const ATTR_NAME_TABLE: [u8; 256] = {
+    let mut t = [3u8; 256];
+    let mut i = 1usize;
+    while i < 128 {
+        t[i] = 0;
+        i += 1;
+    }
+    let mut b = b'A';
+    while b <= b'Z' {
+        t[b as usize] = 1;
+        b += 1;
+    }
+    t[b' ' as usize] = 2;
+    t[b'\t' as usize] = 2;
+    t[b'\n' as usize] = 2;
+    t[b'\r' as usize] = 2;
+    t[0x0C] = 2;
+    t[b'=' as usize] = 2;
+    t[b'>' as usize] = 2;
+    t[b'/' as usize] = 2;
+    t[b'<' as usize] = 3;
+    t[b'"' as usize] = 3;
+    t[b'\'' as usize] = 3;
+    t[b':' as usize] = 3;
+    t
+};
+
 #[derive(Clone, Copy)]
 struct InlineTag {
-    buf: [u8; 32],
+    buf: [u8; 30],
     len: u8,
+    flags: u8,
 }
 
 impl InlineTag {
     #[inline]
-    fn from_bytes(b: &[u8]) -> Self {
-        let mut buf = [0u8; 32];
+    fn from_bytes(b: &[u8], flags: u8) -> Self {
+        let mut buf = [0u8; 30];
         buf[..b.len()].copy_from_slice(b);
         Self {
             buf,
             len: b.len() as u8,
+            flags,
         }
     }
 
@@ -48,154 +113,277 @@ impl InlineTag {
     }
 }
 
-/// Compile-time static `LocalName` atom lookup for the hottest HTML tag and
-/// attribute names, avoiding dynamic string-interner hash lookups on 99% of
-/// TodoMVC / SPA markup.
+/// Fused single-match start-tag classifier + compile-time `LocalName` atom +
+/// HTML5 implicit-close flag bitmask (replaces 4 separate string matches per
+/// start tag and eliminates string matching on close tags).
 #[inline]
-fn fast_local_name(s: &str) -> LocalName {
+fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u8) {
+    match tag {
+        "div" => (TagClass::Normal, local_name!("div"), TAG_FLAG_CLOSES_P),
+        "span" => (TagClass::Normal, local_name!("span"), 0),
+        "li" => (TagClass::Normal, local_name!("li"), TAG_FLAG_LI),
+        "ul" => (TagClass::Normal, local_name!("ul"), TAG_FLAG_CLOSES_P),
+        "ol" => (TagClass::Normal, local_name!("ol"), TAG_FLAG_CLOSES_P),
+        "p" => (
+            TagClass::Normal,
+            local_name!("p"),
+            TAG_FLAG_P | TAG_FLAG_CLOSES_P,
+        ),
+        "a" => (TagClass::Normal, local_name!("a"), TAG_FLAG_A),
+        "input" => (TagClass::Void, local_name!("input"), 0),
+        "label" => (TagClass::Normal, local_name!("label"), 0),
+        "button" => (TagClass::Normal, local_name!("button"), TAG_FLAG_BTN),
+        "section" => (TagClass::Normal, local_name!("section"), TAG_FLAG_CLOSES_P),
+        "header" => (TagClass::Normal, local_name!("header"), TAG_FLAG_CLOSES_P),
+        "footer" => (TagClass::Normal, local_name!("footer"), TAG_FLAG_CLOSES_P),
+        "main" => (TagClass::Normal, local_name!("main"), TAG_FLAG_CLOSES_P),
+        "nav" => (TagClass::Normal, local_name!("nav"), TAG_FLAG_CLOSES_P),
+        "article" => (TagClass::Normal, local_name!("article"), TAG_FLAG_CLOSES_P),
+        "aside" => (TagClass::Normal, local_name!("aside"), TAG_FLAG_CLOSES_P),
+        "h1" => (
+            TagClass::Normal,
+            local_name!("h1"),
+            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
+        ),
+        "h2" => (
+            TagClass::Normal,
+            local_name!("h2"),
+            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
+        ),
+        "h3" => (
+            TagClass::Normal,
+            local_name!("h3"),
+            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
+        ),
+        "h4" => (
+            TagClass::Normal,
+            local_name!("h4"),
+            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
+        ),
+        "h5" => (
+            TagClass::Normal,
+            local_name!("h5"),
+            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
+        ),
+        "h6" => (
+            TagClass::Normal,
+            local_name!("h6"),
+            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
+        ),
+        "strong" => (TagClass::Normal, local_name!("strong"), 0),
+        "em" => (TagClass::Normal, local_name!("em"), 0),
+        "b" => (TagClass::Normal, local_name!("b"), 0),
+        "i" => (TagClass::Normal, local_name!("i"), 0),
+        "small" => (TagClass::Normal, local_name!("small"), 0),
+        "code" => (TagClass::Normal, local_name!("code"), 0),
+        "br" => (TagClass::Void, local_name!("br"), 0),
+        "hr" => (TagClass::Void, local_name!("hr"), TAG_FLAG_CLOSES_P),
+        "img" => (TagClass::Void, local_name!("img"), 0),
+        "area" => (TagClass::Void, local_name!("area"), 0),
+        "param" => (TagClass::Void, local_name!("param"), 0),
+        "source" => (TagClass::Void, local_name!("source"), 0),
+        "track" => (TagClass::Void, local_name!("track"), 0),
+        "wbr" => (TagClass::Void, local_name!("wbr"), 0),
+        "dl" => (TagClass::Normal, local_name!("dl"), TAG_FLAG_CLOSES_P),
+        "dt" => (TagClass::Normal, local_name!("dt"), TAG_FLAG_DD_DT),
+        "dd" => (TagClass::Normal, local_name!("dd"), TAG_FLAG_DD_DT),
+        "figure" => (TagClass::Normal, local_name!("figure"), TAG_FLAG_CLOSES_P),
+        "figcaption" => (
+            TagClass::Normal,
+            local_name!("figcaption"),
+            TAG_FLAG_CLOSES_P,
+        ),
+        "blockquote" => (
+            TagClass::Normal,
+            local_name!("blockquote"),
+            TAG_FLAG_CLOSES_P,
+        ),
+        "details" => (TagClass::Normal, local_name!("details"), TAG_FLAG_CLOSES_P),
+        "summary" => (TagClass::Normal, local_name!("summary"), TAG_FLAG_CLOSES_P),
+        "dialog" => (TagClass::Normal, local_name!("dialog"), TAG_FLAG_CLOSES_P),
+        "fieldset" => (TagClass::Normal, local_name!("fieldset"), TAG_FLAG_CLOSES_P),
+        "legend" => (TagClass::Normal, local_name!("legend"), 0),
+        "address" => (TagClass::Normal, local_name!("address"), TAG_FLAG_CLOSES_P),
+        "hgroup" => (TagClass::Normal, local_name!("hgroup"), TAG_FLAG_CLOSES_P),
+        "menu" => (TagClass::Normal, local_name!("menu"), TAG_FLAG_CLOSES_P),
+        "dir" => (TagClass::Normal, local_name!("dir"), TAG_FLAG_CLOSES_P),
+        "search" => (
+            TagClass::Normal,
+            {
+                static A: OnceLock<LocalName> = OnceLock::new();
+                A.get_or_init(|| LocalName::from("search")).clone()
+            },
+            TAG_FLAG_CLOSES_P,
+        ),
+        "time" => (TagClass::Normal, local_name!("time"), 0),
+        "mark" => (TagClass::Normal, local_name!("mark"), 0),
+        "u" => (TagClass::Normal, local_name!("u"), 0),
+        "s" => (TagClass::Normal, local_name!("s"), 0),
+        "sub" => (TagClass::Normal, local_name!("sub"), 0),
+        "sup" => (TagClass::Normal, local_name!("sup"), 0),
+        "canvas" => (TagClass::Normal, local_name!("canvas"), 0),
+        "picture" => (TagClass::Normal, local_name!("picture"), 0),
+        "video" => (TagClass::Normal, local_name!("video"), 0),
+        "audio" => (TagClass::Normal, local_name!("audio"), 0),
+        // Special HTML5 tree-builder / rawtext / foreign / active tags: defer to html5ever.
+        "html" | "head" | "body" | "frameset" | "frame" | "noframes" | "iframe" | "script"
+        | "style" | "template" | "svg" | "math" | "table" | "caption" | "colgroup" | "col"
+        | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "form" | "select" | "optgroup"
+        | "option" | "textarea" | "title" | "noscript" | "noembed" | "plaintext" | "xmp"
+        | "listing" | "pre" | "base" | "basefont" | "bgsound" | "link" | "meta" | "object"
+        | "embed" | "applet" | "marquee" | "isindex" | "keygen" | "image" | "nobr" | "ruby"
+        | "rt" | "rp" | "rb" | "rtc" | "menuitem" => (TagClass::Reject, local_name!(""), 0),
+        _ => (TagClass::Normal, LocalName::from(tag), 0),
+    }
+}
+
+/// Fused compile-time static `LocalName` atom + flag lookup for HTML attributes.
+#[inline]
+fn lookup_attr_name(s: &str) -> (LocalName, u8) {
     match s {
-        "div" => local_name!("div"),
-        "span" => local_name!("span"),
-        "li" => local_name!("li"),
-        "ul" => local_name!("ul"),
-        "ol" => local_name!("ol"),
-        "p" => local_name!("p"),
-        "a" => local_name!("a"),
-        "input" => local_name!("input"),
-        "label" => local_name!("label"),
-        "button" => local_name!("button"),
-        "section" => local_name!("section"),
-        "header" => local_name!("header"),
-        "footer" => local_name!("footer"),
-        "main" => local_name!("main"),
-        "nav" => local_name!("nav"),
-        "article" => local_name!("article"),
-        "aside" => local_name!("aside"),
-        "h1" => local_name!("h1"),
-        "h2" => local_name!("h2"),
-        "h3" => local_name!("h3"),
-        "h4" => local_name!("h4"),
-        "h5" => local_name!("h5"),
-        "h6" => local_name!("h6"),
-        "strong" => local_name!("strong"),
-        "em" => local_name!("em"),
-        "b" => local_name!("b"),
-        "i" => local_name!("i"),
-        "small" => local_name!("small"),
-        "code" => local_name!("code"),
-        "br" => local_name!("br"),
-        "hr" => local_name!("hr"),
-        "img" => local_name!("img"),
-        "class" => local_name!("class"),
-        "id" => local_name!("id"),
-        "type" => local_name!("type"),
-        "value" => local_name!("value"),
-        "name" => local_name!("name"),
-        "href" => local_name!("href"),
-        "src" => local_name!("src"),
-        "style" => local_name!("style"),
-        "checked" => local_name!("checked"),
-        "disabled" => local_name!("disabled"),
-        "placeholder" => local_name!("placeholder"),
-        "for" => local_name!("for"),
-        "title" => local_name!("title"),
-        "role" => local_name!("role"),
-        "tabindex" => local_name!("tabindex"),
-        "rel" => local_name!("rel"),
-        "alt" => local_name!("alt"),
-        "width" => local_name!("width"),
-        "height" => local_name!("height"),
-        "target" => local_name!("target"),
-        "hidden" => local_name!("hidden"),
-        "selected" => local_name!("selected"),
-        "readonly" => local_name!("readonly"),
-        "required" => local_name!("required"),
+        "class" => (local_name!("class"), 0),
+        "id" => (local_name!("id"), ATTR_FLAG_NAMED),
+        "type" => (local_name!("type"), 0),
+        "value" => (local_name!("value"), 0),
+        "name" => (local_name!("name"), ATTR_FLAG_NAMED),
+        "href" => (local_name!("href"), 0),
+        "src" => (local_name!("src"), 0),
+        "style" => (local_name!("style"), ATTR_FLAG_STYLE),
+        "checked" => (local_name!("checked"), 0),
+        "disabled" => (local_name!("disabled"), 0),
+        "placeholder" => (local_name!("placeholder"), 0),
+        "for" => (local_name!("for"), 0),
+        "title" => (local_name!("title"), 0),
+        "role" => (local_name!("role"), 0),
+        "tabindex" => (local_name!("tabindex"), 0),
+        "rel" => (local_name!("rel"), 0),
+        "alt" => (local_name!("alt"), 0),
+        "width" => (local_name!("width"), 0),
+        "height" => (local_name!("height"), 0),
+        "target" => (local_name!("target"), 0),
+        "hidden" => (local_name!("hidden"), 0),
+        "selected" => (local_name!("selected"), 0),
+        "readonly" => (local_name!("readonly"), 0),
+        "required" => (local_name!("required"), 0),
+        "lang" => (local_name!("lang"), 0),
+        "dir" => (local_name!("dir"), 0),
+        "slot" => (local_name!("slot"), 0),
+        "is" => {
+            static A: OnceLock<LocalName> = OnceLock::new();
+            (A.get_or_init(|| LocalName::from("is")).clone(), 0)
+        }
+        "action" => (local_name!("action"), 0),
+        "method" => (local_name!("method"), 0),
+        "min" => (local_name!("min"), 0),
+        "max" => (local_name!("max"), 0),
+        "step" => (local_name!("step"), 0),
         "data-id" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("data-id")).clone()
+            (A.get_or_init(|| LocalName::from("data-id")).clone(), 0)
         }
         "data-priority" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("data-priority")).clone()
+            (
+                A.get_or_init(|| LocalName::from("data-priority")).clone(),
+                0,
+            )
         }
         "data-index" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("data-index")).clone()
+            (A.get_or_init(|| LocalName::from("data-index")).clone(), 0)
         }
         "data-action" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("data-action")).clone()
+            (A.get_or_init(|| LocalName::from("data-action")).clone(), 0)
         }
         "data-state" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("data-state")).clone()
+            (A.get_or_init(|| LocalName::from("data-state")).clone(), 0)
         }
         "data-value" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("data-value")).clone()
+            (A.get_or_init(|| LocalName::from("data-value")).clone(), 0)
         }
         "data-key" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("data-key")).clone()
+            (A.get_or_init(|| LocalName::from("data-key")).clone(), 0)
         }
         "data-item" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("data-item")).clone()
+            (A.get_or_init(|| LocalName::from("data-item")).clone(), 0)
         }
         "data-testid" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("data-testid")).clone()
+            (A.get_or_init(|| LocalName::from("data-testid")).clone(), 0)
         }
         "aria-label" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("aria-label")).clone()
+            (A.get_or_init(|| LocalName::from("aria-label")).clone(), 0)
         }
         "aria-hidden" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("aria-hidden")).clone()
+            (A.get_or_init(|| LocalName::from("aria-hidden")).clone(), 0)
         }
         "aria-checked" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("aria-checked")).clone()
+            (A.get_or_init(|| LocalName::from("aria-checked")).clone(), 0)
         }
         "aria-expanded" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("aria-expanded")).clone()
+            (
+                A.get_or_init(|| LocalName::from("aria-expanded")).clone(),
+                0,
+            )
         }
         "aria-selected" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("aria-selected")).clone()
+            (
+                A.get_or_init(|| LocalName::from("aria-selected")).clone(),
+                0,
+            )
         }
         "aria-disabled" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("aria-disabled")).clone()
+            (
+                A.get_or_init(|| LocalName::from("aria-disabled")).clone(),
+                0,
+            )
         }
         "aria-controls" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("aria-controls")).clone()
+            (
+                A.get_or_init(|| LocalName::from("aria-controls")).clone(),
+                0,
+            )
         }
         "aria-describedby" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("aria-describedby"))
-                .clone()
+            (
+                A.get_or_init(|| LocalName::from("aria-describedby"))
+                    .clone(),
+                0,
+            )
         }
         "aria-labelledby" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("aria-labelledby")).clone()
+            (
+                A.get_or_init(|| LocalName::from("aria-labelledby")).clone(),
+                0,
+            )
         }
         "aria-current" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("aria-current")).clone()
+            (A.get_or_init(|| LocalName::from("aria-current")).clone(), 0)
         }
         "autocomplete" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("autocomplete")).clone()
+            (A.get_or_init(|| LocalName::from("autocomplete")).clone(), 0)
         }
         "autofocus" => {
             static A: OnceLock<LocalName> = OnceLock::new();
-            A.get_or_init(|| LocalName::from("autofocus")).clone()
+            (A.get_or_init(|| LocalName::from("autofocus")).clone(), 0)
         }
-        _ => LocalName::from(s),
+        _ => (LocalName::from(s), 0),
     }
 }
 
@@ -214,6 +402,8 @@ fn empty_ns() -> Namespace {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FastParseStats {
     pub(crate) has_named_attr: bool,
+    #[allow(dead_code)]
+    pub(crate) has_style_attr: bool,
 }
 
 #[inline]
@@ -276,119 +466,55 @@ enum TagClass {
     Reject,
 }
 
-#[inline]
-fn classify_tag(tag: &str) -> TagClass {
-    match tag {
-        // Safe HTML void elements (no special parser reactions).
-        "area" | "br" | "hr" | "img" | "input" | "param" | "source" | "track" | "wbr" => {
-            TagClass::Void
-        }
-        // Special HTML5 tree-builder / rawtext / foreign / active tags:
-        // always defer to html5ever.
-        "html" | "head" | "body" | "frameset" | "frame" | "noframes" | "iframe" | "script"
-        | "style" | "template" | "svg" | "math" | "table" | "caption" | "colgroup" | "col"
-        | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "form" | "select" | "optgroup"
-        | "option" | "textarea" | "title" | "noscript" | "noembed" | "plaintext" | "xmp"
-        | "listing" | "pre" | "base" | "basefont" | "bgsound" | "link" | "meta" | "object"
-        | "embed" | "applet" | "marquee" | "isindex" | "keygen" | "image" | "nobr" | "ruby"
-        | "rt" | "rp" | "rb" | "rtc" | "menuitem" => TagClass::Reject,
-        _ => TagClass::Normal,
-    }
-}
-
-/// Elements that implicitly close an open `<p>` element in HTML5 tree building.
-#[inline]
-fn closes_open_p(tag: &str) -> bool {
-    matches!(
-        tag,
-        "address"
-            | "article"
-            | "aside"
-            | "blockquote"
-            | "details"
-            | "dialog"
-            | "dir"
-            | "div"
-            | "dl"
-            | "fieldset"
-            | "figcaption"
-            | "figure"
-            | "footer"
-            | "form"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "header"
-            | "hgroup"
-            | "hr"
-            | "main"
-            | "menu"
-            | "nav"
-            | "ol"
-            | "p"
-            | "pre"
-            | "search"
-            | "section"
-            | "summary"
-            | "table"
-            | "ul"
-    )
-}
-
-#[inline]
-fn is_heading(tag: &str) -> bool {
-    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-}
-
 /// Check HTML5 implicit-close conflicts against currently open ancestor tags.
 #[inline]
 fn has_implicit_close_conflict(
     open_tags: &[InlineTag],
-    tag: &str,
+    tag_flags: u8,
     open_p: u32,
     open_a: u32,
     open_btn: u32,
     open_heading: u32,
 ) -> bool {
-    if open_tags.is_empty() {
+    if open_tags.is_empty() || tag_flags == 0 {
         return false;
     }
-    if open_p > 0 && closes_open_p(tag) {
+    if open_p > 0 && (tag_flags & TAG_FLAG_CLOSES_P) != 0 {
         return true;
     }
-    match tag {
-        "a" => open_a > 0,
-        "button" => open_btn > 0,
-        "li" => {
-            for t in open_tags.iter().rev() {
-                let s = t.as_str();
-                if s == "li" {
-                    return true;
-                }
-                if s == "ul" || s == "ol" || s == "menu" {
-                    break;
-                }
-            }
-            false
-        }
-        "dd" | "dt" => {
-            for t in open_tags.iter().rev() {
-                let s = t.as_str();
-                if s == "dd" || s == "dt" {
-                    return true;
-                }
-                if s == "dl" {
-                    break;
-                }
-            }
-            false
-        }
-        t if open_heading > 0 && is_heading(t) => true,
-        _ => false,
+    if (tag_flags & TAG_FLAG_A) != 0 {
+        return open_a > 0;
     }
+    if (tag_flags & TAG_FLAG_BTN) != 0 {
+        return open_btn > 0;
+    }
+    if (tag_flags & TAG_FLAG_HEADING) != 0 {
+        return open_heading > 0;
+    }
+    if (tag_flags & TAG_FLAG_LI) != 0 {
+        for t in open_tags.iter().rev() {
+            let s = t.as_str();
+            if s == "li" {
+                return true;
+            }
+            if s == "ul" || s == "ol" || s == "menu" {
+                break;
+            }
+        }
+        return false;
+    }
+    if (tag_flags & TAG_FLAG_DD_DT) != 0 {
+        for t in open_tags.iter().rev() {
+            let s = t.as_str();
+            if s == "dd" || s == "dt" {
+                return true;
+            }
+            if s == "dl" {
+                break;
+            }
+        }
+    }
+    false
 }
 
 /// Decode common HTML5 character references and normalize `\r\n`/`\r` -> `\n`.
@@ -476,18 +602,8 @@ fn decode_html_text(raw: &str) -> Option<String> {
 
 const NONE_IDX: usize = usize::MAX;
 
-struct ParsedNode {
-    data: Option<NodeData>,
-    parent: usize,
-    first_child: usize,
-    last_child: usize,
-    prev_sibling: usize,
-    next_sibling: usize,
-    child_count: u32,
-}
-
 struct FastParseScratch {
-    nodes: Vec<ParsedNode>,
+    nodes: Vec<BatchNode>,
     idx_stack: Vec<usize>,
     tag_stack: Vec<InlineTag>,
     ids: Vec<NodeId>,
@@ -530,8 +646,8 @@ impl FastParseScratch {
         } else {
             NONE_IDX
         };
-        self.nodes.push(ParsedNode {
-            data: Some(data),
+        self.nodes.push(BatchNode {
+            data,
             parent,
             first_child: NONE_IDX,
             last_child: NONE_IDX,
@@ -598,6 +714,10 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             let mut has_special = false;
             while pos < len {
                 let b = bytes[pos];
+                if b > b'<' {
+                    pos += 1;
+                    continue;
+                }
                 if b == b'<' {
                     break;
                 }
@@ -638,8 +758,12 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             }
             let mut has_upper = bytes[i].is_ascii_uppercase();
             i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
-                if bytes[i].is_ascii_uppercase() {
+            while i < len {
+                let c = TAG_CHAR_TABLE[bytes[i] as usize];
+                if c == 0 {
+                    break;
+                }
+                if c == 2 {
                     has_upper = true;
                 }
                 i += 1;
@@ -666,12 +790,17 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             if open_tag.as_str() != close_tag {
                 return None;
             }
-            match close_tag {
-                "p" => open_p = open_p.saturating_sub(1),
-                "a" => open_a = open_a.saturating_sub(1),
-                "button" => open_btn = open_btn.saturating_sub(1),
-                t if is_heading(t) => open_heading = open_heading.saturating_sub(1),
-                _ => {}
+            let of = open_tag.flags;
+            if (of & (TAG_FLAG_P | TAG_FLAG_A | TAG_FLAG_BTN | TAG_FLAG_HEADING)) != 0 {
+                if (of & TAG_FLAG_P) != 0 {
+                    open_p = open_p.saturating_sub(1);
+                } else if (of & TAG_FLAG_A) != 0 {
+                    open_a = open_a.saturating_sub(1);
+                } else if (of & TAG_FLAG_BTN) != 0 {
+                    open_btn = open_btn.saturating_sub(1);
+                } else {
+                    open_heading = open_heading.saturating_sub(1);
+                }
             }
             scratch.idx_stack.pop()?;
             pos = i + 1;
@@ -685,14 +814,18 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
         let start = after_lt;
         let mut has_upper = b1.is_ascii_uppercase();
         let mut i = start + 1;
-        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
-            if bytes[i].is_ascii_uppercase() {
+        while i < len {
+            let c = TAG_CHAR_TABLE[bytes[i] as usize];
+            if c == 0 {
+                break;
+            }
+            if c == 2 {
                 has_upper = true;
             }
             i += 1;
         }
         let tlen = i - start;
-        if tlen > 32 {
+        if tlen > 30 {
             return None;
         }
         // Reject malformed delimiter right after tag name (e.g. `<div:foo>`, `<div=1>`).
@@ -707,13 +840,13 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             }
             std::str::from_utf8(&name_buf[..tlen]).ok()?
         };
-        let cls = classify_tag(tag_str);
+        let (cls, local_name, tag_flags) = lookup_start_tag(tag_str);
         if cls == TagClass::Reject {
             return None;
         }
         if has_implicit_close_conflict(
             &scratch.tag_stack,
-            tag_str,
+            tag_flags,
             open_p,
             open_a,
             open_btn,
@@ -725,11 +858,10 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             if scratch.idx_stack.len() >= MAX_NESTING_DEPTH {
                 return None;
             }
-            Some(InlineTag::from_bytes(tag_str.as_bytes()))
+            Some(InlineTag::from_bytes(tag_str.as_bytes(), tag_flags))
         } else {
             None
         };
-        let local_name = fast_local_name(tag_str);
 
         // Parse attributes.
         let mut attrs: Vec<Attribute> = Vec::new();
@@ -753,21 +885,19 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                 }
                 return None;
             }
-            // Read attribute name.
+            // Read attribute name via 256-byte table lookup.
             let a_start = i;
             let mut a_upper = false;
-            while i < len
-                && !is_ascii_ws(bytes[i])
-                && !matches!(bytes[i], b'=' | b'>' | b'/' | b'<' | b'"' | b'\'' | b':')
-            {
-                let b = bytes[i];
-                if !b.is_ascii() || b == 0 {
-                    return None;
+            while i < len {
+                match ATTR_NAME_TABLE[bytes[i] as usize] {
+                    0 => i += 1,
+                    1 => {
+                        a_upper = true;
+                        i += 1;
+                    }
+                    2 => break,
+                    _ => return None,
                 }
-                if b.is_ascii_uppercase() {
-                    a_upper = true;
-                }
-                i += 1;
             }
             let alen = i - a_start;
             if alen == 0 || alen > name_buf.len() {
@@ -781,14 +911,19 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                 }
                 std::str::from_utf8(&name_buf[..alen]).ok()?
             };
+            let (attr_local, attr_flags) = lookup_attr_name(aname);
             // Duplicate attribute check (HTML5 discards duplicates; defer to html5ever).
-            if attrs.iter().any(|a| a.name.local.as_str() == aname) {
+            if !attrs.is_empty() && attrs.iter().any(|a| a.name.local == attr_local) {
                 return None;
             }
-            if aname == "id" || aname == "name" {
-                stats.has_named_attr = true;
+            if attr_flags != 0 {
+                if (attr_flags & ATTR_FLAG_NAMED) != 0 {
+                    stats.has_named_attr = true;
+                }
+                if (attr_flags & ATTR_FLAG_STYLE) != 0 {
+                    stats.has_style_attr = true;
+                }
             }
-            let attr_local = fast_local_name(aname);
 
             while i < len && is_ascii_ws(bytes[i]) {
                 i += 1;
@@ -806,8 +941,13 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     i += 1;
                     let v_start = i;
                     let mut v_special = false;
+                    let hi = q.max(b'&');
                     while i < len {
                         let b = bytes[i];
+                        if b > hi {
+                            i += 1;
+                            continue;
+                        }
                         if b == q {
                             break;
                         }
@@ -883,12 +1023,16 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             },
         );
         if let Some(t_own) = tag_owned {
-            match t_own.as_str() {
-                "p" => open_p += 1,
-                "a" => open_a += 1,
-                "button" => open_btn += 1,
-                t if is_heading(t) => open_heading += 1,
-                _ => {}
+            if (tag_flags & (TAG_FLAG_P | TAG_FLAG_A | TAG_FLAG_BTN | TAG_FLAG_HEADING)) != 0 {
+                if (tag_flags & TAG_FLAG_P) != 0 {
+                    open_p += 1;
+                } else if (tag_flags & TAG_FLAG_A) != 0 {
+                    open_a += 1;
+                } else if (tag_flags & TAG_FLAG_BTN) != 0 {
+                    open_btn += 1;
+                } else {
+                    open_heading += 1;
+                }
             }
             scratch.idx_stack.push(elem_idx);
             scratch.tag_stack.push(t_own);
@@ -902,51 +1046,11 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
     Some(stats)
 }
 
-/// Move all parsed `NodeData` values directly into `dom` (zero `NodeData` cloning)
-/// and wire interior parent/child/sibling pointers via `with_node_mut`.
+/// Move all parsed `BatchNode` values directly into `dom` in a single `RefCell`
+/// borrow (zero `NodeData` cloning, zero per-node `with_node_mut` churn).
+#[inline]
 fn materialize_parsed_into_dom(dom: &DomTree, scratch: &mut FastParseScratch) {
-    let n = scratch.nodes.len();
-    scratch.ids.clear();
-    scratch.ids.reserve(n);
-    scratch.top_roots.clear();
-    for node in &mut scratch.nodes {
-        let Some(data) = node.data.take() else {
-            continue;
-        };
-        let id = dom.new_node(data);
-        scratch.ids.push(id);
-        if node.parent == NONE_IDX {
-            scratch.top_roots.push(id);
-        }
-    }
-    for (i, node) in scratch.nodes.iter().enumerate() {
-        if node.parent == NONE_IDX && node.first_child == NONE_IDX {
-            continue;
-        }
-        let id = scratch.ids[i];
-        let parent = (node.parent != NONE_IDX).then(|| scratch.ids[node.parent]);
-        let first_child = (node.first_child != NONE_IDX).then(|| scratch.ids[node.first_child]);
-        let last_child = (node.last_child != NONE_IDX).then(|| scratch.ids[node.last_child]);
-        let prev_sibling = if node.parent != NONE_IDX && node.prev_sibling != NONE_IDX {
-            Some(scratch.ids[node.prev_sibling])
-        } else {
-            None
-        };
-        let next_sibling = if node.parent != NONE_IDX && node.next_sibling != NONE_IDX {
-            Some(scratch.ids[node.next_sibling])
-        } else {
-            None
-        };
-        let child_count = node.child_count;
-        dom.with_node_mut(id, |nd| {
-            nd.parent = parent;
-            nd.first_child = first_child;
-            nd.last_child = last_child;
-            nd.prev_sibling = prev_sibling;
-            nd.next_sibling = next_sibling;
-            nd.child_count = child_count;
-        });
-    }
+    dom.materialize_nodes_batch(&mut scratch.nodes, &mut scratch.ids, &mut scratch.top_roots);
 }
 
 #[inline]
@@ -1290,6 +1394,20 @@ mod tests {
             "jQuery 100-item Handlebars HTML must hit fast path"
         );
         assert!(!first.unwrap().has_named_attr);
+        assert!(!first.unwrap().has_style_attr);
+
+        // Verify `has_style_attr` and `has_named_attr` tracking in fused attr lookup.
+        let style_dom = DomTree::new();
+        let host = style_dom.new_plain_html_element(local_name!("div"), false);
+        let st = try_fast_replace_fragment_into(
+            &style_dom,
+            host,
+            r#"<div ID="a" STYLE="color:red">hi</div>"#,
+            false,
+        )
+        .expect("styled div hits fast path");
+        assert!(st.has_named_attr);
+        assert!(st.has_style_attr);
 
         // Replace existing 100 items in place: stylesheet epoch must NOT bump.
         let ss_before = dom.within_stylesheet_epoch();

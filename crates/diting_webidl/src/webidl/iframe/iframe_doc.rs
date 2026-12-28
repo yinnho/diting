@@ -1,6 +1,9 @@
 //! Native WebIDL `_IframeDocument` implementation.
 //! Split partner of `iframe_nav_d1n.rs` and `iframe_win_d1n.rs`.
 
+#[path = "iframe_doc_fast.rs"]
+mod iframe_doc_fast;
+
 use super::iframe_html::{
     extract_body_content, extract_head_inner, extract_inter_head_body_ws,
     extract_outer_frameset_inner, parse_open_tag_attrs,
@@ -8,8 +11,8 @@ use super::iframe_html::{
 use super::iframe_nav::cb_frame_window_face;
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
-    as_fn, as_obj, idx_obj, priv_get_i32, priv_set_i32, prop_arr, prop_bool, prop_fn, prop_obj,
-    prop_str, prop_str_lossy, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+    as_obj, idx_obj, priv_get_i32, priv_set_i32, prop_arr, prop_bool, prop_fn, prop_obj, prop_str,
+    prop_str_lossy, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 use crate::webidl::core::value_families::{build_iface, call_method, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
@@ -224,6 +227,13 @@ webidl_cb!(fn cb_iframe_doc_ctor(scope, global, args, mut rv) {
         crate::webidl::dom::domcore_node::FOREIGN_DOC_DETACHED,
     );
     let is_xml = ct_s == "application/xml" || ct_s == "text/xml" || ct_s.ends_with("+xml");
+    crate::webidl::core::v8_util::priv_set_bool(
+        scope,
+        this,
+        iframe_doc_fast::PRIV_IFRAME_IS_HTML,
+        ct_s == "text/html",
+    );
+    crate::webidl::core::v8_util::priv_set_bool(scope, global, b"diting#g:hasForeignDoc", true);
     if !is_xml
         || !crate::webidl::html::htmlelem_iframe::populate_iframe_doc_xml(scope, global, this, &html, &ct_s)
     {
@@ -928,63 +938,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 }
         }
         7..=12 => {
-            let mname = match op {
-                7 => "createElement",
-                8 => "createElementNS",
-                9 => "createTextNode",
-                10 => "createComment",
-                11 => "createDocumentFragment",
-                _ => "createEvent",
-            };
-            let res = if op == 7 || op == 8 {
-                prop_obj(scope, global, "Document")
-                    .and_then(|c| get_prop(scope, c, "prototype"))
-                    .and_then(as_obj)
-                    .and_then(|dp| get_prop(scope, dp, mname))
-                    .and_then(as_fn)
-                    .and_then(|f| {
-                        if op == 8 {
-                            f.call(scope, this.into(), &[args.get(0), args.get(1)])
-                        } else {
-                            f.call(scope, this.into(), &[args.get(0)])
-                        }
-                    })
-            } else {
-                prop_obj(scope, global, "document").and_then(|doc| match op {
-                    11 => call_method(scope, doc, mname, &[]),
-                    _ => call_method(scope, doc, mname, &[args.get(0)]),
-                })
-            };
-            if let Some(r) = res {
-                if let Some(ro) = as_obj(r) {
-                    if (7..=11).contains(&op) {
-                        crate::webidl::core::v8_util::owner_doc_set(
-                            scope,
-                            global,
-                            ro.into(),
-                            this.into(),
-                        );
-                        let rid = super::iframe_proto::doc_realm_id(scope, this);
-                        if rid != 0
-                            && let Some(nid) =
-                                crate::dom_wrapper::dom_node_nid(scope, ro).filter(|&n| n >= 0)
-                        {
-                            crate::dom_wrapper::record_node_creation_realm(scope, nid, rid);
-                        }
-                    }
-                    let top_g = super::iframe_context::top_global_for_child_global(scope, global)
-                        .unwrap_or(global);
-                    if let Some(win) = prop_obj(scope, this, "_win") {
-                        super::iframe_proto::reproto_host_obj_to_iframe(scope, top_g, win, ro);
-                    } else {
-                        let rid = super::iframe_proto::doc_realm_id(scope, this);
-                        if rid != 0 {
-                            super::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, ro);
-                        }
-                    }
-                }
-                rv.set(r);
-            }
+            iframe_doc_fast::handle_iframe_doc_create_op(scope, global, this, op, &args, &mut rv);
         }
         13 => {
             if let Some(rc) = prop_fn(scope, global, "Range")

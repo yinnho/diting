@@ -7,6 +7,15 @@
 // scroller), the viewport's at the very end under a viewport-fixed shift.
 
 #[cfg(feature = "screenshot")]
+#[path = "scrollbar_items_fast.rs"]
+mod fast;
+#[cfg(feature = "screenshot")]
+pub(crate) use fast::{
+    css_zoom_in_val, fast_elem_box_size_val, has_display_none_chain_in_val, is_display_none_in_val,
+    is_inline_display_val,
+};
+
+#[cfg(feature = "screenshot")]
 use std::collections::HashMap;
 
 #[cfg(feature = "screenshot")]
@@ -192,6 +201,108 @@ pub(crate) fn splice(
 }
 
 #[cfg(feature = "screenshot")]
+enum IframeClientSvgNeed {
+    Done([f64; 6]),
+    NeedSvgLeaf { is_line: bool },
+    NeedSvgLocal,
+}
+
+#[cfg(feature = "screenshot")]
+#[inline]
+fn inv_zoom_of(style: Option<&diting_css::ComputedStyle>) -> f32 {
+    let zoom = style
+        .map(|s| s.zoom_accum)
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .unwrap_or(1.0);
+    if (zoom - 1.0).abs() > 1e-6 {
+        1.0 / zoom
+    } else {
+        1.0
+    }
+}
+
+/// Classify whether an SVG descendant inside an iframe qualifies for the
+/// O(depth) diagonal-only leaf rect path (`svg_iframe_layout_rect`) where
+/// `rects[nid] == local_geom[nid]`, avoiding both full-SVG traversal and
+/// materialized `HashMap<NodeId, ComputedStyle>` clones.
+#[cfg(feature = "screenshot")]
+fn classify_iframe_svg_for_client<S: StyleMapView + ?Sized, L: LocalGeomView + ?Sized>(
+    dom: &DomTree,
+    local_geom: &L,
+    styles: &S,
+    root: NodeId,
+    nid: NodeId,
+) -> IframeClientSvgNeed {
+    if !dom.scroll_offsets().is_empty() {
+        return IframeClientSvgNeed::NeedSvgLocal;
+    }
+    let view = dom.read_view();
+    let Some(leaf_tag) = view
+        .get(nid)
+        .and_then(|n| n.as_element())
+        .map(|e| e.local.as_str())
+    else {
+        return IframeClientSvgNeed::NeedSvgLocal;
+    };
+    if !matches!(leaf_tag, "rect" | "circle" | "ellipse" | "line") {
+        return IframeClientSvgNeed::NeedSvgLocal;
+    }
+    let mut svg_root = None;
+    let mut cur = Some(nid);
+    for _ in 0..64 {
+        let Some(id) = cur else {
+            break;
+        };
+        if id == root {
+            break;
+        }
+        let Some(node) = view.get(id) else {
+            return IframeClientSvgNeed::NeedSvgLocal;
+        };
+        let Some(tag) = node.as_element().map(|e| e.local.as_str()) else {
+            return IframeClientSvgNeed::NeedSvgLocal;
+        };
+        if let Some(tf) = node.get_attribute("transform")
+            && (super::layout_run::incremental::contains_ascii_ci(tf, "rotate")
+                || super::layout_run::incremental::contains_ascii_ci(tf, "skew")
+                || super::layout_run::incremental::contains_ascii_ci(tf, "matrix"))
+        {
+            return IframeClientSvgNeed::NeedSvgLocal;
+        }
+        if tag.eq_ignore_ascii_case("svg") {
+            if svg_root.is_some() {
+                // Nested `<svg>` — let `svg_iframe_local_geom` compute exact local rect.
+                return IframeClientSvgNeed::NeedSvgLocal;
+            }
+            svg_root = Some(id);
+        } else if svg_root.is_none() {
+            if tag.eq_ignore_ascii_case("foreignobject") || tag.eq_ignore_ascii_case("use") {
+                return IframeClientSvgNeed::NeedSvgLocal;
+            }
+            if styles
+                .get_style(&id)
+                .is_some_and(|s| s.effective_transform().is_some())
+            {
+                return IframeClientSvgNeed::NeedSvgLocal;
+            }
+        }
+        cur = node.parent;
+    }
+    let Some(sr) = svg_root else {
+        return IframeClientSvgNeed::NeedSvgLocal;
+    };
+    let Some((_, svg_xf)) = local_geom.get_local(&sr) else {
+        return IframeClientSvgNeed::Done([0.0; 6]);
+    };
+    if svg_xf[1] != 0.0 || svg_xf[2] != 0.0 {
+        return IframeClientSvgNeed::NeedSvgLocal;
+    }
+    IframeClientSvgNeed::NeedSvgLeaf {
+        is_line: leaf_tag == "line",
+    }
+}
+
+#[cfg(feature = "screenshot")]
 pub(crate) fn iframe_client_offset_geom_vals(
     gs: &super::JsState,
     dom: &DomTree,
@@ -204,7 +315,7 @@ pub(crate) fn iframe_client_offset_geom_vals(
         return None;
     }
     let (vw, vh, no_scroll) = super::layout_run::parse_iframe_viewport_opts(ivp_arg);
-    if let Some(Some(out)) = super::layout_run::with_iframe_layout_shared(
+    let first = super::layout_run::with_iframe_layout_shared(
         gs,
         dom,
         root,
@@ -219,10 +330,17 @@ pub(crate) fn iframe_client_offset_geom_vals(
                 .or_else(|| out.rects.get_rect(&nid));
             let Some(rect) = box_rect else {
                 if super::dom_style::is_svg_descendant(dom, nid) {
-                    return None;
+                    return classify_iframe_svg_for_client(
+                        dom,
+                        &out.local_geom,
+                        &styles,
+                        root,
+                        nid,
+                    );
                 }
-                return Some([0.0; 6]);
+                return IframeClientSvgNeed::Done([0.0; 6]);
             };
+            let inv_z = inv_zoom_of(styles.get_style(&nid));
             let [ct, cl, cw, ch, ot, ol] = compute_client_offset_box(
                 dom,
                 nid,
@@ -231,10 +349,10 @@ pub(crate) fn iframe_client_offset_geom_vals(
                 &styles,
                 &out.local_geom,
                 op_arg,
-                1.0,
+                inv_z,
                 &|_| [0.0, 0.0],
             );
-            Some([
+            IframeClientSvgNeed::Done([
                 f64::from(ct),
                 f64::from(cl),
                 f64::from(cw),
@@ -243,8 +361,78 @@ pub(crate) fn iframe_client_offset_geom_vals(
                 f64::from(ol),
             ])
         },
-    ) {
-        return Some(out);
+    );
+    match first {
+        Some(IframeClientSvgNeed::Done(vals)) => return Some(vals),
+        Some(need) => {
+            // Zero-clone SVG descendant resolution (never materialize a full
+            // SipHash `HashMap<NodeId, ComputedStyle>` via `iframe_layout_run_for_node`).
+            let svg_rect_opt: Option<Option<[f32; 4]>> = match need {
+                IframeClientSvgNeed::NeedSvgLeaf { is_line } => {
+                    let leaf_rect = super::layout_run::svg_geom::svg_iframe_layout_rect(
+                        gs, dom, nid, vw, vh, no_scroll,
+                    )
+                    .flatten();
+                    match leaf_rect {
+                        Some(r) if r[2] > 0.0 || r[3] > 0.0 => {
+                            Some(Some([r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32]))
+                        }
+                        Some(r) if !is_line && r == [0.0; 4] => Some(None),
+                        _ => super::layout_run::svg_geom::svg_iframe_local_geom(
+                            gs, dom, nid, vw, vh, no_scroll,
+                        )
+                        .map(|opt| {
+                            opt.map(|g| [g[0] as f32, g[1] as f32, g[2] as f32, g[3] as f32])
+                        }),
+                    }
+                }
+                IframeClientSvgNeed::NeedSvgLocal => {
+                    super::layout_run::svg_geom::svg_iframe_local_geom(
+                        gs, dom, nid, vw, vh, no_scroll,
+                    )
+                    .map(|opt| opt.map(|g| [g[0] as f32, g[1] as f32, g[2] as f32, g[3] as f32]))
+                }
+                IframeClientSvgNeed::Done(_) => unreachable!(),
+            };
+            if let Some(rect_opt) = svg_rect_opt {
+                let Some(rect) = rect_opt else {
+                    return Some([0.0; 6]);
+                };
+                if let Some(vals) = super::layout_run::with_iframe_layout_shared(
+                    gs,
+                    dom,
+                    root,
+                    vw,
+                    vh,
+                    no_scroll,
+                    |out, styles| {
+                        let inv_z = inv_zoom_of(styles.get_style(&nid));
+                        let [ct, cl, cw, ch, ot, ol] = compute_client_offset_box(
+                            dom,
+                            nid,
+                            rect,
+                            &out.rects,
+                            &styles,
+                            &out.local_geom,
+                            op_arg,
+                            inv_z,
+                            &|_| [0.0, 0.0],
+                        );
+                        [
+                            f64::from(ct),
+                            f64::from(cl),
+                            f64::from(cw),
+                            f64::from(ch),
+                            f64::from(ot),
+                            f64::from(ol),
+                        ]
+                    },
+                ) {
+                    return Some(vals);
+                }
+            }
+        }
+        None => {}
     }
     let run = super::layout_run::iframe_layout_run_for_node(gs, dom, root, nid, vw, vh, no_scroll);
     let box_rect = run
@@ -255,6 +443,7 @@ pub(crate) fn iframe_client_offset_geom_vals(
     let Some(rect) = box_rect else {
         return Some([0.0; 6]);
     };
+    let inv_z = inv_zoom_of(run.2.get(&nid));
     let [ct, cl, cw, ch, ot, ol] = compute_client_offset_box(
         dom,
         nid,
@@ -263,7 +452,7 @@ pub(crate) fn iframe_client_offset_geom_vals(
         &run.2,
         &*run.4,
         op_arg,
-        1.0,
+        inv_z,
         &|_| [0.0, 0.0],
     );
     Some([
@@ -1212,6 +1401,111 @@ mod tests {
             slot_roots,
             vec![iframe_root],
             "iframe incremental sessions must canonicalize ShadowRoot queries to iframe <html> root"
+        );
+    }
+
+    #[test]
+    fn iframe_svg_descendant_client_offset_geom_never_materializes_styles() {
+        let dom = parse_html("<html><body></body></html>");
+        let gs = JsState::default();
+        let mk_el = |ns_url: diting_html5ever::Namespace, tag: &str, attrs: &[(&str, &str)]| {
+            let id = dom.new_node(NodeData::Element {
+                name: QualName::new(None, ns_url, LocalName::from(tag)),
+                attrs: Vec::new(),
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            });
+            for &(k, v) in attrs {
+                dom.set_attribute_noted(id, k, v);
+            }
+            id
+        };
+
+        let iframe_root = mk_el(ns!(html), "html", &[("style", "margin:0;padding:0")]);
+        let iframe_body = mk_el(ns!(html), "body", &[("style", "margin:0;padding:0")]);
+        let svg = mk_el(
+            ns!(svg),
+            "svg",
+            &[
+                ("viewBox", "0 0 100 50"),
+                ("style", "display:block;width:200px;height:100px"),
+            ],
+        );
+        let g = mk_el(ns!(svg), "g", &[("transform", "translate(5, 5)")]);
+        let rect = mk_el(
+            ns!(svg),
+            "rect",
+            &[("x", "10"), ("y", "5"), ("width", "30"), ("height", "20")],
+        );
+        let rot_rect = mk_el(
+            ns!(svg),
+            "rect",
+            &[
+                ("x", "10"),
+                ("y", "5"),
+                ("width", "12"),
+                ("height", "8"),
+                ("transform", "rotate(30 16 9)"),
+            ],
+        );
+        let defs = mk_el(ns!(svg), "defs", &[]);
+        let hidden_rect = mk_el(
+            ns!(svg),
+            "rect",
+            &[("x", "0"), ("y", "0"), ("width", "10"), ("height", "10")],
+        );
+        let path = mk_el(ns!(svg), "path", &[("d", "M 0 0 L 25 0 L 25 10 Z")]);
+
+        dom.append_child(iframe_root, iframe_body);
+        dom.append_child(iframe_body, svg);
+        dom.append_child(svg, g);
+        dom.append_child(g, rect);
+        dom.append_child(g, rot_rect);
+        dom.append_child(g, path);
+        dom.append_child(svg, defs);
+        dom.append_child(defs, hidden_rect);
+
+        // Unrotated SVG leaf `<rect>` hits zero-clone O(depth) leaf fast path.
+        let g_rect = iframe_client_offset_geom_vals(&gs, &dom, rect, "", "400,300").expect("rect");
+        assert_eq!(g_rect[0], 0.0, "SVG borderless rect has 0 clientTop");
+        assert_eq!(g_rect[1], 0.0, "SVG borderless rect has 0 clientLeft");
+        assert_eq!(g_rect[2], 60.0, "clientWidth matches 30 * 2");
+        assert_eq!(g_rect[3], 40.0, "clientHeight matches 20 * 2");
+        assert_eq!(g_rect[4], 20.0, "offsetTop matches (5 + 5) * 2");
+        assert_eq!(g_rect[5], 30.0, "offsetLeft matches (5 + 10) * 2");
+
+        // `<path>` and rotated `<rect>` use cached zero-clone `svg_iframe_local_geom`.
+        let g_path = iframe_client_offset_geom_vals(&gs, &dom, path, "", "400,300").expect("path");
+        assert_eq!(g_path[4], 10.0, "path offsetTop matches 5 * 2");
+        assert_eq!(g_path[5], 10.0, "path offsetLeft matches 5 * 2");
+
+        let g_rot =
+            iframe_client_offset_geom_vals(&gs, &dom, rot_rect, "", "400,300").expect("rot_rect");
+        assert!(g_rot[4].is_finite() && g_rot[5].is_finite());
+
+        // `<defs><rect>` has no box -> all zeros.
+        let g_hid = iframe_client_offset_geom_vals(&gs, &dom, hidden_rect, "", "400,300")
+            .expect("hidden_rect");
+        assert_eq!(g_hid, [0.0; 6]);
+
+        // Crucially, `iframe_layout_cache` must STILL hold the empty incremental marker
+        // (never materialized a SipHash `HashMap<NodeId, ComputedStyle>` or upgraded to paint!).
+        let (has_paint, materialized_styles_len) = gs
+            .iframe_layout_cache
+            .borrow()
+            .as_ref()
+            .map(|(_, _, _, _, hp, _, run)| (*hp, run.2.len()))
+            .expect("iframe_layout_cache should hold incremental marker");
+        assert!(
+            !has_paint,
+            "SVG client_offset_geom must never upgrade iframe to paint layout"
+        );
+        assert_eq!(
+            materialized_styles_len, 0,
+            "SVG client_offset_geom must never materialize HashMap<NodeId, ComputedStyle>"
         );
     }
 }

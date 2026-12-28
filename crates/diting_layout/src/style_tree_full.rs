@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use diting_css::{ComputedStyle, ParsedRule};
-use diting_dom::tree::{DIRTY_STYLE_MASK, DomTree, NodeId};
+use diting_dom::tree::{DIRTY_LAYOUT_MASK, DIRTY_STYLE_MASK, DomTree, Node, NodeId};
 use rustc_hash::FxHashMap;
 
 use crate::cascade_walk::{CascadeBucketStorage, CascadeWalkCtx, build_cascade_buckets, visit};
@@ -15,6 +15,17 @@ use crate::counters::CounterState;
 use crate::style_memo;
 use crate::style_tree::{SharedStyleMap, StyleNodeMeta, StyleTree};
 use crate::style_tree_hash::{inspect_style_node_flags, style_inherited_hash};
+
+#[inline]
+fn is_checkable_input_node(n: &Node) -> bool {
+    n.first_child.is_none()
+        && n.as_element().is_some_and(|e| {
+            e.local.as_str().eq_ignore_ascii_case("input")
+                && n.get_attribute_ns("", "type").is_some_and(|ty| {
+                    ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
+                })
+        })
+}
 
 fn style_uses_counters_or_quotes(cs: &ComputedStyle) -> bool {
     if !cs.counter_reset.is_empty() || !cs.counter_increment.is_empty() || cs.quotes.is_some() {
@@ -270,6 +281,10 @@ impl StyleTree {
                         old_meta.has_inline_inherit = has_inline_inherit;
                         old_meta.attr_rev = live_attr_rev;
                         old_meta.nid_raw = nid.raw();
+                    } else if (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
+                        && view.get(nid).is_some_and(is_checkable_input_node)
+                    {
+                        self.pure_live_check_nodes.push(nid);
                     }
                     if old_meta.is_uncacheable {
                         self.always_check_nodes.push(nid);
@@ -309,7 +324,13 @@ impl StyleTree {
                 if had_previous {
                     match (self.styles.get(&nid), self.meta.get(&nid)) {
                         (Some(old_cs), Some(old_meta)) => {
-                            if old_meta.layout_hash != new_layout_hash {
+                            let is_checkable = view.get(nid).is_some_and(is_checkable_input_node);
+                            let layout_dirty = (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0;
+                            if old_meta.layout_hash != new_layout_hash
+                                || (is_checkable
+                                    && old_meta.attr_rev != live_attr_rev
+                                    && layout_dirty)
+                            {
                                 self.dirty_layout_nodes.push(nid);
                                 self.dirty_paint_nodes.push(nid);
                             } else if !Arc::ptr_eq(old_cs, new_cs) {
@@ -318,8 +339,21 @@ impl StyleTree {
                                     .entry(pair)
                                     .or_insert_with(|| old_cs.as_ref() == new_cs.as_ref());
                                 if !same {
+                                    if is_checkable && old_meta.attr_rev == live_attr_rev {
+                                        self.pure_live_check_nodes.push(nid);
+                                    }
                                     self.dirty_paint_nodes.push(nid);
+                                } else if is_checkable
+                                    && old_meta.attr_rev == live_attr_rev
+                                    && layout_dirty
+                                {
+                                    self.pure_live_check_nodes.push(nid);
                                 }
+                            } else if is_checkable
+                                && old_meta.attr_rev == live_attr_rev
+                                && layout_dirty
+                            {
+                                self.pure_live_check_nodes.push(nid);
                             }
                         }
                         _ => {

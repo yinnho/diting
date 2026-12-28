@@ -166,34 +166,11 @@ pub(in crate::ops) fn env_hash(gs: &JsState) -> u64 {
 }
 
 #[cfg(feature = "screenshot")]
-pub(super) fn ext_sheets_fingerprint(ext_map: &HashMap<String, String>) -> (usize, usize, u64) {
-    let mut total_bytes = 0usize;
-    let mut acc = 0u64;
-    for (k, v) in ext_map {
-        total_bytes = total_bytes.saturating_add(v.len());
-        let mut h = rustc_hash::FxHasher::default();
-        k.hash(&mut h);
-        v.len().hash(&mut h);
-        let b = v.as_bytes();
-        // CSSOM-mutated inline/link/adopted entries (`\0style:`, `\0link:`,
-        // `\0adopted`, etc.) can change in the middle of the sheet; hash all
-        // bytes for them. Immutable fetched external sheets (`https://...` /
-        // `\0expanded:...`) hash pointer + length + 4 boundary/interior windows.
-        let is_mutable_cssom = k.starts_with('\u{0}') && !k.starts_with("\u{0}expanded:");
-        if b.len() <= 512 || is_mutable_cssom {
-            b.hash(&mut h);
-        } else {
-            (v.as_ptr() as usize).hash(&mut h);
-            b[..64].hash(&mut h);
-            let third = b.len() / 3;
-            b[third - 32..third + 32].hash(&mut h);
-            let two_thirds = (b.len() * 2) / 3;
-            b[two_thirds - 32..two_thirds + 32].hash(&mut h);
-            b[b.len() - 64..].hash(&mut h);
-        }
-        acc ^= h.finish();
-    }
-    (ext_map.len(), total_bytes, acc)
+#[inline]
+pub(super) fn ext_sheets_fingerprint(
+    ext_map: &diting_webidl::dom_core::VersionedExtSheets,
+) -> (usize, usize, u64) {
+    (ext_map.len(), ext_map.total_bytes(), ext_map.rev())
 }
 
 #[cfg(feature = "screenshot")]
@@ -252,7 +229,7 @@ thread_local! {
 pub(in crate::ops) fn build_light_sheet_fast_key(
     gs: &JsState,
     dom: &DomTree,
-    ext_map: &HashMap<String, String>,
+    _ext_map: &HashMap<String, String>,
     reg_props: &[RegisteredPropEntry],
 ) -> Option<LightSheetFastKey> {
     if dom.has_shadow_roots() || dom.may_have_base() || !gs.csp.borrow().is_empty() {
@@ -260,13 +237,17 @@ pub(in crate::ops) fn build_light_sheet_fast_key(
     }
     let mut rh = rustc_hash::FxHasher::default();
     reg_props.hash(&mut rh);
+    let ext_fp = {
+        let ext = gs.ext_sheets.borrow();
+        ext_sheets_fingerprint(&ext)
+    };
     Some(LightSheetFastKey {
         tree_id: dom.tree_id(),
         stylesheet_epoch: dom.stylesheet_epoch(),
         doc_pi_hash: doc_pi_fingerprint(dom),
         doc_url: gs.document.url(),
         env_hash: env_hash(gs),
-        ext_fp: ext_sheets_fingerprint(ext_map),
+        ext_fp,
         reg_props_hash: rh.finish(),
     })
 }

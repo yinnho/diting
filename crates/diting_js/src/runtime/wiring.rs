@@ -413,7 +413,11 @@ impl JsRuntime {
     }
 
     pub fn set_ext_sheets(&self, sheets: std::collections::HashMap<String, String>) {
-        *self.state.borrow_mut().ext_sheets.borrow_mut() = sheets;
+        self.state
+            .borrow_mut()
+            .ext_sheets
+            .borrow_mut()
+            .replace_all(sheets);
     }
 
     pub fn set_document_script_preloads(
