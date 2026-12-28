@@ -517,6 +517,17 @@ pub(super) fn sample_waapi_prop_inner(
     underlying: &str,
     visiting: &mut Vec<String>,
 ) -> Option<String> {
+    // O(1) per-element short-circuit: skip scanning `actx[5]` when `el` has no
+    // live animations targeting its DOM `nid`.
+    if let Some(nid) = el_nid(scope, el) {
+        let may_have_anim = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.live_anim_has_non_nid.get() || st.live_anim_nids.borrow().contains(&nid)
+        })
+        .unwrap_or(true);
+        if !may_have_anim {
+            return None;
+        }
+    }
     let actx = get_actx(scope, global)?;
     let live = actx
         .get_index(scope, 5)
@@ -534,9 +545,6 @@ pub(super) fn sample_waapi_prop_inner(
         else {
             continue;
         };
-        if !is_relevant(scope, actx, a) {
-            continue;
-        }
         let Some(es) = eff_slot_of(scope, actx, a) else {
             continue;
         };
@@ -552,6 +560,9 @@ pub(super) fn sample_waapi_prop_inner(
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope));
         if ep.as_deref() != pseudo {
+            continue;
+        }
+        if !is_relevant(scope, actx, a) {
             continue;
         }
         let is_trans =

@@ -474,7 +474,66 @@ pub(crate) fn is_relevant(
     ps != "idle" && (ps != "finished" || in_effect(scope, actx, a))
 }
 
+fn effect_has_custom_prop(scope: &mut v8::PinScope<'_, '_>, es: Local<v8::Object>) -> bool {
+    let kfk = istr(scope, b"keyframes");
+    let pk = istr(scope, b"props");
+    let Some(arr) = es.get(scope, kfk.into()).and_then(as_arr) else {
+        return false;
+    };
+    for i in 0..arr.length() {
+        let Some(po) = idx_obj(scope, arr, i)
+            .and_then(|o| o.get(scope, pk.into()))
+            .and_then(as_obj)
+        else {
+            continue;
+        };
+        if let Some(keys) = po.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
+            for j in 0..keys.length() {
+                if let Some(kv) = keys.get_index(scope, j)
+                    && kv.to_rust_string_lossy(scope).starts_with("--")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn record_live_anim_meta(
+    scope: &mut v8::PinScope<'_, '_>,
+    actx: Local<v8::Array>,
+    a: Local<v8::Object>,
+) {
+    let need_custom_scan = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.has_waapi_or_reg_props.set(true);
+        !st.has_live_custom_prop_anim.get()
+    })
+    .unwrap_or(false);
+    let Some(es) = eff_slot_of(scope, actx, a) else {
+        return;
+    };
+    let tgk = istr(scope, b"target");
+    if let Some(tg) = es.get(scope, tgk.into()).and_then(as_obj) {
+        if let Some(nid) = super::anim_interp::el_nid(scope, tg) {
+            let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+                st.live_anim_nids.borrow_mut().insert(nid);
+            });
+        } else {
+            let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+                st.live_anim_has_non_nid.set(true);
+            });
+        }
+    }
+    if need_custom_scan && effect_has_custom_prop(scope, es) {
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.has_live_custom_prop_anim.set(true);
+        });
+    }
+}
+
 fn live_add(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v8::Object>) {
+    record_live_anim_meta(scope, actx, a);
     let Some(live) = idx_arr(scope, actx, 5) else {
         return;
     };
@@ -489,9 +548,6 @@ fn live_add(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v
         }
     }
     live.set_index(scope, len, a.into());
-    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
-        st.has_waapi_or_reg_props.set(true);
-    });
 }
 
 fn live_delete(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v8::Object>) {
@@ -511,11 +567,19 @@ fn live_delete(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Loca
         }
     }
     if found {
+        let is_empty = kept.is_empty();
         let lk = istr(scope, b"length");
         let nl: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, kept.len() as u32).into();
         live.set(scope, lk.into(), nl);
         for (i, v) in kept.into_iter().enumerate() {
             live.set_index(scope, i as u32, v);
+        }
+        if is_empty {
+            let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+                st.has_live_custom_prop_anim.set(false);
+                st.live_anim_has_non_nid.set(false);
+                st.live_anim_nids.borrow_mut().clear();
+            });
         }
     }
 }

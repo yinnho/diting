@@ -863,3 +863,88 @@ async fn cssom_many_at_property_and_offset_parent_skip_quadratic_paths() {
         "48 @property + 40 style sheets x 40 mutations took too long: {elapsed_ms:.1}ms"
     );
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn waapi_many_live_animations_keep_computed_style_fast_and_track_target_and_custom_prop_changes()
+ {
+    let html = r#"<!doctype html><html><head><style>
+        #plain { width: 120px; height: 40px; margin-left: var(--shift, 5px); }
+        #other { opacity: 1; }
+    </style></head><body>
+        <div id="pool"></div>
+        <div id="plain">plain</div>
+        <div id="other">other</div>
+    </body></html>"#;
+    let mut rt = setup_runtime(html);
+    let script = r#"async () => {
+        // Spawn 160 `fill: 'forwards'` WAAPI animations on sibling items so
+        // `actx[5]` stays populated (Xiaohongshu product-list shape).
+        const pool = document.getElementById('pool');
+        const anims = [];
+        for (let i = 0; i < 160; i++) {
+            const d = document.createElement('div');
+            pool.appendChild(d);
+            const a = d.animate([{ opacity: 0 }, { opacity: 1 }], {
+                duration: 1000,
+                fill: 'forwards',
+            });
+            a.pause();
+            a.currentTime = 500;
+            anims.push(a);
+        }
+
+        // Reading many computed properties on a non-animated element must skip
+        // O(live) `is_relevant` + `--*` scans.
+        const plain = document.getElementById('plain');
+        const t0 = performance.now();
+        let w = '';
+        for (let i = 0; i < 60; i++) {
+            const cs = getComputedStyle(plain);
+            w = cs.width;
+            void cs.height;
+            void cs.display;
+            void cs.opacity;
+            void cs.marginLeft;
+        }
+        const plainElapsedMs = performance.now() - t0;
+
+        // Reassigning `effect.target` to a previously un-animated element must
+        // update the live target index immediately.
+        const other = document.getElementById('other');
+        const beforeTarget = getComputedStyle(other).opacity;
+        anims[0].effect.target = other;
+        const afterTarget = getComputedStyle(other).opacity;
+
+        // Switching an existing live animation's keyframes to animate a `--*`
+        // custom property must flip `has_live_custom_prop_anim` immediately.
+        CSS.registerProperty({
+            name: '--shift',
+            syntax: '<length>',
+            inherits: false,
+            initialValue: '5px',
+        });
+        const mlBefore = getComputedStyle(plain).marginLeft;
+        anims[1].effect.target = plain;
+        anims[1].effect.setKeyframes([{ '--shift': '10px' }, { '--shift': '30px' }]);
+        const mlAfter = getComputedStyle(plain).marginLeft;
+
+        return { w, plainElapsedMs, beforeTarget, afterTarget, mlBefore, mlAfter };
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(res["w"], "120px");
+    assert_eq!(res["beforeTarget"], "1");
+    assert_eq!(res["afterTarget"], "0.5");
+    assert_eq!(res["mlBefore"], "5px");
+    assert_eq!(res["mlAfter"], "20px");
+    let elapsed_ms = res["plainElapsedMs"].as_f64().unwrap();
+    assert!(
+        elapsed_ms < 1500.0,
+        "300 getComputedStyle reads with 160 live animations took too long: {elapsed_ms:.1}ms"
+    );
+}

@@ -410,6 +410,17 @@ pub(crate) fn sync_live_custom_anim_overrides(
             bump_anim_override_epoch(sc, global);
         }
     };
+    // O(1) short-circuit when no pushed overrides exist and no live WAAPI /
+    // CSSTransition animation targets any `--*` custom property: skip scanning
+    // `actx[5]` on every `getComputedStyle(el).<prop>` lookup.
+    if !was_pushed
+        && crate::realm_state::with_active_realm_ref(scope, |st| {
+            !st.has_live_custom_prop_anim.get()
+        })
+        .unwrap_or(false)
+    {
+        return false;
+    }
     let Some(actx) = get_actx(scope, global) else {
         clear_pushed(scope);
         return false;

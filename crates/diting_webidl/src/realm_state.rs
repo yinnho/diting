@@ -103,6 +103,15 @@ pub struct WebidlRealmState {
     /// timer macrotask depth accounting.
     pub(crate) has_before_event_listener: Cell<bool>,
     pub(crate) has_waapi_or_reg_props: Cell<bool>,
+    /// True only when at least one live WAAPI / `CSSTransition` animation in
+    /// `actx[5]` animates a `--*` custom property (O(1) gate for
+    /// `sync_live_custom_anim_overrides`).
+    pub(crate) has_live_custom_prop_anim: Cell<bool>,
+    /// DOM `nid`s targeted by animations in `actx[5]` (O(1) gate for
+    /// `sample_waapi_prop_inner` so non-animated elements skip scanning `live`).
+    pub(crate) live_anim_nids: RefCell<std::collections::HashSet<i32>>,
+    /// True if any live animation targets a non-DOM object without a `nid`.
+    pub(crate) live_anim_has_non_nid: Cell<bool>,
     pub(crate) has_adopted_sheets: Cell<bool>,
     pub(crate) is_window_realm: Cell<i8>,
     pub(crate) anim_override_epoch: Cell<u64>,
@@ -207,6 +216,9 @@ impl WebidlRealmState {
             disable_css: Cell::new(false),
             has_before_event_listener: Cell::new(false),
             has_waapi_or_reg_props: Cell::new(false),
+            has_live_custom_prop_anim: Cell::new(false),
+            live_anim_nids: RefCell::new(std::collections::HashSet::new()),
+            live_anim_has_non_nid: Cell::new(false),
             has_adopted_sheets: Cell::new(false),
             is_window_realm: Cell::new(-1),
             anim_override_epoch: Cell::new(0),
@@ -274,6 +286,9 @@ impl WebidlRealmState {
         self.turn_fired_intervals.borrow_mut().clear();
         self.has_before_event_listener.set(false);
         self.has_waapi_or_reg_props.set(false);
+        self.has_live_custom_prop_anim.set(false);
+        self.live_anim_nids.borrow_mut().clear();
+        self.live_anim_has_non_nid.set(false);
         self.has_adopted_sheets.set(false);
         self.is_window_realm.set(-1);
         self.anim_override_epoch.set(0);
