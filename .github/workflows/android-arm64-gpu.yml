@@ -289,14 +289,16 @@ jobs:
           exec /usr/bin/clang++-18 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind -stdlib=libc++ -L"${CLANG_RES}/lib/linux/aarch64" -fuse-ld=/usr/bin/ld.lld-18 -Qunused-arguments "\$@"
           EOF
           # Dedicated rustc linker wrapper: links BoringSSL's static NDK C++
-          # runtime (`libc++_static.a` + `libc++abi.a`) with zero `libc++_shared.so`.
+          # runtime (`libc++_static.a` + `libc++abi.a`) and compiler-rt builtins
+          # (`__clear_cache` needed by V8 ARM64 FlushICache under rustc's
+          # `-nodefaultlibs`) with zero `libc++_shared.so`.
           cat > "${TOOLCHAIN}/bin/diting-android-linker" <<EOF
           #!/usr/bin/env bash
           exec /usr/bin/clang-18 --target=aarch64-linux-android${API_LEVEL} \
             --sysroot="${SYSROOT}" -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind \
-            -fuse-ld=/usr/bin/ld.lld-18 \
+            -fuse-ld=/usr/bin/ld.lld-18 -Qunused-arguments \
             -L"${CLANG_RES}/lib/linux/aarch64" -L"${SYSROOT}/usr/lib/aarch64-linux-android" "\$@" \
-            -Wl,-Bstatic -lc++_static -lc++abi -Wl,-Bdynamic
+            -Wl,-Bstatic -lc++_static -lc++abi "${CLANG_RES}/lib/linux/libclang_rt.builtins-aarch64-android.a" -Wl,-Bdynamic
           EOF
           chmod +x "${TOOLCHAIN}/bin/"*
           ln -sf /usr/bin/llvm-ar-18 "${TOOLCHAIN}/bin/llvm-ar"
