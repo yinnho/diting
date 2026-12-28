@@ -260,26 +260,26 @@ jobs:
           # compile and link natively on ARM64 against the NDK Bionic sysroot.
           cat > "${TOOLCHAIN}/bin/clang" <<EOF
           #!/usr/bin/env bash
-          exec /usr/bin/clang-18 --resource-dir="${CLANG_RES}" "\$@"
+          exec /usr/bin/clang-18 -resource-dir="${CLANG_RES}" "\$@"
           EOF
           cat > "${TOOLCHAIN}/bin/clang++" <<EOF
           #!/usr/bin/env bash
-          exec /usr/bin/clang++-18 --resource-dir="${CLANG_RES}" "\$@"
+          exec /usr/bin/clang++-18 -resource-dir="${CLANG_RES}" "\$@"
           EOF
           cat > "${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang" <<EOF
           #!/usr/bin/env bash
-          exec /usr/bin/clang-18 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" --resource-dir="${CLANG_RES}" -fuse-ld=/usr/bin/ld.lld-18 "\$@"
+          exec /usr/bin/clang-18 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" -resource-dir="${CLANG_RES}" -fuse-ld=/usr/bin/ld.lld-18 "\$@"
           EOF
           cat > "${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang++" <<EOF
           #!/usr/bin/env bash
-          exec /usr/bin/clang++-18 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" --resource-dir="${CLANG_RES}" -fuse-ld=/usr/bin/ld.lld-18 "\$@"
+          exec /usr/bin/clang++-18 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" -resource-dir="${CLANG_RES}" -fuse-ld=/usr/bin/ld.lld-18 "\$@"
           EOF
           # Dedicated rustc linker wrapper: links BoringSSL's static NDK C++
           # runtime (`libc++_static.a` + `libc++abi.a`) with zero `libc++_shared.so`.
           cat > "${TOOLCHAIN}/bin/diting-android-linker" <<EOF
           #!/usr/bin/env bash
           exec /usr/bin/clang-18 --target=aarch64-linux-android${API_LEVEL} \
-            --sysroot="${SYSROOT}" --resource-dir="${CLANG_RES}" -fuse-ld=/usr/bin/ld.lld-18 \
+            --sysroot="${SYSROOT}" -resource-dir="${CLANG_RES}" -fuse-ld=/usr/bin/ld.lld-18 \
             -L"${SYSROOT}/usr/lib/aarch64-linux-android" "\$@" \
             -Wl,-Bstatic -lc++_static -lc++abi -Wl,-Bdynamic
           EOF
