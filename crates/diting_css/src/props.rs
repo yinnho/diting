@@ -475,7 +475,8 @@ pub(crate) fn inherit_custom(parent: &CustomProps) -> CustomProps {
         if r.non_inherit.is_empty() {
             return parent.clone();
         }
-        let mut tombstones: HashMap<String, Option<String>> = HashMap::new();
+        let mut tombstones: rustc_hash::FxHashMap<String, Option<String>> =
+            rustc_hash::FxHashMap::default();
         for n in &r.non_inherit {
             if parent.contains_key(n) {
                 tombstones.insert(n.clone(), None);
@@ -484,7 +485,7 @@ pub(crate) fn inherit_custom(parent: &CustomProps) -> CustomProps {
         if tombstones.is_empty() {
             parent.clone()
         } else {
-            parent.with_overlay(tombstones)
+            parent.with_overlay_fx(tombstones)
         }
     })
 }

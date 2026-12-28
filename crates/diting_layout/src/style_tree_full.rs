@@ -16,6 +16,28 @@ use crate::style_memo;
 use crate::style_tree::{SharedStyleMap, StyleNodeMeta, StyleTree};
 use crate::style_tree_hash::{inspect_style_node_flags, style_inherited_hash};
 
+fn style_uses_counters_or_quotes(cs: &ComputedStyle) -> bool {
+    if !cs.counter_reset.is_empty() || !cs.counter_increment.is_empty() || cs.quotes.is_some() {
+        return true;
+    }
+    if let Some(pp) = cs.pseudos.as_deref() {
+        for p in [pp.before.as_ref(), pp.after.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if !p.counter_reset.is_empty()
+                || !p.counter_increment.is_empty()
+                || p.content
+                    .as_ref()
+                    .is_some_and(|cv| !cv.is_walk_independent())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl StyleTree {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn recalc_full_shared(
@@ -156,11 +178,19 @@ impl StyleTree {
             );
         }
 
-        if !transitions.is_empty() {
-            // Apply active CSS transitions to a materialized temporary map and
-            // fold changed entries back as Arcs.
+        if !transitions.is_empty() && css_time.is_some() {
+            // Apply active CSS transitions only to the targeted nodes instead
+            // of cloning the entire style map.
             let mut tmp: std::collections::HashMap<NodeId, ComputedStyle> =
-                fresh.iter().map(|(&k, v)| (k, (**v).clone())).collect();
+                std::collections::HashMap::with_capacity(transitions.len());
+            for tr in transitions {
+                let nid = NodeId(tr.nid as u32);
+                if !tmp.contains_key(&nid)
+                    && let Some(cs) = fresh.get(&nid)
+                {
+                    tmp.insert(nid, (**cs).clone());
+                }
+            }
             diting_css::sample_css_transitions(transitions, css_time, &mut tmp);
             for (k, v) in tmp {
                 if fresh.get(&k).is_none_or(|old| old.as_ref() != &v) {
@@ -187,7 +217,9 @@ impl StyleTree {
         // Diff `fresh` against `self.styles` to populate exact layout/paint/removed deltas.
         self.always_check_nodes.clear();
         self.pseudo_nodes.clear();
+        self.animated_nodes.clear();
         self.has_inline_inherit = false;
+        let mut tree_has_counters_or_quotes = false;
         let view = tree.read_view();
         let root_fs_default = diting_css::DEFAULT_ROOT_FONT_SIZE;
         let root_el_fs = match self.within_root {
@@ -212,99 +244,112 @@ impl StyleTree {
         let mut has_anim = false;
         let mut arc_hashes: FxHashMap<usize, (u64, u64)> =
             FxHashMap::with_capacity_and_hasher(256, Default::default());
-        for (&nid, new_cs) in &fresh {
-            if new_cs.animation.is_some() {
-                has_anim = true;
-            }
-            let live_attr_rev = view.attr_rev(nid);
-            if had_previous
-                && let Some(old_cs) = self.styles.get(&nid)
-                && Arc::ptr_eq(old_cs, new_cs)
-                && let Some(old_meta) = self.meta.get_mut(&nid)
-            {
-                if old_meta.nid_raw != nid.raw() || old_meta.attr_rev != live_attr_rev {
-                    let (is_uncacheable, has_inline_inherit) = view
-                        .get(nid)
-                        .map(inspect_style_node_flags)
-                        .unwrap_or((false, false));
-                    old_meta.is_uncacheable = is_uncacheable;
-                    old_meta.has_inline_inherit = has_inline_inherit;
-                    old_meta.attr_rev = live_attr_rev;
-                    old_meta.nid_raw = nid.raw();
+        let mut style_eq_cache: FxHashMap<(usize, usize), bool> =
+            FxHashMap::with_capacity_and_hasher(256, Default::default());
+        diting_css::with_custom_props_eq_memo(|| {
+            for (&nid, new_cs) in &fresh {
+                if new_cs.animation.is_some() {
+                    has_anim = true;
+                    self.animated_nodes.insert(nid);
                 }
-                if old_meta.is_uncacheable {
-                    self.always_check_nodes.push(nid);
+                if !tree_has_counters_or_quotes && style_uses_counters_or_quotes(new_cs) {
+                    tree_has_counters_or_quotes = true;
                 }
-                if old_meta.has_inline_inherit {
+                let live_attr_rev = view.attr_rev(nid);
+                if had_previous
+                    && let Some(old_cs) = self.styles.get(&nid)
+                    && Arc::ptr_eq(old_cs, new_cs)
+                    && let Some(old_meta) = self.meta.get_mut(&nid)
+                {
+                    if old_meta.nid_raw != nid.raw() || old_meta.attr_rev != live_attr_rev {
+                        let (is_uncacheable, has_inline_inherit) = view
+                            .get(nid)
+                            .map(inspect_style_node_flags)
+                            .unwrap_or((false, false));
+                        old_meta.is_uncacheable = is_uncacheable;
+                        old_meta.has_inline_inherit = has_inline_inherit;
+                        old_meta.attr_rev = live_attr_rev;
+                        old_meta.nid_raw = nid.raw();
+                    }
+                    if old_meta.is_uncacheable {
+                        self.always_check_nodes.push(nid);
+                    }
+                    if old_meta.has_inline_inherit {
+                        self.has_inline_inherit = true;
+                    }
+                    if old_meta.has_pseudo {
+                        self.pseudo_nodes.insert(nid);
+                    }
+                    old_meta.child_root_fs_bits = root_el_fs.to_bits();
+                    old_meta.last_seen = run_gen;
+                    self.slot_to_node.insert(nid.index() as u32, nid);
+                    continue;
+                }
+                let ptr_key = Arc::as_ptr(new_cs) as usize;
+                let (new_layout_hash, new_inherited_hash) =
+                    *arc_hashes.entry(ptr_key).or_insert_with(|| {
+                        (
+                            style_memo::style_layout_fields_hash(new_cs),
+                            style_inherited_hash(new_cs),
+                        )
+                    });
+                let (is_uncacheable, has_inline_inherit) = view
+                    .get(nid)
+                    .map(inspect_style_node_flags)
+                    .unwrap_or((false, false));
+                if has_inline_inherit {
                     self.has_inline_inherit = true;
                 }
-                if old_meta.has_pseudo {
+                if is_uncacheable {
+                    self.always_check_nodes.push(nid);
+                }
+                if new_cs.pseudos.is_some() {
                     self.pseudo_nodes.insert(nid);
                 }
-                old_meta.child_root_fs_bits = root_el_fs.to_bits();
-                old_meta.last_seen = run_gen;
-                self.slot_to_node.insert(nid.index() as u32, nid);
-                continue;
-            }
-            let ptr_key = Arc::as_ptr(new_cs) as usize;
-            let (new_layout_hash, new_inherited_hash) =
-                *arc_hashes.entry(ptr_key).or_insert_with(|| {
-                    (
-                        style_memo::style_layout_fields_hash(new_cs),
-                        style_inherited_hash(new_cs),
-                    )
-                });
-            let (is_uncacheable, has_inline_inherit) = view
-                .get(nid)
-                .map(inspect_style_node_flags)
-                .unwrap_or((false, false));
-            if has_inline_inherit {
-                self.has_inline_inherit = true;
-            }
-            if is_uncacheable {
-                self.always_check_nodes.push(nid);
-            }
-            if new_cs.pseudos.is_some() {
-                self.pseudo_nodes.insert(nid);
-            }
-            if had_previous {
-                match (self.styles.get(&nid), self.meta.get(&nid)) {
-                    (Some(old_cs), Some(old_meta)) => {
-                        if old_meta.layout_hash != new_layout_hash {
+                if had_previous {
+                    match (self.styles.get(&nid), self.meta.get(&nid)) {
+                        (Some(old_cs), Some(old_meta)) => {
+                            if old_meta.layout_hash != new_layout_hash {
+                                self.dirty_layout_nodes.push(nid);
+                                self.dirty_paint_nodes.push(nid);
+                            } else if !Arc::ptr_eq(old_cs, new_cs) {
+                                let pair = (Arc::as_ptr(old_cs) as usize, ptr_key);
+                                let same = *style_eq_cache
+                                    .entry(pair)
+                                    .or_insert_with(|| old_cs.as_ref() == new_cs.as_ref());
+                                if !same {
+                                    self.dirty_paint_nodes.push(nid);
+                                }
+                            }
+                        }
+                        _ => {
                             self.dirty_layout_nodes.push(nid);
                             self.dirty_paint_nodes.push(nid);
-                        } else if !Arc::ptr_eq(old_cs, new_cs) && old_cs.as_ref() != new_cs.as_ref()
-                        {
-                            self.dirty_paint_nodes.push(nid);
+                            self.structural_change = true;
                         }
                     }
-                    _ => {
-                        self.dirty_layout_nodes.push(nid);
-                        self.dirty_paint_nodes.push(nid);
-                        self.structural_change = true;
-                    }
+                } else {
+                    self.dirty_layout_nodes.push(nid);
+                    self.dirty_paint_nodes.push(nid);
                 }
-            } else {
-                self.dirty_layout_nodes.push(nid);
-                self.dirty_paint_nodes.push(nid);
+                self.slot_to_node.insert(nid.index() as u32, nid);
+                self.meta.insert(
+                    nid,
+                    StyleNodeMeta {
+                        layout_hash: new_layout_hash,
+                        inherited_hash: new_inherited_hash,
+                        child_root_fs_bits: root_el_fs.to_bits(),
+                        zoom_accum_bits: new_cs.zoom_accum.to_bits(),
+                        attr_rev: live_attr_rev,
+                        nid_raw: nid.raw(),
+                        has_pseudo: new_cs.pseudos.is_some(),
+                        is_uncacheable,
+                        has_inline_inherit,
+                        last_seen: run_gen,
+                    },
+                );
             }
-            self.slot_to_node.insert(nid.index() as u32, nid);
-            self.meta.insert(
-                nid,
-                StyleNodeMeta {
-                    layout_hash: new_layout_hash,
-                    inherited_hash: new_inherited_hash,
-                    child_root_fs_bits: root_el_fs.to_bits(),
-                    zoom_accum_bits: new_cs.zoom_accum.to_bits(),
-                    attr_rev: live_attr_rev,
-                    nid_raw: nid.raw(),
-                    has_pseudo: new_cs.pseudos.is_some(),
-                    is_uncacheable,
-                    has_inline_inherit,
-                    last_seen: run_gen,
-                },
-            );
-        }
+        });
         drop(view);
 
         if had_previous {
@@ -323,6 +368,7 @@ impl StyleTree {
 
         let root_anchor = self.within_root.unwrap_or_else(|| tree.document());
         tree.clear_dirty_subtree(root_anchor, DIRTY_STYLE_MASK);
+        self.tree_has_counters_or_quotes = tree_has_counters_or_quotes;
         self.last_has_animation = has_anim;
         self.last_had_anim_custom = anim_custom.is_some();
         self.last_had_transitions = !transitions.is_empty();

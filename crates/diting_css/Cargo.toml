@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 diting_dom = { path = "../diting_dom" }
+rustc-hash = "2"
 url = "2"
 
 [lints]

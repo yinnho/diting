@@ -665,6 +665,7 @@ name = "diting_css"
 version = "0.22.0"
 dependencies = [
  "diting_dom",
+ "rustc-hash 2.1.5",
  "url",
 ]
 

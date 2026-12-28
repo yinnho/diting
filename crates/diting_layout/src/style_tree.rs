@@ -70,7 +70,12 @@ pub struct StyleTree {
     sheet_has_explicit_inherit: bool,
     /// True when any stylesheet rule sets a custom property containing `inherit`.
     sheet_has_custom_inherit: bool,
-    sheet_has_counters_or_quotes: bool,
+    /// True when at least one currently styled live element (or its pseudos)
+    /// uses CSS counters or walk-dependent quotes. Checked instead of a global
+    /// stylesheet flag so unused `quotes`/`counter-reset` rules in large UI
+    /// bundles (e.g. AntDesign/Fusion) do not permanently disable incremental
+    /// style recalculation.
+    pub(super) tree_has_counters_or_quotes: bool,
     pub(super) has_inline_inherit: bool,
     pub(super) last_dom_tree_id: u64,
     last_mutate_gen: u64,
@@ -81,6 +86,7 @@ pub struct StyleTree {
     last_quirks: bool,
     last_has_shadows: bool,
     pub(super) last_has_animation: bool,
+    pub(super) animated_nodes: FxHashSet<NodeId>,
     pub(super) last_had_anim_custom: bool,
     pub(super) last_had_transitions: bool,
     last_css_time: Option<f64>,
@@ -115,7 +121,7 @@ impl StyleTree {
             viewport_bits: (0, 0),
             sheet_has_explicit_inherit: false,
             sheet_has_custom_inherit: false,
-            sheet_has_counters_or_quotes: false,
+            tree_has_counters_or_quotes: false,
             has_inline_inherit: false,
             last_dom_tree_id: 0,
             last_mutate_gen: u64::MAX,
@@ -126,6 +132,7 @@ impl StyleTree {
             last_quirks: false,
             last_has_shadows: false,
             last_has_animation: false,
+            animated_nodes: FxHashSet::default(),
             last_had_anim_custom: false,
             last_had_transitions: false,
             last_css_time: None,
@@ -160,7 +167,9 @@ impl StyleTree {
         self.last_structure_epoch = u64::MAX;
         self.last_within_epoch = u64::MAX;
         self.last_within_structure_epoch = u64::MAX;
+        self.tree_has_counters_or_quotes = false;
         self.last_has_animation = false;
+        self.animated_nodes.clear();
         self.last_had_anim_custom = false;
         self.last_had_transitions = false;
         self.has_inline_inherit = false;
@@ -336,7 +345,7 @@ impl StyleTree {
             let eff_key = css_key
                 .filter(|&k| k != 0)
                 .unwrap_or_else(|| synth_css_key(&rule_hashes, &layer_ranks));
-            let (has_inh, has_custom_inh, has_cnt) = scan_sheet_features(rules);
+            let (has_inh, has_custom_inh, _has_cnt) = scan_sheet_features(rules);
             self.rule_hashes = rule_hashes;
             self.layer_ranks = layer_ranks;
             self.rules_len = rules.len();
@@ -345,22 +354,22 @@ impl StyleTree {
             self.shadowed_rule_mask = build_shadowed_rule_mask(rules);
             self.sheet_has_explicit_inherit = has_inh;
             self.sheet_has_custom_inherit = has_custom_inh;
-            self.sheet_has_counters_or_quotes = has_cnt;
+            self.tree_has_counters_or_quotes = false;
             self.registry = registry;
             self.viewport_bits = viewport_bits;
             self.buckets = None;
         }
 
         // Fall back to full Arc-shared walk for cold/sheet-change/counter/
-        // transition/animation-time-step paths.
+        // transition/custom-property-animation paths. Plain CSS `@keyframes`
+        // animations are handled incrementally by dirtying only `animated_nodes`.
         let can_try_incremental = same_rules
             && self.buckets.is_some()
-            && !self.sheet_has_counters_or_quotes
+            && !self.tree_has_counters_or_quotes
             && anim_custom.is_none()
             && !self.last_had_anim_custom
             && transitions.is_empty()
-            && !self.last_had_transitions
-            && (!self.last_has_animation || self.last_css_time == css_time);
+            && !self.last_had_transitions;
 
         if !can_try_incremental {
             return self.recalc_full_shared(
@@ -437,6 +446,17 @@ impl StyleTree {
             }
         }
 
+        // When CSS animation time advances, dirty only elements carrying active
+        // CSS animations instead of rebuilding the entire style tree.
+        if self.last_has_animation && self.last_css_time != css_time {
+            self.animated_nodes
+                .retain(|nid| self.styles.contains_key(nid));
+            for &nid in &self.animated_nodes {
+                tree.mark_style_dirty(nid, false);
+            }
+            self.last_has_animation = !self.animated_nodes.is_empty();
+        }
+
         // Check if we actually have any dirty style nodes to visit.
         if !tree.has_dirty_in_subtree(root_anchor, DIRTY_STYLE_MASK) {
             if has_shadows && self.structural_change {
@@ -510,7 +530,7 @@ impl StyleTree {
 
         // Clear style dirty bits in O(dirty).
         tree.clear_dirty_subtree(root_anchor, DIRTY_STYLE_MASK);
-        self.last_has_animation = saw_animation;
+        self.last_has_animation = saw_animation || !self.animated_nodes.is_empty();
         self.record_dom_stamps(tree, css_time, has_shadows);
         if !self.dirty_layout_nodes.is_empty()
             || !self.dirty_paint_nodes.is_empty()
@@ -774,7 +794,10 @@ impl StyleTree {
                     Arc::new(computed)
                 };
 
-                if !cs.counter_reset.is_empty() || !cs.counter_increment.is_empty() {
+                if !cs.counter_reset.is_empty()
+                    || !cs.counter_increment.is_empty()
+                    || cs.quotes.is_some()
+                {
                     *saw_counter_or_quote = true;
                     return false;
                 }
@@ -1074,6 +1097,7 @@ impl StyleTree {
             if self.styles.remove(&rm).is_some() {
                 self.meta.remove(&rm);
                 self.pseudo_nodes.remove(&rm);
+                self.animated_nodes.remove(&rm);
                 if self.slot_to_node.get(&(rm.index() as u32)) == Some(&rm) {
                     self.slot_to_node.remove(&(rm.index() as u32));
                 }
@@ -1091,10 +1115,16 @@ impl StyleTree {
             } else {
                 self.pseudo_nodes.remove(&nid);
             }
+            if cs.animation.is_some() {
+                self.animated_nodes.insert(nid);
+            } else {
+                self.animated_nodes.remove(&nid);
+            }
             self.styles.insert(nid, cs);
             self.slot_to_node.insert(nid.index() as u32, nid);
             self.meta.insert(nid, meta);
         }
+        *saw_animation = !self.animated_nodes.is_empty();
         true
     }
 
@@ -1969,5 +1999,89 @@ mod tests {
             "clean non-inheriting siblings should be skipped when only parent height changed; visited={}",
             st.last_incremental_visited()
         );
+    }
+
+    #[test]
+    fn unused_counter_or_quotes_rule_keeps_incremental_recalc_active() {
+        let mut items = String::new();
+        for i in 0..300 {
+            items.push_str(&format!(r#"<div class="row" id="r{i}">item {i}</div>"#));
+        }
+        let html = format!("<!doctype html><html><body><div id='app'>{items}</div></body></html>");
+        // Global UI bundle declares counter-reset & quotes on unused selectors
+        // (AntDesign/Fusion pattern) plus 200 custom properties on :root.
+        let mut root_vars = String::new();
+        for i in 0..200 {
+            root_vars.push_str(&format!("--tok-{i}: {i}px;"));
+        }
+        let css = format!(
+            ":root {{ {root_vars} }} \
+             .unused-steps {{ counter-reset: step; quotes: '\"' '\"'; }} \
+             .row {{ padding: 4px; color: #333; }} \
+             .row.hi {{ color: #f00; }}"
+        );
+        let tree = parse_html(&html);
+        let vp = (1280.0, 800.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(&css, vp, CssMediaType::Screen, &Default::default());
+        let mut st = StyleTree::new(None);
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(888));
+
+        let target = tree.query_selector("#r42").unwrap().unwrap();
+        tree.set_attribute_noted(target, "class", "row hi");
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(888));
+        assert!(
+            !st.full_rebuild_last_sync,
+            "unused counter/quotes rule must not force full rebuild"
+        );
+        assert!(
+            st.last_incremental_visited() <= 4,
+            "mutating one leaf should visit O(1) nodes, visited={}",
+            st.last_incremental_visited()
+        );
+        assert_eq!(
+            st.styles()[&target].color,
+            Some(diting_css::Color(255, 0, 0, 255))
+        );
+    }
+
+    #[test]
+    fn css_animation_time_advance_updates_only_animated_nodes_incrementally() {
+        let mut items = String::new();
+        for i in 0..300 {
+            items.push_str(&format!(r#"<div class="row" id="r{i}">item {i}</div>"#));
+        }
+        let html = format!(
+            "<!doctype html><html><body><div id='spin' class='spin'></div>{items}</body></html>"
+        );
+        let css = "@keyframes fade { from { opacity: 0; } to { opacity: 1; } } \
+                   .spin { animation: fade 1s linear; } \
+                   .row { padding: 4px; }";
+        let tree = parse_html(&html);
+        let spin = tree.query_selector("#spin").unwrap().unwrap();
+        let vp = (1280.0, 800.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let mut st = StyleTree::new(None);
+        let _ = st.recalc_incremental(&tree, &rules, &kf, Some(0.0), &[], vp, Some(999));
+        assert!((st.styles()[&spin].opacity.unwrap_or(-1.0) - 0.0).abs() < 0.01);
+
+        // Advancing css_time should re-sample ONLY the 1 animated node, not all 300 rows.
+        let _ = st.recalc_incremental(&tree, &rules, &kf, Some(0.5), &[], vp, Some(999));
+        assert!(
+            st.last_incremental_visited() <= 4,
+            "advancing css_time with 1 spinner must only visit animated nodes, visited={}",
+            st.last_incremental_visited()
+        );
+        let oracle = compute_styles_timed(&tree, &rules, &kf, Some(0.5), &[], vp, None);
+        assert_eq!(st.styles().len(), oracle.len());
+        for (nid, expected) in &oracle {
+            let got = st.styles().get(nid).map(Arc::as_ref).expect("styled");
+            assert_eq!(
+                got, expected,
+                "animated incremental parity mismatch on {nid:?}"
+            );
+        }
+        assert!((st.styles()[&spin].opacity.unwrap_or(-1.0) - 0.5).abs() < 0.05);
     }
 }

@@ -6,12 +6,47 @@
 //! inheritance into an O(1) refcount bump and per-element overrides into a
 //! tiny local overlay map instead of cloning the full ancestor map.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Maximum parent-chain depth before flattening into a fresh root scope.
 /// Bounds worst-case `get()` lookup to O(MAX_CHAIN_DEPTH) on deep trees.
 const MAX_CHAIN_DEPTH: u16 = 24;
+
+thread_local! {
+    /// Scoped `(old_ptr, new_ptr) -> eq` cache active only during a
+    /// `StyleTree` diff pass where all compared `Arc<CustomScope>` pointers
+    /// remain alive until the guard drops (preventing pointer-reuse ABA).
+    static EQ_MEMO: RefCell<Option<FxHashMap<(usize, usize), bool>>> = const { RefCell::new(None) };
+}
+
+struct EqMemoGuard {
+    prev: Option<FxHashMap<(usize, usize), bool>>,
+}
+
+impl Drop for EqMemoGuard {
+    fn drop(&mut self) {
+        EQ_MEMO.with(|m| {
+            *m.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// Run `f` with a scoped `(Arc_ptr_a, Arc_ptr_b) -> bool` memo table for
+/// [`CustomProps::eq`]. Caller MUST guarantee that all `CustomProps` compared
+/// inside `f` stay alive for the duration of `f` so freed addresses cannot be
+/// reused while the memo is active.
+pub fn with_custom_props_eq_memo<R>(f: impl FnOnce() -> R) -> R {
+    let prev = EQ_MEMO.with(|m| {
+        m.borrow_mut()
+            .replace(FxHashMap::with_capacity_and_hasher(64, Default::default()))
+    });
+    let _guard = EqMemoGuard { prev };
+    f()
+}
 
 #[inline]
 fn value_has_revert_ci(s: &str) -> bool {
@@ -75,7 +110,7 @@ struct CustomScope {
     /// `Some(v)` binds `--k` to `v`; `None` is a tombstone masking any
     /// ancestor binding (for removed or `inherits: false` `@property` names).
     /// Invariant: root scopes (`parent.is_none()`) never store `None` entries.
-    local: HashMap<String, Option<String>>,
+    local: FxHashMap<String, Option<String>>,
     /// Number of effective (non-shadowed, non-tombstoned) bindings in this chain.
     effective_len: usize,
     /// Additive component of the order-independent 128-bit content digest.
@@ -207,7 +242,17 @@ impl CustomProps {
     /// Push a local delta overlay (`Some(v)` = set, `None` = tombstone) on top
     /// of `self` without cloning ancestor maps. Flattens into a fresh root
     /// scope when chain depth reaches [`MAX_CHAIN_DEPTH`].
-    pub fn with_overlay(&self, mut local: HashMap<String, Option<String>>) -> Self {
+    pub fn with_overlay(&self, local: HashMap<String, Option<String>>) -> Self {
+        if local.is_empty() {
+            return self.clone();
+        }
+        let mut fx = FxHashMap::with_capacity_and_hasher(local.len(), Default::default());
+        fx.extend(local);
+        self.with_overlay_fx(fx)
+    }
+
+    /// Fast internal variant taking an `FxHashMap` directly (zero SipHash).
+    pub(crate) fn with_overlay_fx(&self, mut local: FxHashMap<String, Option<String>>) -> Self {
         if local.is_empty() {
             return self.clone();
         }
@@ -246,6 +291,13 @@ impl CustomProps {
                 })))
             }
             Some(parent_arc) => {
+                // Drop no-op entries that already match the inherited value so
+                // redundant overrides reuse `parent_arc` with O(1) refcount
+                // sharing and zero chain growth.
+                local.retain(|k, v| Self::scope_get(parent_arc, k) != v.as_deref());
+                if local.is_empty() {
+                    return self.clone();
+                }
                 if parent_arc.depth >= MAX_CHAIN_DEPTH {
                     return self.flatten_with(local);
                 }
@@ -298,9 +350,9 @@ impl CustomProps {
             scope.may_contain_revert |= has_rev;
             return;
         }
-        let mut local = HashMap::with_capacity(1);
+        let mut local = FxHashMap::with_capacity_and_hasher(1, Default::default());
         local.insert(key, Some(value));
-        *self = self.with_overlay(local);
+        *self = self.with_overlay_fx(local);
     }
 
     /// Remove `key` from the effective map (masking any ancestor binding with
@@ -341,9 +393,9 @@ impl CustomProps {
         if mutated {
             return;
         }
-        let mut local = HashMap::with_capacity(1);
+        let mut local = FxHashMap::with_capacity_and_hasher(1, Default::default());
         local.insert(key.to_string(), None);
-        *self = self.with_overlay(local);
+        *self = self.with_overlay_fx(local);
     }
 
     fn scope_get<'a>(scope: &'a CustomScope, key: &str) -> Option<&'a str> {
@@ -365,8 +417,10 @@ impl CustomProps {
         let Some(top) = self.0.as_deref() else {
             return Vec::new();
         };
-        let mut seen: HashSet<&str> = HashSet::with_capacity(top.local.len());
-        let mut out: Vec<(&String, &String)> = Vec::with_capacity(top.local.len());
+        let cap = top.effective_len.max(top.local.len());
+        let mut seen: FxHashSet<&str> =
+            FxHashSet::with_capacity_and_hasher(cap, Default::default());
+        let mut out: Vec<(&String, &String)> = Vec::with_capacity(top.effective_len);
         let mut cur = Some(top);
         while let Some(scope) = cur {
             for (k, v) in &scope.local {
@@ -381,10 +435,104 @@ impl CustomProps {
         out
     }
 
-    fn flatten_with(&self, overlay: HashMap<String, Option<String>>) -> Self {
-        let mut flat: HashMap<String, Option<String>> = HashMap::new();
+    /// Compare two non-empty, equal-digest chains without `O(N * depth)`
+    /// SipHash probing:
+    /// 1. Peel any shared `Arc` ancestor tail (zero heap allocation, checks
+    ///    only local delta keys above the lowest common ancestor).
+    /// 2. If chains share no `Arc` ancestor, flatten `b` once into an
+    ///    `FxHashMap<&str, &str>` and verify `a` in a single `O(N)` pass.
+    fn chains_eq(a: &CustomScope, b: &CustomScope) -> bool {
+        debug_assert_eq!(a.effective_len, b.effective_len);
+        // Step 1: check for a shared ancestor pointer on the stack (depth <= 24).
+        let mut a_ptrs = [0usize; (MAX_CHAIN_DEPTH as usize) + 2];
+        let mut a_len = 0usize;
+        let mut cur = Some(a);
+        while let Some(s) = cur {
+            if a_len < a_ptrs.len() {
+                a_ptrs[a_len] = std::ptr::from_ref(s) as usize;
+                a_len += 1;
+            }
+            cur = s.parent.as_deref();
+        }
+        let mut common_ptr = 0usize;
+        let mut cur_b = Some(b);
+        while let Some(s) = cur_b {
+            let p = std::ptr::from_ref(s) as usize;
+            if a_ptrs[..a_len].contains(&p) {
+                common_ptr = p;
+                break;
+            }
+            cur_b = s.parent.as_deref();
+        }
+        if common_ptr != 0 {
+            let mut sa = Some(a);
+            while let Some(s) = sa {
+                if std::ptr::from_ref(s) as usize == common_ptr {
+                    break;
+                }
+                for k in s.local.keys() {
+                    if Self::scope_get(a, k) != Self::scope_get(b, k) {
+                        return false;
+                    }
+                }
+                sa = s.parent.as_deref();
+            }
+            let mut sb = Some(b);
+            while let Some(s) = sb {
+                if std::ptr::from_ref(s) as usize == common_ptr {
+                    break;
+                }
+                for k in s.local.keys() {
+                    if Self::scope_get(a, k) != Self::scope_get(b, k) {
+                        return false;
+                    }
+                }
+                sb = s.parent.as_deref();
+            }
+            return true;
+        }
+
+        // Step 2: disjoint chains (e.g. cold `:root` recreated during full
+        // recalc). Flatten `b` once in O(N) FxHash, then verify `a` in O(N).
+        let cap_b = b.effective_len.max(b.local.len());
+        let mut flat_b: FxHashMap<&str, Option<&str>> =
+            FxHashMap::with_capacity_and_hasher(cap_b, Default::default());
+        let mut cb = Some(b);
+        while let Some(scope) = cb {
+            for (k, v) in &scope.local {
+                flat_b.entry(k.as_str()).or_insert_with(|| v.as_deref());
+            }
+            cb = scope.parent.as_deref();
+        }
+        let cap_a = a.effective_len.max(a.local.len());
+        let mut seen_a: FxHashSet<&str> =
+            FxHashSet::with_capacity_and_hasher(cap_a, Default::default());
+        let mut matched = 0usize;
+        let mut ca = Some(a);
+        while let Some(scope) = ca {
+            for (k, v) in &scope.local {
+                if seen_a.insert(k.as_str())
+                    && let Some(val) = v.as_deref()
+                {
+                    if flat_b.get(k.as_str()).copied().flatten() != Some(val) {
+                        return false;
+                    }
+                    matched += 1;
+                }
+            }
+            ca = scope.parent.as_deref();
+        }
+        matched == b.effective_len
+    }
+
+    fn flatten_with(&self, overlay: FxHashMap<String, Option<String>>) -> Self {
+        let cap = self.len().saturating_add(overlay.len());
+        let mut flat: FxHashMap<String, Option<String>> =
+            FxHashMap::with_capacity_and_hasher(cap, Default::default());
         {
-            let mut seen: HashSet<&str> = overlay.keys().map(String::as_str).collect();
+            let mut seen: FxHashSet<&str> =
+                FxHashSet::with_capacity_and_hasher(cap, Default::default());
+            seen.extend(overlay.keys().map(String::as_str));
             let mut cur = self.0.as_deref();
             while let Some(scope) = cur {
                 for (k, v) in &scope.local {
@@ -453,12 +601,12 @@ impl Extend<(String, String)> for CustomProps {
             return;
         }
         let (lower, _) = iter.size_hint();
-        let mut local = HashMap::with_capacity(lower);
+        let mut local = FxHashMap::with_capacity_and_hasher(lower, Default::default());
         for (k, v) in iter {
             local.insert(k, Some(v));
         }
         if !local.is_empty() {
-            *self = self.with_overlay(local);
+            *self = self.with_overlay_fx(local);
         }
     }
 }
@@ -479,23 +627,26 @@ impl PartialEq for CustomProps {
             _ if self.content_digest() != other.content_digest() => false,
             (None, Some(_)) => other.is_empty(),
             (Some(_), None) => self.is_empty(),
-            (Some(a), Some(b)) if a.parent.is_none() && b.parent.is_none() => a.local == b.local,
-            (Some(a), Some(_)) if a.parent.is_none() => {
-                a.local.len() == other.len()
-                    && a.local
-                        .iter()
-                        .all(|(k, v)| v.as_ref().is_none_or(|val| other.get(k) == Some(val)))
-            }
-            (Some(_), Some(b)) if b.parent.is_none() => {
-                b.local.len() == self.len()
-                    && b.local
-                        .iter()
-                        .all(|(k, v)| v.as_ref().is_none_or(|val| self.get(k) == Some(val)))
-            }
-            _ => {
-                let pairs = self.collect_effective_pairs();
-                pairs.len() == other.len()
-                    && pairs.iter().all(|(k, v)| other.get(k.as_str()) == Some(*v))
+            (Some(a), Some(b)) => {
+                let pa = Arc::as_ptr(a) as usize;
+                let pb = Arc::as_ptr(b) as usize;
+                let key = if pa <= pb { (pa, pb) } else { (pb, pa) };
+                if let Some(hit) =
+                    EQ_MEMO.with(|m| m.borrow().as_ref().and_then(|map| map.get(&key).copied()))
+                {
+                    return hit;
+                }
+                let res = if a.parent.is_none() && b.parent.is_none() {
+                    a.local == b.local
+                } else {
+                    Self::chains_eq(a, b)
+                };
+                EQ_MEMO.with(|m| {
+                    if let Some(map) = m.borrow_mut().as_mut() {
+                        map.insert(key, res);
+                    }
+                });
+                res
             }
         }
     }
@@ -727,5 +878,60 @@ mod tests {
             CustomProps::new().content_digest()
         );
         assert_eq!(emptied, CustomProps::new());
+    }
+
+    #[test]
+    fn noop_overlay_reuses_parent_arc() {
+        let mut root = CustomProps::new();
+        for i in 0..64 {
+            root.insert(format!("--tok-{i}"), format!("{i}px"));
+        }
+        let mut noop = HashMap::new();
+        noop.insert("--tok-0".into(), Some("0px".into()));
+        noop.insert("--tok-63".into(), Some("63px".into()));
+        noop.insert("--missing".into(), None);
+        let child = root.with_overlay(noop);
+        assert!(
+            root.ptr_eq(&child),
+            "redundant overlay must reuse parent Arc without allocating"
+        );
+    }
+
+    #[test]
+    fn chains_eq_shared_ancestor_and_disjoint_chains_with_eq_memo() {
+        let mut root1 = CustomProps::new();
+        let mut root2 = CustomProps::new();
+        for i in 0..400 {
+            root1.insert(format!("--antd-{i}"), format!("val-{i}"));
+            root2.insert(format!("--antd-{i}"), format!("val-{i}"));
+        }
+        let mut d1 = HashMap::new();
+        d1.insert("--antd-1".into(), Some("override-1".into()));
+        let mut d2 = HashMap::new();
+        d2.insert("--antd-2".into(), Some("override-2".into()));
+        let mut d_both = HashMap::new();
+        d_both.insert("--antd-1".into(), Some("override-1".into()));
+        d_both.insert("--antd-2".into(), Some("override-2".into()));
+
+        // Shared ancestor tail peel: two different overlay shapes on `root1`.
+        let shared_a = root1.with_overlay(d1.clone()).with_overlay(d2.clone());
+        let shared_b = root1.with_overlay(d_both.clone());
+        assert!(!shared_a.ptr_eq(&shared_b));
+        assert_eq!(shared_a, shared_b);
+
+        // Disjoint chains (e.g. cold `:root` rebuilt on full recalc).
+        let disjoint_b = root2.with_overlay(d1).with_overlay(d2);
+        assert!(!shared_a.ptr_eq(&disjoint_b));
+        with_custom_props_eq_memo(|| {
+            for _ in 0..500 {
+                assert_eq!(shared_a, disjoint_b);
+            }
+        });
+
+        // Different value with same parent still reports inequality.
+        let mut diff = HashMap::new();
+        diff.insert("--antd-2".into(), Some("different".into()));
+        let diff_chain = root1.with_overlay(diff);
+        assert_ne!(shared_a, diff_chain);
     }
 }

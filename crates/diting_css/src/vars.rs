@@ -1079,8 +1079,8 @@ pub(crate) fn resolve_custom_properties_layered(
     for name in raw_custom.keys() {
         let _ = resolve_one_custom(name, &mut ctx, 0);
     }
-    let mut local_updates: HashMap<String, Option<String>> =
-        HashMap::with_capacity(raw_custom.len());
+    let mut local_updates: rustc_hash::FxHashMap<String, Option<String>> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(raw_custom.len(), Default::default());
     for name in raw_custom.keys() {
         if let Some(RState::Done { value: val, .. }) = ctx.memo.get(name) {
             match val {
@@ -1098,7 +1098,7 @@ pub(crate) fn resolve_custom_properties_layered(
         }
     }
     if !local_updates.is_empty() {
-        style.custom = base_custom.with_overlay(local_updates);
+        style.custom = base_custom.with_overlay_fx(local_updates);
     }
 }
 

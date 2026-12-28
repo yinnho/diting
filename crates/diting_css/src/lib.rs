@@ -76,7 +76,9 @@ pub use cascade::{
     rule_layer_ranks,
 };
 pub use computed::{ComputedStyle, CounterOps};
-pub use custom_props::{CustomProps, CustomPropsIter, CustomPropsValues};
+pub use custom_props::{
+    CustomProps, CustomPropsIter, CustomPropsValues, with_custom_props_eq_memo,
+};
 pub use font_face::{
     CssFontFaceRule, FontFaceSource, parse_font_face_rules, parse_font_face_sources,
 };
