@@ -167,12 +167,14 @@ impl DomTree {
             if let Some(cache) = inner.within_id_cache.as_deref()
                 && cache.root == root
                 && cache.struct_gen == inner.within_id_struct_gen
+                && cache.main_struct_gen == inner.structure_epoch_gen
             {
                 return cache.map.get(id).copied();
             }
         }
         let mut inner = self.inner.borrow_mut();
         let struct_gen = inner.within_id_struct_gen;
+        let main_struct_gen = inner.structure_epoch_gen;
         let max_nodes = inner.nodes.len();
         let mut map: FxHashMap<String, NodeId> = FxHashMap::default();
         let mut stack = vec![root];
@@ -210,6 +212,7 @@ impl DomTree {
         inner.within_id_cache = Some(Box::new(WithinIdCache {
             root,
             struct_gen,
+            main_struct_gen,
             map,
         }));
         found

@@ -120,8 +120,13 @@ fn state_change_scopes(
     let old_conn = old.is_some_and(|n| DomTree::is_connected_inner(inner, n));
     let new_conn = new.is_some_and(|n| DomTree::is_connected_inner(inner, n));
     let affects_main = old_conn || new_conn;
+    let within_conn = inner
+        .within_match_cache
+        .as_ref()
+        .is_some_and(|w| !w.root_is_detached);
     let affects_within = (old.is_some() && !old_conn)
         || (new.is_some() && !new_conn)
+        || (affects_main && within_conn)
         || (!affects_main && old.is_none() && new.is_none());
     (affects_main, affects_within)
 }
@@ -168,11 +173,12 @@ impl DomTree {
             });
             let doc = inner.document;
             inner.focused_node = id;
+            super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, None);
             set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE, vis);
             set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE_EXPLICIT_FALSE, false);
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
             if affects_main {
-                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.bump_main_layout_epoch();
             }
             if affects_within {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
@@ -239,10 +245,11 @@ impl DomTree {
             );
             let any = focus_changed || vis_changed || exp_changed;
             if any {
+                super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, None);
                 let (affects_main, affects_within) = state_change_scopes(&inner, old, id);
                 inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
                 if affects_main {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                    inner.bump_main_layout_epoch();
                 }
                 if affects_within {
                     inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
@@ -323,50 +330,25 @@ impl DomTree {
     /// Set or clear the user-interacted bit for `id` (set on user input/change/
     /// blur/submit; cleared on form reset).
     pub fn set_user_interacted(&self, id: NodeId, interacted: bool) {
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
-            let changed = set_internal_flag(&mut inner, id, KEY_USER_INTERACTED, interacted);
-            if changed {
-                let conn = Self::is_connected_inner(&inner, id);
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                if conn {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                }
-                Some(conn)
-            } else {
-                None
-            }
+            set_internal_flag(&mut inner, id, KEY_USER_INTERACTED, interacted)
+                .then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
         };
-        if let Some(conn) = changed {
-            self.note_state_change_scoped(conn, !conn);
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
     /// Set or clear `<dialog>:modal` state for `id`.
     pub fn set_modal_dialog(&self, id: NodeId, is_modal: bool) {
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
-            let changed = set_internal_flag(&mut inner, id, KEY_MODAL_DIALOG, is_modal);
-            if changed {
-                let conn = Self::is_connected_inner(&inner, id);
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                if conn {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                    inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                    inner.within_structure_epoch_gen =
-                        inner.within_structure_epoch_gen.wrapping_add(1);
-                }
-                Some(conn)
-            } else {
-                None
-            }
+            set_internal_flag(&mut inner, id, KEY_MODAL_DIALOG, is_modal)
+                .then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, true))
         };
-        if let Some(conn) = changed {
-            self.note_state_change_scoped(conn, !conn);
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
@@ -381,7 +363,7 @@ impl DomTree {
 
     /// Set (or clear when `None`) the active fullscreen element for this tree.
     pub fn set_fullscreen_node(&self, id: Option<NodeId>) {
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
             let prev: Vec<NodeId> = inner
                 .custom_states
@@ -389,7 +371,7 @@ impl DomTree {
                 .filter_map(|(&nid, s)| s.contains(KEY_FULLSCREEN).then_some(nid))
                 .collect();
             let mut any = false;
-            for pid in prev {
+            for &pid in &prev {
                 if Some(pid) != id {
                     any |= set_internal_flag(&mut inner, pid, KEY_FULLSCREEN, false);
                 }
@@ -397,24 +379,17 @@ impl DomTree {
             if let Some(nid) = id {
                 any |= set_internal_flag(&mut inner, nid, KEY_FULLSCREEN, true);
             }
-            if any {
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
-                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            }
-            any
+            any.then(|| super::dirty_bits::on_fullscreen_nodes_changed(&mut inner, &prev, id))
         };
-        if changed {
-            self.note_state_change();
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
     /// Sync CSS Selectors 4 media state flags for an `<audio>`/`<video>` element:
     /// bit0=playing, bit1=seeking, bit2=buffering, bit3=stalled, bit4=muted, bit5=muted_explicit.
     pub fn set_media_state_flags(&self, id: NodeId, bits: u8) {
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
             let mut any = false;
             for (bit, key) in [
@@ -427,17 +402,10 @@ impl DomTree {
             ] {
                 any |= set_internal_flag(&mut inner, id, key, (bits & bit) != 0);
             }
-            if any {
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
-                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            }
-            any
+            any.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, true))
         };
-        if changed {
-            self.note_state_change();
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
@@ -491,9 +459,10 @@ impl DomTree {
             let old = inner.hovered_node;
             let (affects_main, affects_within) = state_change_scopes(&inner, old, id);
             inner.hovered_node = id;
+            super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, None);
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
             if affects_main {
-                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.bump_main_layout_epoch();
             }
             if affects_within {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
@@ -543,9 +512,10 @@ impl DomTree {
             inner.active_node = id;
             inner.active_control = None;
             inner.active_self_only = eff_self_only;
+            super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, old_ctrl);
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
             if affects_main {
-                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.bump_main_layout_epoch();
             }
             if affects_within {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
@@ -564,9 +534,10 @@ impl DomTree {
             let old = inner.active_control;
             let (affects_main, affects_within) = state_change_scopes(&inner, old, id);
             inner.active_control = id;
+            super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, None);
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
             if affects_main {
-                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.bump_main_layout_epoch();
             }
             if affects_within {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
@@ -588,6 +559,15 @@ impl DomTree {
     /// new `:target`. A no-op when the fragment did not change.
     pub fn set_css_target(&self, fragment: &str) {
         let decoded = decode_fragment(fragment);
+        let old = {
+            let inner = self.inner.borrow();
+            if inner.css_target == decoded {
+                return;
+            }
+            inner.css_target.clone()
+        };
+        let affects_main = (!old.is_empty() && self.get_element_by_id(&old).is_some())
+            || (!decoded.is_empty() && self.get_element_by_id(&decoded).is_some());
         {
             let mut inner = self.inner.borrow_mut();
             if inner.css_target == decoded {
@@ -595,10 +575,12 @@ impl DomTree {
             }
             inner.css_target = decoded;
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            if affects_main {
+                inner.bump_main_layout_epoch();
+            }
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
         }
-        self.note_state_change();
+        self.note_state_change_scoped(affects_main, true);
     }
 
     /// The recorded text-entry selection as (node, start, end), if a
@@ -669,9 +651,10 @@ impl DomTree {
             let old = inner.open_picker;
             let (affects_main, affects_within) = state_change_scopes(&inner, old, id);
             inner.open_picker = id;
+            super::dirty_bits::mark_state_pair_dirty(&mut inner, old, id, None);
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
             if affects_main {
-                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.bump_main_layout_epoch();
             }
             if affects_within {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
@@ -704,15 +687,9 @@ impl DomTree {
     /// `:tool-submit-active`.
     pub fn set_tool_active(&self, id: NodeId, submit: bool, on: bool) {
         const MAX_TOOL_ACTIVE_NODES: usize = 512;
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
-            if on
-                && inner
-                    .nodes
-                    .get(id.index())
-                    .and_then(|n| n.as_ref())
-                    .is_none()
-            {
+            if on && !super::dirty_bits::is_live_slot(&inner, id) {
                 return;
             }
             let set = if submit {
@@ -728,43 +705,25 @@ impl DomTree {
             } else {
                 set.remove(&id)
             };
-            if changed {
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-            }
-            changed
+            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
         };
-        if changed {
-            self.note_state_change();
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
     pub fn set_popover_open(&self, id: NodeId, open: bool) {
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
             let changed = if open {
                 inner.open_popovers.insert(id)
             } else {
                 inner.open_popovers.remove(&id)
             };
-            if changed {
-                let conn = Self::is_connected_inner(&inner, id);
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                if conn {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                    inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                    inner.within_structure_epoch_gen =
-                        inner.within_structure_epoch_gen.wrapping_add(1);
-                }
-                Some(conn)
-            } else {
-                None
-            }
+            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, true))
         };
-        if let Some(conn) = changed {
-            self.note_state_change_scoped(conn, !conn);
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
@@ -773,28 +732,17 @@ impl DomTree {
     }
 
     pub fn set_custom_element_defined(&self, id: NodeId, defined: bool) {
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
             let changed = if defined {
                 inner.defined_custom_elements.insert(id)
             } else {
                 inner.defined_custom_elements.remove(&id)
             };
-            if changed {
-                let conn = Self::is_connected_inner(&inner, id);
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                if conn {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                }
-                Some(conn)
-            } else {
-                None
-            }
+            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
         };
-        if let Some(conn) = changed {
-            self.note_state_change_scoped(conn, !conn);
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
@@ -813,24 +761,17 @@ impl DomTree {
         if state.starts_with('\0') {
             return;
         }
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
-            let changed = inner.custom_states.entry(id).or_default().insert(state);
-            if changed {
-                let conn = Self::is_connected_inner(&inner, id);
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                if conn {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                }
-                Some(conn)
-            } else {
-                None
-            }
+            inner
+                .custom_states
+                .entry(id)
+                .or_default()
+                .insert(state)
+                .then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
         };
-        if let Some(conn) = changed {
-            self.note_state_change_scoped(conn, !conn);
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
@@ -838,32 +779,21 @@ impl DomTree {
         if state.starts_with('\0') {
             return;
         }
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
-            let changed = inner
+            inner
                 .custom_states
                 .get_mut(&id)
-                .is_some_and(|s| s.remove(state));
-            if changed {
-                let conn = Self::is_connected_inner(&inner, id);
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                if conn {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                }
-                Some(conn)
-            } else {
-                None
-            }
+                .is_some_and(|s| s.remove(state))
+                .then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
         };
-        if let Some(conn) = changed {
-            self.note_state_change_scoped(conn, !conn);
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
     pub fn clear_custom_states(&self, id: NodeId) {
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
             let changed = if let Some(set) = inner.custom_states.get_mut(&id) {
                 let before = set.len();
@@ -876,21 +806,10 @@ impl DomTree {
             } else {
                 false
             };
-            if changed {
-                let conn = Self::is_connected_inner(&inner, id);
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                if conn {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                }
-                Some(conn)
-            } else {
-                None
-            }
+            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
         };
-        if let Some(conn) = changed {
-            self.note_state_change_scoped(conn, !conn);
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
@@ -899,28 +818,17 @@ impl DomTree {
     }
 
     pub fn set_form_associated(&self, id: NodeId, face: bool) {
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
             let changed = if face {
                 inner.form_associated_elements.insert(id)
             } else {
                 inner.form_associated_elements.remove(&id)
             };
-            if changed {
-                let conn = Self::is_connected_inner(&inner, id);
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                if conn {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                }
-                Some(conn)
-            } else {
-                None
-            }
+            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
         };
-        if let Some(conn) = changed {
-            self.note_state_change_scoped(conn, !conn);
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 
@@ -929,28 +837,17 @@ impl DomTree {
     }
 
     pub fn set_custom_invalid(&self, id: NodeId, invalid: bool) {
-        let changed = {
+        let scopes = {
             let mut inner = self.inner.borrow_mut();
             let changed = if invalid {
                 inner.custom_invalid_elements.insert(id)
             } else {
                 inner.custom_invalid_elements.remove(&id)
             };
-            if changed {
-                let conn = Self::is_connected_inner(&inner, id);
-                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-                if conn {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                }
-                Some(conn)
-            } else {
-                None
-            }
+            changed.then(|| super::dirty_bits::on_node_state_scoped(&mut inner, id, false))
         };
-        if let Some(conn) = changed {
-            self.note_state_change_scoped(conn, !conn);
+        if let Some((m, w)) = scopes {
+            self.note_state_change_scoped(m, w);
         }
     }
 

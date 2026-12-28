@@ -481,7 +481,7 @@ impl DomTree {
                 .inline_style_count
                 .saturating_sub(old_inline_styles)
                 .saturating_add(new_inline_styles);
-            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.bump_main_layout_epoch();
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);

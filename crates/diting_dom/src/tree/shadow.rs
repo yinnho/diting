@@ -194,8 +194,24 @@ impl DomTree {
         inner.shadow_roots.insert(root, info);
         inner.shadow_roots_by_host.insert(host, root);
         let anc = super::style_epoch::ancestor_info_inner(&inner, host);
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            root,
+            super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF,
+        );
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            host,
+            super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+        );
+        if inner.has_any_match_cache() {
+            super::dirty_bits::stamp_match_dirty_scoped(&mut inner, anc.connected, |d| {
+                d.parent_zone(host);
+                d.inserted(root);
+            });
+        }
         if anc.connected {
-            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.bump_main_layout_epoch();
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             super::style_epoch::on_connected_subtree_attached(&mut inner, root, anc.inside_style);
         } else {

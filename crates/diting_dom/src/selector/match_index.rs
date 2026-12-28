@@ -19,9 +19,12 @@ pub(super) fn next_match_set_rev() -> u64 {
     NEXT_MATCH_SET_REV.fetch_add(1, Ordering::Relaxed)
 }
 
+mod fast_match;
+mod invalidation;
 mod probe;
 mod within;
 
+pub(super) use invalidation::{Bloom128, FastAncestorBloom, selector_ancestor_bloom128};
 pub(crate) use probe::RuleIndex;
 pub use probe::RuleMatchSets;
 pub(super) use probe::{RuleBuckets, matched_selector_specificity};
@@ -127,18 +130,25 @@ impl DomTree {
         probe_ids: Vec<NodeId>,
     ) -> RuleMatchSets {
         // One-shot full probe never consults invalidation dep tables, so skip
-        // RuleDeps / RuleDepTables allocation entirely.
-        let rules: Vec<CompiledRule> = rule_selectors
-            .iter()
-            .map(|s| {
+        // RuleDeps / RuleDepTables allocation entirely; deduplicate identical
+        // selector texts so duplicate `<style>` rules compile once.
+        let mut seen: rustc_hash::FxHashMap<&str, usize> = rustc_hash::FxHashMap::default();
+        let mut rules: Vec<CompiledRule> = Vec::with_capacity(rule_selectors.len());
+        for (ri, &s) in rule_selectors.iter().enumerate() {
+            if let Some(&leader) = seen.get(s) {
+                rules.push(rules[leader].clone());
+                continue;
+            }
+            seen.insert(s, ri);
+            let compiled =
                 if let Some(rewritten) = super::selector_pseudo::rewrite_host_has_selector(s) {
                     compile_rule_for_probe(&rewritten)
                 } else {
                     compile_rule_for_probe(s)
-                }
-            })
-            .collect();
-        let index = self.assemble_sub_index(rules);
+                };
+            rules.push(compiled);
+        }
+        let index = self.assemble_sub_index(rules, rule_selectors);
         let mut hits = HashMap::new();
         let mut pseudo_hits = HashMap::new();
         self.probe_elements_into(&index, probe_ids, &mut hits, &mut pseudo_hits);
@@ -630,11 +640,20 @@ impl DomTree {
             if emit_scoped {
                 on_patch(0, &purged_slots, &[], &[]);
             }
+            let (min_p, max_p) = purged_slots
+                .iter()
+                .fold((usize::MAX, 0usize), |(mn, mx), &s| (mn.min(s), mx.max(s)));
             for rule_hits in sets
                 .hits
                 .values_mut()
                 .chain(sets.pseudo_hits.values_mut().flat_map(|s| s.iter_mut()))
             {
+                if rule_hits.is_empty()
+                    || rule_hits[rule_hits.len() - 1].0 < min_p
+                    || rule_hits[0].0 > max_p
+                {
+                    continue;
+                }
                 rule_hits.retain(|&(i, _)| !purge_seen.contains(i, slots));
             }
         }
@@ -864,6 +883,8 @@ impl DomTree {
             fn build_zone(
                 tree: &DomTree,
                 anchors: &HashSet<NodeId>,
+                always_include: &HashSet<NodeId>,
+                inv_filter: Option<&invalidation::InvalidationSet>,
                 slots: usize,
                 reach: ZoneReach,
             ) -> Option<(Vec<bool>, Vec<NodeId>)> {
@@ -898,20 +919,85 @@ impl DomTree {
                     match reach {
                         ZoneReach::Anchors => {}
                         ZoneReach::Children => {
-                            let mut child = tree.with_node(a, |n| n.first_child).flatten();
+                            let inner = tree.borrow_inner();
+                            let mut child = inner
+                                .nodes
+                                .get(a.index())
+                                .and_then(Option::as_ref)
+                                .and_then(|n| n.first_child);
+                            let mut steps = 0usize;
                             while let Some(c) = child {
+                                steps += 1;
+                                if steps > slots {
+                                    break;
+                                }
                                 mark(c, &mut seen, &mut ids);
                                 if ids.len() > budget {
                                     return None;
                                 }
-                                child = tree.with_node(c, |n| n.next_sibling).flatten();
+                                child = inner
+                                    .nodes
+                                    .get(c.index())
+                                    .and_then(Option::as_ref)
+                                    .and_then(|n| n.next_sibling);
                             }
                         }
                         ZoneReach::Subtree => {
-                            for d in tree.descendants(a) {
-                                mark(d, &mut seen, &mut ids);
-                                if ids.len() > budget {
-                                    return None;
+                            let inner = tree.borrow_inner();
+                            let mut stack: Vec<NodeId> = Vec::with_capacity(32);
+                            let mut child = inner
+                                .nodes
+                                .get(a.index())
+                                .and_then(Option::as_ref)
+                                .and_then(|n| n.last_child);
+                            let mut steps = 0usize;
+                            while let Some(c) = child {
+                                steps += 1;
+                                if steps > slots {
+                                    break;
+                                }
+                                stack.push(c);
+                                child = inner
+                                    .nodes
+                                    .get(c.index())
+                                    .and_then(Option::as_ref)
+                                    .and_then(|n| n.prev_sibling);
+                            }
+                            let mut visited = 0usize;
+                            while let Some(d) = stack.pop() {
+                                visited += 1;
+                                if visited > slots {
+                                    break;
+                                }
+                                let Some(dn) = inner.nodes.get(d.index()).and_then(Option::as_ref)
+                                else {
+                                    continue;
+                                };
+                                let include = match inv_filter {
+                                    Some(inv) => {
+                                        always_include.contains(&d) || inv.matches_node(dn)
+                                    }
+                                    None => true,
+                                };
+                                if include {
+                                    mark(d, &mut seen, &mut ids);
+                                    if ids.len() > budget {
+                                        return None;
+                                    }
+                                }
+                                let mut c = dn.last_child;
+                                let mut csteps = 0usize;
+                                while let Some(cid) = c {
+                                    csteps += 1;
+                                    if csteps > slots {
+                                        break;
+                                    }
+                                    stack.push(cid);
+                                    c = inner
+                                        .nodes
+                                        .get(cid.index())
+                                        .and_then(Option::as_ref)
+                                        .and_then(|n| n.prev_sibling);
                                 }
                             }
                         }
@@ -926,7 +1012,10 @@ impl DomTree {
             let mut parent_sub: Vec<usize> = Vec::new();
             for &r in &affected {
                 let flags = cache_index.rules[r].dep_flags;
-                if flags.zone_unsafe() {
+                if flags.zone_unsafe()
+                    || (dirty.state && flags.state())
+                    || (dirty.live && flags.wild())
+                {
                     wide.push(r);
                 } else if dirty.structure && flags.structural() || fired_sib[r] {
                     // A structural flip lands on the change parent's
@@ -950,10 +1039,10 @@ impl DomTree {
                 }
             }
             // A zone is only built for the shapes that have rules waiting;
-            // state/live windows and an over-grown zone demote theirs to a
-            // document-wide re-match instead.
-            let elem_forced_wide = dirty.state || dirty.live || dirty.elem_zone_full;
-            let parent_forced_wide = dirty.state || dirty.live || dirty.parent_zone_full;
+            // an overflowed zone demotes its rules to a document-wide re-match
+            // while state/live-dependent rules were already routed to `wide`.
+            let elem_forced_wide = dirty.elem_zone_full;
+            let parent_forced_wide = dirty.parent_zone_full;
             let demote = |want_wide: bool,
                           anchors: &HashSet<NodeId>,
                           rules: &[usize],
@@ -962,7 +1051,10 @@ impl DomTree {
                 if want_wide || rules.is_empty() || anchors.is_empty() {
                     return (true, Vec::new(), Vec::new());
                 }
-                match build_zone(self, anchors, slots, reach) {
+                let inv_owned = (reach == ZoneReach::Subtree)
+                    .then(|| cache_index.invalidation.union_for_rules(rules));
+                let inv_ref = inv_owned.as_ref().filter(|set| !set.is_unrestricted());
+                match build_zone(self, anchors, &dirty.elem_zones, inv_ref, slots, reach) {
                     Some((seen, ids)) => (false, seen, ids),
                     None => (true, Vec::new(), Vec::new()),
                 }
@@ -1203,7 +1295,7 @@ impl DomTree {
                 }
             }
         }
-        let index = self.assemble_index_core(compiled, dep_builder.finish());
+        let index = self.assemble_index_core(compiled, dep_builder.finish(), rule_selectors);
         let mut hits = HashMap::new();
         let mut pseudo_hits = HashMap::new();
         let mut fresh: Vec<usize> = Vec::new();
@@ -1590,5 +1682,124 @@ mod tests {
             !s5.hits.contains_key(&0),
             "shadow descendant's `.old` hit must be purged when host is removed"
         );
+    }
+
+    #[test]
+    fn duplicate_rules_fast_single_compound_and_state_mask_parity() {
+        let html = r#"<!doctype html><html><body>
+            <div id="hero" dir="ltr" class="wrap">
+                <span class="dup a b" data-id="1">one</span>
+                <span class="dup a" data-id="2">two</span>
+                <input class="chk" type="checkbox">
+                <button class="btn always">Go</button>
+                <svg viewBox="0 0 10 10"><linearGradient class="dup"></linearGradient></svg>
+            </div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let sels = [
+            ".dup",
+            ".dup",
+            ".dup",
+            ".dup::before",
+            ".dup::before",
+            r#"[dir="ltr"] .dup"#,
+            r#"[dir="ltr"] .dup"#,
+            "*",
+            "span",
+            "linearGradient",
+            "lineargradient",
+            ".a.b",
+            "span.a",
+            "#hero",
+            "[data-id]",
+            r#"[data-id="1"]"#,
+            r#"[type="CHECKBOX"]"#,
+            ".a, .btn",
+            ".btn:hover",
+            ".btn:active",
+            ".btn:focus",
+            ".btn:focus-within",
+            ".btn:focus-visible",
+            ".btn:not(:hover)",
+            ".btn:hover, .btn.always",
+            ".wrap:hover .dup",
+        ];
+
+        let verify_all = |label: &str| {
+            let cold = tree.rule_match_sets(&sels);
+            let inc = tree.rule_match_sets_incremental(&sels, 77);
+            assert_eq!(*inc, cold, "inc != cold at {label}");
+            for (ri, &sel) in sels.iter().enumerate() {
+                if sel.contains("::before") {
+                    continue;
+                }
+                let mut expected: Vec<usize> = tree
+                    .descendants(tree.document())
+                    .into_iter()
+                    .filter(|&nid| tree.matches_selector(nid, sel).unwrap_or(false))
+                    .map(|nid| nid.index())
+                    .collect();
+                expected.sort_unstable();
+                let got: Vec<usize> = cold
+                    .hits
+                    .get(&ri)
+                    .map(|v| v.iter().map(|&(i, _)| i).collect())
+                    .unwrap_or_default();
+                assert_eq!(got, expected, "rule {ri} ({sel}) mismatch at {label}");
+            }
+            assert_eq!(cold.hits.get(&0), cold.hits.get(&1));
+            assert_eq!(cold.hits.get(&0), cold.hits.get(&2));
+            assert_eq!(cold.pseudo_hits.get(&3), cold.pseudo_hits.get(&4));
+            assert_eq!(cold.hits.get(&5), cold.hits.get(&6));
+        };
+
+        verify_all("idle");
+
+        let btn = tree.query_selector(".btn").unwrap().unwrap();
+        tree.set_hovered_node(Some(btn));
+        verify_all("hovered btn");
+
+        tree.set_active_node(Some(btn));
+        tree.set_focused_node(Some(btn));
+        verify_all("active+focused btn");
+
+        tree.set_hovered_node(None);
+        tree.set_active_node(None);
+        tree.set_focused_node(None);
+        let sp = tree
+            .query_selector(r#"span[data-id="2"]"#)
+            .unwrap()
+            .unwrap();
+        tree.set_attribute_noted(sp, "class", "dup a b");
+        verify_all("cleared states + class write");
+
+        let host = tree.get_element_by_id("hero").unwrap();
+        let sr = tree
+            .attach_shadow_root(host, crate::tree::ShadowRootMode::Open)
+            .unwrap();
+        let inner_el = tree.new_node(crate::tree::NodeData::Element {
+            name: diting_html5ever::QualName::new(
+                None,
+                diting_html5ever::ns!(html),
+                diting_html5ever::LocalName::from("p"),
+            ),
+            attrs: vec![crate::tree::Attribute {
+                name: diting_html5ever::QualName::new(
+                    None,
+                    diting_html5ever::Namespace::default(),
+                    diting_html5ever::LocalName::from("class"),
+                ),
+                value: "sh".to_string(),
+            }],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        tree.append_child(sr, inner_el);
+        let sh_sets = tree.rule_match_sets_for_shadow_roots(&[sr], &[".sh", ".sh", ".sh::before"]);
+        assert_eq!(sh_sets.hits.get(&0), sh_sets.hits.get(&1));
+        assert_eq!(sh_sets.hits.get(&0).map(|v| v[0].0), Some(inner_el.index()));
     }
 }

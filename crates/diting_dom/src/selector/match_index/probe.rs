@@ -9,157 +9,24 @@ use std::collections::HashMap;
 
 use rustc_hash::FxHashMap;
 
-use diting_html5ever::LocalName;
+use diting_html5ever::ns;
 use diting_selectors::context::QuirksMode;
 use diting_selectors::matching::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
 };
-use diting_selectors::parser::{AncestorHashes, Combinator, Component, Selector, SelectorList};
-use precomputed_hash::PrecomputedHash;
+use diting_selectors::parser::SelectorList;
 
 use super::super::bloom::AncestorBloom;
-use super::super::djb2_hash;
 use super::super::rule_compile::{
     CompiledRule, RuleKey, compile_rule, selector_crosses_shadow, selector_has_part,
 };
 use super::super::rule_deps::{RuleDepTables, RuleDepTablesBuilder};
 use super::super::{DitingSelector, DomElement};
-use crate::tree::{DomTree, DomTreeInner, NodeId};
-
-/// Rightmost-compound rule buckets shared by `RuleIndex`, `SubBuckets`,
-/// `IndexedSelectorSet` (`query.rs`), and shadow-root probing (`shadow_match.rs`).
-#[derive(Default)]
-pub(in crate::selector) struct RuleBuckets {
-    pub(in crate::selector) by_id: FxHashMap<String, Vec<u32>>,
-    pub(in crate::selector) by_class: FxHashMap<String, Vec<u32>>,
-    pub(in crate::selector) by_attr: FxHashMap<String, Vec<u32>>,
-    pub(in crate::selector) by_tag: FxHashMap<String, Vec<u32>>,
-    pub(in crate::selector) root_only: Vec<u32>,
-    pub(in crate::selector) unkeyed: Vec<u32>,
-}
-
-impl RuleBuckets {
-    pub(in crate::selector) fn insert_id(&mut self, id: &str, ri_u32: u32, quirks: bool) {
-        insert_bucket(&mut self.by_id, id, ri_u32);
-        if quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
-            insert_bucket(&mut self.by_id, &id.to_ascii_lowercase(), ri_u32);
-        }
-    }
-
-    pub(in crate::selector) fn insert_class(&mut self, class: &str, ri_u32: u32, quirks: bool) {
-        insert_bucket(&mut self.by_class, class, ri_u32);
-        if quirks && class.bytes().any(|b| b.is_ascii_uppercase()) {
-            insert_bucket(&mut self.by_class, &class.to_ascii_lowercase(), ri_u32);
-        }
-    }
-
-    pub(in crate::selector) fn insert_attr(&mut self, attr: &str, ri_u32: u32) {
-        insert_bucket(&mut self.by_attr, attr, ri_u32);
-    }
-
-    pub(in crate::selector) fn insert_tag(&mut self, tag: &str, ri_u32: u32) {
-        insert_bucket(&mut self.by_tag, tag, ri_u32);
-    }
-
-    pub(in crate::selector) fn insert_root(&mut self, ri_u32: u32) {
-        if self.root_only.last() != Some(&ri_u32) {
-            self.root_only.push(ri_u32);
-        }
-    }
-
-    pub(in crate::selector) fn compact(&mut self) {
-        compact_buckets(&mut self.by_id);
-        compact_buckets(&mut self.by_class);
-        compact_buckets(&mut self.by_attr);
-        compact_buckets(&mut self.by_tag);
-        self.root_only.dedup();
-        self.root_only.shrink_to_fit();
-        self.unkeyed.dedup();
-        self.unkeyed.shrink_to_fit();
-    }
-
-    /// Probe an element node against these buckets, appending candidate rule
-    /// indices to `candidates`. Returns `true` if `candidates` may be unsorted
-    /// or contain duplicates and therefore needs `sort_unstable` + `dedup`.
-    pub(in crate::selector) fn probe_element(
-        &self,
-        node: &crate::tree::Node,
-        local: &str,
-        quirks: bool,
-        is_root: bool,
-        candidates: &mut Vec<usize>,
-    ) -> bool {
-        let mut need_sort = false;
-        if !self.unkeyed.is_empty() {
-            candidates.extend(self.unkeyed.iter().map(|&r| r as usize));
-        }
-        if is_root && !self.root_only.is_empty() {
-            if !need_sort
-                && let Some(&last) = candidates.last()
-                && (self.root_only[0] as usize) <= last
-            {
-                need_sort = true;
-            }
-            candidates.extend(self.root_only.iter().map(|&r| r as usize));
-        }
-        let mut probe = |bucket: &FxHashMap<String, Vec<u32>>, key: &str| {
-            if let Some(rules) = bucket.get(key)
-                && !rules.is_empty()
-            {
-                if !need_sort
-                    && let Some(&last) = candidates.last()
-                    && (rules[0] as usize) <= last
-                {
-                    need_sort = true;
-                }
-                candidates.extend(rules.iter().map(|&r| r as usize));
-            }
-        };
-        if local.bytes().any(|b| b.is_ascii_uppercase()) {
-            probe(&self.by_tag, &local.to_ascii_lowercase());
-        } else {
-            probe(&self.by_tag, local);
-        }
-        if !self.by_attr.is_empty()
-            && let Some(attrs) = node.attrs()
-        {
-            for attr in attrs {
-                let aname = attr.name.local.as_str();
-                if aname.bytes().any(|b| b.is_ascii_uppercase()) {
-                    probe(&self.by_attr, &aname.to_ascii_lowercase());
-                } else {
-                    probe(&self.by_attr, aname);
-                }
-            }
-        }
-        if let Some(id) = node.get_attribute("id") {
-            probe(&self.by_id, id);
-            if quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
-                probe(&self.by_id, &id.to_ascii_lowercase());
-            }
-        }
-        if let Some(class) = node.get_attribute("class") {
-            // ASCII whitespace only, same as has_class (takumi #2400).
-            for c in class.split_ascii_whitespace() {
-                probe(&self.by_class, c);
-                if quirks && c.bytes().any(|b| b.is_ascii_uppercase()) {
-                    probe(&self.by_class, &c.to_ascii_lowercase());
-                }
-            }
-        }
-        need_sort
-    }
-}
-
-fn insert_bucket(map: &mut FxHashMap<String, Vec<u32>>, key: &str, ri_u32: u32) {
-    if let Some(v) = map.get_mut(key) {
-        if v.last() != Some(&ri_u32) {
-            v.push(ri_u32);
-        }
-    } else {
-        map.insert(key.to_string(), vec![ri_u32]);
-    }
-}
+pub(in crate::selector) use super::fast_match::RuleBuckets;
+use super::fast_match::{FastListPlan, WithinWideCache, active_tree_state, rule_gate_masks};
+use super::invalidation::{AncBlooms, Bloom128, FastAncestorBloom, InvalidationTable};
+pub(in crate::selector) use super::invalidation::{RuleAncestorHashes, SelectorBloomFilter};
+use crate::tree::{DomTree, DomTreeInner, NodeData, NodeId};
 
 fn bucket_rule(rule: &CompiledRule, ri_u32: u32, quirks: bool, buckets: &mut RuleBuckets) {
     let mut bucketed = false;
@@ -193,7 +60,10 @@ fn bucket_rule(rule: &CompiledRule, ri_u32: u32, quirks: bool, buckets: &mut Rul
             }
         }
     });
-    if !has_any_sel || has_unkeyed || !bucketed {
+    if !has_any_sel {
+        return;
+    }
+    if has_unkeyed || !bucketed {
         buckets.unkeyed.push(ri_u32);
     }
 }
@@ -227,6 +97,17 @@ fn is_in_shadow_tree(inner: &DomTreeInner, node: NodeId) -> bool {
     false
 }
 
+/// How a probed leader rule index expands to duplicate rule indices that share
+/// the exact same selector string.
+#[derive(Clone, Copy)]
+enum DupExpansion<'a> {
+    None,
+    /// Full `RuleIndex`: leader `ri` emits itself PLUS `map[ri]` (if present).
+    LeadersPlusFollowers(&'a FxHashMap<usize, Box<[usize]>>),
+    /// `SubBuckets`: representative `rep` emits ONLY `map[rep]` if present, else `rep`.
+    SubTargets(&'a FxHashMap<usize, Box<[usize]>>),
+}
+
 /// Borrowed view over a full [`RuleIndex`] or a temporary [`SubBuckets`]
 /// overlay referencing the parent index's compiled rules and ancestor hashes
 /// (zero `CompiledRule` clones and zero `AncestorHashes` recomputation).
@@ -236,16 +117,33 @@ pub(super) struct ProbeIndex<'a> {
     buckets: &'a RuleBuckets,
     quirks: bool,
     has_part_rules: bool,
+    dup_expansion: DupExpansion<'a>,
 }
 
 impl RuleIndex {
+    #[inline]
+    pub(in crate::selector) fn leader_of(&self, ri: usize) -> usize {
+        self.dup_leader.get(ri).map_or(ri, |&l| l as usize)
+    }
+
+    #[inline]
+    pub(in crate::selector) fn dup_followers_of(&self, ri: usize) -> &[usize] {
+        self.dup_followers.get(&ri).map_or(&[][..], |b| b.as_ref())
+    }
+
     pub(super) fn as_probe(&self) -> ProbeIndex<'_> {
+        let dup_expansion = if self.dup_followers.is_empty() {
+            DupExpansion::None
+        } else {
+            DupExpansion::LeadersPlusFollowers(&self.dup_followers)
+        };
         ProbeIndex {
             rules: &self.rules,
             rule_hashes: &self.rule_hashes,
             buckets: &self.buckets,
             quirks: self.quirks,
             has_part_rules: self.has_part_rules,
+            dup_expansion,
         }
     }
 }
@@ -253,44 +151,71 @@ impl RuleIndex {
 pub(super) struct SubBuckets {
     buckets: RuleBuckets,
     pub(super) has_part_rules: bool,
+    sub_targets: FxHashMap<usize, Box<[usize]>>,
 }
 
 impl SubBuckets {
     /// Build temporary rightmost-compound buckets over a strictly ascending,
-    /// deduplicated slice of rule indices into `parent.rules`.
+    /// deduplicated slice of rule indices into `parent.rules`. Coalesces rules
+    /// that share a canonical duplicate leader in `parent`.
     pub(super) fn build(parent: &RuleIndex, subset: &[usize]) -> Self {
         let mut buckets = RuleBuckets::default();
-        for &ri in subset {
-            let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
-            bucket_rule(&parent.rules[ri], ri_u32, parent.quirks, &mut buckets);
+        let mut sub_targets: FxHashMap<usize, Box<[usize]>> = FxHashMap::default();
+        if parent.dup_followers.is_empty() {
+            for &ri in subset {
+                let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
+                bucket_rule(&parent.rules[ri], ri_u32, parent.quirks, &mut buckets);
+            }
+        } else {
+            let mut grouped: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+            let mut leaders: Vec<usize> = Vec::with_capacity(subset.len());
+            for &ri in subset {
+                let rep = parent.leader_of(ri);
+                match grouped.get_mut(&rep) {
+                    Some(v) => v.push(ri),
+                    None => {
+                        leaders.push(rep);
+                        grouped.insert(rep, vec![ri]);
+                    }
+                }
+            }
+            leaders.sort_unstable();
+            for rep in leaders {
+                let rep_u32 = u32::try_from(rep).expect("CSS rule index exceeds u32::MAX");
+                bucket_rule(&parent.rules[rep], rep_u32, parent.quirks, &mut buckets);
+                if let Some(members) = grouped.remove(&rep)
+                    && (members.len() > 1 || members[0] != rep)
+                {
+                    sub_targets.insert(rep, members.into_boxed_slice());
+                }
+            }
         }
+        buckets.compact();
+        buckets.partition_unkeyed(&parent.rule_hashes);
         let has_part_rules =
             parent.has_part_rules && subset.iter().any(|&ri| rule_has_part(&parent.rules[ri]));
         Self {
             buckets,
             has_part_rules,
+            sub_targets,
         }
     }
 
     pub(super) fn as_probe<'a>(&'a self, parent: &'a RuleIndex) -> ProbeIndex<'a> {
+        let dup_expansion = if self.sub_targets.is_empty() {
+            DupExpansion::None
+        } else {
+            DupExpansion::SubTargets(&self.sub_targets)
+        };
         ProbeIndex {
             rules: &parent.rules,
             rule_hashes: &parent.rule_hashes,
             buckets: &self.buckets,
             quirks: parent.quirks,
             has_part_rules: self.has_part_rules,
+            dup_expansion,
         }
     }
-}
-
-fn compact_buckets(map: &mut FxHashMap<String, Vec<u32>>) {
-    for v in map.values_mut() {
-        // Buckets are populated in non-decreasing rule order; deduplicating
-        // once here guarantees strictly ascending unique entries per bucket.
-        v.dedup();
-        v.shrink_to_fit();
-    }
-    map.shrink_to_fit();
 }
 
 pub(super) fn compact_hit_maps(
@@ -312,7 +237,15 @@ pub(super) fn compact_hit_maps(
 struct ProbeScratch {
     caches: diting_selectors::context::SelectorCaches,
     anc_bloom: AncestorBloom,
+    fast_anc_bloom: FastAncestorBloom,
     candidates: Vec<usize>,
+    gated_hits: Vec<usize>,
+    hits_by_rule: Vec<Vec<(usize, u32)>>,
+    hits_unsorted: Vec<bool>,
+    touched_hits: Vec<usize>,
+    pseudo_by_rule: Vec<[Vec<(usize, u32)>; 2]>,
+    pseudo_unsorted: Vec<[bool; 2]>,
+    touched_pseudo: Vec<usize>,
 }
 
 impl ProbeScratch {
@@ -320,7 +253,25 @@ impl ProbeScratch {
         Self {
             caches: diting_selectors::context::SelectorCaches::default(),
             anc_bloom: AncestorBloom::new(),
+            fast_anc_bloom: FastAncestorBloom::new(),
             candidates: Vec::with_capacity(32),
+            gated_hits: Vec::with_capacity(8),
+            hits_by_rule: Vec::new(),
+            hits_unsorted: Vec::new(),
+            touched_hits: Vec::with_capacity(64),
+            pseudo_by_rule: Vec::new(),
+            pseudo_unsorted: Vec::new(),
+            touched_pseudo: Vec::with_capacity(16),
+        }
+    }
+
+    fn prepare_rule_slots(&mut self, rule_count: usize) {
+        if self.hits_by_rule.len() < rule_count {
+            self.hits_by_rule.resize_with(rule_count, Vec::new);
+            self.hits_unsorted.resize(rule_count, false);
+            self.pseudo_by_rule
+                .resize_with(rule_count, || [Vec::new(), Vec::new()]);
+            self.pseudo_unsorted.resize(rule_count, [false, false]);
         }
     }
 }
@@ -346,6 +297,27 @@ impl Drop for ScratchGuard {
             } else {
                 s.candidates.clear();
             }
+            for ri in s.touched_hits.drain(..) {
+                s.hits_by_rule[ri].clear();
+                s.hits_unsorted[ri] = false;
+            }
+            for ri in s.touched_pseudo.drain(..) {
+                s.pseudo_by_rule[ri][0].clear();
+                s.pseudo_by_rule[ri][1].clear();
+                s.pseudo_unsorted[ri] = [false, false];
+            }
+            if s.hits_by_rule.len() > 4096 {
+                s.hits_by_rule.truncate(4096);
+                s.hits_by_rule.shrink_to_fit();
+                s.hits_unsorted.truncate(4096);
+                s.hits_unsorted.shrink_to_fit();
+                s.pseudo_by_rule.truncate(4096);
+                s.pseudo_by_rule.shrink_to_fit();
+                s.pseudo_unsorted.truncate(4096);
+                s.pseudo_unsorted.shrink_to_fit();
+            }
+            s.gated_hits.clear();
+            s.fast_anc_bloom.clear();
             PROBE_SCRATCH.with(|cell| {
                 let mut slot = cell.borrow_mut();
                 if slot.is_none() {
@@ -353,6 +325,73 @@ impl Drop for ScratchGuard {
                 }
             });
         }
+    }
+}
+
+#[inline]
+fn record_dense_hit(
+    hits_by_rule: &mut [Vec<(usize, u32)>],
+    hits_unsorted: &mut [bool],
+    touched: &mut Vec<usize>,
+    ri: usize,
+    node_idx: usize,
+    spec: u32,
+) {
+    let slot = &mut hits_by_rule[ri];
+    if slot.is_empty() {
+        touched.push(ri);
+    } else if slot[slot.len() - 1].0 > node_idx {
+        hits_unsorted[ri] = true;
+    }
+    slot.push((node_idx, spec));
+}
+
+#[inline]
+fn record_dense_pseudo_hit(
+    pseudo_by_rule: &mut [[Vec<(usize, u32)>; 2]],
+    pseudo_unsorted: &mut [[bool; 2]],
+    touched: &mut Vec<usize>,
+    ri: usize,
+    pslot: usize,
+    node_idx: usize,
+    spec: u32,
+) {
+    let pair = &mut pseudo_by_rule[ri];
+    if pair[0].is_empty() && pair[1].is_empty() {
+        touched.push(ri);
+    }
+    let vec = &mut pair[pslot];
+    if !vec.is_empty() && vec[vec.len() - 1].0 > node_idx {
+        pseudo_unsorted[ri][pslot] = true;
+    }
+    vec.push((node_idx, spec));
+}
+
+#[inline]
+fn insert_hit_vec(map: &mut HashMap<usize, Vec<(usize, u32)>>, ri: usize, v: Vec<(usize, u32)>) {
+    if let Some(existing) = map.get_mut(&ri) {
+        existing.extend(v);
+        existing.sort_unstable_by_key(|&(i, _)| i);
+    } else {
+        map.insert(ri, v);
+    }
+}
+
+#[inline]
+fn insert_pseudo_vec(
+    map: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
+    ri: usize,
+    v: [Vec<(usize, u32)>; 2],
+) {
+    if let Some(existing) = map.get_mut(&ri) {
+        for (slot, part) in v.into_iter().enumerate() {
+            if !part.is_empty() {
+                existing[slot].extend(part);
+                existing[slot].sort_unstable_by_key(|&(i, _)| i);
+            }
+        }
+    } else {
+        map.insert(ri, v);
     }
 }
 
@@ -365,9 +404,20 @@ impl DomTree {
     /// selector fingerprints — and a changed rule list re-parses only unseen
     /// selectors.
     pub(in crate::selector) fn compile_rule_index(&self, rule_selectors: &[&str]) -> RuleIndex {
-        let mut rules = Vec::with_capacity(rule_selectors.len());
+        let mut rules: Vec<CompiledRule> = Vec::with_capacity(rule_selectors.len());
         let mut dep_builder = RuleDepTablesBuilder::default();
-        for (ri, s) in rule_selectors.iter().enumerate() {
+        let mut seen: FxHashMap<&str, usize> = FxHashMap::default();
+        for (ri, &s) in rule_selectors.iter().enumerate() {
+            if let Some(&leader) = seen.get(s) {
+                let rule = rules[leader].clone();
+                if !s.is_empty() {
+                    let deps = rule.extract_deps();
+                    dep_builder.push(ri, deps, rule.dep_flags);
+                }
+                rules.push(rule);
+                continue;
+            }
+            seen.insert(s, ri);
             let (rule, deps) = if let Some(rewritten) =
                 super::super::selector_pseudo::rewrite_host_has_selector(s)
             {
@@ -378,14 +428,18 @@ impl DomTree {
             dep_builder.push(ri, deps, rule.dep_flags);
             rules.push(rule);
         }
-        self.assemble_index_core(rules, dep_builder.finish())
+        self.assemble_index_core(rules, dep_builder.finish(), rule_selectors)
     }
 
     /// Build a lightweight probe-only [`RuleIndex`] (buckets, ancestor hashes,
     /// specificity) skipping all 9 invalidation `dep_*` HashMaps. Used by
     /// one-shot `rule_match_sets` / `rule_match_sets_within`.
-    pub(super) fn assemble_sub_index(&self, rules: Vec<CompiledRule>) -> RuleIndex {
-        self.assemble_index_core(rules, RuleDepTables::default())
+    pub(super) fn assemble_sub_index(
+        &self,
+        rules: Vec<CompiledRule>,
+        rule_selectors: &[&str],
+    ) -> RuleIndex {
+        self.assemble_index_core(rules, RuleDepTables::default(), rule_selectors)
     }
 
     /// Build the buckets and ancestor hashes over per-rule compiled selectors.
@@ -395,6 +449,7 @@ impl DomTree {
         &self,
         mut rules: Vec<CompiledRule>,
         deps: RuleDepTables,
+        rule_selectors: &[&str],
     ) -> RuleIndex {
         let mut buckets = RuleBuckets::default();
         // In quirks mode class/id matching is ASCII-case-insensitive, so a
@@ -403,11 +458,35 @@ impl DomTree {
         // has the final word); a bucket the probe cannot reach never is.
         let quirks_mode = self.selector_quirks_mode();
         let quirks = quirks_mode == QuirksMode::Quirks;
+
+        let mut seen: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut raw_dups: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        let mut leader_of: Vec<u32> = Vec::with_capacity(rules.len());
         for (ri, rule) in rules.iter().enumerate() {
             let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
+            if let Some(&sel_str) = rule_selectors.get(ri) {
+                if let Some(&leader) = seen.get(sel_str) {
+                    leader_of.push(leader as u32);
+                    raw_dups.entry(leader).or_default().push(ri);
+                    continue;
+                }
+                seen.insert(sel_str, ri);
+            }
+            leader_of.push(ri_u32);
             bucket_rule(rule, ri_u32, quirks, &mut buckets);
         }
         buckets.compact();
+
+        let (dup_leader, dup_followers) = if raw_dups.is_empty() {
+            (Box::default(), FxHashMap::default())
+        } else {
+            let followers: FxHashMap<usize, Box<[usize]>> = raw_dups
+                .into_iter()
+                .map(|(k, v)| (k, v.into_boxed_slice()))
+                .collect();
+            (leader_of.into_boxed_slice(), followers)
+        };
+
         let hashes_for = |list: Option<&SelectorList<DitingSelector>>| -> Vec<SelectorBloomFilter> {
             list.map(|l| {
                 l.slice()
@@ -417,15 +496,69 @@ impl DomTree {
             })
             .unwrap_or_default()
         };
+        let common_masks = |list: &[SelectorBloomFilter]| -> (Bloom128, Bloom128, Bloom128) {
+            let Some(first) = list.first() else {
+                return (Bloom128::ZERO, Bloom128::ZERO, Bloom128::ZERO);
+            };
+            let mut cum = first.fast_mask;
+            let mut par = first.parent_mask;
+            let mut gp = first.gp_mask;
+            for item in &list[1..] {
+                cum = cum.intersect(item.fast_mask);
+                par = par.intersect(item.parent_mask);
+                gp = gp.intersect(item.gp_mask);
+                if cum.is_empty() && par.is_empty() && gp.is_empty() {
+                    break;
+                }
+            }
+            (cum, par, gp)
+        };
         let mut rule_hashes: Vec<RuleAncestorHashes> = rules
             .iter()
-            .map(|r| RuleAncestorHashes {
-                plain: hashes_for(r.plain.as_ref()),
-                before: hashes_for(r.routing.as_ref().and_then(|rt| rt.before.as_ref())),
-                after: hashes_for(r.routing.as_ref().and_then(|rt| rt.after.as_ref())),
+            .enumerate()
+            .map(|(ri, r)| {
+                // Duplicate followers are never bucketed or probed directly;
+                // only their canonical leader needs Bloom filters & FastListPlan.
+                if dup_leader.get(ri).is_some_and(|&l| (l as usize) != ri) {
+                    return RuleAncestorHashes::empty();
+                }
+                let plain = hashes_for(r.plain.as_ref());
+                let before_list = r.routing.as_ref().and_then(|rt| rt.before.as_ref());
+                let after_list = r.routing.as_ref().and_then(|rt| rt.after.as_ref());
+                let before = hashes_for(before_list);
+                let after = hashes_for(after_list);
+                let (plain_common_mask, plain_parent_mask, plain_gp_mask) = common_masks(&plain);
+                let (before_common_mask, before_parent_mask, before_gp_mask) =
+                    common_masks(&before);
+                let (after_common_mask, after_parent_mask, after_gp_mask) = common_masks(&after);
+                let plain_plan = FastListPlan::build(r.plain.as_ref(), &plain);
+                let before_plan = FastListPlan::build(before_list, &before);
+                let after_plan = FastListPlan::build(after_list, &after);
+                let mut rh = RuleAncestorHashes {
+                    plain,
+                    before,
+                    after,
+                    plain_common_mask,
+                    plain_parent_mask,
+                    plain_gp_mask,
+                    before_common_mask,
+                    before_parent_mask,
+                    before_gp_mask,
+                    after_common_mask,
+                    after_parent_mask,
+                    after_gp_mask,
+                    plain_plan,
+                    before_plan,
+                    after_plan,
+                    rule_req_state: 0,
+                };
+                rh.rule_req_state = rule_gate_masks(&rh).map_or(0, |(_, _, _, st)| st);
+                rh
             })
             .collect();
+        buckets.partition_unkeyed(&rule_hashes);
         let has_part_rules = rules.iter().any(rule_has_part);
+        let invalidation = InvalidationTable::build(&rules);
         let mut specificity: Vec<Option<u32>> = rules.iter().map(|r| r.specificity).collect();
         rules.shrink_to_fit();
         rule_hashes.shrink_to_fit();
@@ -437,7 +570,11 @@ impl DomTree {
             buckets,
             quirks,
             has_part_rules,
+            dup_followers,
+            dup_leader,
             deps,
+            invalidation,
+            within_wide_cache: None,
         }
     }
 
@@ -481,94 +618,145 @@ impl DomTree {
         hits: &mut HashMap<usize, Vec<(usize, u32)>>,
         pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
     ) {
-        let (quirks_mode, check_outer_shadow) = {
-            let inner = self.borrow_inner();
-            let qm = if inner.quirks {
-                QuirksMode::Quirks
-            } else {
-                QuirksMode::NoQuirks
-            };
-            (qm, isolate_outer_shadow && !inner.shadow_roots.is_empty())
+        self.probe_elements_into_view_recording(
+            index,
+            probe_ids,
+            isolate_outer_shadow,
+            allowed_rules,
+            hits,
+            pseudo_hits,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn probe_elements_into_view_recording(
+        &self,
+        index: &ProbeIndex<'_>,
+        probe_ids: impl IntoIterator<Item = NodeId>,
+        isolate_outer_shadow: bool,
+        allowed_rules: Option<&[usize]>,
+        hits: &mut HashMap<usize, Vec<(usize, u32)>>,
+        pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
+        mut static_candidates_out: Option<&mut Vec<NodeId>>,
+    ) {
+        let is_xml = self.is_xml_document();
+        let active_state = active_tree_state(self);
+        let inner = self.borrow_inner();
+        let quirks_mode = if inner.quirks {
+            QuirksMode::Quirks
+        } else {
+            QuirksMode::NoQuirks
         };
+        let check_outer_shadow = isolate_outer_shadow && !inner.shadow_roots.is_empty();
         let mut guard = ScratchGuard::take();
         let scratch = guard.0.as_mut().expect("scratch initialized");
+        scratch.prepare_rule_slots(index.rules.len());
         scratch.caches = diting_selectors::context::SelectorCaches::default();
+        scratch.fast_anc_bloom.clear();
+        scratch.gated_hits.clear();
         let caches = &mut scratch.caches;
         let anc_bloom = &mut scratch.anc_bloom;
+        let fast_anc_bloom = &mut scratch.fast_anc_bloom;
         let candidates = &mut scratch.candidates;
+        let gated_hits = &mut scratch.gated_hits;
+        let hits_by_rule = &mut scratch.hits_by_rule;
+        let hits_unsorted = &mut scratch.hits_unsorted;
+        let touched_hits = &mut scratch.touched_hits;
+        let pseudo_by_rule = &mut scratch.pseudo_by_rule;
+        let pseudo_unsorted = &mut scratch.pseudo_unsorted;
+        let touched_pseudo = &mut scratch.touched_pseudo;
         let mut bloom_needs_seed = true;
+        let mut servo_bloom_parent: Option<Option<NodeId>> = None;
         let mut last_shadow_parent: Option<(NodeId, bool)> = None;
+        let mut last_gated_parent: Option<Option<NodeId>> = None;
+        let has_unkeyed_gated = !index.buckets.unkeyed_gated.is_empty();
+        let recording = static_candidates_out.is_some();
         for desc_id in probe_ids {
             candidates.clear();
-            let mut need_sort = false;
-            let elem_info = {
-                let inner = self.borrow_inner();
-                let idx = desc_id.index();
-                if inner.generations.get(idx).copied() != Some(desc_id.generation()) {
-                    None
-                } else if let Some(Some(n)) = inner.nodes.get(idx) {
-                    if let Some(name) = n.as_element() {
-                        let in_shadow = if check_outer_shadow {
-                            match n.parent {
-                                None => false,
-                                Some(p) => match last_shadow_parent {
-                                    Some((lp, cached)) if lp == p => cached,
-                                    _ => {
-                                        let res = is_in_shadow_tree(&inner, p);
-                                        last_shadow_parent = Some((p, res));
-                                        res
-                                    }
-                                },
-                            }
-                        } else {
-                            false
-                        };
-                        if in_shadow && !index.has_part_rules {
-                            None
-                        } else {
-                            let is_root = match n.parent {
-                                Some(p) => {
-                                    p == inner.document
-                                        || (inner.generations.get(p.index()).copied()
-                                            == Some(p.generation())
-                                            && inner
-                                                .nodes
-                                                .get(p.index())
-                                                .and_then(|pn| pn.as_ref())
-                                                .is_some_and(|pn| pn.is_document()))
-                                }
-                                None => {
-                                    !inner.subdoc_roots.is_empty()
-                                        && inner.subdoc_roots.contains(&desc_id)
-                                }
-                            };
-                            need_sort = index.buckets.probe_element(
-                                n,
-                                name.local.as_str(),
-                                index.quirks,
-                                is_root,
-                                candidates,
-                            );
-                            let parent_elem = n.parent.filter(|&p| {
-                                inner.generations.get(p.index()).copied() == Some(p.generation())
-                                    && inner
-                                        .nodes
-                                        .get(p.index())
-                                        .and_then(|pn| pn.as_ref())
-                                        .is_some_and(|pn| pn.is_element())
-                            });
-                            Some((parent_elem, in_shadow))
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            let Some((parent_elem, in_shadow_from_outer_doc)) = elem_info else {
+            let idx = desc_id.index();
+            if inner.generations.get(idx).copied() != Some(desc_id.generation()) {
+                continue;
+            }
+            let Some(Some(n)) = inner.nodes.get(idx) else {
                 continue;
             };
+            let NodeData::Element { name, attrs, .. } = &n.data else {
+                continue;
+            };
+            let in_shadow_from_outer_doc = if check_outer_shadow {
+                match n.parent {
+                    None => false,
+                    Some(p) => match last_shadow_parent {
+                        Some((lp, cached)) if lp == p => cached,
+                        _ => {
+                            let res = is_in_shadow_tree(&inner, p);
+                            last_shadow_parent = Some((p, res));
+                            res
+                        }
+                    },
+                }
+            } else {
+                false
+            };
+            if in_shadow_from_outer_doc && !index.has_part_rules {
+                continue;
+            }
+            let is_root = match n.parent {
+                Some(p) => {
+                    p == inner.document
+                        || (inner.generations.get(p.index()).copied() == Some(p.generation())
+                            && inner
+                                .nodes
+                                .get(p.index())
+                                .and_then(|pn| pn.as_ref())
+                                .is_some_and(|pn| pn.is_document()))
+                }
+                None => !inner.subdoc_roots.is_empty() && inner.subdoc_roots.contains(&desc_id),
+            };
+            let mut parent_elem_opt: Option<Option<NodeId>> = None;
+            let mut fast_anc_opt: Option<AncBlooms> = None;
+            let compute_parent = |pe_opt: &mut Option<Option<NodeId>>| -> Option<NodeId> {
+                if let Some(pe) = *pe_opt {
+                    return pe;
+                }
+                let pe = n.parent.filter(|&p| {
+                    inner.generations.get(p.index()).copied() == Some(p.generation())
+                        && inner
+                            .nodes
+                            .get(p.index())
+                            .and_then(|pn| pn.as_ref())
+                            .is_some_and(|pn| pn.is_element())
+                });
+                *pe_opt = Some(pe);
+                pe
+            };
+            if has_unkeyed_gated {
+                let pe = compute_parent(&mut parent_elem_opt);
+                let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, pe);
+                fast_anc_opt = Some(fa);
+                if last_gated_parent != Some(pe) {
+                    gated_hits.clear();
+                    for g in &index.buckets.unkeyed_gated {
+                        if (recording || (g.req_state & !active_state) == 0)
+                            && fa.matches(g.cum, g.parent, g.gp)
+                        {
+                            gated_hits.push(g.ri as usize);
+                        }
+                    }
+                    last_gated_parent = Some(pe);
+                }
+                if !gated_hits.is_empty() {
+                    candidates.extend_from_slice(gated_hits);
+                }
+            }
+            let (need_sort, class_val, id_val) = index.buckets.probe_element_with_attrs(
+                n,
+                name.local.as_str(),
+                index.quirks,
+                is_root,
+                candidates,
+            );
             if candidates.is_empty() {
                 continue;
             }
@@ -577,71 +765,421 @@ impl DomTree {
                 candidates.dedup();
             }
             if let Some(allowed) = allowed_rules {
-                candidates.retain(|ri| allowed.binary_search(ri).is_ok());
+                match index.dup_expansion {
+                    DupExpansion::None | DupExpansion::SubTargets(_) => {
+                        candidates.retain(|ri| allowed.binary_search(ri).is_ok());
+                    }
+                    DupExpansion::LeadersPlusFollowers(map) => {
+                        candidates.retain(|ri| {
+                            allowed.binary_search(ri).is_ok()
+                                || map.get(ri).is_some_and(|fs| {
+                                    fs.iter().any(|f| allowed.binary_search(f).is_ok())
+                                })
+                        });
+                    }
+                }
                 if candidates.is_empty() {
                     continue;
                 }
             }
-            if bloom_needs_seed {
-                let view = self.read_view();
-                anc_bloom.seed_from_view(&view, parent_elem);
-                bloom_needs_seed = false;
-            } else {
-                anc_bloom.sync_to_parent(self, parent_elem);
-            }
-            let mut context = MatchingContext::new(
-                MatchingMode::Normal,
-                Some(anc_bloom.filter()),
-                caches,
-                quirks_mode,
-                NeedsSelectorFlags::No,
-                MatchingForInvalidation::No,
-            );
+            let is_html_in_html = !is_xml && name.ns == ns!(html);
+            let mut servo_synced_for_elem = false;
             let element = DomElement::new(self, desc_id);
+            let mut elem_static_candidate = false;
+
+            let mut eval_plan = |plan: &FastListPlan,
+                                 common_mask: Bloom128,
+                                 common_parent: Bloom128,
+                                 common_gp: Bloom128,
+                                 blooms: &[SelectorBloomFilter],
+                                 list_opt: Option<&SelectorList<DitingSelector>>|
+             -> Option<u32> {
+                match plan {
+                    FastListPlan::Never => None,
+                    FastListPlan::SingleSimple(comp, spec) => {
+                        if in_shadow_from_outer_doc {
+                            return None;
+                        }
+                        if recording {
+                            elem_static_candidate = true;
+                        }
+                        comp.matches(
+                            name,
+                            attrs,
+                            class_val,
+                            id_val,
+                            is_html_in_html,
+                            is_root,
+                            index.quirks,
+                        )
+                        .then_some(*spec)
+                    }
+                    FastListPlan::MultiSimple(items) => {
+                        if in_shadow_from_outer_doc {
+                            return None;
+                        }
+                        if recording {
+                            elem_static_candidate = true;
+                        }
+                        for (comp, spec) in items.iter() {
+                            if comp.matches(
+                                name,
+                                attrs,
+                                class_val,
+                                id_val,
+                                is_html_in_html,
+                                is_root,
+                                index.quirks,
+                            ) {
+                                return Some(*spec);
+                            }
+                        }
+                        None
+                    }
+                    FastListPlan::SingleChain(ch) => {
+                        if in_shadow_from_outer_doc {
+                            return None;
+                        }
+                        let fa = if let Some(fa) = fast_anc_opt {
+                            fa
+                        } else {
+                            let pe = compute_parent(&mut parent_elem_opt);
+                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, pe);
+                            fast_anc_opt = Some(fa);
+                            fa
+                        };
+                        if !fa.matches(ch.cum_mask, ch.parent_mask, ch.gp_mask) {
+                            return None;
+                        }
+                        if recording {
+                            elem_static_candidate = true;
+                        }
+                        let pe = compute_parent(&mut parent_elem_opt);
+                        ch.matches(
+                            &inner,
+                            pe,
+                            fa,
+                            name,
+                            attrs,
+                            class_val,
+                            id_val,
+                            is_html_in_html,
+                            is_xml,
+                            is_root,
+                            index.quirks,
+                        )
+                        .then_some(ch.specificity)
+                    }
+                    FastListPlan::MultiChain(chs) => {
+                        if in_shadow_from_outer_doc {
+                            return None;
+                        }
+                        let fa = if let Some(fa) = fast_anc_opt {
+                            fa
+                        } else {
+                            let pe = compute_parent(&mut parent_elem_opt);
+                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, pe);
+                            fast_anc_opt = Some(fa);
+                            fa
+                        };
+                        if !fa.matches(common_mask, common_parent, common_gp) {
+                            return None;
+                        }
+                        let mut pe_loaded: Option<Option<NodeId>> = None;
+                        for ch in chs.iter() {
+                            if !fa.matches(ch.cum_mask, ch.parent_mask, ch.gp_mask) {
+                                continue;
+                            }
+                            if recording {
+                                elem_static_candidate = true;
+                            }
+                            let pe = match pe_loaded {
+                                Some(p) => p,
+                                None => {
+                                    let p = compute_parent(&mut parent_elem_opt);
+                                    pe_loaded = Some(p);
+                                    p
+                                }
+                            };
+                            if ch.matches(
+                                &inner,
+                                pe,
+                                fa,
+                                name,
+                                attrs,
+                                class_val,
+                                id_val,
+                                is_html_in_html,
+                                is_xml,
+                                is_root,
+                                index.quirks,
+                            ) {
+                                return Some(ch.specificity);
+                            }
+                        }
+                        None
+                    }
+                    &FastListPlan::General {
+                        needs_servo_bloom,
+                        common_state_mask,
+                    } => {
+                        if !recording && (common_state_mask & !active_state) != 0 {
+                            return None;
+                        }
+                        let fa = if let Some(fa) = fast_anc_opt {
+                            fa
+                        } else {
+                            let pe = compute_parent(&mut parent_elem_opt);
+                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, pe);
+                            fast_anc_opt = Some(fa);
+                            fa
+                        };
+                        if !fa.matches(common_mask, common_parent, common_gp) {
+                            return None;
+                        }
+                        let list = list_opt?;
+                        // Verify at least one sub-selector passes static Bloom128
+                        // (and active state) BEFORE syncing the 8 KB Servo AncestorBloom.
+                        let mut any_static = false;
+                        let mut any_live = false;
+                        for (sel, b) in list.slice().iter().zip(blooms.iter()) {
+                            if in_shadow_from_outer_doc && !selector_has_part(sel) {
+                                continue;
+                            }
+                            if !fa.matches(b.fast_mask, b.parent_mask, b.gp_mask) {
+                                continue;
+                            }
+                            any_static = true;
+                            if (b.req_state_mask & !active_state) == 0 {
+                                any_live = true;
+                                break;
+                            }
+                        }
+                        if recording && any_static {
+                            elem_static_candidate = true;
+                        }
+                        if !any_live {
+                            return None;
+                        }
+                        let bloom_ref = if needs_servo_bloom {
+                            if !servo_synced_for_elem {
+                                let pe = compute_parent(&mut parent_elem_opt);
+                                if servo_bloom_parent != Some(pe) {
+                                    if bloom_needs_seed {
+                                        let view = self.read_view();
+                                        anc_bloom.seed_from_view(&view, pe);
+                                        bloom_needs_seed = false;
+                                    } else {
+                                        anc_bloom.sync_to_parent(self, pe);
+                                    }
+                                    servo_bloom_parent = Some(pe);
+                                }
+                                servo_synced_for_elem = true;
+                            }
+                            Some(anc_bloom.filter())
+                        } else {
+                            None
+                        };
+                        let mut context = MatchingContext::new(
+                            MatchingMode::Normal,
+                            bloom_ref,
+                            caches,
+                            quirks_mode,
+                            NeedsSelectorFlags::No,
+                            MatchingForInvalidation::No,
+                        );
+                        matched_selector_specificity_fast(
+                            list,
+                            blooms,
+                            fa,
+                            active_state,
+                            element,
+                            &mut context,
+                            in_shadow_from_outer_doc,
+                        )
+                    }
+                }
+            };
+
             for &ri in candidates.iter() {
                 let rh = &index.rule_hashes[ri];
-                if let Some(list) = index.rules[ri].plain.as_ref()
-                    && let Some(spec) = matched_selector_specificity(
-                        list,
-                        &rh.plain,
-                        element,
-                        &mut context,
-                        in_shadow_from_outer_doc,
-                    )
-                {
-                    hits.entry(ri).or_default().push((desc_id.index(), spec));
+                if let Some(spec) = eval_plan(
+                    &rh.plain_plan,
+                    rh.plain_common_mask,
+                    rh.plain_parent_mask,
+                    rh.plain_gp_mask,
+                    &rh.plain,
+                    index.rules[ri].plain.as_ref(),
+                ) {
+                    record_dense_hit(hits_by_rule, hits_unsorted, touched_hits, ri, idx, spec);
                 }
                 if let Some(routing) = index.rules[ri].routing.as_ref() {
-                    let slots = [
-                        (routing.before.as_ref(), rh.before.as_slice()),
-                        (routing.after.as_ref(), rh.after.as_slice()),
-                    ];
-                    for (slot, (list, hashes)) in slots.into_iter().enumerate() {
-                        if let Some(list) = list
-                            && let Some(spec) = matched_selector_specificity(
-                                list,
-                                hashes,
-                                element,
-                                &mut context,
-                                in_shadow_from_outer_doc,
-                            )
-                        {
-                            pseudo_hits.entry(ri).or_default()[slot].push((desc_id.index(), spec));
+                    if let Some(spec) = eval_plan(
+                        &rh.before_plan,
+                        rh.before_common_mask,
+                        rh.before_parent_mask,
+                        rh.before_gp_mask,
+                        &rh.before,
+                        routing.before.as_ref(),
+                    ) {
+                        record_dense_pseudo_hit(
+                            pseudo_by_rule,
+                            pseudo_unsorted,
+                            touched_pseudo,
+                            ri,
+                            0,
+                            idx,
+                            spec,
+                        );
+                    }
+                    if let Some(spec) = eval_plan(
+                        &rh.after_plan,
+                        rh.after_common_mask,
+                        rh.after_parent_mask,
+                        rh.after_gp_mask,
+                        &rh.after,
+                        routing.after.as_ref(),
+                    ) {
+                        record_dense_pseudo_hit(
+                            pseudo_by_rule,
+                            pseudo_unsorted,
+                            touched_pseudo,
+                            ri,
+                            1,
+                            idx,
+                            spec,
+                        );
+                    }
+                }
+            }
+            if elem_static_candidate && let Some(out) = static_candidates_out.as_deref_mut() {
+                out.push(desc_id);
+            }
+        }
+        drop(inner);
+
+        // Flush dense hit buckets into `hits` / `pseudo_hits`, sorting only
+        // rules whose elements arrived out of ascending slot-index order and
+        // cloning exact-capacity slices to any coalesced duplicate followers.
+        for ri in touched_hits.drain(..) {
+            let mut v = std::mem::take(&mut hits_by_rule[ri]);
+            if hits_unsorted[ri] {
+                v.sort_unstable_by_key(|&(i, _)| i);
+                hits_unsorted[ri] = false;
+            }
+            match index.dup_expansion {
+                DupExpansion::None => {
+                    insert_hit_vec(hits, ri, v);
+                }
+                DupExpansion::LeadersPlusFollowers(map) => {
+                    if let Some(followers) = map.get(&ri) {
+                        for &f in followers.iter() {
+                            if allowed_rules.is_none_or(|a| a.binary_search(&f).is_ok()) {
+                                insert_hit_vec(hits, f, v.to_vec());
+                            }
                         }
+                    }
+                    if allowed_rules.is_none_or(|a| a.binary_search(&ri).is_ok()) {
+                        insert_hit_vec(hits, ri, v);
+                    }
+                }
+                DupExpansion::SubTargets(map) => {
+                    if let Some(targets) = map.get(&ri) {
+                        if let Some((&last, init)) = targets.split_last() {
+                            for &t in init {
+                                insert_hit_vec(hits, t, v.to_vec());
+                            }
+                            insert_hit_vec(hits, last, v);
+                        }
+                    } else {
+                        insert_hit_vec(hits, ri, v);
                     }
                 }
             }
         }
-        // The walk is document order, not node-index order; the cascade
-        // binary-searches these, so each rule's hit set ends ascending.
-        for rule_hits in hits.values_mut().chain(
-            pseudo_hits
-                .values_mut()
-                .flat_map(|rule_slots| rule_slots.iter_mut()),
-        ) {
-            rule_hits.sort_unstable_by_key(|&(i, _)| i);
+
+        for ri in touched_pseudo.drain(..) {
+            let mut pair = std::mem::take(&mut pseudo_by_rule[ri]);
+            for slot in 0..2 {
+                if pseudo_unsorted[ri][slot] {
+                    pair[slot].sort_unstable_by_key(|&(i, _)| i);
+                    pseudo_unsorted[ri][slot] = false;
+                }
+            }
+            match index.dup_expansion {
+                DupExpansion::None => {
+                    insert_pseudo_vec(pseudo_hits, ri, pair);
+                }
+                DupExpansion::LeadersPlusFollowers(map) => {
+                    if let Some(followers) = map.get(&ri) {
+                        for &f in followers.iter() {
+                            if allowed_rules.is_none_or(|a| a.binary_search(&f).is_ok()) {
+                                let cloned = [pair[0].to_vec(), pair[1].to_vec()];
+                                insert_pseudo_vec(pseudo_hits, f, cloned);
+                            }
+                        }
+                    }
+                    if allowed_rules.is_none_or(|a| a.binary_search(&ri).is_ok()) {
+                        insert_pseudo_vec(pseudo_hits, ri, pair);
+                    }
+                }
+                DupExpansion::SubTargets(map) => {
+                    if let Some(targets) = map.get(&ri) {
+                        if let Some((&last, init)) = targets.split_last() {
+                            for &t in init {
+                                let cloned = [pair[0].to_vec(), pair[1].to_vec()];
+                                insert_pseudo_vec(pseudo_hits, t, cloned);
+                            }
+                            insert_pseudo_vec(pseudo_hits, last, pair);
+                        }
+                    } else {
+                        insert_pseudo_vec(pseudo_hits, ri, pair);
+                    }
+                }
+            }
         }
     }
+}
+
+fn matched_selector_specificity_fast(
+    selector_list: &SelectorList<DitingSelector>,
+    hashes: &[SelectorBloomFilter],
+    fast_anc: AncBlooms,
+    active_state: u8,
+    element: DomElement<'_>,
+    context: &mut MatchingContext<DitingSelector>,
+    in_shadow_from_outer_doc: bool,
+) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    for (selector, bloom) in selector_list.slice().iter().zip(hashes.iter()) {
+        if in_shadow_from_outer_doc && !selector_has_part(selector) {
+            continue;
+        }
+        if (bloom.req_state_mask & !active_state) != 0 {
+            continue;
+        }
+        let spec = selector.specificity();
+        if best.is_some_and(|b| spec <= b) {
+            continue;
+        }
+        if !fast_anc.matches(bloom.fast_mask, bloom.parent_mask, bloom.gp_mask) {
+            continue;
+        }
+        if !bloom.any_anc_hashes.is_empty()
+            && let Some(bf) = context.bloom_filter
+            && !bloom
+                .any_anc_hashes
+                .iter()
+                .any(|&h| bf.might_contain_hash(h))
+        {
+            continue;
+        }
+        let anc_opt = (!selector_crosses_shadow(selector)).then_some(&bloom.ancestor);
+        if diting_selectors::matching::matches_selector(selector, 0, anc_opt, element, context) {
+            best = Some(spec);
+        }
+    }
+    best
 }
 
 /// CSS Selectors §16: a comma-separated selector list carries the highest
@@ -685,115 +1223,6 @@ pub(in crate::selector) fn matched_selector_specificity(
     best
 }
 
-/// Extract one concrete Bloom-filter hash (matching `bloom.rs::for_each_element_hash`)
-/// from a selector's rightmost compound, preferring ID > Class > Tag > Attr.
-fn rightmost_bloom_hash(selector: &Selector<DitingSelector>, quirks: bool) -> Option<u32> {
-    let mut best: Option<(u8, u32)> = None;
-    for comp in selector.iter() {
-        let cand = match comp {
-            Component::ID(id) if !quirks => Some((4, djb2_hash(id.0.as_bytes()))),
-            Component::Class(class) if !quirks => Some((3, djb2_hash(class.0.as_bytes()))),
-            Component::LocalName(name) => Some((
-                2,
-                LocalName::from(name.lower_name.0.as_str()).precomputed_hash(),
-            )),
-            Component::AttributeInNoNamespaceExists {
-                local_name_lower, ..
-            } => Some((
-                1,
-                LocalName::from(local_name_lower.0.as_str()).precomputed_hash(),
-            )),
-            Component::AttributeInNoNamespace { local_name, .. } => {
-                let lower = local_name.0.as_str().to_ascii_lowercase();
-                Some((1, LocalName::from(lower.as_str()).precomputed_hash()))
-            }
-            Component::AttributeOther(attr) => Some((
-                1,
-                LocalName::from(attr.local_name_lower.0.as_str()).precomputed_hash(),
-            )),
-            _ => None,
-        };
-        if let Some((rank, h)) = cand
-            && best.is_none_or(|(br, _)| rank > br)
-        {
-            best = Some((rank, h));
-        }
-    }
-    best.map(|(_, h)| h)
-}
-
-/// For ancestor `:is(...)` / `:where(...)` compounds (e.g. Tailwind v4
-/// `:is(.badge-0, .chip-0) > :where(span, strong)`) that `AncestorHashes`
-/// skips because they are disjunctions, collect the union of branch hashes
-/// whenever EVERY branch in the list yields a concrete Bloom hash.
-fn collect_disjunctive_ancestor_hashes(
-    selector: &Selector<DitingSelector>,
-    quirks: bool,
-) -> Vec<u32> {
-    if selector_crosses_shadow(selector) {
-        return Vec::new();
-    }
-    let mut in_ancestor_compound = false;
-    let mut best_group: Vec<u32> = Vec::new();
-    for comp in selector.iter_raw_match_order() {
-        match comp {
-            Component::Combinator(Combinator::Child | Combinator::Descendant) => {
-                in_ancestor_compound = true;
-            }
-            Component::Combinator(_) => {
-                in_ancestor_compound = false;
-            }
-            Component::Is(list) | Component::Where(list)
-                if in_ancestor_compound && !list.slice().is_empty() && list.slice().len() <= 8 =>
-            {
-                let mut group = Vec::with_capacity(list.slice().len());
-                let mut all_ok = true;
-                for sub in list.slice() {
-                    if let Some(h) = rightmost_bloom_hash(sub, quirks) {
-                        if !group.contains(&h) {
-                            group.push(h);
-                        }
-                    } else {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                if all_ok
-                    && !group.is_empty()
-                    && (best_group.is_empty() || group.len() < best_group.len())
-                {
-                    best_group = group;
-                }
-            }
-            _ => {}
-        }
-    }
-    best_group
-}
-
-/// Per-sub-selector Bloom prefilter combining Servo's conjunctive
-/// [`AncestorHashes`] with an optional disjunctive `:is()`/`:where()` ancestor
-/// hash set.
-pub(in crate::selector) struct SelectorBloomFilter {
-    pub(in crate::selector) ancestor: AncestorHashes,
-    pub(in crate::selector) any_anc_hashes: Vec<u32>,
-}
-
-impl SelectorBloomFilter {
-    fn new(selector: &Selector<DitingSelector>, quirks_mode: QuirksMode) -> Self {
-        let ancestor = AncestorHashes::new(selector, quirks_mode);
-        let any_anc_hashes = if ancestor.packed_hashes == [0, 0, 0] {
-            collect_disjunctive_ancestor_hashes(selector, quirks_mode == QuirksMode::Quirks)
-        } else {
-            Vec::new()
-        };
-        Self {
-            ancestor,
-            any_anc_hashes,
-        }
-    }
-}
-
 /// Chrome-style rule-hash match sets for stylesheet application, built by
 /// [`DomTree::rule_match_sets`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -805,15 +1234,6 @@ pub struct RuleMatchSets {
     pub specificity: Vec<Option<u32>>,
     /// Pseudo-element rule hit sets, slot-indexed (0 = `::before`, 1 = `::after`).
     pub pseudo_hits: HashMap<usize, [Vec<(usize, u32)>; 2]>,
-}
-
-/// Precomputed per-sub-selector Bloom prefilters for one rule, aligned with
-/// `CompiledRule::{plain, routing.before, routing.after}` under the index's
-/// quirks mode.
-pub(in crate::selector) struct RuleAncestorHashes {
-    pub(in crate::selector) plain: Vec<SelectorBloomFilter>,
-    pub(in crate::selector) before: Vec<SelectorBloomFilter>,
-    pub(in crate::selector) after: Vec<SelectorBloomFilter>,
 }
 
 /// The compiled selector-side state a match run probes against: parsed
@@ -828,8 +1248,18 @@ pub(crate) struct RuleIndex {
     pub(in crate::selector) buckets: RuleBuckets,
     pub(in crate::selector) quirks: bool,
     pub(in crate::selector) has_part_rules: bool,
+    /// Duplicate leader -> follower rule indices with identical selector text.
+    pub(in crate::selector) dup_followers: FxHashMap<usize, Box<[usize]>>,
+    /// Per-rule canonical leader index (empty when `dup_followers` is empty).
+    pub(in crate::selector) dup_leader: Box<[u32]>,
     /// Rule-scoped invalidation tables (see [`RuleDeps`]): lowercased
     /// class/id/attribute-name keys to the rules that read them, plus the
     /// structural, state, wild, and zone-unsafe rule lists.
     pub(super) deps: RuleDepTables,
+    /// Per-rule rightmost subject key filters for Blink/Servo-style scoped
+    /// descendant invalidation inside `Subtree` / `parent_sub` zones.
+    pub(super) invalidation: InvalidationTable,
+    /// Cached static candidate elements & `SubBuckets` for repeated `wide`
+    /// rule reprobes in `within.rs` (invalidated on any structural/attr edit).
+    pub(super) within_wide_cache: Option<WithinWideCache>,
 }

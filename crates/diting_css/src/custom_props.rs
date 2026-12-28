@@ -20,6 +20,55 @@ fn value_has_revert_ci(s: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"revert"))
 }
 
+/// Deterministic order-independent SplitMix64-mixed hash for one `(name, value)`
+/// custom-property entry so `CustomScope` maintains O(1) `(len, sum, xor)`
+/// content digests across overlay chains without iterating inherited maps.
+#[inline]
+fn entry_digest_hash(key: &str, val: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in val.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn apply_digest_delta(
+    len: &mut usize,
+    sum: &mut u64,
+    xor: &mut u64,
+    key: &str,
+    old_val: Option<&str>,
+    new_val: Option<&str>,
+) {
+    if old_val == new_val {
+        return;
+    }
+    if let Some(ov) = old_val {
+        let e = entry_digest_hash(key, ov);
+        *len = len.saturating_sub(1);
+        *sum = sum.wrapping_sub(e);
+        *xor ^= e.rotate_left(17);
+    }
+    if let Some(nv) = new_val {
+        let e = entry_digest_hash(key, nv);
+        *len += 1;
+        *sum = sum.wrapping_add(e);
+        *xor ^= e.rotate_left(17);
+    }
+}
+
 #[derive(Debug)]
 struct CustomScope {
     parent: Option<Arc<CustomScope>>,
@@ -27,6 +76,12 @@ struct CustomScope {
     /// ancestor binding (for removed or `inherits: false` `@property` names).
     /// Invariant: root scopes (`parent.is_none()`) never store `None` entries.
     local: HashMap<String, Option<String>>,
+    /// Number of effective (non-shadowed, non-tombstoned) bindings in this chain.
+    effective_len: usize,
+    /// Additive component of the order-independent 128-bit content digest.
+    hash_sum: u64,
+    /// Rotated-XOR component of the order-independent 128-bit content digest.
+    hash_xor: u64,
     /// Chain depth (root scope = 1).
     depth: u16,
     /// Conservative over-approximation: true if any value written in this
@@ -109,50 +164,26 @@ impl CustomProps {
         self.0.as_deref().is_some_and(|s| s.may_contain_revert)
     }
 
-    /// True if there are no effective (non-tombstoned) custom properties.
-    pub fn is_empty(&self) -> bool {
-        let Some(top) = self.0.as_deref() else {
-            return true;
-        };
-        if top.parent.is_none() {
-            return top.local.is_empty();
-        }
-        if top.local.values().any(Option::is_some) {
-            return false;
-        }
-        let mut masked: HashSet<&str> = top.local.keys().map(String::as_str).collect();
-        let mut cur = top.parent.as_deref();
-        while let Some(scope) = cur {
-            for (k, v) in &scope.local {
-                if masked.insert(k.as_str()) && v.is_some() {
-                    return false;
-                }
-            }
-            cur = scope.parent.as_deref();
-        }
-        true
+    /// O(1) order-independent content digest `(effective_len, sum, xor)` over
+    /// all effective `(name, value)` bindings in the chain, invariant across
+    /// different overlay/flattening topologies.
+    #[inline]
+    pub fn content_digest(&self) -> (usize, u64, u64) {
+        self.0
+            .as_deref()
+            .map_or((0, 0, 0), |s| (s.effective_len, s.hash_sum, s.hash_xor))
     }
 
-    /// Number of effective (non-shadowed, non-tombstoned) entries.
+    /// True if there are no effective (non-tombstoned) custom properties (O(1)).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Number of effective (non-shadowed, non-tombstoned) entries (O(1)).
+    #[inline]
     pub fn len(&self) -> usize {
-        let Some(top) = self.0.as_deref() else {
-            return 0;
-        };
-        if top.parent.is_none() {
-            return top.local.len();
-        }
-        let mut seen: HashSet<&str> = HashSet::with_capacity(top.local.len());
-        let mut count = 0usize;
-        let mut cur = Some(top);
-        while let Some(scope) = cur {
-            for (k, v) in &scope.local {
-                if seen.insert(k.as_str()) && v.is_some() {
-                    count += 1;
-                }
-            }
-            cur = scope.parent.as_deref();
-        }
-        count
+        self.0.as_deref().map_or(0, |s| s.effective_len)
     }
 
     /// Iterate over all effective `(name, value)` pairs.
@@ -187,10 +218,29 @@ impl CustomProps {
                 if local.is_empty() {
                     return Self(None);
                 }
-                let may_contain_revert = local.values().flatten().any(|v| value_has_revert_ci(v));
+                let mut effective_len = 0usize;
+                let mut hash_sum = 0u64;
+                let mut hash_xor = 0u64;
+                let mut may_contain_revert = false;
+                for (k, v) in &local {
+                    if let Some(val) = v.as_deref() {
+                        may_contain_revert |= value_has_revert_ci(val);
+                        apply_digest_delta(
+                            &mut effective_len,
+                            &mut hash_sum,
+                            &mut hash_xor,
+                            k,
+                            None,
+                            Some(val),
+                        );
+                    }
+                }
                 Self(Some(Arc::new(CustomScope {
                     parent: None,
                     local,
+                    effective_len,
+                    hash_sum,
+                    hash_xor,
                     depth: 1,
                     may_contain_revert,
                 })))
@@ -199,11 +249,30 @@ impl CustomProps {
                 if parent_arc.depth >= MAX_CHAIN_DEPTH {
                     return self.flatten_with(local);
                 }
-                let may_contain_revert = parent_arc.may_contain_revert
-                    || local.values().flatten().any(|v| value_has_revert_ci(v));
+                let mut effective_len = parent_arc.effective_len;
+                let mut hash_sum = parent_arc.hash_sum;
+                let mut hash_xor = parent_arc.hash_xor;
+                let mut may_contain_revert = parent_arc.may_contain_revert;
+                for (k, v) in &local {
+                    let old_val = Self::scope_get(parent_arc, k);
+                    if let Some(nv) = v.as_deref() {
+                        may_contain_revert |= value_has_revert_ci(nv);
+                    }
+                    apply_digest_delta(
+                        &mut effective_len,
+                        &mut hash_sum,
+                        &mut hash_xor,
+                        k,
+                        old_val,
+                        v.as_deref(),
+                    );
+                }
                 Self(Some(Arc::new(CustomScope {
                     parent: Some(Arc::clone(parent_arc)),
                     local,
+                    effective_len,
+                    hash_sum,
+                    hash_xor,
                     depth: parent_arc.depth + 1,
                     may_contain_revert,
                 })))
@@ -217,6 +286,14 @@ impl CustomProps {
     pub fn insert(&mut self, key: String, value: String) {
         let has_rev = value_has_revert_ci(&value);
         if let Some(scope) = self.0.as_mut().and_then(Arc::get_mut) {
+            let mut len = scope.effective_len;
+            let mut sum = scope.hash_sum;
+            let mut xor = scope.hash_xor;
+            let old_val = Self::scope_get(scope, &key);
+            apply_digest_delta(&mut len, &mut sum, &mut xor, &key, old_val, Some(&value));
+            scope.effective_len = len;
+            scope.hash_sum = sum;
+            scope.hash_xor = xor;
             scope.local.insert(key, Some(value));
             scope.may_contain_revert |= has_rev;
             return;
@@ -235,6 +312,14 @@ impl CustomProps {
         let mut mutated = false;
         let mut became_empty = false;
         if let Some(scope) = self.0.as_mut().and_then(Arc::get_mut) {
+            let mut len = scope.effective_len;
+            let mut sum = scope.hash_sum;
+            let mut xor = scope.hash_xor;
+            let old_val = Self::scope_get(scope, key);
+            apply_digest_delta(&mut len, &mut sum, &mut xor, key, old_val, None);
+            scope.effective_len = len;
+            scope.hash_sum = sum;
+            scope.hash_xor = xor;
             match scope.parent.as_deref() {
                 None => {
                     scope.local.remove(key);
@@ -261,15 +346,19 @@ impl CustomProps {
         *self = self.with_overlay(local);
     }
 
-    fn scope_contains(scope: &CustomScope, key: &str) -> bool {
+    fn scope_get<'a>(scope: &'a CustomScope, key: &str) -> Option<&'a str> {
         let mut cur = Some(scope);
         while let Some(s) = cur {
             if let Some(entry) = s.local.get(key) {
-                return entry.is_some();
+                return entry.as_deref();
             }
             cur = s.parent.as_deref();
         }
-        false
+        None
+    }
+
+    fn scope_contains(scope: &CustomScope, key: &str) -> bool {
+        Self::scope_get(scope, key).is_some()
     }
 
     fn collect_effective_pairs(&self) -> Vec<(&String, &String)> {
@@ -316,10 +405,29 @@ impl CustomProps {
         if flat.is_empty() {
             return Self(None);
         }
-        let may_contain_revert = flat.values().flatten().any(|v| value_has_revert_ci(v));
+        let mut effective_len = 0usize;
+        let mut hash_sum = 0u64;
+        let mut hash_xor = 0u64;
+        let mut may_contain_revert = false;
+        for (k, v) in &flat {
+            if let Some(val) = v.as_deref() {
+                may_contain_revert |= value_has_revert_ci(val);
+                apply_digest_delta(
+                    &mut effective_len,
+                    &mut hash_sum,
+                    &mut hash_xor,
+                    k,
+                    None,
+                    Some(val),
+                );
+            }
+        }
         Self(Some(Arc::new(CustomScope {
             parent: None,
             local: flat,
+            effective_len,
+            hash_sum,
+            hash_xor,
             depth: 1,
             may_contain_revert,
         })))
@@ -332,6 +440,14 @@ impl Extend<(String, String)> for CustomProps {
         if let Some(scope) = self.0.as_mut().and_then(Arc::get_mut) {
             for (k, v) in iter {
                 scope.may_contain_revert |= value_has_revert_ci(&v);
+                let mut len = scope.effective_len;
+                let mut sum = scope.hash_sum;
+                let mut xor = scope.hash_xor;
+                let old_val = Self::scope_get(scope, &k);
+                apply_digest_delta(&mut len, &mut sum, &mut xor, &k, old_val, Some(&v));
+                scope.effective_len = len;
+                scope.hash_sum = sum;
+                scope.hash_xor = xor;
                 scope.local.insert(k, Some(v));
             }
             return;
@@ -360,6 +476,7 @@ impl PartialEq for CustomProps {
         match (&self.0, &other.0) {
             (None, None) => true,
             (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            _ if self.content_digest() != other.content_digest() => false,
             (None, Some(_)) => other.is_empty(),
             (Some(_), None) => self.is_empty(),
             (Some(a), Some(b)) if a.parent.is_none() && b.parent.is_none() => a.local == b.local,
@@ -577,5 +694,38 @@ mod tests {
         cp.remove("--c");
         assert_eq!(cp.get("--c"), None);
         assert_eq!(cp, shared);
+        assert_eq!(cp.content_digest(), shared.content_digest());
+    }
+
+    #[test]
+    fn content_digest_is_topology_invariant_across_overlays_and_tombstones() {
+        let mut flat = CustomProps::new();
+        flat.insert("--a".into(), "1".into());
+        flat.insert("--b".into(), "2".into());
+
+        let mut base = CustomProps::new();
+        base.insert("--a".into(), "old".into());
+        base.insert("--gone".into(), "bye".into());
+        let mut d1 = HashMap::new();
+        d1.insert("--a".into(), Some("1".into()));
+        d1.insert("--gone".into(), None);
+        let mid = base.with_overlay(d1);
+        let mut d2 = HashMap::new();
+        d2.insert("--b".into(), Some("2".into()));
+        let chained = mid.with_overlay(d2);
+
+        assert_eq!(flat.content_digest(), chained.content_digest());
+        assert_eq!(flat.len(), 2);
+        assert_eq!(chained.len(), 2);
+
+        let mut emptied = chained.clone();
+        emptied.remove("--a");
+        emptied.remove("--b");
+        assert!(emptied.is_empty());
+        assert_eq!(
+            emptied.content_digest(),
+            CustomProps::new().content_digest()
+        );
+        assert_eq!(emptied, CustomProps::new());
     }
 }

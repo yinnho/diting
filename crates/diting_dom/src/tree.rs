@@ -360,6 +360,13 @@ pub(crate) struct DomTreeInner {
     /// every attribute/node mutation so `StyleMemo` can verify unchanged
     /// attributes in O(1) without rehashing every attribute string.
     pub(crate) attr_revs: Vec<u32>,
+    /// Per-slot 1-byte style/layout dirty flags parallel to `nodes` (see
+    /// `tree/dirty_bits.rs`). Tolerates trailing growth from `clone.rs`.
+    pub(crate) dirty_bits: Vec<u8>,
+    /// When true, `has_any_match_cache()` returns true so `caches.rs` /
+    /// `clone.rs` route mutations through `stamp_match_dirty` to maintain
+    /// `dirty_bits` even before a selector match cache exists.
+    pub(crate) dirty_tracking_enabled: bool,
     /// Raw SLOT numbers (not tagged NodeIds) awaiting reuse.
     pub(crate) free_list: Vec<u32>,
     pub(crate) document: NodeId,
@@ -487,6 +494,11 @@ pub(crate) struct DomTreeInner {
     /// `<a>`, off-DOM fragments) does NOT bump this stamp, so main-document
     /// layout caches stay warm across detached tracking pixels and builders.
     layout_epoch_gen: u64,
+    /// Dedicated main-document layout stamp: strictly bumped ONLY when the
+    /// connected main document tree (including connected shadow trees) or
+    /// main-document layout state changes. Detached / iframe-only mutations
+    /// never bump this stamp.
+    main_doc_layout_epoch_gen: u64,
     /// Connected-document structural/topology stamp: bumps ONLY on connected
     /// link/unlink/text/slot/shadow/top-layer changes that can alter Taffy box
     /// topology even when layout-affecting CSS fields compare equal. Pure CSS
@@ -550,38 +562,44 @@ pub(crate) struct DomTreeInner {
 /// Persisted rule-match state for [`DomTree::rule_match_sets_within_incremental`].
 pub(crate) struct WithinMatchCache {
     pub(crate) root: NodeId,
+    pub(crate) root_is_detached: bool,
     pub(crate) subtree_count: usize,
     pub(crate) cached_nodes: FxHashSet<NodeId>,
     pub(crate) cache: MatchCacheBox,
 }
 
 /// Lazy O(1) `id -> first element in tree order` map for one detached/iframe
-/// subtree root, keyed by `(root, within_id_struct_gen)`.
+/// subtree root, keyed by `(root, within_id_struct_gen, structure_epoch_gen)`.
 pub(crate) struct WithinIdCache {
     pub(crate) root: NodeId,
     pub(crate) struct_gen: u64,
+    pub(crate) main_struct_gen: u64,
     pub(crate) map: FxHashMap<String, NodeId>,
 }
 
 impl DomTreeInner {
     #[inline]
-    pub(crate) fn has_any_match_cache(&self) -> bool {
-        self.match_cache.is_some() || self.within_match_cache.is_some()
+    pub(crate) fn bump_main_layout_epoch(&mut self) {
+        self.layout_epoch_gen = self.layout_epoch_gen.wrapping_add(1);
+        self.main_doc_layout_epoch_gen = self.main_doc_layout_epoch_gen.wrapping_add(1);
     }
 
     #[inline]
-    pub(crate) fn stamp_match_dirty(&mut self, mut f: impl FnMut(&mut MatchDirty)) {
-        if self.match_cache.is_some() {
-            f(&mut self.match_dirty);
-        }
-        if self.within_match_cache.is_some() {
-            f(&mut self.within_match_dirty);
-        }
+    pub(crate) fn has_any_match_cache(&self) -> bool {
+        self.match_cache.is_some()
+            || self.within_match_cache.is_some()
+            || self.dirty_tracking_enabled
+    }
+
+    #[inline]
+    pub(crate) fn stamp_match_dirty(&mut self, f: impl FnMut(&mut MatchDirty)) {
+        dirty_bits::stamp_match_dirty_unscoped(self, f);
     }
 }
 
 // Persisted match/cascade caches: tree/caches.rs (god-file ratchet).
 mod caches;
+mod dirty_bits;
 mod slots;
 // Live interaction state (focus/hover/active/selection/scroll) lives in the
 // state child module; split for the god-file ratchet (ARCHITECTURE.md §6).
@@ -596,6 +614,10 @@ mod shadow;
 mod style_epoch;
 mod text;
 mod walk;
+pub use dirty_bits::{
+    DIRTY_ALL_MASK, DIRTY_LAYOUT_DESCENDANT, DIRTY_LAYOUT_MASK, DIRTY_LAYOUT_SELF,
+    DIRTY_STYLE_DESCENDANT, DIRTY_STYLE_MASK, DIRTY_STYLE_SELF, DIRTY_STYLE_SUBTREE,
+};
 pub use read_view::DomReadView;
 pub use shadow::{
     AttachShadowError, ShadowRoot, ShadowRootFlags, ShadowRootMode, is_valid_custom_element_name,
@@ -619,6 +641,8 @@ impl DomTree {
                 live_nodes: 1,
                 generations: vec![0],
                 attr_revs: vec![0],
+                dirty_bits: vec![0],
+                dirty_tracking_enabled: false,
                 free_list: Vec::new(),
                 document: NodeId(0),
                 id_index: HashMap::new(),
@@ -666,6 +690,7 @@ impl DomTree {
                 scroll_gen: 0,
                 epoch_gen: 0,
                 layout_epoch_gen: 0,
+                main_doc_layout_epoch_gen: 0,
                 structure_epoch_gen: 0,
                 mutate_gen: 0,
                 tree_id: NEXT_DOM_TREE_ID.fetch_add(1, Ordering::Relaxed),
@@ -859,6 +884,13 @@ impl DomTree {
         self.inner.borrow().layout_epoch_gen
     }
 
+    /// Dedicated main-document layout stamp: bumps strictly when connected
+    /// main-document DOM/state changes; detached and iframe-only mutations
+    /// leave it unchanged so main-document layout caches stay warm.
+    pub fn main_doc_layout_epoch(&self) -> u64 {
+        self.inner.borrow().main_doc_layout_epoch_gen
+    }
+
     /// Connected-document structural/topology stamp (subset of [`Self::layout_epoch`]):
     /// bumps on tree links/unlinks, text edits, slot/shadow mutations, and modal/popover
     /// top-layer toggles, but NOT on pure pseudo-state flips (`:hover`, `:focus`,
@@ -1002,10 +1034,15 @@ impl DomTree {
                     inner.within_stylesheet_epoch_gen.wrapping_add(1);
                 inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
                 if Self::is_connected_inner(&inner, node) {
-                    inner.stamp_match_dirty(|d| d.set_full());
-                } else if inner.within_match_cache.is_some() {
-                    inner.within_match_dirty.set_full();
+                    dirty_bits::stamp_match_dirty_scoped(&mut inner, true, |d| d.set_full());
+                } else {
+                    dirty_bits::stamp_match_dirty_scoped(&mut inner, false, |d| d.set_full());
                 }
+                dirty_bits::mark_dirty_inner(
+                    &mut inner,
+                    node,
+                    DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF,
+                );
             }
         } else {
             let removed = inner.subdoc_roots.remove(&node);
@@ -1024,13 +1061,15 @@ impl DomTree {
                 inner.within_match_cache = None;
                 inner.within_match_dirty.clear();
             } else if removed {
-                if Self::is_connected_inner(&inner, node) {
-                    inner.stamp_match_dirty(|d| d.set_full());
-                } else if inner.within_match_cache.is_some() {
-                    inner.within_match_dirty.set_full();
-                }
+                let conn = Self::is_connected_inner(&inner, node);
+                dirty_bits::stamp_match_dirty_scoped(&mut inner, conn, |d| d.set_full());
             }
             if removed {
+                dirty_bits::mark_dirty_inner(
+                    &mut inner,
+                    node,
+                    DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF,
+                );
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
                 inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
                 inner.within_stylesheet_epoch_gen =
@@ -1091,11 +1130,18 @@ impl DomTree {
 
     pub fn set_quirks(&self, quirks: bool) {
         let mut inner = self.inner.borrow_mut();
+        let changed = inner.quirks != quirks;
         inner.quirks = quirks;
         // The match buckets were (or will be) compiled under one quirks
         // spelling; a flip needs a rebuild.
         inner.match_dirty.full = true;
         inner.within_match_dirty.full = true;
+        let doc = inner.document;
+        dirty_bits::mark_dirty_inner(&mut inner, doc, DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE);
+        if changed {
+            inner.bump_main_layout_epoch();
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+        }
     }
 
     pub fn is_quirks(&self) -> bool {
@@ -1118,12 +1164,14 @@ impl DomTree {
     pub fn new_plain_html_element(&self, local: LocalName, is_base: bool) -> NodeId {
         let mut inner = self.inner.borrow_mut();
         let slot = if let Some(slot) = inner.free_list.pop() {
+            dirty_bits::clear_slot(&mut inner, slot as usize);
             slot
         } else {
             let idx = inner.nodes.len() as u32;
             inner.nodes.push(None);
             inner.generations.push(0);
             inner.attr_revs.push(0);
+            dirty_bits::ensure_slot(&mut inner, idx as usize);
             idx
         };
         let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
@@ -1156,12 +1204,14 @@ impl DomTree {
     pub fn new_node(&self, data: NodeData) -> NodeId {
         let mut inner = self.inner.borrow_mut();
         let slot = if let Some(slot) = inner.free_list.pop() {
+            dirty_bits::clear_slot(&mut inner, slot as usize);
             slot
         } else {
             let idx = inner.nodes.len() as u32;
             inner.nodes.push(None);
             inner.generations.push(0);
             inner.attr_revs.push(0);
+            dirty_bits::ensure_slot(&mut inner, idx as usize);
             idx
         };
         let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
@@ -1272,6 +1322,16 @@ impl DomTree {
         let ss_elem_touched = was_ss_elem || now_ss_elem;
         let text_may_affect_style = (was_text || now_text) && inner.stylesheet_elem_count > 0;
         let has_subdocs = !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();
+        dirty_bits::mark_dirty_inner(&mut inner, id, DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF);
+        if (was_text || now_text)
+            && let Some(pid) = inner
+                .nodes
+                .get(id.index())
+                .and_then(Option::as_ref)
+                .and_then(|n| n.parent)
+        {
+            dirty_bits::mark_dirty_inner(&mut inner, pid, DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF);
+        }
         if style_attr_changed || ss_elem_touched || text_may_affect_style || has_subdocs {
             let anc = style_epoch::ancestor_info_inner(&inner, id);
             if anc.connected {
@@ -1299,7 +1359,7 @@ impl DomTree {
                         inner.within_stylesheet_epoch_gen.wrapping_add(1);
                 }
             }
-        } else {
+        } else if !Self::is_connected_inner(&inner, id) {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             if was_text || now_text {
                 inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
@@ -1391,5 +1451,87 @@ mod tests {
             contents: "span".into(),
         });
         assert_eq!(tree.ensure_backend_id(fresh, 1), Some(201));
+    }
+
+    #[test]
+    fn main_doc_layout_epoch_isolates_detached_and_iframe_mutations() {
+        use diting_html5ever::{LocalName, QualName, ns};
+
+        let tree = crate::parse_html(
+            "<!doctype html><html><body><div id='main'><p>hello</p></div></body></html>",
+        );
+        let main_div = tree.query_selector("#main").unwrap().unwrap();
+
+        // Build a detached iframe-like document subtree.
+        let mk_el = |tag: &str| {
+            tree.new_node(crate::NodeData::Element {
+                name: QualName::new(None, ns!(html), LocalName::from(tag)),
+                attrs: Vec::new(),
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            })
+        };
+        let iframe_html = mk_el("html");
+        let iframe_body = mk_el("body");
+        let iframe_card = mk_el("div");
+        tree.append_child(iframe_html, iframe_body);
+        tree.append_child(iframe_body, iframe_card);
+
+        let main_ep0 = tree.main_doc_layout_epoch();
+        let within_ep0 = tree.within_epoch();
+
+        // Detached/iframe-only mutations must NOT bump main_doc_layout_epoch.
+        let child = mk_el("span");
+        let text = tree.new_node(crate::NodeData::Text {
+            contents: "v1".into(),
+        });
+        tree.append_child(iframe_card, child);
+        tree.append_child(child, text);
+        tree.set_attribute_noted(child, "id", "iframe-route");
+        tree.set_attribute_noted(child, "class", "active");
+        tree.with_node_mut(child, |n| n.remove_attribute_ns("", "class"));
+        tree.note_attr_change(child, "class", Some("active"), None);
+        tree.with_node_mut(text, |n| {
+            if let crate::NodeData::Text { contents } = &mut n.data {
+                *contents = "v2".into();
+            }
+        });
+        tree.note_text_change(text);
+        tree.set_hovered_node(Some(child));
+        tree.set_active_node(Some(child));
+        tree.set_focused_node(Some(child));
+        tree.set_css_target("iframe-route");
+        tree.remove_child(child);
+
+        assert_eq!(
+            tree.main_doc_layout_epoch(),
+            main_ep0,
+            "detached/iframe mutations must not invalidate main_doc_layout_epoch"
+        );
+        assert!(
+            tree.within_epoch() > within_ep0,
+            "detached/iframe mutations must still advance within_epoch"
+        );
+
+        // Connected main-doc mutations MUST bump main_doc_layout_epoch.
+        tree.set_hovered_node(Some(main_div));
+        let main_ep1 = tree.main_doc_layout_epoch();
+        assert!(main_ep1 > main_ep0);
+
+        tree.set_css_target("main");
+        let main_ep2 = tree.main_doc_layout_epoch();
+        assert!(main_ep2 > main_ep1);
+
+        tree.set_quirks(true);
+        let main_ep3 = tree.main_doc_layout_epoch();
+        assert!(main_ep3 > main_ep2);
+
+        // Connecting a detached node into the main document MUST bump main_doc_layout_epoch.
+        tree.append_child(main_div, child);
+        let main_ep4 = tree.main_doc_layout_epoch();
+        assert!(main_ep4 > main_ep3);
     }
 }

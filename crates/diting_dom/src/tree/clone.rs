@@ -125,100 +125,318 @@ fn push_source_children_rev(
     }
 }
 
+fn count_clone_subtree_inner(inner: &DomTreeInner, root: NodeId, deep: bool) -> usize {
+    let cap = inner.nodes.len();
+    let has_shadows = !inner.shadow_roots_by_host.is_empty();
+    let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(16);
+    stack.push((root, deep));
+    let mut count = 0usize;
+    while let Some((id, recurse)) = stack.pop() {
+        if count >= cap {
+            break;
+        }
+        if inner.generations.get(id.index()).copied() != Some(id.generation()) {
+            continue;
+        }
+        let Some(node) = inner.nodes.get(id.index()).and_then(Option::as_ref) else {
+            continue;
+        };
+        count += 1;
+        if let NodeData::Element {
+            template_contents: Some(tc),
+            ..
+        } = &node.data
+        {
+            count += 1;
+            if recurse {
+                let mut c = inner
+                    .nodes
+                    .get(tc.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|n| n.first_child);
+                let mut steps = 0usize;
+                while let Some(cid) = c {
+                    steps += 1;
+                    if steps > cap {
+                        break;
+                    }
+                    stack.push((cid, true));
+                    c = inner
+                        .nodes
+                        .get(cid.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|n| n.next_sibling);
+                }
+            }
+        }
+        if has_shadows
+            && let Some(&sr) = inner.shadow_roots_by_host.get(&id)
+            && inner.shadow_root_flags.get(&sr).is_some_and(|f| f.clonable)
+        {
+            count += 1;
+            let mut c = inner
+                .nodes
+                .get(sr.index())
+                .and_then(Option::as_ref)
+                .and_then(|n| n.first_child);
+            let mut steps = 0usize;
+            while let Some(cid) = c {
+                steps += 1;
+                if steps > cap {
+                    break;
+                }
+                stack.push((cid, true));
+                c = inner
+                    .nodes
+                    .get(cid.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|n| n.next_sibling);
+            }
+        }
+        if recurse {
+            let mut c = node.first_child;
+            let mut steps = 0usize;
+            while let Some(cid) = c {
+                steps += 1;
+                if steps > cap {
+                    break;
+                }
+                stack.push((cid, true));
+                c = inner
+                    .nodes
+                    .get(cid.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|n| n.next_sibling);
+            }
+        }
+    }
+    count
+}
+
+#[inline]
+fn push_children_rev_clone(
+    inner: &DomTreeInner,
+    src_parent: NodeId,
+    dest_parent: NodeId,
+    stack: &mut Vec<(Option<NodeId>, NodeId, bool)>,
+    cap: usize,
+) {
+    let mut cur = inner
+        .nodes
+        .get(src_parent.index())
+        .and_then(Option::as_ref)
+        .and_then(|n| n.last_child);
+    let mut steps = 0usize;
+    while let Some(cid) = cur {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        stack.push((Some(dest_parent), cid, true));
+        cur = inner
+            .nodes
+            .get(cid.index())
+            .and_then(Option::as_ref)
+            .and_then(|n| n.prev_sibling);
+    }
+}
+
 impl DomTree {
-    /// Clone one node within this tree without attaching the clone.
-    ///
-    /// This operates on node data directly instead of serializing and parsing
-    /// HTML. Besides avoiding context-sensitive fragment parsing (`<html>`,
-    /// table children, and foreign content), it preserves the cloned root's
-    /// element type and namespace. Template contents are stored in a separate
-    /// document node and therefore need their own remapped clone.
-    pub fn clone_node(&self, source_node_id: NodeId, deep: bool) -> Option<NodeId> {
-        // DOM cloneNode is not defined for ShadowRoot nodes. A host clone keeps
-        // its light subtree only; the separate registry means the shadow root
-        // is naturally omitted from that traversal.
-        if self.is_shadow_root(source_node_id) {
-            return None;
+    /// Single-borrow scan checking whether `root`'s shadow-including subtree
+    /// contains any custom-element candidate (an element whose local name
+    /// contains `-` or that carries a null-namespace `is` attribute).
+    /// Returns `false` when no custom-element upgrade/connect work is possible.
+    pub fn subtree_has_custom_element_candidate(&self, root: NodeId, include_root: bool) -> bool {
+        let inner = self.inner.borrow();
+        if inner.generations.get(root.index()).copied() != Some(root.generation()) {
+            return false;
         }
-        let mut source_data = self.get_node(source_node_id)?.data;
-        let root_contents = take_template_contents(&mut source_data);
-        let cloned_root = self.new_node(source_data);
-        if self.is_cdata(source_node_id) {
-            self.mark_cdata(cloned_root);
+        if inner
+            .nodes
+            .get(root.index())
+            .and_then(Option::as_ref)
+            .is_none()
+        {
+            return false;
         }
-        if let Some(hn) = self.hidden_nonce(source_node_id) {
-            self.set_hidden_nonce(cloned_root, hn);
-        }
-        if self.is_eof_unclosed_script(source_node_id) {
-            self.mark_eof_unclosed_script(cloned_root);
-        }
-        let mut visited: FxHashSet<NodeId> = FxHashSet::default();
-        visited.insert(source_node_id);
-        let mut stack = Vec::new();
-        self.prepare_cloned_children(source_node_id, root_contents, cloned_root, deep, &mut stack);
-
-        while let Some((dest_parent, source_node)) = stack.pop() {
-            if !visited.insert(source_node) {
+        let has_shadows = !inner.shadow_roots_by_host.is_empty();
+        let cap = inner.nodes.len();
+        let mut stack: Vec<NodeId> = Vec::with_capacity(16);
+        stack.push(root);
+        let mut visited = 0usize;
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > cap {
+                break;
+            }
+            let Some(node) = inner.nodes.get(id.index()).and_then(Option::as_ref) else {
                 continue;
-            }
-            let mut source_data = match self.get_node(source_node) {
-                Some(node) => node.data,
-                None => continue,
             };
-            let src_contents = take_template_contents(&mut source_data);
-            let cloned_node = self.new_node(source_data);
-            if self.is_cdata(source_node) {
-                self.mark_cdata(cloned_node);
+            if (include_root || id != root)
+                && let NodeData::Element { name, attrs, .. } = &node.data
+            {
+                if name.local.as_str().as_bytes().contains(&b'-') {
+                    return true;
+                }
+                if attrs
+                    .iter()
+                    .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "is")
+                {
+                    return true;
+                }
             }
-            if let Some(hn) = self.hidden_nonce(source_node) {
-                self.set_hidden_nonce(cloned_node, hn);
+            if has_shadows && let Some(&sr) = inner.shadow_roots_by_host.get(&id) {
+                stack.push(sr);
             }
-            if self.is_eof_unclosed_script(source_node) {
-                self.mark_eof_unclosed_script(cloned_node);
+            let mut child = node.first_child;
+            let mut steps = 0usize;
+            while let Some(cid) = child {
+                steps += 1;
+                if steps > cap {
+                    break;
+                }
+                stack.push(cid);
+                child = inner
+                    .nodes
+                    .get(cid.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|n| n.next_sibling);
             }
-            self.append_child(dest_parent, cloned_node);
-            self.prepare_cloned_children(source_node, src_contents, cloned_node, true, &mut stack);
         }
-
-        Some(cloned_root)
+        false
     }
 
-    fn prepare_cloned_children(
-        &self,
-        source_node: NodeId,
-        source_contents: Option<NodeId>,
-        cloned_node: NodeId,
-        deep: bool,
-        stack: &mut Vec<(NodeId, NodeId)>,
-    ) {
-        if let Some(source_contents) = source_contents {
-            let cloned_contents = self.new_node(NodeData::DocumentFragment);
-            self.set_template_contents(cloned_node, cloned_contents);
-            if deep {
-                for child in self.children(source_contents).into_iter().rev() {
-                    stack.push((cloned_contents, child));
-                }
-            }
+    /// Clone one node within this tree without attaching the clone.
+    ///
+    /// Runs in a single `RefCell` mutable borrow, pre-reserving arena storage
+    /// and omitting connected/iframe layout & match-dirty epoch bumps because
+    /// the freshly cloned subtree is detached.
+    pub fn clone_node(&self, source_node_id: NodeId, deep: bool) -> Option<NodeId> {
+        let mut inner = self.inner.borrow_mut();
+        // DOM cloneNode is not defined for ShadowRoot nodes. A host clone keeps
+        // its light subtree only (unless its shadow root has `clonable = true`).
+        if inner.shadow_roots.contains_key(&source_node_id) {
+            return None;
         }
-
-        if let Some(source_sr) = self.shadow_root(source_node) {
-            let flags = self.shadow_root_flags(source_sr);
-            if flags.clonable
-                && let Some(info) = self.shadow_root_info(source_sr)
-                && let Ok(cloned_sr) = self.attach_shadow_root(cloned_node, info.mode)
-            {
-                self.set_shadow_root_flags(cloned_sr, flags);
-                for child in self.children(source_sr).into_iter().rev() {
-                    stack.push((cloned_sr, child));
-                }
-            }
+        if inner.generations.get(source_node_id.index()).copied()
+            != Some(source_node_id.generation())
+        {
+            return None;
         }
+        inner
+            .nodes
+            .get(source_node_id.index())
+            .and_then(Option::as_ref)?;
 
+        let orig_cap = inner.nodes.len();
+        let src_has_cdata = !inner.cdata_nodes.is_empty();
+        let src_has_nonces = !inner.hidden_nonces.is_empty();
+        let src_has_eof_scripts = !inner.eof_unclosed_scripts.is_empty();
+        let src_has_shadows = !inner.shadow_roots_by_host.is_empty();
+
+        // Pre-reserve arena capacity in one shot for deep clones (e.g. `<template>`).
         if deep {
-            for child in self.children(source_node).into_iter().rev() {
-                stack.push((cloned_node, child));
+            let est = count_clone_subtree_inner(&inner, source_node_id, true);
+            let grow = est.saturating_sub(inner.free_list.len());
+            if grow > 0 {
+                inner.nodes.reserve(grow);
+                inner.generations.reserve(grow);
+                inner.attr_revs.reserve(grow);
             }
         }
+
+        let mut saw_id = false;
+        let mut allocated: u64 = 0;
+        let mut cloned_root: Option<NodeId> = None;
+        let mut stack: Vec<(Option<NodeId>, NodeId, bool)> =
+            Vec::with_capacity(if deep { 16 } else { 2 });
+        stack.push((None, source_node_id, deep));
+
+        let mut steps = 0usize;
+        while let Some((dest_parent, src_id, recurse)) = stack.pop() {
+            steps += 1;
+            if steps > orig_cap.saturating_add(16) {
+                break;
+            }
+            let (mut source_data, has_kids) = {
+                if inner.generations.get(src_id.index()).copied() != Some(src_id.generation()) {
+                    continue;
+                }
+                let Some(node) = inner.nodes.get(src_id.index()).and_then(Option::as_ref) else {
+                    continue;
+                };
+                (node.data.clone(), node.first_child.is_some())
+            };
+            let src_contents = take_template_contents(&mut source_data);
+            let new_id = alloc_node_inner(&mut inner, source_data, &mut saw_id);
+            allocated += 1;
+
+            if src_has_cdata && inner.cdata_nodes.contains(&src_id) {
+                inner.cdata_nodes.insert(new_id);
+            }
+            if src_has_nonces && let Some(hn) = inner.hidden_nonces.get(&src_id).cloned() {
+                inner.hidden_nonces.insert(new_id, hn);
+            }
+            if src_has_eof_scripts && inner.eof_unclosed_scripts.contains(&src_id) {
+                inner.eof_unclosed_scripts.insert(new_id);
+            }
+            if let Some(parent) = dest_parent {
+                link_fresh_child_inner(&mut inner, parent, new_id);
+            } else {
+                cloned_root = Some(new_id);
+            }
+
+            // Push in reverse order of LIFO processing: light children first so
+            // template contents / shadow root process cleanly, or light children
+            // last (both preserve exact per-parent child order).
+            if recurse && has_kids {
+                push_children_rev_clone(&inner, src_id, new_id, &mut stack, orig_cap);
+            }
+
+            if let Some(src_tc) = src_contents {
+                let dest_tc = alloc_node_inner(&mut inner, NodeData::DocumentFragment, &mut saw_id);
+                allocated += 1;
+                if let Some(Some(host_node)) = inner.nodes.get_mut(new_id.index())
+                    && let NodeData::Element {
+                        template_contents, ..
+                    } = &mut host_node.data
+                {
+                    *template_contents = Some(dest_tc);
+                }
+                inner.template_hosts_by_contents.insert(dest_tc, new_id);
+                if recurse {
+                    push_children_rev_clone(&inner, src_tc, dest_tc, &mut stack, orig_cap);
+                }
+            }
+
+            if src_has_shadows
+                && let Some(&src_sr) = inner.shadow_roots_by_host.get(&src_id)
+                && let Some(&flags) = inner.shadow_root_flags.get(&src_sr)
+                && flags.clonable
+                && let Some(info) = inner.shadow_roots.get(&src_sr).copied()
+            {
+                let dest_sr = alloc_node_inner(&mut inner, NodeData::DocumentFragment, &mut saw_id);
+                allocated += 1;
+                inner.shadow_roots.insert(
+                    dest_sr,
+                    ShadowRoot {
+                        id: dest_sr,
+                        host: new_id,
+                        mode: info.mode,
+                    },
+                );
+                inner.shadow_roots_by_host.insert(new_id, dest_sr);
+                inner.shadow_root_flags.insert(dest_sr, flags);
+                push_children_rev_clone(&inner, src_sr, dest_sr, &mut stack, orig_cap);
+            }
+        }
+
+        if allocated > 0 {
+            inner.epoch_gen = inner.epoch_gen.wrapping_add(allocated);
+            inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        }
+
+        cloned_root
     }
 
     pub fn import_children_from(&self, parent_id: NodeId, source: &DomTree, source_node: NodeId) {
@@ -419,7 +637,7 @@ impl DomTree {
             }
             let anc = super::style_epoch::ancestor_info_inner(&dest, pid);
             if anc.connected {
-                dest.layout_epoch_gen = dest.layout_epoch_gen.wrapping_add(1);
+                dest.bump_main_layout_epoch();
                 dest.structure_epoch_gen = dest.structure_epoch_gen.wrapping_add(1);
                 dest.inline_style_count += inline_style_count;
                 dest.stylesheet_elem_count += stylesheet_elem_count;
@@ -600,5 +818,69 @@ mod tests {
         let dup = dest.import_detached_subtree_from(&dest, imported).unwrap();
         assert_ne!(dup, imported);
         assert_eq!(dest.text_content(dup), "hello");
+    }
+
+    #[test]
+    fn clone_node_single_borrow_preserves_template_clonable_shadow_and_skips_layout_epoch() {
+        let tree = parse_html(
+            "<html><body>\
+             <div id='wrap'><template id='tpl'><section><span class='a'>hi</span></section></template>\
+             <div id='shost'></div></div>\
+             </body></html>",
+        );
+        let shost = tree.get_element_by_id("shost").unwrap();
+        let sr = tree
+            .attach_shadow_root(shost, ShadowRootMode::Open)
+            .unwrap();
+        tree.set_shadow_root_flags(
+            sr,
+            ShadowRootFlags {
+                delegates_focus: true,
+                clonable: true,
+                serializable: true,
+                manual_slots: false,
+            },
+        );
+        let sr_text = tree.new_node(NodeData::Text {
+            contents: "inside shadow".into(),
+        });
+        tree.append_child(sr, sr_text);
+
+        let wrap = tree.get_element_by_id("wrap").unwrap();
+        let layout0 = tree.layout_epoch();
+        let within0 = tree.within_epoch();
+        let cloned = tree.clone_node(wrap, true).unwrap();
+        assert!(!tree.is_connected(cloned));
+        // Cloning into a detached subtree must not bump layout or within epochs.
+        assert_eq!(tree.layout_epoch(), layout0);
+        assert_eq!(tree.within_epoch(), within0);
+
+        let kids = tree.children(cloned);
+        assert_eq!(kids.len(), 2);
+        let cloned_tpl = kids[0];
+        let tpl_c = tree.template_contents_existing(cloned_tpl).unwrap();
+        assert_eq!(tree.text_content(tpl_c), "hi");
+
+        let cloned_shost = kids[1];
+        let cloned_sr = tree.shadow_root(cloned_shost).unwrap();
+        assert_ne!(cloned_sr, sr);
+        let flags = tree.shadow_root_flags(cloned_sr);
+        assert!(flags.delegates_focus && flags.clonable && flags.serializable);
+        assert_eq!(tree.text_content(cloned_sr), "inside shadow");
+    }
+
+    #[test]
+    fn subtree_custom_element_candidate_detects_hyphen_and_is_attr() {
+        let plain = parse_html("<html><body><div><span>hello</span></div></body></html>");
+        let plain_body = plain.query_selector("body").unwrap().unwrap();
+        assert!(!plain.subtree_has_custom_element_candidate(plain_body, true));
+
+        let with_ce = parse_html("<html><body><div><my-widget>ok</my-widget></div></body></html>");
+        let ce_body = with_ce.query_selector("body").unwrap().unwrap();
+        assert!(with_ce.subtree_has_custom_element_candidate(ce_body, false));
+
+        let with_is = parse_html("<html><body><button is='fancy-btn'>click</button></body></html>");
+        let is_body = with_is.query_selector("body").unwrap().unwrap();
+        assert!(with_is.subtree_has_custom_element_candidate(is_body, false));
     }
 }

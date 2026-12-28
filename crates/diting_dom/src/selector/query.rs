@@ -4,6 +4,7 @@
 //! walks descendants. The parser adapter stays in the parent module.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -11,15 +12,22 @@ use diting_selectors::context::QuirksMode;
 use diting_selectors::matching::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
 };
-use diting_selectors::parser::{AncestorHashes, ParseRelative};
+use diting_selectors::parser::{AncestorHashes, Combinator, Component, ParseRelative};
 use diting_selectors::{Element, SelectorList};
 
+mod fast;
+
 use super::bloom::AncestorBloom;
-use super::match_index::RuleBuckets;
+use super::match_index::{Bloom128, FastAncestorBloom, RuleBuckets, selector_ancestor_bloom128};
 use super::rule_compile::{RuleKey, rightmost_key, selector_crosses_shadow};
 use super::{DitingSelector, DitingSelectorParser, DomElement};
-use crate::tree::{DomTree, NodeId};
-use diting_html5ever::ns;
+use crate::tree::{DomTree, DomTreeInner, NodeId};
+#[cfg(test)]
+use fast::classify_simple_compound as classify_simple_query;
+use fast::{
+    AncestorIdJump, classify_fast_query, closest_fast, matches_fast_query_node,
+    resolve_ancestor_id_jump, scan_fast_all, scan_fast_first, simple_id_selector,
+};
 
 /// Rightmost-compound prefilter key for fast O(1) element rejection in
 /// `querySelector*` / `matches` / `closest` before invoking the full selector
@@ -183,6 +191,33 @@ impl QueryPrefilter {
     }
 }
 
+/// Extract the deepest required ancestor `#id` (strictly left of a `Child` or
+/// `Descendant` combinator, not behind a sibling combinator or shadow boundary)
+/// from a single parsed selector so `scan_compiled_*` can jump straight to
+/// `#id` via the O(1) id index instead of scanning unrelated subtrees.
+fn selector_required_ancestor_id(
+    selector: &diting_selectors::parser::Selector<DitingSelector>,
+) -> Option<String> {
+    if selector_crosses_shadow(selector) {
+        return None;
+    }
+    let mut in_direct_ancestor = false;
+    for comp in selector.iter_raw_match_order() {
+        match comp {
+            Component::Combinator(Combinator::Child | Combinator::Descendant) => {
+                in_direct_ancestor = true;
+            }
+            Component::Combinator(Combinator::NextSibling | Combinator::LaterSibling) => {
+                in_direct_ancestor = false;
+            }
+            Component::Combinator(_) => return None,
+            Component::ID(id) if in_direct_ancestor => return Some(id.0.clone()),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Cached compiled selector entry shared across `querySelector*`, `matches`, and
 /// `closest` via the thread-local two-generation `SELECTOR_CACHE`.
 struct CompiledDomQuery {
@@ -193,6 +228,11 @@ struct CompiledDomQuery {
     hashes_no_quirks: Vec<Option<AncestorHashes>>,
     /// True iff at least one sub-selector carries a non-zero ancestor Bloom hash.
     needs_bloom_no_quirks: bool,
+    /// 2-cycle register 128-bit ancestor Bloom mask common to every sub-selector
+    /// in `list` (case-folded; safe in both quirks and no-quirks modes).
+    fast_mask_common: Bloom128,
+    /// Deepest required ancestor `#id` when `list` has a single non-shadow sub-selector.
+    required_ancestor_id: Option<String>,
 }
 
 impl CompiledDomQuery {
@@ -208,11 +248,31 @@ impl CompiledDomQuery {
         let needs_bloom_no_quirks = hashes_no_quirks
             .iter()
             .any(|h| h.as_ref().is_some_and(|ah| ah.packed_hashes != [0, 0, 0]));
+        let fast_mask_common = match list.slice().first() {
+            None => Bloom128::ZERO,
+            Some(first) => {
+                let mut acc = selector_ancestor_bloom128(first);
+                for sel in &list.slice()[1..] {
+                    if acc.is_empty() {
+                        break;
+                    }
+                    acc = acc.intersect(selector_ancestor_bloom128(sel));
+                }
+                acc
+            }
+        };
+        let required_ancestor_id = if list.slice().len() == 1 {
+            selector_required_ancestor_id(&list.slice()[0])
+        } else {
+            None
+        };
         Self {
             list: Arc::new(list),
             prefilter,
             hashes_no_quirks,
             needs_bloom_no_quirks,
+            fast_mask_common,
+            required_ancestor_id,
         }
     }
 
@@ -440,11 +500,50 @@ impl IndexedSelectorSet {
 
 type IndexedSelectorCacheEntry = ((u64, usize, bool), Arc<IndexedSelectorSet>);
 
+struct QueryScratch {
+    caches: diting_selectors::context::SelectorCaches,
+    anc_bloom: AncestorBloom,
+    fast_anc_bloom: FastAncestorBloom,
+}
+
+impl QueryScratch {
+    fn new() -> Self {
+        Self {
+            caches: diting_selectors::context::SelectorCaches::default(),
+            anc_bloom: AncestorBloom::new(),
+            fast_anc_bloom: FastAncestorBloom::new(),
+        }
+    }
+}
+
+struct QueryScratchGuard(Option<QueryScratch>);
+
+impl QueryScratchGuard {
+    fn take() -> Self {
+        let s = QUERY_SCRATCH.with(|cell| cell.borrow_mut().take());
+        Self(Some(s.unwrap_or_else(QueryScratch::new)))
+    }
+}
+
+impl Drop for QueryScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            s.fast_anc_bloom.clear();
+            QUERY_SCRATCH.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(s);
+                }
+            });
+        }
+    }
+}
+
 thread_local! {
-    static SELECTOR_CACHE: std::cell::RefCell<SelectorCache> =
-        std::cell::RefCell::new(SelectorCache::new());
-    static INDEXED_SELECTOR_CACHE: std::cell::RefCell<Vec<IndexedSelectorCacheEntry>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static SELECTOR_CACHE: RefCell<SelectorCache> = RefCell::new(SelectorCache::new());
+    static INDEXED_SELECTOR_CACHE: RefCell<Vec<IndexedSelectorCacheEntry>> =
+        const { RefCell::new(Vec::new()) };
+    static QUERY_SCRATCH: RefCell<Option<QueryScratch>> = const { RefCell::new(None) };
 }
 /// Per-generation cap for `SELECTOR_CACHE` (total up to 2× across active + warm).
 const SELECTOR_CACHE_GEN_CAP: usize = 4096;
@@ -461,6 +560,9 @@ pub fn clear_thread_selector_cache() {
         let mut cache = c.borrow_mut();
         cache.clear();
         cache.shrink_to_fit();
+    });
+    QUERY_SCRATCH.with(|c| {
+        *c.borrow_mut() = None;
     });
 }
 
@@ -614,252 +716,15 @@ impl DomTree {
 }
 
 #[inline]
-fn trim_css_ascii_whitespace(s: &str) -> &str {
-    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
-}
-
-/// True when `tag` is a bare ASCII type selector token with NO surrounding whitespace.
-#[inline]
-fn is_simple_ascii_tag(tag: &str) -> bool {
-    let Some(first) = tag.as_bytes().first().copied() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// True when `selector` is a single bare ASCII type selector (e.g. `div`,
-/// `store-button`, `h1`) with no combinators, namespaces, escapes, or pseudos.
-fn simple_tag_selector(selector: &str) -> Option<&str> {
-    let tag = trim_css_ascii_whitespace(selector);
-    is_simple_ascii_tag(tag).then_some(tag)
-}
-
-fn is_simple_ascii_ident(s: &str) -> bool {
-    let Some(first) = s.as_bytes().first().copied() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-/// If `selector` is a bare ASCII id selector like `#main`, return the id (without
-/// the `#`). Conservative: escapes, combinators, commas, whitespace, non-ASCII, or
-/// a non-letter/underscore first character fall through to the full selector engine.
-fn simple_id_selector(selector: &str) -> Option<&str> {
-    let id = trim_css_ascii_whitespace(selector).strip_prefix('#')?;
-    is_simple_ascii_ident(id).then_some(id)
-}
-
-enum SimpleQuery<'a> {
-    Class(&'a str),
-    Class2(&'a str, &'a str),
-    Tag(&'a str),
-    TagClass(&'a str, &'a str),
-    TagId(&'a str, &'a str),
-    AttrPresent(&'a str),
-    TagAttrPresent(&'a str, &'a str),
-    Id(&'a str),
-}
-
-fn classify_simple_query(selector: &str) -> Option<SimpleQuery<'_>> {
-    let s = trim_css_ascii_whitespace(selector);
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(cls) = s.strip_prefix('.') {
-        if is_simple_ascii_ident(cls) {
-            return Some(SimpleQuery::Class(cls));
-        }
-        if let Some((c1, c2)) = cls.split_once('.') {
-            return (is_simple_ascii_ident(c1) && is_simple_ascii_ident(c2))
-                .then_some(SimpleQuery::Class2(c1, c2));
-        }
-        return None;
-    }
-    if let Some(id) = s.strip_prefix('#') {
-        return is_simple_ascii_ident(id).then_some(SimpleQuery::Id(id));
-    }
-    if let Some(inner) = s.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
-        let attr = trim_css_ascii_whitespace(inner);
-        return is_simple_ascii_ident(attr).then_some(SimpleQuery::AttrPresent(attr));
-    }
-    if let Some((tag, cls)) = s.split_once('.') {
-        return (is_simple_ascii_tag(tag) && is_simple_ascii_ident(cls))
-            .then_some(SimpleQuery::TagClass(tag, cls));
-    }
-    if let Some((tag, id)) = s.split_once('#') {
-        return (is_simple_ascii_tag(tag) && is_simple_ascii_ident(id))
-            .then_some(SimpleQuery::TagId(tag, id));
-    }
-    if let Some((tag, rest)) = s.split_once('[')
-        && let Some(inner) = rest.strip_suffix(']')
-    {
-        let attr = trim_css_ascii_whitespace(inner);
-        return (is_simple_ascii_tag(tag) && is_simple_ascii_ident(attr))
-            .then_some(SimpleQuery::TagAttrPresent(tag, attr));
-    }
-    simple_tag_selector(s).map(SimpleQuery::Tag)
-}
-
-#[inline]
-fn node_has_class_token(node: &crate::tree::Node, class_name: &str) -> bool {
-    node.get_attribute("class")
-        .is_some_and(|val| val.split_ascii_whitespace().any(|tok| tok == class_name))
-}
-
-#[inline]
-fn node_matches_tag(el: &diting_html5ever::QualName, tag: &str) -> bool {
-    if el.ns == ns!(html) {
-        el.local.as_str().eq_ignore_ascii_case(tag)
-    } else {
-        el.local.as_str() == tag
-    }
-}
-
-#[inline]
-fn node_has_attr_present(
-    node: &crate::tree::Node,
-    el: &diting_html5ever::QualName,
-    attr: &str,
-) -> bool {
-    node.attrs().is_some_and(|attrs| {
-        if el.ns == ns!(html) {
-            attrs
-                .iter()
-                .any(|a| a.name.ns.is_empty() && a.name.local.as_str().eq_ignore_ascii_case(attr))
-        } else {
-            attrs
-                .iter()
-                .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == attr)
-        }
+fn parent_elem_of_inner(inner: &DomTreeInner, node: &crate::tree::Node) -> Option<NodeId> {
+    node.parent.filter(|&p| {
+        inner.generations.get(p.index()).copied() == Some(p.generation())
+            && inner
+                .nodes
+                .get(p.index())
+                .and_then(Option::as_ref)
+                .is_some_and(crate::tree::Node::is_element)
     })
-}
-
-#[inline]
-fn matches_simple_query(node: &crate::tree::Node, q: &SimpleQuery<'_>) -> bool {
-    let Some(el) = node.as_element() else {
-        return false;
-    };
-    match q {
-        SimpleQuery::Class(cls) => node_has_class_token(node, cls),
-        SimpleQuery::Class2(c1, c2) => node.get_attribute("class").is_some_and(|val| {
-            let mut has1 = false;
-            let mut has2 = false;
-            for tok in val.split_ascii_whitespace() {
-                if tok == *c1 {
-                    has1 = true;
-                }
-                if tok == *c2 {
-                    has2 = true;
-                }
-                if has1 && has2 {
-                    return true;
-                }
-            }
-            false
-        }),
-        SimpleQuery::Id(id) => node.get_attribute("id") == Some(*id),
-        SimpleQuery::Tag(tag) => node_matches_tag(el, tag),
-        SimpleQuery::TagClass(tag, cls) => {
-            node_matches_tag(el, tag) && node_has_class_token(node, cls)
-        }
-        SimpleQuery::TagId(tag, id) => {
-            node_matches_tag(el, tag) && node.get_attribute("id") == Some(*id)
-        }
-        SimpleQuery::AttrPresent(attr) => node_has_attr_present(node, el, attr),
-        SimpleQuery::TagAttrPresent(tag, attr) => {
-            node_matches_tag(el, tag) && node_has_attr_present(node, el, attr)
-        }
-    }
-}
-
-fn scan_simple_first(tree: &DomTree, root: NodeId, q: &SimpleQuery<'_>) -> Option<NodeId> {
-    let view = tree.read_view();
-    let max_nodes = view.node_slot_count();
-    let mut stack = Vec::new();
-    let root_node = view.get(root)?;
-    let mut child = root_node.last_child;
-    let mut ksteps = 0usize;
-    while let Some(cid) = child {
-        ksteps += 1;
-        if ksteps > max_nodes {
-            break;
-        }
-        stack.push(cid);
-        child = view.get(cid).and_then(|c| c.prev_sibling);
-    }
-    let mut steps = 0usize;
-    while let Some(cur) = stack.pop() {
-        steps += 1;
-        if steps > max_nodes {
-            break;
-        }
-        let Some(node) = view.get(cur) else {
-            continue;
-        };
-        if matches_simple_query(node, q) {
-            return Some(cur);
-        }
-        let mut c = node.last_child;
-        let mut csteps = 0usize;
-        while let Some(cid) = c {
-            csteps += 1;
-            if csteps > max_nodes {
-                break;
-            }
-            stack.push(cid);
-            c = view.get(cid).and_then(|cn| cn.prev_sibling);
-        }
-    }
-    None
-}
-
-fn scan_simple_all(tree: &DomTree, root: NodeId, q: &SimpleQuery<'_>) -> Vec<NodeId> {
-    let view = tree.read_view();
-    let max_nodes = view.node_slot_count();
-    let mut results = Vec::new();
-    let mut stack = Vec::new();
-    let Some(root_node) = view.get(root) else {
-        return results;
-    };
-    let mut child = root_node.last_child;
-    let mut ksteps = 0usize;
-    while let Some(cid) = child {
-        ksteps += 1;
-        if ksteps > max_nodes {
-            break;
-        }
-        stack.push(cid);
-        child = view.get(cid).and_then(|c| c.prev_sibling);
-    }
-    let mut steps = 0usize;
-    while let Some(cur) = stack.pop() {
-        steps += 1;
-        if steps > max_nodes {
-            break;
-        }
-        let Some(node) = view.get(cur) else {
-            continue;
-        };
-        if matches_simple_query(node, q) {
-            results.push(cur);
-        }
-        let mut c = node.last_child;
-        let mut csteps = 0usize;
-        while let Some(cid) = c {
-            csteps += 1;
-            if csteps > max_nodes {
-                break;
-            }
-            stack.push(cid);
-            c = view.get(cid).and_then(|cn| cn.prev_sibling);
-        }
-    }
-    results
 }
 
 impl DomTree {
@@ -876,31 +741,31 @@ impl DomTree {
         root: NodeId,
         selector: &str,
     ) -> Result<Option<NodeId>, String> {
+        let is_quirks = self.is_quirks();
         // Fast path: a bare "#id" selector resolves through the id index in O(1)
         // for both connected main-document queries and detached/iframe subtrees.
         // In quirks mode `#id` matches ASCII-case-insensitively, so skip too.
-        if !self.is_quirks() {
-            if let Some(id) = simple_id_selector(selector) {
-                if root == self.document() || self.ancestors(root).contains(&self.document()) {
-                    match self.get_element_by_id(id) {
-                        // querySelector matches strict descendants of root only, so the
-                        // indexed element must have root among its ancestors.
-                        Some(nid) if self.ancestors(nid).contains(&root) => return Ok(Some(nid)),
-                        // No element in the main document has this id: cannot match.
-                        None => return Ok(None),
-                        // Indexed (first) element is not under a scoped root; a later
-                        // duplicate could still be a descendant, so fall through to scan.
-                        Some(_) => {}
-                    }
-                } else {
-                    return Ok(self.get_descendant_by_id_within(root, id));
+        if !is_quirks && let Some(id) = simple_id_selector(selector) {
+            if root == self.document() || self.ancestors(root).contains(&self.document()) {
+                match self.get_element_by_id(id) {
+                    // querySelector matches strict descendants of root only, so the
+                    // indexed element must have root among its ancestors.
+                    Some(nid) if self.ancestors(nid).contains(&root) => return Ok(Some(nid)),
+                    // No element in the main document has this id: cannot match.
+                    None => return Ok(None),
+                    // Indexed (first) element is not under a scoped root; a later
+                    // duplicate could still be a descendant, so fall through to scan.
+                    Some(_) => {}
                 }
+            } else {
+                return Ok(self.get_descendant_by_id_within(root, id));
             }
-            if !self.is_xml_document()
-                && let Some(q) = classify_simple_query(selector)
-            {
-                return Ok(scan_simple_first(self, root, &q));
-            }
+        }
+        if !self.is_xml_document()
+            && let Some(q) = classify_fast_query(selector)
+            && !(is_quirks && q.uses_class_or_id())
+        {
+            return Ok(scan_fast_first(self, root, &q));
         }
         let Some(compiled) = parse_dom_query_compiled(selector)? else {
             return Ok(None);
@@ -911,105 +776,133 @@ impl DomTree {
     fn scan_compiled_first(&self, root: NodeId, compiled: &CompiledDomQuery) -> Option<NodeId> {
         let quirks_mode = self.selector_quirks_mode();
         let quirks = quirks_mode == QuirksMode::Quirks;
+        let scan_root = if !quirks && let Some(ref anc_id) = compiled.required_ancestor_id {
+            match resolve_ancestor_id_jump(self, root, anc_id) {
+                AncestorIdJump::Impossible => return None,
+                AncestorIdJump::StrictDescendant(id_node) => id_node,
+                AncestorIdJump::SameAsRoot
+                | AncestorIdJump::StrictAncestor
+                | AncestorIdJump::KeepRoot => root,
+            }
+        } else {
+            root
+        };
         let use_bloom = !quirks && compiled.needs_bloom_no_quirks;
+        let use_fast_bloom = !compiled.fast_mask_common.is_empty();
         let view = self.read_view();
-        let max_nodes = view.node_slot_count();
+        let max_steps = view.node_slot_count().saturating_mul(2).saturating_add(16);
         let root_node = view.get(root)?;
         let scope_opaque = root_node
             .is_element()
             .then(|| DomElement::new(self, root).opaque());
         let host_el = view.shadow_host(root).map(|hid| DomElement::new(self, hid));
+        let mut cur = view.get(scan_root)?.first_child?;
 
-        let mut anc_bloom = if use_bloom {
-            let mut b = AncestorBloom::new();
-            let seed = if root_node.is_element() {
-                Some(root)
-            } else {
-                None
-            };
-            b.seed_from_view(&view, seed);
-            Some(b)
-        } else {
-            None
-        };
-        let mut caches = diting_selectors::context::SelectorCaches::default();
-        let mut stack: Vec<Option<NodeId>> = Vec::with_capacity(64);
-        let mut child = root_node.last_child;
-        let mut ksteps = 0usize;
-        while let Some(cid) = child {
-            ksteps += 1;
-            if ksteps > max_nodes {
-                break;
-            }
-            stack.push(Some(cid));
-            child = view.get(cid).and_then(|c| c.prev_sibling);
-        }
+        let mut guard = QueryScratchGuard::take();
+        let scratch = guard.0.as_mut().expect("query scratch initialized");
+        scratch.caches = diting_selectors::context::SelectorCaches::default();
+        scratch.fast_anc_bloom.clear();
+        let mut servo_needs_seed = true;
+        let mut servo_bloom_parent: Option<Option<NodeId>> = None;
         let mut steps = 0usize;
-        while let Some(entry) = stack.pop() {
-            let Some(cur) = entry else {
-                if let Some(bloom) = anc_bloom.as_mut() {
-                    bloom.pop_with_view(&view);
-                }
-                continue;
-            };
+        loop {
             steps += 1;
-            if steps > max_nodes {
-                break;
+            if steps > max_steps {
+                return None;
             }
-            let Some(node) = view.get(cur) else {
-                continue;
-            };
+            let node = view.get(cur)?;
             if node.is_element() && compiled.prefilter.matches(Some(&view), node, quirks) {
-                let mut context = MatchingContext::new(
-                    MatchingMode::Normal,
-                    anc_bloom.as_ref().map(AncestorBloom::filter),
-                    &mut caches,
-                    quirks_mode,
-                    NeedsSelectorFlags::No,
-                    MatchingForInvalidation::No,
-                );
-                context.scope_element = scope_opaque;
-                let element = DomElement::new(self, cur);
-                let matched = if host_el.is_some() {
-                    context.with_shadow_host(host_el, |ctx| {
-                        compiled.matches_element(element, ctx, use_bloom)
-                    })
+                let parent_elem = if use_fast_bloom || use_bloom {
+                    parent_elem_of_inner(&self.borrow_inner(), node)
                 } else {
-                    compiled.matches_element(element, &mut context, use_bloom)
+                    None
                 };
-                if matched {
-                    return Some(cur);
+                let fast_ok = if use_fast_bloom {
+                    let inner = self.borrow_inner();
+                    let fast_anc = scratch.fast_anc_bloom.sync_to_parent(&inner, parent_elem);
+                    fast_anc.contains_all(compiled.fast_mask_common)
+                } else {
+                    true
+                };
+                if fast_ok {
+                    if use_bloom && servo_bloom_parent != Some(parent_elem) {
+                        if servo_needs_seed {
+                            scratch.anc_bloom.seed_from_view(&view, parent_elem);
+                            servo_needs_seed = false;
+                        } else {
+                            scratch.anc_bloom.sync_to_parent(self, parent_elem);
+                        }
+                        servo_bloom_parent = Some(parent_elem);
+                    }
+                    let mut context = MatchingContext::new(
+                        MatchingMode::Normal,
+                        use_bloom.then(|| scratch.anc_bloom.filter()),
+                        &mut scratch.caches,
+                        quirks_mode,
+                        NeedsSelectorFlags::No,
+                        MatchingForInvalidation::No,
+                    );
+                    context.scope_element = scope_opaque;
+                    let element = DomElement::new(self, cur);
+                    let matched = if host_el.is_some() {
+                        context.with_shadow_host(host_el, |ctx| {
+                            compiled.matches_element(element, ctx, use_bloom)
+                        })
+                    } else {
+                        compiled.matches_element(element, &mut context, use_bloom)
+                    };
+                    if matched {
+                        return Some(cur);
+                    }
                 }
             }
-            if node.last_child.is_some() {
-                if let Some(bloom) = anc_bloom.as_mut()
-                    && node.is_element()
-                {
-                    stack.push(None);
-                    bloom.push_node(cur, node);
+            if let Some(fc) = node.first_child {
+                cur = fc;
+                continue;
+            }
+            if let Some(ns) = node.next_sibling {
+                cur = ns;
+                continue;
+            }
+            let mut p_opt = node.parent;
+            loop {
+                steps += 1;
+                if steps > max_steps {
+                    return None;
                 }
-                let mut c = node.last_child;
-                let mut csteps = 0usize;
-                while let Some(cid) = c {
-                    csteps += 1;
-                    if csteps > max_nodes {
-                        break;
-                    }
-                    stack.push(Some(cid));
-                    c = view.get(cid).and_then(|cn| cn.prev_sibling);
+                let p = p_opt?;
+                if p == scan_root {
+                    return None;
                 }
+                let pn = view.get(p)?;
+                if let Some(ns) = pn.next_sibling {
+                    cur = ns;
+                    break;
+                }
+                p_opt = pn.parent;
             }
         }
-        None
     }
 
     fn scan_compiled_all(&self, root: NodeId, compiled: &CompiledDomQuery) -> Vec<NodeId> {
+        let mut results = Vec::new();
         let quirks_mode = self.selector_quirks_mode();
         let quirks = quirks_mode == QuirksMode::Quirks;
+        let scan_root = if !quirks && let Some(ref anc_id) = compiled.required_ancestor_id {
+            match resolve_ancestor_id_jump(self, root, anc_id) {
+                AncestorIdJump::Impossible => return results,
+                AncestorIdJump::StrictDescendant(id_node) => id_node,
+                AncestorIdJump::SameAsRoot
+                | AncestorIdJump::StrictAncestor
+                | AncestorIdJump::KeepRoot => root,
+            }
+        } else {
+            root
+        };
         let use_bloom = !quirks && compiled.needs_bloom_no_quirks;
+        let use_fast_bloom = !compiled.fast_mask_common.is_empty();
         let view = self.read_view();
-        let max_nodes = view.node_slot_count();
-        let mut results = Vec::new();
+        let max_steps = view.node_slot_count().saturating_mul(2).saturating_add(16);
         let Some(root_node) = view.get(root) else {
             return results;
         };
@@ -1017,88 +910,100 @@ impl DomTree {
             .is_element()
             .then(|| DomElement::new(self, root).opaque());
         let host_el = view.shadow_host(root).map(|hid| DomElement::new(self, hid));
-
-        let mut anc_bloom = if use_bloom {
-            let mut b = AncestorBloom::new();
-            let seed = if root_node.is_element() {
-                Some(root)
-            } else {
-                None
-            };
-            b.seed_from_view(&view, seed);
-            Some(b)
-        } else {
-            None
+        let Some(mut cur) = view.get(scan_root).and_then(|n| n.first_child) else {
+            return results;
         };
-        let mut caches = diting_selectors::context::SelectorCaches::default();
-        let mut stack: Vec<Option<NodeId>> = Vec::with_capacity(64);
-        let mut child = root_node.last_child;
-        let mut ksteps = 0usize;
-        while let Some(cid) = child {
-            ksteps += 1;
-            if ksteps > max_nodes {
-                break;
-            }
-            stack.push(Some(cid));
-            child = view.get(cid).and_then(|c| c.prev_sibling);
-        }
+
+        let mut guard = QueryScratchGuard::take();
+        let scratch = guard.0.as_mut().expect("query scratch initialized");
+        scratch.caches = diting_selectors::context::SelectorCaches::default();
+        scratch.fast_anc_bloom.clear();
+        let mut servo_needs_seed = true;
+        let mut servo_bloom_parent: Option<Option<NodeId>> = None;
         let mut steps = 0usize;
-        while let Some(entry) = stack.pop() {
-            let Some(cur) = entry else {
-                if let Some(bloom) = anc_bloom.as_mut() {
-                    bloom.pop_with_view(&view);
-                }
-                continue;
-            };
+        loop {
             steps += 1;
-            if steps > max_nodes {
-                break;
+            if steps > max_steps {
+                return results;
             }
             let Some(node) = view.get(cur) else {
-                continue;
+                return results;
             };
             if node.is_element() && compiled.prefilter.matches(Some(&view), node, quirks) {
-                let mut context = MatchingContext::new(
-                    MatchingMode::Normal,
-                    anc_bloom.as_ref().map(AncestorBloom::filter),
-                    &mut caches,
-                    quirks_mode,
-                    NeedsSelectorFlags::No,
-                    MatchingForInvalidation::No,
-                );
-                context.scope_element = scope_opaque;
-                let element = DomElement::new(self, cur);
-                let matched = if host_el.is_some() {
-                    context.with_shadow_host(host_el, |ctx| {
-                        compiled.matches_element(element, ctx, use_bloom)
-                    })
+                let parent_elem = if use_fast_bloom || use_bloom {
+                    parent_elem_of_inner(&self.borrow_inner(), node)
                 } else {
-                    compiled.matches_element(element, &mut context, use_bloom)
+                    None
                 };
-                if matched {
-                    results.push(cur);
+                let fast_ok = if use_fast_bloom {
+                    let inner = self.borrow_inner();
+                    let fast_anc = scratch.fast_anc_bloom.sync_to_parent(&inner, parent_elem);
+                    fast_anc.contains_all(compiled.fast_mask_common)
+                } else {
+                    true
+                };
+                if fast_ok {
+                    if use_bloom && servo_bloom_parent != Some(parent_elem) {
+                        if servo_needs_seed {
+                            scratch.anc_bloom.seed_from_view(&view, parent_elem);
+                            servo_needs_seed = false;
+                        } else {
+                            scratch.anc_bloom.sync_to_parent(self, parent_elem);
+                        }
+                        servo_bloom_parent = Some(parent_elem);
+                    }
+                    let mut context = MatchingContext::new(
+                        MatchingMode::Normal,
+                        use_bloom.then(|| scratch.anc_bloom.filter()),
+                        &mut scratch.caches,
+                        quirks_mode,
+                        NeedsSelectorFlags::No,
+                        MatchingForInvalidation::No,
+                    );
+                    context.scope_element = scope_opaque;
+                    let element = DomElement::new(self, cur);
+                    let matched = if host_el.is_some() {
+                        context.with_shadow_host(host_el, |ctx| {
+                            compiled.matches_element(element, ctx, use_bloom)
+                        })
+                    } else {
+                        compiled.matches_element(element, &mut context, use_bloom)
+                    };
+                    if matched {
+                        results.push(cur);
+                    }
                 }
             }
-            if node.last_child.is_some() {
-                if let Some(bloom) = anc_bloom.as_mut()
-                    && node.is_element()
-                {
-                    stack.push(None);
-                    bloom.push_node(cur, node);
+            if let Some(fc) = node.first_child {
+                cur = fc;
+                continue;
+            }
+            if let Some(ns) = node.next_sibling {
+                cur = ns;
+                continue;
+            }
+            let mut p_opt = node.parent;
+            loop {
+                steps += 1;
+                if steps > max_steps {
+                    return results;
                 }
-                let mut c = node.last_child;
-                let mut csteps = 0usize;
-                while let Some(cid) = c {
-                    csteps += 1;
-                    if csteps > max_nodes {
-                        break;
-                    }
-                    stack.push(Some(cid));
-                    c = view.get(cid).and_then(|cn| cn.prev_sibling);
+                let Some(p) = p_opt else {
+                    return results;
+                };
+                if p == scan_root {
+                    return results;
                 }
+                let Some(pn) = view.get(p) else {
+                    return results;
+                };
+                if let Some(ns) = pn.next_sibling {
+                    cur = ns;
+                    break;
+                }
+                p_opt = pn.parent;
             }
         }
-        results
     }
 
     // Map the document's quirks flag onto the selector crate's QuirksMode. In
@@ -1116,30 +1021,30 @@ impl DomTree {
         root: NodeId,
         selector: &str,
     ) -> Result<Vec<NodeId>, String> {
-        if !self.is_quirks() {
-            if let Some(id) = simple_id_selector(selector) {
-                if root == self.document() || self.ancestors(root).contains(&self.document()) {
-                    match self.get_element_by_id(id) {
-                        None => return Ok(Vec::new()),
-                        Some(nid) => {
-                            let is_dup = self.borrow_inner().dup_ids.contains(id);
-                            if !is_dup {
-                                if root == self.document() || self.ancestors(nid).contains(&root) {
-                                    return Ok(vec![nid]);
-                                }
-                                return Ok(Vec::new());
+        let is_quirks = self.is_quirks();
+        if !is_quirks && let Some(id) = simple_id_selector(selector) {
+            if root == self.document() || self.ancestors(root).contains(&self.document()) {
+                match self.get_element_by_id(id) {
+                    None => return Ok(Vec::new()),
+                    Some(nid) => {
+                        let is_dup = self.borrow_inner().dup_ids.contains(id);
+                        if !is_dup {
+                            if root == self.document() || self.ancestors(nid).contains(&root) {
+                                return Ok(vec![nid]);
                             }
+                            return Ok(Vec::new());
                         }
                     }
-                } else if self.get_element_by_id_within(root, id).is_none() {
-                    return Ok(Vec::new());
                 }
+            } else if self.get_element_by_id_within(root, id).is_none() {
+                return Ok(Vec::new());
             }
-            if !self.is_xml_document()
-                && let Some(q) = classify_simple_query(selector)
-            {
-                return Ok(scan_simple_all(self, root, &q));
-            }
+        }
+        if !self.is_xml_document()
+            && let Some(q) = classify_fast_query(selector)
+            && !(is_quirks && q.uses_class_or_id())
+        {
+            return Ok(scan_fast_all(self, root, &q));
         }
         let Some(compiled) = parse_dom_query_compiled(selector)? else {
             return Ok(Vec::new());
@@ -1151,22 +1056,12 @@ impl DomTree {
     /// detached from the document (query_selector only walks the tree, so a
     /// detached subject was untestable before this entry point).
     pub fn matches_selector(&self, nid: NodeId, selector: &str) -> Result<bool, String> {
-        if !self.is_xml_document() {
-            if !self.is_quirks()
-                && let Some(q) = classify_simple_query(selector)
-            {
-                return Ok(self
-                    .with_node(nid, |node| matches_simple_query(node, &q))
-                    .unwrap_or(false));
-            }
-            if let Some(tag) = simple_tag_selector(selector) {
-                return Ok(self
-                    .with_node(nid, |node| {
-                        node.as_element()
-                            .is_some_and(|name| node_matches_tag(name, tag))
-                    })
-                    .unwrap_or(false));
-            }
+        if !self.is_xml_document()
+            && let Some(q) = classify_fast_query(selector)
+            && !(self.is_quirks() && q.uses_class_or_id())
+        {
+            let inner = self.borrow_inner();
+            return Ok(matches_fast_query_node(&inner, nid, &q));
         }
         if !self
             .with_node(nid, |node| node.is_element())
@@ -1354,28 +1249,11 @@ impl DomTree {
     /// `:has()` (`el.closest(':has(> :scope)')` must find the receiver's
     /// parent chain).
     pub fn closest_selector(&self, nid: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
-        if !self.is_quirks()
-            && !self.is_xml_document()
-            && let Some(q) = classify_simple_query(selector)
+        if !self.is_xml_document()
+            && let Some(q) = classify_fast_query(selector)
+            && !(self.is_quirks() && q.uses_class_or_id())
         {
-            let view = self.read_view();
-            let max_steps = view.node_slot_count();
-            let mut cur = Some(nid);
-            let mut steps = 0usize;
-            while let Some(id) = cur {
-                steps += 1;
-                if steps > max_steps {
-                    break;
-                }
-                let Some(node) = view.get(id) else {
-                    return Ok(None);
-                };
-                if matches_simple_query(node, &q) {
-                    return Ok(Some(id));
-                }
-                cur = node.parent;
-            }
-            return Ok(None);
+            return Ok(closest_fast(self, nid, &q));
         }
         let Some(compiled) = parse_dom_query_compiled(selector)? else {
             return Ok(None);
@@ -1591,5 +1469,210 @@ mod tests {
         assert_eq!(dom.query_selector("div .child").unwrap(), d1);
         let s1 = dom.query_selector("body [nonce]").unwrap();
         assert_eq!(s1, dom.query_selector("#s1").unwrap());
+    }
+
+    #[test]
+    fn fast_query_parity_across_compounds_chains_commas_ids_and_quirks() {
+        let html = r##"<!doctype html>
+        <html><body>
+            <div id="app" class="todoapp">
+                <ul id="todo-list" class="todo-list">
+                    <li data-id="1" class="item"><input class="toggle" type="checkbox"><label>One</label><button class="destroy"></button></li>
+                    <li data-id="2" class="item completed"><input class="toggle" type="checkbox"><label>Two</label><button class="destroy"></button></li>
+                    <li data-id="" class="item empty-id"><span>Empty</span></li>
+                </ul>
+                <ul class="filters">
+                    <li><a href="#/" class="selected">All</a></li>
+                    <li><a href="#/active">Active</a></li>
+                </ul>
+                <div id="dup" class="first-dup"><span class="in-dup">A</span></div>
+                <div id="dup" class="second-dup"><em class="only-second">B</em><span class="in-dup">C</span></div>
+                <svg viewBox="0 0 10 10"><linearGradient id="lg" type="checkbox"></linearGradient></svg>
+            </div>
+        </body></html>"##;
+        let dom = crate::parse_html(html);
+        let doc = dom.document();
+        let app = dom.get_element_by_id("app").unwrap();
+        let todo_list = dom.get_element_by_id("todo-list").unwrap();
+
+        let selectors = [
+            "*",
+            "li",
+            ".toggle",
+            ".destroy",
+            ".item.completed",
+            "li.completed",
+            "ul#todo-list",
+            "[data-id]",
+            r#"[data-id="1"]"#,
+            r#"[data-id='2']"#,
+            r#"[data-id=""]"#,
+            r#"li[data-id="2"]"#,
+            r#"input[type="CHECKBOX"]"#,
+            "input[type=checkbox]",
+            r#"svg [type="CHECKBOX"]"#,
+            r#"svg [type="checkbox"]"#,
+            "[viewBox]",
+            r#"[viewBox="0 0 10 10"]"#,
+            "linearGradient",
+            "lineargradient",
+            ".filters .selected",
+            r##".filters [href="#/active"]"##,
+            "li label",
+            "li .destroy",
+            ".todo-list > li",
+            "#todo-list li",
+            "#todo-list > li",
+            "#todo-list > li.completed",
+            "#todo-list > li.completed:not(.hidden)",
+            "#app .toggle",
+            "#app > li",
+            "#missing .toggle",
+            "#missing > li",
+            "#dup .in-dup",
+            "#dup > .only-second",
+            "div#dup",
+            "label, button",
+            r#"li[data-id="1"], li[data-id="2"]"#,
+            ".todo-list > li > input.toggle",
+        ];
+
+        for root in [doc, app, todo_list] {
+            for sel in selectors {
+                let compiled = parse_dom_query_compiled(sel)
+                    .expect("valid selector parses")
+                    .expect("non-empty compiled query");
+                let ref_first = dom.scan_compiled_first(root, &compiled);
+                let ref_all = dom.scan_compiled_all(root, &compiled);
+                let got_first = dom.query_selector_from(root, sel).unwrap();
+                let got_all = dom.query_selector_all_from(root, sel).unwrap();
+                assert_eq!(
+                    got_first, ref_first,
+                    "query_selector_from mismatch for root={root:?} sel={sel:?}"
+                );
+                assert_eq!(
+                    got_all, ref_all,
+                    "query_selector_all_from mismatch for root={root:?} sel={sel:?}"
+                );
+            }
+        }
+
+        // Verify matches_selector & closest_selector parity on descendants.
+        for nid in dom.descendants(doc) {
+            if !dom.with_node(nid, |n| n.is_element()).unwrap_or(false) {
+                continue;
+            }
+            for sel in [
+                r#"li[data-id="2"]"#,
+                r#"input[type="CHECKBOX"]"#,
+                ".todo-list > li",
+                "#todo-list .destroy",
+                "label, button",
+            ] {
+                let compiled = parse_dom_query_compiled(sel).unwrap().unwrap();
+                let mut caches = diting_selectors::context::SelectorCaches::default();
+                let mut ctx = MatchingContext::new(
+                    MatchingMode::Normal,
+                    None,
+                    &mut caches,
+                    QuirksMode::NoQuirks,
+                    NeedsSelectorFlags::No,
+                    MatchingForInvalidation::No,
+                );
+                ctx.scope_element = Some(DomElement::new(&dom, nid).opaque());
+                let ref_match = diting_selectors::matching::matches_selector_list(
+                    &compiled.list,
+                    DomElement::new(&dom, nid),
+                    &mut ctx,
+                );
+                assert_eq!(
+                    dom.matches_selector(nid, sel).unwrap(),
+                    ref_match,
+                    "matches_selector mismatch for {nid:?} sel={sel:?}"
+                );
+            }
+        }
+        let btn = dom.query_selector(".destroy").unwrap().unwrap();
+        assert_eq!(
+            dom.closest_selector(btn, r#"li[data-id="1"]"#).unwrap(),
+            dom.query_selector(r#"li[data-id="1"]"#).unwrap()
+        );
+        assert_eq!(
+            dom.closest_selector(btn, "#todo-list > li").unwrap(),
+            dom.query_selector(r#"li[data-id="1"]"#).unwrap()
+        );
+
+        // Invalid CSS selectors MUST still fail with Err (never silently match).
+        for bad in [
+            "",
+            "[data-id=123]",
+            "[data-id=\"a\nb\"]",
+            r#"[data-id="1" bogus]"#,
+            "div,",
+            ",div",
+            "div >",
+            "> div",
+            "*div",
+            "**",
+            "div..bad",
+            "[]",
+            "[=]",
+            "[data-id=]",
+            ".-1",
+            "#-1",
+        ] {
+            assert!(
+                dom.query_selector(bad).is_err(),
+                "expected SyntaxError for invalid selector {bad:?}"
+            );
+            assert!(
+                dom.query_selector_all(bad).is_err(),
+                "expected SyntaxError for invalid selector {bad:?}"
+            );
+        }
+
+        // Quirks mode: class/id must remain ASCII-CI while tag/attr fast paths agree.
+        let quirks_dom = crate::parse_html(
+            r#"<html><body><div id="MainBox" class="PrimaryBtn" data-id="9"></div></body></html>"#,
+        );
+        assert!(quirks_dom.query_selector(".primarybtn").unwrap().is_some());
+        assert!(quirks_dom.query_selector("#mainbox").unwrap().is_some());
+        assert!(
+            quirks_dom
+                .query_selector(r#"[data-id="9"]"#)
+                .unwrap()
+                .is_some()
+        );
+
+        // Shadow DOM isolation: querying inside a shadow root must not jump to main-doc #app.
+        let sr = dom
+            .attach_shadow_root(app, crate::tree::ShadowRootMode::Open)
+            .unwrap();
+        let inner_div = dom.new_node(crate::tree::NodeData::Element {
+            name: diting_html5ever::QualName::new(
+                None,
+                diting_html5ever::ns!(html),
+                diting_html5ever::LocalName::from("div"),
+            ),
+            attrs: vec![crate::tree::Attribute {
+                name: diting_html5ever::QualName::new(
+                    None,
+                    diting_html5ever::Namespace::default(),
+                    diting_html5ever::LocalName::from("class"),
+                ),
+                value: "toggle".to_string(),
+            }],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        dom.append_child(sr, inner_div);
+        assert_eq!(dom.query_selector_from(sr, "#app .toggle").unwrap(), None);
+        assert_eq!(
+            dom.query_selector_from(sr, ".toggle").unwrap(),
+            Some(inner_div)
+        );
     }
 }

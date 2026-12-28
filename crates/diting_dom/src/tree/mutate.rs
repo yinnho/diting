@@ -82,14 +82,8 @@ impl DomTree {
         // walk inside the helper, keeping the hot path O(1).
         {
             let inner = self.inner.borrow();
-            let parent_exists = inner
-                .nodes
-                .get(parent_id.index())
-                .is_some_and(Option::is_some);
-            let child_exists = inner
-                .nodes
-                .get(child_id.index())
-                .is_some_and(Option::is_some);
+            let parent_exists = super::dirty_bits::is_live_slot(&inner, parent_id);
+            let child_exists = super::dirty_bits::is_live_slot(&inner, child_id);
             if !parent_exists
                 || !child_exists
                 || inner.shadow_roots.contains_key(&child_id)
@@ -111,6 +105,17 @@ impl DomTree {
 
         link_child_at_end(&mut inner, parent_id, child_id, old_last);
 
+        let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            child_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF,
+        );
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            parent_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+        );
         // Incremental match stamp (#111): the moved subtree re-probes and
         // structural rules re-match. The detach above already stamped the
         // removal side. A parked state anchor returning with the subtree
@@ -118,7 +123,7 @@ impl DomTree {
         // rules re-match (the detach stamp may be one mutation ago).
         if inner.has_any_match_cache() {
             let has_state = super::state::state_anchor_within(&inner, child_id);
-            inner.stamp_match_dirty(|d| {
+            super::dirty_bits::stamp_match_dirty_scoped(&mut inner, anc.connected, |d| {
                 if has_state {
                     d.state = true;
                 }
@@ -126,9 +131,8 @@ impl DomTree {
                 d.inserted(child_id);
             });
         }
-        let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         if anc.connected {
-            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.bump_main_layout_epoch();
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             super::style_epoch::on_connected_subtree_attached(
                 &mut inner,
@@ -165,6 +169,9 @@ impl DomTree {
         }
         let parent_id = {
             let inner = self.inner.borrow();
+            if !super::dirty_bits::is_live_slot(&inner, existing_id) {
+                return;
+            }
             match inner
                 .nodes
                 .get(existing_id.index())
@@ -185,10 +192,7 @@ impl DomTree {
         // never become an ordinary child either.
         {
             let inner = self.inner.borrow();
-            let new_exists = inner
-                .nodes
-                .get(new_sibling_id.index())
-                .is_some_and(Option::is_some);
+            let new_exists = super::dirty_bits::is_live_slot(&inner, new_sibling_id);
             if !new_exists
                 || inner.shadow_roots.contains_key(&new_sibling_id)
                 || inner
@@ -239,11 +243,22 @@ impl DomTree {
             parent.child_count = parent.child_count.saturating_add(1);
         }
 
+        let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            new_sibling_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF,
+        );
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            parent_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+        );
         // Incremental match stamp, mirroring append_child's (state anchor
         // re-entering the document included).
         if inner.has_any_match_cache() {
             let has_state = super::state::state_anchor_within(&inner, new_sibling_id);
-            inner.stamp_match_dirty(|d| {
+            super::dirty_bits::stamp_match_dirty_scoped(&mut inner, anc.connected, |d| {
                 if has_state {
                     d.state = true;
                 }
@@ -251,9 +266,8 @@ impl DomTree {
                 d.inserted(new_sibling_id);
             });
         }
-        let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         if anc.connected {
-            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.bump_main_layout_epoch();
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             super::style_epoch::on_connected_subtree_attached(
                 &mut inner,
@@ -292,6 +306,9 @@ impl DomTree {
             return;
         }
 
+        if !super::dirty_bits::is_live_slot(&inner, node_id) {
+            return;
+        }
         let (parent_id, prev_id, next_id) =
             match inner.nodes.get(node_id.index()).and_then(|n| n.as_ref()) {
                 Some(node) => (node.parent, node.prev_sibling, node.next_sibling),
@@ -384,7 +401,7 @@ impl DomTree {
             }
             if let Some(anc) = detach_anc {
                 if anc.connected {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                    inner.bump_main_layout_epoch();
                     inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
                     super::style_epoch::on_connected_subtree_detached(
                         &mut inner,
@@ -406,9 +423,20 @@ impl DomTree {
                     }
                 }
             }
+            let detach_connected = detach_anc.is_some_and(|a| a.connected);
+            super::dirty_bits::mark_dirty_inner(
+                &mut inner,
+                parent_id,
+                super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+            );
+            super::dirty_bits::mark_dirty_inner(
+                &mut inner,
+                node_id,
+                super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+            );
             if inner.has_any_match_cache() {
                 let has_state = super::state::state_anchor_within(&inner, node_id);
-                inner.stamp_match_dirty(|d| {
+                super::dirty_bits::stamp_match_dirty_scoped(&mut inner, detach_connected, |d| {
                     if has_state {
                         d.state = true;
                     }
@@ -461,11 +489,7 @@ impl DomTree {
     /// traversal must remain tree-scoped and therefore never follows host edges.
     fn inclusive_owned_subtrees(&self, node_id: NodeId) -> Vec<NodeId> {
         let inner = self.inner.borrow();
-        if !inner
-            .nodes
-            .get(node_id.index())
-            .is_some_and(Option::is_some)
-        {
+        if !super::dirty_bits::is_live_slot(&inner, node_id) {
             return Vec::new();
         }
 
@@ -473,7 +497,7 @@ impl DomTree {
         let mut seen = HashSet::new();
         let mut stack = vec![node_id];
         while let Some(current) = stack.pop() {
-            if !seen.insert(current) {
+            if !seen.insert(current) || !super::dirty_bits::is_live_slot(&inner, current) {
                 continue;
             }
             let Some(node) = inner
@@ -539,7 +563,7 @@ impl DomTree {
         // returned for dead nodes), so the epoch always moves (#124).
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
         if was_connected {
-            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.bump_main_layout_epoch();
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
@@ -572,6 +596,11 @@ impl DomTree {
                 if inner.shadow_roots_by_host.get(&root.host) == Some(&id) {
                     inner.shadow_roots_by_host.remove(&root.host);
                 }
+                super::dirty_bits::mark_dirty_inner(
+                    &mut inner,
+                    root.host,
+                    super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+                );
             }
             if let Some(root_id) = inner.shadow_roots_by_host.remove(&id) {
                 inner.shadow_roots.remove(&root_id);
@@ -606,8 +635,12 @@ impl DomTree {
         // stylesheet rebuild. Generation-checked probing in `match_index.rs`
         // keeps same-window slot recycling exact.
         for id in nodes_to_remove {
-            if matches!(inner.nodes.get(id.index()), Some(Some(_))) {
+            if super::dirty_bits::is_live_slot(&inner, id) {
+                let is_state = inner.hovered_node == Some(id)
+                    || inner.focused_node == Some(id)
+                    || inner.active_node == Some(id);
                 inner.nodes[id.index()] = None;
+                super::dirty_bits::clear_slot(&mut inner, id.index());
                 inner.live_nodes -= 1;
                 inner.subdoc_roots.remove(&id);
                 if inner.within_id_cache.as_ref().is_some_and(|c| c.root == id) {
@@ -635,10 +668,7 @@ impl DomTree {
                     inner.active_control = None;
                 }
                 if inner.has_any_match_cache() {
-                    let is_state = inner.hovered_node == Some(id)
-                        || inner.focused_node == Some(id)
-                        || inner.active_node == Some(id);
-                    inner.stamp_match_dirty(|d| {
+                    super::dirty_bits::stamp_match_dirty_scoped(&mut inner, was_connected, |d| {
                         d.note_purge(id);
                         if is_state {
                             d.state = true;
@@ -845,9 +875,26 @@ impl DomTree {
         };
 
         link_child_at_end(&mut inner, parent_id, child_id, target_last);
+        if let Some(op) = old_parent {
+            super::dirty_bits::mark_dirty_inner(
+                &mut inner,
+                op,
+                super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+            );
+        }
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            child_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF,
+        );
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            parent_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+        );
         if inner.has_any_match_cache() {
             let has_state = super::state::state_anchor_within(&inner, child_id);
-            inner.stamp_match_dirty(|d| {
+            super::dirty_bits::stamp_match_dirty_scoped(&mut inner, false, |d| {
                 if let Some(op) = old_parent {
                     d.parent_zone(op);
                     d.detached(child_id);
@@ -934,9 +981,14 @@ impl DomTree {
             } else {
                 None
             };
+            super::dirty_bits::mark_dirty_inner(
+                &mut inner,
+                kid,
+                super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF,
+            );
             if has_match_cache {
                 let has_state = super::state::state_anchor_within(&inner, kid);
-                inner.stamp_match_dirty(|d| {
+                super::dirty_bits::stamp_match_dirty_scoped(&mut inner, anc.connected, |d| {
                     if has_state {
                         d.state = true;
                     }
@@ -955,14 +1007,19 @@ impl DomTree {
             }
             cur = next;
         }
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            parent_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+        );
         if has_match_cache {
-            inner.stamp_match_dirty(|d| {
+            super::dirty_bits::stamp_match_dirty_scoped(&mut inner, anc.connected, |d| {
                 d.parent_zone(frag_id);
                 d.parent_zone(parent_id);
             });
         }
         if anc.connected {
-            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.bump_main_layout_epoch();
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
@@ -1019,12 +1076,14 @@ impl DomTree {
 
         let alloc_text = |inner: &mut super::DomTreeInner, parent: NodeId, s: &str| -> NodeId {
             let slot = if let Some(slot) = inner.free_list.pop() {
+                super::dirty_bits::clear_slot(inner, slot as usize);
                 slot
             } else {
                 let idx = inner.nodes.len() as u32;
                 inner.nodes.push(None);
                 inner.generations.push(0);
                 inner.attr_revs.push(0);
+                super::dirty_bits::ensure_slot(inner, idx as usize);
                 idx
             };
             let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
@@ -1057,15 +1116,20 @@ impl DomTree {
                     p.child_count = 1;
                 }
                 if connected {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                    inner.bump_main_layout_epoch();
                     inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
                 } else {
                     inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
                     inner.within_structure_epoch_gen =
                         inner.within_structure_epoch_gen.wrapping_add(1);
                 }
+                super::dirty_bits::mark_dirty_inner(
+                    &mut inner,
+                    parent_id,
+                    super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+                );
                 if has_match_cache {
-                    inner.stamp_match_dirty(|d| {
+                    super::dirty_bits::stamp_match_dirty_scoped(&mut inner, connected, |d| {
                         d.parent_zone(parent_id);
                         d.inserted(tn);
                     });
@@ -1093,15 +1157,20 @@ impl DomTree {
                     contents.push_str(text);
                 }
                 if connected {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                    inner.bump_main_layout_epoch();
                     inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
                 } else {
                     inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
                     inner.within_structure_epoch_gen =
                         inner.within_structure_epoch_gen.wrapping_add(1);
                 }
+                super::dirty_bits::mark_dirty_inner(
+                    &mut inner,
+                    parent_id,
+                    super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+                );
                 if has_match_cache {
-                    inner.stamp_match_dirty(|d| {
+                    super::dirty_bits::stamp_match_dirty_scoped(&mut inner, connected, |d| {
                         d.parent_zone(parent_id);
                         d.structure = true;
                     });
@@ -1130,14 +1199,19 @@ impl DomTree {
                 p.child_count = u32::from(new_tn.is_some());
             }
             if connected {
-                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.bump_main_layout_epoch();
                 inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             } else {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
                 inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
             }
+            super::dirty_bits::mark_dirty_inner(
+                &mut inner,
+                parent_id,
+                super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+            );
             if has_match_cache {
-                inner.stamp_match_dirty(|d| {
+                super::dirty_bits::stamp_match_dirty_scoped(&mut inner, connected, |d| {
                     d.parent_zone(parent_id);
                     d.detached(first_cid);
                     if let Some(tn) = new_tn {
@@ -1188,14 +1262,19 @@ impl DomTree {
             p.child_count = u32::from(new_tn.is_some());
         }
         if connected {
-            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.bump_main_layout_epoch();
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
         }
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            parent_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+        );
         if has_match_cache {
-            inner.stamp_match_dirty(|d| {
+            super::dirty_bits::stamp_match_dirty_scoped(&mut inner, connected, |d| {
                 d.parent_zone(parent_id);
                 for &cid in &old_children {
                     d.detached(cid);

@@ -9,10 +9,15 @@ use std::collections::HashSet;
 use crate::tree::NodeId;
 
 const ZONE_ANCHOR_CAP: usize = 2048;
-/// Cap on per-window dirty vectors (`roots`, `purge_roots`, `classes`, `ids`,
-/// `attrs`). Exceeding it degrades cleanly to a full rebuild (`full = true`)
-/// and drops accumulated stamps so sustained DOM churn without style sync
-/// never grows memory unboundedly.
+/// Cap on per-window dirty node vectors (`roots`, `purge_roots`). Sized high
+/// enough that repeated `innerHTML` churn on a single container (e.g. 100
+/// iterations of TodoMVC `Adding100Items` producing ~60k ephemeral nodes) stays
+/// incremental instead of forcing a full document/iframe rebuild.
+const DIRTY_NODE_VEC_CAP: usize = 131_072;
+/// Cap on per-window dirty string vectors (`classes`, `ids`, `attrs`).
+/// Exceeding it degrades cleanly to a full rebuild (`full = true`) and drops
+/// accumulated stamps so sustained DOM churn without style sync never grows
+/// memory unboundedly.
 const DIRTY_VEC_CAP: usize = 4096;
 
 /// Mutations the incremental matcher needs to know about, stamped by the
@@ -120,7 +125,7 @@ impl MatchDirty {
         if self.purge_roots.last() == Some(&id) {
             return;
         }
-        if self.purge_roots.len() >= DIRTY_VEC_CAP {
+        if self.purge_roots.len() >= DIRTY_NODE_VEC_CAP {
             self.set_full();
             return;
         }
@@ -132,7 +137,7 @@ impl MatchDirty {
         if self.full {
             return;
         }
-        if self.roots.len() >= DIRTY_VEC_CAP {
+        if self.roots.len() >= DIRTY_NODE_VEC_CAP {
             self.overflow_to_full();
             return;
         }
@@ -144,7 +149,7 @@ impl MatchDirty {
         if self.full {
             return;
         }
-        if self.purge_roots.len() >= DIRTY_VEC_CAP {
+        if self.purge_roots.len() >= DIRTY_NODE_VEC_CAP {
             self.overflow_to_full();
             return;
         }
@@ -252,7 +257,7 @@ mod tests {
     #[test]
     fn dirty_vec_overflow_degrades_to_full_and_releases_vecs() {
         let mut d = MatchDirty::default();
-        for i in 0..=DIRTY_VEC_CAP {
+        for i in 0..=DIRTY_NODE_VEC_CAP {
             d.inserted(NodeId::new(i as u32));
         }
         assert!(d.full);
@@ -273,7 +278,7 @@ mod tests {
         d3.note_purge(NodeId::new(1));
         assert_eq!(d3.purge_roots.len(), 1);
         assert!(d3.any());
-        for i in 2..=(DIRTY_VEC_CAP + 2) {
+        for i in 2..=(DIRTY_NODE_VEC_CAP + 2) {
             d3.note_purge(NodeId::new(i as u32));
         }
         assert!(d3.full);

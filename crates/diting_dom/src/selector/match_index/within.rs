@@ -8,14 +8,22 @@
 //! O(total arena slots) dense `Vec<bool>` tables.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustc_hash::FxHashSet;
 
 use super::super::dirty::MatchDirty;
+use super::fast_match::{WithinWideCache, active_tree_state};
+use super::invalidation::InvalidationSet;
 use super::probe::{RuleIndex, RuleMatchSets, SubBuckets, compact_hit_maps};
 use super::{MatchCacheBox, selector_hashes_box, selectors_fingerprint};
 use crate::tree::{DomTree, DomTreeInner, NodeId, WithinMatchCache};
+
+#[inline]
+fn match_trace_enabled() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("DITING_MATCH_TRACE").is_some())
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,9 +233,12 @@ enum ZoneReach {
     Subtree,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_zone_within(
     tree: &DomTree,
     anchors: &HashSet<NodeId>,
+    always_include: &HashSet<NodeId>,
+    inv_filter: Option<&InvalidationSet>,
     root: NodeId,
     root_is_detached: bool,
     budget: usize,
@@ -305,14 +316,50 @@ fn build_zone_within(
                 }
             }
             ZoneReach::Subtree => {
-                let mut desc = Vec::new();
-                collect_descendants_inclusive_inner(&inner, a, budget, &mut desc);
-                if desc.len() > budget {
-                    return None;
-                }
-                for d in desc {
-                    if !mark(d, &mut seen, &mut ids) {
+                if let Some(inv) = inv_filter {
+                    let mut visited_sr: FxHashSet<NodeId> = FxHashSet::default();
+                    let mut shadow_queue: Vec<NodeId> = Vec::new();
+                    let mut stack: Vec<NodeId> = Vec::new();
+                    if let Some(&sr) = inner.shadow_roots_by_host.get(&a) {
+                        shadow_queue.push(sr);
+                    }
+                    push_children_rev_inner(&inner, a, &mut stack, max_nodes);
+                    let mut steps = 0usize;
+                    loop {
+                        while let Some(cur) = stack.pop() {
+                            steps += 1;
+                            if steps > max_nodes {
+                                break;
+                            }
+                            if let Some(cn) = inner.nodes.get(cur.index()).and_then(Option::as_ref)
+                                && (always_include.contains(&cur) || inv.matches_node(cn))
+                                && !mark(cur, &mut seen, &mut ids)
+                            {
+                                return None;
+                            }
+                            if let Some(&sr) = inner.shadow_roots_by_host.get(&cur) {
+                                shadow_queue.push(sr);
+                            }
+                            push_children_rev_inner(&inner, cur, &mut stack, max_nodes);
+                        }
+                        let Some(sr) = shadow_queue.pop() else {
+                            break;
+                        };
+                        if !visited_sr.insert(sr) || !is_live_inner(&inner, sr) {
+                            continue;
+                        }
+                        push_children_rev_inner(&inner, sr, &mut stack, max_nodes);
+                    }
+                } else {
+                    let mut desc = Vec::new();
+                    collect_descendants_inclusive_inner(&inner, a, budget, &mut desc);
+                    if desc.len() > budget {
                         return None;
+                    }
+                    for d in desc {
+                        if !mark(d, &mut seen, &mut ids) {
+                            return None;
+                        }
                     }
                 }
             }
@@ -348,14 +395,215 @@ fn purge_sorted_small(rule_hits: &mut Vec<(usize, u32)>, purge_sorted: &[usize])
     }
 }
 
+/// Emit minimal scoped patch ops (`opcode 1` purge + `opcode 2/3/4` add)
+/// capturing the exact slot-level diff of a single `wide` rule `r` between its
+/// pre-probe `(old_n, old_p0, old_p1)` hit slices and post-probe `(new_n,
+/// new_p0, new_p1)` slices. All slices are strictly ascending by slot index.
+#[allow(clippy::too_many_arguments)]
+fn emit_wide_rule_diff<F>(
+    r: usize,
+    old_n: &[(usize, u32)],
+    new_n: &[(usize, u32)],
+    old_p0: &[(usize, u32)],
+    new_p0: &[(usize, u32)],
+    old_p1: &[(usize, u32)],
+    new_p1: &[(usize, u32)],
+    on_patch: &mut F,
+) where
+    F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
+{
+    if old_n == new_n && old_p0 == new_p0 && old_p1 == new_p1 {
+        return;
+    }
+    let collect_diff = |old_v: &[(usize, u32)], new_v: &[(usize, u32)], out: &mut Vec<usize>| {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < old_v.len() && j < new_v.len() {
+            let (os, osp) = old_v[i];
+            let (ns, nsp) = new_v[j];
+            if os < ns {
+                out.push(os);
+                i += 1;
+            } else if ns < os {
+                out.push(ns);
+                j += 1;
+            } else {
+                if osp != nsp {
+                    out.push(os);
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+        while i < old_v.len() {
+            out.push(old_v[i].0);
+            i += 1;
+        }
+        while j < new_v.len() {
+            out.push(new_v[j].0);
+            j += 1;
+        }
+    };
+    let mut changed: Vec<usize> = Vec::new();
+    collect_diff(old_n, new_n, &mut changed);
+    collect_diff(old_p0, new_p0, &mut changed);
+    collect_diff(old_p1, new_p1, &mut changed);
+    if changed.is_empty() {
+        return;
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    on_patch(1, &[r], &changed, &[]);
+
+    let emit_added = |op: u8, new_v: &[(usize, u32)], on_patch: &mut F| {
+        if new_v.is_empty() {
+            return;
+        }
+        let mut triples: Vec<(usize, usize, u32)> = Vec::new();
+        let (mut ci, mut ni) = (0usize, 0usize);
+        while ci < changed.len() && ni < new_v.len() {
+            let cs = changed[ci];
+            let (ns, spec) = new_v[ni];
+            if cs < ns {
+                ci += 1;
+            } else if ns < cs {
+                ni += 1;
+            } else {
+                triples.push((ns, r, spec));
+                ci += 1;
+                ni += 1;
+            }
+        }
+        if !triples.is_empty() {
+            on_patch(op, &[], &[], &triples);
+        }
+    };
+    emit_added(2, new_n, on_patch);
+    emit_added(3, new_p0, on_patch);
+    emit_added(4, new_p1, on_patch);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reprobe_wide_rules_within<F>(
+    tree: &DomTree,
+    cache_index: &mut RuleIndex,
+    sets: &mut RuleMatchSets,
+    root: NodeId,
+    rules: &[usize],
+    emit_scoped: bool,
+    on_patch: &mut F,
+) where
+    F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
+{
+    if rules.is_empty() {
+        return;
+    }
+    let active_state = active_tree_state(tree);
+    let mut active_rules: Vec<usize> = Vec::with_capacity(rules.len());
+    for &r in rules {
+        let leader = cache_index.leader_of(r);
+        let req_state = cache_index
+            .rule_hashes
+            .get(leader)
+            .map_or(0, |rh| rh.rule_req_state);
+        if (req_state & !active_state) != 0 {
+            let old_n = sets.hits.remove(&r);
+            let old_p = sets.pseudo_hits.remove(&r);
+            if emit_scoped && (old_n.is_some() || old_p.is_some()) {
+                let on = old_n.unwrap_or_default();
+                let [op0, op1] = old_p.unwrap_or_default();
+                emit_wide_rule_diff(r, &on, &[], &op0, &[], &op1, &[], on_patch);
+            }
+            continue;
+        }
+        active_rules.push(r);
+    }
+    if active_rules.is_empty() {
+        return;
+    }
+
+    type WideSnapshot = (usize, Vec<(usize, u32)>, [Vec<(usize, u32)>; 2]);
+    let mut old_wide: Vec<WideSnapshot> = Vec::new();
+    if emit_scoped {
+        old_wide.reserve(active_rules.len());
+        for &r in &active_rules {
+            let on = sets.hits.remove(&r).unwrap_or_default();
+            let op = sets.pseudo_hits.remove(&r).unwrap_or_default();
+            old_wide.push((r, on, op));
+        }
+    } else {
+        for &r in &active_rules {
+            sets.hits.remove(&r);
+            sets.pseudo_hits.remove(&r);
+        }
+    }
+
+    let mut sub_hits = HashMap::new();
+    let mut sub_pseudo = HashMap::new();
+    let cached_wc = cache_index
+        .within_wide_cache
+        .take()
+        .filter(|wc| wc.root == root && wc.rules.as_ref() == active_rules.as_slice());
+    if let Some(wc) = cached_wc {
+        tree.probe_elements_into_view(
+            &wc.sub.as_probe(cache_index),
+            wc.candidate_elems.iter().copied(),
+            false,
+            None,
+            &mut sub_hits,
+            &mut sub_pseudo,
+        );
+        cache_index.within_wide_cache = Some(wc);
+    } else {
+        let sub = SubBuckets::build(cache_index, &active_rules);
+        let mut probe_ids = Vec::new();
+        {
+            let inner = tree.borrow_inner();
+            collect_within_probe_ids_inner(&inner, root, &mut probe_ids, None);
+        }
+        let mut static_cands = Vec::new();
+        tree.probe_elements_into_view_recording(
+            &sub.as_probe(cache_index),
+            probe_ids,
+            false,
+            None,
+            &mut sub_hits,
+            &mut sub_pseudo,
+            Some(&mut static_cands),
+        );
+        cache_index.within_wide_cache = Some(WithinWideCache {
+            root,
+            rules: active_rules.into_boxed_slice(),
+            sub,
+            candidate_elems: static_cands.into_boxed_slice(),
+        });
+    }
+
+    if emit_scoped {
+        for (r, old_n, [old_p0, old_p1]) in old_wide {
+            let new_n = sub_hits.get(&r).map_or(&[][..], Vec::as_slice);
+            let (new_p0, new_p1) = match sub_pseudo.get(&r) {
+                Some([a, b]) => (a.as_slice(), b.as_slice()),
+                None => (&[][..], &[][..]),
+            };
+            emit_wide_rule_diff(r, &old_n, new_n, &old_p0, new_p0, &old_p1, new_p1, on_patch);
+        }
+    }
+    for (ri, v) in sub_hits {
+        sets.hits.entry(ri).or_default().extend(v);
+    }
+    for (ri, [a, b]) in sub_pseudo {
+        let t = sets.pseudo_hits.entry(ri).or_default();
+        t[0].extend(a);
+        t[1].extend(b);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reprobe_rules_within<F>(
     tree: &DomTree,
     cache_index: &RuleIndex,
     sets: &mut RuleMatchSets,
-    root: NodeId,
     rules: &[usize],
-    subtree_wide: bool,
     zone_seen: &FxHashSet<usize>,
     zone_ids: &[NodeId],
     emit_scoped: bool,
@@ -363,49 +611,50 @@ fn reprobe_rules_within<F>(
 ) where
     F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
 {
-    if rules.is_empty() || (!subtree_wide && zone_ids.is_empty()) {
+    if rules.is_empty() || zone_ids.is_empty() {
         return;
     }
-    if subtree_wide {
+    if emit_scoped {
+        let zslots: Vec<usize> = zone_ids.iter().map(|id| id.index()).collect();
+        on_patch(1, rules, &zslots, &[]);
+    }
+    if zone_seen.len() <= 16 {
+        let mut zone_sorted: Vec<usize> = zone_seen.iter().copied().collect();
+        zone_sorted.sort_unstable();
         for r in rules {
-            sets.hits.remove(r);
-            sets.pseudo_hits.remove(r);
-        }
-    } else {
-        if emit_scoped {
-            let zslots: Vec<usize> = zone_ids.iter().map(|id| id.index()).collect();
-            on_patch(1, rules, &zslots, &[]);
-        }
-        if zone_seen.len() <= 16 {
-            let mut zone_sorted: Vec<usize> = zone_seen.iter().copied().collect();
-            zone_sorted.sort_unstable();
-            for r in rules {
-                if let Some(v) = sets.hits.get_mut(r) {
+            if let Some(v) = sets.hits.get_mut(r) {
+                purge_sorted_small(v, &zone_sorted);
+            }
+            if let Some(s) = sets.pseudo_hits.get_mut(r) {
+                for v in s.iter_mut() {
                     purge_sorted_small(v, &zone_sorted);
                 }
-                if let Some(s) = sets.pseudo_hits.get_mut(r) {
-                    for v in s.iter_mut() {
-                        purge_sorted_small(v, &zone_sorted);
-                    }
-                }
             }
-        } else {
-            let in_zone = |v: &mut Vec<(usize, u32)>| v.retain(|&(i, _)| !zone_seen.contains(&i));
-            for r in rules {
-                if let Some(v) = sets.hits.get_mut(r) {
+        }
+    } else {
+        let (min_z, max_z) = zone_seen
+            .iter()
+            .fold((usize::MAX, 0usize), |(mn, mx), &s| (mn.min(s), mx.max(s)));
+        let in_zone = |v: &mut Vec<(usize, u32)>| {
+            if v.is_empty() || v[v.len() - 1].0 < min_z || v[0].0 > max_z {
+                return;
+            }
+            v.retain(|&(i, _)| !zone_seen.contains(&i));
+        };
+        for r in rules {
+            if let Some(v) = sets.hits.get_mut(r) {
+                in_zone(v);
+            }
+            if let Some(s) = sets.pseudo_hits.get_mut(r) {
+                for v in s.iter_mut() {
                     in_zone(v);
-                }
-                if let Some(s) = sets.pseudo_hits.get_mut(r) {
-                    for v in s.iter_mut() {
-                        in_zone(v);
-                    }
                 }
             }
         }
     }
     let mut sub_hits = HashMap::new();
     let mut sub_pseudo = HashMap::new();
-    if !subtree_wide && zone_ids.len() <= 16 && rules.len() > zone_ids.len() * 4 {
+    if zone_ids.len() <= 16 && rules.len() > zone_ids.len() * 4 {
         tree.probe_elements_into_view(
             &cache_index.as_probe(),
             zone_ids.iter().copied(),
@@ -416,24 +665,16 @@ fn reprobe_rules_within<F>(
         );
     } else {
         let sub = SubBuckets::build(cache_index, rules);
-        let probe_ids = if subtree_wide {
-            let mut ids = Vec::new();
-            let inner = tree.borrow_inner();
-            collect_within_probe_ids_inner(&inner, root, &mut ids, None);
-            ids
-        } else {
-            zone_ids.to_vec()
-        };
         tree.probe_elements_into_view(
             &sub.as_probe(cache_index),
-            probe_ids,
+            zone_ids.iter().copied(),
             false,
             None,
             &mut sub_hits,
             &mut sub_pseudo,
         );
     }
-    if !subtree_wide && emit_scoped {
+    if emit_scoped {
         let mut add_norm: Vec<(usize, usize, u32)> = Vec::new();
         for (&ri, v) in &sub_hits {
             for &(hi, spec) in v {
@@ -468,15 +709,13 @@ fn reprobe_rules_within<F>(
         t[0].extend(a);
         t[1].extend(b);
     }
-    if !subtree_wide {
-        for r in rules {
-            if let Some(v) = sets.hits.get_mut(r) {
+    for r in rules {
+        if let Some(v) = sets.hits.get_mut(r) {
+            v.sort_unstable_by_key(|&(i, _)| i);
+        }
+        if let Some(s) = sets.pseudo_hits.get_mut(r) {
+            for v in s.iter_mut() {
                 v.sort_unstable_by_key(|&(i, _)| i);
-            }
-            if let Some(s) = sets.pseudo_hits.get_mut(r) {
-                for v in s.iter_mut() {
-                    v.sort_unstable_by_key(|&(i, _)| i);
-                }
             }
         }
     }
@@ -494,46 +733,58 @@ fn collect_affected_rules(
     if dirty.state {
         affected.extend(idx.deps.state_rules.iter().map(|&r| r as usize));
     }
-    let mut fired_desc = vec![false; idx.rules.len()];
-    let mut fired_sib = vec![false; idx.rules.len()];
-    for (subj, desc, sib, keys) in [
-        (
-            &idx.deps.dep_class,
-            &idx.deps.dep_class_desc,
-            &idx.deps.dep_class_sib,
-            &dirty.classes,
-        ),
-        (
-            &idx.deps.dep_id,
-            &idx.deps.dep_id_desc,
-            &idx.deps.dep_id_sib,
-            &dirty.ids,
-        ),
-        (
-            &idx.deps.dep_attr,
-            &idx.deps.dep_attr_desc,
-            &idx.deps.dep_attr_sib,
-            &dirty.attrs,
-        ),
-    ] {
-        for k in keys {
-            let k = k.as_str();
-            if let Some(rules) = desc.get(k) {
-                for &r in rules.iter() {
-                    let r = r as usize;
-                    fired_desc[r] = true;
-                    affected.push(r);
+    let has_attr_keys =
+        !dirty.classes.is_empty() || !dirty.ids.is_empty() || !dirty.attrs.is_empty();
+    let mut fired_desc = if has_attr_keys {
+        vec![false; idx.rules.len()]
+    } else {
+        Vec::new()
+    };
+    let mut fired_sib = if has_attr_keys {
+        vec![false; idx.rules.len()]
+    } else {
+        Vec::new()
+    };
+    if has_attr_keys {
+        for (subj, desc, sib, keys) in [
+            (
+                &idx.deps.dep_class,
+                &idx.deps.dep_class_desc,
+                &idx.deps.dep_class_sib,
+                &dirty.classes,
+            ),
+            (
+                &idx.deps.dep_id,
+                &idx.deps.dep_id_desc,
+                &idx.deps.dep_id_sib,
+                &dirty.ids,
+            ),
+            (
+                &idx.deps.dep_attr,
+                &idx.deps.dep_attr_desc,
+                &idx.deps.dep_attr_sib,
+                &dirty.attrs,
+            ),
+        ] {
+            for k in keys {
+                let k = k.as_str();
+                if let Some(rules) = desc.get(k) {
+                    for &r in rules.iter() {
+                        let r = r as usize;
+                        fired_desc[r] = true;
+                        affected.push(r);
+                    }
                 }
-            }
-            if let Some(rules) = sib.get(k) {
-                for &r in rules.iter() {
-                    let r = r as usize;
-                    fired_sib[r] = true;
-                    affected.push(r);
+                if let Some(rules) = sib.get(k) {
+                    for &r in rules.iter() {
+                        let r = r as usize;
+                        fired_sib[r] = true;
+                        affected.push(r);
+                    }
                 }
-            }
-            if let Some(rules) = subj.get(k) {
-                affected.extend(rules.iter().map(|&r| r as usize));
+                if let Some(rules) = subj.get(k) {
+                    affected.extend(rules.iter().map(|&r| r as usize));
+                }
             }
         }
     }
@@ -583,7 +834,7 @@ impl DomTree {
     where
         F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
     {
-        let trace = std::env::var("DITING_MATCH_TRACE").is_ok();
+        let trace = match_trace_enabled();
         let dirty = self.take_within_match_dirty();
         let current_quirks = self.is_quirks();
         let existing = self.take_within_match_cache();
@@ -617,7 +868,7 @@ impl DomTree {
                     let index = self.compile_rule_index(rule_selectors);
                     let mut probe_ids = Vec::new();
                     let mut cached_nodes = FxHashSet::default();
-                    {
+                    let root_is_detached = {
                         let inner = self.borrow_inner();
                         collect_within_probe_ids_inner(
                             &inner,
@@ -625,7 +876,8 @@ impl DomTree {
                             &mut probe_ids,
                             Some(&mut cached_nodes),
                         );
-                    }
+                        is_detached_root(&inner, root)
+                    };
                     let subtree_count = cached_nodes.len();
                     let mut hits = HashMap::new();
                     let mut pseudo_hits = HashMap::new();
@@ -639,6 +891,7 @@ impl DomTree {
                     let rev = super::next_match_set_rev();
                     self.set_within_match_cache(Box::new(WithinMatchCache {
                         root,
+                        root_is_detached,
                         subtree_count,
                         cached_nodes,
                         cache: MatchCacheBox {
@@ -679,6 +932,7 @@ impl DomTree {
         let rebuild = |tree: &Self,
                        mut cached: Box<WithinMatchCache>|
          -> (Arc<RuleMatchSets>, u64, u64, u8) {
+            cached.cache.index.within_wide_cache = None;
             let mut probe_ids = Vec::new();
             cached.cached_nodes.clear();
             {
@@ -723,6 +977,7 @@ impl DomTree {
             let inner = self.borrow_inner();
             is_detached_root(&inner, root)
         };
+        cached.root_is_detached = root_is_detached;
         let budget = cached.subtree_count.max(64) / 4;
 
         // Fast path 2: for a detached root (fabricated iframe), if every
@@ -768,8 +1023,23 @@ impl DomTree {
             }
         }
 
+        if dirty.structure
+            || !dirty.roots.is_empty()
+            || !dirty.purge_roots.is_empty()
+            || attr_keys_present
+            || dirty.elem_zone_full
+            || dirty.parent_zone_full
+        {
+            cached.cache.index.within_wide_cache = None;
+        }
+
         let stamp_count = dirty.roots.len() + dirty.purge_roots.len();
-        if stamp_count > cached.subtree_count.max(64) {
+        // Repeated `innerHTML` churn on a single container (e.g. TodoMVC
+        // Adding100Items) produces tens of thousands of ephemeral dead nodes
+        // that Pass 1 skips in O(1) via `!live && !was_cached`; let Pass 1's
+        // `purge_seen.len() > budget` gate decide whether real subtree churn
+        // warrants a full rebuild.
+        if stamp_count > cached.subtree_count.max(64).saturating_mul(24) {
             if trace {
                 eprintln!(
                     "[match-trace] WITHIN-REBUILD(stamp-gate) root={} sig={sheet_sig:#x} stamps={stamp_count} nodes={}",
@@ -781,8 +1051,9 @@ impl DomTree {
         }
 
         // Pass 1 — element-scoped: inserted, moved, detached, and freed
-        // subtrees within `root`. Main-document nodes neither attached under
-        // `root` nor previously in `cached_nodes` are skipped in O(1).
+        // subtrees within `root`. Main-document nodes and ephemeral nodes
+        // neither attached under `root` nor previously in `cached_nodes` are
+        // skipped in O(1).
         let mut purge_seen: FxHashSet<usize> = FxHashSet::default();
         let mut probe_seen: FxHashSet<usize> = FxHashSet::default();
         let mut attached: Vec<NodeId> = Vec::new();
@@ -793,8 +1064,11 @@ impl DomTree {
             let desc_cap = budget.saturating_mul(4);
             for &nid in dirty.roots.iter().chain(dirty.purge_roots.iter()) {
                 let live = is_live_inner(&inner, nid);
-                let is_attached = live && match_probe_attached_within(&inner, nid, root);
                 let was_cached = cached.cached_nodes.contains(&nid);
+                if !live && !was_cached {
+                    continue;
+                }
+                let is_attached = live && match_probe_attached_within(&inner, nid, root);
 
                 if !was_cached && !is_attached {
                     if !root_is_detached && live && match_probe_attached_within(&inner, root, nid) {
@@ -873,23 +1147,28 @@ impl DomTree {
         let mut parent_sub: Vec<usize> = Vec::new();
         for &r in &affected {
             let flags = cached.cache.index.rules[r].dep_flags;
-            if flags.zone_unsafe() {
+            if flags.zone_unsafe() || (dirty.state && flags.state()) || (dirty.live && flags.wild())
+            {
                 wide.push(r);
-            } else if dirty.structure && flags.structural() || fired_sib[r] {
+            } else if dirty.structure && flags.structural()
+                || fired_sib.get(r).copied().unwrap_or(false)
+            {
                 if flags.has_desc() {
                     parent_sub.push(r);
                 } else {
                     parent.push(r);
                 }
-            } else if fired_desc[r] || (flags.wild() && flags.wild_inherited()) {
+            } else if fired_desc.get(r).copied().unwrap_or(false)
+                || (flags.wild() && flags.wild_inherited())
+            {
                 subtree.push(r);
             } else {
                 elem.push(r);
             }
         }
 
-        let elem_forced_wide = dirty.state || dirty.live || dirty.elem_zone_full;
-        let parent_forced_wide = dirty.state || dirty.live || dirty.parent_zone_full;
+        let elem_forced_wide = dirty.elem_zone_full;
+        let parent_forced_wide = dirty.parent_zone_full;
         let demote = |want_wide: bool,
                       anchors: &HashSet<NodeId>,
                       rules: &[usize],
@@ -901,7 +1180,19 @@ impl DomTree {
             if want_wide || anchors.is_empty() {
                 return (true, FxHashSet::default(), Vec::new());
             }
-            match build_zone_within(self, anchors, root, root_is_detached, budget, reach) {
+            let inv_owned = (reach == ZoneReach::Subtree)
+                .then(|| cached.cache.index.invalidation.union_for_rules(rules));
+            let inv_ref = inv_owned.as_ref().filter(|set| !set.is_unrestricted());
+            match build_zone_within(
+                self,
+                anchors,
+                &dirty.elem_zones,
+                inv_ref,
+                root,
+                root_is_detached,
+                budget,
+                reach,
+            ) {
                 Some((seen, ids)) => (false, seen, ids),
                 None => (true, FxHashSet::default(), Vec::new()),
             }
@@ -975,8 +1266,8 @@ impl DomTree {
         }
 
         let mut sets = Arc::unwrap_or_clone(cached.cache.sets);
-        let cache_index = &cached.cache.index;
-        let emit_scoped = wide.is_empty();
+        let cache_index = &mut cached.cache.index;
+        let emit_scoped = true;
 
         if !purge_seen.is_empty() {
             if emit_scoped {
@@ -994,11 +1285,20 @@ impl DomTree {
                     purge_sorted_small(rule_hits, &purge_sorted);
                 }
             } else {
+                let (min_p, max_p) = purge_seen
+                    .iter()
+                    .fold((usize::MAX, 0usize), |(mn, mx), &s| (mn.min(s), mx.max(s)));
                 for rule_hits in sets
                     .hits
                     .values_mut()
                     .chain(sets.pseudo_hits.values_mut().flat_map(|s| s.iter_mut()))
                 {
+                    if rule_hits.is_empty()
+                        || rule_hits[rule_hits.len() - 1].0 < min_p
+                        || rule_hits[0].0 > max_p
+                    {
+                        continue;
+                    }
                     rule_hits.retain(|&(i, _)| !purge_seen.contains(&i));
                 }
             }
@@ -1057,26 +1357,20 @@ impl DomTree {
         }
 
         if !no_pass2_work {
-            let empty_seen = FxHashSet::default();
-            reprobe_rules_within(
+            reprobe_wide_rules_within(
                 self,
                 cache_index,
                 &mut sets,
                 root,
                 &wide,
-                true,
-                &empty_seen,
-                &[],
-                false,
+                emit_scoped,
                 &mut on_patch,
             );
             reprobe_rules_within(
                 self,
                 cache_index,
                 &mut sets,
-                root,
                 &elem,
-                false,
                 &elem_seen,
                 &elem_ids,
                 emit_scoped,
@@ -1086,9 +1380,7 @@ impl DomTree {
                 self,
                 cache_index,
                 &mut sets,
-                root,
                 &subtree,
-                false,
                 &subtree_seen,
                 &subtree_ids,
                 emit_scoped,
@@ -1098,9 +1390,7 @@ impl DomTree {
                 self,
                 cache_index,
                 &mut sets,
-                root,
                 &parent,
-                false,
                 &parent_seen,
                 &parent_ids,
                 emit_scoped,
@@ -1110,9 +1400,7 @@ impl DomTree {
                 self,
                 cache_index,
                 &mut sets,
-                root,
                 &parent_sub,
-                false,
                 &parent_sub_seen,
                 &parent_sub_ids,
                 emit_scoped,
@@ -1447,15 +1735,19 @@ mod tests {
         assert!(!tree.match_dirty_any());
         assert!(!tree.within_match_dirty_any());
 
-        // Mutate iframe ONLY: both dirty registries are stamped, main-doc sync
-        // must NOT steal iframe's dirty stamps!
+        // Mutate iframe ONLY: strict epoch/match_dirty isolation ensures main-doc
+        // `match_dirty` is NOT dirtied at all, and main-doc sync leaves iframe's
+        // `within_match_dirty` intact!
         tree.set_attribute_noted(iframe_el, "class", "card hot");
-        assert!(tree.match_dirty_any());
+        assert!(
+            !tree.match_dirty_any(),
+            "detached iframe edit must NOT dirty main-doc match_dirty"
+        );
         assert!(tree.within_match_dirty_any());
 
         let m1 = tree.rule_match_sets_incremental(&main_sels, 1);
+        assert!(Arc::ptr_eq(&m0, &m1), "iframe edit must reuse main-doc Arc");
         assert_eq!(*m1, tree.rule_match_sets(&main_sels));
-        assert!(!tree.match_dirty_any(), "main sync consumed match_dirty");
         assert!(
             tree.within_match_dirty_any(),
             "main sync MUST NOT steal within_match_dirty!"
@@ -1469,17 +1761,20 @@ mod tests {
         assert!(f1.hits.contains_key(&1), "iframe .hot must match");
         assert!(!tree.within_match_dirty_any());
 
-        // Mutate main-doc ONLY: iframe sync must skip outside-only mutations
-        // in O(stamps) (Arc::ptr_eq!) AND must NOT steal main-doc dirty stamps!
+        // Mutate main-doc ONLY: detached iframe `within_match_dirty` stays clean
+        // (ZeroDirtyHit, Arc::ptr_eq!) AND iframe sync must NOT steal main-doc dirty!
         let main_box = tree.get_element_by_id("main-box").unwrap();
         tree.set_attribute_noted(main_box, "class", "card hot");
         assert!(tree.match_dirty_any());
-        assert!(tree.within_match_dirty_any());
+        assert!(
+            !tree.within_match_dirty_any(),
+            "main-doc edit must NOT dirty detached iframe within_match_dirty"
+        );
 
         let f2 = tree.rule_match_sets_within_incremental(&iframe_sels, iframe_root, 2);
         assert_eq!(
             LAST_WITHIN_PATH.with(|c| c.get()),
-            Some(WithinSyncPath::OutsideSkipHit)
+            Some(WithinSyncPath::ZeroDirtyHit)
         );
         assert!(
             Arc::ptr_eq(&f1, &f2),
@@ -1489,6 +1784,18 @@ mod tests {
             tree.match_dirty_any(),
             "iframe sync MUST NOT steal main-doc match_dirty!"
         );
+
+        // Mutate an UNRELATED detached subtree: `within_match_dirty` receives the
+        // detached stamp, and iframe sync skips it via OutsideSkipHit (Arc::ptr_eq!).
+        let other_detached = tree.new_node(mk_el("div", &[("class", "card")]));
+        tree.set_attribute_noted(other_detached, "class", "card hot");
+        assert!(tree.within_match_dirty_any());
+        let f3 = tree.rule_match_sets_within_incremental(&iframe_sels, iframe_root, 2);
+        assert_eq!(
+            LAST_WITHIN_PATH.with(|c| c.get()),
+            Some(WithinSyncPath::OutsideSkipHit)
+        );
+        assert!(Arc::ptr_eq(&f1, &f3));
 
         let m2 = tree.rule_match_sets_incremental(&main_sels, 1);
         assert_eq!(*m2, tree.rule_match_sets(&main_sels));
@@ -1845,5 +2152,697 @@ mod tests {
             "detach must emit PurgeAll opcode 0"
         );
         assert_eq!(*s2, tree.rule_match_sets_within(&sels, &[iframe_root]));
+    }
+
+    #[test]
+    fn within_ephemeral_innerhtml_churn_and_live_change_stay_incremental() {
+        let (tree, iframe_root, iframe_body) = build_host_and_iframe();
+        // 500 decoy pairs = 1,000+ nodes (budget ~250), so 45 surviving items
+        // (~180 nodes) stay under the 25% incremental budget while >4,000
+        // ephemeral nodes are created and freed in the same frame.
+        for _ in 0..500 {
+            let svg = tree.new_node(mk_el("svg", &[("class", "spectrum-Icon")]));
+            let path = tree.new_node(mk_el("path", &[("class", "svg-fill")]));
+            tree.append_child(svg, path);
+            tree.append_child(iframe_body, svg);
+        }
+        let list = tree.new_node(mk_el("ul", &[("class", "todo-list")]));
+        let input_new = tree.new_node(mk_el("input", &[("class", "new-todo"), ("type", "text")]));
+        tree.append_child(iframe_body, input_new);
+        tree.append_child(iframe_body, list);
+
+        let mut sels: Vec<&str> = vec![
+            ".todo-list li",
+            ".todo-list li.completed",
+            ".todo-list li:last-child",
+            ".todo-list li:empty",
+            "input:checked",
+            ".spectrum-Icon:hover",
+            ".spectrum-Icon",
+            ".u0",
+            ".u1",
+            ".u2",
+            ".u3",
+            ".u4",
+        ];
+        sels.extend(std::iter::repeat_n(".svg-fill", 20));
+
+        let s0 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 99);
+        assert_eq!(*s0, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        // Simulate repeated innerHTML churn (1..=45 items) + live control state change.
+        for count in 1..=45usize {
+            while let Some(c) = tree.with_node(list, |n| n.first_child).flatten() {
+                tree.remove(c);
+            }
+            for i in 0..count {
+                let id_str = format!("{i}");
+                let li = tree.new_node(mk_el("li", &[("data-id", &id_str)]));
+                let chk =
+                    tree.new_node(mk_el("input", &[("class", "toggle"), ("type", "checkbox")]));
+                let lbl = tree.new_node(mk_el("label", &[]));
+                let txt = tree.new_node(mk_text(&format!("todo {i}")));
+                tree.append_child(lbl, txt);
+                tree.append_child(li, chk);
+                tree.append_child(li, lbl);
+                tree.append_child(list, li);
+            }
+            tree.note_live_change_for(input_new);
+        }
+
+        let (s1, _, _, mode1) = tree.rule_match_sets_within_incremental_patched(
+            &sels,
+            iframe_root,
+            99,
+            |_, _, _, _| {},
+        );
+        assert_eq!(
+            mode1, 1,
+            "ephemeral innerHTML churn must stay scoped incremental (mode 1)"
+        );
+        assert!(
+            matches!(
+                LAST_WITHIN_PATH.with(|c| c.get()),
+                Some(WithinSyncPath::Incremental(_))
+            ),
+            "expected Incremental after ephemeral churn, got {:?}",
+            LAST_WITHIN_PATH.with(|c| c.get())
+        );
+        assert_eq!(
+            *s1,
+            tree.rule_match_sets_within(&sels, &[iframe_root]),
+            "parity mismatch after ephemeral innerHTML churn"
+        );
+
+        let mut cur = tree.with_node(list, |n| n.first_child).flatten();
+        while let Some(li) = cur {
+            let next = tree.with_node(li, |n| n.next_sibling).flatten();
+            tree.set_attribute_noted(li, "class", "completed");
+            if let Some(chk) = tree.with_node(li, |n| n.first_child).flatten() {
+                tree.with_node_mut(chk, |n| {
+                    if let NodeData::Element { live_checked, .. } = &mut n.data {
+                        *live_checked = Some(true);
+                    }
+                });
+                tree.note_live_change_for(chk);
+            }
+            cur = next;
+        }
+        let (s2, _, _, mode2) = tree.rule_match_sets_within_incremental_patched(
+            &sels,
+            iframe_root,
+            99,
+            |_, _, _, _| {},
+        );
+        assert_eq!(
+            mode2, 1,
+            "completing all items must stay scoped incremental"
+        );
+        assert_eq!(
+            *s2,
+            tree.rule_match_sets_within(&sels, &[iframe_root]),
+            "parity mismatch after completing all items"
+        );
+    }
+
+    #[test]
+    #[ignore = "profiling harness for Speedometer Complex-DOM and NewsSite-Nuxt"]
+    fn profile_complex_dom_and_newssite_match() {
+        use std::path::Path;
+        use std::time::Instant;
+
+        let spd = Path::new(
+            "/Users/sophiehe/.gemini/antigravity-cli/brain/e8815681-9feb-4214-8981-e033ad3a1ea1/scratch/Speedometer",
+        );
+        let preact_dir = spd.join("resources/todomvc/architecture-examples/preact-complex/dist");
+        if !preact_dir.exists() {
+            eprintln!("Speedometer dir missing, skipping");
+            return;
+        }
+        let html = std::fs::read_to_string(preact_dir.join("index.html")).unwrap();
+        let css_app = std::fs::read_to_string(preact_dir.join("app.css")).unwrap();
+        let css_big = std::fs::read_to_string(
+            preact_dir.join("big-dom-with-stacking-context-scrollable.css"),
+        )
+        .unwrap();
+
+        let doc = parse_html(&html);
+        // Reparent into a detached iframe root to mirror Speedometer iframe layout.
+        let host = parse_html("<!DOCTYPE html><html><body></body></html>");
+        let root = host.new_node(mk_el("html", &[]));
+        host.set_subdoc_root(root, true);
+        // Just profile directly on `doc` using its `<html>` element as `within_root` (detached or subdoc).
+        let html_el = doc.query_selector("html").unwrap().unwrap();
+        doc.detach(html_el);
+        doc.set_subdoc_root(html_el, true);
+
+        // Extract selectors roughly like a parsed stylesheet (including the 420 inline <style> tags).
+        let mut raw_sels: Vec<String> = Vec::new();
+        let extract_sels = |css: &str, out: &mut Vec<String>| {
+            let mut rest = css;
+            let mut cleaned = String::with_capacity(css.len());
+            while let Some(s) = rest.find("/*") {
+                cleaned.push_str(&rest[..s]);
+                if let Some(e) = rest[s + 2..].find("*/") {
+                    rest = &rest[s + 2 + e + 2..];
+                } else {
+                    rest = "";
+                    break;
+                }
+            }
+            cleaned.push_str(rest);
+            let mut cur = String::new();
+            let mut depth = 0i32;
+            let mut in_at_block = false;
+            for ch in cleaned.chars() {
+                match ch {
+                    '{' => {
+                        let s = cur.trim();
+                        if depth == 0 && s.starts_with('@') {
+                            in_at_block = s.starts_with("@media") || s.starts_with("@supports");
+                        } else if (depth == 0 || (depth == 1 && in_at_block))
+                            && !s.is_empty()
+                            && !s.starts_with('@')
+                        {
+                            out.push(s.to_string());
+                        }
+                        cur.clear();
+                        depth += 1;
+                    }
+                    '}' => {
+                        depth -= 1;
+                        if depth <= 0 {
+                            depth = 0;
+                            in_at_block = false;
+                        }
+                        cur.clear();
+                    }
+                    ';' if depth == 0 || (depth == 1 && in_at_block) => {
+                        cur.clear();
+                    }
+                    _ => cur.push(ch),
+                }
+            }
+        };
+        extract_sels(&css_app, &mut raw_sels);
+        extract_sels(&css_big, &mut raw_sels);
+        // Append the 420 inline <style> tags.
+        let mut hrest = html.as_str();
+        while let Some(s) = hrest.find("<style>") {
+            let after = &hrest[s + 7..];
+            if let Some(e) = after.find("</style>") {
+                extract_sels(&after[..e], &mut raw_sels);
+                hrest = &after[e + 8..];
+            } else {
+                break;
+            }
+        }
+        let sel_refs: Vec<&str> = raw_sels.iter().map(String::as_str).collect();
+
+        let t0 = Instant::now();
+        let index = doc.compile_rule_index(&sel_refs);
+        let t_compile = t0.elapsed();
+
+        let mut probe_ids = Vec::new();
+        let mut cached_nodes = FxHashSet::default();
+        let t1 = Instant::now();
+        {
+            let inner = doc.borrow_inner();
+            collect_within_probe_ids_inner(
+                &inner,
+                html_el,
+                &mut probe_ids,
+                Some(&mut cached_nodes),
+            );
+        }
+        let t_collect = t1.elapsed();
+
+        let elem_count = {
+            let inner = doc.borrow_inner();
+            probe_ids
+                .iter()
+                .filter(|id| {
+                    inner
+                        .nodes
+                        .get(id.index())
+                        .and_then(Option::as_ref)
+                        .is_some_and(|n| n.is_element())
+                })
+                .count()
+        };
+
+        let mut hits = HashMap::new();
+        let mut pseudo_hits = HashMap::new();
+        let t2 = Instant::now();
+        doc.probe_elements_into(
+            &index,
+            probe_ids.iter().copied(),
+            &mut hits,
+            &mut pseudo_hits,
+        );
+        let t_probe = t2.elapsed();
+
+        let t3 = Instant::now();
+        compact_hit_maps(&mut hits, &mut pseudo_hits);
+        let t_compact = t3.elapsed();
+
+        let total_hit_entries: usize = hits.values().map(Vec::len).sum();
+        let total_pseudo_entries: usize =
+            pseudo_hits.values().map(|p| p[0].len() + p[1].len()).sum();
+        let dup_followers_total: usize = index.dup_followers.values().map(|v| v.len()).sum();
+
+        // Count plan kinds across leaders
+        let (mut n_never, mut n_single, mut n_multi, mut n_chain, mut n_gen, mut n_gen_bloom) =
+            (0, 0, 0, 0, 0, 0);
+        for (ri, rh) in index.rule_hashes.iter().enumerate() {
+            if !index.dup_leader.is_empty() && index.dup_leader[ri] as usize != ri {
+                continue;
+            }
+            match &rh.plain_plan {
+                super::super::fast_match::FastListPlan::Never => n_never += 1,
+                super::super::fast_match::FastListPlan::SingleSimple(..) => n_single += 1,
+                super::super::fast_match::FastListPlan::MultiSimple(..) => n_multi += 1,
+                super::super::fast_match::FastListPlan::SingleChain(..)
+                | super::super::fast_match::FastListPlan::MultiChain(..) => n_chain += 1,
+                super::super::fast_match::FastListPlan::General {
+                    needs_servo_bloom, ..
+                } => {
+                    n_gen += 1;
+                    if *needs_servo_bloom {
+                        n_gen_bloom += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("=== COMPLEX-DOM MATCH PROFILE ===");
+        eprintln!(
+            "rules={} dup_followers={} nodes={} elems={} unkeyed={} unkeyed_gated={} by_tag={} by_class={} by_attr={} by_id={}",
+            sel_refs.len(),
+            dup_followers_total,
+            probe_ids.len(),
+            elem_count,
+            index.buckets.unkeyed.len(),
+            index.buckets.unkeyed_gated.len(),
+            index.buckets.by_tag.len(),
+            index.buckets.by_class.len(),
+            index.buckets.by_attr.len(),
+            index.buckets.by_id.len(),
+        );
+        eprintln!(
+            "plans: never={} single={} multi={} chain={} general={} (needs_servo_bloom={})",
+            n_never, n_single, n_multi, n_chain, n_gen, n_gen_bloom
+        );
+        eprintln!(
+            "hits: matched_rules={} total_hit_entries={} pseudo_entries={}",
+            hits.len(),
+            total_hit_entries,
+            total_pseudo_entries
+        );
+        eprintln!(
+            "timings: compile={:?} collect={:?} probe={:?} compact={:?} TOTAL={:?}",
+            t_compile,
+            t_collect,
+            t_probe,
+            t_compact,
+            t_compile + t_collect + t_probe + t_compact
+        );
+
+        // Top 10 rules by hit count
+        let mut by_hits: Vec<(usize, usize)> = hits.iter().map(|(&ri, v)| (v.len(), ri)).collect();
+        by_hits.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        eprintln!(
+            "Top 10 rules by hit count (total_hit_entries={}):",
+            total_hit_entries
+        );
+        for &(cnt, ri) in by_hits.iter().take(10) {
+            let leader = index.leader_of(ri);
+            let fcnt = index.dup_followers_of(leader).len();
+            eprintln!(
+                "  ri={ri} (leader={leader}, dups={fcnt}) hits={cnt} sel={:?}",
+                &sel_refs[ri][..sel_refs[ri].len().min(80)]
+            );
+        }
+
+        // Top 10 bucket sizes
+        let mut cls_sizes: Vec<(usize, &str)> = index
+            .buckets
+            .by_class
+            .iter()
+            .map(|(k, v)| (v.len(), k.as_str()))
+            .collect();
+        cls_sizes.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        eprintln!(
+            "Top 10 by_class bucket sizes: {:?}",
+            &cls_sizes[..cls_sizes.len().min(10)]
+        );
+        let mut tag_sizes: Vec<(usize, &str)> = index
+            .buckets
+            .by_tag
+            .iter()
+            .map(|(k, v)| (v.len(), k.as_str()))
+            .collect();
+        tag_sizes.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        eprintln!(
+            "Top 10 by_tag bucket sizes: {:?}",
+            &tag_sizes[..tag_sizes.len().min(10)]
+        );
+        eprintln!(
+            "unkeyed rules: {:?}",
+            index
+                .buckets
+                .unkeyed
+                .iter()
+                .map(|&r| sel_refs[r as usize])
+                .collect::<Vec<_>>()
+        );
+
+        // Inspect top General-plan candidate invocations across all 6624 elements
+        {
+            let inner = doc.borrow_inner();
+            let active_state = super::super::fast_match::active_tree_state(&doc);
+            let mut gen_cands = 0usize;
+            let mut gen_state_rej = 0usize;
+            let mut gen_bloom_rej = 0usize;
+            let mut gen_servo_calls = 0usize;
+            let mut simple_cands = 0usize;
+            let mut never_cands = 0usize;
+            let mut total_cands = 0usize;
+            let mut sort_count = 0usize;
+            let mut fast_anc = super::super::invalidation::FastAncestorBloom::new();
+            let mut cands = Vec::new();
+            let mut rule_servo_counts: HashMap<usize, usize> = HashMap::default();
+            for &id in &probe_ids {
+                cands.clear();
+                let Some(Some(n)) = inner.nodes.get(id.index()) else {
+                    continue;
+                };
+                let crate::tree::NodeData::Element { name, .. } = &n.data else {
+                    continue;
+                };
+                let need_sort = index.buckets.probe_element(
+                    n,
+                    name.local.as_str(),
+                    false,
+                    id == html_el,
+                    &mut cands,
+                );
+                if need_sort {
+                    sort_count += 1;
+                    cands.sort_unstable();
+                    cands.dedup();
+                }
+                total_cands += cands.len();
+                let pe = n.parent.filter(|&p| {
+                    inner
+                        .nodes
+                        .get(p.index())
+                        .and_then(Option::as_ref)
+                        .is_some_and(|pn| pn.is_element())
+                });
+                let fa = fast_anc.sync_to_parent_blooms(&inner, pe);
+                for &ri in &cands {
+                    let rh = &index.rule_hashes[ri];
+                    match &rh.plain_plan {
+                        super::super::fast_match::FastListPlan::Never => never_cands += 1,
+                        super::super::fast_match::FastListPlan::SingleSimple(..)
+                        | super::super::fast_match::FastListPlan::MultiSimple(..)
+                        | super::super::fast_match::FastListPlan::SingleChain(..)
+                        | super::super::fast_match::FastListPlan::MultiChain(..) => {
+                            simple_cands += 1
+                        }
+                        &super::super::fast_match::FastListPlan::General {
+                            common_state_mask,
+                            ..
+                        } => {
+                            gen_cands += 1;
+                            if (common_state_mask & !active_state) != 0 {
+                                gen_state_rej += 1;
+                            } else if !fa.matches(
+                                rh.plain_common_mask,
+                                rh.plain_parent_mask,
+                                rh.plain_gp_mask,
+                            ) {
+                                gen_bloom_rej += 1;
+                            } else {
+                                gen_servo_calls += 1;
+                                *rule_servo_counts.entry(ri).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "cand breakdown: total={total_cands} sorts={sort_count} never={never_cands} simple={simple_cands} gen={gen_cands} (state_rej={gen_state_rej} bloom_rej={gen_bloom_rej} servo_calls={gen_servo_calls})"
+            );
+            let mut top_servo: Vec<(usize, usize)> =
+                rule_servo_counts.into_iter().map(|(r, c)| (c, r)).collect();
+            top_servo.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            eprintln!("Top 20 rules reaching Servo matches_selector:");
+            for &(cnt, ri) in top_servo.iter().take(20) {
+                eprintln!("  {cnt}x ri={ri} sel={:?}", sel_refs[ri]);
+            }
+        }
+
+        // === NewsSite-Nuxt incremental match breakdown ===
+        let nuxt_css_path = spd.join("resources/newssite/news-nuxt/dist/_nuxt/entry.4163a698.css");
+        if nuxt_css_path.exists() {
+            let nuxt_css = std::fs::read_to_string(&nuxt_css_path).unwrap();
+            let mut n_raw_sels = Vec::new();
+            extract_sels(&nuxt_css, &mut n_raw_sels);
+            let n_sel_refs: Vec<&str> = n_raw_sels.iter().map(String::as_str).collect();
+            let mut body_html = String::from(
+                r##"<div id="__nuxt"><header class="_header_1"><nav class="_navbar_1">
+                <input type="checkbox" id="_navbar-toggle_19jec_1" class="_navbar-toggle_1">
+                <label for="_navbar-toggle_19jec_1" class="_navbar-label_19jec_19"><div><span><span></span><span></span><span></span></span></div></label>
+                <div class="_navbar-content_19jec_54"><ul class="_navbar-list_1">
+                <li class="_navbar-item_19jec_69">
+                  <input type="checkbox" id="navbar-dropdown-toggle" class="_dropdown-toggle_q5jug_8">
+                  <label for="navbar-dropdown-toggle" class="_dropdown-label_q5jug_21"><div><span><span></span><span></span></span></div></label>
+                  <ul class="_dropdown-content_q5jug_58"><li class="_navbar-dropdown-item_19jec_81"><a href="#us">US</a></li><li class="_navbar-dropdown-item_19jec_81"><a href="#world">World</a></li></ul>
+                </li></ul></div></nav></header><main>"##,
+            );
+            for i in 0..120 {
+                body_html.push_str(&format!(
+                    r##"<article class="_article_1"><div class="_article-header_1"><h2><a href="#a{i}">Headline {i}</a></h2></div><ul class="_article-list_1esiw_153"><li class="_article-list-item_1esiw_161"><span class="text">Body {i}</span></li><li class="_article-list-item_1esiw_161"><span class="text">More {i}</span></li></ul></article>"##
+                ));
+            }
+            body_html.push_str("</main></div>");
+            let ntree = parse_html(&format!(
+                "<!DOCTYPE html><html><body>{body_html}</body></html>"
+            ));
+            let nroot = ntree.query_selector("html").unwrap().unwrap();
+            let toggle = ntree
+                .query_selector("#navbar-dropdown-toggle")
+                .unwrap()
+                .unwrap();
+            ntree.detach(nroot);
+            ntree.set_subdoc_root(nroot, true);
+
+            let _ = ntree.rule_match_sets_within_incremental_patched(
+                &n_sel_refs,
+                nroot,
+                0x9999,
+                |_, _, _, _| {},
+            );
+
+            // Benchmark 150x live_checked toggles (exact NewsSite-Nuxt benchmark loop)
+            let mut checked = false;
+            let t_150 = Instant::now();
+            for _ in 0..150 {
+                checked = !checked;
+                ntree.with_node_mut(toggle, |n| {
+                    if let crate::tree::NodeData::Element { live_checked, .. } = &mut n.data {
+                        *live_checked = Some(checked);
+                    }
+                });
+                ntree.note_live_change_for(toggle);
+                let _ = ntree.rule_match_sets_within_incremental_patched(
+                    &n_sel_refs,
+                    nroot,
+                    0x9999,
+                    |_, _, _, _| {},
+                );
+            }
+            let d_150 = t_150.elapsed();
+            // Verify 100% bit-for-bit parity after 150 toggles
+            let final_sets = ntree.rule_match_sets_within_incremental(&n_sel_refs, nroot, 0x9999);
+            assert_eq!(
+                *final_sets,
+                ntree.rule_match_sets_within(&n_sel_refs, &[nroot])
+            );
+            eprintln!(
+                "=== NEWSSITE-NUXT 150x MATCH: total={:?} ({:?}/step) ===",
+                d_150,
+                d_150 / 150
+            );
+
+            // Inspect affected & wide rules on 1 note_live_change_for(toggle)
+            ntree.note_live_change_for(toggle);
+            let nidx = ntree.compile_rule_index(&n_sel_refs);
+            let fake_dirty = MatchDirty {
+                live: true,
+                state: true,
+                ..Default::default()
+            };
+            let (aff, _, _) = collect_affected_rules(&nidx, &fake_dirty);
+            eprintln!(
+                "=== NEWSSITE-NUXT LIVE+STATE AFFECTED RULES ({}) ===",
+                aff.len()
+            );
+            for &r in &aff {
+                let f = nidx.rules[r].dep_flags;
+                let plan_state = match nidx.rule_hashes[r].plain_plan {
+                    super::super::fast_match::FastListPlan::General {
+                        common_state_mask, ..
+                    } => common_state_mask,
+                    _ => 0,
+                };
+                eprintln!(
+                    "  ri={r} state={} wild={} zu={} plan_state_mask={} sel={:?}",
+                    f.state(),
+                    f.wild(),
+                    f.zone_unsafe(),
+                    plan_state,
+                    &n_sel_refs[r][..n_sel_refs[r].len().min(100)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_chain_unkeyed_gated_and_within_wide_cache_parity() {
+        let (tree, iframe_root, iframe_body) = build_host_and_iframe();
+        tree.set_attribute_noted(iframe_root, "dir", "ltr");
+        // Nested tree exercising child+descendant backtracking (`div.a > span.b a.c`),
+        // direct-parent & grandparent Bloom rejection, `:not(:root)`, `unkeyed_gated`,
+        // and `WithinWideCache` across live/state/attr/structure transitions.
+        let grp = tree.new_node(mk_el("div", &[("class", "filter-group")]));
+        let d1 = tree.new_node(mk_el("div", &[("class", "a")]));
+        let d2 = tree.new_node(mk_el("div", &[]));
+        let sp_outer = tree.new_node(mk_el("span", &[("class", "b")]));
+        let mid = tree.new_node(mk_el("section", &[]));
+        let sp_inner = tree.new_node(mk_el("span", &[("class", "b")]));
+        let link = tree.new_node(mk_el("a", &[("class", "c icon")]));
+        let chk1 = tree.new_node(mk_el(
+            "input",
+            &[("id", "tog1"), ("type", "checkbox"), ("class", "tog")],
+        ));
+        let panel1 = tree.new_node(mk_el("div", &[("class", "panel")]));
+        let btn1 = tree.new_node(mk_el("button", &[("class", "btn")]));
+        let btn2 = tree.new_node(mk_el("button", &[("class", "btn")]));
+
+        tree.append_child(iframe_body, grp);
+        tree.append_child(grp, d2);
+        tree.append_child(d2, d1);
+        tree.append_child(d1, sp_outer);
+        tree.append_child(sp_outer, mid);
+        tree.append_child(mid, sp_inner);
+        tree.append_child(sp_inner, link);
+        tree.append_child(d1, chk1);
+        tree.append_child(d1, panel1);
+        tree.append_child(iframe_body, btn1);
+        tree.append_child(iframe_body, btn2);
+        for _ in 0..80 {
+            let pad = tree.new_node(mk_el("p", &[("class", "pad")]));
+            tree.append_child(iframe_body, pad);
+        }
+
+        let sels = [
+            // FastChainRule (child + descendant + backtracking + MultiChain + :not(:root))
+            "[dir=ltr] div.a > span.b a.c",
+            "div.a > span.b a.c",
+            ".icon:not(:root)",
+            "html:not(:root)",
+            ".icon, .a .c, .b > .c",
+            // Unkeyed gated (`>` chain + `:focus`)
+            ".filter-group > div > div > :last-child",
+            ".filter-group > div > *",
+            ".filter-group :focus",
+            // Dead unboxed pseudo rule (must be dropped from buckets)
+            "input::placeholder",
+            // Wide state/live rules exercising WithinWideCache & active-state pruning
+            ".btn:hover",
+            ".btn:focus",
+            "#tog1:checked ~ .panel",
+            ".tog:checked ~ .panel",
+            ".pad",
+        ];
+
+        // Cold build parity.
+        let s0 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 77);
+        assert_eq!(*s0, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        // `div.a > span.b a.c` must match `link` via higher `d1 > sp_outer` (backtracking past `mid > sp_inner`!).
+        assert!(
+            s0.hits
+                .get(&1)
+                .is_some_and(|v| v.iter().any(|&(i, _)| i == link.index())),
+            "backtracking chain `div.a > span.b a.c` must match `link`"
+        );
+        // `html:not(:root)` must NOT match `iframe_root` (`is_root == true`).
+        assert!(
+            !s0.hits.contains_key(&3),
+            "html:not(:root) must not match subdoc_root"
+        );
+        // `.icon:not(:root)` MUST match `link`.
+        assert!(
+            s0.hits
+                .get(&2)
+                .is_some_and(|v| v.iter().any(|&(i, _)| i == link.index()))
+        );
+
+        // Repeated live_checked toggles populate & hit WithinWideCache with exact parity.
+        for toggle_val in [true, false, true, false] {
+            tree.with_node_mut(chk1, |n| {
+                if let NodeData::Element { live_checked, .. } = &mut n.data {
+                    *live_checked = Some(toggle_val);
+                }
+            });
+            tree.note_live_change_for(chk1);
+            let got = tree.rule_match_sets_within_incremental(&sels, iframe_root, 77);
+            assert_eq!(
+                *got,
+                tree.rule_match_sets_within(&sels, &[iframe_root]),
+                "live_checked={toggle_val} parity mismatch"
+            );
+            assert_eq!(got.hits.contains_key(&11), toggle_val);
+            assert_eq!(got.hits.contains_key(&12), toggle_val);
+        }
+
+        // Focus moves from None -> btn1 -> btn2 -> None (active_state stays FOCUS between btn1 and btn2!).
+        for foc in [Some(btn1), Some(btn2), Some(link), None] {
+            tree.set_focused_node(foc);
+            let got = tree.rule_match_sets_within_incremental(&sels, iframe_root, 77);
+            assert_eq!(
+                *got,
+                tree.rule_match_sets_within(&sels, &[iframe_root]),
+                "focus={foc:?} parity mismatch"
+            );
+        }
+
+        // Hover on btn1 then clear.
+        tree.set_hovered_node(Some(btn1));
+        let h1 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 77);
+        assert_eq!(*h1, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert!(h1.hits.contains_key(&9));
+        tree.set_hovered_node(None);
+        let h2 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 77);
+        assert_eq!(*h2, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert!(!h2.hits.contains_key(&9));
+
+        // Adding a new `.panel` sibling invalidates WithinWideCache cleanly!
+        let panel2 = tree.new_node(mk_el("div", &[("class", "panel")]));
+        tree.append_child(d1, panel2);
+        tree.with_node_mut(chk1, |n| {
+            if let NodeData::Element { live_checked, .. } = &mut n.data {
+                *live_checked = Some(true);
+            }
+        });
+        tree.note_live_change_for(chk1);
+        let after_add = tree.rule_match_sets_within_incremental(&sels, iframe_root, 77);
+        assert_eq!(
+            *after_add,
+            tree.rule_match_sets_within(&sels, &[iframe_root])
+        );
+        assert_eq!(after_add.hits.get(&11).map(Vec::len), Some(2));
     }
 }

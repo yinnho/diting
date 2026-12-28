@@ -3,7 +3,10 @@
 //! per-element cascade memo. Split from tree.rs (god-file ratchet,
 //! ARCHITECTURE.md §6 P2).
 
-use super::{DomTree, MatchCacheBox, MatchDirty, NodeId, WithinMatchCache};
+use super::{
+    DIRTY_LAYOUT_SELF, DIRTY_STYLE_SELF, DIRTY_STYLE_SUBTREE, DomTree, DomTreeInner, MatchCacheBox,
+    MatchDirty, Node, NodeId, WithinMatchCache,
+};
 
 #[inline]
 fn attr_may_affect_intrinsic_geometry(name: &str) -> bool {
@@ -26,6 +29,143 @@ fn attr_may_affect_intrinsic_geometry(name: &str) -> bool {
             | "dir"
             | "media"
     )
+}
+
+/// True for SVG-namespace descendant elements (`<path>`, `<rect>`, `<line>`,
+/// `<g>`, `<text>`, etc.) whose geometry/paint attributes are consumed directly
+/// by `diting_layout::svg` rather than HTML Taffy layout (`<svg>` itself and
+/// `<foreignObject>` are excluded).
+#[inline]
+fn is_svg_descendant_element(node: &Node) -> bool {
+    node.as_element().is_some_and(|e| {
+        e.ns == diting_html5ever::ns!(svg) && !matches!(e.local.as_str(), "svg" | "foreignObject")
+    })
+}
+
+/// Pure SVG geometry and paint attributes NOT read directly by
+/// `diting_css::cascade` (`clip-path`, `style`, `class`, `id`, `dir`, `lang`,
+/// `hidden`, `open`, `popover`, `href` are intentionally excluded).
+/// Any CSS rule selecting `[d]`, `[transform]`, `[width]`, etc. still fires
+/// via `MatchDirty::attr_change` -> `sync_buckets_patched` -> `mark_style_dirty`.
+#[inline]
+fn is_svg_non_style_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "d" | "transform"
+            | "points"
+            | "x"
+            | "y"
+            | "x1"
+            | "y1"
+            | "x2"
+            | "y2"
+            | "dx"
+            | "dy"
+            | "cx"
+            | "cy"
+            | "r"
+            | "rx"
+            | "ry"
+            | "width"
+            | "height"
+            | "fill"
+            | "fill-opacity"
+            | "fill-rule"
+            | "stroke"
+            | "stroke-width"
+            | "stroke-opacity"
+            | "stroke-dasharray"
+            | "stroke-dashoffset"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "stroke-miterlimit"
+            | "opacity"
+            | "text-anchor"
+            | "dominant-baseline"
+            | "alignment-baseline"
+            | "offset"
+            | "stop-color"
+            | "stop-opacity"
+            | "shape-rendering"
+            | "vector-effect"
+            | "rotate"
+            | "pathLength"
+            | "viewBox"
+            | "preserveAspectRatio"
+            | "gradientTransform"
+            | "patternTransform"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "paint-order"
+            | "fx"
+            | "fy"
+            | "fr"
+    )
+}
+
+#[inline]
+fn attr_dirty_flags(name: &str) -> u8 {
+    let mut flags = DIRTY_STYLE_SELF;
+    let mut buf = [0u8; 24];
+    let lower: &str = if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        name
+    } else if name.len() <= buf.len() {
+        for (dst, &b) in buf.iter_mut().zip(name.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&buf[..name.len()]).unwrap_or(name)
+    } else {
+        return flags;
+    };
+    match lower {
+        "style" | "src" | "srcset" | "width" | "height" | "value" | "placeholder" | "rows"
+        | "cols" | "size" | "colspan" | "rowspan" | "type" | "multiple" | "media" | "hidden"
+        | "checked" | "selected" | "align" | "valign" | "bgcolor" | "color" | "face" => {
+            flags |= DIRTY_LAYOUT_SELF;
+        }
+        "cellpadding" | "cellspacing" | "border" | "rules" | "frame" | "open" | "disabled"
+        | "start" | "reversed" | "dir" | "lang" => {
+            flags |= DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF;
+        }
+        _ => {}
+    }
+    flags
+}
+
+/// Directly stamp per-node dirty bits and route `MatchDirty` to the exact
+/// main-doc vs detached/iframe scope with zero temporary `MatchDirty`
+/// allocation and O(1) deduplication of repeated non-`class`/`id` attr names.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn stamp_attr_dirty_direct(
+    inner: &mut DomTreeInner,
+    id: NodeId,
+    parent: Option<NodeId>,
+    conn: bool,
+    name: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    is_svg_desc: bool,
+) {
+    if !(is_svg_desc && is_svg_non_style_attr(name)) {
+        let flags = attr_dirty_flags(name);
+        super::dirty_bits::mark_dirty_inner(inner, id, flags);
+    }
+    let can_dedup_attr = old != new
+        && !name.eq_ignore_ascii_case("class")
+        && !name.eq_ignore_ascii_case("id")
+        && !name.contains(':');
+    super::dirty_bits::stamp_match_dirty_scoped(inner, conn, |d| {
+        if can_dedup_attr {
+            if !d.full && !d.attrs.iter().rev().any(|a| a.eq_ignore_ascii_case(name)) {
+                d.attr_change(name, old, new);
+            }
+        } else {
+            d.attr_change(name, old, new);
+        }
+        d.attr_zone(id, parent);
+    });
 }
 
 impl DomTree {
@@ -114,62 +254,51 @@ impl DomTree {
             inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
         }
         let is_live = inner.generations.get(id.index()).copied() == Some(id.generation());
-        if !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some() {
-            if !Self::is_connected_inner(&inner, id) {
-                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                if attr_may_affect_intrinsic_geometry(name) {
-                    inner.within_structure_epoch_gen =
-                        inner.within_structure_epoch_gen.wrapping_add(1);
-                }
-                if is_live
-                    && inner
-                        .nodes
-                        .get(id.index())
-                        .and_then(|n| n.as_ref())
-                        .is_some_and(super::style_epoch::is_stylesheet_element)
-                {
-                    inner.within_stylesheet_epoch_gen =
-                        inner.within_stylesheet_epoch_gen.wrapping_add(1);
-                }
-            }
+        let (parent, is_ss_elem, is_svg_desc) = if is_live {
+            inner
+                .nodes
+                .get(id.index())
+                .and_then(|n| n.as_ref())
+                .map(|n| {
+                    (
+                        n.parent,
+                        super::style_epoch::is_stylesheet_element(n),
+                        is_svg_descendant_element(n),
+                    )
+                })
+                .unwrap_or((None, false, false))
         } else {
+            (None, false, false)
+        };
+        let has_match_cache = inner.has_any_match_cache();
+        let need_conn =
+            has_match_cache || !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();
+        let conn = if need_conn {
+            Self::is_connected_inner(&inner, id)
+        } else {
+            false
+        };
+        if !conn {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-            if attr_may_affect_intrinsic_geometry(name) {
+            if !is_svg_desc && attr_may_affect_intrinsic_geometry(name) {
                 inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
             }
-            if is_live
-                && inner
-                    .nodes
-                    .get(id.index())
-                    .and_then(|n| n.as_ref())
-                    .is_some_and(super::style_epoch::is_stylesheet_element)
-            {
+            if is_ss_elem {
                 inner.within_stylesheet_epoch_gen =
                     inner.within_stylesheet_epoch_gen.wrapping_add(1);
             }
         }
-        if inner.has_any_match_cache() {
-            let parent = if is_live {
-                inner
-                    .nodes
-                    .get(id.index())
-                    .and_then(|n| n.as_ref())
-                    .and_then(|n| n.parent)
-            } else {
-                None
-            };
-            inner.stamp_match_dirty(|d| {
-                d.attr_change(name, old, new);
-                d.attr_zone(id, parent);
-            });
+        if has_match_cache {
+            stamp_attr_dirty_direct(&mut inner, id, parent, conn, name, old, new, is_svg_desc);
         }
     }
 
     /// Single-borrow null-namespace attribute write for the hot `className` /
     /// `setAttribute` path. Skips `old: Option<String>` allocation and
     /// `MatchDirty` work whenever `need_old` is false and `match_cache` is
-    /// absent, updates `inline_style_count`/`stylesheet_epoch_gen` inline, and
-    /// optionally returns shadow-including connectivity in the same borrow.
+    /// absent, skips all invalidation on byte-identical rewrites, updates
+    /// `inline_style_count`/`stylesheet_epoch_gen` inline, and optionally
+    /// returns shadow-including connectivity in the same borrow.
     pub fn set_attribute_fast(
         &self,
         id: NodeId,
@@ -183,26 +312,50 @@ impl DomTree {
             return (None, false);
         }
         let has_match_cache = inner.has_any_match_cache();
+        let has_real_match_cache =
+            inner.match_cache.is_some() || inner.within_match_cache.is_some();
         let track_style_attr = name.eq_ignore_ascii_case("style");
         let is_id_attr = name == "id";
-        let (old, parent, was_style_attr, now_style_attr, is_ss_elem) = {
+        let need_old_for_match = has_real_match_cache
+            && (name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("id"));
+        let (unchanged, old, parent, was_style_attr, now_style_attr, is_ss_elem, is_svg_desc) = {
             let Some(Some(node)) = inner.nodes.get_mut(id.index()) else {
                 return (None, false);
             };
-            let was_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
-            let ss_el = super::style_epoch::is_stylesheet_element(node);
-            let old = if is_id_attr {
-                node.get_attribute_ns("", "id").map(str::to_string)
-            } else if need_old || has_match_cache {
-                node.get_attribute(name).map(str::to_string)
+            if node.get_attribute(name) == Some(value) {
+                let old_ret = if is_id_attr {
+                    node.get_attribute_ns("", "id").map(str::to_string)
+                } else if need_old {
+                    Some(value.to_string())
+                } else {
+                    None
+                };
+                (true, old_ret, node.parent, false, false, false, false)
             } else {
-                None
-            };
-            let parent = node.parent;
-            node.set_attribute_str(name, value);
-            let now_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
-            (old, parent, was_sa, now_sa, ss_el)
+                let was_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
+                let ss_el = super::style_epoch::is_stylesheet_element(node);
+                let svg_desc = is_svg_descendant_element(node);
+                let old = if is_id_attr {
+                    node.get_attribute_ns("", "id").map(str::to_string)
+                } else if need_old || need_old_for_match {
+                    node.get_attribute(name).map(str::to_string)
+                } else {
+                    None
+                };
+                let parent = node.parent;
+                node.set_attribute_str(name, value);
+                let now_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
+                (false, old, parent, was_sa, now_sa, ss_el, svg_desc)
+            }
         };
+        if unchanged {
+            let conn = if check_conn {
+                Self::is_connected_inner(&inner, id)
+            } else {
+                false
+            };
+            return (old, conn);
+        }
         if let Some(rev) = inner.attr_revs.get_mut(id.index()) {
             *rev = rev.wrapping_add(1);
         }
@@ -210,12 +363,6 @@ impl DomTree {
             super::id_index::update_id_index_inner(&mut inner, id, old.as_deref(), Some(value));
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
-        if has_match_cache {
-            inner.stamp_match_dirty(|d| {
-                d.attr_change(name, old.as_deref(), Some(value));
-                d.attr_zone(id, parent);
-            });
-        }
         let style_attr_changed = was_style_attr != now_style_attr;
         let need_within_check =
             !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();
@@ -232,7 +379,7 @@ impl DomTree {
                 }
             } else {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                if attr_may_affect_intrinsic_geometry(name) {
+                if !is_svg_desc && attr_may_affect_intrinsic_geometry(name) {
                     inner.within_structure_epoch_gen =
                         inner.within_structure_epoch_gen.wrapping_add(1);
                 }
@@ -242,11 +389,11 @@ impl DomTree {
                 }
             }
             anc.connected
-        } else if check_conn || need_within_check {
+        } else if check_conn || need_within_check || has_match_cache {
             let c = Self::is_connected_inner(&inner, id);
             if !c {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                if attr_may_affect_intrinsic_geometry(name) {
+                if !is_svg_desc && attr_may_affect_intrinsic_geometry(name) {
                     inner.within_structure_epoch_gen =
                         inner.within_structure_epoch_gen.wrapping_add(1);
                 }
@@ -254,11 +401,30 @@ impl DomTree {
             c
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-            if attr_may_affect_intrinsic_geometry(name) {
+            if !is_svg_desc && attr_may_affect_intrinsic_geometry(name) {
                 inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
             }
             false
         };
+        if has_match_cache {
+            // For non-class/id attrs where `old` wasn't allocated, `unchanged == false`
+            // already guarantees `old != Some(value)`.
+            let old_for_dirty = if need_old_for_match || is_id_attr || need_old {
+                old.as_deref()
+            } else {
+                None
+            };
+            stamp_attr_dirty_direct(
+                &mut inner,
+                id,
+                parent,
+                conn,
+                name,
+                old_for_dirty,
+                Some(value),
+                is_svg_desc,
+            );
+        }
         (old, conn)
     }
 
@@ -321,14 +487,9 @@ impl DomTree {
         old
     }
 
-    /// Hover/active/focus moved (tree/state.rs): only rules using those
-    /// pseudo-classes re-match, document-wide (`:focus-within`, `:hover`
-    /// up the chain and every descendant-combinator subject under it).
-    pub(crate) fn note_state_change(&self) {
-        let mut inner = self.inner.borrow_mut();
-        inner.stamp_match_dirty(|d| d.state = true);
-    }
-
+    /// Hover/active/focus/target moved (tree/state.rs): only rules using those
+    /// pseudo-classes re-match (`:focus-within`, `:hover`, `:target`) in the
+    /// affected scope(s).
     pub(crate) fn note_state_change_scoped(&self, affects_main: bool, affects_within: bool) {
         let mut inner = self.inner.borrow_mut();
         if affects_main && inner.match_cache.is_some() {
@@ -382,8 +543,120 @@ impl DomTree {
         });
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
-        inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+        inner.bump_main_layout_epoch();
         inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
         inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+    }
+
+    /// Scoped variant of [`Self::note_live_change`] for a known form-control
+    /// target `id`: routes selector invalidation strictly to `id`'s document
+    /// scope and stamps only `id` (never `<html>` / `DIRTY_STYLE_SUBTREE`) so
+    /// sibling `:checked ~ ...` rules re-match incrementally without forcing a
+    /// full-tree style walk or root layout invalidation.
+    pub fn note_live_change_for(&self, id: NodeId) {
+        let mut inner = self.inner.borrow_mut();
+        let conn = Self::is_connected_inner(&inner, id);
+        super::dirty_bits::stamp_match_dirty_scoped(&mut inner, conn, |d| {
+            d.live = true;
+            d.state = true;
+        });
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+        );
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+        if conn {
+            inner.bump_main_layout_epoch();
+        } else {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse_html;
+    use crate::tree::DIRTY_ALL_MASK;
+
+    #[test]
+    fn unchanged_set_attribute_fast_skips_invalidation_but_returns_old() {
+        let tree = parse_html("<html><body><div id='a' data-k='v1'></div></body></html>");
+        let div = tree.get_element_by_id("a").unwrap();
+        let rules = ["[data-k='v2']"];
+        let _ = tree.rule_match_sets_incremental(&rules, 1);
+        tree.clear_dirty_subtree(tree.document(), DIRTY_ALL_MASK);
+
+        let m0 = tree.mutation_epoch();
+        let (old, _) = tree.set_attribute_fast(div, "data-k", "v1", true, false);
+        assert_eq!(old.as_deref(), Some("v1"));
+        assert_eq!(
+            tree.mutation_epoch(),
+            m0,
+            "identical write must not bump mutation_epoch"
+        );
+        assert!(
+            !tree.match_dirty_any(),
+            "identical write must not dirty match cache"
+        );
+        assert_eq!(
+            tree.dirty_bits(div),
+            0,
+            "identical write must not set dirty bits"
+        );
+
+        // Changing value MUST invalidate cleanly.
+        let (old2, _) = tree.set_attribute_fast(div, "data-k", "v2", false, false);
+        assert_eq!(old2, None);
+        assert!(tree.mutation_epoch() > m0);
+        assert!(tree.match_dirty_any());
+        assert_ne!(tree.dirty_bits(div) & DIRTY_STYLE_SELF, 0);
+    }
+
+    #[test]
+    fn svg_descendant_geom_attrs_stay_incremental_without_style_dirty_or_vec_overflow() {
+        let tree = parse_html(
+            "<html><body><svg id='s' width='400' height='200'>\
+             <g id='g'><path id='p' d='M0 0'/><rect id='r' x='0' y='0' width='10' height='10'/></g>\
+             </svg></body></html>",
+        );
+        let svg = tree.get_element_by_id("s").unwrap();
+        let path = tree.get_element_by_id("p").unwrap();
+        let rect = tree.get_element_by_id("r").unwrap();
+        let rules = ["[d='M9 9']", "svg[width='500']"];
+        let _ = tree.rule_match_sets_incremental(&rules, 1);
+        tree.enable_dirty_tracking();
+        tree.clear_dirty_subtree(tree.document(), DIRTY_ALL_MASK);
+
+        // 5,000 SVG geometry writes must NOT overflow MatchDirty::attrs to `full`
+        // and must NOT stamp DIRTY_STYLE_SELF/DIRTY_LAYOUT_SELF on SVG descendants.
+        for i in 0..5_000 {
+            let d = format!("M0 {i}");
+            let _ = tree.set_attribute_fast(path, "d", &d, false, false);
+            let w = format!("{}", 10 + (i % 50));
+            let _ = tree.set_attribute_fast(rect, "width", &w, false, false);
+        }
+        assert_eq!(tree.dirty_bits(path), 0);
+        assert_eq!(tree.dirty_bits(rect), 0);
+        assert!(
+            !tree.inner.borrow().match_dirty.full,
+            "deduped attrs must not overflow to full"
+        );
+
+        // A CSS selector targeting `[d='M9 9']` STILL matches via MatchDirty.
+        let _ = tree.set_attribute_fast(path, "d", "M9 9", false, false);
+        let sets = tree.rule_match_sets_incremental(&rules, 1);
+        assert!(
+            sets.hits
+                .get(&0)
+                .is_some_and(|h| h.iter().any(|&(s, _)| s == path.index()))
+        );
+
+        // Mutating `<svg width>` itself STILL marks `<svg>` layout+style dirty!
+        let _ = tree.set_attribute_fast(svg, "width", "500", false, false);
+        assert_ne!(tree.dirty_bits(svg) & DIRTY_LAYOUT_SELF, 0);
+        assert_ne!(tree.dirty_bits(svg) & DIRTY_STYLE_SELF, 0);
     }
 }

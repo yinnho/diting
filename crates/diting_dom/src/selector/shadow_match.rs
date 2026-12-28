@@ -154,6 +154,9 @@ impl DomTree {
                                 matched_selector_specificity(list, &rh.plain, element, ctx, false)
                         {
                             record_hit(hits.entry(ri).or_default(), desc_id.index(), spec);
+                            for &f in index.dup_followers_of(ri) {
+                                record_hit(hits.entry(f).or_default(), desc_id.index(), spec);
+                            }
                         }
                         if let Some(routing) = index.rules[ri].routing.as_ref() {
                             let slots = [
@@ -171,6 +174,13 @@ impl DomTree {
                                         desc_id.index(),
                                         spec,
                                     );
+                                    for &f in index.dup_followers_of(ri) {
+                                        record_hit(
+                                            &mut pseudo_hits.entry(f).or_default()[slot],
+                                            desc_id.index(),
+                                            spec,
+                                        );
+                                    }
                                 }
                             }
                         }
