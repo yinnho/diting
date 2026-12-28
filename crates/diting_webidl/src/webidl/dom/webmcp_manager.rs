@@ -505,8 +505,12 @@ fn tm_register_tool_inner<'s>(
         Some(sig) => Some(sig),
         None => to_signal(s, g, tool_val, WHAT_TM_REGISTER)?,
     };
-    // Support `exposedTo` in `options`, or `exposedToOrigins` / `exposedTo` on `tool`.
+    // Support `exposedToOrigins` / `exposedTo` in either `options` (`index.bs`) or `tool` (Chrome 162 / #392).
     let exposed_raw = if let Some(oo) = as_obj(opts_val)
+        && let Some(ev) = get_prop(s, oo, "exposedToOrigins").filter(|v| !v.is_undefined())
+    {
+        str_seq(s, ev, "exposedToOrigins")?
+    } else if let Some(oo) = as_obj(opts_val)
         && let Some(ev) = get_prop(s, oo, "exposedTo").filter(|v| !v.is_undefined())
     {
         str_seq(s, ev, "exposedTo")?
