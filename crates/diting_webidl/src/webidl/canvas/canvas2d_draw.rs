@@ -6,7 +6,11 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use std::cell::Cell;
 use v8::{Local, PropertyAttribute};
 
-use super::canvas2d_clip::C2dClip;
+use super::canvas2d_circle::{
+    try_fast_clear_rect_native, try_fast_fill_native, try_fast_fill_native_rule,
+    try_fast_fill_rect_native, try_fast_stroke_native,
+};
+use super::canvas2d_clip::{C2dClip, c2d_clip_native};
 use super::canvas2d_fast_api::{
     c2d_clear_rect_impl, c2d_clip_impl, c2d_fill_impl, c2d_fill_rect_impl, c2d_restore_impl,
     c2d_save_impl, c2d_stroke_impl, read_color_prop_cached, read_f64_istr,
@@ -16,9 +20,9 @@ use super::canvas2d_gpu::{
     materialize_deferred_p2d_native, try_defer_path_op, try_gpu_stroke_rect,
 };
 use super::canvas2d_raster::{
-    BlendStyle, MAX_C2D_BYTES, c2d_ab_of, c2d_draw_image_blit, c2d_id_of, c2d_put_image_data,
-    extract_subs, inv_pt, mark_c2d_dirty_native, mul_mat, read_mat_native, stamp_seg, tp_pt,
-    with_c2d_native, with_c2d_native_mut, write_mat_native,
+    BlendStyle, MAX_C2D_BYTES, c2d_ab_of, c2d_draw_image_blit, c2d_id_fast, c2d_id_of,
+    c2d_put_image_data, extract_subs, inv_pt, mark_c2d_dirty_native, mul_mat, read_mat_native,
+    stamp_seg, tp_pt, with_c2d_native, with_c2d_native_mut, write_mat_native,
 };
 pub(crate) use super::canvas2d_raster::{c2d_state, init_c2d_state, js_round};
 use super::path2d::{hit_test_path, hit_test_stroke, is_path2d_like, parse_c2d_path_cmd};
@@ -243,8 +247,29 @@ webidl_cb!(fn cb_c2d_path_fwd(scope, args) -> Option<()> {
     {
         return None;
     }
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
+    // Single-borrow CPU fast path for packed Canvas2D wrappers: skips `global`,
+    // `c2d_state`, and `GPU_CANVAS_NONEMPTY` TLS during Ignition/Sparkplug warmup.
+    if let Some(c2d_id) = c2d_id_fast(this) {
+        let cmd = match op {
+            0 => Some(super::path2d::C2dPathCmd::Clear),
+            3 => Some(super::path2d::C2dPathCmd::ClosePath),
+            _ => parse_c2d_path_cmd(scope, iface, op, &args),
+        };
+        let cmd = cmd?;
+        let done = with_c2d_native_mut(c2d_id, |ns| {
+            if ns.gpu_active || ns.p2d_deferred {
+                return false;
+            }
+            ns.exec_path_cmd(cmd);
+            true
+        })
+        .unwrap_or(false);
+        if done {
+            return None;
+        }
+    }
+    let global = scope.get_current_context().global(scope);
     let st = c2d_state(scope, global, this)?;
     if try_defer_path_op(scope, global, st, op, &args) {
         return None;
@@ -291,8 +316,150 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         {
             return None;
         }
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
+    // Single-borrow native fast paths for packed Canvas2D wrappers: bypasses
+    // `global`, `c2d_state`, `c2d_ab_of`, `get_backing_store`, and 6 redundant
+    // `_tlv_get_addr` TLS borrows during Ignition/Sparkplug/Maglev warmup.
+    if let Some(c2d_id) = c2d_id_fast(this) {
+        match op {
+            14 => {
+                let argc = args.length();
+                if argc == 0 {
+                    if try_fast_fill_native(c2d_id) {
+                        return None;
+                    }
+                } else if argc == 1 {
+                    let a0 = args.get(0);
+                    if a0.is_undefined() {
+                        if try_fast_fill_native(c2d_id) {
+                            return None;
+                        }
+                    } else if let Ok(s) = Local::<v8::String>::try_from(a0) {
+                        let mut buf = [0u8; 16];
+                        let evenodd = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut buf)
+                            .is_some_and(|r| r == "evenodd");
+                        if try_fast_fill_native_rule(c2d_id, evenodd) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            15 => {
+                if (args.length() == 0 || args.get(0).is_undefined())
+                    && try_fast_stroke_native(c2d_id)
+                {
+                    return None;
+                }
+            }
+            16 => {
+                if args.length() == 0 || args.get(0).is_undefined() {
+                    let _ = with_c2d_native_mut(c2d_id, |ns| {
+                        if ns.p2d_deferred {
+                            materialize_deferred_p2d_native(ns);
+                        }
+                        c2d_clip_native(ns, None, false);
+                    });
+                    return None;
+                }
+            }
+            0 => {
+                let (Some(x), Some(y), Some(rw), Some(rh)) = (
+                    args.get(0).number_value(scope),
+                    args.get(1).number_value(scope),
+                    args.get(2).number_value(scope),
+                    args.get(3).number_value(scope),
+                ) else {
+                    return None;
+                };
+                if !x.is_finite() || !y.is_finite() || !rw.is_finite() || !rh.is_finite() {
+                    return None;
+                }
+                if try_fast_fill_rect_native(c2d_id, x, y, rw, rh) {
+                    return None;
+                }
+            }
+            1 => {
+                let (Some(x), Some(y), Some(rw), Some(rh)) = (
+                    args.get(0).number_value(scope),
+                    args.get(1).number_value(scope),
+                    args.get(2).number_value(scope),
+                    args.get(3).number_value(scope),
+                ) else {
+                    return None;
+                };
+                if !x.is_finite() || !y.is_finite() || !rw.is_finite() || !rh.is_finite() {
+                    return None;
+                }
+                if try_fast_clear_rect_native(c2d_id, x, y, rw, rh) {
+                    return None;
+                }
+            }
+            7 => {
+                let (Some(x), Some(y)) = (
+                    args.get(0).number_value(scope),
+                    args.get(1).number_value(scope),
+                ) else {
+                    return None;
+                };
+                if x.is_finite() && y.is_finite() {
+                    let _ = with_c2d_native_mut(c2d_id, |ns| {
+                        ns.mat = mul_mat(ns.mat, [1.0, 0.0, 0.0, 1.0, x, y]);
+                    });
+                }
+                return None;
+            }
+            8 => {
+                let (Some(x), Some(y)) = (
+                    args.get(0).number_value(scope),
+                    args.get(1).number_value(scope),
+                ) else {
+                    return None;
+                };
+                if x.is_finite() && y.is_finite() {
+                    let _ = with_c2d_native_mut(c2d_id, |ns| {
+                        ns.mat = mul_mat(ns.mat, [x, 0.0, 0.0, y, 0.0, 0.0]);
+                    });
+                }
+                return None;
+            }
+            9 => {
+                let a = args.get(0).number_value(scope)?;
+                if a.is_finite() {
+                    let (s, c) = a.sin_cos();
+                    let _ = with_c2d_native_mut(c2d_id, |ns| {
+                        ns.mat = mul_mat(ns.mat, [c, s, -s, c, 0.0, 0.0]);
+                    });
+                }
+                return None;
+            }
+            10 => {
+                let mut o = [0.0; 6];
+                for (i, slot) in o.iter_mut().enumerate() {
+                    *slot = args.get(i as i32).number_value(scope)?;
+                }
+                if o.iter().all(|v| v.is_finite()) {
+                    let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat = mul_mat(ns.mat, o));
+                }
+                return None;
+            }
+            11 if args.length() >= 6 => {
+                let mut o = [0.0; 6];
+                for (i, slot) in o.iter_mut().enumerate() {
+                    *slot = args.get(i as i32).number_value(scope)?;
+                }
+                if o.iter().all(|v| v.is_finite()) {
+                    let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat = o);
+                }
+                return None;
+            }
+            12 => {
+                let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let global = scope.get_current_context().global(scope);
 
     // createImageData(w, h) or createImageData(imagedata)
     if op == 5 {

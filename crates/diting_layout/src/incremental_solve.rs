@@ -22,29 +22,25 @@ use std::sync::Arc;
 
 use diting_css::{ComputedStyle, Overflow};
 use diting_dom::tree::{DIRTY_LAYOUT_MASK, DomTree, NodeId};
-use diting_taffy::prelude::{AvailableSpace, Size};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Rect;
-use crate::element_build::build_element;
-use crate::float_lines;
+use crate::element_build::build_element_with_flags;
 use crate::image::PersistentImageCache;
 use crate::incremental_solve_helpers::{
     IncrementalStyleOverrides, OofToggleOp, choose_splice_root, collect_composed_subtree_elements,
     collect_dom_layout_dirty_nodes, composed_parent_of, compute_style_overrides,
-    detect_oof_child_toggles, find_oof_cb_dom, find_strict_ancestor_in, is_descendant_of_single,
-    is_valid_splice_root, local_floats_overlap_later_bfc, mark_taffy_ancestors,
-    node_is_incremental_safe, partition_raw_dirty_nodes, prune_nested_splice_roots,
-    purge_taffy_subtree_side_maps, splice_ancestry_isolated, taffy_ancestor_matches,
-    validate_and_collect_splice_doms,
+    detect_oof_child_toggles, find_icb_oof_insert_idx, find_oof_cb_dom, find_strict_ancestor_in,
+    is_descendant_of_single, is_valid_splice_root, local_floats_overlap_later_bfc,
+    mark_taffy_ancestors, node_is_incremental_safe, partition_raw_dirty_nodes,
+    prune_nested_splice_roots, purge_taffy_subtree_side_maps, run_incremental_taffy_solve,
+    splice_ancestry_isolated, taffy_ancestor_matches, validate_and_collect_splice_doms,
 };
 use crate::layout_collect::{SubtreeCollectCache, layout_collect_geometry_incremental_shared};
 use crate::layout_solve::{
     ImageDecodeMode, SolvedGeometry, compute_baseline_shifts, layout_solve_rooted_core,
 };
-use crate::solve_fixup::{
-    harvest_static_positions_into, oof_parent_rel_rect, reparent_out_of_flow_subset,
-};
+use crate::solve_fixup::oof_parent_rel_rect;
 use crate::style_tree::{SharedStyleMap, StyleTree};
 use crate::table::TableBuildMeta;
 use crate::text::FontBook;
@@ -784,7 +780,7 @@ impl PersistentLayoutSession {
                     .get(&sr)
                     .is_some_and(|&t| solved.taffy_tree.parent(t) == Some(icb_node));
                 if !is_icb_direct {
-                    if !splice_ancestry_isolated(tree, styles, sr, root_id) {
+                    if !splice_ancestry_isolated(tree, styles, solved, sr, root_id) {
                         return None;
                     }
                     for &bar_dom in solved.used_scrollbars.keys() {
@@ -979,6 +975,7 @@ impl PersistentLayoutSession {
                             self.collect_cache.unregister_flattened(dom_k, &old_kids);
                         }
                         solved_mut.static_pos.remove(&dom_k);
+                        solved_mut.collapsed_edges.remove(&dom_k);
                     }
                     solved_mut.taffy_tree.recycle_subtree(old_tnid);
                     mark_taffy_ancestors(&solved_mut.taffy_tree, parent_tnid, &mut dirty_taffy);
@@ -999,7 +996,10 @@ impl PersistentLayoutSession {
                     let mut sub_run_wrappers: HashSet<diting_taffy::tree::NodeId> = HashSet::new();
                     let mut sub_table_meta = TableBuildMeta::default();
 
-                    let new_tnid = build_element(
+                    let sub_has_floats = subtree_doms
+                        .iter()
+                        .any(|d| styles.get(d).is_some_and(|s| s.float_side.is_some()));
+                    let new_tnid = build_element_with_flags(
                         tree,
                         d_dom,
                         styles,
@@ -1010,16 +1010,28 @@ impl PersistentLayoutSession {
                         &mut sub_flattened,
                         &mut sub_run_wrappers,
                         &mut sub_table_meta,
+                        sub_has_floats,
                     )?;
-                    if !sub_table_meta.span_jobs.is_empty()
-                        || !sub_table_meta.collapsed_edges.is_empty()
-                    {
+                    if !sub_table_meta.span_jobs.is_empty() {
                         solved_mut.taffy_tree.recycle_subtree(new_tnid);
                         return None;
                     }
+                    let live_insert_idx = if parent_tnid == icb_node {
+                        let icb_kids = solved_mut.taffy_tree.children_slice(icb_node);
+                        find_icb_oof_insert_idx(
+                            tree,
+                            &solved_mut.node_map,
+                            icb_kids,
+                            d_dom,
+                            root_id,
+                        )
+                        .unwrap_or(insert_idx)
+                    } else {
+                        insert_idx
+                    };
                     if solved_mut
                         .taffy_tree
-                        .insert_child_at(parent_tnid, insert_idx, new_tnid)
+                        .insert_child_at(parent_tnid, live_insert_idx, new_tnid)
                         .is_err()
                     {
                         solved_mut.taffy_tree.recycle_subtree(new_tnid);
@@ -1031,7 +1043,11 @@ impl PersistentLayoutSession {
                             self.collect_cache.unregister_flattened(dom_k, &old_kids);
                         }
                         solved_mut.static_pos.remove(&dom_k);
+                        solved_mut.collapsed_edges.remove(&dom_k);
                     }
+                    solved_mut
+                        .collapsed_edges
+                        .extend(sub_table_meta.collapsed_edges);
                     for (t, d) in sub_node_map {
                         solved_mut.node_map.insert(t, d);
                         self.dom_to_taffy.insert(d, t);
@@ -1074,7 +1090,10 @@ impl PersistentLayoutSession {
                     let mut sub_run_wrappers: HashSet<diting_taffy::tree::NodeId> = HashSet::new();
                     let mut sub_table_meta = TableBuildMeta::default();
 
-                    let new_tnid = build_element(
+                    let sub_has_floats = subtree_doms
+                        .iter()
+                        .any(|d| styles.get(d).is_some_and(|s| s.float_side.is_some()));
+                    let new_tnid = build_element_with_flags(
                         tree,
                         sr_dom,
                         styles,
@@ -1085,10 +1104,9 @@ impl PersistentLayoutSession {
                         &mut sub_flattened,
                         &mut sub_run_wrappers,
                         &mut sub_table_meta,
+                        sub_has_floats,
                     )?;
-                    if !sub_table_meta.span_jobs.is_empty()
-                        || !sub_table_meta.collapsed_edges.is_empty()
-                    {
+                    if !sub_table_meta.span_jobs.is_empty() {
                         solved_mut.taffy_tree.recycle_subtree(new_tnid);
                         return None;
                     }
@@ -1148,7 +1166,11 @@ impl PersistentLayoutSession {
                             self.collect_cache.unregister_flattened(dom_k, &old_kids);
                         }
                         solved_mut.static_pos.remove(&dom_k);
+                        solved_mut.collapsed_edges.remove(&dom_k);
                     }
+                    solved_mut
+                        .collapsed_edges
+                        .extend(sub_table_meta.collapsed_edges);
                     solved_mut.taffy_tree.recycle_subtree(old_tnid);
 
                     // Merge fresh subtree maps & text_src delta.
@@ -1183,101 +1205,26 @@ impl PersistentLayoutSession {
                 self.collect_cache.unregister_flattened(rm, &old_kids);
             }
             solved_mut.static_pos.remove(&rm);
+            solved_mut.collapsed_edges.remove(&rm);
         }
 
         // Pure `OofHide` removes only non-static_pos OOF children: no remaining
         // box can change size or position, so skip Taffy solve completely!
         let mut ran_local_harvest = false;
         if !all_oof_hide {
-            // Local pre-reparent OOF static-position harvest & reparent scoped ONLY
-            // to newly spliced subtrees (warm `FlowTree::caches` handle untouched subtrees).
-            let available = Size {
-                width: AvailableSpace::Definite(viewport.0),
-                height: AvailableSpace::MaxContent,
-            };
-            let pre_fl = if local_node_map.is_empty() {
-                None
-            } else {
-                float_lines::reset();
-                let ran = harvest_static_positions_into(
-                    tree,
-                    styles,
-                    fonts,
-                    &mut solved_mut.taffy_tree,
-                    &solved_mut.node_map,
-                    &local_node_map,
-                    Some(&self.dom_to_taffy),
-                    icb_node,
-                    available,
-                    &mut solved_mut.static_pos,
-                );
-                ran_local_harvest = ran;
-                if ran {
-                    Some(float_lines::take_slots())
-                } else {
-                    None
-                }
-            };
-            // Swap pre-existing reparented OOFs directly into their exact old child
-            // slots under `cb_tnid` (preserving cold-build order!).
-            for &(oof_dom, old_oof_tnid, cb_tnid) in &reparent_slot_swaps {
-                if let Some(&new_oof_tnid) = self.dom_to_taffy.get(&oof_dom)
-                    && new_oof_tnid != old_oof_tnid
-                {
-                    let old_idx = solved_mut
-                        .taffy_tree
-                        .children_slice(cb_tnid)
-                        .iter()
-                        .position(|&c| c == old_oof_tnid)?;
-                    solved_mut
-                        .taffy_tree
-                        .replace_child_at(cb_tnid, old_idx, new_oof_tnid)
-                        .ok()?;
-                    solved_mut.taffy_tree.recycle_subtree(old_oof_tnid);
-                    mark_taffy_ancestors(&solved_mut.taffy_tree, cb_tnid, &mut dirty_taffy);
-                    mark_taffy_ancestors(&solved_mut.taffy_tree, new_oof_tnid, &mut dirty_taffy);
-                } else {
-                    solved_mut.taffy_tree.recycle_subtree(old_oof_tnid);
-                    mark_taffy_ancestors(&solved_mut.taffy_tree, cb_tnid, &mut dirty_taffy);
-                }
-            }
-            if !local_node_map.is_empty() {
-                reparent_out_of_flow_subset(
-                    tree,
-                    styles,
-                    &mut solved_mut.taffy_tree,
-                    &solved_mut.node_map,
-                    &local_node_map,
-                    Some(&self.dom_to_taffy),
-                    icb_node,
-                    &reparent_roots,
-                );
-            }
-
-            // Run warm-cache Taffy layout (clean subtrees hit `FlowTree::caches` in O(1)!).
-            float_lines::reset();
-            solved_mut
-                .taffy_tree
-                .compute_layout_with_block_measure(
-                    icb_node,
-                    available,
-                    |inputs, id, ctx, style, block| {
-                        float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-                    },
-                )
-                .ok()?;
-            let delta_fl = float_lines::take_slots();
-            if pre_fl.as_ref().is_some_and(|m| !m.is_empty()) || !delta_fl.is_empty() {
-                let fl = Rc::make_mut(&mut solved_mut.float_lines);
-                if let Some(pre) = pre_fl {
-                    for (&t, slots) in pre.iter() {
-                        fl.insert(t, slots.clone());
-                    }
-                }
-                for (&t, slots) in delta_fl.iter() {
-                    fl.insert(t, slots.clone());
-                }
-            }
+            ran_local_harvest = run_incremental_taffy_solve(
+                tree,
+                styles,
+                fonts,
+                solved_mut,
+                &self.dom_to_taffy,
+                &local_node_map,
+                &reparent_slot_swaps,
+                &reparent_roots,
+                icb_node,
+                viewport,
+                &mut dirty_taffy,
+            )?;
 
             // Verify no float created inside a spliced subtree protrudes into a
             // later BFC sibling (which would trigger `continue_floats` on cold solve).
@@ -3241,6 +3188,363 @@ mod tests {
             assert!(
                 sub_sess.last_used_incremental_solve(),
                 "unrelated detached fragment mutation must not cause iframe cold layout fallback"
+            );
+        });
+    }
+
+    #[test]
+    fn wave3_post_solve_static_pos_matches_pre_solve_and_incremental_exact() {
+        let fonts = font_book();
+        let vp = (800.0, 600.0);
+        let css = r#"
+            body { margin: 0; }
+            .card { position: relative; padding: 12.5px 7.25px; width: 400px; }
+            .view { display: block; padding: 4px 6px; }
+            .toggle { position: absolute; top: 0; bottom: 0; width: 40px; height: 24px; margin: auto 0; }
+            .prev-block { display: block; height: 28px; margin-bottom: 6px; border-bottom: 1px solid #ccc; }
+            .pop { position: absolute; width: 120px; height: 30px; }
+            .fx-cb { position: relative; transform: translate(10.5px, 3.25px); padding: 8px; }
+            .fx-row { display: flex; justify-content: space-between; padding: 5.5px 9.25px; }
+            .fx-oof { position: absolute; width: 50px; height: 20px; margin-left: 3px; margin-top: 2px; }
+            .center-cb { position: relative; display: flex; justify-content: center; align-items: center; width: 200px; height: 100px; }
+            .center-oof { position: absolute; width: 40px; height: 20px; align-self: center; }
+        "#;
+        let html = r#"<html><head></head><body>
+            <div class="card" id="c1">
+                <div class="view" id="v1">
+                    <input class="toggle" id="tog1" type="checkbox">
+                    <label id="lbl1">First todo</label>
+                </div>
+            </div>
+            <div class="card" id="c2">
+                <div class="view" id="v2">
+                    <div class="prev-block">Header</div>
+                    <div class="pop" id="pop1">Popover</div>
+                </div>
+            </div>
+            <div class="fx-cb">
+                <div class="fx-row">
+                    <div>Item A</div>
+                    <div class="fx-oof" id="fxo">Flex OOF</div>
+                </div>
+            </div>
+            <div class="center-cb">
+                <div class="center-oof" id="co">Centered</div>
+            </div>
+            <div id="shadow-footer-host"></div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let host = tree.get_element_by_id("shadow-footer-host").unwrap();
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let style_el = tree.new_plain_html_element(LocalName::from("style"), false);
+        tree.append_text(
+            style_el,
+            ":host { display: block; position: relative; padding: 10px 15px; height: 20px; }\
+             .cnt { float: left; }\
+             .filters { position: absolute; left: 0; right: 0; margin: 0; padding: 0; }",
+        );
+        tree.append_child(sr, style_el);
+        let cnt = tree.new_plain_html_element(LocalName::from("span"), false);
+        tree.set_attribute_noted(cnt, "class", "cnt");
+        tree.append_text(cnt, "3 items left");
+        tree.append_child(sr, cnt);
+        let filters = tree.new_plain_html_element(LocalName::from("ul"), false);
+        tree.set_attribute_noted(filters, "class", "filters");
+        tree.append_text(filters, "All Active");
+        tree.append_child(sr, filters);
+
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let img_cache = PersistentImageCache::new();
+        crate::with_scrollbars_hidden(true, || {
+            let mut sess = PersistentLayoutSession::new(None);
+            assert_matches_cold(
+                &mut sess,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(1001),
+                "w3-static-cold",
+            );
+
+            // Compare PostSolve static_pos directly against forced pre-reparent harvest on a pure PostSolve doc.
+            let pure_html = r#"<html><head></head><body style="margin:0">
+                <div class="card" id="pc1"><div class="view"><input class="toggle" id="ptog" type="checkbox"><label>Item</label></div></div>
+                <div class="card" id="pc2"><div class="view"><div class="prev-block">Hdr</div><div class="pop" id="ppop">Pop</div></div></div>
+                <div class="fx-cb"><div class="fx-row"><div>A</div><div class="fx-oof" id="pfx">Fx</div></div></div>
+            </body></html>"#;
+            let pure_tree = parse_html(pure_html);
+            let pure_styles = compute_styles_timed(&pure_tree, &rules, &kf, None, &[], vp, None);
+            let solved_fast =
+                layout_solve(&pure_tree, &pure_styles, &fonts, vp.0, vp.1, None, None);
+            let (rects_fast, _, _, _) =
+                layout_collect_geometry(&pure_tree, &pure_styles, &fonts, &solved_fast, vp.0);
+
+            // Force pre-reparent harvest on the exact same DOM by adding a centered flex OOF sibling.
+            let body = pure_tree.query_selector("body").unwrap().unwrap();
+            let c_cb = pure_tree.new_plain_html_element(LocalName::from("div"), false);
+            pure_tree.set_attribute_noted(c_cb, "class", "center-cb");
+            let c_oof = pure_tree.new_plain_html_element(LocalName::from("div"), false);
+            pure_tree.set_attribute_noted(c_oof, "class", "center-oof");
+            pure_tree.append_child(c_cb, c_oof);
+            pure_tree.append_child(body, c_cb);
+            let pure_styles2 = compute_styles_timed(&pure_tree, &rules, &kf, None, &[], vp, None);
+            let solved_pre =
+                layout_solve(&pure_tree, &pure_styles2, &fonts, vp.0, vp.1, None, None);
+            let (rects_pre, _, _, _) =
+                layout_collect_geometry(&pure_tree, &pure_styles2, &fonts, &solved_pre, vp.0);
+
+            for id_str in ["ptog", "ppop", "pfx"] {
+                let nid = pure_tree.get_element_by_id(id_str).unwrap();
+                let rf = rects_fast[&nid];
+                let rp = rects_pre[&nid];
+                assert!(
+                    (rf.x - rp.x).abs() <= 1e-4
+                        && (rf.y - rp.y).abs() <= 1e-4
+                        && (rf.width - rp.width).abs() <= 1e-4
+                        && (rf.height - rp.height).abs() <= 1e-4,
+                    "PostSolve static_pos mismatch on #{id_str}: fast={rf:?} vs pre={rp:?}"
+                );
+            }
+
+            // Incremental edit inside #v1 (containing auto-inset .toggle) must stay incremental AND skip pre-harvest!
+            let lbl1 = tree.get_element_by_id("lbl1").unwrap();
+            let mut detached = Vec::new();
+            tree.set_element_text_single_borrow(
+                lbl1,
+                "Updated todo text",
+                &|_| false,
+                true,
+                &mut detached,
+            );
+            assert_matches_cold(
+                &mut sess,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(1001),
+                "w3-static-inc-v1",
+            );
+            assert!(sess.last_used_incremental_solve());
+            assert!(sess.last_skipped_harvest());
+        });
+    }
+
+    #[test]
+    fn wave3_perf_dashboard_table_and_calc_incremental_parity() {
+        let fonts = font_book();
+        let vp = (900.0, 600.0);
+        let host_css = "body { margin: 0; } .pane { width: 100%; height: 500px; } .details { width: calc(100% - 16px); height: calc(100% - 88px); }";
+        let mut html = String::from(
+            r#"<html><head></head><body>
+            <div class="pane">
+                <div class="chart-area">"#,
+        );
+        for i in 0..70 {
+            html.push_str(&format!("<div class='pt'>p{i}</div>"));
+        }
+        html.push_str(
+            r#"</div>
+                <div class="details"><div id="status-host"></div></div>
+            </div>
+        </body></html>"#,
+        );
+        let tree = parse_html(&html);
+        let host = tree.get_element_by_id("status-host").unwrap();
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let style_el = tree.new_plain_html_element(LocalName::from("style"), false);
+        tree.append_text(
+            style_el,
+            "#status { display: block; text-align: center; }\
+             #val { display: block; margin: 0; font-size: 16px; }\
+             #rev { width: 100%; border-collapse: collapse; border-bottom: solid 1px #ccc; margin-top: 8px; }\
+             #rev td { border-top: solid 1px #ccc; padding: 3px; font-size: 13px; }",
+        );
+        tree.append_child(sr, style_el);
+        let status_div = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.set_attribute_noted(status_div, "id", "status");
+        let val_el = tree.new_plain_html_element(LocalName::from("h3"), false);
+        tree.set_attribute_noted(val_el, "id", "val");
+        tree.append_text(val_el, "12.34 ms");
+        tree.append_child(status_div, val_el);
+        tree.append_child(sr, status_div);
+        let table = tree.new_plain_html_element(LocalName::from("table"), false);
+        tree.set_attribute_noted(table, "id", "rev");
+        tree.append_child(sr, table);
+
+        let populate_rows = |t: &DomTree, tbl: NodeId, step: usize| {
+            while let Some(c) = t.with_node(tbl, |n| n.first_child).flatten() {
+                t.remove(c);
+            }
+            let tr0 = t.new_plain_html_element(LocalName::from("tr"), false);
+            let td0 = t.new_plain_html_element(LocalName::from("td"), false);
+            t.append_text(td0, "Build");
+            let td1 = t.new_plain_html_element(LocalName::from("td"), false);
+            t.set_attribute_noted(td1, "colspan", "2");
+            t.append_text(td1, &format!("r{step} (2026-12-28)"));
+            t.append_child(tr0, td0);
+            t.append_child(tr0, td1);
+            t.append_child(tbl, tr0);
+            for r in 0..3 {
+                let tr = t.new_plain_html_element(LocalName::from("tr"), false);
+                for c in 0..3 {
+                    let td = t.new_plain_html_element(LocalName::from("td"), false);
+                    t.append_text(td, &format!("repo{r}-c{c}-{step}"));
+                    t.append_child(tr, td);
+                }
+                t.append_child(tbl, tr);
+            }
+        };
+        populate_rows(&tree, table, 0);
+
+        let (rules, kf, _) =
+            parse_stylesheet_full(host_css, vp, CssMediaType::Screen, &Default::default());
+        let img_cache = PersistentImageCache::new();
+        crate::with_scrollbars_hidden(true, || {
+            let mut sess = PersistentLayoutSession::new(None);
+            assert_matches_cold(
+                &mut sess,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(1002),
+                "w3-perf-table-cold",
+            );
+            let mut detached = Vec::new();
+            for step in 1..=4 {
+                tree.set_element_text_single_borrow(
+                    val_el,
+                    &format!("{}.{:02} ms", 12 + step, step * 7),
+                    &|_| false,
+                    true,
+                    &mut detached,
+                );
+                populate_rows(&tree, table, step);
+                assert_matches_cold(
+                    &mut sess,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(1002),
+                    &format!("w3-perf-table-step-{step}"),
+                );
+                assert!(
+                    sess.last_used_incremental_solve(),
+                    "Perf-Dashboard SelectingPoints table+calc update step {step} must stay incremental"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn wave3_perf_dashboard_fixed_table_and_shadow_icb_oof_show_parity() {
+        let fonts = font_book();
+        let vp = (900.0, 600.0);
+        let css = r#"
+            body { margin: 0; }
+            table.dash { table-layout: fixed; width: 100%; height: 400px; border: 0; }
+            .dash td { border: none; text-align: center; }
+            .chart-host { display: block; position: relative; height: 120px; }
+            .status-box { display: block; width: 100%; height: 24px; }
+        "#;
+        let html = r#"<html><head></head><body>
+            <table class="dash">
+                <tr>
+                    <td><div class="chart-host" id="ch0"></div><div class="status-box" id="st0">ok 0</div></td>
+                    <td><div class="chart-host" id="ch1"></div><div class="status-box" id="st1">ok 1</div></td>
+                    <td><div class="chart-host" id="ch2"></div><div class="status-box" id="st2">ok 2</div></td>
+                </tr>
+            </table>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let hosts: Vec<NodeId> = (0..3)
+            .map(|i| tree.get_element_by_id(&format!("ch{i}")).unwrap())
+            .collect();
+        let srs: Vec<NodeId> = hosts
+            .iter()
+            .map(|&h| tree.attach_shadow_root(h, ShadowRootMode::Open).unwrap())
+            .collect();
+
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let img_cache = PersistentImageCache::new();
+        crate::with_scrollbars_hidden(true, || {
+            let mut sess = PersistentLayoutSession::new(None);
+            assert_matches_cold(
+                &mut sess,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(1003),
+                "w3-dash-cold",
+            );
+
+            // Append absolute <canvas> into each chart ShadowRoot in non-trivial order (2, 0, 1)
+            // to prove composed pre-order ICB insertion matches cold paint_order bit-for-bit!
+            for &idx in &[2usize, 0, 1] {
+                let canvas = tree.new_plain_html_element(LocalName::from("canvas"), false);
+                tree.set_attribute_noted(
+                    canvas,
+                    "style",
+                    "display: block; position: absolute; left: 0px; top: 0px; width: 280px; height: 120px;",
+                );
+                tree.append_child(srs[idx], canvas);
+                assert_matches_cold(
+                    &mut sess,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(1003),
+                    &format!("w3-dash-canvas-{idx}"),
+                );
+                assert!(
+                    sess.last_used_incremental_solve(),
+                    "shadow-root absolute canvas append {idx} must use incremental OofShow"
+                );
+            }
+
+            // Mutating a cell interior inside the fixed-layout table must stay incremental.
+            let st1 = tree.get_element_by_id("st1").unwrap();
+            let mut detached = Vec::new();
+            tree.set_element_text_single_borrow(
+                st1,
+                "updated +3.2%",
+                &|_| false,
+                true,
+                &mut detached,
+            );
+            assert_matches_cold(
+                &mut sess,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(1003),
+                "w3-dash-cell-edit",
+            );
+            assert!(
+                sess.last_used_incremental_solve(),
+                "cell interior edit in table-layout:fixed definite-width table must stay incremental"
             );
         });
     }

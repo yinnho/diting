@@ -18,49 +18,92 @@ use super::mutate::{
 use super::named_reg::NamedDelta;
 use super::scan::{diff_shadow_slots, snapshot_affected_shadow_slots};
 
-fn collect_detached_subtree_nids(dom: &DomTree, roots: &[NodeId]) -> Vec<i32> {
+fn collect_detached_subtree_nids_and_stats(
+    dom: &DomTree,
+    roots: &[NodeId],
+    count_inline_styles: bool,
+) -> (Vec<i32>, Option<(usize, usize)>) {
     if roots.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Some((0, 0)));
     }
     let view = dom.read_view();
     let has_shadow = view.has_shadow_roots();
     let has_tpl = view.has_template_hosts();
     let mut out = Vec::with_capacity(roots.len() * 4);
     if !has_shadow && !has_tpl {
-        // Plain DOM subtree is strictly acyclic: stackless preorder walk (zero stack/HashSet alloc).
+        // Plain DOM subtree is strictly acyclic: single-lookup stackless preorder
+        // walk that also counts inline styles and `<style>`/`<link>` elements so
+        // `materialize_and_replace_children_fast` skips rescanning old children.
+        let mut old_inline = 0usize;
+        let mut old_ss = 0usize;
         for &root in roots {
             let mut cur = root;
             loop {
                 out.push(cur.raw() as i32);
-                if let Some(child) = view.get(cur).and_then(|n| n.first_child)
+                let Some(cur_node) = view.get(cur) else {
+                    break;
+                };
+                if let NodeData::Element { name, attrs, .. } = &cur_node.data {
+                    if name.local == diting_dom::diting_html5ever::local_name!("style")
+                        || name.local == diting_dom::diting_html5ever::local_name!("link")
+                        || name.local.as_str().eq_ignore_ascii_case("style")
+                        || name.local.as_str().eq_ignore_ascii_case("link")
+                    {
+                        old_ss += 1;
+                    }
+                    if count_inline_styles
+                        && attrs.iter().any(|a| {
+                            a.name.ns.is_empty()
+                                && a.name.local
+                                    == diting_dom::diting_html5ever::local_name!("style")
+                        })
+                    {
+                        old_inline += 1;
+                    }
+                }
+                if let Some(child) = cur_node.first_child
                     && child != cur
                 {
                     cur = child;
                     continue;
                 }
+                if cur == root {
+                    break;
+                }
+                if let Some(next) = cur_node.next_sibling
+                    && next != cur
+                {
+                    cur = next;
+                    continue;
+                }
+                let mut parent = cur_node.parent;
                 loop {
-                    if cur == root {
+                    let Some(p) = parent else {
+                        cur = root;
+                        break;
+                    };
+                    if p == root {
+                        cur = root;
                         break;
                     }
-                    let node = view.get(cur);
-                    if let Some(next) = node.and_then(|n| n.next_sibling) {
+                    let Some(pnode) = view.get(p) else {
+                        cur = root;
+                        break;
+                    };
+                    if let Some(next) = pnode.next_sibling
+                        && next != p
+                    {
                         cur = next;
                         break;
                     }
-                    match node.and_then(|n| n.parent) {
-                        Some(p) if p != cur => cur = p,
-                        _ => {
-                            cur = root;
-                            break;
-                        }
-                    }
+                    parent = pnode.parent.filter(|&gp| gp != p);
                 }
                 if cur == root {
                     break;
                 }
             }
         }
-        return out;
+        return (out, Some((old_inline, old_ss)));
     }
     let mut stack: Vec<NodeId> = roots.to_vec();
     let mut seen = HashSet::with_capacity(roots.len());
@@ -90,7 +133,12 @@ fn collect_detached_subtree_nids(dom: &DomTree, roots: &[NodeId]) -> Vec<i32> {
             stack.push(sr);
         }
     }
-    out
+    (out, None)
+}
+
+#[inline]
+fn collect_detached_subtree_nids(dom: &DomTree, roots: &[NodeId]) -> Vec<i32> {
+    collect_detached_subtree_nids_and_stats(dom, roots, false).0
 }
 
 pub(crate) fn set_inner_html_impl(
@@ -109,7 +157,7 @@ pub(crate) fn set_inner_html_impl(
     }
     let children = dom.children(target);
     let had_children = !children.is_empty();
-    let (mut nd, detached, detached_roots) = if had_children {
+    let (mut nd, detached, detached_roots, old_style_summary) = if had_children {
         let d = if target_connected {
             let mut reg = core.named_reg.borrow_mut();
             reg.ensure_primed(dom);
@@ -121,11 +169,12 @@ pub(crate) fn set_inner_html_impl(
         } else {
             NamedDelta::default()
         };
-        let det = collect_detached_subtree_nids(dom, &children);
+        let (det, summary) =
+            collect_detached_subtree_nids_and_stats(dom, &children, target_connected);
         let det_roots: Vec<i32> = children.iter().map(|c| c.raw() as i32).collect();
-        (d, det, det_roots)
+        (d, det, det_roots, summary)
     } else {
-        (NamedDelta::default(), Vec::new(), Vec::new())
+        (NamedDelta::default(), Vec::new(), Vec::new(), Some((0, 0)))
     };
     let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
     let is_html_elem = !is_contextual
@@ -140,7 +189,13 @@ pub(crate) fn set_inner_html_impl(
             .unwrap_or(false);
     let mut need_named_register = true;
     let fast_res = if !allow_dsd && !is_contextual && !is_html_elem && !html.is_empty() {
-        super::fast_html_parse::try_fast_replace_fragment_into(dom, target, html, had_children)
+        super::fast_html_parse::try_fast_replace_fragment_into_with_old_summary(
+            dom,
+            target,
+            html,
+            had_children,
+            old_style_summary,
+        )
     } else {
         None
     };

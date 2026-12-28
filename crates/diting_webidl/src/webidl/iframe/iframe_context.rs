@@ -120,28 +120,43 @@ pub(crate) struct IframeContextRegistry {
     pub(super) iso_owners: HashMap<i64, u32>,
     disposed_since_gc: u32,
     disposed_dom_nodes: usize,
+    last_disposed_nodes: usize,
+    base_dom_len: Option<usize>,
     last_pressure_at: Option<std::time::Instant>,
     pending_gc_critical: bool,
+    pending_gc_node_driven: bool,
+    pending_gc_cur_nodes: usize,
+}
+
+#[inline]
+fn dom_tree_len(scope: &v8::PinScope<'_, '_>) -> usize {
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.0.len()).unwrap_or(0)
 }
 
 impl IframeContextRegistry {
-    pub(crate) fn clear_with_scope(&mut self, scope: &mut v8::PinScope<'_, '_, ()>) {
-        self.modules.clear();
+    fn reset_gc_state(&mut self) {
         self.disposed_since_gc = 0;
         self.disposed_dom_nodes = 0;
+        self.last_disposed_nodes = 0;
+        self.base_dom_len = None;
         self.last_pressure_at = None;
         self.pending_gc_critical = false;
+        self.pending_gc_node_driven = false;
+        self.pending_gc_cur_nodes = 0;
+    }
+
+    pub(crate) fn clear_with_scope(&mut self, scope: &mut v8::PinScope<'_, '_, ()>) {
+        self.modules.clear();
+        self.reset_gc_state();
         let drained: Vec<v8::Global<v8::Context>> = self.contexts.drain().map(|(_, c)| c).collect();
         for ctx_g in drained {
-            let local_ctx = Local::new(scope, &ctx_g);
-            local_ctx.clear_all_slots();
+            Local::new(scope, &ctx_g).clear_all_slots();
         }
         let iso_drained: Vec<v8::Global<v8::Context>> =
             self.iso_contexts.drain().map(|(_, c)| c).collect();
         self.iso_owners.clear();
         for ctx_g in iso_drained {
-            let local_ctx = Local::new(scope, &ctx_g);
-            local_ctx.clear_all_slots();
+            Local::new(scope, &ctx_g).clear_all_slots();
         }
     }
 
@@ -150,55 +165,60 @@ impl IframeContextRegistry {
         self.contexts.clear();
         self.iso_contexts.clear();
         self.iso_owners.clear();
-        self.disposed_since_gc = 0;
-        self.disposed_dom_nodes = 0;
-        self.last_pressure_at = None;
-        self.pending_gc_critical = false;
+        self.reset_gc_state();
     }
 
     fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) -> bool {
-        const HIGH_MEM_BYTES: usize = 256 * 1024 * 1024;
-        const MID_MEM_BYTES: usize = 160 * 1024 * 1024;
-        const DOM_NODE_MODERATE: usize = 1_500;
-        const DOM_NODE_MODERATE_FORCE: usize = 2_000;
-        const DOM_NODE_CRITICAL: usize = 25_000;
-        const DISPOSED_CTX_MODERATE: u32 = 10;
-        const MODERATE_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(120);
-        const CTX_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(400);
-        const HIGH_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(750);
+        const HIGH_MEM: usize = 256 * 1024 * 1024;
+        const MID_MEM: usize = 96 * 1024 * 1024;
+        const LOW_MEM: usize = 64 * 1024 * 1024;
+        const NODE_MOD: usize = 1_500;
+        const NODE_MOD_BIG: usize = 3_500;
+        const NODE_CRIT: usize = 25_000;
+        const CTX_CD: std::time::Duration = std::time::Duration::from_millis(150);
+        const HIGH_CD: std::time::Duration = std::time::Duration::from_millis(750);
         self.modules.remove(&id);
         let mut should_pressure = false;
         if let Some(ctx_g) = self.contexts.remove(&id) {
             {
                 v8::scope!(let inner, scope);
-                let local_ctx = Local::new(inner, &ctx_g);
-                local_ctx.clear_all_slots();
+                Local::new(inner, &ctx_g).clear_all_slots();
             }
             drop(ctx_g);
             scope.context_disposed_notification(v8::ContextDependants::SomeDependants);
-            // Always drain already-collected DOM subtrees cheaply without STW GC.
-            let _ = crate::dom_wrapper::drain_pending_gc(scope);
+            let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
             self.disposed_since_gc = self.disposed_since_gc.saturating_add(1);
+            let cur = std::mem::take(&mut self.last_disposed_nodes);
+            let dom_len = dom_tree_len(scope);
+            let base = self.base_dom_len.map_or(dom_len.saturating_sub(cur), |b| {
+                b.min(dom_len.saturating_sub(cur))
+            });
+            self.base_dom_len = Some(base);
+            let growth = dom_len.saturating_sub(base.saturating_add(cur));
+            let prior = self.disposed_dom_nodes.saturating_sub(cur);
+            let unreclaimed = growth.min(prior);
+            if growth < prior {
+                self.disposed_dom_nodes = cur.saturating_add(growth);
+            }
             let hs = scope.get_heap_statistics();
             let live_bytes = hs.used_heap_size().saturating_add(hs.external_memory());
-            let elapsed_ok =
-                |cd: std::time::Duration| self.last_pressure_at.is_none_or(|t| t.elapsed() >= cd);
-            let critical = self.disposed_dom_nodes >= DOM_NODE_CRITICAL
-                || (live_bytes > HIGH_MEM_BYTES && elapsed_ok(HIGH_COOLDOWN));
-            let moderate = !critical
-                && (self.disposed_dom_nodes >= DOM_NODE_MODERATE_FORCE
-                    || (self.disposed_dom_nodes >= DOM_NODE_MODERATE
-                        && elapsed_ok(MODERATE_COOLDOWN))
-                    || (self.disposed_since_gc >= DISPOSED_CTX_MODERATE
-                        && elapsed_ok(CTX_COOLDOWN))
-                    || (self.disposed_since_gc >= 3
-                        && live_bytes > MID_MEM_BYTES
-                        && elapsed_ok(CTX_COOLDOWN)));
-            if critical || moderate {
+            let cd_ok = |cd| self.last_pressure_at.is_none_or(|t| t.elapsed() >= cd);
+            let critical = unreclaimed >= NODE_CRIT || (live_bytes > HIGH_MEM && cd_ok(HIGH_CD));
+            let node_mod = !critical
+                && ((unreclaimed >= NODE_MOD && self.disposed_since_gc >= 3)
+                    || (unreclaimed >= NODE_MOD_BIG && self.disposed_since_gc >= 2));
+            let mem_mod = !critical
+                && !node_mod
+                && cd_ok(CTX_CD)
+                && ((self.disposed_since_gc >= 4 && live_bytes > LOW_MEM)
+                    || (self.disposed_since_gc >= 2 && live_bytes > MID_MEM));
+            if critical || node_mod || mem_mod {
                 self.disposed_since_gc = 0;
-                self.disposed_dom_nodes = 0;
+                self.disposed_dom_nodes = cur;
                 self.last_pressure_at = Some(std::time::Instant::now());
                 self.pending_gc_critical |= critical;
+                self.pending_gc_node_driven |= node_mod;
+                self.pending_gc_cur_nodes = cur;
                 should_pressure = true;
             }
         }
@@ -965,89 +985,22 @@ pub(crate) fn snapshot_user_props_before_dispose(
             continue;
         };
         let name = ks.to_rust_string_lossy(scope);
-        if name.starts_with('_')
-            || matches!(
-                name.as_str(),
-                "window"
-                    | "self"
-                    | "globalThis"
-                    | "document"
-                    | "location"
-                    | "top"
-                    | "parent"
-                    | "frames"
-                    | "frameElement"
-                    | "opener"
-                    | "closed"
-                    | "length"
-                    | "name"
-                    | "navigator"
-                    | "history"
-                    | "performance"
-                    | "screen"
-                    | "console"
-                    | "addEventListener"
-                    | "removeEventListener"
-                    | "dispatchEvent"
-                    | "when"
-                    | "Object"
-                    | "Array"
-                    | "Function"
-                    | "String"
-                    | "Number"
-                    | "Boolean"
-                    | "Symbol"
-                    | "BigInt"
-                    | "Math"
-                    | "Date"
-                    | "RegExp"
-                    | "Error"
-                    | "TypeError"
-                    | "RangeError"
-                    | "SyntaxError"
-                    | "ReferenceError"
-                    | "URIError"
-                    | "EvalError"
-                    | "Promise"
-                    | "Proxy"
-                    | "Reflect"
-                    | "Map"
-                    | "Set"
-                    | "WeakMap"
-                    | "WeakSet"
-                    | "JSON"
-                    | "Intl"
-                    | "ArrayBuffer"
-                    | "SharedArrayBuffer"
-                    | "DataView"
-                    | "Uint8Array"
-                    | "Int8Array"
-                    | "Uint16Array"
-                    | "Int16Array"
-                    | "Uint32Array"
-                    | "Int32Array"
-                    | "Float32Array"
-                    | "Float64Array"
-                    | "Uint8ClampedArray"
-                    | "BigInt64Array"
-                    | "BigUint64Array"
-                    | "eval"
-                    | "isFinite"
-                    | "isNaN"
-                    | "parseFloat"
-                    | "parseInt"
-                    | "decodeURI"
-                    | "decodeURIComponent"
-                    | "encodeURI"
-                    | "encodeURIComponent"
-                    | "escape"
-                    | "unescape"
-                    | "undefined"
-                    | "NaN"
-                    | "Infinity"
-                    | "global"
-            )
-        {
+        #[rustfmt::skip]
+        const MIRROR_SKIP: &[&str] = &[
+            "window", "self", "globalThis", "document", "location", "top", "parent", "frames",
+            "frameElement", "opener", "closed", "length", "name", "navigator", "history",
+            "performance", "screen", "console", "addEventListener", "removeEventListener",
+            "dispatchEvent", "when", "Object", "Array", "Function", "String", "Number", "Boolean",
+            "Symbol", "BigInt", "Math", "Date", "RegExp", "Error", "TypeError", "RangeError",
+            "SyntaxError", "ReferenceError", "URIError", "EvalError", "Promise", "Proxy",
+            "Reflect", "Map", "Set", "WeakMap", "WeakSet", "JSON", "Intl", "ArrayBuffer",
+            "SharedArrayBuffer", "DataView", "Uint8Array", "Int8Array", "Uint16Array",
+            "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array",
+            "Uint8ClampedArray", "BigInt64Array", "BigUint64Array", "eval", "isFinite", "isNaN",
+            "parseFloat", "parseInt", "decodeURI", "decodeURIComponent", "encodeURI",
+            "encodeURIComponent", "escape", "unescape", "undefined", "NaN", "Infinity", "global",
+        ];
+        if name.starts_with('_') || MIRROR_SKIP.contains(&name.as_str()) {
             continue;
         }
         if win.has_own_property(scope, ks.into()) == Some(true) {
@@ -1070,30 +1023,56 @@ pub(super) fn note_disposed_iframe_dom_nodes(scope: &v8::PinScope<'_, '_>, count
     if let Some(reg) = iframe_ctx_reg(scope) {
         let mut borrow = reg.borrow_mut();
         borrow.disposed_dom_nodes = borrow.disposed_dom_nodes.saturating_add(count);
+        borrow.last_disposed_nodes = borrow.last_disposed_nodes.saturating_add(count);
     }
 }
 
 /// Run tiered V8 GC pressure + `DomTree::free_subtree` drain after an inner
-/// `HandleScope` holding disposed iframe objects has dropped. Uses lightweight
-/// `MemoryPressureLevel::Moderate` (preserving compiled JIT/TurboFan code) by
-/// default, escalating to full `low_memory_notification()` + allocator release
-/// only under genuine high-memory / extreme-node pressure.
+/// `HandleScope` holding disposed iframe objects has dropped. Escalates from
+/// `Moderate` to `Critical` only when genuine unreclaimed prior iframe DOM
+/// nodes (`>= 1,500`) or high V8 heap (`> 160 MB`) remain after `Moderate`.
 pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
-    let critical = iframe_ctx_reg(scope).is_some_and(|reg| {
-        let mut borrow = reg.borrow_mut();
-        std::mem::take(&mut borrow.pending_gc_critical)
-    });
+    const LOW_MEM: usize = 64 * 1024 * 1024;
+    const NODE_ESC: usize = 1_500;
+    let (critical, node_driven, cur, base) = iframe_ctx_reg(scope)
+        .map(|reg| {
+            let mut b = reg.borrow_mut();
+            let c = std::mem::take(&mut b.pending_gc_critical);
+            let n = std::mem::take(&mut b.pending_gc_node_driven);
+            (c, n, b.pending_gc_cur_nodes, b.base_dom_len.unwrap_or(0))
+        })
+        .unwrap_or((false, false, 0, 0));
     if critical {
         scope.low_memory_notification();
-        crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
-        let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
-            h.release_allocator_memory();
-        });
+        let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.release_allocator_memory());
+        let after = dom_tree_len(scope);
+        if let Some(reg) = iframe_ctx_reg(scope) {
+            reg.borrow_mut().base_dom_len = Some(after.saturating_sub(cur));
+        }
+        return;
+    }
+    let before = dom_tree_len(scope);
+    scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+    let drained = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+    let after = dom_tree_len(scope);
+    let need_crit = if node_driven {
+        (!drained || before.saturating_sub(after) < 256)
+            && after.saturating_sub(base.saturating_add(cur)) >= NODE_ESC
     } else {
-        scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
-        if !crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1) {
-            scope.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
-            let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+        let hs = scope.get_heap_statistics();
+        hs.used_heap_size().saturating_add(hs.external_memory()) > LOW_MEM
+    };
+    if need_crit {
+        scope.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+        let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+        let after_c = dom_tree_len(scope);
+        if let Some(reg) = iframe_ctx_reg(scope) {
+            let mut b = reg.borrow_mut();
+            if after_c.saturating_sub(base.saturating_add(cur)) >= NODE_ESC {
+                b.base_dom_len = Some(after_c.saturating_sub(cur));
+            }
+            b.disposed_dom_nodes = cur;
         }
     }
 }

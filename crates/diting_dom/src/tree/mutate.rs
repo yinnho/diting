@@ -503,18 +503,22 @@ impl DomTree {
         let was_connected = Self::is_connected_inner(&inner, node_id);
         let was_shadow_root_direct = inner.shadow_roots.contains_key(&node_id);
 
+        let has_shadow = !inner.shadow_roots_by_host.is_empty();
+        let has_tmpl = !inner.template_hosts_by_contents.is_empty();
+
         // Fast path: leaf node with no children, no shadow root, and no owned
         // template contents — zero FxHashSet or DFS stack allocation.
-        let has_owned_tc = matches!(
-            &root_node.data,
-            super::NodeData::Element {
-                template_contents: Some(tc),
-                ..
-            } if !inner.shadow_roots.contains_key(tc)
-                && inner.template_hosts_by_contents.get(tc) == Some(&node_id)
-        );
+        let has_owned_tc = has_tmpl
+            && matches!(
+                &root_node.data,
+                super::NodeData::Element {
+                    template_contents: Some(tc),
+                    ..
+                } if !inner.shadow_roots.contains_key(tc)
+                    && inner.template_hosts_by_contents.get(tc) == Some(&node_id)
+            );
         if root_node.first_child.is_none()
-            && !inner.shadow_roots_by_host.contains_key(&node_id)
+            && (!has_shadow || !inner.shadow_roots_by_host.contains_key(&node_id))
             && !has_owned_tc
         {
             return (
@@ -523,6 +527,41 @@ impl DomTree {
                 was_connected,
                 was_shadow_root_direct,
             );
+        }
+
+        if !has_shadow && !has_tmpl {
+            let cap = inner.nodes.len().saturating_add(16);
+            let mut result = Vec::with_capacity(16);
+            let mut stack = Vec::with_capacity(16);
+            stack.push(node_id);
+            while let Some(current) = stack.pop() {
+                if result.len() >= cap || !super::dirty_bits::is_live_slot(&inner, current) {
+                    continue;
+                }
+                let Some(node) = inner
+                    .nodes
+                    .get(current.index())
+                    .and_then(|entry| entry.as_ref())
+                else {
+                    continue;
+                };
+                result.push(current);
+                let mut child = node.last_child;
+                let mut steps = 0usize;
+                while let Some(child_id) = child {
+                    steps += 1;
+                    if steps > inner.nodes.len() {
+                        break;
+                    }
+                    stack.push(child_id);
+                    child = inner
+                        .nodes
+                        .get(child_id.index())
+                        .and_then(|entry| entry.as_ref())
+                        .and_then(|entry| entry.prev_sibling);
+                }
+            }
+            return (result, had_parent, was_connected, was_shadow_root_direct);
         }
 
         let mut result = Vec::new();
@@ -594,63 +633,69 @@ impl DomTree {
             );
         }
 
-        let mut ids_to_remove: Vec<(NodeId, String)> = Vec::new();
-        for &id in &nodes_to_remove {
-            if let Some(Some(node)) = inner.nodes.get(id.index())
-                && let Some(id_val) = node.get_attribute_ns("", "id")
-            {
-                ids_to_remove.push((id, id_val.to_string()));
+        if !inner.id_index.is_empty() {
+            let mut ids_to_remove: Vec<(NodeId, String)> = Vec::new();
+            for &id in &nodes_to_remove {
+                if let Some(Some(node)) = inner.nodes.get(id.index())
+                    && let Some(id_val) = node.get_attribute_ns("", "id")
+                {
+                    ids_to_remove.push((id, id_val.to_string()));
+                }
             }
-        }
-
-        for (nid, id_str) in ids_to_remove {
-            if inner.id_index.get(id_str.as_str()) == Some(&nid) {
-                inner.id_index.remove(id_str.as_str());
+            for (nid, id_str) in ids_to_remove {
+                if inner.id_index.get(id_str.as_str()) == Some(&nid) {
+                    inner.id_index.remove(id_str.as_str());
+                }
             }
         }
 
         // Remove both shadow-registry and template-host directions before
         // freeing any arena slot. Otherwise a reused NodeId could inherit an
         // old host/root relationship.
-        let mut removed_any_shadow = false;
-        for &id in &nodes_to_remove {
-            if let Some(root) = inner.shadow_roots.remove(&id) {
-                removed_any_shadow = true;
-                inner.shadow_root_flags.remove(&id);
-                if inner.shadow_roots_by_host.get(&root.host) == Some(&id) {
-                    inner.shadow_roots_by_host.remove(&root.host);
+        if !inner.shadow_roots.is_empty()
+            || !inner.shadow_roots_by_host.is_empty()
+            || !inner.template_hosts_by_contents.is_empty()
+        {
+            let mut removed_any_shadow = false;
+            for &id in &nodes_to_remove {
+                if let Some(root) = inner.shadow_roots.remove(&id) {
+                    removed_any_shadow = true;
+                    inner.shadow_root_flags.remove(&id);
+                    if inner.shadow_roots_by_host.get(&root.host) == Some(&id) {
+                        inner.shadow_roots_by_host.remove(&root.host);
+                    }
+                    super::dirty_bits::mark_dirty_inner(
+                        &mut inner,
+                        root.host,
+                        super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+                    );
                 }
-                super::dirty_bits::mark_dirty_inner(
-                    &mut inner,
-                    root.host,
-                    super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
-                );
+                if let Some(root_id) = inner.shadow_roots_by_host.remove(&id) {
+                    removed_any_shadow = true;
+                    inner.shadow_roots.remove(&root_id);
+                    inner.shadow_root_flags.remove(&root_id);
+                }
+                inner.template_hosts_by_contents.remove(&id);
+                let owned_contents = inner
+                    .nodes
+                    .get(id.index())
+                    .and_then(|n| n.as_ref())
+                    .and_then(|node| match &node.data {
+                        super::NodeData::Element {
+                            template_contents, ..
+                        } => *template_contents,
+                        _ => None,
+                    });
+                if let Some(contents_id) = owned_contents
+                    && inner.template_hosts_by_contents.get(&contents_id) == Some(&id)
+                {
+                    inner.template_hosts_by_contents.remove(&contents_id);
+                }
             }
-            if let Some(root_id) = inner.shadow_roots_by_host.remove(&id) {
-                removed_any_shadow = true;
-                inner.shadow_roots.remove(&root_id);
-                inner.shadow_root_flags.remove(&root_id);
+            if removed_any_shadow {
+                inner.connected_shadow_cache.set(None);
+                inner.subtree_shadow_cache.set([None, None]);
             }
-            inner.template_hosts_by_contents.remove(&id);
-            let owned_contents = inner
-                .nodes
-                .get(id.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|node| match &node.data {
-                    super::NodeData::Element {
-                        template_contents, ..
-                    } => *template_contents,
-                    _ => None,
-                });
-            if let Some(contents_id) = owned_contents
-                && inner.template_hosts_by_contents.get(&contents_id) == Some(&id)
-            {
-                inner.template_hosts_by_contents.remove(&contents_id);
-            }
-        }
-        if removed_any_shadow {
-            inner.connected_shadow_cache.set(None);
-            inner.subtree_shadow_cache.set([None, None]);
         }
 
         // Only free slots that are currently live. Freeing an out-of-range id
@@ -666,48 +711,81 @@ impl DomTree {
         let mut was_subdoc_root = false;
         let mut cleared_within_cache = false;
         let mut had_live_state = false;
+        let has_subdoc = !inner.subdoc_roots.is_empty();
+        let has_within_id = inner.within_id_cache.is_some();
+        let mut has_within_match = inner.within_match_cache.is_some();
+        let has_any_state = inner.hovered_node.is_some()
+            || inner.focused_node.is_some()
+            || inner.active_node.is_some()
+            || inner.active_control.is_some();
+        let has_picker = inner.open_picker.is_some();
+        let has_side_tables = !inner.scroll_offsets.is_empty()
+            || !inner.node_to_backend.is_empty()
+            || !inner.open_popovers.is_empty()
+            || !inner.cdata_nodes.is_empty()
+            || !inner.tool_forms.is_empty()
+            || !inner.tool_submits.is_empty()
+            || !inner.defined_custom_elements.is_empty()
+            || !inner.custom_states.is_empty()
+            || !inner.form_associated_elements.is_empty()
+            || !inner.hidden_nonces.is_empty()
+            || !inner.parser_form_owners.is_empty()
+            || !inner.custom_invalid_elements.is_empty()
+            || !inner.shadow_root_flags.is_empty()
+            || !inner.manual_slot_assignments.is_empty();
+        let has_match_cache = inner.has_any_match_cache();
         for id in nodes_to_remove {
             if super::dirty_bits::is_live_slot(&inner, id) {
-                let is_state = inner.hovered_node == Some(id)
-                    || inner.focused_node == Some(id)
-                    || inner.active_node == Some(id);
+                let is_state = has_any_state
+                    && (inner.hovered_node == Some(id)
+                        || inner.focused_node == Some(id)
+                        || inner.active_node == Some(id));
                 had_live_state |= is_state;
                 let was_cached_within = !was_connected
+                    && has_within_match
+                    && !inner.within_match_dirty.full
                     && inner
                         .within_match_cache
                         .as_ref()
                         .is_some_and(|c| c.cached_nodes.contains(&id));
-                inner.nodes[id.index()] = None;
-                super::dirty_bits::clear_slot(&mut inner, id.index());
+                let idx = id.index();
+                inner.nodes[idx] = None;
+                super::dirty_bits::clear_slot(&mut inner, idx);
                 inner.live_nodes -= 1;
-                was_subdoc_root |= inner.subdoc_roots.remove(&id);
-                if inner.within_id_cache.as_ref().is_some_and(|c| c.root == id) {
+                if has_subdoc {
+                    was_subdoc_root |= inner.subdoc_roots.remove(&id);
+                }
+                if has_within_id && inner.within_id_cache.as_ref().is_some_and(|c| c.root == id) {
                     inner.within_id_cache = None;
                     cleared_within_cache = true;
                 }
-                if inner
-                    .within_match_cache
-                    .as_ref()
-                    .is_some_and(|c| c.root == id)
+                if has_within_match
+                    && inner
+                        .within_match_cache
+                        .as_ref()
+                        .is_some_and(|c| c.root == id)
                 {
                     inner.within_match_cache = None;
                     inner.within_match_dirty.clear();
                     cleared_within_cache = true;
+                    has_within_match = false;
                 }
-                if inner.focused_node == Some(id) {
-                    inner.focused_node = None;
+                if has_any_state {
+                    if inner.focused_node == Some(id) {
+                        inner.focused_node = None;
+                    }
+                    if inner.hovered_node == Some(id) {
+                        inner.hovered_node = None;
+                    }
+                    if inner.active_node == Some(id) {
+                        inner.active_node = None;
+                        inner.active_control = None;
+                        inner.active_self_only = false;
+                    } else if inner.active_control == Some(id) {
+                        inner.active_control = None;
+                    }
                 }
-                if inner.hovered_node == Some(id) {
-                    inner.hovered_node = None;
-                }
-                if inner.active_node == Some(id) {
-                    inner.active_node = None;
-                    inner.active_control = None;
-                    inner.active_self_only = false;
-                } else if inner.active_control == Some(id) {
-                    inner.active_control = None;
-                }
-                if inner.has_any_match_cache()
+                if has_match_cache
                     && (was_connected
                         || had_parent
                         || was_subdoc_root
@@ -724,49 +802,51 @@ impl DomTree {
                 }
                 // free_list carries raw slots; the generation advance is what
                 // retires every outstanding reference to the freed node.
-                inner.free_list.push(id.index() as u32);
-                let g = &mut inner.generations[id.index()];
+                inner.free_list.push(idx as u32);
+                let g = &mut inner.generations[idx];
                 *g = g.wrapping_add(1) & crate::tree::GEN_MASK_U8;
-                if let Some(rev) = inner.attr_revs.get_mut(id.index()) {
+                if let Some(rev) = inner.attr_revs.get_mut(idx) {
                     *rev = rev.wrapping_add(1);
                 }
-                // Slot recycle safety: the freed NodeId can come back as a
-                // different node — its scroll offset must not follow it.
-                inner.scroll_offsets.remove(&id);
-                if let Some(bid) = inner.node_to_backend.remove(&id) {
-                    inner.backend_to_node.remove(&bid);
-                }
-                inner.open_popovers.remove(&id);
-                if inner.open_picker == Some(id) {
+                if has_picker && inner.open_picker == Some(id) {
                     inner.open_picker = None;
                 }
-                inner.cdata_nodes.remove(&id);
-                inner.tool_forms.remove(&id);
-                inner.tool_submits.remove(&id);
-                inner.defined_custom_elements.remove(&id);
-                inner.custom_states.remove(&id);
-                inner.form_associated_elements.remove(&id);
-                inner.hidden_nonces.remove(&id);
-                if !inner.parser_form_owners.is_empty() {
-                    if let Some(form) = inner.parser_form_owners.remove(&id)
-                        && let Some(vec) = inner.parser_form_by_form.get_mut(&form)
-                    {
-                        vec.retain(|&c| c != id);
-                        if vec.is_empty() {
-                            inner.parser_form_by_form.remove(&form);
+                if has_side_tables {
+                    // Slot recycle safety: the freed NodeId can come back as a
+                    // different node — its scroll offset must not follow it.
+                    inner.scroll_offsets.remove(&id);
+                    if let Some(bid) = inner.node_to_backend.remove(&id) {
+                        inner.backend_to_node.remove(&bid);
+                    }
+                    inner.open_popovers.remove(&id);
+                    inner.cdata_nodes.remove(&id);
+                    inner.tool_forms.remove(&id);
+                    inner.tool_submits.remove(&id);
+                    inner.defined_custom_elements.remove(&id);
+                    inner.custom_states.remove(&id);
+                    inner.form_associated_elements.remove(&id);
+                    inner.hidden_nonces.remove(&id);
+                    if !inner.parser_form_owners.is_empty() {
+                        if let Some(form) = inner.parser_form_owners.remove(&id)
+                            && let Some(vec) = inner.parser_form_by_form.get_mut(&form)
+                        {
+                            vec.retain(|&c| c != id);
+                            if vec.is_empty() {
+                                inner.parser_form_by_form.remove(&form);
+                            }
+                        }
+                        if let Some(ctrls) = inner.parser_form_by_form.remove(&id) {
+                            for c in ctrls {
+                                inner.parser_form_owners.remove(&c);
+                            }
                         }
                     }
-                    if let Some(ctrls) = inner.parser_form_by_form.remove(&id) {
-                        for c in ctrls {
-                            inner.parser_form_owners.remove(&c);
-                        }
+                    inner.custom_invalid_elements.remove(&id);
+                    inner.shadow_root_flags.remove(&id);
+                    inner.manual_slot_assignments.remove(&id);
+                    for assigned in inner.manual_slot_assignments.values_mut() {
+                        assigned.retain(|&n| n != id);
                     }
-                }
-                inner.custom_invalid_elements.remove(&id);
-                inner.shadow_root_flags.remove(&id);
-                inner.manual_slot_assignments.remove(&id);
-                for assigned in inner.manual_slot_assignments.values_mut() {
-                    assigned.retain(|&n| n != id);
                 }
             }
         }

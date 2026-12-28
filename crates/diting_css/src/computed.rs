@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::color_modern::ModernColor;
 use crate::computed_hash::{
-    hash_content_value, hash_f32, hash_grid_tracks, hash_opt_disc, hash_opt_f32,
+    hash_content_value, hash_f32, hash_grid_tracks, hash_length, hash_opt_disc, hash_opt_f32,
     hash_opt_font_style, hash_opt_length, hash_opt_line_height, hash_opt_vertical_align,
     hash_sides,
 };
@@ -1095,157 +1095,336 @@ impl ComputedStyle {
             rare_layout: _,
         } = self;
 
-        hash_opt_disc(display, h);
-        contain_layout.hash(h);
-        contain_paint.hash(h);
-        will_change_cb.hash(h);
-        transform_style_preserve_3d.hash(h);
-        display_from_ua.hash(h);
-        display_inline_flex.hash(h);
-        display_inline_grid.hash(h);
-        display_inline_table.hash(h);
-        display_contents.hash(h);
-        display_inline_list_item.hash(h);
-        parent_blockifies.hash(h);
-        filter.hash(h);
-        perspective.hash(h);
-        hash_sides(*margin, h);
-        hash_sides(*padding, h);
-        hash_sides(*border_width, h);
-        hash_opt_disc(border_style, h);
-        border_sides
-            .as_ref()
-            .map(|b| b.styles.map(|s| s.map(|v| std::mem::discriminant(&v))))
-            .hash(h);
-        hash_opt_length(*width, h);
-        width_expr.hash(h);
-        min_width_expr.hash(h);
-        max_width_expr.hash(h);
-        hash_opt_length(*height, h);
-        hash_opt_disc(box_sizing, h);
-        hash_opt_f32(*font_size, h);
-        font_weight.hash(h);
-        hash_opt_font_style(*font_style, h);
-        hash_opt_f32(*font_stretch, h);
-        hash_opt_line_height(*line_height, h);
-        hash_opt_f32(*word_spacing, h);
-        font_variant_caps.hash(h);
-        hash_opt_disc(overflow_wrap, h);
-        hash_opt_disc(white_space_collapse, h);
-        hash_opt_disc(writing_mode, h);
-        hash_opt_disc(text_transform, h);
+        #[inline(always)]
+        fn sides_any(s: Sides) -> bool {
+            s.top.is_some() || s.right.is_some() || s.bottom.is_some() || s.left.is_some()
+        }
+        let zoom_bits = if *zoom_accum == 0.0 {
+            0.0f32.to_bits()
+        } else if zoom_accum.is_nan() {
+            f32::NAN.to_bits()
+        } else {
+            zoom_accum.to_bits()
+        };
+        let gutter_bits: u64 = match scrollbar_gutter {
+            None => 0,
+            Some(g) => 4 | ((g.stable as u64) << 1) | (g.both_edges as u64),
+        };
+        let fvc_bits: u64 = match font_variant_caps {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        let lspi_bits: u64 = match list_style_position_inside {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        let w0: u64 = (*contain_layout as u64)
+            | ((*contain_paint as u64) << 1)
+            | ((*will_change_cb as u64) << 2)
+            | ((*transform_style_preserve_3d as u64) << 3)
+            | ((*display_from_ua as u64) << 4)
+            | ((*display_inline_flex as u64) << 5)
+            | ((*display_inline_grid as u64) << 6)
+            | ((*display_inline_table as u64) << 7)
+            | ((*display_contents as u64) << 8)
+            | ((*display_inline_list_item as u64) << 9)
+            | ((*parent_blockifies as u64) << 10)
+            | ((*webkit_box_vertical as u64) << 11)
+            | ((*has_aspect_ratio_val as u64) << 12)
+            | ((*scroll_behavior_smooth as u64) << 13)
+            | ((*caption_side_bottom as u64) << 14)
+            | ((*visibility_declared as u64) << 15)
+            | (gutter_bits << 16)
+            | (fvc_bits << 19)
+            | (lspi_bits << 21)
+            | ((zoom_bits as u64) << 32);
+
+        let w1: u64 = (border_style.is_some() as u64)
+            | ((box_sizing.is_some() as u64) << 1)
+            | ((overflow_wrap.is_some() as u64) << 2)
+            | ((white_space_collapse.is_some() as u64) << 3)
+            | ((writing_mode.is_some() as u64) << 4)
+            | ((text_transform.is_some() as u64) << 5)
+            | ((white_space.is_some() as u64) << 6)
+            | ((text_overflow.is_some() as u64) << 7)
+            | ((webkit_box.is_some() as u64) << 8)
+            | ((text_align.is_some() as u64) << 9)
+            | ((direction.is_some() as u64) << 10)
+            | ((overflow_x.is_some() as u64) << 11)
+            | ((overflow_y.is_some() as u64) << 12)
+            | ((scrollbar_width.is_some() as u64) << 13)
+            | ((text_align_last.is_some() as u64) << 14)
+            | ((flex_direction.is_some() as u64) << 15)
+            | ((flex_wrap.is_some() as u64) << 16)
+            | ((justify_content.is_some() as u64) << 17)
+            | ((align_items.is_some() as u64) << 18)
+            | ((align_content.is_some() as u64) << 19)
+            | ((align_self.is_some() as u64) << 20)
+            | ((justify_self.is_some() as u64) << 21)
+            | ((justify_items.is_some() as u64) << 22)
+            | ((position.is_some() as u64) << 23)
+            | ((float_side.is_some() as u64) << 24)
+            | ((clear_side.is_some() as u64) << 25)
+            | ((border_collapse.is_some() as u64) << 26)
+            | ((table_layout.is_some() as u64) << 27)
+            | ((list_style_type.is_some() as u64) << 28)
+            | ((visibility.is_some() as u64) << 29)
+            | ((content_visibility.is_some() as u64) << 30)
+            | ((font_weight.is_some() as u64) << 31)
+            | ((font_style.is_some() as u64) << 32)
+            | ((line_height.is_some() as u64) << 33)
+            | ((vertical_align.is_some() as u64) << 34)
+            | ((font_stretch.is_some() as u64) << 35)
+            | ((word_spacing.is_some() as u64) << 36)
+            | ((flex_grow.is_some() as u64) << 37)
+            | ((flex_shrink.is_some() as u64) << 38)
+            | ((aspect_ratio.is_some() as u64) << 39)
+            | ((zoom.is_some() as u64) << 40)
+            | ((zoom_declared.is_some() as u64) << 41)
+            | ((sides_any(*margin) as u64) << 42)
+            | ((sides_any(*padding) as u64) << 43)
+            | ((sides_any(*border_width) as u64) << 44)
+            | ((height.is_some() as u64) << 45)
+            | ((flex_basis.is_some() as u64) << 46)
+            | ((column_gap.is_some() as u64) << 47)
+            | ((row_gap.is_some() as u64) << 48)
+            | ((column_width.is_some() as u64) << 49)
+            | ((top.is_some() as u64) << 50)
+            | ((right.is_some() as u64) << 51)
+            | ((bottom.is_some() as u64) << 52)
+            | ((left.is_some() as u64) << 53)
+            | ((min_width.is_some() as u64) << 54)
+            | ((max_width.is_some() as u64) << 55)
+            | ((min_height.is_some() as u64) << 56)
+            | ((max_height.is_some() as u64) << 57);
+
+        let w2: u64 = (filter.is_some() as u64)
+            | ((perspective.is_some() as u64) << 1)
+            | ((border_sides.is_some() as u64) << 2)
+            | ((width_expr.is_some() as u64) << 3)
+            | ((min_width_expr.is_some() as u64) << 4)
+            | ((max_width_expr.is_some() as u64) << 5)
+            | ((container_name.is_some() as u64) << 6)
+            | ((lang.is_some() as u64) << 7)
+            | ((line_clamp.is_some() as u64) << 8)
+            | ((column_count.is_some() as u64) << 9)
+            | ((grid_template_columns.is_some() as u64) << 10)
+            | ((grid_template_rows.is_some() as u64) << 11)
+            | ((grid_rows_specified.is_some() as u64) << 12)
+            | ((grid_cols_specified.is_some() as u64) << 13)
+            | ((grid_areas_specified.is_some() as u64) << 14)
+            | ((grid_auto_flow_specified.is_some() as u64) << 15)
+            | ((grid_auto_rows_specified.is_some() as u64) << 16)
+            | ((grid_auto_cols_specified.is_some() as u64) << 17)
+            | ((grid_template_areas.is_some() as u64) << 18)
+            | ((grid_area.is_some() as u64) << 19)
+            | ((grid_row_start.is_some() as u64) << 20)
+            | ((grid_row_end.is_some() as u64) << 21)
+            | ((grid_column_start.is_some() as u64) << 22)
+            | ((grid_column_end.is_some() as u64) << 23)
+            | ((font_family.is_some() as u64) << 24)
+            | ((border_spacing.is_some() as u64) << 25)
+            | ((content.is_some() as u64) << 26)
+            | ((content_resolved.is_some() as u64) << 27)
+            | ((!counter_reset.is_empty() as u64) << 28)
+            | ((!counter_increment.is_empty() as u64) << 29)
+            | ((quotes.is_some() as u64) << 30)
+            | ((pseudos.is_some() as u64) << 31);
+
+        w0.hash(h);
+        w1.hash(h);
+        w2.hash(h);
         std::mem::discriminant(container_type).hash(h);
-        container_name.hash(h);
-        hash_opt_disc(white_space, h);
-        lang.hash(h);
-        hash_opt_disc(text_overflow, h);
-        line_clamp.hash(h);
-        hash_opt_disc(webkit_box, h);
-        webkit_box_vertical.hash(h);
-        hash_opt_disc(text_align, h);
-        hash_opt_disc(direction, h);
-        hash_opt_disc(overflow_x, h);
-        hash_opt_disc(overflow_y, h);
-        hash_opt_disc(scrollbar_width, h);
-        match scrollbar_gutter {
-            None => 0u8.hash(h),
-            Some(g) => {
-                1u8.hash(h);
-                g.stable.hash(h);
-                g.both_edges.hash(h);
+        hash_opt_disc(display, h);
+        hash_opt_length(*width, h);
+        hash_opt_f32(*font_size, h);
+
+        macro_rules! hd {
+            ($($opt:expr),* $(,)?) => {
+                $(if let Some(x) = $opt { std::mem::discriminant(x).hash(h); })*
+            };
+        }
+        macro_rules! hf {
+            ($($opt:expr),* $(,)?) => {
+                $(if let Some(v) = *$opt { hash_f32(v, h); })*
+            };
+        }
+        macro_rules! hl {
+            ($($opt:expr),* $(,)?) => {
+                $(if let Some(l) = *$opt { hash_length(l, h); })*
+            };
+        }
+        macro_rules! ho {
+            ($($opt:expr),* $(,)?) => {
+                $(if let Some(x) = $opt { x.hash(h); })*
+            };
+        }
+
+        if w1 != 0 {
+            if (w1 & 0x7fff_ffff) != 0 {
+                hd!(
+                    border_style,
+                    box_sizing,
+                    overflow_wrap,
+                    white_space_collapse,
+                    writing_mode,
+                    text_transform,
+                    white_space,
+                    text_overflow,
+                    webkit_box,
+                    text_align,
+                    direction,
+                    overflow_x,
+                    overflow_y,
+                    scrollbar_width,
+                    text_align_last,
+                    flex_direction,
+                    flex_wrap,
+                    justify_content,
+                    align_items,
+                    align_content,
+                    align_self,
+                    justify_self,
+                    justify_items,
+                    position,
+                    float_side,
+                    clear_side,
+                    border_collapse,
+                    table_layout,
+                    list_style_type,
+                    visibility,
+                    content_visibility,
+                );
+            }
+            if (w1 & (0xfu64 << 31)) != 0 {
+                if let Some(w) = *font_weight {
+                    w.hash(h);
+                }
+                if font_style.is_some() {
+                    hash_opt_font_style(*font_style, h);
+                }
+                if line_height.is_some() {
+                    hash_opt_line_height(*line_height, h);
+                }
+                if vertical_align.is_some() {
+                    hash_opt_vertical_align(*vertical_align, h);
+                }
+            }
+            if (w1 & (0x7fu64 << 35)) != 0 {
+                hf!(
+                    font_stretch,
+                    word_spacing,
+                    flex_grow,
+                    flex_shrink,
+                    aspect_ratio,
+                    zoom,
+                    zoom_declared
+                );
+            }
+            if (w1 & (0x7u64 << 42)) != 0 {
+                if (w1 & (1u64 << 42)) != 0 {
+                    hash_sides(*margin, h);
+                }
+                if (w1 & (1u64 << 43)) != 0 {
+                    hash_sides(*padding, h);
+                }
+                if (w1 & (1u64 << 44)) != 0 {
+                    hash_sides(*border_width, h);
+                }
+            }
+            if (w1 & (0x1fffu64 << 45)) != 0 {
+                hl!(
+                    height,
+                    flex_basis,
+                    column_gap,
+                    row_gap,
+                    column_width,
+                    top,
+                    right,
+                    bottom,
+                    left,
+                    min_width,
+                    max_width,
+                    min_height,
+                    max_height,
+                );
             }
         }
-        hash_opt_disc(text_align_last, h);
-        hash_opt_disc(flex_direction, h);
-        hash_opt_disc(flex_wrap, h);
-        hash_opt_disc(justify_content, h);
-        hash_opt_disc(align_items, h);
-        hash_opt_disc(align_content, h);
-        hash_opt_disc(align_self, h);
-        hash_opt_disc(justify_self, h);
-        hash_opt_disc(justify_items, h);
-        hash_opt_f32(*flex_grow, h);
-        hash_opt_f32(*flex_shrink, h);
-        hash_opt_length(*flex_basis, h);
-        hash_opt_length(*column_gap, h);
-        hash_opt_length(*row_gap, h);
-        hash_opt_length(*column_width, h);
-        column_count.hash(h);
-        hash_grid_tracks(grid_template_columns.as_deref(), h);
-        hash_grid_tracks(grid_template_rows.as_deref(), h);
-        grid_rows_specified.hash(h);
-        grid_cols_specified.hash(h);
-        grid_areas_specified.hash(h);
-        grid_auto_flow_specified.hash(h);
-        grid_auto_rows_specified.hash(h);
-        grid_auto_cols_specified.hash(h);
-        grid_template_areas.hash(h);
-        grid_area.hash(h);
-        grid_row_start.hash(h);
-        grid_row_end.hash(h);
-        grid_column_start.hash(h);
-        grid_column_end.hash(h);
-        hash_opt_disc(position, h);
-        hash_opt_length(*top, h);
-        hash_opt_length(*right, h);
-        hash_opt_length(*bottom, h);
-        hash_opt_length(*left, h);
-        hash_opt_length(*min_width, h);
-        hash_opt_length(*max_width, h);
-        hash_opt_length(*min_height, h);
-        hash_opt_length(*max_height, h);
-        hash_opt_f32(*aspect_ratio, h);
-        has_aspect_ratio_val.hash(h);
-        hash_opt_f32(*zoom, h);
-        hash_opt_f32(*zoom_declared, h);
-        hash_f32(*zoom_accum, h);
-        scroll_behavior_smooth.hash(h);
-        hash_opt_disc(float_side, h);
-        hash_opt_disc(clear_side, h);
-        font_family.hash(h);
-        hash_opt_disc(border_collapse, h);
-        border_spacing
-            .map(|(x, y)| (x.to_bits(), y.to_bits()))
-            .hash(h);
-        caption_side_bottom.hash(h);
-        hash_opt_disc(table_layout, h);
-        hash_opt_disc(list_style_type, h);
-        list_style_position_inside.hash(h);
-        hash_opt_vertical_align(*vertical_align, h);
-        match content {
-            None => 0u8.hash(h),
-            Some(cv) => {
-                1u8.hash(h);
-                hash_content_value(cv, h);
+
+        if w2 != 0 {
+            if (w2 & 0x3ff) != 0 {
+                ho!(filter, perspective);
+                if let Some(b) = border_sides {
+                    b.styles
+                        .map(|s| s.map(|v| std::mem::discriminant(&v)))
+                        .hash(h);
+                }
+                ho!(
+                    width_expr,
+                    min_width_expr,
+                    max_width_expr,
+                    container_name,
+                    lang
+                );
+                if let Some(x) = *line_clamp {
+                    x.hash(h);
+                }
+                if let Some(x) = *column_count {
+                    x.hash(h);
+                }
             }
-        }
-        content_resolved.hash(h);
-        counter_reset.hash(h);
-        counter_increment.hash(h);
-        quotes.hash(h);
-        match pseudos {
-            None => 0u8.hash(h),
-            Some(pair) => {
-                1u8.hash(h);
-                match &pair.before {
-                    None => 0u8.hash(h),
-                    Some(b) => {
-                        1u8.hash(h);
+            if (w2 & (0x3fffu64 << 10)) != 0 {
+                if grid_template_columns.is_some() {
+                    hash_grid_tracks(grid_template_columns.as_deref(), h);
+                }
+                if grid_template_rows.is_some() {
+                    hash_grid_tracks(grid_template_rows.as_deref(), h);
+                }
+                ho!(
+                    grid_rows_specified,
+                    grid_cols_specified,
+                    grid_areas_specified,
+                    grid_auto_flow_specified,
+                    grid_auto_rows_specified,
+                    grid_auto_cols_specified,
+                    grid_template_areas,
+                    grid_area,
+                    grid_row_start,
+                    grid_row_end,
+                    grid_column_start,
+                    grid_column_end,
+                );
+            }
+            if (w2 & (0xffu64 << 24)) != 0 {
+                ho!(font_family);
+                if let Some((x, y)) = *border_spacing {
+                    (x.to_bits(), y.to_bits()).hash(h);
+                }
+                if let Some(cv) = content {
+                    hash_content_value(cv, h);
+                }
+                ho!(content_resolved);
+                if !counter_reset.is_empty() {
+                    counter_reset.hash(h);
+                }
+                if !counter_increment.is_empty() {
+                    counter_increment.hash(h);
+                }
+                ho!(quotes);
+                if let Some(pair) = pseudos {
+                    let pmask = (pair.before.is_some() as u8) | ((pair.after.is_some() as u8) << 1);
+                    pmask.hash(h);
+                    if let Some(b) = &pair.before {
                         b.hash_layout_fields(h);
                     }
-                }
-                match &pair.after {
-                    None => 0u8.hash(h),
-                    Some(a) => {
-                        1u8.hash(h);
+                    if let Some(a) = &pair.after {
                         a.hash_layout_fields(h);
                     }
                 }
             }
         }
-        hash_opt_disc(visibility, h);
-        visibility_declared.hash(h);
-        hash_opt_disc(content_visibility, h);
     }
 
     /// 64-bit layout-only fingerprint (ignores paint-only fields).
@@ -1312,5 +1491,77 @@ mod tests {
             "Option<ContentValue> regressed past 40 B: got {} B",
             std::mem::size_of::<Option<ContentValue>>()
         );
+    }
+
+    #[test]
+    fn packed_hash_layout_fields_distinguishes_all_buckets_and_ignores_paint() {
+        let base = ComputedStyle::default();
+        let base_fp = base.layout_fingerprint();
+
+        // Paint-only mutations must not alter layout_fingerprint.
+        let mut paint = base.clone();
+        paint.color = Some(Color(10, 20, 30, 255));
+        paint.background_color = Some(Color(40, 50, 60, 255));
+        paint.opacity = Some(0.4);
+        paint.z_index = Some(9);
+        assert_eq!(base_fp, paint.layout_fingerprint());
+
+        type Mutator = fn(&mut ComputedStyle);
+        let cases: &[(&str, Mutator)] = &[
+            ("contain_layout", |s| s.contain_layout = true),
+            ("visibility_declared", |s| s.visibility_declared = true),
+            ("scrollbar_gutter", |s| {
+                s.scrollbar_gutter = Some(crate::ScrollbarGutter {
+                    stable: true,
+                    both_edges: false,
+                });
+            }),
+            ("font_variant_caps", |s| s.font_variant_caps = Some(true)),
+            ("list_style_position_inside", |s| {
+                s.list_style_position_inside = Some(true);
+            }),
+            ("zoom_accum", |s| s.zoom_accum = 1.5),
+            ("position", |s| s.position = Some(PositionMode::Absolute)),
+            ("flex_direction", |s| {
+                s.flex_direction = Some(FlexDirection::Column);
+            }),
+            ("font_weight", |s| s.font_weight = Some(700)),
+            ("flex_grow", |s| s.flex_grow = Some(2.0)),
+            ("margin_top", |s| s.margin.top = Some(Length::Px(8.0))),
+            ("height_calc", |s| {
+                s.height = Some(Length::Calc {
+                    percent: 100.0,
+                    px: -32.0,
+                });
+            }),
+            ("filter", |s| s.filter = Some("blur(2px)".into())),
+            ("grid_cols", |s| {
+                s.grid_cols_specified = Some("1fr 1fr".into())
+            }),
+            ("border_spacing", |s| s.border_spacing = Some((4.0, 2.0))),
+            ("counter_reset", |s| {
+                s.counter_reset = vec![("c".into(), 1)].into();
+            }),
+            ("pseudos", |s| {
+                let before = ComputedStyle {
+                    width: Some(Length::Px(12.0)),
+                    ..ComputedStyle::default()
+                };
+                s.pseudos = Some(Box::new(PseudoPair {
+                    before: Some(before),
+                    after: None,
+                    overflow_extent: None,
+                }));
+            }),
+        ];
+        for &(label, mutate) in cases {
+            let mut s = base.clone();
+            mutate(&mut s);
+            assert_ne!(
+                base_fp,
+                s.layout_fingerprint(),
+                "layout_fingerprint must detect change in {label}"
+            );
+        }
     }
 }

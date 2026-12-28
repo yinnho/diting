@@ -41,6 +41,10 @@ pub(crate) struct RealmProtoEntry {
     pub(crate) live_nodes: u32,
     pub(crate) live_attrs: u32,
     pub(crate) disposed: bool,
+    /// Lazily populated on the first reap pass after disposal with the exact
+    /// surviving `nid`s belonging to this realm, turning all subsequent reaps
+    /// from O(`node_dense.len()`) into O(surviving disposed nodes).
+    disposed_nids: Option<Vec<i32>>,
 }
 
 pub(crate) struct CreationRealmRegistry {
@@ -49,6 +53,7 @@ pub(crate) struct CreationRealmRegistry {
     realm_dense: Vec<Option<RealmProtoEntry>>,
     realm_overflow: HashMap<u32, RealmProtoEntry>,
     active_realm_count: usize,
+    disposed_realm_count: usize,
     /// Dense `(stored_nid, rid)` slot table (`rid == 0` means empty), indexed by
     /// `nid & 0x00FF_FFFF` < `DENSE_SLOT_CAP`, with generational verification.
     node_dense: Vec<(i32, u32)>,
@@ -71,6 +76,7 @@ impl CreationRealmRegistry {
             realm_dense: Vec::new(),
             realm_overflow: HashMap::new(),
             active_realm_count: 0,
+            disposed_realm_count: 0,
             node_dense: Vec::new(),
             node_overflow: HashMap::new(),
             node_count: 0,
@@ -84,6 +90,7 @@ impl CreationRealmRegistry {
         self.realm_dense.clear();
         self.realm_overflow.clear();
         self.active_realm_count = 0;
+        self.disposed_realm_count = 0;
         self.node_dense.clear();
         self.node_overflow.clear();
         self.node_count = 0;
@@ -126,32 +133,46 @@ impl CreationRealmRegistry {
     }
 
     fn proto_insert(&mut self, rid: u32, entry: RealmProtoEntry) {
+        let new_disposed = entry.disposed;
         let idx = rid as usize;
-        if idx < REALM_DENSE_CAP {
+        let prev = if idx < REALM_DENSE_CAP {
             if idx >= self.realm_dense.len() {
                 self.realm_dense.resize_with(idx + 1, || None);
             }
-            if self.realm_dense[idx].replace(entry).is_none() {
-                self.active_realm_count += 1;
+            self.realm_dense[idx].replace(entry)
+        } else {
+            self.realm_overflow.insert(rid, entry)
+        };
+        match prev {
+            None => self.active_realm_count += 1,
+            Some(old) if old.disposed => {
+                self.disposed_realm_count = self.disposed_realm_count.saturating_sub(1);
             }
-        } else if self.realm_overflow.insert(rid, entry).is_none() {
-            self.active_realm_count += 1;
+            Some(_) => {}
+        }
+        if new_disposed {
+            self.disposed_realm_count += 1;
         }
     }
 
     fn proto_remove(&mut self, rid: u32) {
         let idx = rid as usize;
         let removed = if idx < REALM_DENSE_CAP {
-            self.realm_dense
-                .get_mut(idx)
-                .and_then(Option::take)
-                .is_some()
+            self.realm_dense.get_mut(idx).and_then(Option::take)
         } else {
-            self.realm_overflow.remove(&rid).is_some()
+            self.realm_overflow.remove(&rid)
         };
-        if removed {
+        if let Some(entry) = removed {
             self.active_realm_count = self.active_realm_count.saturating_sub(1);
+            if entry.disposed {
+                self.disposed_realm_count = self.disposed_realm_count.saturating_sub(1);
+            }
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_disposed_realms(&self) -> bool {
+        self.disposed_realm_count > 0
     }
 
     #[inline(always)]
@@ -174,52 +195,125 @@ impl CreationRealmRegistry {
     /// Reap any stale `node_dense`/`node_overflow` entries belonging to
     /// already-disposed realms whose `NodeId` has already been freed from
     /// `DomTree`, dropping any disposed `RealmProtoEntry` whose refcounts reach 0.
-    /// Cost is O(1) when no disposed realms remain in the registry.
+    ///
+    /// Cost is O(1) when no disposed realms exist, and O(surviving disposed
+    /// nodes) on every repeat call after each disposed realm's one-time index
+    /// pass (eliminating repeated full-arena `node_dense` scans across multi-suite
+    /// iframe churn).
     pub(crate) fn reap_stale_disposed_realms(&mut self, view: &diting_dom::DomReadView<'_>) {
-        if self.active_realm_count == 0 {
+        if self.disposed_realm_count == 0 {
             return;
         }
-        let mut disposed_rids: Vec<u32> = Vec::new();
+        let mut zero_ref_rids: Vec<u32> = Vec::new();
+        let mut indexed_rids: Vec<u32> = Vec::new();
+        let mut unindexed_rids: Vec<u32> = Vec::new();
+        let mut unindexed_mask = [0u64; REALM_DENSE_CAP / 64];
+        let mut has_unindexed_overflow = false;
         for (idx, slot) in self.realm_dense.iter().enumerate() {
             if let Some(entry) = slot
                 && entry.disposed
             {
-                disposed_rids.push(idx as u32);
+                let rid = idx as u32;
+                if entry.live_nodes == 0 && entry.live_attrs == 0 {
+                    zero_ref_rids.push(rid);
+                } else if entry.disposed_nids.is_some() {
+                    indexed_rids.push(rid);
+                } else {
+                    unindexed_rids.push(rid);
+                    unindexed_mask[idx >> 6] |= 1u64 << (idx & 63);
+                }
             }
         }
         for (&rid, entry) in &self.realm_overflow {
             if entry.disposed {
-                disposed_rids.push(rid);
-            }
-        }
-        if disposed_rids.is_empty() {
-            return;
-        }
-        if self.node_count > 0 {
-            let mut dead_nids: Vec<i32> = Vec::new();
-            for &(nid, rid) in &self.node_dense {
-                if rid != 0
-                    && disposed_rids.contains(&rid)
-                    && view.get(diting_dom::NodeId::new(nid as u32)).is_none()
-                {
-                    dead_nids.push(nid);
+                if entry.live_nodes == 0 && entry.live_attrs == 0 {
+                    zero_ref_rids.push(rid);
+                } else if entry.disposed_nids.is_some() {
+                    indexed_rids.push(rid);
+                } else {
+                    unindexed_rids.push(rid);
+                    has_unindexed_overflow = true;
                 }
             }
-            if !self.node_overflow.is_empty() {
-                for (&nid, &rid) in &self.node_overflow {
-                    if rid != 0
-                        && disposed_rids.contains(&rid)
-                        && view.get(diting_dom::NodeId::new(nid as u32)).is_none()
+        }
+        for rid in zero_ref_rids {
+            self.proto_remove(rid);
+        }
+        if indexed_rids.is_empty() && unindexed_rids.is_empty() {
+            return;
+        }
+
+        let mut dead_nids: Vec<i32> = Vec::new();
+        for &rid in &indexed_rids {
+            let Some(mut list) = self.proto_get_mut(rid).and_then(|e| e.disposed_nids.take())
+            else {
+                continue;
+            };
+            list.retain(|&nid| {
+                if self.node_realm(nid) != rid {
+                    return false;
+                }
+                if view.get(diting_dom::NodeId::new(nid as u32)).is_none() {
+                    dead_nids.push(nid);
+                    return false;
+                }
+                true
+            });
+            if let Some(entry) = self.proto_get_mut(rid) {
+                entry.disposed_nids = Some(list);
+            }
+        }
+
+        if !unindexed_rids.is_empty() {
+            for &rid in &unindexed_rids {
+                if let Some(entry) = self.proto_get_mut(rid) {
+                    entry.disposed_nids = Some(Vec::new());
+                }
+            }
+            if self.node_count > 0 {
+                let is_unindexed = |rid: u32| -> bool {
+                    let idx = rid as usize;
+                    if idx < REALM_DENSE_CAP {
+                        ((unindexed_mask[idx >> 6] >> (idx & 63)) & 1) != 0
+                    } else {
+                        has_unindexed_overflow && unindexed_rids.contains(&rid)
+                    }
+                };
+                let mut live_pairs: Vec<(u32, i32)> = Vec::new();
+                for &(nid, rid) in &self.node_dense {
+                    if rid != 0 && is_unindexed(rid) {
+                        if view.get(diting_dom::NodeId::new(nid as u32)).is_none() {
+                            dead_nids.push(nid);
+                        } else {
+                            live_pairs.push((rid, nid));
+                        }
+                    }
+                }
+                if !self.node_overflow.is_empty() {
+                    for (&nid, &rid) in &self.node_overflow {
+                        if rid != 0 && is_unindexed(rid) {
+                            if view.get(diting_dom::NodeId::new(nid as u32)).is_none() {
+                                dead_nids.push(nid);
+                            } else {
+                                live_pairs.push((rid, nid));
+                            }
+                        }
+                    }
+                }
+                for (rid, nid) in live_pairs {
+                    if let Some(entry) = self.proto_get_mut(rid)
+                        && let Some(ref mut list) = entry.disposed_nids
                     {
-                        dead_nids.push(nid);
+                        list.push(nid);
                     }
                 }
             }
-            for nid in dead_nids {
-                self.purge_single_nid(nid);
-            }
         }
-        for rid in disposed_rids {
+
+        if !dead_nids.is_empty() {
+            self.purge_nids_slice(&dead_nids);
+        }
+        for rid in indexed_rids.into_iter().chain(unindexed_rids) {
             let drop_now = self
                 .proto_get(rid)
                 .is_some_and(|e| e.disposed && e.live_nodes == 0 && e.live_attrs == 0);
@@ -252,6 +346,7 @@ impl CreationRealmRegistry {
             live_nodes: 0,
             live_attrs: 0,
             disposed: false,
+            disposed_nids: None,
         };
         self.proto_insert(rid, entry);
         rid
@@ -261,14 +356,18 @@ impl CreationRealmRegistry {
         if rid == 0 {
             return;
         }
-        let should_drop = if let Some(entry) = self.proto_get_mut(rid) {
+        let (newly_disposed, should_drop) = if let Some(entry) = self.proto_get_mut(rid) {
+            let newly = !entry.disposed;
             entry.disposed = true;
             entry.live_win = None;
             entry.ctx_templates.clear();
-            entry.live_nodes == 0 && entry.live_attrs == 0
+            (newly, entry.live_nodes == 0 && entry.live_attrs == 0)
         } else {
-            false
+            (false, false)
         };
+        if newly_disposed {
+            self.disposed_realm_count += 1;
+        }
         if should_drop {
             self.proto_remove(rid);
         }
@@ -289,10 +388,7 @@ impl CreationRealmRegistry {
             return None;
         }
         let cur_ctx = scope.get_current_context();
-        let ct = entry
-            .ctx_templates
-            .iter()
-            .find(|c| Local::new(scope, &c.ctx) == cur_ctx)?;
+        let ct = entry.ctx_templates.iter().find(|c| c.ctx == cur_ctx)?;
         ct.html_tag_templates
             .get((tag_id - 1) as usize)
             .and_then(|o| o.as_ref())
@@ -318,11 +414,7 @@ impl CreationRealmRegistry {
             return;
         }
         let cur_ctx = scope.get_current_context();
-        let ct_idx = match entry
-            .ctx_templates
-            .iter()
-            .position(|c| Local::new(scope, &c.ctx) == cur_ctx)
-        {
+        let ct_idx = match entry.ctx_templates.iter().position(|c| c.ctx == cur_ctx) {
             Some(i) => i,
             None => {
                 if entry.ctx_templates.len() >= MAX_CTX_TEMPLATES_PER_REALM {
@@ -363,10 +455,7 @@ impl CreationRealmRegistry {
             return None;
         }
         let cur_ctx = scope.get_current_context();
-        let ct = entry
-            .ctx_templates
-            .iter()
-            .find(|c| Local::new(scope, &c.ctx) == cur_ctx)?;
+        let ct = entry.ctx_templates.iter().find(|c| c.ctx == cur_ctx)?;
         ct.leaf_templates[slot]
             .as_ref()
             .map(|(g, _)| Local::new(scope, g))
@@ -391,11 +480,7 @@ impl CreationRealmRegistry {
             return;
         }
         let cur_ctx = scope.get_current_context();
-        let ct_idx = match entry
-            .ctx_templates
-            .iter()
-            .position(|c| Local::new(scope, &c.ctx) == cur_ctx)
-        {
+        let ct_idx = match entry.ctx_templates.iter().position(|c| c.ctx == cur_ctx) {
             Some(i) => i,
             None => {
                 if entry.ctx_templates.len() >= MAX_CTX_TEMPLATES_PER_REALM {
@@ -415,9 +500,10 @@ impl CreationRealmRegistry {
         ));
     }
 
-    fn dec_node_ref(&mut self, rid: u32) {
+    #[inline]
+    fn dec_node_ref_by(&mut self, rid: u32, count: u32) {
         let should_drop = if let Some(entry) = self.proto_get_mut(rid) {
-            entry.live_nodes = entry.live_nodes.saturating_sub(1);
+            entry.live_nodes = entry.live_nodes.saturating_sub(count);
             entry.disposed && entry.live_nodes == 0 && entry.live_attrs == 0
         } else {
             false
@@ -425,6 +511,11 @@ impl CreationRealmRegistry {
         if should_drop {
             self.proto_remove(rid);
         }
+    }
+
+    #[inline]
+    fn dec_node_ref(&mut self, rid: u32) {
+        self.dec_node_ref_by(rid, 1);
     }
 
     fn dec_attr_ref(&mut self, rid: u32) {
@@ -486,6 +577,9 @@ impl CreationRealmRegistry {
             && let Some(entry) = self.proto_get_mut(rid)
         {
             entry.live_nodes = entry.live_nodes.saturating_add(1);
+            if let Some(ref mut list) = entry.disposed_nids {
+                list.push(nid);
+            }
         }
     }
 
@@ -504,6 +598,9 @@ impl CreationRealmRegistry {
             && let Some(entry) = self.proto_get_mut(rid)
         {
             entry.live_nodes = entry.live_nodes.saturating_add(added);
+            if entry.disposed {
+                entry.disposed_nids = None;
+            }
         }
     }
 
@@ -617,6 +714,9 @@ impl CreationRealmRegistry {
             && let Some(entry) = self.proto_get_mut(rid)
         {
             entry.live_nodes = entry.live_nodes.saturating_add(added);
+            if entry.disposed {
+                entry.disposed_nids = None;
+            }
         }
     }
 
@@ -729,6 +829,41 @@ impl CreationRealmRegistry {
         }
     }
 
+    /// Batched purge over a pre-collected slice of `nid`s (e.g. visited during
+    /// `has_live_in_subtree_view`), collapsing consecutive same-realm refcount
+    /// decrements into a single `proto_get_mut` per realm run.
+    pub(super) fn purge_nids_slice(&mut self, nids: &[i32]) {
+        if nids.is_empty() || !self.has_any_tracked_nodes_or_attrs() {
+            return;
+        }
+        let has_attr_keys = !self.node_attr_keys.is_empty();
+        let mut run_rid: u32 = 0;
+        let mut run_count: u32 = 0;
+        for &nid in nids {
+            if let Some(rid) = self.remove_node_realm(nid) {
+                if rid == run_rid {
+                    run_count = run_count.saturating_add(1);
+                } else {
+                    if run_count > 0 {
+                        self.dec_node_ref_by(run_rid, run_count);
+                    }
+                    run_rid = rid;
+                    run_count = 1;
+                }
+            }
+            if has_attr_keys && let Some(keys) = self.node_attr_keys.remove(&nid) {
+                for (ns, local) in keys {
+                    if let Some(rid) = self.attr_creation_realm.remove(&(nid, ns, local)) {
+                        self.dec_attr_ref(rid);
+                    }
+                }
+            }
+        }
+        if run_count > 0 {
+            self.dec_node_ref_by(run_rid, run_count);
+        }
+    }
+
     #[inline]
     pub(super) fn purge_single_nid(&mut self, nid: i32) {
         if let Some(rid) = self.remove_node_realm(nid) {
@@ -741,104 +876,6 @@ impl CreationRealmRegistry {
                 if let Some(rid) = self.attr_creation_realm.remove(&(nid, ns, local)) {
                     self.dec_attr_ref(rid);
                 }
-            }
-        }
-    }
-
-    pub(super) fn purge_subtree_in_view(
-        &mut self,
-        view: &diting_dom::DomReadView<'_>,
-        root: i32,
-        has_shadow: bool,
-        has_tmpl: bool,
-    ) {
-        if root < 0 || !self.has_any_tracked_nodes_or_attrs() {
-            return;
-        }
-        let root_id = diting_dom::NodeId::new(root as u32);
-        if !has_shadow && !has_tmpl {
-            let cap = view.node_slot_count().min(200_000);
-            let mut steps = 0usize;
-            let mut cur = root_id;
-            loop {
-                steps += 1;
-                if steps > cap {
-                    break;
-                }
-                self.purge_single_nid(cur.raw() as i32);
-                let Some(cur_node) = view.get(cur) else {
-                    break;
-                };
-                if let Some(child) = cur_node.first_child
-                    && child != cur
-                {
-                    cur = child;
-                    continue;
-                }
-                if cur == root_id {
-                    break;
-                }
-                if let Some(next) = cur_node.next_sibling
-                    && next != cur
-                {
-                    cur = next;
-                    continue;
-                }
-                let mut parent = cur_node.parent;
-                loop {
-                    let Some(p) = parent else {
-                        cur = root_id;
-                        break;
-                    };
-                    if p == root_id {
-                        cur = root_id;
-                        break;
-                    }
-                    let Some(pnode) = view.get(p) else {
-                        cur = root_id;
-                        break;
-                    };
-                    if let Some(next) = pnode.next_sibling
-                        && next != p
-                    {
-                        cur = next;
-                        break;
-                    }
-                    parent = pnode.parent.filter(|&gp| gp != p);
-                }
-                if cur == root_id {
-                    break;
-                }
-            }
-            return;
-        }
-        let mut stack = vec![root_id];
-        let mut seen = HashSet::new();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) || seen.len() > 200_000 {
-                continue;
-            }
-            self.purge_single_nid(id.raw() as i32);
-            let Some(node) = view.get(id) else {
-                continue;
-            };
-            let mut child = node.first_child;
-            while let Some(cid) = child {
-                if cid == id {
-                    break;
-                }
-                stack.push(cid);
-                child = view.get(cid).and_then(|cn| cn.next_sibling);
-            }
-            if has_shadow && let Some(sr) = view.shadow_root(id) {
-                stack.push(sr);
-            }
-            if let diting_dom::NodeData::Element {
-                template_contents: Some(tc),
-                ..
-            } = &node.data
-            {
-                stack.push(*tc);
             }
         }
     }
@@ -867,7 +904,11 @@ pub(crate) fn has_creation_realms(scope: &v8::PinScope<'_, '_>) -> bool {
 /// Reap any stale `node_dense`/`node_overflow` entries for already-disposed
 /// creation realms whose `DomTree` nodes are already gone.
 pub(crate) fn reap_stale_disposed_creation_realms(scope: &v8::PinScope<'_, '_>) {
-    if !has_creation_realms(scope) {
+    let has_disposed = with_wrappers_ref(scope, |tbl| {
+        tbl.borrow().creation_realms.has_disposed_realms()
+    })
+    .unwrap_or(false);
+    if !has_disposed {
         return;
     }
     let _ = with_fast_realm(scope, |st| {

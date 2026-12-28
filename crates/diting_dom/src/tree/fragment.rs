@@ -202,80 +202,117 @@ impl DomTree {
         fn scan_subtrees_safe(
             inner: &super::DomTreeInner,
             roots: &[NodeId],
-            forbidden_descendants: &FxHashSet<NodeId>,
+            forbidden_descendants: Option<&FxHashSet<NodeId>>,
+            forbidden_slice: &[NodeId],
             forbidden_root: NodeId,
             check_roots_against_forbidden: bool,
+            check_descendants_against_forbidden: bool,
         ) -> Option<(usize, bool)> {
+            if roots.is_empty() {
+                return Some((0, false));
+            }
             let has_shadow = !inner.shadow_roots_by_host.is_empty();
             let mut inline_styles = 0usize;
             let mut has_id = false;
             let cap = inner.nodes.len().saturating_add(16);
             let mut steps = 0usize;
-            let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(roots.len().saturating_mul(2));
-            for &r in roots {
-                stack.push((r, true));
-            }
-            while let Some((id, is_top_root)) = stack.pop() {
-                steps += 1;
-                if steps > cap {
-                    return None;
+            let check_forb = |id: NodeId| -> bool {
+                if let Some(set) = forbidden_descendants {
+                    set.contains(&id)
+                } else {
+                    !forbidden_slice.is_empty() && forbidden_slice.contains(&id)
                 }
-                if id == forbidden_root {
-                    return None;
-                }
-                if (!is_top_root || check_roots_against_forbidden)
-                    && forbidden_descendants.contains(&id)
-                {
-                    return None;
-                }
-                if has_shadow && inner.shadow_roots_by_host.contains_key(&id) {
-                    return None;
-                }
-                let node = inner.nodes.get(id.index()).and_then(Option::as_ref)?;
-                if let NodeData::Element {
-                    name,
-                    attrs,
-                    template_contents,
-                    ..
-                } = &node.data
-                {
-                    if template_contents.is_some() {
+            };
+            // Stackless preorder traversal over each root (zero Vec heap allocation).
+            for &root in roots {
+                let mut cur = root;
+                loop {
+                    steps += 1;
+                    if steps > cap || cur == forbidden_root {
                         return None;
                     }
-                    let local = name.local.as_str();
-                    if is_special_replace_tag(local) || local.contains('-') {
+                    let is_top_root = cur == root;
+                    if (is_top_root && check_roots_against_forbidden
+                        || !is_top_root && check_descendants_against_forbidden)
+                        && check_forb(cur)
+                    {
                         return None;
                     }
-                    let is_input = local == "input";
-                    for a in attrs {
-                        if a.name.ns.is_empty() {
-                            let al = a.name.local.as_str();
-                            match al {
-                                "style" => inline_styles += 1,
-                                "id" if !a.value.is_empty() => has_id = true,
-                                "is" | "nonce" | "popover" | "autofocus" => return None,
-                                "form" if is_input => return None,
-                                "type" if is_input && a.value.eq_ignore_ascii_case("radio") => {
-                                    return None;
+                    if has_shadow && inner.shadow_roots_by_host.contains_key(&cur) {
+                        return None;
+                    }
+                    let node = inner.nodes.get(cur.index()).and_then(Option::as_ref)?;
+                    if let NodeData::Element {
+                        name,
+                        attrs,
+                        template_contents,
+                        ..
+                    } = &node.data
+                    {
+                        if template_contents.is_some() {
+                            return None;
+                        }
+                        let local = name.local.as_str();
+                        if is_special_replace_tag(local) || local.as_bytes().contains(&b'-') {
+                            return None;
+                        }
+                        let is_input = local == "input";
+                        for a in attrs {
+                            if a.name.ns.is_empty() {
+                                let al = a.name.local.as_str();
+                                match al {
+                                    "style" => inline_styles += 1,
+                                    "id" if !a.value.is_empty() => has_id = true,
+                                    "is" | "nonce" | "popover" | "autofocus" => return None,
+                                    "form" if is_input => return None,
+                                    "type" if is_input && a.value.eq_ignore_ascii_case("radio") => {
+                                        return None;
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
-                }
-                let mut child = node.first_child;
-                let mut kid_steps = 0usize;
-                while let Some(cid) = child {
-                    kid_steps += 1;
-                    if kid_steps > inner.nodes.len() {
-                        return None;
+                    if let Some(child) = node.first_child {
+                        if child == cur {
+                            return None;
+                        }
+                        cur = child;
+                        continue;
                     }
-                    stack.push((cid, false));
-                    child = inner
-                        .nodes
-                        .get(cid.index())
-                        .and_then(Option::as_ref)
-                        .and_then(|n| n.next_sibling);
+                    if cur == root {
+                        break;
+                    }
+                    if let Some(next) = node.next_sibling {
+                        if next == cur {
+                            return None;
+                        }
+                        cur = next;
+                        continue;
+                    }
+                    let mut p_opt = node.parent;
+                    loop {
+                        let Some(p) = p_opt else {
+                            cur = root;
+                            break;
+                        };
+                        if p == root {
+                            cur = root;
+                            break;
+                        }
+                        let pnode = inner.nodes.get(p.index()).and_then(Option::as_ref)?;
+                        if let Some(next) = pnode.next_sibling {
+                            if next == p {
+                                return None;
+                            }
+                            cur = next;
+                            break;
+                        }
+                        p_opt = pnode.parent.filter(|&gp| gp != p);
+                    }
+                    if cur == root {
+                        break;
+                    }
                 }
             }
             Some((inline_styles, has_id))
@@ -328,9 +365,13 @@ impl DomTree {
             return Some((Vec::new(), anc.connected));
         }
 
-        // Collect ancestor chain of `parent_id` for O(depth) cycle checks.
-        let mut parent_ancestors: Vec<NodeId> = Vec::with_capacity(16);
-        {
+        // Collect ancestor chain of `parent_id` only when incoming nodes exist.
+        let mut parent_ancestors: Vec<NodeId> = Vec::new();
+        let mut new_set: Option<FxHashSet<NodeId>> = None;
+        let mut prior_parents: Vec<NodeId> = Vec::new();
+        let mut all_new_parentless = true;
+        if !new_children.is_empty() {
+            parent_ancestors.reserve(16);
             let mut cur = Some(parent_id);
             let mut hops = 0usize;
             while let Some(aid) = cur {
@@ -345,51 +386,83 @@ impl DomTree {
                     .and_then(Option::as_ref)
                     .and_then(|n| n.parent);
             }
-        }
-
-        // Validate every incoming node and collect unique prior parents.
-        let mut new_set: FxHashSet<NodeId> =
-            FxHashSet::with_capacity_and_hasher(new_children.len(), Default::default());
-        let mut prior_parents: Vec<NodeId> = Vec::new();
-        for &cid in new_children {
-            if cid == parent_id
-                || inner.generations.get(cid.index()).copied() != Some(cid.generation())
-                || inner.shadow_roots.contains_key(&cid)
-                || inner.template_hosts_by_contents.contains_key(&cid)
-                || parent_ancestors.contains(&cid)
-                || !new_set.insert(cid)
-            {
-                return None;
+            if new_children.len() > 4 {
+                new_set = Some(FxHashSet::with_capacity_and_hasher(
+                    new_children.len(),
+                    Default::default(),
+                ));
             }
-            let cn = inner.nodes.get(cid.index()).and_then(Option::as_ref)?;
-            if !matches!(
-                cn.data,
-                NodeData::Element { .. } | NodeData::Text { .. } | NodeData::Comment { .. }
-            ) {
-                return None;
-            }
-            if let Some(op) = cn.parent {
-                if op == parent_id {
+            for (idx, &cid) in new_children.iter().enumerate() {
+                let dup = if let Some(ref mut set) = new_set {
+                    !set.insert(cid)
+                } else {
+                    new_children[..idx].contains(&cid)
+                };
+                if cid == parent_id
+                    || inner.generations.get(cid.index()).copied() != Some(cid.generation())
+                    || inner.shadow_roots.contains_key(&cid)
+                    || inner.template_hosts_by_contents.contains_key(&cid)
+                    || parent_ancestors.contains(&cid)
+                    || dup
+                {
                     return None;
                 }
-                if !prior_parents.contains(&op) {
-                    prior_parents.push(op);
+                let cn = inner.nodes.get(cid.index()).and_then(Option::as_ref)?;
+                if !matches!(
+                    cn.data,
+                    NodeData::Element { .. } | NodeData::Text { .. } | NodeData::Comment { .. }
+                ) {
+                    return None;
+                }
+                if let Some(op) = cn.parent {
+                    all_new_parentless = false;
+                    if op == parent_id {
+                        return None;
+                    }
+                    if !prior_parents.contains(&op) {
+                        prior_parents.push(op);
+                    }
+                }
+            }
+            // Reject moving nodes out of a connected prior parent or special/shadow
+            // prior parent (common case is detached `DOMParser` body or fragment).
+            for &op in &prior_parents {
+                if inner.shadow_roots.contains_key(&op)
+                    || inner.shadow_roots_by_host.contains_key(&op)
+                {
+                    return None;
+                }
+                let op_anc = super::style_epoch::ancestor_info_inner(&inner, op);
+                if op_anc.connected || op_anc.inside_style || op_anc.crossed_shadow {
+                    return None;
                 }
             }
         }
 
-        // Reject moving nodes out of a connected prior parent or special/shadow
-        // prior parent (common case is detached `DOMParser` body or fragment).
-        for &op in &prior_parents {
-            if inner.shadow_roots.contains_key(&op) || inner.shadow_roots_by_host.contains_key(&op)
-            {
-                return None;
-            }
-            let op_anc = super::style_epoch::ancestor_info_inner(&inner, op);
-            if op_anc.connected || op_anc.inside_style || op_anc.crossed_shadow {
-                return None;
-            }
-        }
+        // If all incoming nodes share one prior parent `op` whose tree root is
+        // disjoint from `parent_id`'s root, none of `new_children` can be a
+        // descendant of `old_children` or of any sibling in `new_children`.
+        let disjoint_single_prior = !all_new_parentless
+            && prior_parents.len() == 1
+            && parent_ancestors.last().is_some_and(|&p_root| {
+                let mut cur = prior_parents[0];
+                let mut hops = 0usize;
+                while let Some(p) = inner
+                    .nodes
+                    .get(cur.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|n| n.parent)
+                {
+                    hops += 1;
+                    if hops > inner.nodes.len() {
+                        return false;
+                    }
+                    cur = p;
+                }
+                cur != p_root
+            });
+        let need_forb_check =
+            !new_children.is_empty() && !all_new_parentless && !disjoint_single_prior;
 
         // Collect existing children of `parent_id`.
         let mut old_children = Vec::new();
@@ -397,8 +470,17 @@ impl DomTree {
             let mut cur = parent_first_child;
             let cap = inner.nodes.len();
             while let Some(oid) = cur {
-                if old_children.len() >= cap || new_set.contains(&oid) {
+                if old_children.len() >= cap {
                     return None;
+                }
+                if need_forb_check {
+                    let hit = match new_set.as_ref() {
+                        Some(set) => set.contains(&oid),
+                        None => new_children.contains(&oid),
+                    };
+                    if hit {
+                        return None;
+                    }
                 }
                 let on = inner.nodes.get(oid.index()).and_then(Option::as_ref)?;
                 old_children.push(oid);
@@ -407,17 +489,34 @@ impl DomTree {
         }
 
         // Validate both old and new subtrees before mutating anything.
-        let (old_inline_styles, old_has_id) =
-            scan_subtrees_safe(&inner, &old_children, &new_set, parent_id, true)?;
-        let (new_inline_styles, new_has_id) =
-            scan_subtrees_safe(&inner, new_children, &new_set, parent_id, false)?;
+        let (old_inline_styles, old_has_id) = scan_subtrees_safe(
+            &inner,
+            &old_children,
+            new_set.as_ref(),
+            new_children,
+            parent_id,
+            need_forb_check,
+            need_forb_check,
+        )?;
+        let (new_inline_styles, new_has_id) = scan_subtrees_safe(
+            &inner,
+            new_children,
+            new_set.as_ref(),
+            new_children,
+            parent_id,
+            false,
+            need_forb_check,
+        )?;
         if anc.connected && (old_has_id || new_has_id) {
             return None;
         }
 
         let has_match_cache = inner.has_any_match_cache();
+        let has_any_state = inner.hovered_node.is_some()
+            || inner.focused_node.is_some()
+            || inner.active_node.is_some();
         let mut has_state_anchor = false;
-        if has_match_cache {
+        if has_match_cache && has_any_state {
             for &oid in &old_children {
                 if super::state::state_anchor_within(&inner, oid) {
                     has_state_anchor = true;
@@ -562,54 +661,62 @@ impl DomTree {
         ids_out.reserve(n);
         let mut inner = self.inner.borrow_mut();
 
-        // Pass 1: reserve/pop all `n` arena slots up front so Pass 2 can wire
-        // parent/child/sibling links directly without a second borrow or
-        // per-node `with_node_mut` churn.
-        let need_fresh = n.saturating_sub(inner.free_list.len());
-        if need_fresh > 0 {
-            inner.nodes.reserve(need_fresh);
-            inner.generations.reserve(need_fresh);
-            inner.attr_revs.reserve(need_fresh);
-            inner.dirty_bits.reserve(need_fresh);
-        }
-        for _ in 0..n {
-            let slot = if let Some(slot) = inner.free_list.pop() {
-                super::dirty_bits::clear_slot(&mut inner, slot as usize);
-                slot
-            } else {
-                let idx = inner.nodes.len() as u32;
-                inner.nodes.push(None);
-                inner.generations.push(0);
-                inner.attr_revs.push(0);
-                super::dirty_bits::ensure_slot(&mut inner, idx as usize);
-                idx
-            };
-            let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
-            ids_out.push(id);
+        // Pass 1: reserve/pop all `n` arena slots up front in two tight loops
+        // (zero per-node branch) so Pass 2 wires links directly.
+        {
+            let d = &mut *inner;
+            let avail = d.free_list.len();
+            let take = n.min(avail);
+            let base = avail - take;
+            for &slot in d.free_list[base..].iter().rev() {
+                let s = slot as usize;
+                if s < d.dirty_bits.len() {
+                    d.dirty_bits[s] = 0;
+                }
+                ids_out.push(NodeId::from_slot(slot, d.generations[s]));
+            }
+            d.free_list.truncate(base);
+            let fresh = n - take;
+            if fresh > 0 {
+                let start = d.nodes.len();
+                let end = start + fresh;
+                d.nodes.resize_with(end, || None);
+                d.generations.resize(end, 0);
+                d.attr_revs.resize(end, 0);
+                if d.dirty_bits.len() < end {
+                    d.dirty_bits.resize(end, 0);
+                }
+                for idx in start..end {
+                    ids_out.push(NodeId::from_slot(idx as u32, 0));
+                }
+            }
         }
 
         // Pass 2: move `NodeData` into arena slots with wired relative links
         // and maintain `base_ever` + `id_index` parity with `new_node`.
         for (i, spec) in nodes.drain(..).enumerate() {
             let id = ids_out[i];
-            if let NodeData::Element { ref name, .. } = spec.data
-                && name.local.as_str() == "base"
+            if let NodeData::Element {
+                ref name,
+                ref attrs,
+                ..
+            } = spec.data
             {
-                inner.base_ever = true;
-            }
-            if let NodeData::Element { ref attrs, .. } = spec.data
-                && let Some(id_attr) = attrs
-                    .iter()
-                    .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == "id")
-                && !id_attr.value.is_empty()
-            {
-                if let Some(&existing) = inner.id_index.get(&id_attr.value) {
-                    if existing != id {
-                        inner.id_index.remove(&id_attr.value);
-                        inner.dup_ids.insert(id_attr.value.clone());
+                if name.local == diting_html5ever::local_name!("base") {
+                    inner.base_ever = true;
+                }
+                if let Some(id_attr) = attrs.iter().find(|a| {
+                    a.name.ns.is_empty() && a.name.local == diting_html5ever::local_name!("id")
+                }) && !id_attr.value.is_empty()
+                {
+                    if let Some(&existing) = inner.id_index.get(&id_attr.value) {
+                        if existing != id {
+                            inner.id_index.remove(&id_attr.value);
+                            inner.dup_ids.insert(id_attr.value.clone());
+                        }
+                    } else if !inner.dup_ids.contains(&id_attr.value) {
+                        inner.id_index.insert(id_attr.value.clone(), id);
                     }
-                } else if !inner.dup_ids.contains(&id_attr.value) {
-                    inner.id_index.insert(id_attr.value.clone(), id);
                 }
             }
             let resolve = |idx: usize| -> Option<NodeId> {
@@ -648,6 +755,679 @@ impl DomTree {
         inner.live_nodes += n;
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+    }
+
+    /// Fused single-borrow materialization + child replacement for fast-parsed
+    /// HTML fragments (`fast_html_parse.rs`).
+    ///
+    /// Eliminates `FxHashSet` allocation, redundant `scan_subtrees_safe` walks
+    /// over freshly parsed nodes, redundant `"base"`/`"id"` scans, and separate
+    /// `attach_top_roots` + dirty-mark borrows. Callers guarantee `nodes` were
+    /// just produced by `fast_html_parse` (no `<base>`, `<style>`, `<link>`,
+    /// `<script>`, `<template>`, shadow roots, or existing parents; top-level
+    /// roots have `parent == usize::MAX` and sibling links wired among top
+    /// roots). Returns `false` without consuming `nodes` if `target` hits an
+    /// edge case so the caller can fall back cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn materialize_and_replace_children_fast(
+        &self,
+        target: NodeId,
+        nodes: &mut Vec<BatchNode>,
+        ids_out: &mut Vec<NodeId>,
+        top_roots_out: &mut Vec<NodeId>,
+        new_inline_styles: usize,
+        new_has_id: bool,
+        detach_existing: bool,
+        old_style_summary: Option<(usize, usize)>,
+    ) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.parser_form_owners.is_empty()
+            || !super::dirty_bits::is_live_slot(&inner, target)
+            || inner.shadow_roots.contains_key(&target)
+            || inner.shadow_roots_by_host.contains_key(&target)
+        {
+            return false;
+        }
+        let target_first_child = {
+            let Some(Some(p)) = inner.nodes.get(target.index()) else {
+                return false;
+            };
+            if !inner.shadow_roots_by_host.is_empty()
+                && p.parent
+                    .is_some_and(|gp| inner.shadow_roots_by_host.contains_key(&gp))
+            {
+                return false;
+            }
+            match &p.data {
+                NodeData::Element {
+                    name,
+                    template_contents: None,
+                    ..
+                } => {
+                    let local = name.local.as_str();
+                    if matches!(local, "style" | "script" | "slot" | "html" | "head") {
+                        return false;
+                    }
+                    p.first_child
+                }
+                NodeData::DocumentFragment => p.first_child,
+                _ => return false,
+            }
+        };
+        if !detach_existing && target_first_child.is_some() {
+            return false;
+        }
+        let anc = super::style_epoch::ancestor_info_inner(&inner, target);
+        if anc.inside_style || anc.crossed_shadow {
+            return false;
+        }
+
+        let n = nodes.len();
+        ids_out.clear();
+        top_roots_out.clear();
+        if target_first_child.is_none() && n == 0 {
+            return true;
+        }
+
+        let has_match_cache = inner.has_any_match_cache();
+        // Check if any hover/focus/active state anchor lies strictly inside
+        // `target` BEFORE unlinking old children (O(depth), 0ns when no anchors).
+        let mut has_state_anchor = false;
+        if target_first_child.is_some() && has_match_cache {
+            for anchor in [inner.hovered_node, inner.focused_node, inner.active_node]
+                .into_iter()
+                .flatten()
+            {
+                if anchor == target {
+                    continue;
+                }
+                let mut cur = inner
+                    .nodes
+                    .get(anchor.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|nd| nd.parent);
+                let mut hops = 0usize;
+                while let Some(p) = cur {
+                    if p == target {
+                        has_state_anchor = true;
+                        break;
+                    }
+                    hops += 1;
+                    if hops > inner.nodes.len() {
+                        break;
+                    }
+                    cur = inner
+                        .nodes
+                        .get(p.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|nd| nd.parent);
+                }
+                if has_state_anchor {
+                    break;
+                }
+            }
+        }
+
+        // Collect and unlink existing direct children of `target` (if any).
+        let mut old_children: Vec<NodeId> = Vec::new();
+        let (old_inline_styles, old_stylesheet_elems) = if target_first_child.is_some() {
+            let mut cur = target_first_child;
+            let cap = inner.nodes.len();
+            while let Some(oid) = cur {
+                if old_children.len() >= cap {
+                    return false;
+                }
+                let next = match inner.nodes.get(oid.index()).and_then(Option::as_ref) {
+                    Some(on) => on.next_sibling,
+                    None => break,
+                };
+                old_children.push(oid);
+                cur = next;
+            }
+            let stats = if let Some(s) = old_style_summary
+                && inner.shadow_roots_by_host.is_empty()
+            {
+                s
+            } else if anc.connected
+                && inner.inline_style_count == 0
+                && inner.stylesheet_elem_count == 0
+            {
+                (0, 0)
+            } else {
+                let mut o_inline = 0usize;
+                let mut o_ss = 0usize;
+                let has_shadow = !inner.shadow_roots_by_host.is_empty();
+                let count_inline = anc.connected && inner.inline_style_count > 0;
+                let count_ss = !anc.connected || inner.stylesheet_elem_count > 0;
+                if count_inline || count_ss {
+                    if !has_shadow {
+                        let walk_cap = inner.nodes.len().saturating_add(16);
+                        let mut steps = 0usize;
+                        for &root in &old_children {
+                            let mut c = root;
+                            loop {
+                                steps += 1;
+                                if steps > walk_cap {
+                                    break;
+                                }
+                                let Some(nd) = inner.nodes.get(c.index()).and_then(Option::as_ref)
+                                else {
+                                    break;
+                                };
+                                if let NodeData::Element { name, attrs, .. } = &nd.data {
+                                    if count_ss
+                                        && (name.local == diting_html5ever::local_name!("style")
+                                            || name.local == diting_html5ever::local_name!("link")
+                                            || name.local.as_str().eq_ignore_ascii_case("style")
+                                            || name.local.as_str().eq_ignore_ascii_case("link"))
+                                    {
+                                        o_ss += 1;
+                                    }
+                                    if count_inline
+                                        && attrs.iter().any(|a| {
+                                            a.name.ns.is_empty()
+                                                && a.name.local
+                                                    == diting_html5ever::local_name!("style")
+                                        })
+                                    {
+                                        o_inline += 1;
+                                    }
+                                }
+                                if let Some(fc) = nd.first_child
+                                    && fc != c
+                                {
+                                    c = fc;
+                                    continue;
+                                }
+                                if c == root {
+                                    break;
+                                }
+                                if let Some(ns) = nd.next_sibling
+                                    && ns != c
+                                {
+                                    c = ns;
+                                    continue;
+                                }
+                                let mut p_opt = nd.parent;
+                                loop {
+                                    let Some(p) = p_opt else {
+                                        c = root;
+                                        break;
+                                    };
+                                    if p == root {
+                                        c = root;
+                                        break;
+                                    }
+                                    let Some(pn) =
+                                        inner.nodes.get(p.index()).and_then(Option::as_ref)
+                                    else {
+                                        c = root;
+                                        break;
+                                    };
+                                    if let Some(ns) = pn.next_sibling
+                                        && ns != p
+                                    {
+                                        c = ns;
+                                        break;
+                                    }
+                                    p_opt = pn.parent.filter(|&gp| gp != p);
+                                }
+                                if c == root {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for &root in &old_children {
+                            let st = super::style_epoch::subtree_style_stats(&inner, root);
+                            o_inline += st.inline_style_count;
+                            o_ss += st.stylesheet_elem_count;
+                        }
+                    }
+                }
+                (o_inline, o_ss)
+            };
+            for &oid in &old_children {
+                let idx = oid.index();
+                if let Some(Some(on)) = inner.nodes.get_mut(idx) {
+                    on.parent = None;
+                    on.prev_sibling = None;
+                    on.next_sibling = None;
+                }
+                if let Some(b) = inner.dirty_bits.get_mut(idx) {
+                    *b |= super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF;
+                }
+            }
+            stats
+        } else {
+            (0, 0)
+        };
+
+        // Pass 1: bulk allocate `n` arena slots into `ids_out`.
+        ids_out.reserve(n);
+        {
+            let d = &mut *inner;
+            let avail = d.free_list.len();
+            let take = n.min(avail);
+            let base = avail - take;
+            for &slot in d.free_list[base..].iter().rev() {
+                let s = slot as usize;
+                if s < d.dirty_bits.len() {
+                    d.dirty_bits[s] = 0;
+                }
+                ids_out.push(NodeId::from_slot(slot, d.generations[s]));
+            }
+            d.free_list.truncate(base);
+            let fresh = n - take;
+            if fresh > 0 {
+                let start = d.nodes.len();
+                let end = start + fresh;
+                d.nodes.resize_with(end, || None);
+                d.generations.resize(end, 0);
+                d.attr_revs.resize(end, 0);
+                if d.dirty_bits.len() < end {
+                    d.dirty_bits.resize(end, 0);
+                }
+                for idx in start..end {
+                    ids_out.push(NodeId::from_slot(idx as u32, 0));
+                }
+            }
+        }
+
+        // Pass 2: materialize `BatchNode`s directly attached under `target`.
+        let root_dirty =
+            super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF;
+        for (i, spec) in nodes.drain(..).enumerate() {
+            let id = ids_out[i];
+            if new_has_id
+                && let NodeData::Element { ref attrs, .. } = spec.data
+                && let Some(id_attr) = attrs.iter().find(|a| {
+                    a.name.ns.is_empty() && a.name.local == diting_html5ever::local_name!("id")
+                })
+                && !id_attr.value.is_empty()
+            {
+                if let Some(&existing) = inner.id_index.get(&id_attr.value) {
+                    if existing != id {
+                        inner.id_index.remove(&id_attr.value);
+                        inner.dup_ids.insert(id_attr.value.clone());
+                    }
+                } else if !inner.dup_ids.contains(&id_attr.value) {
+                    inner.id_index.insert(id_attr.value.clone(), id);
+                }
+            }
+            let resolve = |idx: usize| -> Option<NodeId> {
+                if idx == usize::MAX {
+                    None
+                } else {
+                    ids_out.get(idx).copied()
+                }
+            };
+            let is_top_root = spec.parent == usize::MAX;
+            let parent = if is_top_root {
+                top_roots_out.push(id);
+                inner.dirty_bits[id.index()] = root_dirty;
+                Some(target)
+            } else {
+                resolve(spec.parent)
+            };
+            inner.nodes[id.index()] = Some(Node {
+                parent,
+                first_child: resolve(spec.first_child),
+                last_child: resolve(spec.last_child),
+                prev_sibling: resolve(spec.prev_sibling),
+                next_sibling: resolve(spec.next_sibling),
+                child_count: spec.child_count,
+                data: spec.data,
+            });
+        }
+        if let Some(Some(p)) = inner.nodes.get_mut(target.index()) {
+            p.first_child = top_roots_out.first().copied();
+            p.last_child = top_roots_out.last().copied();
+            p.child_count = top_roots_out.len() as u32;
+        }
+
+        inner.live_nodes += n;
+        // Mark `target` dirty ONCE (propagating descendant flags to ancestors
+        // once instead of per-child).
+        super::dirty_bits::mark_dirty_inner(&mut inner, target, root_dirty);
+        if anc.connected {
+            inner.inline_style_count = inner
+                .inline_style_count
+                .saturating_sub(old_inline_styles)
+                .saturating_add(new_inline_styles);
+            inner.stylesheet_elem_count = inner
+                .stylesheet_elem_count
+                .saturating_sub(old_stylesheet_elems);
+            if old_stylesheet_elems > 0 {
+                inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+            }
+            if new_has_id && !anc.crossed_shadow {
+                inner.id_index_complete = false;
+            }
+            inner.bump_main_layout_epoch();
+            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
+        } else {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+            inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            if old_stylesheet_elems > 0 {
+                inner.within_stylesheet_epoch_gen =
+                    inner.within_stylesheet_epoch_gen.wrapping_add(1);
+            }
+        }
+        if has_match_cache {
+            super::dirty_bits::stamp_match_dirty_scoped(&mut inner, anc.connected, |d| {
+                if has_state_anchor {
+                    d.state = true;
+                }
+                d.parent_zone(target);
+                for &oid in &old_children {
+                    d.detached(oid);
+                }
+                for &cid in top_roots_out.iter() {
+                    d.inserted(cid);
+                }
+            });
+        }
+        inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        true
+    }
+
+    /// Single-borrow bulk arena free for already-detached GC-dead subtree roots.
+    ///
+    /// Preserves 100% of [`Self::remove`] + `set_subdoc_root(root, false)`
+    /// invariants (generational slot advance, `id_index`, `subdoc_roots`,
+    /// `within_match_cache` purge stamps, state anchors, side tables, and exact
+    /// epoch isolation so freeing dead detached subtrees never busts live
+    /// iframe layout/sheet caches).
+    pub fn free_detached_subtrees_bulk(&self, roots: &[NodeId]) -> bool {
+        if roots.is_empty() {
+            return false;
+        }
+        let mut fallback_roots: Vec<NodeId> = Vec::new();
+        let mut freed_any = false;
+        {
+            let mut inner = self.inner.borrow_mut();
+            let has_shadow =
+                !inner.shadow_roots.is_empty() || !inner.shadow_roots_by_host.is_empty();
+            let has_tmpl = !inner.template_hosts_by_contents.is_empty();
+            if has_shadow || has_tmpl {
+                // Collect valid roots and delegate to the full shadow/template path.
+                let doc = inner.document;
+                for &root in roots {
+                    if super::dirty_bits::is_live_slot(&inner, root)
+                        && root != doc
+                        && !inner.shadow_roots.contains_key(&root)
+                        && !inner.template_hosts_by_contents.contains_key(&root)
+                        && inner
+                            .nodes
+                            .get(root.index())
+                            .and_then(Option::as_ref)
+                            .is_some_and(|n| n.parent.is_none())
+                    {
+                        fallback_roots.push(root);
+                    }
+                }
+            } else {
+                let doc = inner.document;
+                struct BulkFreeCfg {
+                    has_ids: bool,
+                    has_subdoc: bool,
+                    has_within_id: bool,
+                    has_any_state: bool,
+                    has_picker: bool,
+                    has_side_tables: bool,
+                    has_match_cache: bool,
+                }
+                struct BulkFreeState {
+                    freed_count: usize,
+                    was_subdoc_root: bool,
+                    cleared_within_cache: bool,
+                    had_live_state: bool,
+                    has_within_match: bool,
+                }
+                #[inline]
+                fn free_taken_node(
+                    inner: &mut super::DomTreeInner,
+                    cfg: &BulkFreeCfg,
+                    st: &mut BulkFreeState,
+                    id: NodeId,
+                    node: Node,
+                ) {
+                    let idx = id.index();
+                    if cfg.has_ids
+                        && let Some(id_val) = node.get_attribute_ns("", "id")
+                        && inner.id_index.get(id_val) == Some(&id)
+                    {
+                        inner.id_index.remove(id_val);
+                    }
+                    let is_state = cfg.has_any_state
+                        && (inner.hovered_node == Some(id)
+                            || inner.focused_node == Some(id)
+                            || inner.active_node == Some(id));
+                    st.had_live_state |= is_state;
+                    let was_cached_within = st.has_within_match
+                        && !inner.within_match_dirty.full
+                        && inner
+                            .within_match_cache
+                            .as_ref()
+                            .is_some_and(|c| c.cached_nodes.contains(&id));
+                    if let Some(b) = inner.dirty_bits.get_mut(idx) {
+                        *b = 0;
+                    }
+                    let is_subdoc = cfg.has_subdoc && inner.subdoc_roots.remove(&id);
+                    st.was_subdoc_root |= is_subdoc;
+                    if cfg.has_within_id
+                        && inner.within_id_cache.as_ref().is_some_and(|c| c.root == id)
+                    {
+                        inner.within_id_cache = None;
+                        st.cleared_within_cache = true;
+                    }
+                    if st.has_within_match
+                        && inner
+                            .within_match_cache
+                            .as_ref()
+                            .is_some_and(|c| c.root == id)
+                    {
+                        inner.within_match_cache = None;
+                        inner.within_match_dirty.clear();
+                        st.cleared_within_cache = true;
+                        st.has_within_match = false;
+                    }
+                    if cfg.has_any_state {
+                        if inner.focused_node == Some(id) {
+                            inner.focused_node = None;
+                        }
+                        if inner.hovered_node == Some(id) {
+                            inner.hovered_node = None;
+                        }
+                        if inner.active_node == Some(id) {
+                            inner.active_node = None;
+                            inner.active_control = None;
+                            inner.active_self_only = false;
+                        } else if inner.active_control == Some(id) {
+                            inner.active_control = None;
+                        }
+                    }
+                    if cfg.has_match_cache && (is_subdoc || is_state || was_cached_within) {
+                        super::dirty_bits::stamp_match_dirty_scoped(inner, false, |d| {
+                            d.note_purge(id);
+                            if is_state {
+                                d.state = true;
+                            }
+                        });
+                    }
+                    inner.free_list.push(idx as u32);
+                    let g = &mut inner.generations[idx];
+                    *g = g.wrapping_add(1) & crate::tree::GEN_MASK_U8;
+                    if let Some(rev) = inner.attr_revs.get_mut(idx) {
+                        *rev = rev.wrapping_add(1);
+                    }
+                    if cfg.has_picker && inner.open_picker == Some(id) {
+                        inner.open_picker = None;
+                    }
+                    if cfg.has_side_tables {
+                        inner.scroll_offsets.remove(&id);
+                        if let Some(bid) = inner.node_to_backend.remove(&id) {
+                            inner.backend_to_node.remove(&bid);
+                        }
+                        inner.open_popovers.remove(&id);
+                        inner.cdata_nodes.remove(&id);
+                        inner.tool_forms.remove(&id);
+                        inner.tool_submits.remove(&id);
+                        inner.defined_custom_elements.remove(&id);
+                        inner.custom_states.remove(&id);
+                        inner.form_associated_elements.remove(&id);
+                        inner.hidden_nonces.remove(&id);
+                        if !inner.parser_form_owners.is_empty() {
+                            if let Some(form) = inner.parser_form_owners.remove(&id)
+                                && let Some(vec) = inner.parser_form_by_form.get_mut(&form)
+                            {
+                                vec.retain(|&c| c != id);
+                                if vec.is_empty() {
+                                    inner.parser_form_by_form.remove(&form);
+                                }
+                            }
+                            if let Some(ctrls) = inner.parser_form_by_form.remove(&id) {
+                                for c in ctrls {
+                                    inner.parser_form_owners.remove(&c);
+                                }
+                            }
+                        }
+                        inner.custom_invalid_elements.remove(&id);
+                        inner.shadow_root_flags.remove(&id);
+                        inner.manual_slot_assignments.remove(&id);
+                        for assigned in inner.manual_slot_assignments.values_mut() {
+                            assigned.retain(|&n| n != id);
+                        }
+                    }
+                    st.freed_count += 1;
+                }
+
+                let cfg = BulkFreeCfg {
+                    has_ids: !inner.id_index.is_empty(),
+                    has_subdoc: !inner.subdoc_roots.is_empty(),
+                    has_within_id: inner.within_id_cache.is_some(),
+                    has_any_state: inner.hovered_node.is_some()
+                        || inner.focused_node.is_some()
+                        || inner.active_node.is_some()
+                        || inner.active_control.is_some(),
+                    has_picker: inner.open_picker.is_some(),
+                    has_side_tables: !inner.scroll_offsets.is_empty()
+                        || !inner.node_to_backend.is_empty()
+                        || !inner.open_popovers.is_empty()
+                        || !inner.cdata_nodes.is_empty()
+                        || !inner.tool_forms.is_empty()
+                        || !inner.tool_submits.is_empty()
+                        || !inner.defined_custom_elements.is_empty()
+                        || !inner.custom_states.is_empty()
+                        || !inner.form_associated_elements.is_empty()
+                        || !inner.hidden_nonces.is_empty()
+                        || !inner.parser_form_owners.is_empty()
+                        || !inner.custom_invalid_elements.is_empty()
+                        || !inner.shadow_root_flags.is_empty()
+                        || !inner.manual_slot_assignments.is_empty(),
+                    has_match_cache: inner.has_any_match_cache(),
+                };
+                let mut st = BulkFreeState {
+                    freed_count: 0,
+                    was_subdoc_root: false,
+                    cleared_within_cache: false,
+                    had_live_state: false,
+                    has_within_match: inner.within_match_cache.is_some(),
+                };
+                let mut stack: Vec<NodeId> = Vec::with_capacity(16);
+
+                for &root in roots {
+                    if root == doc || !super::dirty_bits::is_live_slot(&inner, root) {
+                        continue;
+                    }
+                    let r_idx = root.index();
+                    if inner.nodes[r_idx]
+                        .as_ref()
+                        .is_none_or(|n| n.parent.is_some())
+                    {
+                        continue;
+                    }
+                    // Mirror `set_subdoc_root(root, false)` before freeing.
+                    if cfg.has_subdoc && inner.subdoc_roots.remove(&root) {
+                        st.was_subdoc_root = true;
+                        if cfg.has_within_id
+                            && inner
+                                .within_id_cache
+                                .as_ref()
+                                .is_some_and(|c| c.root == root)
+                        {
+                            inner.within_id_cache = None;
+                            st.cleared_within_cache = true;
+                        }
+                        if st.has_within_match
+                            && inner
+                                .within_match_cache
+                                .as_ref()
+                                .is_some_and(|c| c.root == root)
+                        {
+                            inner.within_match_cache = None;
+                            inner.within_match_dirty.clear();
+                            st.cleared_within_cache = true;
+                            st.has_within_match = false;
+                        } else if st.has_within_match {
+                            inner.within_match_dirty.set_full();
+                        }
+                    }
+
+                    let Some(root_node) = inner.nodes[r_idx].take() else {
+                        continue;
+                    };
+                    let first_child = root_node.first_child;
+                    free_taken_node(&mut inner, &cfg, &mut st, root, root_node);
+                    let Some(fc) = first_child else {
+                        // Leaf detached root (e.g. whitespace Text): zero stack ops!
+                        continue;
+                    };
+                    stack.push(fc);
+                    while let Some(id) = stack.pop() {
+                        if !super::dirty_bits::is_live_slot(&inner, id) {
+                            continue;
+                        }
+                        let Some(node) = inner.nodes[id.index()].take() else {
+                            continue;
+                        };
+                        if let Some(ns) = node.next_sibling {
+                            stack.push(ns);
+                        }
+                        if let Some(child) = node.first_child {
+                            stack.push(child);
+                        }
+                        free_taken_node(&mut inner, &cfg, &mut st, id, node);
+                    }
+                }
+
+                if st.freed_count > 0 {
+                    freed_any = true;
+                    inner.live_nodes -= st.freed_count;
+                    inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                    inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+                    if st.was_subdoc_root || st.cleared_within_cache || st.had_live_state {
+                        inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+                        inner.within_structure_epoch_gen =
+                            inner.within_structure_epoch_gen.wrapping_add(1);
+                        inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+                        if st.was_subdoc_root {
+                            inner.within_stylesheet_epoch_gen =
+                                inner.within_stylesheet_epoch_gen.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        for root in fallback_roots {
+            self.set_subdoc_root(root, false);
+            self.remove(root);
+            freed_any = true;
+        }
+        freed_any
     }
 }
 
@@ -881,5 +1661,130 @@ mod tests {
         });
         assert_ne!(tree.dirty_bits(chk) & crate::tree::DIRTY_STYLE_SELF, 0);
         assert_eq!(tree.dirty_bits(chk) & crate::tree::DIRTY_LAYOUT_SELF, 0);
+    }
+
+    #[test]
+    fn materialize_and_replace_children_fast_updates_styles_ids_and_epochs() {
+        let tree = parse_html(
+            "<html><body><ul id='list'><li style='color:red'>old1</li><li><style>.x{}</style></li></ul></body></html>",
+        );
+        let ul = tree.get_element_by_id("list").unwrap();
+        assert_eq!(tree.inline_style_count(), 1);
+        let ss_before = tree.stylesheet_epoch();
+
+        let mk_el = |tag: &str, attrs: &[(&str, &str)]| -> NodeData {
+            NodeData::Element {
+                name: QualName::new(None, ns!(html), LocalName::from(tag)),
+                attrs: attrs
+                    .iter()
+                    .map(|&(k, v)| crate::tree::Attribute {
+                        name: QualName::new(None, ns!(), LocalName::from(k)),
+                        value: v.to_string(),
+                    })
+                    .collect(),
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            }
+        };
+
+        // Two top-level roots pre-linked as siblings: [0]=<li id="n1" style="opacity:1">[1=text]</li>,
+        // [2]=<li style="opacity:0.5"></li>.
+        let mut specs = vec![
+            BatchNode {
+                data: mk_el("li", &[("id", "n1"), ("style", "opacity:1")]),
+                parent: usize::MAX,
+                first_child: 1,
+                last_child: 1,
+                prev_sibling: usize::MAX,
+                next_sibling: 2,
+                child_count: 1,
+            },
+            BatchNode {
+                data: NodeData::Text {
+                    contents: "item".into(),
+                },
+                parent: 0,
+                first_child: usize::MAX,
+                last_child: usize::MAX,
+                prev_sibling: usize::MAX,
+                next_sibling: usize::MAX,
+                child_count: 0,
+            },
+            BatchNode {
+                data: mk_el("li", &[("style", "opacity:0.5")]),
+                parent: usize::MAX,
+                first_child: usize::MAX,
+                last_child: usize::MAX,
+                prev_sibling: 0,
+                next_sibling: usize::MAX,
+                child_count: 0,
+            },
+        ];
+        let mut ids = Vec::new();
+        let mut roots = Vec::new();
+        assert!(tree.materialize_and_replace_children_fast(
+            ul, &mut specs, &mut ids, &mut roots, 2, true, true, None,
+        ));
+        assert_eq!(roots, vec![ids[0], ids[2]]);
+        assert_eq!(tree.children(ul), vec![ids[0], ids[2]]);
+        assert_eq!(tree.get_node(ids[0]).unwrap().parent, Some(ul));
+        assert_eq!(tree.get_node(ids[0]).unwrap().next_sibling, Some(ids[2]));
+        assert_eq!(tree.get_node(ids[2]).unwrap().prev_sibling, Some(ids[0]));
+        assert_eq!(tree.inline_style_count(), 2);
+        assert_ne!(
+            tree.stylesheet_epoch(),
+            ss_before,
+            "removing connected <style> child must bump stylesheet_epoch"
+        );
+        assert_eq!(tree.get_element_by_id("n1"), Some(ids[0]));
+    }
+
+    #[test]
+    fn free_detached_subtrees_bulk_frees_nested_leaves_and_preserves_epochs() {
+        let tree = parse_html("<html><body><div id='live'>keep</div></body></html>");
+        let live_div = tree.get_element_by_id("live").unwrap();
+
+        let det_parent = make_el(&tree, "li", &[("id", "dead-li")]);
+        let det_child = make_el(&tree, "span", &[("id", "dead-span")]);
+        let det_leaf = tree.new_node(NodeData::Text {
+            contents: "ws".into(),
+        });
+        tree.append_child(det_parent, det_child);
+
+        let we0 = tree.within_epoch();
+        let wse0 = tree.within_stylesheet_epoch();
+        let wst0 = tree.within_structure_epoch();
+
+        // Connected nodes (`live_div`, `document`) must be ignored; detached roots freed.
+        assert!(tree.free_detached_subtrees_bulk(&[
+            tree.document(),
+            live_div,
+            det_parent,
+            det_leaf
+        ]));
+        assert!(tree.get_node(live_div).is_some());
+        assert!(tree.get_node(det_parent).is_none());
+        assert!(tree.get_node(det_child).is_none());
+        assert!(tree.get_node(det_leaf).is_none());
+        assert_eq!(tree.within_epoch(), we0);
+        assert_eq!(tree.within_stylesheet_epoch(), wse0);
+        assert_eq!(tree.within_structure_epoch(), wst0);
+        assert_eq!(tree.get_element_by_id("dead-li"), None);
+        assert_eq!(tree.get_element_by_id("dead-span"), None);
+
+        // Shadow-root fallback path in `free_detached_subtrees_bulk`.
+        let det_host = make_el(&tree, "div", &[]);
+        let sr = tree
+            .attach_shadow_root(det_host, crate::ShadowRootMode::Open)
+            .unwrap();
+        let sr_child = make_el(&tree, "p", &[]);
+        tree.append_child(sr, sr_child);
+        assert!(tree.free_detached_subtrees_bulk(&[det_host]));
+        assert!(tree.get_node(det_host).is_none());
+        assert!(tree.get_node(sr).is_none());
+        assert!(tree.get_node(sr_child).is_none());
     }
 }

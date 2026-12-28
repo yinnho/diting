@@ -176,6 +176,176 @@ pub(crate) fn bytes_may_have_is_attr(bytes: &[u8]) -> bool {
     false
 }
 
+/// Fast SIMD/SWAR byte search starting at `start` (16 bytes/iter via aarch64
+/// NEON, 8 bytes/iter via portable `u64` SWAR elsewhere).
+#[inline]
+fn find_byte_fast(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
+    let len = bytes.len();
+    let mut i = start;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        // SAFETY: NEON is mandatory on aarch64; `i + 16 <= len` bounds every load.
+        unsafe {
+            let vneedle = vdupq_n_u8(needle);
+            let ptr = bytes.as_ptr();
+            while i + 16 <= len {
+                let chunk = vld1q_u8(ptr.add(i));
+                let cmp = vceqq_u8(chunk, vneedle);
+                if vmaxvq_u8(cmp) != 0 {
+                    let narrow = vshrn_n_u16::<4>(vreinterpretq_u16_u8(cmp));
+                    let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(narrow));
+                    return Some(i + (mask.trailing_zeros() >> 2) as usize);
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        let splat = u64::from(needle) * LO;
+        while i + 8 <= len {
+            let word = u64::from_le_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            let x = word ^ splat;
+            let m = x.wrapping_sub(LO) & !x & HI;
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() >> 3) as usize);
+            }
+            i += 8;
+        }
+    }
+    while i < len {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Fast SIMD/SWAR ASCII case-insensitive detector for `"style"` (non-tag-name
+/// occurrences, i.e. not preceded by `'<'`, conservatively catching inline
+/// `style="..."` attributes without per-byte branching over text/attributes).
+#[inline]
+fn has_ascii_ci_style_attr(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len < 5 {
+        return false;
+    }
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vandq_u8, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
+            vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        // SAFETY: NEON is mandatory on aarch64; `i + 20 <= len` guarantees
+        // `i`, `i+1`, `i+2` 16-byte loads and `i + k + 4 < len` all stay in bounds.
+        unsafe {
+            let v20 = vdupq_n_u8(0x20);
+            let vs = vdupq_n_u8(b's');
+            let vt = vdupq_n_u8(b't');
+            let vy = vdupq_n_u8(b'y');
+            let ptr = bytes.as_ptr();
+            while i + 20 <= len {
+                let v0 = vorrq_u8(vld1q_u8(ptr.add(i)), v20);
+                let v1 = vorrq_u8(vld1q_u8(ptr.add(i + 1)), v20);
+                let m01 = vandq_u8(vceqq_u8(v0, vs), vceqq_u8(v1, vt));
+                if vmaxvq_u8(m01) != 0 {
+                    let v2 = vorrq_u8(vld1q_u8(ptr.add(i + 2)), v20);
+                    let m012 = vandq_u8(m01, vceqq_u8(v2, vy));
+                    if vmaxvq_u8(m012) != 0 {
+                        let narrow = vshrn_n_u16::<4>(vreinterpretq_u16_u8(m012));
+                        let mut mask = vget_lane_u64::<0>(vreinterpret_u64_u8(narrow));
+                        while mask != 0 {
+                            let lane = (mask.trailing_zeros() >> 2) as usize;
+                            let pos = i + lane;
+                            if (pos == 0 || bytes[pos - 1] != b'<')
+                                && (bytes[pos + 3] | 0x20) == b'l'
+                                && (bytes[pos + 4] | 0x20) == b'e'
+                            {
+                                return true;
+                            }
+                            mask &= !(0xFu64 << (lane * 4));
+                        }
+                    }
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const S_MASK: u64 = 0x7373_7373_7373_7373;
+        const T_MASK: u64 = 0x7474_7474_7474_7474;
+        const C20: u64 = 0x2020_2020_2020_2020;
+        let load_le = |off: usize| -> u64 {
+            u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ])
+        };
+        while i + 12 <= len {
+            let w0 = (load_le(i) | C20) ^ S_MASK;
+            let ms = w0.wrapping_sub(LO) & !w0 & HI;
+            if ms != 0 {
+                let w1 = (load_le(i + 1) | C20) ^ T_MASK;
+                let mt = w1.wrapping_sub(LO) & !w1 & HI;
+                let mut m = ms & mt;
+                while m != 0 {
+                    let lane = (m.trailing_zeros() >> 3) as usize;
+                    let pos = i + lane;
+                    if (pos == 0 || bytes[pos - 1] != b'<')
+                        && (bytes[pos + 2] | 0x20) == b'y'
+                        && (bytes[pos + 3] | 0x20) == b'l'
+                        && (bytes[pos + 4] | 0x20) == b'e'
+                    {
+                        return true;
+                    }
+                    m &= m - 1;
+                }
+            }
+            i += 8;
+        }
+    }
+    let last = len - 5;
+    while i <= last {
+        if (bytes[i] | 0x20) == b's'
+            && (i == 0 || bytes[i - 1] != b'<')
+            && (bytes[i + 1] | 0x20) == b't'
+            && (bytes[i + 2] | 0x20) == b'y'
+            && (bytes[i + 3] | 0x20) == b'l'
+            && (bytes[i + 4] | 0x20) == b'e'
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Single-pass zero-allocation ASCII-CI tag scanner over raw `innerHTML` bytes
 /// so plain markup (`<div>`, `<span>`, `<a>`, `<li>`, `<p>`, ...) skips all
 /// specialized post-parse JS global hooks and `querySelectorAll` sweeps.
@@ -183,23 +353,8 @@ pub(crate) fn scan_inner_html_flags(bytes: &[u8]) -> u16 {
     let mut flags = 0u16;
     let len = bytes.len();
     let mut i = 0usize;
-    while i < len {
-        let ch = bytes[i];
-        if ch != b'<' {
-            if (flags & HTML_HAS_STYLE_ATTR) == 0
-                && (ch | 0x20) == b's'
-                && i + 5 <= len
-                && (bytes[i + 1] | 0x20) == b't'
-                && (bytes[i + 2] | 0x20) == b'y'
-                && (bytes[i + 3] | 0x20) == b'l'
-                && (bytes[i + 4] | 0x20) == b'e'
-            {
-                flags |= HTML_HAS_STYLE_ATTR;
-            }
-            i += 1;
-            continue;
-        }
-        i += 1;
+    while let Some(lt) = find_byte_fast(bytes, i, b'<') {
+        i = lt + 1;
         if i >= len {
             break;
         }
@@ -210,6 +365,7 @@ pub(crate) fn scan_inner_html_flags(bytes: &[u8]) -> u16 {
         flags |= HTML_HAS_ANY_TAG;
         let start = i;
         let mut has_hyphen = false;
+        i += 1;
         while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
             if bytes[i] == b'-' {
                 has_hyphen = true;
@@ -221,6 +377,7 @@ pub(crate) fn scan_inner_html_flags(bytes: &[u8]) -> u16 {
         }
         let tag = &bytes[start..i];
         match tag.len() {
+            0..=2 => {}
             3 if tag.eq_ignore_ascii_case(b"img") => flags |= HTML_HAS_IMG,
             4 if tag.eq_ignore_ascii_case(b"link") => flags |= HTML_HAS_LINK,
             5 => {
@@ -247,11 +404,6 @@ pub(crate) fn scan_inner_html_flags(bytes: &[u8]) -> u16 {
                         if bytes_contains_ascii_ci(&bytes[attr_start..i], b"radio") {
                             flags |= HTML_HAS_RADIO_INPUT;
                         }
-                        if (flags & HTML_HAS_STYLE_ATTR) == 0
-                            && bytes_contains_ascii_ci(&bytes[attr_start..i], b"style")
-                        {
-                            flags |= HTML_HAS_STYLE_ATTR;
-                        }
                     }
                 } else if tag.eq_ignore_ascii_case(b"frame") {
                     flags |= HTML_HAS_IFRAME;
@@ -272,6 +424,9 @@ pub(crate) fn scan_inner_html_flags(bytes: &[u8]) -> u16 {
             15 if tag.eq_ignore_ascii_case(b"selectedcontent") => flags |= HTML_HAS_SELECT_OPT,
             _ => {}
         }
+    }
+    if (flags & HTML_HAS_STYLE_ATTR) == 0 && has_ascii_ci_style_attr(bytes) {
+        flags |= HTML_HAS_STYLE_ATTR;
     }
     flags
 }
@@ -1549,6 +1704,26 @@ mod tests {
                 & (HTML_HAS_STYLE_ATTR | HTML_HAS_RADIO_INPUT),
             0
         );
+        // Exercise SIMD/SWAR alignment offsets across 0..24 bytes for `<` and `style`.
+        for pad in 0..24 {
+            let mut buf = vec![b'x'; pad];
+            buf.extend_from_slice(b"<div class=\"a\" style=\"color:red\">hello</div>");
+            let fl = scan_inner_html_flags(&buf);
+            assert_ne!(fl & HTML_HAS_ANY_TAG, 0, "pad={pad}");
+            assert_ne!(fl & HTML_HAS_STYLE_ATTR, 0, "pad={pad}");
+
+            let mut clean = vec![b' '; pad];
+            clean.extend_from_slice(
+                b"<li data-id=\"da727230-2bc8-4f73-b0df-bfe6697a0700\"><div class=\"view\"><input class=\"toggle\" type=\"checkbox\"><label>Buy</label><button class=\"destroy\"></button></div></li>",
+            );
+            let cfl = scan_inner_html_flags(&clean);
+            assert_ne!(cfl & (HTML_HAS_ANY_TAG | HTML_HAS_INPUT), 0, "pad={pad}");
+            assert_eq!(
+                cfl & (HTML_HAS_STYLE_ATTR | HTML_HAS_RADIO_INPUT | HTML_HAS_STYLE),
+                0,
+                "pad={pad}"
+            );
+        }
         assert!(bytes_contains_ascii_ci(b"fooBar123", b"bar1"));
         assert!(!bytes_contains_ascii_ci(b"foo", b"foobar"));
         assert!(bytes_contains_ascii_ci(b"a-B-c", b"-b-"));
@@ -1567,6 +1742,109 @@ mod tests {
                 dom_node_nid_and_brand_fast(el),
                 Some((77, DOM_BRAND_NODE | DOM_BRAND_ELEMENT | DOM_BRAND_SVG))
             );
+        });
+    }
+
+    #[test]
+    fn gc_sentinel_lazy_arm_and_multi_cycle_reclamation() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let p_id = dom.new_node(NodeData::DocumentFragment);
+        let c1_id = dom.new_node(NodeData::Text {
+            contents: "c1".into(),
+        });
+        let c2_id = dom.new_node(NodeData::Text {
+            contents: "c2".into(),
+        });
+        dom.append_child(p_id, c1_id);
+        dom.append_child(p_id, c2_id);
+        let (p_nid, c1_nid, c2_nid) = (p_id.raw() as i32, c1_id.raw() as i32, c2_id.raw() as i32);
+        crate::set_dom_tree(&mut vm, Some(dom.clone()));
+
+        // Demote all 3 wrappers via unarmed `Weak` + shared GC sentinel, while
+        // JS still retains a strong root to `c2` across GC cycle #1.
+        let pinned_c2 = vm.with_scope(|scope| {
+            let p = v8::Object::new(scope);
+            let c1 = v8::Object::new(scope);
+            let c2 = v8::Object::new(scope);
+            wrapper_insert_strong(scope, p_nid, p);
+            wrapper_insert_strong(scope, c1_nid, c1);
+            wrapper_insert_strong(scope, c2_nid, c2);
+            wrapper_demote_nids(scope, &[p_nid, c1_nid, c2_nid]);
+            v8::Global::new(scope, c2)
+        });
+
+        // GC cycle #1: sentinel + `p` + `c1` die; `drain_pending_gc_for_state`
+        // sees `c2` alive and lazily upgrades `c2` to `WeakArmed`.
+        for _ in 0..2 {
+            vm.shrink_heap();
+        }
+        assert!(
+            dom.get_node(p_id).is_some() && dom.get_node(c2_id).is_some(),
+            "surviving child wrapper `c2` must keep detached subtree alive"
+        );
+
+        // Drop JS root to `c2`; GC cycle #2 fires `c2`'s lazily-armed finalizer
+        // and reclaims the entire subtree.
+        drop(pinned_c2);
+        for _ in 0..3 {
+            vm.shrink_heap();
+            if dom.get_node(p_id).is_none() {
+                break;
+            }
+        }
+        assert!(dom.get_node(p_id).is_none());
+        assert!(dom.get_node(c1_id).is_none());
+        assert!(dom.get_node(c2_id).is_none());
+    }
+
+    #[test]
+    fn creation_realm_reap_disposed_realms_indexed_incremental() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let n1 = dom.new_node(NodeData::DocumentFragment);
+        let n2 = dom.new_node(NodeData::DocumentFragment);
+        let n3 = dom.new_node(NodeData::DocumentFragment);
+        let n4 = dom.new_node(NodeData::DocumentFragment);
+        vm.with_scope(|scope| {
+            let mut reg = creation_realm::CreationRealmRegistry::new();
+            let w1 = v8::Object::new(scope);
+            let m1 = v8::Map::new(scope);
+            let w2 = v8::Object::new(scope);
+            let m2 = v8::Map::new(scope);
+            let r1 = reg.register_realm(scope, w1, m1);
+            let r2 = reg.register_realm(scope, w2, m2);
+
+            reg.set_node_realm(n1.raw() as i32, r1);
+            reg.set_node_realm(n2.raw() as i32, r1);
+            reg.set_node_realm(n3.raw() as i32, r1);
+            reg.set_node_realm(n4.raw() as i32, r2);
+            assert!(!reg.has_disposed_realms());
+
+            reg.mark_disposed(r1);
+            assert!(reg.has_disposed_realms());
+
+            // Free only `n1`: reap #1 populates `disposed_nids` with `[n2, n3]`.
+            dom.remove(n1);
+            {
+                let view = dom.read_view();
+                reg.reap_stale_disposed_realms(&view);
+            }
+            assert!(reg.lookup(scope, r1).is_some());
+            assert_eq!(reg.node_realm(n1.raw() as i32), 0);
+            assert_eq!(reg.node_realm(n2.raw() as i32), r1);
+            assert_eq!(reg.node_realm(n4.raw() as i32), r2);
+
+            // Free `n2` and `n3`: reap #2 hits the O(surviving) indexed path and drops `r1`.
+            dom.remove(n2);
+            dom.remove(n3);
+            {
+                let view = dom.read_view();
+                reg.reap_stale_disposed_realms(&view);
+            }
+            assert!(reg.lookup(scope, r1).is_none());
+            assert!(!reg.has_disposed_realms());
+            assert!(reg.lookup(scope, r2).is_some());
         });
     }
 }

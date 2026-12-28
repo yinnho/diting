@@ -23,7 +23,8 @@ use crate::text_run::TextLeaf;
 mod oof;
 pub(crate) use oof::{
     IncrementalStyleOverrides, OofToggleOp, compute_style_overrides, detect_oof_child_toggles,
-    partition_raw_dirty_nodes, purge_taffy_subtree_side_maps,
+    find_icb_oof_insert_idx, partition_raw_dirty_nodes, purge_taffy_subtree_side_maps,
+    run_incremental_taffy_solve,
 };
 
 pub(crate) fn taffy_ancestor_matches(
@@ -197,23 +198,117 @@ fn is_opaque_replaced_leaf(tree: &DomTree, id: NodeId) -> bool {
     .unwrap_or(false)
 }
 
-fn is_table_tag(tag: &str) -> bool {
+fn is_table_inner_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "caption"
+        "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "caption" | "col" | "colgroup"
+    )
+}
+
+fn is_table_tag(tag: &str) -> bool {
+    tag == "table" || is_table_inner_tag(tag)
+}
+
+fn is_table_inner_display(d: Option<CssDisplay>) -> bool {
+    matches!(
+        d,
+        Some(CssDisplay::TableRow | CssDisplay::TableCell | CssDisplay::TableCaption)
     )
 }
 
 fn is_table_display(d: Option<CssDisplay>) -> bool {
-    matches!(
-        d,
-        Some(
-            CssDisplay::Table
-                | CssDisplay::TableRow
-                | CssDisplay::TableCell
-                | CssDisplay::TableCaption
-        )
-    )
+    d == Some(CssDisplay::Table) || is_table_inner_display(d)
+}
+
+fn is_table_cell_node(tree: &DomTree, styles: &SharedStyleMap, id: NodeId) -> bool {
+    styles.get(&id).and_then(|s| s.display) == Some(CssDisplay::TableCell)
+        || tree
+            .with_node(id, |n| {
+                n.as_element()
+                    .is_some_and(|e| matches!(e.local.as_str(), "td" | "th"))
+            })
+            .unwrap_or(false)
+}
+
+fn is_table_root_node(tree: &DomTree, styles: &SharedStyleMap, id: NodeId) -> bool {
+    styles.get(&id).and_then(|s| s.display) == Some(CssDisplay::Table)
+        || tree
+            .with_node(id, |n| {
+                n.as_element().is_some_and(|e| e.local.as_str() == "table")
+            })
+            .unwrap_or(false)
+}
+
+fn is_table_row_or_group_tag(tree: &DomTree, styles: &SharedStyleMap, id: NodeId) -> bool {
+    styles.get(&id).and_then(|s| s.display) == Some(CssDisplay::TableRow)
+        || tree
+            .with_node(id, |n| {
+                n.as_element()
+                    .is_some_and(|e| matches!(e.local.as_str(), "tr" | "thead" | "tbody" | "tfoot"))
+            })
+            .unwrap_or(false)
+}
+
+/// Verify that any `<table>` ancestor strictly above `sr` is a fixed-layout
+/// definite-width table with no `rowspan > 1` spans and `sr` sits strictly
+/// inside a cell (`<td>`/`<th>`). If no table ancestor exists above `sr`,
+/// returns `true` (so `sr` itself may be a `<table>`).
+pub(crate) fn table_ancestry_incremental_safe(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    solved: &SolvedGeometry,
+    sr: NodeId,
+    root_id: NodeId,
+) -> bool {
+    let sr_is_table_family = is_table_display(styles.get(&sr).and_then(|s| s.display))
+        || tree
+            .with_node(sr, |n| {
+                n.as_element()
+                    .is_some_and(|e| is_table_tag(e.local.as_str()))
+            })
+            .unwrap_or(false);
+    let mut in_cell = false;
+    let mut anc = composed_parent_of(tree, sr);
+    let cap = tree.node_slot_count();
+    for _ in 0..cap {
+        let Some(a) = anc else { break };
+        let ast = styles.get(&a);
+        let a_is_table_family = is_table_display(ast.and_then(|s| s.display))
+            || tree
+                .with_node(a, |n| {
+                    n.as_element()
+                        .is_some_and(|e| is_table_tag(e.local.as_str()))
+                })
+                .unwrap_or(false);
+        if a_is_table_family {
+            if solved.has_table_spans || sr_is_table_family {
+                return false;
+            }
+            if !in_cell {
+                if is_table_cell_node(tree, styles, a) {
+                    in_cell = true;
+                } else {
+                    return false;
+                }
+            } else if is_table_root_node(tree, styles, a) {
+                let fixed_ok = ast.is_some_and(|s| {
+                    matches!(s.table_layout, Some(diting_css::TableLayout::Fixed))
+                        && s.width.is_some()
+                });
+                if !fixed_ok {
+                    return false;
+                }
+                in_cell = false;
+            } else if !is_table_row_or_group_tag(tree, styles, a) {
+                return false;
+            }
+        }
+        if a == root_id {
+            break;
+        }
+        anc = composed_parent_of(tree, a);
+    }
+    !in_cell
 }
 
 pub(crate) fn is_flex_or_grid(s: &ComputedStyle) -> bool {
@@ -256,7 +351,6 @@ fn style_core_incremental_safe(
         || s.width_expr.is_some()
         || s.min_width_expr.is_some()
         || s.max_width_expr.is_some()
-        || is_table_display(s.display)
         || (!allow_fixed && matches!(s.position, Some(PositionMode::Fixed)))
         || (!allow_abs && matches!(s.position, Some(PositionMode::Absolute)))
         || (check_scrollbars
@@ -265,15 +359,18 @@ fn style_core_incremental_safe(
     {
         return false;
     }
-    let complex = |l: Option<L>| {
-        matches!(
-            l,
-            Some(L::Calc { .. } | L::MinContent | L::MaxContent | L::FitContent)
-        )
+    let native_calc = crate::style_map::can_native_calc_width(s);
+    let width_complex = |l: Option<L>| {
+        matches!(l, Some(L::MinContent | L::MaxContent | L::FitContent))
+            || (!native_calc && matches!(l, Some(L::Calc { .. })))
     };
-    if [s.width, s.min_width, s.max_width, s.height]
+    if [s.width, s.min_width, s.max_width]
         .into_iter()
-        .any(complex)
+        .any(width_complex)
+        || matches!(
+            s.height,
+            Some(L::MinContent | L::MaxContent | L::FitContent)
+        )
     {
         return false;
     }
@@ -282,7 +379,10 @@ fn style_core_incremental_safe(
         let horiz_pb = nz(s.padding.left)
             || nz(s.padding.right)
             || (s.border_style.is_some() && (nz(s.border_width.left) || nz(s.border_width.right)));
-        if matches!(s.width, Some(L::Percent(_))) && horiz_pb {
+        let any_pct_w = [s.width, s.min_width, s.max_width]
+            .into_iter()
+            .any(|l| matches!(l, Some(L::Percent(_))));
+        if !native_calc && any_pct_w && horiz_pb {
             return false;
         }
         let has_pct_pad = [
@@ -426,9 +526,13 @@ fn local_float_is_safe(tree: &DomTree, styles: &SharedStyleMap, float_dom: NodeI
 pub(crate) fn splice_ancestry_isolated(
     tree: &DomTree,
     styles: &SharedStyleMap,
+    solved: &SolvedGeometry,
     sr: NodeId,
     root_id: NodeId,
 ) -> bool {
+    if !table_ancestry_incremental_safe(tree, styles, solved, sr, root_id) {
+        return false;
+    }
     let mut hit_bfc = styles
         .get(&sr)
         .is_some_and(|s| establishes_bfc(s) || is_oof_pos(s));
@@ -436,19 +540,7 @@ pub(crate) fn splice_ancestry_isolated(
         (sr, composed_parent_of(tree, sr), tree.node_slot_count());
     for _ in 0..cap {
         let Some(a) = anc else { break };
-        if tree
-            .with_node(a, |n| {
-                n.as_element()
-                    .is_some_and(|e| is_table_tag(e.local.as_str()))
-            })
-            .unwrap_or(false)
-        {
-            return false;
-        }
         let ast = styles.get(&a);
-        if is_table_display(ast.and_then(|s| s.display)) {
-            return false;
-        }
         if !hit_bfc {
             let fg = ast.is_some_and(|s| is_flex_or_grid(s));
             if !fg {
@@ -552,11 +644,22 @@ fn node_is_incremental_safe_ext(
     within_sr: Option<NodeId>,
     allow_external_abs: bool,
 ) -> bool {
+    let is_sr = matches!(within_sr, Some(sr) if id == sr);
     let tag_kind = tree
         .with_node(id, |n| {
             let tag = n.as_element()?.local.as_str();
-            if is_table_tag(tag) {
-                return Some(2u8);
+            if is_table_inner_tag(tag) {
+                if is_sr {
+                    return Some(2u8);
+                }
+                if matches!(tag, "td" | "th")
+                    && n.get_attribute("rowspan")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .is_some_and(|r| r > 1)
+                {
+                    return Some(2u8);
+                }
+                return Some(0u8);
             }
             if is_replaced_tag(tag) {
                 let simple = matches!(tag, "textarea" | "select" | "svg" | "canvas")
@@ -576,6 +679,9 @@ fn node_is_incremental_safe_ext(
     let Some(s) = styles.get(&id) else {
         return true;
     };
+    if is_sr && is_table_inner_display(s.display) {
+        return false;
+    }
     if !style_is_incremental_safe(tree, styles, id, root_id, s, within_sr, allow_external_abs) {
         return false;
     }
@@ -636,6 +742,8 @@ pub(crate) fn is_valid_splice_root(
     solved.taffy_tree.parent(tnid) == Some(expected_parent)
         && !solved.run_wrappers.contains(&expected_parent)
         && node_is_incremental_safe(tree, styles, cur, root_id, Some(cur))
+        && (expected_parent == icb_node
+            || table_ancestry_incremental_safe(tree, styles, solved, cur, root_id))
 }
 
 pub(crate) fn prune_nested_splice_roots(

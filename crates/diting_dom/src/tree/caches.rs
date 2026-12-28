@@ -3,10 +3,84 @@
 //! per-element cascade memo. Split from tree.rs (god-file ratchet,
 //! ARCHITECTURE.md §6 P2).
 
+use diting_html5ever::{LocalName, Namespace, QualName, local_name, ns};
+
 use super::{
-    DIRTY_LAYOUT_SELF, DIRTY_STYLE_SELF, DIRTY_STYLE_SUBTREE, DomTree, DomTreeInner, MatchCacheBox,
-    MatchDirty, Node, NodeId, WithinMatchCache,
+    Attribute, DIRTY_LAYOUT_DESCENDANT, DIRTY_LAYOUT_MASK, DIRTY_LAYOUT_SELF,
+    DIRTY_STYLE_DESCENDANT, DIRTY_STYLE_MASK, DIRTY_STYLE_SELF, DIRTY_STYLE_SUBTREE, DomTree,
+    DomTreeInner, MatchCacheBox, MatchDirty, Node, NodeData, NodeId, WithinMatchCache,
 };
+
+/// Map hot HTML and SVG null-namespace attribute names to static `LocalName`
+/// atoms without touching the global `string_cache` interning lock.
+#[inline]
+fn static_attr_local_name(name: &str) -> LocalName {
+    match name {
+        "class" => local_name!("class"),
+        "id" => local_name!("id"),
+        "style" => local_name!("style"),
+        "d" => local_name!("d"),
+        "transform" => local_name!("transform"),
+        "x" => local_name!("x"),
+        "y" => local_name!("y"),
+        "x1" => local_name!("x1"),
+        "y1" => local_name!("y1"),
+        "x2" => local_name!("x2"),
+        "y2" => local_name!("y2"),
+        "dx" => local_name!("dx"),
+        "dy" => local_name!("dy"),
+        "cx" => local_name!("cx"),
+        "cy" => local_name!("cy"),
+        "r" => local_name!("r"),
+        "rx" => local_name!("rx"),
+        "ry" => local_name!("ry"),
+        "width" => local_name!("width"),
+        "height" => local_name!("height"),
+        "fill" => local_name!("fill"),
+        "fill-opacity" => local_name!("fill-opacity"),
+        "fill-rule" => local_name!("fill-rule"),
+        "stroke" => local_name!("stroke"),
+        "stroke-width" => local_name!("stroke-width"),
+        "stroke-opacity" => local_name!("stroke-opacity"),
+        "stroke-dasharray" => local_name!("stroke-dasharray"),
+        "stroke-linecap" => local_name!("stroke-linecap"),
+        "stroke-linejoin" => local_name!("stroke-linejoin"),
+        "opacity" => local_name!("opacity"),
+        "points" => local_name!("points"),
+        "text-anchor" => local_name!("text-anchor"),
+        "viewBox" => local_name!("viewBox"),
+        "preserveAspectRatio" => local_name!("preserveAspectRatio"),
+        "clip-path" => local_name!("clip-path"),
+        "clip-rule" => local_name!("clip-rule"),
+        "offset" => local_name!("offset"),
+        "stop-color" => local_name!("stop-color"),
+        "stop-opacity" => local_name!("stop-opacity"),
+        "font-size" => local_name!("font-size"),
+        "font-family" => local_name!("font-family"),
+        "font-weight" => local_name!("font-weight"),
+        "href" => local_name!("href"),
+        "src" => local_name!("src"),
+        "type" => local_name!("type"),
+        "name" => local_name!("name"),
+        "value" => local_name!("value"),
+        "role" => local_name!("role"),
+        "tabindex" => local_name!("tabindex"),
+        "disabled" => local_name!("disabled"),
+        "checked" => local_name!("checked"),
+        "selected" => local_name!("selected"),
+        "hidden" => local_name!("hidden"),
+        "open" => local_name!("open"),
+        "title" => local_name!("title"),
+        "alt" => local_name!("alt"),
+        "for" => local_name!("for"),
+        "placeholder" => local_name!("placeholder"),
+        "rel" => local_name!("rel"),
+        "target" => local_name!("target"),
+        "slot" => local_name!("slot"),
+        "aria-label" => local_name!("aria-label"),
+        _ => LocalName::from(name),
+    }
+}
 
 #[inline]
 fn attr_may_affect_intrinsic_geometry(name: &str) -> bool {
@@ -150,15 +224,53 @@ fn stamp_attr_dirty_direct(
 ) {
     if !(is_svg_desc && is_svg_non_style_attr(name)) {
         let flags = attr_dirty_flags(name);
-        super::dirty_bits::mark_dirty_inner(inner, id, flags);
+        let cur_bits = inner.dirty_bits.get(id.index()).copied().unwrap_or(0);
+        let mut prop = 0u8;
+        if (flags & DIRTY_STYLE_MASK) != 0 {
+            prop |= DIRTY_STYLE_DESCENDANT;
+        }
+        if (flags & DIRTY_LAYOUT_MASK) != 0 {
+            prop |= DIRTY_LAYOUT_DESCENDANT;
+        }
+        let parent_ready = match parent {
+            Some(p) => (inner.dirty_bits.get(p.index()).copied().unwrap_or(0) & prop) == prop,
+            None => inner.shadow_roots.is_empty() || !inner.shadow_roots.contains_key(&id),
+        };
+        if (cur_bits & flags) != flags || !parent_ready {
+            super::dirty_bits::mark_dirty_inner(inner, id, flags);
+        }
     }
+    let need_match_dirty = if conn {
+        inner.match_cache.is_some()
+            || inner
+                .within_match_cache
+                .as_ref()
+                .is_some_and(|w| !w.root_is_detached)
+    } else {
+        inner.within_match_cache.is_some()
+    };
+    if !need_match_dirty {
+        return;
+    }
+    let is_ascii_lower = !name.bytes().any(|b| b.is_ascii_uppercase());
     let can_dedup_attr = old != new
-        && !name.eq_ignore_ascii_case("class")
-        && !name.eq_ignore_ascii_case("id")
-        && !name.contains(':');
+        && if is_ascii_lower {
+            name != "class" && name != "id"
+        } else {
+            !name.eq_ignore_ascii_case("class") && !name.eq_ignore_ascii_case("id")
+        }
+        && !name.as_bytes().contains(&b':');
     super::dirty_bits::stamp_match_dirty_scoped(inner, conn, |d| {
+        if d.full {
+            return;
+        }
         if can_dedup_attr {
-            if !d.full && !d.attrs.iter().rev().any(|a| a.eq_ignore_ascii_case(name)) {
+            let already = if is_ascii_lower {
+                d.attrs.iter().rev().any(|a| a.as_str() == name)
+            } else {
+                d.attrs.iter().rev().any(|a| a.eq_ignore_ascii_case(name))
+            };
+            if !already {
                 d.attr_change(name, old, new);
             }
         } else {
@@ -314,43 +426,112 @@ impl DomTree {
         let has_match_cache = inner.has_any_match_cache();
         let has_real_match_cache =
             inner.match_cache.is_some() || inner.within_match_cache.is_some();
-        let track_style_attr = name.eq_ignore_ascii_case("style");
         let is_id_attr = name == "id";
         let need_old_for_match = has_real_match_cache
-            && (name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("id"));
-        let (unchanged, old, parent, was_style_attr, now_style_attr, is_ss_elem, is_svg_desc) = {
+            && (name == "class"
+                || is_id_attr
+                || name.eq_ignore_ascii_case("class")
+                || name.eq_ignore_ascii_case("id"));
+        let (unchanged, old, parent, added_inline_style, is_ss_elem, is_svg_desc) = {
             let Some(Some(node)) = inner.nodes.get_mut(id.index()) else {
                 return (None, false);
             };
-            if node.get_attribute(name) == Some(value) {
+            let parent = node.parent;
+            let NodeData::Element {
+                name: el_name,
+                attrs,
+                ..
+            } = &mut node.data
+            else {
+                return (None, false);
+            };
+            // Single pass over `attrs`: find existing qualified-name match and
+            // (only for `id`) any null-namespace `id` attribute simultaneously.
+            let mut found_idx: Option<usize> = None;
+            let mut null_id_idx: Option<usize> = None;
+            for (i, a) in attrs.iter().enumerate() {
+                if found_idx.is_none() && a.qualified_name_eq(name) {
+                    found_idx = Some(i);
+                    if !is_id_attr || (a.name.ns.is_empty() && a.name.local == local_name!("id")) {
+                        if is_id_attr {
+                            null_id_idx = Some(i);
+                        }
+                        break;
+                    }
+                }
+                if is_id_attr
+                    && null_id_idx.is_none()
+                    && a.name.ns.is_empty()
+                    && a.name.local == local_name!("id")
+                {
+                    null_id_idx = Some(i);
+                    if found_idx.is_some() {
+                        break;
+                    }
+                }
+            }
+            if let Some(idx) = found_idx
+                && attrs[idx].value == value
+            {
                 let old_ret = if is_id_attr {
-                    node.get_attribute_ns("", "id").map(str::to_string)
+                    null_id_idx.map(|i| attrs[i].value.clone())
                 } else if need_old {
                     Some(value.to_string())
                 } else {
                     None
                 };
-                (true, old_ret, node.parent, false, false, false, false)
+                (true, old_ret, parent, false, false, false)
             } else {
-                let was_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
-                let ss_el = super::style_epoch::is_stylesheet_element(node);
-                let svg_desc = is_svg_descendant_element(node);
+                let el_local = el_name.local.as_str();
+                let ss_el =
+                    el_local.eq_ignore_ascii_case("style") || el_local.eq_ignore_ascii_case("link");
+                let svg_desc =
+                    el_name.ns == ns!(svg) && !matches!(el_local, "svg" | "foreignObject");
                 let old = if is_id_attr {
-                    node.get_attribute_ns("", "id").map(str::to_string)
+                    null_id_idx.map(|i| attrs[i].value.clone())
                 } else if need_old || need_old_for_match {
-                    node.get_attribute(name).map(str::to_string)
+                    found_idx.map(|i| attrs[i].value.clone())
                 } else {
                     None
                 };
-                let parent = node.parent;
-                node.set_attribute_str(name, value);
-                let now_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
-                (false, old, parent, was_sa, now_sa, ss_el, svg_desc)
+                let added_style = if let Some(idx) = found_idx {
+                    attrs[idx].value.clear();
+                    attrs[idx].value.push_str(value);
+                    false
+                } else {
+                    attrs.push(Attribute {
+                        name: QualName::new(
+                            None,
+                            Namespace::default(),
+                            static_attr_local_name(name),
+                        ),
+                        value: value.to_string(),
+                    });
+                    name == "style"
+                };
+                (false, old, parent, added_style, ss_el, svg_desc)
+            }
+        };
+        let check_conn_fast = |inner: &DomTreeInner| -> bool {
+            match parent {
+                Some(p) => Self::is_connected_inner(inner, p),
+                None => {
+                    if id == inner.document {
+                        true
+                    } else if inner.shadow_roots.is_empty() {
+                        false
+                    } else {
+                        inner
+                            .shadow_roots
+                            .get(&id)
+                            .is_some_and(|sr| Self::is_connected_inner(inner, sr.host))
+                    }
+                }
             }
         };
         if unchanged {
             let conn = if check_conn {
-                Self::is_connected_inner(&inner, id)
+                check_conn_fast(&inner)
             } else {
                 false
             };
@@ -363,16 +544,13 @@ impl DomTree {
             super::id_index::update_id_index_inner(&mut inner, id, old.as_deref(), Some(value));
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
-        let style_attr_changed = was_style_attr != now_style_attr;
         let need_within_check =
             !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();
-        let conn = if style_attr_changed || is_ss_elem {
-            let anc = super::style_epoch::ancestor_info_inner(&inner, id);
-            if anc.connected {
-                if !was_style_attr && now_style_attr {
+        let conn = if added_inline_style || is_ss_elem {
+            let connected = check_conn_fast(&inner);
+            if connected {
+                if added_inline_style {
                     inner.inline_style_count += 1;
-                } else if was_style_attr && !now_style_attr {
-                    inner.inline_style_count = inner.inline_style_count.saturating_sub(1);
                 }
                 if is_ss_elem {
                     inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
@@ -388,9 +566,9 @@ impl DomTree {
                         inner.within_stylesheet_epoch_gen.wrapping_add(1);
                 }
             }
-            anc.connected
+            connected
         } else if check_conn || need_within_check || has_match_cache {
-            let c = Self::is_connected_inner(&inner, id);
+            let c = check_conn_fast(&inner);
             if !c {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
                 if !is_svg_desc && attr_may_affect_intrinsic_geometry(name) {
@@ -658,5 +836,30 @@ mod tests {
         let _ = tree.set_attribute_fast(svg, "width", "500", false, false);
         assert_ne!(tree.dirty_bits(svg) & DIRTY_LAYOUT_SELF, 0);
         assert_ne!(tree.dirty_bits(svg) & DIRTY_STYLE_SELF, 0);
+    }
+
+    #[test]
+    fn single_pass_set_attribute_fast_handles_inline_style_and_repeated_dirty_writes() {
+        let tree = parse_html("<html><body><div id='d'></div></body></html>");
+        let div = tree.get_element_by_id("d").unwrap();
+        let doc = tree.document();
+        tree.enable_dirty_tracking();
+        tree.clear_dirty_subtree(doc, DIRTY_ALL_MASK);
+
+        let before_inline = tree.inline_style_count();
+        let _ = tree.set_attribute_fast(div, "style", "color:red", false, true);
+        assert_eq!(tree.inline_style_count(), before_inline + 1);
+        assert_ne!(tree.dirty_bits(div) & DIRTY_LAYOUT_SELF, 0);
+        assert_ne!(tree.dirty_bits(doc) & DIRTY_LAYOUT_DESCENDANT, 0);
+
+        // Updating an existing style attribute must not double-count inline_style_count.
+        let _ = tree.set_attribute_fast(div, "style", "color:blue", false, true);
+        assert_eq!(tree.inline_style_count(), before_inline + 1);
+        assert_eq!(
+            tree.with_node(div, |n| n.get_attribute("style").map(str::to_string))
+                .flatten()
+                .as_deref(),
+            Some("color:blue")
+        );
     }
 }

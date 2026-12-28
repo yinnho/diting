@@ -10,10 +10,7 @@ use crate::layout_host::{
 
 use super::mo::{mo_emit, mo_emit_with_ns};
 use super::named_reg::NamedDelta;
-use super::scan::{
-    diff_shadow_slots, scan_families, scan_insertion, scan_removal, shadow_conn,
-    snapshot_affected_shadow_slots,
-};
+use super::scan::{scan_families, scan_insertion, scan_removal, shadow_conn};
 use super::{CeNodeState, DomCore};
 
 pub fn node_is_script(dom: &DomTree, node_id: NodeId) -> bool {
@@ -220,18 +217,8 @@ fn set_attribute_impl(
             || name == "style"
             || name.eq_ignore_ascii_case("class")
             || name.eq_ignore_ascii_case("style"));
-    let track_slots = is_null_ns && (name == "slot" || name == "name") && dom.has_shadow_roots();
-    let slot_roots = if track_slots {
-        let mut r = vec![node_id];
-        if let Some(p) = dom.with_node(node_id, |n| n.parent).flatten() {
-            r.push(p);
-        }
-        r
-    } else {
-        Vec::new()
-    };
-    let slot_before = if track_slots {
-        snapshot_affected_shadow_slots(dom, &slot_roots)
+    let slot_before = if is_null_ns && (name == "slot" || name == "name") {
+        dom.snapshot_shadow_slots_for_attr(node_id, name)
     } else {
         Vec::new()
     };
@@ -247,8 +234,8 @@ fn set_attribute_impl(
         let need_old = has_mo || has_ce || is_id;
         dom.set_attribute_fast(node_id, name, value, need_old, is_class_or_style)
     };
-    if track_slots {
-        let sc = diff_shadow_slots(dom, slot_before, &slot_roots);
+    if !slot_before.is_empty() {
+        let sc = dom.diff_shadow_root_slots(slot_before);
         if !sc.is_empty() {
             out.sc = sc;
         }
@@ -348,19 +335,8 @@ pub(crate) fn remove_attribute(
             n.get_attribute(name).map(|s| s.to_string())
         }
     });
-    let track_slots =
-        !has_ns && (name == "slot" || name == "name") && dom.read_view().has_shadow_roots();
-    let slot_roots = if track_slots {
-        let mut r = vec![node_id];
-        if let Some(p) = dom.with_node(node_id, |n| n.parent).flatten() {
-            r.push(p);
-        }
-        r
-    } else {
-        Vec::new()
-    };
-    let slot_before = if track_slots {
-        snapshot_affected_shadow_slots(dom, &slot_roots)
+    let slot_before = if !has_ns && (name == "slot" || name == "name") {
+        dom.snapshot_shadow_slots_for_attr(node_id, name)
     } else {
         Vec::new()
     };
@@ -389,8 +365,8 @@ pub(crate) fn remove_attribute(
     if removed_plain_id {
         dom.update_id_index(node_id, old.as_deref(), None);
     }
-    let sc = if track_slots {
-        diff_shadow_slots(dom, slot_before, &slot_roots)
+    let sc = if !slot_before.is_empty() {
+        dom.diff_shadow_root_slots(slot_before)
     } else {
         Vec::new()
     };
@@ -608,17 +584,6 @@ pub(crate) fn ce_upgrade_attrs(
 
 // ---- Tree mutation scans (append / insertBefore / remove / subtree / bulk) --
 
-fn move_removal_context(
-    dom: &DomTree,
-    nid: NodeId,
-) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
-    dom.with_node(nid, |n| {
-        n.parent
-            .map(|old_parent| (old_parent, n.prev_sibling, n.next_sibling))
-    })
-    .flatten()
-}
-
 fn mo_emit_insertion(
     core: &DomCore,
     dom: &DomTree,
@@ -760,35 +725,42 @@ fn subtree_has_details(dom: &DomTree, root: NodeId) -> bool {
     false
 }
 
-pub(crate) fn scan_append(
+#[allow(clippy::too_many_arguments)]
+fn scan_insert_impl(
     core: &DomCore,
     dom: &DomTree,
     host: Option<&dyn LayoutStyleHost>,
-    parent: i32,
-    child: i32,
+    parent_or_ref: NodeId,
+    child_id: NodeId,
+    is_insert_before: bool,
     batch: bool,
 ) -> DomScanPayload {
     core.bump_mutation_epoch();
-    let parent_id = NodeId::new(parent.max(0) as u32);
-    let child_id = NodeId::new(child.max(0) as u32);
+    let (parent_id, mv, flags, leaf_kind, slot_before) =
+        dom.probe_child_insert(parent_or_ref, child_id, is_insert_before);
+    let parent_conn = (flags & DomTree::MUT_FLAG_PARENT_CONN) != 0;
+    let moved_conn = (flags & DomTree::MUT_FLAG_MOVED_CONN) != 0;
+    let parent_in_doc = (flags & DomTree::MUT_FLAG_PARENT_IN_DOC_ORDER) != 0;
+    let old_in_doc = (flags & DomTree::MUT_FLAG_OLD_IN_DOC_ORDER) != 0;
+    let parent_is_style = (flags & DomTree::MUT_FLAG_PARENT_IS_STYLE) != 0;
+    let parent_is_head = (flags & DomTree::MUT_FLAG_PARENT_IS_HEAD) != 0;
+    let select_parent = (flags & DomTree::MUT_FLAG_SELECT_PARENT) != 0;
+    let child_is_head_or_frag = (flags & DomTree::MUT_FLAG_CHILD_IS_HEAD_OR_FRAG) != 0;
+    let child_may_bear_name = (flags & DomTree::MUT_FLAG_CHILD_MAY_BEAR_NAME) != 0;
+
     if let Some(h) = host
         && h.has_layout_observers()
     {
-        h.invalidate_layout(dom.is_connected(parent_id) || dom.is_connected(child_id));
+        h.invalidate_layout(parent_conn || moved_conn);
     }
-    let has_shadow_roots = dom.read_view().has_shadow_roots();
-    let (moved_conn, parent_conn) = if has_shadow_roots {
-        (shadow_conn(dom, child_id), shadow_conn(dom, parent_id))
-    } else {
-        (dom.is_connected(child_id), dom.is_connected(parent_id))
-    };
     let watching = core.has_mo.get();
     let deep_scan = parent_conn || moved_conn || watching || custom_elements_active(core);
-    let mv = move_removal_context(dom, child_id);
-    let mut nd = if (mv.is_some() && moved_conn) || parent_conn {
+    let need_unreg = mv.is_some() && old_in_doc && child_may_bear_name;
+    let need_reg = parent_in_doc && child_may_bear_name;
+    let mut nd = if need_unreg || need_reg {
         let mut reg = core.named_reg.borrow_mut();
         reg.ensure_primed(dom);
-        if mv.is_some() && moved_conn {
+        if need_unreg {
             reg.unregister_subtree(dom, child_id)
         } else {
             NamedDelta::default()
@@ -796,48 +768,47 @@ pub(crate) fn scan_append(
     } else {
         NamedDelta::default()
     };
-    let slot_before = if has_shadow_roots {
-        let mut slot_roots = vec![parent_id, child_id];
-        if let Some((old_p, _, _)) = mv {
-            slot_roots.push(old_p);
-        }
-        snapshot_affected_shadow_slots(dom, &slot_roots)
+    if is_insert_before {
+        dom.insert_before(parent_or_ref, child_id);
+    } else {
+        dom.append_child(parent_id, child_id);
+    }
+    let sc = if !slot_before.is_empty() {
+        dom.diff_shadow_root_slots(slot_before)
     } else {
         Vec::new()
     };
-    dom.append_child(parent_id, child_id);
-    let sc = if has_shadow_roots {
-        diff_shadow_slots(dom, slot_before, &[parent_id, child_id])
-    } else {
-        Vec::new()
-    };
-    let (parent_is_style, select_parent) = dom
-        .with_node(parent_id, |n| {
-            n.as_element().map_or((false, false), |el| {
-                let l = el.local.as_str();
-                (l == "style", matches!(l, "select" | "optgroup"))
-            })
-        })
-        .unwrap_or((false, false));
     if parent_is_style {
         invalidate_style_elem_cssom(core, dom, host, parent_id);
     }
-    if parent_conn {
+    if need_reg {
         nd.merge(core.named_reg.borrow_mut().register_subtree(dom, child_id));
-        if !moved_conn {
-            register_connected_meta_csp(dom, host, parent_id, child_id);
-        }
+    }
+    if parent_conn && !moved_conn && (parent_is_head || child_is_head_or_frag) {
+        register_connected_meta_csp(dom, host, parent_id, child_id);
     }
     let mo = !batch && watching && mo_emit_insertion(core, dom, parent_id, child_id, mv);
     let mut payload = if deep_scan {
-        scan_insertion(
-            dom,
-            parent_id,
-            child_id,
-            moved_conn,
-            &nd,
-            &core.ce_state.borrow(),
-        )
+        if leaf_kind != DomTree::MUTATION_LEAF_COMPLEX {
+            DomScanPayload {
+                conn: parent_conn,
+                moved_conn,
+                a: vec![child_id.raw() as i32],
+                nd: nd.touched,
+                ..DomScanPayload::default()
+            }
+        } else {
+            scan_insertion(
+                dom,
+                parent_id,
+                child_id,
+                moved_conn,
+                &nd,
+                &core.ce_state.borrow(),
+            )
+        }
+    } else if leaf_kind != DomTree::MUTATION_LEAF_COMPLEX {
+        detached_scan_payload(moved_conn, &nd)
     } else {
         let mut p = detached_scan_payload(moved_conn, &nd);
         let (child_has_kids, child_is_details, child_is_base) = dom
@@ -863,6 +834,25 @@ pub(crate) fn scan_append(
     payload
 }
 
+pub(crate) fn scan_append(
+    core: &DomCore,
+    dom: &DomTree,
+    host: Option<&dyn LayoutStyleHost>,
+    parent: i32,
+    child: i32,
+    batch: bool,
+) -> DomScanPayload {
+    scan_insert_impl(
+        core,
+        dom,
+        host,
+        NodeId::new(parent.max(0) as u32),
+        NodeId::new(child.max(0) as u32),
+        false,
+        batch,
+    )
+}
+
 pub(crate) fn scan_insert_before(
     core: &DomCore,
     dom: &DomTree,
@@ -871,103 +861,15 @@ pub(crate) fn scan_insert_before(
     ref_node: i32,
     batch: bool,
 ) -> DomScanPayload {
-    core.bump_mutation_epoch();
-    let new_id = NodeId::new(new_node.max(0) as u32);
-    let ref_id = NodeId::new(ref_node.max(0) as u32);
-    if let Some(h) = host
-        && h.has_layout_observers()
-    {
-        h.invalidate_layout(dom.is_connected(ref_id) || dom.is_connected(new_id));
-    }
-    let has_shadow_roots = dom.read_view().has_shadow_roots();
-    let parent = dom
-        .with_node(ref_id, |n| n.parent)
-        .flatten()
-        .unwrap_or(ref_id);
-    let (moved_conn, parent_conn) = if has_shadow_roots {
-        (shadow_conn(dom, new_id), shadow_conn(dom, parent))
-    } else {
-        (dom.is_connected(new_id), dom.is_connected(parent))
-    };
-    let watching = core.has_mo.get();
-    let deep_scan = parent_conn || moved_conn || watching || custom_elements_active(core);
-    let mv = move_removal_context(dom, new_id);
-    let mut nd = if (mv.is_some() && moved_conn) || parent_conn {
-        let mut reg = core.named_reg.borrow_mut();
-        reg.ensure_primed(dom);
-        if mv.is_some() && moved_conn {
-            reg.unregister_subtree(dom, new_id)
-        } else {
-            NamedDelta::default()
-        }
-    } else {
-        NamedDelta::default()
-    };
-    let slot_before = if has_shadow_roots {
-        let mut slot_roots = vec![parent, new_id];
-        if let Some((old_p, _, _)) = mv {
-            slot_roots.push(old_p);
-        }
-        snapshot_affected_shadow_slots(dom, &slot_roots)
-    } else {
-        Vec::new()
-    };
-    dom.insert_before(ref_id, new_id);
-    let sc = if has_shadow_roots {
-        diff_shadow_slots(dom, slot_before, &[parent, new_id])
-    } else {
-        Vec::new()
-    };
-    let (parent_is_style, select_parent) = dom
-        .with_node(parent, |n| {
-            n.as_element().map_or((false, false), |el| {
-                let l = el.local.as_str();
-                (l == "style", matches!(l, "select" | "optgroup"))
-            })
-        })
-        .unwrap_or((false, false));
-    if parent_is_style {
-        invalidate_style_elem_cssom(core, dom, host, parent);
-    }
-    if parent_conn {
-        nd.merge(core.named_reg.borrow_mut().register_subtree(dom, new_id));
-        if !moved_conn {
-            register_connected_meta_csp(dom, host, parent, new_id);
-        }
-    }
-    let mo = !batch && watching && mo_emit_insertion(core, dom, parent, new_id, mv);
-    let mut payload = if deep_scan {
-        scan_insertion(
-            dom,
-            parent,
-            new_id,
-            moved_conn,
-            &nd,
-            &core.ce_state.borrow(),
-        )
-    } else {
-        let mut p = detached_scan_payload(moved_conn, &nd);
-        let (child_has_kids, child_is_details, child_is_base) = dom
-            .with_node(new_id, |n| {
-                let has_kids = n.first_child.is_some();
-                let (det, base) = n.as_element().map_or((false, false), |el| {
-                    let l = el.local.as_str();
-                    (l == "details", l == "base")
-                });
-                (has_kids, det, base)
-            })
-            .unwrap_or((false, false, false));
-        p.has_details = child_is_details || (child_has_kids && subtree_has_details(dom, new_id));
-        p.has_base = child_is_base;
-        p
-    };
-    payload.mo = mo;
-    payload.sc = sc;
-    payload.select_parent = select_parent;
-    if parent_conn {
-        payload.has_csp = host.is_some_and(|h| h.csp_meta(None));
-    }
-    payload
+    scan_insert_impl(
+        core,
+        dom,
+        host,
+        NodeId::new(ref_node.max(0) as u32),
+        NodeId::new(new_node.max(0) as u32),
+        true,
+        batch,
+    )
 }
 
 pub(crate) fn scan_remove(
@@ -979,49 +881,31 @@ pub(crate) fn scan_remove(
     batch: bool,
 ) -> Option<DomScanPayload> {
     let child_id = NodeId::new(child.max(0) as u32);
-    let (parent_before, rm_prev, rm_next) = dom
-        .with_node(child_id, |n| (n.parent, n.prev_sibling, n.next_sibling))
-        .unwrap_or((None, None, None));
-    if expected_parent >= 0 && parent_before != Some(NodeId::new(expected_parent as u32)) {
-        return None;
-    }
-    let child_conn = dom.is_connected(child_id);
+    let expected_opt = (expected_parent >= 0).then(|| NodeId::new(expected_parent as u32));
+    let (parent_before, rm_prev, rm_next, flags, leaf_kind, slot_before) =
+        dom.probe_child_remove(child_id, expected_opt)?;
+    let child_conn = (flags & DomTree::MUT_FLAG_MOVED_CONN) != 0;
+    let child_in_doc = (flags & DomTree::MUT_FLAG_OLD_IN_DOC_ORDER) != 0;
+    let parent_is_style = (flags & DomTree::MUT_FLAG_PARENT_IS_STYLE) != 0;
+    let select_parent = (flags & DomTree::MUT_FLAG_SELECT_PARENT) != 0;
+    let child_may_bear_name = (flags & DomTree::MUT_FLAG_CHILD_MAY_BEAR_NAME) != 0;
+
     if let Some(h) = host
         && h.has_layout_observers()
     {
         h.invalidate_layout(child_conn);
     }
     let watching = core.has_mo.get();
-    let has_shadow_roots = dom.read_view().has_shadow_roots();
-    if child_conn {
+    let need_unreg = child_in_doc && child_may_bear_name;
+    if need_unreg {
         core.named_reg.borrow_mut().ensure_primed(dom);
     }
-    let (slot_roots, slot_before) = if has_shadow_roots {
-        let mut sr = vec![child_id];
-        if let Some(p) = parent_before {
-            sr.push(p);
-        }
-        let sb = snapshot_affected_shadow_slots(dom, &sr);
-        (sr, sb)
-    } else {
-        (Vec::new(), Vec::new())
-    };
     dom.remove_child(child_id);
-    let sc = if has_shadow_roots {
-        diff_shadow_slots(dom, slot_before, &slot_roots)
+    let sc = if !slot_before.is_empty() {
+        dom.diff_shadow_root_slots(slot_before)
     } else {
         Vec::new()
     };
-    let (parent_is_style, select_parent) = parent_before
-        .and_then(|p| {
-            dom.with_node(p, |n| {
-                n.as_element().map_or((false, false), |el| {
-                    let l = el.local.as_str();
-                    (l == "style", matches!(l, "select" | "optgroup"))
-                })
-            })
-        })
-        .unwrap_or((false, false));
     if parent_is_style && let Some(p) = parent_before {
         invalidate_style_elem_cssom(core, dom, host, p);
     }
@@ -1043,14 +927,30 @@ pub(crate) fn scan_remove(
                 )
             })
             .unwrap_or(false);
-    let nd = if child_conn {
+    let nd = if need_unreg {
         core.named_reg
             .borrow_mut()
             .unregister_subtree(dom, child_id)
     } else {
         NamedDelta::default()
     };
-    let mut payload = scan_removal(dom, child_id, &nd, &core.ce_state.borrow());
+    let mut payload = match leaf_kind {
+        DomTree::MUTATION_LEAF_TEXT_OR_COMMENT => DomScanPayload {
+            a: vec![child_id.raw() as i32],
+            nd: nd.touched,
+            ..DomScanPayload::default()
+        },
+        DomTree::MUTATION_LEAF_PLAIN_ELEMENT => {
+            let raw = child_id.raw() as i32;
+            DomScanPayload {
+                e: vec![raw],
+                a: vec![raw],
+                nd: nd.touched,
+                ..DomScanPayload::default()
+            }
+        }
+        _ => scan_removal(dom, child_id, &nd, &core.ce_state.borrow()),
+    };
     payload.mo = mo;
     payload.sc = sc;
     payload.select_parent = select_parent;
@@ -1270,4 +1170,324 @@ pub(crate) fn append_child_detached_fast(
     }
     core.bump_mutation_epoch();
     true
+}
+
+// ---- Zero-TLS IsolateFastPtrs DOM / V8 fast-path bridge helpers -------------
+
+/// Zero-TLS `DomTree` read borrow via `IsolateFastPtrs` (`isolate.get_data(0)`),
+/// falling back to `with_dom_tree_ref` in multi-realm / unentered scopes.
+#[inline(always)]
+pub(crate) fn with_dom_tree_fast<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(crate::dom_direct::DirectDom<'_>) -> R,
+) -> Option<R> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let ptr = fp.realm_state.get();
+        if !ptr.is_null() {
+            let dom_g = unsafe { &*ptr }.dom_tree.borrow();
+            return dom_g.as_ref().map(|d| f(crate::dom_direct::DirectDom(d)));
+        }
+    }
+    crate::dom_direct::with_dom_tree_ref(scope, f)
+}
+
+/// Zero-TLS `(DomCore, DomTree, Option<&dyn LayoutStyleHost>)` borrow via
+/// `IsolateFastPtrs`, falling back to `with_dom_core_tree_host` when inactive.
+#[inline(always)]
+pub(crate) fn with_dom_core_tree_host_fast<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&DomCore, &DomTree, Option<&dyn LayoutStyleHost>) -> R,
+) -> Option<R> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let ptr = fp.realm_state.get();
+        if !ptr.is_null() {
+            let st = unsafe { &*ptr };
+            let dom_g = st.dom_tree.borrow();
+            let dom = dom_g.as_ref()?;
+            let core_g = st.dom_core.borrow();
+            let host_g = st.layout_host.borrow();
+            return Some(f(core_g.as_ref(), dom, host_g.as_deref()));
+        }
+    }
+    super::with_dom_core_tree_host(scope, f)
+}
+
+#[inline]
+pub(crate) fn subtree_root_in_view(view: &diting_dom::DomReadView<'_>, nid: i32) -> i32 {
+    if nid < 0 {
+        return nid;
+    }
+    let has_shadow = view.has_shadow_roots();
+    let has_tmpl = view.has_template_hosts();
+    let mut cur = NodeId::new(nid as u32);
+    for _ in 0..100_000 {
+        if let Some(p) = view.get(cur).and_then(|n| n.parent) {
+            cur = p;
+            continue;
+        }
+        if has_shadow && let Some(host) = view.shadow_host(cur) {
+            cur = host;
+            continue;
+        }
+        if has_tmpl && let Some(thost) = view.template_host(cur) {
+            cur = thost;
+            continue;
+        }
+        break;
+    }
+    cur.raw() as i32
+}
+
+/// Zero-TLS live-iframe wrapper promotion check for `!payload.conn` inserts.
+/// Returns `true` when `anchor_nid` belongs to a live iframe document and
+/// `child_nid`'s subtree was promoted (using an allocation-free `&[child_nid]`
+/// slice for leaf nodes).
+#[inline]
+pub(crate) fn promote_if_live_iframe_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    anchor_nid: i32,
+    child_nid: i32,
+    payload: &DomScanPayload,
+    hint_node: Option<(i32, v8::Local<'_, v8::Object>)>,
+) -> bool {
+    if anchor_nid < 0 || child_nid < 0 {
+        return false;
+    }
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let ptr = fp.realm_state.get();
+        if !ptr.is_null() {
+            let st = unsafe { &*ptr };
+            if !st.dom_wrappers.borrow().has_iframe_roots() {
+                return false;
+            }
+            let (root, child_is_leaf) = {
+                let dom_g = st.dom_tree.borrow();
+                let Some(dom) = dom_g.as_ref() else {
+                    return false;
+                };
+                let view = dom.read_view();
+                let cid = NodeId::new(child_nid as u32);
+                let is_leaf = view.get(cid).is_some_and(|n| {
+                    n.first_child.is_none()
+                        && (!view.has_shadow_roots() || view.shadow_root(cid).is_none())
+                        && !matches!(
+                            n.data,
+                            NodeData::Element {
+                                template_contents: Some(_),
+                                ..
+                            }
+                        )
+                });
+                (subtree_root_in_view(&view, anchor_nid), is_leaf)
+            };
+            if !st.dom_wrappers.borrow().is_iframe_root(root) {
+                return false;
+            }
+            if child_is_leaf {
+                st.dom_wrappers
+                    .borrow_mut()
+                    .promote_nids(scope, &[child_nid], hint_node);
+            } else if !payload.a.is_empty() {
+                st.dom_wrappers
+                    .borrow_mut()
+                    .promote_nids(scope, &payload.a, hint_node);
+            } else {
+                crate::dom_wrapper::wrapper_promote_subtree(scope, child_nid, hint_node);
+            }
+            return true;
+        }
+    }
+    if crate::dom_wrapper::wrapper_is_in_live_iframe(scope, anchor_nid) {
+        crate::dom_wrapper::wrapper_promote_subtree(scope, child_nid, hint_node);
+        return true;
+    }
+    false
+}
+
+/// Zero-TLS detached-append iframe guard for `foreign_doc_state == 1`: returns
+/// `Some(has_pending_gc)` iff neither `pnid` nor `cnid` is in a live iframe
+/// document and `cnid` is not a document root.
+#[inline]
+pub(crate) fn check_detached_iframe_fast(
+    scope: &v8::PinScope<'_, '_>,
+    pnid: i32,
+    cnid: i32,
+) -> Option<bool> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope)
+        && !fp.realm_state.get().is_null()
+    {
+        let st = unsafe { &*fp.realm_state.get() };
+        let (is_doc_root, has_iframes, has_gc) = {
+            let tbl = st.dom_wrappers.borrow();
+            (
+                tbl.is_doc_root_nid(cnid),
+                tbl.has_iframe_roots(),
+                tbl.has_pending_gc(),
+            )
+        };
+        if is_doc_root {
+            return None;
+        }
+        if has_iframes {
+            let (rp, rc) = {
+                let dom_g = st.dom_tree.borrow();
+                let view = dom_g.as_ref()?.read_view();
+                (
+                    subtree_root_in_view(&view, pnid),
+                    subtree_root_in_view(&view, cnid),
+                )
+            };
+            let tbl = st.dom_wrappers.borrow();
+            if tbl.is_iframe_root(rp) || tbl.is_iframe_root(rc) {
+                return None;
+            }
+        }
+        return Some(has_gc);
+    }
+    if crate::dom_wrapper::is_doc_root_nid(scope, cnid)
+        || crate::dom_wrapper::wrapper_is_in_live_iframe(scope, pnid)
+        || crate::dom_wrapper::wrapper_is_in_live_iframe(scope, cnid)
+    {
+        return None;
+    }
+    Some(true)
+}
+
+#[inline]
+pub(crate) fn fmt_i32_ascii(n: i32, buf: &mut [u8; 16]) -> &str {
+    let neg = n < 0;
+    let mut mag = if neg {
+        n.wrapping_neg() as u32
+    } else {
+        n as u32
+    };
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+#[inline(never)]
+fn with_v8_str_large<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    s: v8::Local<'_, v8::String>,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>, &str) -> R,
+) -> R {
+    let mut med = [0u8; 2048];
+    if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut med) {
+        return f(scope, a);
+    }
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+    let cow = s.to_rust_cow_lossy(scope, &mut buf);
+    f(scope, &cow)
+}
+
+/// Tiered zero-heap V8 string reader: `""` for empty, 128-byte stack buffer
+/// for short ASCII values, and cold 2KB/UTF-8 fallback for larger strings.
+#[inline]
+pub(crate) fn with_v8_str_fast<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    s: v8::Local<'_, v8::String>,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>, &str) -> R,
+) -> R {
+    let len = s.length();
+    if len == 0 {
+        return f(scope, "");
+    }
+    if len <= 128 && s.is_onebyte() {
+        let mut small = [0u8; 128];
+        if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut small) {
+            return f(scope, a);
+        }
+    }
+    with_v8_str_large(scope, s, f)
+}
+
+#[inline]
+fn try_fast_set_attr_str(
+    isolate: &v8::Isolate,
+    nid: i32,
+    n_s: &str,
+    val_str: &str,
+    any_surr: bool,
+) -> Option<(bool, DomAttrWrite)> {
+    let has_surr_or_cr = if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(isolate) {
+        let w = fp.wrappers.get();
+        w.is_null() || unsafe { &*w }.borrow().has_surrogate_or_creation_realm(nid)
+    } else {
+        let addr = diting_runtime::isolate_identity(isolate);
+        (any_surr && crate::dom_wrapper::has_surrogate_attrs_by_addr(addr))
+            || crate::dom_wrapper::needs_attr_realm_slow_path_by_addr(addr, nid)
+    };
+    if has_surr_or_cr
+        && any_surr
+        && crate::dom_wrapper::has_surrogate_attrs_by_addr(diting_runtime::isolate_identity(
+            isolate,
+        ))
+    {
+        return None;
+    }
+    crate::dom_wrapper::with_fast_dom_core_tree(isolate, |c, dom, h| {
+        let existed = !has_surr_or_cr
+            || dom
+                .with_node(NodeId::new(nid as u32), |n| n.get_attribute(n_s).is_some())
+                .unwrap_or(false);
+        (
+            existed,
+            c.set_attribute(dom, Some(h), nid, n_s, val_str, ""),
+        )
+    })
+}
+
+/// Zero-TLS V8 Fast API `Element.prototype.setAttribute` writer supporting
+/// tiered ASCII string buffers and `v8::Int32` values.
+#[inline]
+pub(crate) fn try_fast_set_attr_exec(
+    isolate: &v8::Isolate,
+    nid: i32,
+    n_s: &str,
+    val: v8::Local<v8::Value>,
+    any_surr: bool,
+) -> Option<(bool, DomAttrWrite)> {
+    if let Ok(val_s) = v8::Local::<v8::String>::try_from(val) {
+        if !val_s.is_onebyte() {
+            return None;
+        }
+        let len = val_s.length();
+        if len == 0 {
+            return try_fast_set_attr_str(isolate, nid, n_s, "", any_surr);
+        }
+        if len <= 128 {
+            let mut small = [0u8; 128];
+            let s = crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut small)?;
+            return try_fast_set_attr_str(isolate, nid, n_s, s, any_surr);
+        }
+        if len <= 2048 {
+            let mut med = [0u8; 2048];
+            let s = crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut med)?;
+            return try_fast_set_attr_str(isolate, nid, n_s, s, any_surr);
+        }
+        let mut heap = vec![0u8; len];
+        let s = crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut heap)?;
+        return try_fast_set_attr_str(isolate, nid, n_s, s, any_surr);
+    }
+    let val_i = v8::Local::<v8::Int32>::try_from(val).ok()?;
+    let mut ibuf = [0u8; 16];
+    try_fast_set_attr_str(
+        isolate,
+        nid,
+        n_s,
+        fmt_i32_ascii(val_i.value(), &mut ibuf),
+        any_surr,
+    )
 }

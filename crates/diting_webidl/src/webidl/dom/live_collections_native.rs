@@ -215,11 +215,21 @@ fn try_eval_hc_lazy_nids(
         }
         HC_KIND_CLASS_NAME if !crate::dom_wrapper::has_surrogate_attrs(scope) => {
             let rnid = fast_nid.or_else(|| direct_dom_root_nid(scope, owner))?;
-            let raw = hc_slot_val(scope, holder, 2)
-                .filter(|v| !v.is_undefined())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let tokens = split_ascii_ws(&raw);
+            let slot2 = hc_slot_val(scope, holder, 2).filter(|v| !v.is_undefined());
+            let mut cls_buf = [0u8; 64];
+            let cls_owned: String;
+            let raw: &str = if let Some(s) =
+                slot2.and_then(|v| Local::<v8::String>::try_from(v).ok())
+                && let Some(a) = v8_str_ascii_fast(scope, s, &mut cls_buf)
+            {
+                a
+            } else {
+                cls_owned = slot2
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                &cls_owned
+            };
+            let tokens = split_ascii_ws(raw);
             if tokens.is_empty() {
                 return Some(Vec::new());
             }
@@ -273,7 +283,7 @@ fn eval_hc_uncached<'s>(
             });
             if let Some(nid_i) = nid_opt
                 && let Some(ids) =
-                    crate::dom_direct::with_dom_tree_ref(scope, |h| h.element_children(nid_i))
+                    crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.element_children(nid_i))
             {
                 let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
                 for id in ids {

@@ -1,11 +1,15 @@
 //! Event dispatch algorithm (DOM Standard §2.9) split out of `event_target.rs`.
 
+use std::borrow::Cow;
+
 use super::event_target::{
     E_CAPTURE, E_CB, E_INCUMBENT, E_ON_PROP, E_ONCE, E_PASSIVE, E_REMOVED, flag, handler_incumbent,
-    hook_fn, hooks, list, private, receiver, remove_entry, s, store, throw_dom, throw_type,
+    hook_fn, list, private, receiver, remove_entry, s, store, throw_dom, throw_type,
 };
 use super::event_target_cdp::maybe_pause_event_listener;
-use crate::webidl::dom::event_hooks::PathTargetKind;
+use crate::webidl::core::v8_util::{istr, priv_get_bool};
+use crate::webidl::dom::event_hooks::{self, PathTargetKind};
+use crate::webidl::iframe::iframe_context as ictx;
 use v8::Local;
 
 // ---- Event access (the only place dispatch touches event state) ---------
@@ -28,7 +32,17 @@ pub(super) struct EventView<'a> {
 }
 
 impl<'a> EventView<'a> {
-    fn new(scope: &mut v8::PinScope<'a, '_>, obj: Local<'a, v8::Object>) -> Option<Self> {
+    fn new_with_key(
+        scope: &mut v8::PinScope<'a, '_>,
+        obj: Local<'a, v8::Object>,
+        key: Local<'a, v8::Private>,
+    ) -> Option<Self> {
+        if let Some(st) = obj
+            .get_private(scope, key)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            return Some(EventView { obj, st });
+        }
         state_of(scope, obj).map(|st| EventView { obj, st })
     }
     pub(super) fn get(&self, scope: &mut v8::PinScope<'a, '_>, i: u32) -> Local<'a, v8::Value> {
@@ -83,12 +97,162 @@ fn stamp_caught_err_loc<'a>(
     }
     let line = (m.get_line_number(scope).unwrap_or(1) as i32).max(1);
     let col = (m.get_start_column() as i32 + 1).max(1);
-    let lk = private(scope, "diting#err_line");
-    let ck = private(scope, "diting#err_col");
-    let lv = v8::Integer::new(scope, line);
-    let cv = v8::Integer::new(scope, col);
+    let (lk, ck) = (
+        private(scope, "diting#err_line"),
+        private(scope, "diting#err_col"),
+    );
+    let (lv, cv) = (v8::Integer::new(scope, line), v8::Integer::new(scope, col));
     let _ = err_obj.set_private(scope, lk, lv.into());
     let _ = err_obj.set_private(scope, ck, cv.into());
+}
+
+#[inline]
+fn report_listener_exc<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    global: Local<'a, v8::Object>,
+    h: Option<Local<'a, v8::Object>>,
+    child_win: Option<Local<'a, v8::Object>>,
+    exc: Local<'a, v8::Value>,
+) {
+    if let Some(cw) = child_win {
+        crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(scope, global, cw, exc);
+    } else {
+        report(scope, h, exc);
+    }
+}
+
+type SavedInc<'a> = (
+    Local<'a, v8::Private>,
+    Local<'a, v8::Value>,
+    Local<'a, v8::Value>,
+);
+
+#[inline]
+fn restore_incumbent_override<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    global: Local<'a, v8::Object>,
+    prev_inc: Option<SavedInc<'a>>,
+) {
+    if let Some((ipk, prev_prop, prev_cont)) = prev_inc {
+        global.set_private(scope, ipk, prev_prop);
+        scope.set_continuation_preserved_embedder_data(prev_cont);
+    }
+}
+
+#[inline]
+fn push_incumbent_override<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    global: Local<'a, v8::Object>,
+    inc_priv: &mut Option<Local<'a, v8::Private>>,
+    inc_override: Option<Local<'a, v8::Value>>,
+) -> Option<SavedInc<'a>> {
+    let inc = inc_override?;
+    let ipk = *inc_priv.get_or_insert_with(|| {
+        let ik = istr(scope, b"diting#g:incumbentWindow");
+        v8::Private::for_api(scope, Some(ik))
+    });
+    let prev_prop = global
+        .get_private(scope, ipk)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let prev_cont = scope.get_continuation_preserved_embedder_data();
+    if prev_prop.strict_equals(inc) && prev_cont.strict_equals(inc) {
+        return None;
+    }
+    global.set_private(scope, ipk, inc);
+    scope.set_continuation_preserved_embedder_data(inc);
+    Some((ipk, prev_prop, prev_cont))
+}
+
+enum CbOutcome {
+    Done,
+    CrossRealmExc(v8::Global<v8::Value>),
+    MissingHandleEventCtx(v8::Global<v8::Context>),
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn call_listener_cb<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    ctx: DispatchCtx<'a, '_>,
+    target: Local<'a, v8::Object>,
+    ev: &EventView<'a>,
+    cb: Local<'a, v8::Value>,
+    cb_iwin: Option<Local<'a, v8::Object>>,
+    is_on_prop: bool,
+    is_beforeunload: bool,
+    same_realm: bool,
+) -> CbOutcome {
+    v8::tc_scope!(let tc, scope);
+    let (recv, evv): (Local<v8::Value>, Local<v8::Value>) = (target.into(), ev.obj.into());
+    let mut missing_ctx = None;
+    if let Ok(f) = Local::<v8::Function>::try_from(cb) {
+        maybe_pause_event_listener(tc, target, ctx.ty, cb);
+        let ret = diting_runtime::vm::without_cdp_bridge_privileged(|| f.call(tc, recv, &[evv]));
+        if is_on_prop && let Some(r) = ret {
+            apply_on_prop_return(tc, ev, is_beforeunload, r);
+        }
+    } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
+        let k = istr(tc, b"handleEvent");
+        if let Some(hf) = o
+            .get(tc, k.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            maybe_pause_event_listener(tc, target, ctx.ty, cb);
+            diting_runtime::vm::without_cdp_bridge_privileged(|| {
+                hf.call(tc, o.into(), &[evv]);
+            });
+        } else if !tc.has_caught() {
+            if same_realm
+                && let Some(octx) = o
+                    .get_creation_context(tc)
+                    .filter(|c| *c != tc.get_current_context())
+            {
+                missing_ctx = Some(v8::Global::new(tc, octx));
+            } else {
+                let m = s(
+                    tc,
+                    "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.",
+                );
+                let te = same_realm
+                    .then(|| mql_owner_type_error(tc, ctx.global, target, m))
+                    .flatten();
+                tc.throw_exception(te.unwrap_or_else(|| v8::Exception::type_error(tc, m)));
+            }
+        }
+    }
+    if tc.has_caught() && !tc.has_terminated() {
+        let (exc, msg) = (tc.exception(), tc.message());
+        tc.reset();
+        if let Some(exc) = exc {
+            stamp_caught_err_loc(tc, exc, msg);
+            if same_realm {
+                report_listener_exc(tc, ctx.global, ctx.h, cb_iwin, exc);
+            } else {
+                return CbOutcome::CrossRealmExc(v8::Global::new(tc, exc));
+            }
+        }
+    }
+    missing_ctx.map_or(CbOutcome::Done, CbOutcome::MissingHandleEventCtx)
+}
+
+fn mql_owner_type_error<'a>(
+    tc: &mut v8::PinScope<'a, '_>,
+    global: Local<'a, v8::Object>,
+    target: Local<'a, v8::Object>,
+    m: Local<'a, v8::String>,
+) -> Option<Local<'a, v8::Value>> {
+    let w = crate::webidl::core::v8_util::priv_get(tc, target, b"diting#mql:ownerWin")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let raw_w = ictx::unwrap_iframe_win(tc, w);
+    let g = ictx::existing_child_global_for_win(tc, raw_w)
+        .or_else(|| ictx::child_global_for_win(tc, global, raw_w))
+        .unwrap_or(w);
+    let tk = istr(tc, b"TypeError");
+    let te = g
+        .get(tc, tk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    te.new_instance(tc, &[m.into()])
+        .map(Local::<v8::Value>::from)
 }
 
 fn report<'a>(
@@ -112,32 +276,32 @@ fn activate_window_user_activation(
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
 ) {
-    let nav_k = s(scope, "navigator");
-    let ua_k = s(scope, "userActivation");
-    let hba_k = s(scope, "_hasBeenActive");
-    let ia_k = s(scope, "_isActive");
-    let par_k = s(scope, "parent");
-    let tr = v8::Boolean::new(scope, true);
+    let (nav_k, ua_k, hba_k, ia_k, par_k) = (
+        istr(scope, b"navigator"),
+        istr(scope, b"userActivation"),
+        istr(scope, b"_hasBeenActive"),
+        istr(scope, b"_isActive"),
+        istr(scope, b"parent"),
+    );
+    let tr: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let mut cur: Option<Local<v8::Object>> =
         crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, target)
             .and_then(|doc| {
-                let dvk = s(scope, "defaultView");
+                let dvk = istr(scope, b"defaultView");
                 doc.get(scope, dvk.into())
             })
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .or(Some(global));
     for _ in 0..32 {
-        let Some(win) = cur else {
-            break;
-        };
+        let Some(win) = cur else { break };
         if let Some(ua) = win
             .get(scope, nav_k.into())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|nav| nav.get(scope, ua_k.into()))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let _ = ua.set(scope, hba_k.into(), tr.into());
-            let _ = ua.set(scope, ia_k.into(), tr.into());
+            let _ = ua.set(scope, hba_k.into(), tr);
+            let _ = ua.set(scope, ia_k.into(), tr);
         }
         if win.strict_equals(global.into()) {
             break;
@@ -155,8 +319,7 @@ fn is_error_event_obj(
     global: Local<'_, v8::Object>,
     evo: Local<'_, v8::Object>,
 ) -> bool {
-    let ek = s(scope, "ErrorEvent");
-    let pk = s(scope, "prototype");
+    let (ek, pk) = (istr(scope, b"ErrorEvent"), istr(scope, b"prototype"));
     let Some(ee_proto) = global
         .get(scope, ek.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -166,9 +329,7 @@ fn is_error_event_obj(
     };
     let mut cur = evo.get_prototype(scope);
     for _ in 0..16 {
-        let Some(p) = cur else {
-            break;
-        };
+        let Some(p) = cur else { break };
         if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, ee_proto) {
             return true;
         }
@@ -185,70 +346,191 @@ fn call_on_error_5args<'s>(
     target: Local<'_, v8::Object>,
     evo: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let mk = s(tc, "message");
-    let fk = s(tc, "filename");
-    let lk = s(tc, "lineno");
-    let ck = s(tc, "colno");
-    let ek = s(tc, "error");
-    let msg = evo.get(tc, mk.into()).unwrap_or_else(|| s(tc, "").into());
-    let file = evo.get(tc, fk.into()).unwrap_or_else(|| s(tc, "").into());
-    let line = evo
-        .get(tc, lk.into())
-        .unwrap_or_else(|| v8::Integer::new(tc, 0).into());
-    let col = evo
-        .get(tc, ck.into())
-        .unwrap_or_else(|| v8::Integer::new(tc, 0).into());
-    let err = evo
-        .get(tc, ek.into())
-        .unwrap_or_else(|| v8::null(tc).into());
+    let empty: Local<v8::Value> = s(tc, "").into();
+    let zero: Local<v8::Value> = v8::Integer::new(tc, 0).into();
+    let get_or = |k: &[u8], def: Local<'s, v8::Value>| {
+        let ks = istr(tc, k);
+        evo.get(tc, ks.into()).unwrap_or(def)
+    };
+    let msg = get_or(b"message", empty);
+    let file = get_or(b"filename", empty);
+    let line = get_or(b"lineno", zero);
+    let col = get_or(b"colno", zero);
+    let nul: Local<v8::Value> = v8::null(tc).into();
+    let err = get_or(b"error", nul);
     handler.call(tc, target.into(), &[msg, file, line, col, err])
 }
 
 fn push_cb_win_event<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    has_win_event: bool,
+    ctx: DispatchCtx<'s, '_>,
     hide_win_event: bool,
     cb_iwin: Option<Local<'s, v8::Object>>,
     evo: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Value>)> {
-    let ev_win = cb_iwin.or_else(|| has_win_event.then_some(global))?;
-    let key = crate::realm_state::cached_ev_priv(scope, 3, b"diting#current-event");
+    let ev_win = cb_iwin.or_else(|| ctx.has_win_event.then_some(ctx.global))?;
     let prev = ev_win
-        .get_private(scope, key)
+        .get_private(scope, ctx.cur_ev_priv)
         .unwrap_or_else(|| v8::undefined(scope).into());
     let next: Local<v8::Value> = if hide_win_event {
         v8::undefined(scope).into()
     } else {
         evo.into()
     };
-    let _ = ev_win.set_private(scope, key, next);
+    if prev.strict_equals(next) {
+        return None;
+    }
+    let _ = ev_win.set_private(scope, ctx.cur_ev_priv, next);
     Some((ev_win, prev))
 }
 
 fn restore_cb_win_event(
     scope: &mut v8::PinScope<'_, '_>,
+    cur_ev_priv: Local<'_, v8::Private>,
     saved: Option<(Local<'_, v8::Object>, Local<'_, v8::Value>)>,
 ) {
     if let Some((ev_win, prev)) = saved {
-        let key = crate::realm_state::cached_ev_priv(scope, 3, b"diting#current-event");
-        let _ = ev_win.set_private(scope, key, prev);
+        let _ = ev_win.set_private(scope, cur_ev_priv, prev);
     }
 }
 
-fn realm_has_win_event(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
-    if let Some(cached) =
-        crate::realm_state::with_active_realm_ref(scope, |st| st.is_window_realm.get())
-        && cached >= 0
-    {
-        return cached != 0;
+type RealmEvInfo<'a> = ([Local<'a, v8::Private>; 4], bool, bool);
+
+/// Zero-TLS single-borrow resolution of hot per-realm event private keys and flags.
+#[inline]
+fn fast_dispatch_realm_info<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    global: Local<'a, v8::Object>,
+) -> RealmEvInfo<'a> {
+    let mut fast_res = None;
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let rp = fp.realm_state.get();
+        if !rp.is_null() {
+            // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live on this isolate.
+            let st = unsafe { &*rp };
+            let cache = st.ev_priv_cache.borrow();
+            if let [Some(p0), Some(p1), Some(p2), Some(p3), _] = &*cache {
+                fast_res = Some((
+                    [
+                        Local::new(scope, p0),
+                        Local::new(scope, p1),
+                        Local::new(scope, p2),
+                        Local::new(scope, p3),
+                    ],
+                    st.is_window_realm.get(),
+                    st.has_stamped_incumbent.get(),
+                ));
+            }
+        }
     }
-    let wkey = s(scope, "Window");
-    let has = global.has_own_property(scope, wkey.into()) == Some(true);
-    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
-        st.is_window_realm.set(i8::from(has));
+    let (privs, win_cached, has_stamped) = fast_res.unwrap_or_else(|| {
+        let ps = [
+            crate::realm_state::cached_ev_priv(scope, 0, b"diting#ev-state"),
+            crate::realm_state::cached_ev_priv(scope, 1, b"diting#et-listeners"),
+            crate::realm_state::cached_ev_priv(scope, 2, b"diting#event-hooks"),
+            crate::realm_state::cached_ev_priv(scope, 3, b"diting#current-event"),
+        ];
+        let (wc, hs) = crate::realm_state::with_active_realm_ref(scope, |st| {
+            (st.is_window_realm.get(), st.has_stamped_incumbent.get())
+        })
+        .unwrap_or((-1, true));
+        (ps, wc, hs)
     });
-    has
+    let has_win = if win_cached >= 0 {
+        win_cached != 0
+    } else {
+        let wkey = istr(scope, b"Window");
+        let has = global.has_own_property(scope, wkey.into()) == Some(true);
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.is_window_realm.set(i8::from(has));
+        });
+        has
+    };
+    (privs, has_win, has_stamped)
+}
+
+#[rustfmt::skip]
+#[inline]
+fn inline_handler_key_fast(ty_s: &str) -> Option<Cow<'static, str>> {
+    let k = match ty_s {
+        "click" => "onclick", "dblclick" => "ondblclick",
+        "mousedown" => "onmousedown", "mouseup" => "onmouseup", "mousemove" => "onmousemove",
+        "mouseover" => "onmouseover", "mouseout" => "onmouseout",
+        "mouseenter" => "onmouseenter", "mouseleave" => "onmouseleave",
+        "pointerdown" => "onpointerdown", "pointerup" => "onpointerup", "pointermove" => "onpointermove",
+        "input" => "oninput", "change" => "onchange",
+        "keydown" => "onkeydown", "keyup" => "onkeyup", "keypress" => "onkeypress",
+        "focus" => "onfocus", "blur" => "onblur", "focusin" => "onfocusin", "focusout" => "onfocusout",
+        "submit" => "onsubmit", "reset" => "onreset", "scroll" => "onscroll", "resize" => "onresize",
+        "load" => "onload", "error" => "onerror", "message" => "onmessage", "wheel" => "onwheel",
+        "contextmenu" => "oncontextmenu", "beforeunload" => "onbeforeunload",
+        "touchstart" => "ontouchstart", "touchend" => "ontouchend", "touchmove" => "ontouchmove",
+        "hashchange" => "onhashchange", "popstate" => "onpopstate", "select" => "onselect",
+        "toggle" => "ontoggle", "close" => "onclose", "cancel" => "oncancel",
+        "transitionend" => "ontransitionend", "animationend" => "onanimationend",
+        "animationstart" => "onanimationstart", "animationiteration" => "onanimationiteration",
+        "webkitAnimationEnd" => "onwebkitanimationend", "webkitTransitionEnd" => "onwebkittransitionend",
+        "webkitAnimationStart" => "onwebkitanimationstart", "webkitAnimationIteration" => "onwebkitanimationiteration",
+        _ => return crate::webidl::dom::event_hooks::eh_inline_handler_key(ty_s).map(Cow::Owned),
+    };
+    Some(Cow::Borrowed(k))
+}
+
+enum ListenerSnap<'a> {
+    Empty,
+    Inline([Local<'a, v8::Array>; 4], usize),
+    Heap(Vec<Local<'a, v8::Array>>),
+}
+
+impl<'a> ListenerSnap<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[Local<'a, v8::Array>] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline(arr, len) => &arr[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn collect(
+        scope: &mut v8::PinScope<'a, '_>,
+        l: Local<'a, v8::Array>,
+        n: u32,
+        skip_fb: bool,
+        cap: bool,
+    ) -> Option<(Self, bool)> {
+        let get_arr = |sc: &mut v8::PinScope<'a, '_>, i: u32| {
+            l.get_index(sc, i)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        };
+        if n == 1 {
+            let Some(arr) = get_arr(scope, 0) else {
+                return (!skip_fb).then_some((Self::Empty, false));
+            };
+            if skip_fb && (flag(scope, arr, E_REMOVED) || flag(scope, arr, E_CAPTURE) != cap) {
+                return None;
+            }
+            return Some((Self::Inline([arr, arr, arr, arr], 1), skip_fb));
+        }
+        if n <= 4 {
+            let (mut count, mut arrs) = (0usize, None);
+            for i in 0..n {
+                if let Some(arr) = get_arr(scope, i) {
+                    arrs.get_or_insert([arr, arr, arr, arr])[count] = arr;
+                    count += 1;
+                }
+            }
+            return Some((arrs.map_or(Self::Empty, |a| Self::Inline(a, count)), false));
+        }
+        let mut v = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            if let Some(arr) = get_arr(scope, i) {
+                v.push(arr);
+            }
+        }
+        Some((Self::Heap(v), false))
+    }
 }
 
 fn legacy_event_type_alias(ty: &str) -> Option<&'static str> {
@@ -307,9 +589,8 @@ fn cb_iframe_win_and_ctx<'s>(
 ) {
     if cbo.is_proxy() {
         let cur = scope.get_current_context();
-        let cw = crate::webidl::iframe::iframe_context::object_iframe_win(scope, global, cbo);
-        let ctx = crate::webidl::iframe::iframe_context::object_realm_context(scope, global, cbo)
-            .filter(|c| *c != cur);
+        let cw = ictx::object_iframe_win(scope, global, cbo);
+        let ctx = ictx::object_realm_context(scope, global, cbo).filter(|c| *c != cur);
         return (cw, ctx);
     }
     let Some(ctx) = cbo.get_creation_context(scope) else {
@@ -318,9 +599,10 @@ fn cb_iframe_win_and_ctx<'s>(
     if ctx == scope.get_current_context() {
         return (None, None);
     }
-    let cg = ctx.global(scope);
-    let cw = crate::webidl::iframe::iframe_context::win_for_child_global(scope, cg);
-    (cw, Some(ctx))
+    (
+        ictx::win_for_child_global(scope, ctx.global(scope)),
+        Some(ctx),
+    )
 }
 
 /// Invariant per-dispatch context shared across every `invoke()` call in a
@@ -328,7 +610,10 @@ fn cb_iframe_win_and_ctx<'s>(
 /// god-file cap).
 #[derive(Clone, Copy)]
 pub(super) struct DispatchCtx<'a, 's> {
+    pub(super) global: Local<'a, v8::Object>,
     pub(super) h: Option<Local<'a, v8::Object>>,
+    pub(super) et_listeners_priv: Local<'a, v8::Private>,
+    pub(super) cur_ev_priv: Local<'a, v8::Private>,
     pub(super) ty: Local<'a, v8::String>,
     pub(super) ty_s: &'s str,
     pub(super) on_key: Option<&'s str>,
@@ -336,6 +621,18 @@ pub(super) struct DispatchCtx<'a, 's> {
     pub(super) all_targets_fully_active: bool,
     pub(super) has_win_event: bool,
     pub(super) has_iframes: bool,
+    pub(super) has_stamped_incumbent: bool,
+}
+
+#[derive(Clone, Copy)]
+struct InvokeStep<'a> {
+    target: Local<'a, v8::Object>,
+    kind: PathTargetKind<'a>,
+    retargeted: Option<Local<'a, v8::Object>>,
+    scope_root: i32,
+    phase: i32,
+    capture: bool,
+    hide_win_event: bool,
 }
 
 #[allow(clippy::too_many_arguments)] // DOM §2.9 inner invoke carries phase, capture, and shadow window.event visibility flags
@@ -355,32 +652,32 @@ pub(super) fn invoke<'a>(
     active_cache: &mut ActiveCheckCache<'a>,
     any_listener_ran: &mut bool,
 ) {
+    let step = InvokeStep {
+        target,
+        kind,
+        retargeted: retargeted_target,
+        scope_root: cur_scope_root_nid,
+        phase,
+        capture: capture_pass,
+        hide_win_event,
+    };
     let found = invoke_for_type(
         scope,
         ctx,
         ev,
-        target,
-        kind,
-        retargeted_target,
-        cur_scope_root_nid,
+        step,
         lazy_path,
-        phase,
-        capture_pass,
-        hide_win_event,
         host_empty_stack,
         active_cache,
         any_listener_ran,
     );
-    // DOM §2.9 "invoke" step 6: if no matching listener ran for a trusted
-    // standard animation/transition event on this target, retry with its
-    // legacy `webkit*` alias while temporarily setting `event.type` to that alias.
     if !found
         && ev.truthy(scope, S_TRUSTED)
         && !ev.truthy(scope, S_IMMEDIATE)
         && let Some(legacy) = legacy_event_type_alias(ctx.ty_s)
     {
         let legacy_ty = s(scope, legacy);
-        let legacy_on_key = crate::webidl::dom::event_hooks::eh_inline_handler_key(legacy);
+        let legacy_on_key = inline_handler_key_fast(legacy);
         let legacy_ctx = DispatchCtx {
             ty: legacy_ty,
             ty_s: legacy,
@@ -392,14 +689,8 @@ pub(super) fn invoke<'a>(
             scope,
             legacy_ctx,
             ev,
-            target,
-            kind,
-            retargeted_target,
-            cur_scope_root_nid,
+            step,
             lazy_path,
-            phase,
-            capture_pass,
-            hide_win_event,
             host_empty_stack,
             active_cache,
             any_listener_ran,
@@ -408,47 +699,44 @@ pub(super) fn invoke<'a>(
     }
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn invoke_for_type<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     ctx: DispatchCtx<'a, '_>,
     ev: &EventView<'a>,
-    target: Local<'a, v8::Object>,
-    kind: PathTargetKind<'a>,
-    retargeted_target: Option<Local<'a, v8::Object>>,
-    cur_scope_root_nid: i32,
+    step: InvokeStep<'a>,
     lazy_path: &mut LazyPath<'a, '_>,
-    phase: i32,
-    capture_pass: bool,
-    hide_win_event: bool,
     host_empty_stack: &mut Option<bool>,
     active_cache: &mut ActiveCheckCache<'a>,
     any_listener_ran: &mut bool,
 ) -> bool {
-    let DispatchCtx {
-        h,
-        ty,
-        ty_s: ty_str,
-        on_key,
-        native_hooks,
-        all_targets_fully_active,
-        has_win_event,
-        has_iframes,
-    } = ctx;
-    let l = store(scope, target, false).and_then(|st| list(scope, st, ty, false));
-    // Fast bailout before allocating a snapshot Vec or touching S_TARGET/S_PATH
+    let (target, kind, capture_pass) = (step.target, step.kind, step.capture);
+    let (global_for_ty, h, ty, ty_str, on_key) = (ctx.global, ctx.h, ctx.ty, ctx.ty_s, ctx.on_key);
+    let (native_hooks, has_iframes) = (ctx.native_hooks, ctx.has_iframes);
+    let st_opt = if !target.is_proxy()
+        && (matches!(kind, PathTargetKind::MainWin)
+            || crate::dom_wrapper::dom_node_brand_fast(target).is_some())
+    {
+        target
+            .get_private(scope, ctx.et_listeners_priv)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    } else {
+        store(scope, target, false)
+    };
+    let l = st_opt.and_then(|st| list(scope, st, ty, false));
+    // Fast bailout before reading listener entries or touching S_TARGET/S_PATH
     // when this target has zero listeners for `ty` in this pass.
-    let has_list = l.is_some_and(|arr| arr.length() > 0);
-    if capture_pass && !has_list {
+    let n_listeners = l.map_or(0, |arr| arr.length());
+    if capture_pass && n_listeners == 0 {
         return false;
     }
-    let global_for_ty = scope.get_current_context().global(scope);
     let legacy_on_handler = ty_str == "error"
         && (matches!(kind, PathTargetKind::MainWin) || target.strict_equals(global_for_ty.into()));
     let skip_fallback_handler = capture_pass
         || (native_hooks
             && !legacy_on_handler
-            && crate::webidl::dom::event_hooks::eh_definitely_no_handler_fast(
+            && event_hooks::eh_definitely_no_handler_fast(
                 scope,
                 global_for_ty,
                 target,
@@ -457,60 +745,50 @@ fn invoke_for_type<'a>(
                 kind,
                 *any_listener_ran,
             ));
-    if !has_list && skip_fallback_handler {
+    if n_listeners == 0 && skip_fallback_handler {
         return false;
     }
-    // Spec: iterate a clone; listeners added during the walk do not run,
-    // removed ones (flag) are skipped.
-    let snapshot: Vec<Local<'a, v8::Array>> = match l {
-        Some(l) => {
-            let n = l.length();
-            let mut v = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                if let Some(arr) = l
-                    .get_index(scope, i)
-                    .and_then(|val| Local::<v8::Array>::try_from(val).ok())
-                {
-                    v.push(arr);
-                }
-            }
-            v
+    // Spec: iterate a snapshot; listeners added during the walk do not run,
+    // removed ones (flag) are skipped. Inline stack storage for <= 4 listeners.
+    let (snapshot, first_entry_verified) = match l {
+        Some(l) if n_listeners > 0 => {
+            let Some(res) =
+                ListenerSnap::collect(scope, l, n_listeners, skip_fallback_handler, capture_pass)
+            else {
+                return false;
+            };
+            res
         }
-        None => Vec::new(),
+        _ => (ListenerSnap::Empty, false),
     };
+    let snap_slice = snapshot.as_slice();
     if skip_fallback_handler
-        && !snapshot
+        && !first_entry_verified
+        && !snap_slice
             .iter()
             .any(|&e| !flag(scope, e, E_REMOVED) && flag(scope, e, E_CAPTURE) == capture_pass)
     {
         return false;
     }
-    if let Some(rt) = retargeted_target {
+    if let Some(rt) = step.retargeted {
         ev.set(scope, S_TARGET, rt.into());
     }
-    lazy_path.materialize_for(scope, ev, target, cur_scope_root_nid);
-    ev.set_phase(scope, phase, target.into());
+    lazy_path.materialize_for(scope, ev, target, step.scope_root);
+    ev.set_phase(scope, step.phase, target.into());
     let is_beforeunload = ty_str == "beforeunload";
-    let is_win_error = ty_str == "error"
-        && (matches!(kind, PathTargetKind::MainWin | PathTargetKind::IframeWin(_))
-            || target.strict_equals(global_for_ty.into())
-            || (has_iframes
-                && matches!(kind, PathTargetKind::Generic)
-                && crate::webidl::dom::event_hooks::is_iframe_win_target(
-                    scope,
-                    global_for_ty,
-                    target,
-                )));
-    let has_synced_on_prop = !legacy_on_handler
-        && snapshot
-            .iter()
-            .any(|e| flag(scope, *e, E_ON_PROP) && !flag(scope, *e, E_REMOVED));
     let mut found_listener = false;
+    let mut inc_priv: Option<Local<'a, v8::Private>> = None;
     // Fallback for event handler IDL attributes (`target.onfoo` or inline
     // HTML attributes) that were not registered via `sync_on_handler_listener`.
-    if !skip_fallback_handler && !has_synced_on_prop && !ev.truthy(scope, S_IMMEDIATE) {
-        let fallback_handler = if native_hooks {
-            crate::webidl::dom::event_hooks::eh_lookup_handler_direct(
+    if !skip_fallback_handler && !ev.truthy(scope, S_IMMEDIATE) {
+        let has_synced_on_prop = !legacy_on_handler
+            && snap_slice
+                .iter()
+                .any(|&e| flag(scope, e, E_ON_PROP) && !flag(scope, e, E_REMOVED));
+        let fallback_handler = if has_synced_on_prop {
+            None
+        } else if native_hooks {
+            event_hooks::eh_lookup_handler_direct(
                 scope,
                 global_for_ty,
                 target,
@@ -518,7 +796,7 @@ fn invoke_for_type<'a>(
                 on_key,
                 kind,
                 *any_listener_ran,
-                all_targets_fully_active,
+                ctx.all_targets_fully_active,
             )
         } else {
             h.and_then(|h_obj| hook_fn(scope, h_obj, "handler").map(|hf| (h_obj, hf)))
@@ -529,17 +807,17 @@ fn invoke_for_type<'a>(
                 })
         };
         if let Some(handler) = fallback_handler {
+            let is_win_error = ty_str == "error"
+                && (matches!(kind, PathTargetKind::MainWin | PathTargetKind::IframeWin(_))
+                    || target.strict_equals(global_for_ty.into())
+                    || (has_iframes
+                        && matches!(kind, PathTargetKind::Generic)
+                        && event_hooks::is_iframe_win_target(scope, global_for_ty, target)));
             let evv: Local<v8::Value> = ev.obj.into();
             found_listener = true;
-            let handler_iwin = if has_iframes {
-                crate::webidl::iframe::iframe_context::object_iframe_win(
-                    scope,
-                    global_for_ty,
-                    handler.into(),
-                )
-            } else {
-                None
-            };
+            let handler_iwin = has_iframes
+                .then(|| ictx::object_iframe_win(scope, global_for_ty, handler.into()))
+                .flatten();
             let handler_active = !has_iframes
                 || (active_cache.check_target(scope, global_for_ty, target)
                     && handler_iwin
@@ -547,25 +825,9 @@ fn invoke_for_type<'a>(
             if handler_active {
                 let inc_override = handler_incumbent(scope, handler.into(), target);
                 let global = global_for_ty;
-                let prev_inc = inc_override.map(|inc| {
-                    let ik = s(scope, "diting#g:incumbentWindow");
-                    let ipk = v8::Private::for_api(scope, Some(ik));
-                    let prev_prop = global
-                        .get_private(scope, ipk)
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    let prev_cont = scope.get_continuation_preserved_embedder_data();
-                    global.set_private(scope, ipk, inc);
-                    scope.set_continuation_preserved_embedder_data(inc);
-                    (ipk, prev_prop, prev_cont)
-                });
-                let saved_ev = push_cb_win_event(
-                    scope,
-                    global,
-                    has_win_event,
-                    hide_win_event,
-                    handler_iwin,
-                    ev.obj,
-                );
+                let prev_inc = push_incumbent_override(scope, global, &mut inc_priv, inc_override);
+                let saved_ev =
+                    push_cb_win_event(scope, ctx, step.hide_win_event, handler_iwin, ev.obj);
                 let use_5args = is_win_error && is_error_event_obj(scope, global, ev.obj);
                 {
                     v8::tc_scope!(let tc, scope);
@@ -579,11 +841,6 @@ fn invoke_for_type<'a>(
                     });
                     *any_listener_ran = true;
                     active_cache.invalidate();
-                    // Legacy event-handler semantics (HTML §8.1.7.2):
-                    // - `window.onerror` with ErrorEvent: `return true` cancels.
-                    // - `beforeunload`: coerce non-null/undefined return value to
-                    //   DOMString while `window.event` is still set.
-                    // - All other `on*`: `return false` cancels cancelable events.
                     if let Some(r) = ret {
                         if use_5args {
                             if r.is_true()
@@ -592,78 +849,51 @@ fn invoke_for_type<'a>(
                             {
                                 ev.set_bool(tc, S_PREVENTED, true);
                             }
-                        } else if is_beforeunload {
-                            if !r.is_null_or_undefined()
-                                && let Some(coerced) = r.to_string(tc)
-                            {
-                                let rvk = s(tc, "returnValue");
-                                let cur_rv = ev
-                                    .obj
-                                    .get(tc, rvk.into())
-                                    .filter(|v| v.is_string())
-                                    .map(|v| v.to_rust_string_lossy(tc))
-                                    .unwrap_or_default();
-                                if cur_rv.is_empty() {
-                                    let _ = ev.obj.set(tc, rvk.into(), coerced.into());
-                                }
-                                if ev.truthy(tc, S_CANCELABLE) && !ev.truthy(tc, S_PASSIVE) {
-                                    ev.set_bool(tc, S_PREVENTED, true);
-                                }
-                            }
-                        } else if r.is_boolean()
-                            && !r.is_true()
-                            && ev.truthy(tc, S_CANCELABLE)
-                            && !ev.truthy(tc, S_PASSIVE)
-                        {
-                            ev.set_bool(tc, S_PREVENTED, true);
+                        } else {
+                            apply_on_prop_return(tc, ev, is_beforeunload, r);
                         }
                     }
                     if tc.has_caught() && !tc.has_terminated() {
-                        let exc = tc.exception();
-                        let msg = tc.message();
+                        let (exc, msg) = (tc.exception(), tc.message());
                         tc.reset();
                         if let Some(exc) = exc {
                             stamp_caught_err_loc(tc, exc, msg);
-                            if let Some(child_win) = handler_iwin {
-                                crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(
-                                    tc, global, child_win, exc,
-                                );
-                            } else {
-                                report(tc, h, exc);
-                            }
+                            report_listener_exc(tc, global, h, handler_iwin, exc);
                         }
                     }
                 }
-                restore_cb_win_event(scope, saved_ev);
-                if let Some((ipk, prev_prop, prev_cont)) = prev_inc {
-                    global.set_private(scope, ipk, prev_prop);
-                    scope.set_continuation_preserved_embedder_data(prev_cont);
-                }
+                restore_cb_win_event(scope, ctx.cur_ev_priv, saved_ev);
+                restore_incumbent_override(scope, global, prev_inc);
             }
         }
     }
-    if snapshot.is_empty() {
+    if snap_slice.is_empty() {
         return found_listener;
     }
     if native_hooks {
-        crate::webidl::dom::event_hooks::eh_enter_direct(scope, global_for_ty);
+        event_hooks::eh_enter_direct(scope, global_for_ty);
     } else if let Some(h) = h
         && let Some(f) = hook_fn(scope, h, "enter")
     {
         let u = v8::undefined(scope);
         f.call(scope, u.into(), &[]);
     }
-    // HTML §8.1.4.4 "clean up after running script": microtask checkpoints run
-    // between listeners ONLY when the outer JS execution stack is empty (host
-    // dispatch). Memoize stack emptiness once per `dispatchEvent` rather than
-    // capturing a V8 stack trace after every listener call.
     let need_host_mt_checkpoint = *host_empty_stack.get_or_insert_with(|| {
         !scope.is_execution_terminating()
             && v8::StackTrace::current_stack_trace(scope, 1)
                 .is_none_or(|st| st.get_frame_count() == 0)
     });
-    for e in snapshot {
-        if flag(scope, e, E_REMOVED) || flag(scope, e, E_CAPTURE) != capture_pass {
+    let dom_or_main_kind = matches!(
+        kind,
+        PathTargetKind::DomNode { .. }
+            | PathTargetKind::MainDoc
+            | PathTargetKind::MainWin
+            | PathTargetKind::IframeDoc
+    );
+    for (entry_idx, &e) in snap_slice.iter().enumerate() {
+        if !(entry_idx == 0 && first_entry_verified)
+            && (flag(scope, e, E_REMOVED) || flag(scope, e, E_CAPTURE) != capture_pass)
+        {
             continue;
         }
         let is_on_prop = flag(scope, e, E_ON_PROP);
@@ -702,246 +932,86 @@ fn invoke_for_type<'a>(
         let inc_override = e
             .get_index(scope, E_INCUMBENT)
             .filter(|v| v.is_object() && !v.is_null())
-            .or_else(|| cb_obj_opt.and_then(|co| handler_incumbent(scope, co, target)));
-        let prev_inc = inc_override.map(|inc| {
-            let ik = s(scope, "diting#g:incumbentWindow");
-            let ipk = v8::Private::for_api(scope, Some(ik));
-            let prev_prop = global
-                .get_private(scope, ipk)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let prev_cont = scope.get_continuation_preserved_embedder_data();
-            global.set_private(scope, ipk, inc);
-            scope.set_continuation_preserved_embedder_data(inc);
-            (ipk, prev_prop, prev_cont)
-        });
-        let saved_ev = cb_obj_opt.and_then(|_| {
-            push_cb_win_event(
-                scope,
-                global,
-                has_win_event,
-                hide_win_event,
-                cb_iwin,
-                ev.obj,
-            )
-        });
-        let mut missing_handle_event_ctx: Option<v8::Global<v8::Context>> = None;
-        let mut cross_realm_exc: Option<v8::Global<v8::Value>> = None;
-        if let Some(ctx) = cb_realm_ctx {
+            .or_else(|| {
+                if !ctx.has_stamped_incumbent && !*any_listener_ran && dom_or_main_kind {
+                    None
+                } else {
+                    cb_obj_opt.and_then(|co| handler_incumbent(scope, co, target))
+                }
+            });
+        let prev_inc = push_incumbent_override(scope, global, &mut inc_priv, inc_override);
+        let saved_ev = cb_obj_opt
+            .and_then(|_| push_cb_win_event(scope, ctx, step.hide_win_event, cb_iwin, ev.obj));
+        let outcome = if let Some(cb_ctx) = cb_realm_ctx {
             v8::scope!(let hs, scope);
-            let cs = &mut v8::ContextScope::new(hs, ctx);
-            v8::tc_scope!(let tc, cs);
-            let recv: Local<v8::Value> = target.into();
-            let evv: Local<v8::Value> = ev.obj.into();
-            if let Ok(f) = Local::<v8::Function>::try_from(cb) {
-                maybe_pause_event_listener(tc, target, ty, cb);
-                let ret =
-                    diting_runtime::vm::without_cdp_bridge_privileged(|| f.call(tc, recv, &[evv]));
-                if is_on_prop && let Some(r) = ret {
-                    apply_on_prop_return(tc, ev, is_beforeunload, r);
-                }
-            } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
-                let k = s(tc, "handleEvent");
-                match o
-                    .get(tc, k.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
-                    Some(hf) => {
-                        maybe_pause_event_listener(tc, target, ty, cb);
-                        diting_runtime::vm::without_cdp_bridge_privileged(|| {
-                            hf.call(tc, o.into(), &[evv]);
-                        });
-                    }
-                    None => {
-                        if !tc.has_caught() {
-                            let m = s(
-                                tc,
-                                "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.",
-                            );
-                            let ex = v8::Exception::type_error(tc, m);
-                            tc.throw_exception(ex);
-                        }
-                    }
-                }
-            }
-            if tc.has_caught() && !tc.has_terminated() {
-                let exc = tc.exception();
-                let msg = tc.message();
-                tc.reset();
-                if let Some(exc) = exc {
-                    stamp_caught_err_loc(tc, exc, msg);
-                    cross_realm_exc = Some(v8::Global::new(tc, exc));
-                }
-            }
+            let cs = &mut v8::ContextScope::new(hs, cb_ctx);
+            call_listener_cb(
+                cs,
+                ctx,
+                target,
+                ev,
+                cb,
+                cb_iwin,
+                is_on_prop,
+                is_beforeunload,
+                false,
+            )
         } else {
-            v8::tc_scope!(let tc, scope);
-            let recv: Local<v8::Value> = target.into();
-            // listeners receive the EVENT OBJECT itself — the state array is
-            // engine-internal storage and must never leak into page hands.
-            let evv: Local<v8::Value> = ev.obj.into();
-            if let Ok(f) = Local::<v8::Function>::try_from(cb) {
-                maybe_pause_event_listener(tc, target, ty, cb);
-                let ret =
-                    diting_runtime::vm::without_cdp_bridge_privileged(|| f.call(tc, recv, &[evv]));
-                if is_on_prop && let Some(r) = ret {
-                    apply_on_prop_return(tc, ev, is_beforeunload, r);
-                }
-            } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
-                let k = s(tc, "handleEvent");
-                match o
-                    .get(tc, k.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
-                    Some(hf) => {
-                        maybe_pause_event_listener(tc, target, ty, cb);
-                        diting_runtime::vm::without_cdp_bridge_privileged(|| {
-                            hf.call(tc, o.into(), &[evv]);
-                        });
-                    }
-                    None => {
-                        if !tc.has_caught() {
-                            if let Some(octx) = o
-                                .get_creation_context(tc)
-                                .filter(|c| *c != tc.get_current_context())
-                            {
-                                missing_handle_event_ctx = Some(v8::Global::new(tc, octx));
-                            } else {
-                                let m = s(
-                                    tc,
-                                    "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.",
-                                );
-                                let target_win_te = crate::webidl::core::v8_util::priv_get(
-                                    tc,
-                                    target,
-                                    b"diting#mql:ownerWin",
-                                )
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                .and_then(|w| {
-                                    let raw_w =
-                                        crate::webidl::iframe::iframe_context::unwrap_iframe_win(
-                                            tc, w,
-                                        );
-                                    let g = crate::webidl::iframe::iframe_context::existing_child_global_for_win(
-                                        tc, raw_w,
-                                    )
-                                    .or_else(|| {
-                                        crate::webidl::iframe::iframe_context::child_global_for_win(
-                                            tc, global, raw_w,
-                                        )
-                                    })
-                                    .unwrap_or(w);
-                                    let tk = s(tc, "TypeError");
-                                    g.get(tc, tk.into())
-                                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                                })
-                                .and_then(|te| te.new_instance(tc, &[m.into()]))
-                                .map(Local::<v8::Value>::from);
-                                let ex = target_win_te
-                                    .unwrap_or_else(|| v8::Exception::type_error(tc, m));
-                                tc.throw_exception(ex);
-                            }
-                        }
-                    }
-                }
-            }
-            if tc.has_caught() && !tc.has_terminated() {
-                let exc = tc.exception();
-                let msg = tc.message();
-                tc.reset();
-                if let Some(exc) = exc {
-                    stamp_caught_err_loc(tc, exc, msg);
-                    if let Some(child_win) = cb_iwin {
-                        crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(
-                            tc, global, child_win, exc,
-                        );
-                    } else {
-                        report(tc, h, exc);
-                    }
-                }
-            }
-        }
+            call_listener_cb(
+                scope,
+                ctx,
+                target,
+                ev,
+                cb,
+                cb_iwin,
+                is_on_prop,
+                is_beforeunload,
+                true,
+            )
+        };
         *any_listener_ran = true;
         active_cache.invalidate();
-        if let Some(exc_g) = cross_realm_exc {
-            let exc_l = Local::new(scope, &exc_g);
-            if let Some(child_win) = cb_iwin {
-                crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(
-                    scope, global, child_win, exc_l,
-                );
-            } else {
-                report(scope, h, exc_l);
+        match outcome {
+            CbOutcome::Done => {}
+            CbOutcome::CrossRealmExc(exc_g) => {
+                report_listener_exc(scope, global, h, cb_iwin, Local::new(scope, &exc_g));
+            }
+            CbOutcome::MissingHandleEventCtx(octx_g) => {
+                let ex_g: v8::Global<v8::Value> = {
+                    v8::scope!(let hs, scope);
+                    let cs = &mut v8::ContextScope::new(hs, Local::new(hs, &octx_g));
+                    let m = s(
+                        cs,
+                        "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.",
+                    );
+                    v8::Global::new(cs, v8::Exception::type_error(cs, m))
+                };
+                let cg = Local::new(scope, &octx_g).global(scope);
+                let child_win = ictx::win_for_child_global(scope, cg);
+                report_listener_exc(scope, global, h, child_win, Local::new(scope, &ex_g));
             }
         }
-        if let Some(octx_g) = missing_handle_event_ctx {
-            let ex_g: v8::Global<v8::Value> = {
-                v8::scope!(let hs, scope);
-                let octx_l = Local::new(hs, &octx_g);
-                let cs = &mut v8::ContextScope::new(hs, octx_l);
-                let m = s(
-                    cs,
-                    "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.",
-                );
-                let ex = v8::Exception::type_error(cs, m);
-                v8::Global::new(cs, ex)
-            };
-            let ex_l = Local::new(scope, &ex_g);
-            let octx_l = Local::new(scope, &octx_g);
-            let cg = octx_l.global(scope);
-            let child_win = crate::webidl::iframe::iframe_context::win_for_child_global(scope, cg);
-            if let Some(cw) = child_win {
-                crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(
-                    scope, global, cw, ex_l,
-                );
-            } else {
-                report(scope, h, ex_l);
-            }
-        }
-        restore_cb_win_event(scope, saved_ev);
-        if let Some((ipk, prev_prop, prev_cont)) = prev_inc {
-            global.set_private(scope, ipk, prev_prop);
-            scope.set_continuation_preserved_embedder_data(prev_cont);
-        }
+        restore_cb_win_event(scope, ctx.cur_ev_priv, saved_ev);
+        restore_incumbent_override(scope, global, prev_inc);
         if passive {
             ev.set_bool(scope, S_PASSIVE, false);
         }
-        // HTML §8.1.4.4 "clean up after running script": when the JS execution
-        // context stack is empty (host-dispatched event such as script `error`/
-        // `load` or timer callback), perform a microtask checkpoint after each
-        // event listener before invoking the next listener — EXCEPT during
-        // `#report-the-error`, where all `error` listeners finish before the
-        // checkpoint runs.
-        if need_host_mt_checkpoint && !scope.is_execution_terminating() {
-            let in_error_report =
-                crate::webidl::core::v8_util::priv_get_bool(scope, global, b"diting#g:reporting")
-                    || crate::webidl::core::v8_util::priv_get_bool(
-                        scope,
-                        global,
-                        b"diting#in_w_onerror",
-                    );
-            if !in_error_report {
-                // HTML §8.1.4.4 "clean up after running script": microtask
-                // checkpoints execute with an empty JS stack, so clear any outer
-                // Rust helper's `diting#g:incumbentWindow` / CPED (such as
-                // `cb_post_msg_microtask`) while draining microtasks.
-                let ik = s(scope, "diting#g:incumbentWindow");
-                let ipk = v8::Private::for_api(scope, Some(ik));
-                let prev_mt_prop = global
-                    .get_private(scope, ipk)
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                let prev_mt_cont = scope.get_continuation_preserved_embedder_data();
-                let u: Local<v8::Value> = v8::undefined(scope).into();
-                global.set_private(scope, ipk, u);
-                scope.set_continuation_preserved_embedder_data(u);
-                diting_runtime::vm::perform_current_microtask_checkpoint(scope);
-                global.set_private(scope, ipk, prev_mt_prop);
-                scope.set_continuation_preserved_embedder_data(prev_mt_cont);
-            }
+        if need_host_mt_checkpoint
+            && !scope.is_execution_terminating()
+            && !priv_get_bool(scope, global, b"diting#g:reporting")
+            && !priv_get_bool(scope, global, b"diting#in_w_onerror")
+        {
+            let u: Local<v8::Value> = v8::undefined(scope).into();
+            let prev_mt = push_incumbent_override(scope, global, &mut inc_priv, Some(u));
+            diting_runtime::vm::perform_current_microtask_checkpoint(scope);
+            restore_incumbent_override(scope, global, prev_mt);
         }
         if ev.truthy(scope, S_IMMEDIATE) {
             break;
         }
     }
     if native_hooks {
-        crate::webidl::dom::event_hooks::eh_exit_direct(scope, global_for_ty);
+        event_hooks::eh_exit_direct(scope, global_for_ty);
     } else if let Some(h) = h
         && let Some(f) = hook_fn(scope, h, "exit")
     {
@@ -977,8 +1047,16 @@ pub(super) fn dispatch_direct<'a>(
     evo: Local<'a, v8::Object>,
 ) -> Option<bool> {
     let prefix = "Failed to execute 'dispatchEvent' on 'EventTarget'";
-    let h = hooks(scope);
-    let Some(ev) = EventView::new(scope, evo) else {
+    let global = scope.get_current_context().global(scope);
+    let (
+        [ev_state_priv, et_listeners_priv, hooks_priv, cur_ev_priv],
+        has_win_event,
+        has_stamped_incumbent,
+    ) = fast_dispatch_realm_info(scope, global);
+    let h = global
+        .get_private(scope, hooks_priv)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let Some(ev) = EventView::new_with_key(scope, evo, ev_state_priv) else {
         throw_type(
             scope,
             &format!("{prefix}: parameter 1 is not of type 'Event'."),
@@ -1001,18 +1079,29 @@ pub(super) fn dispatch_direct<'a>(
         );
         return None;
     }
+    let bool_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    let bool_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     if ev.truthy(scope, S_WAS_DISPATCHED) {
-        ev.set_bool(scope, S_TRUSTED, false);
+        ev.set(scope, S_TRUSTED, bool_false);
     }
-    ev.set_bool(scope, S_WAS_DISPATCHED, true);
-    ev.set_bool(scope, S_DISPATCHED, true);
+    ev.set(scope, S_WAS_DISPATCHED, bool_true);
+    ev.set(scope, S_DISPATCHED, bool_true);
 
-    let ty = ev.get(scope, S_TYPE).to_string(scope)?;
+    let ty_raw = ev.get(scope, S_TYPE);
+    let ty = Local::<v8::String>::try_from(ty_raw)
+        .ok()
+        .or_else(|| ty_raw.to_string(scope))?;
+    let mut ty_ascii_buf = [0u8; 64];
     let mut ty_buf = [std::mem::MaybeUninit::<u8>::uninit(); 64];
-    let ty_cow = ty.to_rust_cow_lossy(scope, &mut ty_buf);
-    let ty_s: &str = ty_cow.as_ref();
+    let ty_cow;
+    let ty_s: &str =
+        if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, ty, &mut ty_ascii_buf) {
+            a
+        } else {
+            ty_cow = ty.to_rust_cow_lossy(scope, &mut ty_buf);
+            ty_cow.as_ref()
+        };
     let is_trusted = ev.truthy(scope, S_TRUSTED);
-    let global = scope.get_current_context().global(scope);
 
     // Inline pre-dispatch DOM/CSS state hook (replaces `cb_dispatch_event_state_hook`).
     let (is_reset, trusted_select_click_nid) =
@@ -1053,7 +1142,7 @@ pub(super) fn dispatch_direct<'a>(
         }
 
         let composed = ev.truthy(scope, S_COMPOSED);
-        let on_key_owned = crate::webidl::dom::event_hooks::eh_inline_handler_key(ty_s);
+        let on_key_owned = inline_handler_key_fast(ty_s);
         let on_key = on_key_owned.as_deref();
         let fast_path_opt = if native_hooks {
             build_fast_event_path(scope, global, target, ty_s, on_key, composed)
@@ -1069,7 +1158,7 @@ pub(super) fn dispatch_direct<'a>(
                     crate::webidl::dom::event_hooks::iframe_win_for_target(scope, global, target),
                 ),
             };
-            saved_iwin_ev = crate::webidl::dom::event_hooks::eh_origin_direct(
+            saved_iwin_ev = event_hooks::eh_origin_direct(
                 scope,
                 global,
                 target,
@@ -1085,40 +1174,41 @@ pub(super) fn dispatch_direct<'a>(
             f.call(scope, u.into(), &[target.into(), evo.into()]);
         }
 
+        let mut path;
+        let lazy_objs;
+        let kinds;
+        let mut raw_nids;
+        let append_global;
+        let tail_objs;
+        let fast_meta;
+        let shadow_links;
         let (
-            mut path,
-            lazy_objs,
-            kinds,
-            raw_nids,
-            append_global,
-            tail_objs,
-            fast_meta,
-            shadow_links,
             has_shadow_from_path,
             has_closed_shadow,
             orig_target_in_shadow,
             all_targets_fully_active,
-            fp_iframe_win,
-            fp_start_nid,
-            used_fast_path,
-        ) = if let Some(fp) = fast_path_opt {
-            (
-                fp.path,
-                fp.lazy_objs,
-                fp.kinds,
-                fp.raw_nids,
+        );
+        let (fp_iframe_win, fp_start_nid, used_fast_path);
+        if let Some(fp) = fast_path_opt {
+            (path, lazy_objs, kinds, raw_nids) = (fp.path, fp.lazy_objs, fp.kinds, fp.raw_nids);
+            (append_global, tail_objs, fast_meta, shadow_links) = (
                 fp.append_global,
                 fp.tail_objs,
                 Some(fp.meta),
                 fp.shadow_links,
+            );
+            (
+                has_shadow_from_path,
+                has_closed_shadow,
+                orig_target_in_shadow,
+                all_targets_fully_active,
+            ) = (
                 fp.has_shadow,
                 fp.has_closed_shadow,
                 fp.orig_target_in_shadow,
                 fp.all_targets_fully_active,
-                fp.iframe_win,
-                fp.start_nid,
-                true,
-            )
+            );
+            (fp_iframe_win, fp_start_nid, used_fast_path) = (fp.iframe_win, fp.start_nid, true);
         } else {
             let mut p = vec![target];
             if let Some(pf) = h.and_then(|h| hook_fn(scope, h, "parent")) {
@@ -1135,30 +1225,23 @@ pub(super) fn dispatch_direct<'a>(
                     }
                 }
             }
-            let orig_in_s = crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, target);
-            let p_has_s =
-                orig_in_s || crate::webidl::dom::event_hooks::path_has_shadow_root(scope, &p);
+            let orig_in_s = event_hooks::is_in_shadow_tree(scope, target);
+            let p_has_s = orig_in_s || event_hooks::path_has_shadow_root(scope, &p);
             let k = vec![PathTargetKind::Generic; p.len()];
+            (path, lazy_objs, kinds, raw_nids) = (p, Vec::new(), k, Vec::new());
+            (append_global, tail_objs, fast_meta, shadow_links) =
+                (false, Vec::new(), None, Vec::new());
             (
-                p,
-                Vec::new(),
-                k,
-                Vec::new(),
-                false,
-                Vec::new(),
-                None,
-                Vec::new(),
-                p_has_s,
-                p_has_s,
-                orig_in_s,
-                !p_has_s,
-                None,
-                None,
-                false,
-            )
-        };
+                has_shadow_from_path,
+                has_closed_shadow,
+                orig_target_in_shadow,
+                all_targets_fully_active,
+            ) = (p_has_s, p_has_s, orig_in_s, !p_has_s);
+            (fp_iframe_win, fp_start_nid, used_fast_path) = (None, None, false);
+        }
 
-        let any_sr = crate::webidl::dom::event_hooks::any_shadow_roots(scope);
+        let any_sr = crate::dom_wrapper::with_fast_dom_tree(scope, |d| d.0.has_shadow_roots())
+            .unwrap_or_else(|| event_hooks::any_shadow_roots(scope));
         let rel_obj = if any_sr {
             crate::webidl::dom::event_hooks::raw_event_related_target(scope, global, evo)
         } else {
@@ -1168,7 +1251,7 @@ pub(super) fn dispatch_direct<'a>(
             rel_obj.is_some_and(|rt| crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, rt));
         let has_shadow = has_shadow_from_path || rel_in_shadow;
 
-        ev.set_bool(scope, S_PATH_DONE, false);
+        ev.set(scope, S_PATH_DONE, bool_false);
         let bubbles = ev.truthy(scope, S_BUBBLES);
         if native_hooks {
             if ty_s == "click" {
@@ -1195,14 +1278,16 @@ pub(super) fn dispatch_direct<'a>(
         let mut host_empty_stack: Option<bool> = None;
         let mut any_listener_ran = false;
         let any_capture = crate::dom_wrapper::has_capture_listeners(scope);
-        let has_win_event = realm_has_win_event(scope, global);
         let has_iframes = crate::dom_wrapper::has_child_iframes(scope);
         let mut active_cache = ActiveCheckCache::new(
             all_targets_fully_active.then_some(true),
             fp_iframe_win.filter(|_| all_targets_fully_active),
         );
         let dctx = DispatchCtx {
+            global,
             h,
+            et_listeners_priv,
+            cur_ev_priv,
             ty,
             ty_s,
             on_key,
@@ -1210,6 +1295,7 @@ pub(super) fn dispatch_direct<'a>(
             all_targets_fully_active,
             has_win_event,
             has_iframes,
+            has_stamped_incumbent,
         };
 
         if !has_shadow {
@@ -1219,13 +1305,13 @@ pub(super) fn dispatch_direct<'a>(
                 } else {
                     target.is_proxy().then_some(target)
                 };
-                let (guard, token) = ActivePathGuard::push(
-                    scope,
-                    first_ov,
-                    raw_nids.clone(),
-                    append_global,
-                    &tail_objs,
-                );
+                let pass_nids = if lazy_objs.iter().all(Option::is_some) {
+                    std::mem::take(&mut raw_nids)
+                } else {
+                    raw_nids.clone()
+                };
+                let (guard, token) =
+                    ActivePathGuard::push(scope, first_ov, pass_nids, append_global, &tail_objs);
                 active_path_guard = Some(guard);
                 let tv: Local<v8::Value> = v8::Integer::new(scope, token).into();
                 ev.set(scope, S_PATH, tv);
@@ -1243,7 +1329,7 @@ pub(super) fn dispatch_direct<'a>(
                 path.len()
             };
             let mut fire = |sc: &mut v8::PinScope<'a, '_>, idx: usize, phase: i32, cap: bool| {
-                if let Some(cur) = if used_fast_path {
+                let cur = if used_fast_path {
                     resolve_lazy_target(
                         sc,
                         global,
@@ -1255,7 +1341,8 @@ pub(super) fn dispatch_direct<'a>(
                     )
                 } else {
                     Some(path[idx])
-                } {
+                };
+                if let Some(cur) = cur {
                     invoke(
                         sc,
                         dctx,
@@ -1335,51 +1422,41 @@ pub(super) fn dispatch_direct<'a>(
     } // !dead_unload
     let nul = v8::null(scope);
     ev.set_phase(scope, 0, nul.into());
-    ev.set_bool(scope, S_STOPPED, false);
-    ev.set_bool(scope, S_IMMEDIATE, false);
+    ev.set(scope, S_STOPPED, bool_false);
+    ev.set(scope, S_IMMEDIATE, bool_false);
     ev.set(scope, S_PATH, nul.into());
-    ev.set_bool(scope, S_PATH_DONE, true);
-    ev.set_bool(scope, S_DISPATCHED, false);
+    ev.set(scope, S_PATH_DONE, bool_true);
+    ev.set(scope, S_DISPATCHED, bool_false);
     drop(active_path_guard);
     if clear_targets {
         ev.set(scope, S_TARGET, nul.into());
-        crate::webidl::dom::event_hooks::set_event_related_target(scope, evo, nul.into());
+        event_hooks::set_event_related_target(scope, evo, nul.into());
     } else if let Some(rel_ov) = final_rel_override {
-        crate::webidl::dom::event_hooks::set_event_related_target(scope, evo, rel_ov.into());
+        event_hooks::set_event_related_target(scope, evo, rel_ov.into());
     }
     let canceled = ev.truthy(scope, S_PREVENTED);
     let mut ret = !canceled;
-    let global_post = scope.get_current_context().global(scope);
     if native_hooks {
         if let Some(saved) = saved_iwin_ev {
-            crate::webidl::dom::event_hooks::restore_iframe_ev(scope, saved);
+            event_hooks::restore_iframe_ev(scope, saved);
         }
         if ty_s == "click" {
             if !click_in_progress
                 && let Some(override_ret) =
                     crate::webidl::dom::event_subclasses::act_post_click_direct(
-                        scope,
-                        global_post,
-                        evo,
-                        canceled,
-                        click_tok,
+                        scope, global, evo, canceled, click_tok,
                     )
             {
                 ret = override_ret;
             }
         } else {
-            crate::webidl::dom::event_hooks::eh_lifecycle_post_direct(
-                scope,
-                global_post,
-                target,
-                ty_s,
-            );
+            event_hooks::eh_lifecycle_post_direct(scope, global, target, ty_s);
         }
     } else if let Some(h) = h
         && let Some(f) = hook_fn(scope, h, "activationPost")
     {
+        let tok = flip.unwrap_or_else(|| v8::undefined(scope).into());
         let u = v8::undefined(scope);
-        let tok = flip.unwrap_or_else(|| u.into());
         if let Some(r) = f.call(scope, u.into(), &[target.into(), evo.into(), tok])
             && r.is_boolean()
         {
@@ -1388,7 +1465,7 @@ pub(super) fn dispatch_direct<'a>(
     }
     crate::webidl::cssom::css_state::on_dispatch_event_state_post(
         scope,
-        global_post,
+        global,
         target,
         is_reset,
         trusted_select_click_nid,
@@ -1404,17 +1481,11 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
         return;
     };
     if args.length() < 1 {
-        throw_type(
-            scope,
-            &format!("{prefix}: 1 argument required, but only 0 present."),
-        );
+        throw_type(scope, &format!("{prefix}: 1 argument required, but only 0 present."));
         return;
     }
     let Ok(evo) = Local::<v8::Object>::try_from(args.get(0)) else {
-        throw_type(
-            scope,
-            &format!("{prefix}: parameter 1 is not of type 'Event'."),
-        );
+        throw_type(scope, &format!("{prefix}: parameter 1 is not of type 'Event'."));
         return;
     };
     if let Some(ret) = dispatch_direct(scope, target, evo) {

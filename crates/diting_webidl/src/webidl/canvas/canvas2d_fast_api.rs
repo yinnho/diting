@@ -12,11 +12,13 @@
 
 use v8::Local;
 
-use super::canvas_api::PRIV_C2D_ATTR;
+use super::canvas_api::{PRIV_C2D_ATTR, set_hot_style_val, set_native_paint_str};
 use super::canvas_font::PRIV_C2D_FONT;
+pub(super) use super::canvas2d_circle::clear_native_style_stack;
 use super::canvas2d_circle::{
-    clear_rect_into, fill_native_path_into, fill_rect_into, stroke_native_path_into,
-    stroke_subs_ref, try_fast_fill_native, try_fast_stroke_native,
+    fill_native_path_into, pop_restore_native_style_snap, push_native_style_snap,
+    stroke_native_path_into, stroke_subs_ref, try_fast_clear_rect_native, try_fast_fill_native,
+    try_fast_fill_native_rule, try_fast_fill_rect_native, try_fast_stroke_native,
 };
 use super::canvas2d_clip::{
     C2dClip, c2d_clip_native, clear_polys_clipped, clear_rect_device_clipped, fill_polys_clipped,
@@ -439,6 +441,9 @@ pub(super) fn c2d_fill_rect_impl(
     rw: f64,
     rh: f64,
 ) {
+    if c2d_id != 0 && try_fast_fill_rect_native(c2d_id, x, y, rw, rh) {
+        return;
+    }
     let (w, h, m, clip_empty) =
         with_c2d_native(c2d_id, |ns| (ns.w, ns.h, ns.mat, ns.clip.is_empty())).unwrap_or_else(
             || {
@@ -532,6 +537,9 @@ pub(super) fn c2d_clear_rect_impl(
     rw: f64,
     rh: f64,
 ) {
+    if c2d_id != 0 && try_fast_clear_rect_native(c2d_id, x, y, rw, rh) {
+        return;
+    }
     let (w, h, m, clip_empty) =
         with_c2d_native(c2d_id, |ns| (ns.w, ns.h, ns.mat, ns.clip.is_empty())).unwrap_or_else(
             || {
@@ -604,6 +612,9 @@ pub(super) fn c2d_fill_impl(
     path_opt: Option<Local<'_, v8::Object>>,
     evenodd: bool,
 ) {
+    if path_opt.is_none() && c2d_id != 0 && try_fast_fill_native_rule(c2d_id, evenodd) {
+        return;
+    }
     if with_c2d_native(c2d_id, |ns| ns.clip.is_empty()).unwrap_or(false) {
         return;
     }
@@ -666,6 +677,9 @@ pub(super) fn c2d_stroke_impl(
     m: [f64; 6],
     path_opt: Option<Local<'_, v8::Object>>,
 ) {
+    if path_opt.is_none() && c2d_id != 0 && try_fast_stroke_native(c2d_id) {
+        return;
+    }
     if with_c2d_native(c2d_id, |ns| ns.clip.is_empty()).unwrap_or(false) {
         return;
     }
@@ -744,21 +758,42 @@ pub(super) fn c2d_save_impl(
     let Some(stack) = get_istr(scope, st, b"stack").and_then(as_arr) else {
         return;
     };
-    let attr_ver_info = with_c2d_native_mut(c2d_id, |ns| {
+    let native_info = with_c2d_native_mut(c2d_id, |ns| {
         ns.mat_stack.push(ns.mat);
         ns.clip_stack.push(ns.clip.clone());
         ns.attr_ver_stack.push(ns.attr_ver);
         ns.has_line_dash_stack.push(ns.has_line_dash);
-        (ns.attr_ver, ns.cached_attr_snap_ver)
+        push_native_style_snap(c2d_id, ns, ns.mat_stack.len());
+        (
+            ns.attr_ver,
+            ns.cached_attr_snap_ver,
+            ns.fill_is_obj,
+            ns.stroke_is_obj,
+        )
     });
     let snap = v8::Array::new(scope, 9);
-    for (i, prop) in SAVE_PROP_BYTES.iter().enumerate() {
-        if let Some(v) = get_istr(scope, this, prop) {
-            snap.set_index(scope, i as u32, v);
+    if let Some((_, _, fill_is_obj, stroke_is_obj)) = native_info {
+        if fill_is_obj && let Some(v) = get_istr(scope, this, b"fillStyle") {
+            snap.set_index(scope, 0, v);
+        }
+        if stroke_is_obj && let Some(v) = get_istr(scope, this, b"strokeStyle") {
+            snap.set_index(scope, 1, v);
+        }
+        for (i, prop) in SAVE_PROP_BYTES.iter().enumerate().skip(5) {
+            if let Some(v) = get_istr(scope, this, prop) {
+                snap.set_index(scope, i as u32, v);
+            }
+        }
+    } else {
+        for (i, prop) in SAVE_PROP_BYTES.iter().enumerate() {
+            if let Some(v) = get_istr(scope, this, prop) {
+                snap.set_index(scope, i as u32, v);
+            }
         }
     }
     let fs = priv_get(scope, this, PRIV_C2D_FONT).unwrap_or_else(|| v8::null(scope).into());
     snap.set_index(scope, 7, fs);
+    let attr_ver_info = native_info.map(|(a, b, _, _)| (a, b));
     if let Some((attr_ver, cached_ver)) = attr_ver_info
         && attr_ver == cached_ver
         && let Some(cached) = get_istr(scope, st, b"attrSnap")
@@ -815,27 +850,59 @@ pub(super) fn c2d_restore_impl(
     };
     let new_len = v8::Integer::new_from_unsigned(scope, len - 1);
     set_istr(scope, stack.into(), b"length", new_len.into());
-    let attrs_unchanged = with_c2d_native_mut(c2d_id, |ns| {
-        if let Some(saved_m) = ns.mat_stack.pop() {
-            ns.mat = saved_m;
-        }
-        if let Some(saved_clip) = ns.clip_stack.pop() {
-            ns.clip = saved_clip;
-        }
-        if let Some(saved_dash) = ns.has_line_dash_stack.pop() {
-            ns.has_line_dash = saved_dash;
-        }
-        ns.attr_ver_stack
-            .pop()
-            .is_some_and(|saved_ver| saved_ver == ns.attr_ver)
-    })
-    .unwrap_or(false);
-    for (i, prop) in SAVE_PROP_BYTES.iter().enumerate() {
-        if let Some(v) = snap.get_index(scope, i as u32)
+    let (attrs_unchanged, restored_native, fill_was_obj, stroke_was_obj) =
+        with_c2d_native_mut(c2d_id, |ns| {
+            let expected_depth = ns.mat_stack.len();
+            if let Some(saved_m) = ns.mat_stack.pop() {
+                ns.mat = saved_m;
+            }
+            if let Some(saved_clip) = ns.clip_stack.pop() {
+                ns.clip = saved_clip;
+            }
+            if let Some(saved_dash) = ns.has_line_dash_stack.pop() {
+                ns.has_line_dash = saved_dash;
+            }
+            let attrs_ok = ns
+                .attr_ver_stack
+                .pop()
+                .is_some_and(|saved_ver| saved_ver == ns.attr_ver);
+            match pop_restore_native_style_snap(c2d_id, ns, expected_depth) {
+                Some((fo, so)) => (attrs_ok, true, fo, so),
+                None => (attrs_ok, false, false, false),
+            }
+        })
+        .unwrap_or((false, false, false, false));
+    if restored_native {
+        if fill_was_obj
+            && let Some(v) = snap.get_index(scope, 0)
             && !v.is_undefined()
-            && !get_istr(scope, this, prop).is_some_and(|cur| cur.strict_equals(v))
+            && !get_istr(scope, this, b"fillStyle").is_some_and(|cur| cur.strict_equals(v))
         {
-            set_istr(scope, this, prop, v);
+            set_istr(scope, this, b"fillStyle", v);
+        }
+        if stroke_was_obj
+            && let Some(v) = snap.get_index(scope, 1)
+            && !v.is_undefined()
+            && !get_istr(scope, this, b"strokeStyle").is_some_and(|cur| cur.strict_equals(v))
+        {
+            set_istr(scope, this, b"strokeStyle", v);
+        }
+        for (i, prop) in SAVE_PROP_BYTES.iter().enumerate().skip(5) {
+            if let Some(v) = snap.get_index(scope, i as u32)
+                && !v.is_undefined()
+                && !get_istr(scope, this, prop).is_some_and(|cur| cur.strict_equals(v))
+            {
+                set_istr(scope, this, prop, v);
+            }
+        }
+    } else {
+        for (i, prop) in SAVE_PROP_BYTES.iter().enumerate() {
+            if let Some(v) = snap.get_index(scope, i as u32)
+                && !v.is_undefined()
+                && !get_istr(scope, this, prop).is_some_and(|cur| cur.strict_equals(v))
+            {
+                set_istr(scope, this, prop, v);
+            }
         }
     }
     if let Some(fs) = snap.get_index(scope, 7) {
@@ -913,47 +980,10 @@ unsafe extern "C" fn fast_c2d_fill_rect(
         if !x.is_finite() || !y.is_finite() || !rw.is_finite() || !rh.is_finite() {
             return;
         }
-        if let Some(c2d_id) = c2d_id_fast(recv) {
-            let handled = with_c2d_native_mut(c2d_id, |ns| {
-                if ns.clip.is_empty() || ns.global_alpha <= 0.0 {
-                    return true;
-                }
-                if let Some(rgba) = ns.fill_rgba
-                    && rgba[3] == 0
-                {
-                    return true;
-                }
-                if ns.gpu_active || !ns.global_composite_default {
-                    return false;
-                }
-                let Some(rgba) = ns.fill_rgba else {
-                    return false;
-                };
-                let Some(store) = ns.backing_store.as_deref() else {
-                    return false;
-                };
-                let touched = fill_rect_into(
-                    store,
-                    &ns.clip,
-                    ns.w,
-                    ns.h,
-                    ns.mat,
-                    x,
-                    y,
-                    rw,
-                    rh,
-                    rgba,
-                    ns.global_alpha,
-                );
-                if touched {
-                    ns.bump_dirty();
-                }
-                true
-            })
-            .unwrap_or(false);
-            if handled {
-                return;
-            }
+        if let Some(c2d_id) = c2d_id_fast(recv)
+            && try_fast_fill_rect_native(c2d_id, x, y, rw, rh)
+        {
+            return;
         }
         let opts = unsafe { &*options };
         v8::callback_scope!(unsafe scope, opts);
@@ -978,27 +1008,10 @@ unsafe extern "C" fn fast_c2d_clear_rect(
         if !x.is_finite() || !y.is_finite() || !rw.is_finite() || !rh.is_finite() {
             return;
         }
-        if let Some(c2d_id) = c2d_id_fast(recv) {
-            let handled = with_c2d_native_mut(c2d_id, |ns| {
-                if ns.clip.is_empty() {
-                    return true;
-                }
-                if ns.gpu_active {
-                    return false;
-                }
-                let Some(store) = ns.backing_store.as_deref() else {
-                    return false;
-                };
-                let touched = clear_rect_into(store, &ns.clip, ns.w, ns.h, ns.mat, x, y, rw, rh);
-                if touched {
-                    ns.bump_dirty();
-                }
-                true
-            })
-            .unwrap_or(false);
-            if handled {
-                return;
-            }
+        if let Some(c2d_id) = c2d_id_fast(recv)
+            && try_fast_clear_rect_native(c2d_id, x, y, rw, rh)
+        {
+            return;
         }
         let opts = unsafe { &*options };
         v8::callback_scope!(unsafe scope, opts);
@@ -1108,6 +1121,106 @@ unsafe extern "C" fn fast_c2d_restore(
         exec_c2d_noarg_draw_op(recv, 20, unsafe { &*options });
     });
 }
+
+#[inline(never)]
+fn fast_c2d_style_set_slow(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    idx: u32,
+    opts: &v8::fast_api::FastApiCallbackOptions,
+) {
+    v8::callback_scope!(unsafe scope, opts);
+    set_hot_style_val(scope, recv, idx, val);
+}
+
+#[inline]
+fn fast_c2d_paint_style_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    is_fill: bool,
+    opts: &v8::fast_api::FastApiCallbackOptions,
+) {
+    if let Some(id) = c2d_id_fast(recv)
+        && let Ok(s) = Local::<v8::String>::try_from(val)
+    {
+        // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+        let isolate = unsafe { opts.isolate_unchecked() };
+        let mut buf = [0u8; 64];
+        if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf) {
+            let _ = with_c2d_native_mut(id, |ns| set_native_paint_str(ns, is_fill, ascii));
+            return;
+        }
+    }
+    fast_c2d_style_set_slow(recv, val, if is_fill { 0 } else { 1 }, opts);
+}
+
+unsafe extern "C" fn fast_c2d_fill_style_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        fast_c2d_paint_style_set(recv, val, true, unsafe { &*options });
+    });
+}
+
+unsafe extern "C" fn fast_c2d_stroke_style_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        fast_c2d_paint_style_set(recv, val, false, unsafe { &*options });
+    });
+}
+
+unsafe extern "C" fn fast_c2d_global_alpha_set(
+    recv: Local<v8::Object>,
+    n: f64,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        if let Some(id) = c2d_id_fast(recv) {
+            if n.is_finite() && (0.0..=1.0).contains(&n) {
+                let _ = with_c2d_native_mut(id, |ns| ns.global_alpha = n);
+            }
+            return;
+        }
+        let opts = unsafe { &*options };
+        v8::callback_scope!(unsafe scope, opts);
+        let nv: Local<v8::Value> = v8::Number::new(scope, n).into();
+        set_hot_style_val(scope, recv, 2, nv);
+    });
+}
+
+unsafe extern "C" fn fast_c2d_line_width_set(
+    recv: Local<v8::Object>,
+    n: f64,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        if let Some(id) = c2d_id_fast(recv) {
+            if n.is_finite() && n > 0.0 {
+                let _ = with_c2d_native_mut(id, |ns| ns.line_width = n);
+            }
+            return;
+        }
+        let opts = unsafe { &*options };
+        v8::callback_scope!(unsafe scope, opts);
+        let nv: Local<v8::Value> = v8::Number::new(scope, n).into();
+        set_hot_style_val(scope, recv, 3, nv);
+    });
+}
+
+static INFO_1VAL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+    v8::fast_api::Type::Void.as_info(),
+    &[
+        v8::fast_api::Type::V8Value.as_info(),
+        v8::fast_api::Type::V8Value.as_info(),
+        v8::fast_api::Type::CallbackOptions.as_info(),
+    ],
+    v8::fast_api::Int64Representation::Number,
+));
 
 // ---------------------------------------------------------------------------
 // Static CFunctionInfo / SyncCFunction descriptors (ALL Type::Void)
@@ -1252,6 +1365,33 @@ pub(crate) static FAST_C2D_SAVE: SyncCFunction =
     SyncCFunction::new(fast_c2d_save as *const std::ffi::c_void, &INFO_0F64);
 pub(crate) static FAST_C2D_RESTORE: SyncCFunction =
     SyncCFunction::new(fast_c2d_restore as *const std::ffi::c_void, &INFO_0F64);
+pub(crate) static FAST_C2D_FILL_STYLE_SET: SyncCFunction = SyncCFunction::new(
+    fast_c2d_fill_style_set as *const std::ffi::c_void,
+    &INFO_1VAL,
+);
+pub(crate) static FAST_C2D_STROKE_STYLE_SET: SyncCFunction = SyncCFunction::new(
+    fast_c2d_stroke_style_set as *const std::ffi::c_void,
+    &INFO_1VAL,
+);
+pub(crate) static FAST_C2D_GLOBAL_ALPHA_SET: SyncCFunction = SyncCFunction::new(
+    fast_c2d_global_alpha_set as *const std::ffi::c_void,
+    &INFO_1F64,
+);
+pub(crate) static FAST_C2D_LINE_WIDTH_SET: SyncCFunction = SyncCFunction::new(
+    fast_c2d_line_width_set as *const std::ffi::c_void,
+    &INFO_1F64,
+);
+
+#[inline]
+pub(super) fn hot_style_set_fast_cfunc(idx: usize) -> Option<&'static SyncCFunction> {
+    match idx {
+        0 => Some(&FAST_C2D_FILL_STYLE_SET),
+        1 => Some(&FAST_C2D_STROKE_STYLE_SET),
+        2 => Some(&FAST_C2D_GLOBAL_ALPHA_SET),
+        3 => Some(&FAST_C2D_LINE_WIDTH_SET),
+        _ => None,
+    }
+}
 
 #[inline]
 pub(super) fn draw_fast_cfunc(op: i32) -> Option<&'static SyncCFunction> {
@@ -1308,6 +1448,10 @@ pub(crate) fn push_canvas2d_fast_api_refs(refs: &mut Vec<RawCb>) {
         &FAST_C2D_CLIP,
         &FAST_C2D_SAVE,
         &FAST_C2D_RESTORE,
+        &FAST_C2D_FILL_STYLE_SET,
+        &FAST_C2D_STROKE_STYLE_SET,
+        &FAST_C2D_GLOBAL_ALPHA_SET,
+        &FAST_C2D_LINE_WIDTH_SET,
     ] {
         push_fast_cfunc_refs(refs, cf);
     }

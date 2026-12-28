@@ -2,6 +2,8 @@
 //! incremental sparse style-override caching for
 //! [`crate::incremental_solve::PersistentLayoutSession`].
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -408,7 +410,7 @@ pub(crate) fn detect_oof_child_toggles(
             }
             let p_st = styles.get(&p_dom)?;
             if is_table_display(p_st.display)
-                || !splice_ancestry_isolated(tree, styles, p_dom, root_id)
+                || !splice_ancestry_isolated(tree, styles, solved, p_dom, root_id)
             {
                 return None;
             }
@@ -458,9 +460,6 @@ pub(crate) fn detect_oof_child_toggles(
             || (st.display != Some(CssDisplay::None) && cb_dom_opt.is_none());
 
         if is_icb_oof {
-            if !used_parents.insert(icb_node) {
-                return None;
-            }
             if let Some(&p_t) = dom_to_taffy.get(&p) {
                 let p_kids_t = solved.taffy_tree.children_slice(p_t);
                 if p_kids_t.iter().any(|k| solved.run_wrappers.contains(k)) {
@@ -491,33 +490,12 @@ pub(crate) fn detect_oof_child_toggles(
                 });
             } else {
                 let icb_kids = solved.taffy_tree.children_slice(icb_node);
-                let is_dom_tail = icb_kids.len() == 1 || {
-                    let view = tree.read_view();
-                    let mut cur = d;
-                    let mut tail = true;
-                    for _ in 0..512 {
-                        if cur == root_id {
-                            break;
-                        }
-                        if view.get(cur).and_then(|n| n.next_sibling).is_some() {
-                            tail = false;
-                            break;
-                        }
-                        let Some(par) = view.get(cur).and_then(|n| n.parent) else {
-                            tail = false;
-                            break;
-                        };
-                        cur = par;
-                    }
-                    tail
-                };
-                if !is_dom_tail {
-                    return None;
-                }
+                let insert_idx =
+                    find_icb_oof_insert_idx(tree, &solved.node_map, icb_kids, d, root_id)?;
                 ops.push(OofToggleOp::Show {
                     d_dom: d,
                     parent_tnid: icb_node,
-                    insert_idx: icb_kids.len(),
+                    insert_idx,
                 });
             }
             continue;
@@ -547,7 +525,7 @@ pub(crate) fn detect_oof_child_toggles(
         if crate::text_run::is_alignment_promote(p_taffy_st, p_st) {
             return None;
         }
-        if !splice_ancestry_isolated(tree, styles, p, root_id) {
+        if !splice_ancestry_isolated(tree, styles, solved, p, root_id) {
             return None;
         }
         for &bar_dom in solved.used_scrollbars.keys() {
@@ -646,6 +624,155 @@ pub(crate) fn detect_oof_child_toggles(
     Some(ops)
 }
 
+/// Find the exact composed pre-order insertion index for a newly shown
+/// ICB-parented OOF element `d` among `icb_kids` (`icb_kids[0]` is `root_node`,
+/// `icb_kids[1..]` are existing ICB OOFs in composed pre-order).
+pub(crate) fn find_icb_oof_insert_idx(
+    tree: &DomTree,
+    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    icb_kids: &[diting_taffy::tree::NodeId],
+    d: NodeId,
+    root_id: NodeId,
+) -> Option<usize> {
+    if icb_kids.is_empty() {
+        return None;
+    }
+    if icb_kids.len() == 1 {
+        return Some(1);
+    }
+    for (idx, &kid) in icb_kids.iter().enumerate().skip(1) {
+        let &kid_dom = node_map.get(&kid)?;
+        if crate::solve_fixup::composed_preorder_cmp(tree, d, kid_dom, root_id)? == Ordering::Less {
+            return Some(idx);
+        }
+    }
+    Some(icb_kids.len())
+}
+
+/// Run local static-position planning/harvest, OOF reparent slot swaps,
+/// subset reparenting, warm-cache Taffy solve, and post-solve static-position
+/// application for `try_incremental_solve`. Returns `Some(ran_local_harvest)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_incremental_taffy_solve(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    fonts: &crate::text::FontBook,
+    solved_mut: &mut SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    local_node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    reparent_slot_swaps: &[(
+        NodeId,
+        diting_taffy::tree::NodeId,
+        diting_taffy::tree::NodeId,
+    )],
+    reparent_roots: &[NodeId],
+    icb_node: diting_taffy::tree::NodeId,
+    viewport: (f32, f32),
+    dirty_taffy: &mut FxHashSet<diting_taffy::tree::NodeId>,
+) -> Option<bool> {
+    let available = diting_taffy::prelude::Size {
+        width: diting_taffy::prelude::AvailableSpace::Definite(viewport.0),
+        height: diting_taffy::prelude::AvailableSpace::MaxContent,
+    };
+    let mut ran_local_harvest = false;
+    let (pre_fl, post_static_entries) = if local_node_map.is_empty() {
+        (None, Vec::new())
+    } else {
+        match crate::solve_fixup::plan_static_positions(
+            tree,
+            styles,
+            &solved_mut.taffy_tree,
+            &solved_mut.node_map,
+            local_node_map,
+            Some(dom_to_taffy),
+            icb_node,
+        ) {
+            crate::solve_fixup::StaticHarvestPlan::NoneNeeded => (None, Vec::new()),
+            crate::solve_fixup::StaticHarvestPlan::PostSolve(entries) => (None, entries),
+            crate::solve_fixup::StaticHarvestPlan::NeedsPreSolve(needs_static) => {
+                crate::float_lines::reset();
+                let ran = crate::solve_fixup::harvest_needs_static_into(
+                    tree,
+                    styles,
+                    fonts,
+                    &mut solved_mut.taffy_tree,
+                    &solved_mut.node_map,
+                    Some(dom_to_taffy),
+                    icb_node,
+                    available,
+                    &needs_static,
+                    &mut solved_mut.static_pos,
+                );
+                ran_local_harvest = ran;
+                (ran.then(crate::float_lines::take_slots), Vec::new())
+            }
+        }
+    };
+    for &(oof_dom, old_oof_tnid, cb_tnid) in reparent_slot_swaps {
+        if let Some(&new_oof_tnid) = dom_to_taffy.get(&oof_dom)
+            && new_oof_tnid != old_oof_tnid
+        {
+            let old_idx = solved_mut
+                .taffy_tree
+                .children_slice(cb_tnid)
+                .iter()
+                .position(|&c| c == old_oof_tnid)?;
+            solved_mut
+                .taffy_tree
+                .replace_child_at(cb_tnid, old_idx, new_oof_tnid)
+                .ok()?;
+            solved_mut.taffy_tree.recycle_subtree(old_oof_tnid);
+            super::mark_taffy_ancestors(&solved_mut.taffy_tree, cb_tnid, dirty_taffy);
+            super::mark_taffy_ancestors(&solved_mut.taffy_tree, new_oof_tnid, dirty_taffy);
+        } else {
+            solved_mut.taffy_tree.recycle_subtree(old_oof_tnid);
+            super::mark_taffy_ancestors(&solved_mut.taffy_tree, cb_tnid, dirty_taffy);
+        }
+    }
+    if !local_node_map.is_empty() {
+        crate::solve_fixup::reparent_out_of_flow_subset(
+            tree,
+            styles,
+            &mut solved_mut.taffy_tree,
+            &solved_mut.node_map,
+            local_node_map,
+            Some(dom_to_taffy),
+            icb_node,
+            reparent_roots,
+        );
+    }
+    crate::float_lines::reset();
+    solved_mut
+        .taffy_tree
+        .compute_layout_with_block_measure(icb_node, available, |inputs, id, ctx, style, block| {
+            crate::float_lines::measure_node(fonts, inputs, id, ctx, style, block)
+        })
+        .ok()?;
+    if !post_static_entries.is_empty() {
+        crate::solve_fixup::apply_post_solve_static_positions(
+            styles,
+            &solved_mut.taffy_tree,
+            &solved_mut.node_map,
+            icb_node,
+            &post_static_entries,
+            &mut solved_mut.static_pos,
+        );
+    }
+    let delta_fl = crate::float_lines::take_slots();
+    if pre_fl.as_ref().is_some_and(|m| !m.is_empty()) || !delta_fl.is_empty() {
+        let fl = Rc::make_mut(&mut solved_mut.float_lines);
+        if let Some(pre) = pre_fl {
+            for (&t, slots) in pre.iter() {
+                fl.insert(t, slots.clone());
+            }
+        }
+        for (&t, slots) in delta_fl.iter() {
+            fl.insert(t, slots.clone());
+        }
+    }
+    Some(ran_local_harvest)
+}
+
 /// Purge all side-map entries (`node_map`, `dom_to_taffy`, `flattened`,
 /// `static_pos`, `baseline_shifts`, `run_wrappers`, `collect_cache`,
 /// `text_src`, `float_lines`) for the Taffy subtree rooted at `root_tnid`.
@@ -670,6 +797,7 @@ pub(crate) fn purge_taffy_subtree_side_maps(
                 collect_cache.unregister_flattened(old_dom, &old_kids);
             }
             solved.static_pos.remove(&old_dom);
+            solved.collapsed_edges.remove(&old_dom);
         }
         solved.baseline_shifts.remove(&old_t);
         solved.run_wrappers.remove(&old_t);

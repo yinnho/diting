@@ -18,7 +18,14 @@ const SLOT_INDEX_MASK: usize = 0x00FF_FFFF;
 
 pub(super) enum WrapperSlot {
     Strong(v8::Global<v8::Object>),
+    /// Unarmed weak handle (`v8::Weak::new` — zero closure Box, zero
+    /// `finalizer_map` entry, zero V8 second-pass callback). Watched by the
+    /// shared per-GC sentinel; if still alive after its first GC cycle,
+    /// `drain_pending_gc_for_state` lazily upgrades it to `WeakArmed`.
     Weak(v8::Weak<v8::Object>),
+    /// Weak handle armed with a guaranteed finalizer pushing its `nid` to
+    /// `pending_gc` on collection.
+    WeakArmed(v8::Weak<v8::Object>),
 }
 
 const FP_HAS_IFRAMES: u8 = 1 << 0;
@@ -82,6 +89,11 @@ const MULTI_REALM_SENTINEL: usize = 1;
 pub(super) struct PendingGcQueue {
     pub(super) flag: Cell<bool>,
     pub(super) queue: RefCell<Vec<i32>>,
+    /// Detached `nid`s demoted or inserted as unarmed `WrapperSlot::Weak` since
+    /// the current GC sentinel was armed; moved in bulk to `queue` when the
+    /// single sentinel finalizer fires on V8 GC.
+    pub(super) unarmed_roots: RefCell<Vec<i32>>,
+    pub(super) sentinel_armed: Cell<bool>,
 }
 
 impl PendingGcQueue {
@@ -89,6 +101,8 @@ impl PendingGcQueue {
         Self {
             flag: Cell::new(false),
             queue: RefCell::new(Vec::new()),
+            unarmed_roots: RefCell::new(Vec::new()),
+            sentinel_armed: Cell::new(false),
         }
     }
 
@@ -99,12 +113,29 @@ impl PendingGcQueue {
             self.flag.set(true);
         }
     }
+
+    #[inline]
+    pub(super) fn flush_unarmed_on_gc(&self) {
+        self.sentinel_armed.set(false);
+        if let (Ok(mut u), Ok(mut q)) = (
+            self.unarmed_roots.try_borrow_mut(),
+            self.queue.try_borrow_mut(),
+        ) && !u.is_empty()
+        {
+            q.extend(u.drain(..));
+            self.flag.set(true);
+        }
+    }
 }
 
 pub(crate) struct DomWrapperTable {
     pub(super) dense: Vec<Option<(i32, WrapperSlot)>>,
     pub(super) overflow: HashMap<i32, WrapperSlot>,
     pub(super) pending_gc: Rc<PendingGcQueue>,
+    /// Single shared per-GC-cycle sentinel whose guaranteed finalizer flushes
+    /// `pending_gc.unarmed_roots` on V8 GC, replacing hundreds of per-wrapper
+    /// `Box<dyn FnOnce()>` finalizers with 1 callback per GC cycle.
+    pub(super) gc_sentinel: Option<v8::Weak<v8::Object>>,
     /// Detached subtree roots kept alive solely because a queued `MutationRecord`
     /// still references them; parked out of `pending_gc` so normal allocations
     /// do not re-scan them quadratically, then re-queued once MO records drain.
@@ -204,6 +235,7 @@ impl DomWrapperTable {
             dense: Vec::new(),
             overflow: HashMap::new(),
             pending_gc: Rc::new(PendingGcQueue::new()),
+            gc_sentinel: None,
             deferred_mo_gc: RefCell::new(Vec::new()),
             gc_defer_depth: Rc::new(Cell::new(0)),
             upper_tag_strings: Vec::new(),
@@ -241,7 +273,7 @@ impl DomWrapperTable {
     }
 
     #[inline]
-    fn dense_index(nid: i32) -> Option<usize> {
+    pub(super) fn dense_index(nid: i32) -> Option<usize> {
         if nid < 0 {
             return None;
         }
@@ -250,23 +282,26 @@ impl DomWrapperTable {
     }
 
     #[inline]
-    fn make_weak(
-        pending_gc: &Rc<PendingGcQueue>,
-        scope: &mut v8::PinScope<'_, '_>,
-        nid: i32,
-        obj: Local<'_, v8::Object>,
-    ) -> WrapperSlot {
-        let pg = Rc::clone(pending_gc);
+    fn ensure_gc_sentinel(&mut self, scope: &mut v8::PinScope<'_, '_>) {
+        if self.pending_gc.sentinel_armed.get() {
+            return;
+        }
+        // Allocate dummy sentinel inside a nested HandleScope so it is never
+        // kept alive by the caller's outer HandleScope.
+        v8::scope!(let inner, scope);
+        let dummy = v8::Object::new(inner);
+        let pg = Rc::clone(&self.pending_gc);
+        self.pending_gc.sentinel_armed.set(true);
         let weak = v8::Weak::with_guaranteed_finalizer(
-            scope,
-            obj,
+            inner,
+            dummy,
             Box::new(move || {
                 diting_runtime::op_reg::guard_v8_boundary((), || {
-                    pg.push(nid);
+                    pg.flush_unarmed_on_gc();
                 });
             }),
         );
-        WrapperSlot::Weak(weak)
+        self.gc_sentinel = Some(weak);
     }
 
     /// Immutable fast-path lookup (`&self`). Returns `Err(())` only if a dead
@@ -286,7 +321,7 @@ impl DomWrapperTable {
             }
             return match slot {
                 WrapperSlot::Strong(g) => Ok(Some(Local::new(scope, g))),
-                WrapperSlot::Weak(w) => match w.to_local(scope) {
+                WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w) => match w.to_local(scope) {
                     Some(local) => Ok(Some(local)),
                     None => Err(()),
                 },
@@ -295,7 +330,7 @@ impl DomWrapperTable {
         match self.overflow.get(&nid) {
             None => Ok(None),
             Some(WrapperSlot::Strong(g)) => Ok(Some(Local::new(scope, g))),
-            Some(WrapperSlot::Weak(w)) => match w.to_local(scope) {
+            Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) => match w.to_local(scope) {
                 Some(local) => Ok(Some(local)),
                 None => Err(()),
             },
@@ -328,7 +363,7 @@ impl DomWrapperTable {
         if let Some(idx) = Self::dense_index(nid) {
             return match self.dense.get(idx) {
                 Some(Some((stored_nid, WrapperSlot::Strong(_)))) => *stored_nid == nid,
-                Some(Some((stored_nid, WrapperSlot::Weak(w)))) => {
+                Some(Some((stored_nid, WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)))) => {
                     *stored_nid == nid && !w.is_empty()
                 }
                 _ => false,
@@ -336,13 +371,14 @@ impl DomWrapperTable {
         }
         match self.overflow.get(&nid) {
             Some(WrapperSlot::Strong(_)) => true,
-            Some(WrapperSlot::Weak(w)) => !w.is_empty(),
+            Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) => !w.is_empty(),
             None => false,
         }
     }
 
     /// True if `nid` currently maps to a live Strong or non-empty Weak wrapper.
     /// Zero V8 HandleScope allocations.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_live(&mut self, nid: i32) -> bool {
         if let Some(idx) = Self::dense_index(nid) {
@@ -357,7 +393,7 @@ impl DomWrapperTable {
             }
             match slot {
                 WrapperSlot::Strong(_) => return true,
-                WrapperSlot::Weak(w) => {
+                WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w) => {
                     if !w.is_empty() {
                         return true;
                     }
@@ -368,7 +404,7 @@ impl DomWrapperTable {
         }
         match self.overflow.get(&nid) {
             Some(WrapperSlot::Strong(_)) => true,
-            Some(WrapperSlot::Weak(w)) => {
+            Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) => {
                 if !w.is_empty() {
                     true
                 } else {
@@ -387,10 +423,14 @@ impl DomWrapperTable {
         if let Some(idx) = Self::dense_index(nid) {
             return matches!(
                 self.dense.get(idx),
-                Some(Some((stored_nid, WrapperSlot::Weak(w)))) if *stored_nid == nid && !w.is_empty()
+                Some(Some((stored_nid, WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w))))
+                    if *stored_nid == nid && !w.is_empty()
             );
         }
-        matches!(self.overflow.get(&nid), Some(WrapperSlot::Weak(w)) if !w.is_empty())
+        matches!(
+            self.overflow.get(&nid),
+            Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) if !w.is_empty()
+        )
     }
 
     pub(crate) fn insert_strong(
@@ -409,8 +449,14 @@ impl DomWrapperTable {
         nid: i32,
         obj: Local<'_, v8::Object>,
     ) {
-        let slot = Self::make_weak(&self.pending_gc, scope, nid, obj);
-        self.store_slot(nid, slot);
+        let weak = v8::Weak::new(scope, obj);
+        self.store_slot(nid, WrapperSlot::Weak(weak));
+        if nid >= 0
+            && let Ok(mut u) = self.pending_gc.unarmed_roots.try_borrow_mut()
+        {
+            u.push(nid);
+        }
+        self.ensure_gc_sentinel(scope);
     }
 
     #[inline]
@@ -443,7 +489,8 @@ impl DomWrapperTable {
                 };
                 let needs_promote = matches!(
                     slot_opt.as_ref(),
-                    Some((stored_nid, WrapperSlot::Weak(_))) if *stored_nid == nid
+                    Some((stored_nid, WrapperSlot::Weak(_) | WrapperSlot::WeakArmed(_)))
+                        if *stored_nid == nid
                 );
                 if !needs_promote {
                     continue;
@@ -451,7 +498,9 @@ impl DomWrapperTable {
                 let local_opt = match hint {
                     Some((hnid, hobj)) if hnid == nid => Some(hobj),
                     _ => match slot_opt.as_ref() {
-                        Some((_, WrapperSlot::Weak(w))) => w.to_local(scope),
+                        Some((_, WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w))) => {
+                            w.to_local(scope)
+                        }
                         _ => None,
                     },
                 };
@@ -464,11 +513,14 @@ impl DomWrapperTable {
                         *slot_opt = None;
                     }
                 }
-            } else if matches!(self.overflow.get(&nid), Some(WrapperSlot::Weak(_))) {
+            } else if matches!(
+                self.overflow.get(&nid),
+                Some(WrapperSlot::Weak(_) | WrapperSlot::WeakArmed(_))
+            ) {
                 let local_opt = match hint {
                     Some((hnid, hobj)) if hnid == nid => Some(hobj),
                     _ => match self.overflow.get(&nid) {
-                        Some(WrapperSlot::Weak(w)) => w.to_local(scope),
+                        Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) => w.to_local(scope),
                         _ => None,
                     },
                 };
@@ -486,31 +538,70 @@ impl DomWrapperTable {
     }
 
     pub(crate) fn demote_nids(&mut self, scope: &mut v8::PinScope<'_, '_>, nids: &[i32]) {
+        self.demote_nids_with_roots(scope, nids, None);
+    }
+
+    pub(super) fn demote_nids_with_roots(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        nids: &[i32],
+        roots_override: Option<&[i32]>,
+    ) {
+        if nids.is_empty() || (self.dense.is_empty() && self.overflow.is_empty()) {
+            return;
+        }
+        let mut demoted_any = false;
+        let record_individual = roots_override.is_none();
+        let mut u_guard = self.pending_gc.unarmed_roots.try_borrow_mut().ok();
+        let dense_len = self.dense.len();
         for &nid in nids {
             if let Some(idx) = Self::dense_index(nid) {
-                let Some(slot_opt) = self.dense.get_mut(idx) else {
+                if idx >= dense_len {
                     continue;
-                };
-                let local_opt = match slot_opt.as_ref() {
+                }
+                let slot_opt = &mut self.dense[idx];
+                let weak_opt = match slot_opt.as_ref() {
                     Some((stored_nid, WrapperSlot::Strong(g))) if *stored_nid == nid => {
-                        Some(Local::new(scope, g))
+                        Some(v8::Weak::new(scope, g))
                     }
                     _ => None,
                 };
-                if let Some(local) = local_opt {
-                    let weak = Self::make_weak(&self.pending_gc, scope, nid, local);
-                    *slot_opt = Some((nid, weak));
+                if let Some(weak) = weak_opt {
+                    *slot_opt = Some((nid, WrapperSlot::Weak(weak)));
+                    demoted_any = true;
+                    if record_individual && let Some(ref mut u) = u_guard {
+                        u.push(nid);
+                    }
                 }
             } else {
-                let local_opt = match self.overflow.get(&nid) {
-                    Some(WrapperSlot::Strong(g)) => Some(Local::new(scope, g)),
+                let weak_opt = match self.overflow.get(&nid) {
+                    Some(WrapperSlot::Strong(g)) => Some(v8::Weak::new(scope, g)),
                     _ => None,
                 };
-                if let Some(local) = local_opt {
-                    let weak = Self::make_weak(&self.pending_gc, scope, nid, local);
-                    self.overflow.insert(nid, weak);
+                if let Some(weak) = weak_opt {
+                    self.overflow.insert(nid, WrapperSlot::Weak(weak));
+                    demoted_any = true;
+                    if record_individual
+                        && nid >= 0
+                        && let Some(ref mut u) = u_guard
+                    {
+                        u.push(nid);
+                    }
                 }
             }
+        }
+        if demoted_any {
+            if let Some(roots) = roots_override
+                && let Some(ref mut u) = u_guard
+            {
+                for &r in roots {
+                    if r >= 0 {
+                        u.push(r);
+                    }
+                }
+            }
+            drop(u_guard);
+            self.ensure_gc_sentinel(scope);
         }
     }
 
@@ -595,6 +686,11 @@ impl DomWrapperTable {
         self.doc_root_nids.clear();
         self.single_doc_root = -1;
         self.creation_realms.clear();
+        self.gc_sentinel = None;
+        self.pending_gc.sentinel_armed.set(false);
+        if let Ok(mut u) = self.pending_gc.unarmed_roots.try_borrow_mut() {
+            u.clear();
+        }
         self.pending_gc.flag.set(false);
         self.gc_defer_depth.set(0);
         if let Ok(mut q) = self.pending_gc.queue.try_borrow_mut() {
@@ -870,6 +966,7 @@ pub(crate) fn wrapper_is_live(scope: &v8::PinScope<'_, '_>, nid: i32) -> bool {
     with_wrappers_ref(scope, |tbl| tbl.borrow().is_live_ref(nid)).unwrap_or(false)
 }
 
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn wrapper_is_live_by_addr(addr: usize, nid: i32) -> bool {
     crate::realm_state::with_active_realm_addr(addr, |st| st.dom_wrappers.borrow().is_live_ref(nid))

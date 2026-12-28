@@ -9,11 +9,13 @@ use std::mem::MaybeUninit;
 
 use v8::Local;
 
+use super::dom_tokens_life::{with_dom_core_tree_host_fast, with_dom_tree_fast};
 use super::domcore_elem_ext::popover_type_maybe_changed;
 use super::domcore_node::{nid_i32, nid_val, v8_text_str};
-use crate::dom_direct::with_dom_tree_ref;
+use crate::dom_core::mutate::{try_fast_set_attr_exec, with_v8_str_fast};
 use crate::dom_wrapper::{
-    DOM_BRAND_HTML, dom_node_nid_and_brand, has_creation_realms, has_surrogate_attrs,
+    DOM_BRAND_ELEMENT, DOM_BRAND_HTML, DOM_BRAND_MATHML, DOM_BRAND_SVG, dom_node_nid_and_brand,
+    dom_node_nid_and_brand_fast, has_creation_realms, has_surrogate_attrs,
     record_attr_creation_realm, remove_attr_creation_realm, v8_str_ascii_fast,
 };
 use crate::layout_host::DomAttrWrite;
@@ -26,6 +28,14 @@ use crate::webidl::html::{forms_act, html_controls_sel, html_selectedcontent, ht
 use crate::webidl::security::{csp_report, trusted_types};
 use crate::webidl::svg::svg_values::svg_dmth;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ANY_SURROGATE_ATTR_EVER: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub(crate) fn any_surrogate_attr_ever() -> bool {
+    ANY_SURROGATE_ATTR_EVER.load(Ordering::Relaxed)
+}
 
 pub(crate) struct CspSetAttrState<'s> {
     pub(crate) csp_global: Local<'s, v8::Object>,
@@ -78,6 +88,16 @@ pub(crate) fn v8_str_has_unpaired_surrogate(
     std::char::decode_utf16(u16s).any(|r| r.is_err())
 }
 
+#[inline]
+fn raw_surrogate_map<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    (any_surrogate_attr_ever() && has_surrogate_attrs(scope))
+        .then(|| priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS))
+        .flatten()
+}
+
 /// Record or clear an exact UTF-16 `DOMString` attribute sidecar on `el` so
 /// lone surrogates round-trip losslessly across `setAttribute` / `getAttribute`
 /// and reflected `DOMString` IDL attributes, with zero allocation for valid UTF-8.
@@ -88,20 +108,16 @@ pub(crate) fn sync_raw_attr_surrogate(
     val_s: Local<'_, v8::String>,
 ) {
     if v8_str_has_unpaired_surrogate(scope, val_s) {
-        let map = match priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS) {
-            Some(m) => m,
-            None => {
-                let m = v8::Object::new(scope);
-                priv_set(scope, el, PRIV_RAW_SURROGATE_ATTRS, m.into());
-                m
-            }
-        };
+        let map = priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS).unwrap_or_else(|| {
+            let m = v8::Object::new(scope);
+            priv_set(scope, el, PRIV_RAW_SURROGATE_ATTRS, m.into());
+            m
+        });
+        ANY_SURROGATE_ATTR_EVER.store(true, Ordering::Relaxed);
         crate::dom_wrapper::mark_surrogate_attrs_present(scope);
         let k = v8_str(scope, attr_lower);
         let _ = map.set(scope, k.into(), val_s.into());
-    } else if has_surrogate_attrs(scope)
-        && let Some(map) = priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)
-    {
+    } else if let Some(map) = raw_surrogate_map(scope, el) {
         let k = v8_str(scope, attr_lower);
         let _ = map.delete(scope, k.into());
     }
@@ -112,9 +128,7 @@ pub(crate) fn clear_raw_attr_surrogate(
     el: Local<'_, v8::Object>,
     attr_lower: &str,
 ) {
-    if has_surrogate_attrs(scope)
-        && let Some(map) = priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)
-    {
+    if let Some(map) = raw_surrogate_map(scope, el) {
         let k = v8_str(scope, attr_lower);
         let _ = map.delete(scope, k.into());
     }
@@ -125,22 +139,46 @@ pub(crate) fn get_raw_attr_surrogate<'s>(
     el: Local<'_, v8::Object>,
     attr_lower: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    if !has_surrogate_attrs(scope) {
-        return None;
-    }
-    let map = priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)?;
+    let map = raw_surrogate_map(scope, el)?;
     let k = v8_str(scope, attr_lower);
     map.get(scope, k.into()).filter(|v| v.is_string())
 }
 
 #[inline]
-fn nid_and_html_brand(
+fn v8_arg_to_str<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    v: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::String>> {
+    Local::<v8::String>::try_from(v)
+        .ok()
+        .map(|s| Local::new(scope, s))
+        .or_else(|| v.to_string(scope))
+}
+
+#[inline]
+fn attr_lookup_is_html(
+    h: crate::dom_direct::DirectDom<'_>,
+    nid: i32,
+    brand: i32,
+    has_upper: bool,
+) -> bool {
+    if (brand & DOM_BRAND_HTML) != 0 {
+        true
+    } else if (brand & (DOM_BRAND_SVG | DOM_BRAND_MATHML)) != 0 || !has_upper {
+        false
+    } else {
+        h.wrap_meta(nid).is_html_ns
+    }
+}
+
+#[inline]
+fn nid_and_brand(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
-) -> (Option<i32>, bool) {
-    match dom_node_nid_and_brand(scope, this) {
-        Some((n, b)) => ((n >= 0).then_some(n), (b & DOM_BRAND_HTML) != 0),
-        None => (nid_i32(scope, this).filter(|&n| n >= 0), false),
+) -> (Option<i32>, i32) {
+    match dom_node_nid_and_brand_fast(this).or_else(|| dom_node_nid_and_brand(scope, this)) {
+        Some((n, b)) => ((n >= 0).then_some(n), b),
+        None => (nid_i32(scope, this).filter(|&n| n >= 0), 0),
     }
 }
 
@@ -152,22 +190,17 @@ fn write_plain_attr_with_realm(
     n_s: &str,
     val_s: Local<'_, v8::String>,
 ) -> Option<DomAttrWrite> {
-    let mut ascii_buf = [0u8; 2048];
-    let mut val_buf = [MaybeUninit::<u8>::uninit(); 256];
-    let val_cow = if let Some(a) = v8_str_ascii_fast(scope, val_s, &mut ascii_buf) {
-        Cow::Borrowed(a)
-    } else {
-        val_s.to_rust_cow_lossy(scope, &mut val_buf)
-    };
     let check_realm = has_creation_realms(scope);
-    let (existed, w) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-        let existed = check_realm
-            && dom
-                .with_node(diting_dom::NodeId::new(nid as u32), |n| {
-                    n.get_attribute(n_s).is_some()
-                })
-                .unwrap_or(false);
-        (existed, c.set_attribute(dom, h, nid, n_s, &val_cow, ""))
+    let (existed, w) = with_v8_str_fast(scope, val_s, |scope, val_str| {
+        with_dom_core_tree_host_fast(scope, |c, dom, h| {
+            let existed = check_realm
+                && dom
+                    .with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                        n.get_attribute(n_s).is_some()
+                    })
+                    .unwrap_or(false);
+            (existed, c.set_attribute(dom, h, nid, n_s, val_str, ""))
+        })
     })?;
     if check_realm && !existed {
         let rid = elem_doc_realm_id_fast(scope, this, nid);
@@ -182,12 +215,10 @@ fn resolve_elem_global<'s>(
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    if let Some(cctx) = this.get_creation_context(scope)
-        && cctx != scope.get_current_context()
-    {
-        return cctx.global(scope);
-    }
-    v8::Local::new(scope, global)
+    this.get_creation_context(scope)
+        .filter(|c| *c != scope.get_current_context())
+        .map(|c| c.global(scope))
+        .unwrap_or_else(|| Local::new(scope, global))
 }
 
 #[inline]
@@ -214,58 +245,50 @@ pub(crate) fn get_element_attr_native<'s>(
 #[inline]
 fn get_element_attr_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global_opt: Option<Local<'_, v8::Object>>,
+    _global_opt: Option<Local<'_, v8::Object>>,
     this: Local<'_, v8::Object>,
     n_arg: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let n_js = n_arg.to_string(scope)?;
-    let mut n_buf = [MaybeUninit::<u8>::uninit(); 128];
-    let n_rust = n_js.to_rust_cow_lossy(scope, &mut n_buf);
-    let (Some(nid), is_html_brand) = nid_and_html_brand(scope, this) else {
+    let n_js = v8_arg_to_str(scope, n_arg)?;
+    let (Some(nid), brand) = nid_and_brand(scope, this) else {
         return Some(v8::null(scope).into());
     };
-    let Some((val_opt, is_nonce, host_conn, is_html_lookup)) = with_dom_tree_ref(scope, |h| {
-        let is_html_lookup = is_html_brand || h.wrap_meta(nid).is_html_ns;
-        let val = if is_html_lookup && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
-            // DOM §4.9: on an HTML element in an HTML document, ASCII-lowercase
-            // the attribute name before lookup so uppercase `getAttribute("FOO")`
-            // does not match a namespaced uppercase `"FOO"` attribute.
-            let lower = n_rust.to_ascii_lowercase();
-            h.get_attribute(nid, &lower)
-        } else {
-            h.get_attribute(nid, &n_rust)
+    let (val_opt, is_nonce, surr_key) = with_v8_str_fast(scope, n_js, |scope, n_rust| {
+        let has_upper = n_rust.bytes().any(|b| b.is_ascii_uppercase());
+        let Some((val, is_html_lookup)) = with_dom_tree_fast(scope, |h| {
+            let is_html = attr_lookup_is_html(h, nid, brand, has_upper);
+            let val = if is_html && has_upper {
+                h.get_attribute(nid, &n_rust.to_ascii_lowercase())
+            } else {
+                h.get_attribute(nid, n_rust)
+            };
+            (val, is_html)
+        }) else {
+            return (None, false, None);
         };
         let is_nonce = val.is_some() && n_rust.eq_ignore_ascii_case("nonce");
-        let host_conn = is_nonce && h.is_connected(nid);
-        (val, is_nonce, host_conn, is_html_lookup)
-    }) else {
-        return Some(v8::null(scope).into());
-    };
+        let surr_key = (val.is_some() && any_surrogate_attr_ever()).then(|| {
+            if is_html_lookup && has_upper {
+                n_rust.to_ascii_lowercase()
+            } else {
+                n_rust.to_string()
+            }
+        });
+        (val, is_nonce, surr_key)
+    });
     let Some(val_s) = val_opt else {
         return Some(v8::null(scope).into());
     };
-    if has_surrogate_attrs(scope) {
-        let attr_key = if is_html_lookup && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(n_rust.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(n_rust.as_ref())
-        };
-        if let Some(raw_v) = get_raw_attr_surrogate(scope, this, &attr_key) {
-            return Some(raw_v);
-        }
+    if let Some(attr_key) = surr_key
+        && let Some(raw_v) = get_raw_attr_surrogate(scope, this, &attr_key)
+    {
+        return Some(raw_v);
     }
     let res: Local<v8::Value> = v8_text_str(scope, &val_s).into();
-    // Preserve [[CryptographicNonce]] slot if not yet seeded; actual DOM attribute
-    // hiding happens at parse/insertion time when header-delivered CSP is active
-    // (HTML §2.6.9), so subsequent `setAttribute('nonce', ...)` and `<meta>` CSP
-    // keep the content attribute observable.
-    if is_nonce
-        && crate::webidl::security::trusted_types::get_crypto_nonce_slot(scope, this).is_none()
-        && !val_s.is_empty()
+    if is_nonce && !val_s.is_empty() && trusted_types::get_crypto_nonce_slot(scope, this).is_none()
     {
-        crate::webidl::security::trusted_types::set_crypto_nonce_slot(scope, this, res);
+        trusted_types::set_crypto_nonce_slot(scope, this, res);
     }
-    let _ = (global_opt, host_conn);
     Some(res)
 }
 
@@ -306,13 +329,17 @@ pub(crate) fn handle_dom_attr_write(
     }
     if let Some(ce) = &w.ce {
         fn opt_v<'s>(s: &mut v8::PinScope<'s, '_>, o: Option<&str>) -> Local<'s, v8::Value> {
-            o.map(|x| v8_str(s, x).into())
-                .unwrap_or_else(|| v8::null(s).into())
+            match o {
+                Some(x) => v8_str(s, x).into(),
+                None => v8::null(s).into(),
+            }
         }
         let a1: Local<v8::Value> = v8_str(scope, &ce.local).into();
-        let a2 = opt_v(scope, ce.old.as_deref());
-        let a3 = opt_v(scope, ce.new.as_deref());
-        let a4 = opt_v(scope, ce.ns.as_deref());
+        let (a2, a3, a4) = (
+            opt_v(scope, ce.old.as_deref()),
+            opt_v(scope, ce.new.as_deref()),
+            opt_v(scope, ce.ns.as_deref()),
+        );
         let _ = priv_call(
             scope,
             global,
@@ -430,12 +457,12 @@ fn snapshot_special_attr<'s>(
         .flatten();
     let details_had_open = n_s == "open"
         && nid_opt
-            .and_then(|nid| with_dom_tree_ref(scope, |h| h.has_attribute_ns(nid, "", "open")))
+            .and_then(|nid| with_dom_tree_fast(scope, |h| h.has_attribute_ns(nid, "", "open")))
             .unwrap_or(false);
     let had_on_attr = if check_had_on {
         n_s.starts_with("on")
             && nid_opt
-                .and_then(|nid| with_dom_tree_ref(scope, |h| h.get_attribute(nid, n_s).is_some()))
+                .and_then(|nid| with_dom_tree_fast(scope, |h| h.get_attribute(nid, n_s).is_some()))
                 .unwrap_or(false)
     } else {
         true
@@ -476,18 +503,21 @@ fn post_special_attr_common(
             snap.had_on_attr,
         );
     }
-    if n_s == "selected" {
-        html_controls_sel::sync_option_selected_attr(scope, global, this, is_set);
-    } else if !is_set && n_s == "multiple" {
-        html_controls_sel::sync_select_multiple_removed(scope, global, this);
-    } else if n_s == "size" || n_s == "disabled" {
-        html_selectedcontent::on_select_related_attr_mutated(
-            scope,
-            global,
-            this,
-            n_s,
-            snap.sc_prev_opt,
-        );
+    match n_s {
+        "selected" => html_controls_sel::sync_option_selected_attr(scope, global, this, is_set),
+        "multiple" if !is_set => {
+            html_controls_sel::sync_select_multiple_removed(scope, global, this)
+        }
+        "size" | "disabled" => {
+            html_selectedcontent::on_select_related_attr_mutated(
+                scope,
+                global,
+                this,
+                n_s,
+                snap.sc_prev_opt,
+            );
+        }
+        _ => {}
     }
     if matches!(n_s, "type" | "name" | "form") {
         forms_act::enforce_radio_group_exclusivity(scope, this);
@@ -544,29 +574,33 @@ pub(crate) fn finish_class_name_write(
 }
 
 #[inline]
-fn is_special_set_attr(n_str: &str) -> bool {
-    match n_str.as_bytes().first().copied() {
-        Some(b'c') => n_str == "class",
-        Some(b'd' | b'D') => {
-            n_str.eq_ignore_ascii_case("disabled") || n_str.eq_ignore_ascii_case("data")
-        }
-        Some(b'f' | b'F') => n_str.eq_ignore_ascii_case("form"),
-        Some(b'h') => n_str == "href",
-        Some(b'i' | b'I') => n_str.eq_ignore_ascii_case("id"),
-        Some(b'n') => matches!(n_str, "nonce" | "name"),
-        Some(b'o' | b'O') => {
-            n_str == "open"
-                || (n_str.len() >= 2 && n_str.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
-        }
-        Some(b'p') => n_str == "popover",
-        Some(b's' | b'S') => {
-            matches!(n_str, "style" | "src" | "srcdoc" | "selected" | "srcset")
-                || n_str.eq_ignore_ascii_case("style")
-        }
-        Some(b't') => n_str == "type",
-        Some(b'x') => n_str == "xlink:href",
-        _ => false,
-    }
+fn is_special_set_attr(n: &str) -> bool {
+    matches!(
+        n,
+        "class"
+            | "href"
+            | "nonce"
+            | "name"
+            | "open"
+            | "popover"
+            | "style"
+            | "src"
+            | "srcdoc"
+            | "selected"
+            | "srcset"
+            | "type"
+            | "xlink:href"
+            | "disabled"
+            | "data"
+            | "form"
+            | "id"
+    ) || (n.len() >= 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
+        || (n.bytes().any(|b| b.is_ascii_uppercase())
+            && (n.eq_ignore_ascii_case("disabled")
+                || n.eq_ignore_ascii_case("data")
+                || n.eq_ignore_ascii_case("form")
+                || n.eq_ignore_ascii_case("id")
+                || n.eq_ignore_ascii_case("style")))
 }
 
 #[inline]
@@ -578,33 +612,41 @@ fn elem_doc_realm_id_fast(
     if !has_creation_realms(scope) {
         return 0;
     }
-    let root_info = with_dom_tree_ref(scope, |dom| {
-        if dom.is_connected(nid) {
-            return Some(0i32);
-        }
-        let mut cur = nid;
+    let root_info = with_dom_tree_fast(scope, |dom| {
+        let view = dom.0.read_view();
+        let doc = view.document();
+        let has_shadow = view.has_shadow_roots();
+        let mut cur = diting_dom::NodeId::new(nid as u32);
         for _ in 0..512 {
-            let p = dom.parent_node(cur);
-            if p < 0 {
-                break;
+            if cur == doc {
+                return Some(0i32);
             }
-            cur = p;
+            if let Some(p) = view.get(cur).and_then(|n| n.parent) {
+                cur = p;
+                continue;
+            }
+            if has_shadow && let Some(host) = view.shadow_host(cur) {
+                cur = host;
+                continue;
+            }
+            break;
         }
-        (cur != nid).then_some(cur)
+        let r = cur.raw() as i32;
+        (r != nid).then_some(r)
     })
     .flatten();
     if root_info == Some(0) {
         return 0;
     }
-    if let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, el.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        return crate::webidl::iframe::iframe_proto::doc_realm_id(scope, od);
-    }
     if let Some(root_nid) = root_info
         && let Some(rid) = crate::dom_wrapper::cached_iframe_root_realm(scope, root_nid)
     {
         return rid;
+    }
+    if let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, el.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return crate::webidl::iframe::iframe_proto::doc_realm_id(scope, od);
     }
     crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, el)
 }
@@ -661,34 +703,43 @@ fn is_face_sync_attr(n_str: &str) -> bool {
 /// Fast path for `_htmlAttrName`: only invoke the namespace check when the
 /// attribute name actually contains ASCII uppercase letters.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn normalize_html_attr_name_cow<'s, 'b>(
     scope: &mut v8::PinScope<'s, '_>,
     global_opt: Option<Local<'_, v8::Object>>,
     this: Local<'_, v8::Object>,
     nid_opt: Option<i32>,
-    is_html_brand: bool,
+    brand: i32,
     name_arg: Local<'_, v8::Value>,
+    a_buf: &'b mut [u8; 128],
     buf: &'b mut [MaybeUninit<u8>; 128],
 ) -> Option<(Option<Local<'s, v8::String>>, Cow<'b, str>)> {
-    let raw_s = name_arg.to_string(scope)?;
-    let raw = raw_s.to_rust_cow_lossy(scope, buf);
+    let raw_s = v8_arg_to_str(scope, name_arg)?;
+    let raw = if let Some(a) = v8_str_ascii_fast(scope, raw_s, a_buf) {
+        Cow::Borrowed(a)
+    } else {
+        raw_s.to_rust_cow_lossy(scope, buf)
+    };
     if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
         return Some((Some(raw_s), raw));
     }
-    if is_html_brand {
+    if (brand & DOM_BRAND_HTML) != 0 {
         return Some((None, Cow::Owned(raw.to_ascii_lowercase())));
     }
-    if let Some(nid) = nid_opt {
-        if with_dom_tree_ref(scope, |h| h.wrap_meta(nid).is_html_ns).unwrap_or(false) {
-            return Some((None, Cow::Owned(raw.to_ascii_lowercase())));
-        }
+    if (brand & (DOM_BRAND_SVG | DOM_BRAND_MATHML)) != 0 {
         return Some((Some(raw_s), raw));
+    }
+    if let Some(nid) = nid_opt {
+        return if with_dom_tree_fast(scope, |h| h.wrap_meta(nid).is_html_ns).unwrap_or(false) {
+            Some((None, Cow::Owned(raw.to_ascii_lowercase())))
+        } else {
+            Some((Some(raw_s), raw))
+        };
     }
     let global = resolve_elem_global_opt(scope, global_opt, this);
     let n_v = call_global(scope, global, "_htmlAttrName", &[this.into(), raw_s.into()])
         .and_then(|v| v.to_string(scope))?;
-    let n_str = n_v.to_rust_string_lossy(scope);
-    Some((Some(n_v), Cow::Owned(n_str)))
+    Some((Some(n_v), Cow::Owned(n_v.to_rust_string_lossy(scope))))
 }
 
 #[inline]
@@ -707,7 +758,7 @@ fn normalized_input_type(
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
     let nid = nid_i32(scope, el).filter(|&n| n >= 0)?;
-    with_dom_tree_ref(scope, |h| {
+    with_dom_tree_fast(scope, |h| {
         let raw_tag = h.raw_tag_name(nid);
         let ln = raw_tag.split_once(':').map(|(_, r)| r).unwrap_or(&raw_tag);
         if ln != "input" {
@@ -748,15 +799,17 @@ fn set_element_attr_impl(
     val_arg: Local<'_, v8::Value>,
     run_csp_hook: bool,
 ) {
-    let (nid_opt, is_html_brand) = nid_and_html_brand(scope, this);
+    let (nid_opt, brand) = nid_and_brand(scope, this);
+    let mut name_a = [0u8; 128];
     let mut name_buf = [MaybeUninit::<u8>::uninit(); 128];
     let Some((_, n_str)) = normalize_html_attr_name_cow(
         scope,
         global_opt,
         this,
         nid_opt,
-        is_html_brand,
+        brand,
         name_arg,
+        &mut name_a,
         &mut name_buf,
     ) else {
         return;
@@ -772,29 +825,28 @@ fn set_element_attr_impl(
         );
         return;
     }
-    if !is_special_set_attr(n_s) {
-        let val_s = match Local::<v8::String>::try_from(val_arg) {
-            Ok(s) => s,
-            Err(_) => {
-                let Some(s) = val_arg.to_string(scope) else {
-                    return;
-                };
-                s
-            }
+    if !is_special_set_attr(n_s) || n_s == "class" {
+        let Some(val_s) = v8_arg_to_str(scope, val_arg) else {
+            return;
         };
         let Some(nid) = nid_opt else {
             return;
         };
         sync_raw_attr_surrogate(scope, this, n_s, val_s);
         if let Some(w) = write_plain_attr_with_realm(scope, this, nid, n_s, val_s) {
+            if n_s == "class" {
+                if w.has_reactions() || w.conn || w.sh {
+                    finish_class_name_write(scope, this, &w);
+                }
+                return;
+            }
             if n_s.starts_with("aria-") {
                 super::named_access::on_elem_attr_mutated(scope, this, n_s);
             }
-            if !w.has_reactions() && !w.sh {
-                return;
+            if w.has_reactions() || w.sh {
+                let global = resolve_elem_global_opt(scope, global_opt, this);
+                finish_attr_write_and_sheet(scope, global, this, &w);
             }
-            let global = resolve_elem_global_opt(scope, global_opt, this);
-            finish_attr_write_and_sheet(scope, global, this, &w);
         }
         return;
     }
@@ -829,8 +881,8 @@ fn set_element_attr_special_body(
     val_arg: Local<'_, v8::Value>,
 ) -> bool {
     let global = resolve_elem_global_opt(scope, global_opt, this);
-    let needs_tt = !trusted_types::is_skip_attr_tt_check()
-        && (matches!(n_s, "src" | "srcdoc" | "href") || n_s.starts_with("on"));
+    let needs_tt = (matches!(n_s, "src" | "srcdoc" | "href") || n_s.starts_with("on"))
+        && !trusted_types::is_skip_attr_tt_check();
     let Some(val_s) = (if !needs_tt {
         val_arg.to_string(scope)
     } else {
@@ -847,22 +899,22 @@ fn set_element_attr_special_body(
             .get()
             .is_some_and(|h| (h.is_cssom_depth)())
     {
-        let mut s_buf = [MaybeUninit::<u8>::uninit(); 256];
-        let style_s = val_s.to_rust_cow_lossy(scope, &mut s_buf);
-        let _ = csp_report::check_element_csp(scope, global, "style-attr", "", &style_s);
+        with_v8_str_fast(scope, val_s, |scope, style_s| {
+            let _ = csp_report::check_element_csp(scope, global, "style-attr", "", style_s);
+        });
     }
     if n_s == "href"
         && nid_opt
             .and_then(|nid| {
-                with_dom_tree_ref(scope, |h| {
+                with_dom_tree_fast(scope, |h| {
                     h.raw_tag_name(nid).eq_ignore_ascii_case("base") && h.is_connected(nid)
                 })
             })
             .unwrap_or(false)
     {
-        let mut h_buf = [MaybeUninit::<u8>::uninit(); 256];
-        let href_s = val_s.to_rust_cow_lossy(scope, &mut h_buf);
-        let _ = csp_report::check_element_csp(scope, global, "base-uri", &href_s, "");
+        with_v8_str_fast(scope, val_s, |scope, href_s| {
+            let _ = csp_report::check_element_csp(scope, global, "base-uri", href_s, "");
+        });
     }
     let snap = snapshot_special_attr(scope, global, this, nid_opt, n_s, false);
     let Some(w) = nid_opt.and_then(|nid| write_plain_attr_with_realm(scope, this, nid, n_s, val_s))
@@ -895,7 +947,8 @@ fn set_element_attr_special_body(
             if is_va {
                 let _ = crate::webidl::media::media_load::next_media_gen(scope, this);
             }
-            if is_media && !val_s.to_rust_string_lossy(scope).trim().is_empty() {
+            let non_empty_val = !val_s.to_rust_string_lossy(scope).trim().is_empty();
+            if is_media && non_empty_val {
                 crate::webidl::perf::js_nav::schedule_media_src_csp(scope, global, this);
                 if is_va {
                     crate::webidl::html::htmlelem_media_img::media_meta_load_for_el(
@@ -913,17 +966,17 @@ fn set_element_attr_special_body(
                     });
                 let is_lazy = crate::webidl::svg::svg_values::el_get_attr(scope, this, "loading")
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
-                let has_src_or_srcset = !val_s.to_rust_string_lossy(scope).trim().is_empty()
+                let has_src = non_empty_val
                     || crate::webidl::svg::svg_values::el_get_attr(scope, this, "srcset")
                         .is_some_and(|v| !v.trim().is_empty());
                 let suppressed =
                     priv_get(scope, this, htmlelem_img_win::PRIV_IMG_SUPPRESS_ATTR_LOAD)
                         .is_some_and(|v| v.boolean_value(scope));
-                if is_html && !is_lazy && has_src_or_srcset && !suppressed {
+                if is_html && !is_lazy && has_src && !suppressed {
                     htmlelem_img_win::trigger_img_load(scope, global, this);
                 }
             } else if tag.eq_ignore_ascii_case("INPUT")
-                && !val_s.to_rust_string_lossy(scope).trim().is_empty()
+                && non_empty_val
                 && normalized_input_type(scope, this).as_deref() == Some("image")
             {
                 htmlelem_img_win::trigger_img_load(scope, global, this);
@@ -943,10 +996,10 @@ fn set_element_attr_special_body(
             && let Some(ch) = get_prop(scope, parent, "children")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let len = get_prop(scope, ch, "length")
+            for i in 0..get_prop(scope, ch, "length")
                 .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            for i in 0..len {
+                .unwrap_or(0)
+            {
                 if let Some(child) = ch
                     .get_index(scope, i)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -984,6 +1037,7 @@ fn finish_fast_set_attr_cold(
     recv: Local<v8::Object>,
     nid: i32,
     bytes: &[u8],
+    is_class: bool,
     existed: bool,
     w: &DomAttrWrite,
     opts: &v8::fast_api::FastApiCallbackOptions,
@@ -997,7 +1051,11 @@ fn finish_fast_set_attr_cold(
         let rid = elem_doc_realm_id_fast(scope, recv, nid);
         record_attr_creation_realm(scope, nid, "", n_s, rid);
     }
-    if w.has_reactions() || w.sh {
+    if is_class {
+        if w.has_reactions() || w.conn || w.sh {
+            finish_class_name_write(scope, recv, w);
+        }
+    } else if w.has_reactions() || w.sh {
         let global = resolve_elem_global_opt(scope, None, recv);
         finish_attr_write_and_sheet(scope, global, recv, w);
     }
@@ -1022,52 +1080,6 @@ fn fast_el_set_attr_slow(
     set_element_attr_impl(scope, None, recv, name_s.into(), val, true);
 }
 
-#[inline]
-fn try_fast_set_attr_exec(
-    isolate: &v8::Isolate,
-    nid: i32,
-    n_s: &str,
-    val_s: Local<v8::String>,
-) -> Option<(bool, DomAttrWrite)> {
-    let mut stack_buf = [0u8; 2048];
-    let mut heap_buf: Vec<u8> = Vec::new();
-    let val_str = if !val_s.is_onebyte() {
-        return None;
-    } else if val_s.length() <= stack_buf.len() {
-        v8_str_ascii_fast(isolate, val_s, &mut stack_buf)?
-    } else {
-        heap_buf.resize(val_s.length(), 0);
-        v8_str_ascii_fast(isolate, val_s, &mut heap_buf)?
-    };
-    let has_surr_or_cr = if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(isolate) {
-        let w = fp.wrappers.get();
-        w.is_null() || unsafe { &*w }.borrow().has_surrogate_or_creation_realm(nid)
-    } else {
-        let addr = diting_runtime::isolate_identity(isolate);
-        crate::dom_wrapper::has_surrogate_attrs_by_addr(addr)
-            || crate::dom_wrapper::needs_attr_realm_slow_path_by_addr(addr, nid)
-    };
-    if has_surr_or_cr
-        && crate::dom_wrapper::has_surrogate_attrs_by_addr(diting_runtime::isolate_identity(
-            isolate,
-        ))
-    {
-        return None;
-    }
-    crate::dom_wrapper::with_fast_dom_core_tree(isolate, |c, dom, h| {
-        let existed = !has_surr_or_cr
-            || dom
-                .with_node(diting_dom::NodeId::new(nid as u32), |n| {
-                    n.get_attribute(n_s).is_some()
-                })
-                .unwrap_or(false);
-        (
-            existed,
-            c.set_attribute(dom, Some(h), nid, n_s, val_str, ""),
-        )
-    })
-}
-
 // SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles, a non-null
 // `FastApiOneByteString` matching `SeqOneByteString`, and a valid `options` ptr.
 unsafe extern "C" fn fast_el_set_attr(
@@ -1079,28 +1091,33 @@ unsafe extern "C" fn fast_el_set_attr(
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `name` and `options` are non-null and valid for the duration of the call.
         let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
-        if let Ok(n_s) = std::str::from_utf8(bytes)
+        if let Some((nid, brand)) = dom_node_nid_and_brand_fast(recv)
+            && (brand & DOM_BRAND_ELEMENT) != 0
+            && nid >= 0
+            && let Ok(n_s) = std::str::from_utf8(bytes)
             && !n_s.is_empty()
             && n_s.is_ascii()
-            && !n_s.bytes().any(|b| {
-                b.is_ascii_uppercase()
-                    || matches!(
-                        b,
-                        b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
-                    )
-            })
-            && !is_special_set_attr(n_s)
+            && {
+                let allow_upper = (brand & DOM_BRAND_SVG) != 0;
+                !n_s.bytes().any(|b| {
+                    (!allow_upper && b.is_ascii_uppercase())
+                        || matches!(
+                            b,
+                            b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
+                        )
+                })
+            }
+            && (!is_special_set_attr(n_s) || n_s == "class")
             && !n_s.starts_with("aria-")
-            && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv)
-            && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
-            && nid >= 0
-            && let Ok(val_s) = Local::<v8::String>::try_from(val)
         {
             // SAFETY: `opts` belongs to the currently entered isolate on this thread.
             let isolate = unsafe { opts.isolate_unchecked() };
-            if let Some((existed, w)) = try_fast_set_attr_exec(isolate, nid, n_s, val_s) {
-                if !existed || w.has_reactions() || w.sh {
-                    finish_fast_set_attr_cold(recv, nid, bytes, existed, &w, opts);
+            if let Some((existed, w)) =
+                try_fast_set_attr_exec(isolate, nid, n_s, val, any_surrogate_attr_ever())
+            {
+                let is_class = n_s == "class";
+                if !existed || w.has_reactions() || w.sh || (is_class && w.conn) {
+                    finish_fast_set_attr_cold(recv, nid, bytes, is_class, existed, &w, opts);
                 }
                 return;
             }
@@ -1158,20 +1175,15 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
     } else {
         Cow::Borrowed(local_name.as_str())
     };
-    let needs_tt = !trusted_types::is_skip_attr_tt_check()
-        && (matches!(local_lower.as_ref(), "src" | "srcdoc" | "href")
-            || local_lower.starts_with("on"));
+    let needs_tt = (matches!(local_lower.as_ref(), "src" | "srcdoc" | "href")
+        || local_lower.starts_with("on"))
+        && !trusted_types::is_skip_attr_tt_check();
     let v_arg = args.get(2);
     let v_s = if !needs_tt {
-        match Local::<v8::String>::try_from(v_arg) {
-            Ok(s) => s,
-            Err(_) => v_arg.to_string(scope)?,
-        }
+        v8_arg_to_str(scope, v_arg)?
     } else {
         let global = scope.get_current_context().global(scope);
-        trusted_types::check_element_attribute_tt(
-            scope, global, this, &local_lower, norm_ns.as_deref(), v_arg,
-        )?
+        trusted_types::check_element_attribute_tt(scope, global, this, &local_lower, norm_ns.as_deref(), v_arg)?
     };
     let ns_str = norm_ns.as_deref().unwrap_or("");
     let nid_opt = nid_i32(scope, this).filter(|&n| n >= 0);
@@ -1183,21 +1195,16 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
     }
     let check_realm = has_creation_realms(scope);
     let (existed, w) = nid_opt.and_then(|nid| {
-        let mut ascii_buf = [0u8; 2048];
-        let mut v_buf = [MaybeUninit::<u8>::uninit(); 256];
-        let v_rust = if let Some(a) = v8_str_ascii_fast(scope, v_s, &mut ascii_buf) {
-            Cow::Borrowed(a)
-        } else {
-            v_s.to_rust_cow_lossy(scope, &mut v_buf)
-        };
-        crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-            let existed = check_realm
-                && dom
-                    .with_node(diting_dom::NodeId::new(nid as u32), |n| {
-                        n.get_attribute_ns(ns_str, &local_name).is_some()
-                    })
-                    .unwrap_or(false);
-            (existed, c.set_attribute_ns_strict(dom, h, nid, &qn_rust, &v_rust, ns_str, false))
+        with_v8_str_fast(scope, v_s, |scope, v_rust| {
+            with_dom_core_tree_host_fast(scope, |c, dom, h| {
+                let existed = check_realm
+                    && dom
+                        .with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                            n.get_attribute_ns(ns_str, &local_name).is_some()
+                        })
+                        .unwrap_or(false);
+                (existed, c.set_attribute_ns_strict(dom, h, nid, &qn_rust, v_rust, ns_str, false))
+            })
         })
     })?;
     if check_realm && !existed && let Some(nid) = nid_opt {
@@ -1205,10 +1212,8 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
         record_attr_creation_realm(scope, nid, ns_str, &local_name, rid);
     }
     let is_null_ns = norm_ns.is_none();
-    let is_on_ci =
-        is_null_ns && qn_rust.len() >= 2 && qn_rust.as_bytes()[..2].eq_ignore_ascii_case(b"on");
-    let is_cls_sty = is_null_ns
-        && (qn_rust.eq_ignore_ascii_case("class") || qn_rust.eq_ignore_ascii_case("style"));
+    let is_on_ci = is_null_ns && qn_rust.len() >= 2 && qn_rust.as_bytes()[..2].eq_ignore_ascii_case(b"on");
+    let is_cls_sty = is_null_ns && (qn_rust.eq_ignore_ascii_case("class") || qn_rust.eq_ignore_ascii_case("style"));
     let is_src_doc = is_null_ns && matches!(local_lower.as_ref(), "src" | "srcdoc");
     let is_script_attr = (local_lower.as_ref() == "href"
         && (is_null_ns || norm_ns.as_deref() == Some("http://www.w3.org/1999/xlink")))
@@ -1231,11 +1236,7 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
         let _ = maybe_trigger_live_frame_src(scope, global, this, local_lower.as_ref() == "src", v_s);
     }
     if is_script_attr && prop_str_lossy(scope, this, "localName") == "script" {
-        let want_ns = if local_lower.as_ref() == "src" {
-            "http://www.w3.org/1999/xhtml"
-        } else {
-            "http://www.w3.org/2000/svg"
-        };
+        let want_ns = if local_lower.as_ref() == "src" { "http://www.w3.org/1999/xhtml" } else { "http://www.w3.org/2000/svg" };
         maybe_prepare_script_attr(scope, global, this, want_ns);
     }
 });
@@ -1246,15 +1247,17 @@ pub(crate) fn remove_element_attr_native(
     this: Local<'_, v8::Object>,
     name_arg: Local<'_, v8::Value>,
 ) {
-    let (nid_opt, is_html_brand) = nid_and_html_brand(scope, this);
+    let (nid_opt, brand) = nid_and_brand(scope, this);
+    let mut name_a = [0u8; 128];
     let mut name_buf = [MaybeUninit::<u8>::uninit(); 128];
     let Some((_, n_str)) = normalize_html_attr_name_cow(
         scope,
         Some(global),
         this,
         nid_opt,
-        is_html_brand,
+        brand,
         name_arg,
+        &mut name_a,
         &mut name_buf,
     ) else {
         return;
@@ -1271,12 +1274,12 @@ pub(crate) fn remove_element_attr_native(
     clear_raw_attr_surrogate(scope, this, n_s);
     let removed_row = if has_creation_realms(scope) {
         nid_opt
-            .and_then(|nid| with_dom_tree_ref(scope, |h| h.attribute_by_qname(nid, n_s)).flatten())
+            .and_then(|nid| with_dom_tree_fast(scope, |h| h.attribute_by_qname(nid, n_s)).flatten())
     } else {
         None
     };
     let Some(w) = nid_opt.and_then(|nid| {
-        crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        with_dom_core_tree_host_fast(scope, |c, dom, h| {
             c.remove_attribute(dom, h, nid, n_s, false, "")
         })
     }) else {
@@ -1336,7 +1339,7 @@ webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
     let had_on_attr = ns_arg.is_null_or_undefined()
         && ln.starts_with("on")
         && nid_opt
-            .and_then(|nid| with_dom_tree_ref(scope, |h| h.get_attribute(nid, &n_rust).is_some()))
+            .and_then(|nid| with_dom_tree_fast(scope, |h| h.get_attribute(nid, &n_rust).is_some()))
             .unwrap_or(false);
     if is_null_ns {
         clear_raw_attr_surrogate(scope, this, &n_rust);
@@ -1345,7 +1348,7 @@ webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
         }
     }
     let w = nid_opt.and_then(|nid| {
-        crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        with_dom_core_tree_host_fast(scope, |c, dom, h| {
             c.remove_attribute(dom, h, nid, &n_rust, true, &ns_rust)
         })
     })?;
@@ -1370,7 +1373,7 @@ webidl_cb!(pub(crate) fn cb_el_get_attr_names(scope, args, mut rv) {
         crate::webidl::core::convert::illegal_invocation(scope);
         return;
     };
-    let names = with_dom_tree_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
+    let names = with_dom_tree_fast(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
     let out = v8::Array::new(scope, names.len() as i32);
     for (i, n) in names.iter().enumerate() {
         let s = v8_str(scope, n);
@@ -1387,32 +1390,32 @@ webidl_cb!(pub(crate) fn cb_el_has_attr(scope, args, mut rv) {
         return;
     }
     let this = args.this();
-    let Some(n_js) = args.get(0).to_string(scope) else {
+    let Some(n_js) = v8_arg_to_str(scope, args.get(0)) else {
         return;
     };
-    let mut n_buf = [MaybeUninit::<u8>::uninit(); 128];
-    let n_rust = n_js.to_rust_cow_lossy(scope, &mut n_buf);
-    if let (Some(nid), is_html_brand) = nid_and_html_brand(scope, this)
-        && let Some(has) = with_dom_tree_ref(scope, |h| {
-            let is_html_lookup = is_html_brand || h.wrap_meta(nid).is_html_ns;
-            if is_html_lookup && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
-                let lower = n_rust.to_ascii_lowercase();
-                return h.has_attribute(nid, &lower);
-            }
-            h.has_attribute(nid, &n_rust)
-        }) {
-            rv.set_bool(has);
-            return;
-        }
-    let Some(v) = call_method(scope, this, "getAttribute", &[n_js.into()]) else {
+    if let (Some(nid), brand) = nid_and_brand(scope, this)
+        && let Some(has) = with_v8_str_fast(scope, n_js, |scope, n_rust| {
+            let has_upper = n_rust.bytes().any(|b| b.is_ascii_uppercase());
+            with_dom_tree_fast(scope, |h| {
+                if has_upper && attr_lookup_is_html(h, nid, brand, true) {
+                    h.has_attribute(nid, &n_rust.to_ascii_lowercase())
+                } else {
+                    h.has_attribute(nid, n_rust)
+                }
+            })
+        })
+    {
+        rv.set_bool(has);
         return;
-    };
-    rv.set_bool(!v.is_null());
+    }
+    if let Some(v) = call_method(scope, this, "getAttribute", &[n_js.into()]) {
+        rv.set_bool(!v.is_null());
+    }
 });
 
 webidl_cb!(pub(crate) fn cb_el_has_attrs(scope, args, mut rv) {
     if let Some(nid) = nid_i32(scope, args.this()).filter(|&n| n >= 0) {
-        let non_empty = with_dom_tree_ref(scope, |h| h.attribute_count(nid) > 0).unwrap_or(false);
+        let non_empty = with_dom_tree_fast(scope, |h| h.attribute_count(nid) > 0).unwrap_or(false);
         rv.set_bool(non_empty);
         return;
     }
@@ -1474,12 +1477,19 @@ pub(crate) fn install_element_attrs(scope: &mut v8::PinScope<'_, '_>, ep: Local<
         let k: Local<v8::Name> = v8_str(scope, "setAttribute").into();
         let _ = ep.define_property(scope, k, &desc);
     }
-    svg_dmth(scope, ep, "setAttributeNS", 3, cb_el_set_attr_ns, None);
-    svg_dmth(scope, ep, "removeAttribute", 1, cb_el_rm_attr, None);
-    svg_dmth(scope, ep, "removeAttributeNS", 2, cb_el_rm_attr_ns, None);
-    let get_names = cb_el_get_attr_names;
-    svg_dmth(scope, ep, "getAttributeNames", 0, get_names, None);
-    svg_dmth(scope, ep, "hasAttribute", 1, cb_el_has_attr, None);
-    svg_dmth(scope, ep, "hasAttributes", 0, cb_el_has_attrs, None);
-    svg_dmth(scope, ep, "toggleAttribute", 1, cb_el_toggle_attr, None);
+    for (name, len, cb) in [
+        (
+            "setAttributeNS",
+            3,
+            cb_el_set_attr_ns as crate::webidl::finalize::finalize_window::RawCb,
+        ),
+        ("removeAttribute", 1, cb_el_rm_attr),
+        ("removeAttributeNS", 2, cb_el_rm_attr_ns),
+        ("getAttributeNames", 0, cb_el_get_attr_names),
+        ("hasAttribute", 1, cb_el_has_attr),
+        ("hasAttributes", 0, cb_el_has_attrs),
+        ("toggleAttribute", 1, cb_el_toggle_attr),
+    ] {
+        svg_dmth(scope, ep, name, len, cb, None);
+    }
 }

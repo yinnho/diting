@@ -11,8 +11,7 @@ use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{AvailableSpace, Display, Size, Style};
 
 use crate::Rect;
-use crate::composed::render_children;
-use crate::element_build::build_element;
+use crate::element_build::build_element_with_flags;
 use crate::float_lines;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::{DecodedImage, PersistentImageCache};
@@ -20,7 +19,8 @@ use crate::layout_collect::layout_collect;
 use crate::paint_items::PaintItem;
 use crate::replaced::{repair_replaced_sizes, resolve_img_source};
 use crate::solve_fixup::{
-    StyleLookup, continue_floats, harvest_static_positions_into, pre_resolve_icb_calc_widths,
+    StaticHarvestPlan, StyleLookup, apply_post_solve_static_positions, collect_candidate_img_nodes,
+    continue_floats, harvest_needs_static_into, plan_static_positions, pre_resolve_icb_calc_widths,
     repair_box_sizes, repair_calc_widths, repair_wrap_host_intrinsics, reparent_out_of_flow_subset,
     scan_fixup_candidates,
 };
@@ -674,6 +674,8 @@ pub struct SolvedGeometry {
     pub(crate) pseudo_hits: std::cell::RefCell<Vec<PseudoHit>>,
     /// True when `continue_floats` mutated at least one later BFC sibling's width.
     pub(crate) floats_continued: bool,
+    /// True when any table in this solve lifted `rowspan > 1` span cells.
+    pub(crate) has_table_spans: bool,
 }
 
 impl SolvedGeometry {
@@ -773,6 +775,7 @@ impl SolvedGeometry {
             viewport_height: 0.0,
             pseudo_hits: std::cell::RefCell::new(Vec::new()),
             floats_continued: false,
+            has_table_spans: false,
         }
     }
 }
@@ -1104,81 +1107,15 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     //   across up to 8 worker threads (#112) and reuses cached Arcs on hits.
     let mut images: HashMap<NodeId, DecodedImage> = HashMap::new();
     let mut img_srcs: Vec<(NodeId, String)> = Vec::new();
-    fn collect_img_nodes_shadow(
-        tree: &DomTree,
-        id: NodeId,
-        out: &mut Vec<(NodeId, String)>,
-        viewport_width: f32,
-        base_url: Option<&str>,
-        depth: usize,
-    ) {
-        if depth >= MAX_SOLVE_WALK_DEPTH {
-            return;
-        }
-        let is_img = tree
-            .with_node(id, |n| {
-                n.as_element().is_some_and(|e| {
-                    e.local.as_str() == "img"
-                        || (e.local.as_str() == "input"
-                            && n.get_attribute("type")
-                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")))
-                })
-            })
-            .unwrap_or(false);
-        if is_img && let Some(src) = resolve_img_source(tree, id, viewport_width, base_url) {
-            out.push((id, src));
-        }
-        for child in render_children(tree, id) {
-            collect_img_nodes_shadow(tree, child, out, viewport_width, base_url, depth + 1);
-        }
-    }
     let images_dims_only = decode_mode == ImageDecodeMode::DimensionsOnly;
     let has_shadows = root.is_some_and(|r| tree.subtree_has_shadow_roots(r));
     let mut had_imgs = false;
     if let Some(root_id) = &root {
-        if has_shadows {
-            collect_img_nodes_shadow(tree, *root_id, &mut img_srcs, viewport_width, base_url, 0);
-        } else {
-            let mut candidate_imgs: Vec<NodeId> = Vec::new();
-            {
-                let view = tree.read_view();
-                let cap = view.node_slot_count();
-                let mut stack = Vec::with_capacity(64);
-                stack.push((*root_id, 0usize));
-                let mut steps = 0usize;
-                while let Some((id, depth)) = stack.pop() {
-                    steps += 1;
-                    if steps > cap || depth >= MAX_SOLVE_WALK_DEPTH {
-                        continue;
-                    }
-                    let Some(node) = view.get(id) else {
-                        continue;
-                    };
-                    if let Some(e) = node.as_element()
-                        && (e.local.as_str() == "img"
-                            || (e.local.as_str() == "input"
-                                && node
-                                    .get_attribute("type")
-                                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("image"))))
-                    {
-                        candidate_imgs.push(id);
-                    }
-                    let mut c = node.last_child;
-                    let mut csteps = 0usize;
-                    while let Some(cid) = c {
-                        csteps += 1;
-                        if csteps > cap {
-                            break;
-                        }
-                        stack.push((cid, depth + 1));
-                        c = view.get(cid).and_then(|cn| cn.prev_sibling);
-                    }
-                }
-            }
-            for id in candidate_imgs {
-                if let Some(src) = resolve_img_source(tree, id, viewport_width, base_url) {
-                    img_srcs.push((id, src));
-                }
+        let mut candidate_imgs: Vec<NodeId> = Vec::new();
+        collect_candidate_img_nodes(tree, *root_id, has_shadows, &mut candidate_imgs);
+        for id in candidate_imgs {
+            if let Some(src) = resolve_img_source(tree, id, viewport_width, base_url) {
+                img_srcs.push((id, src));
             }
         }
         had_imgs = !img_srcs.is_empty();
@@ -1227,7 +1164,8 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     let Some(root_id) = root else {
         return (SolvedGeometry::aborted(), false, Default::default());
     };
-    let Some(root_node) = build_element(
+    let page_has_floats = styles.any_style(|s| s.float_side.is_some());
+    let Some(root_node) = build_element_with_flags(
         tree,
         root_id,
         styles,
@@ -1238,6 +1176,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
         &mut flattened,
         &mut run_wrappers,
         &mut table_meta,
+        page_has_floats,
     ) else {
         return (SolvedGeometry::aborted(), false, Default::default());
     };
@@ -1281,61 +1220,79 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     };
 
     let mut vp = vp;
-    let trace_solve = std::env::var("DITING_LAYOUT_TRACE").is_ok();
+    static TRACE_SOLVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace_solve =
+        *TRACE_SOLVE.get_or_init(|| std::env::var_os("DITING_LAYOUT_TRACE").is_some());
     let t_s0 = trace_solve.then(std::time::Instant::now);
     let mut static_pos = HashMap::new();
-    harvest_static_positions_into(
+    let static_plan = plan_static_positions(
         tree,
         styles,
-        fonts,
-        &mut taffy_tree,
+        &taffy_tree,
         &node_map,
         &node_map,
         Some(&dom_of),
         icb_node,
-        available,
-        &mut static_pos,
     );
-    if !static_pos.is_empty()
-        && vp.left == 0.0
-        && vp.right == 0.0
-        && let Some(new_vp) = crate::scrollbars::pre_check_viewport_vertical(
-            tree,
-            styles,
-            root_id,
-            &taffy_tree,
-            root_node,
-            viewport_height,
-        )
-    {
-        vp = new_vp;
-        if taffy_tree
-            .with_style_mut(icb_node, |icb_style| {
-                icb_style.border = diting_taffy::geometry::Rect {
-                    left: diting_taffy::style::LengthPercentage::length(vp.left),
-                    right: diting_taffy::style::LengthPercentage::length(vp.right),
-                    top: diting_taffy::style::LengthPercentage::length(vp.top),
-                    bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
-                };
-            })
-            .is_ok()
-        {
-            float_lines::reset();
-            static_pos.clear();
-            harvest_static_positions_into(
+    let post_static_entries = match static_plan {
+        StaticHarvestPlan::NoneNeeded => Vec::new(),
+        StaticHarvestPlan::PostSolve(entries) => entries,
+        StaticHarvestPlan::NeedsPreSolve(needs_static) => {
+            harvest_needs_static_into(
                 tree,
                 styles,
                 fonts,
                 &mut taffy_tree,
                 &node_map,
-                &node_map,
                 Some(&dom_of),
                 icb_node,
                 available,
+                &needs_static,
                 &mut static_pos,
             );
+            if !static_pos.is_empty()
+                && vp.left == 0.0
+                && vp.right == 0.0
+                && let Some(new_vp) = crate::scrollbars::pre_check_viewport_vertical(
+                    tree,
+                    styles,
+                    root_id,
+                    &taffy_tree,
+                    root_node,
+                    viewport_height,
+                )
+            {
+                vp = new_vp;
+                if taffy_tree
+                    .with_style_mut(icb_node, |icb_style| {
+                        icb_style.border = diting_taffy::geometry::Rect {
+                            left: diting_taffy::style::LengthPercentage::length(vp.left),
+                            right: diting_taffy::style::LengthPercentage::length(vp.right),
+                            top: diting_taffy::style::LengthPercentage::length(vp.top),
+                            bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
+                        };
+                    })
+                    .is_ok()
+                {
+                    float_lines::reset();
+                    static_pos.clear();
+                    harvest_needs_static_into(
+                        tree,
+                        styles,
+                        fonts,
+                        &mut taffy_tree,
+                        &node_map,
+                        Some(&dom_of),
+                        icb_node,
+                        available,
+                        &needs_static,
+                        &mut static_pos,
+                    );
+                }
+            }
+            Vec::new()
         }
-    }
+    };
     let t_harvest = t_s0.map(|t| t.elapsed()).unwrap_or_default();
     let reparent_roots: Vec<NodeId> = root.into_iter().collect();
     reparent_out_of_flow_subset(
@@ -1366,6 +1323,16 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     );
     if measured.is_err() {
         return (SolvedGeometry::aborted(), false, Default::default());
+    }
+    if !post_static_entries.is_empty() {
+        apply_post_solve_static_positions(
+            styles,
+            &taffy_tree,
+            &node_map,
+            icb_node,
+            &post_static_entries,
+            &mut static_pos,
+        );
     }
     let t_main = t_s0.map(|t| t.elapsed()).unwrap_or_default();
 
@@ -1488,6 +1455,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
             viewport_height,
             pseudo_hits: std::cell::RefCell::new(Vec::new()),
             floats_continued: floats_changed,
+            has_table_spans,
         },
         can_fast_vp,
         dom_of,

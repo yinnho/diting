@@ -227,24 +227,32 @@ fn dispatch_el_click_event(
 webidl_cb!(fn cb_el_click(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    // Fast-path for packed native DOM elements: pure-Rust disabled/file check +
-    // Hidden-Class-preserving `IsolateFastPtrs::in_click_nids` RAII guard.
+    // Fast-path for packed native DOM elements: skip DomTree preflight completely
+    // for known non-control HTML tags (div/span/a/li/label/etc.), and use pure-Rust
+    // disabled/file check + Hidden-Class-preserving `in_click_nids` RAII guard.
     if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
         && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
         && nid >= 0
-        && let Some((is_disabled, is_file)) = click_dom_preflight_fast(scope, nid)
     {
-        if is_disabled {
-            return;
-        }
-        if is_file && handle_file_input_click(scope, global, this) {
-            return;
-        }
-        let Some(_click_guard) = crate::dom_wrapper::try_push_in_click(scope, nid) else {
-            return;
+        let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
+        let preflight = if tag_id != 0 && !matches!(tag_id, 9 | 10 | 12 | 15) {
+            Some((false, false))
+        } else {
+            click_dom_preflight_fast(scope, nid)
         };
-        dispatch_el_click_event(scope, global, this);
-        return;
+        if let Some((is_disabled, is_file)) = preflight {
+            if is_disabled {
+                return;
+            }
+            if is_file && handle_file_input_click(scope, global, this) {
+                return;
+            }
+            let Some(_click_guard) = crate::dom_wrapper::try_push_in_click(scope, nid) else {
+                return;
+            };
+            dispatch_el_click_event(scope, global, this);
+            return;
+        }
     }
     // Slow fallback for non-packed / proxy / custom objects.
     if call_global(scope, global, "_isFormControlDisabled", &[this.into()])

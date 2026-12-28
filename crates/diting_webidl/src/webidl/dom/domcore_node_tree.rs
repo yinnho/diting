@@ -9,6 +9,7 @@
 use crate::webidl::core::v8_util::{priv_call, priv_get_arr, priv_set_bool, webidl_cb};
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
+use super::dom_tokens_life::with_dom_tree_fast;
 use super::dom_wrap_sel::wrap_nid_fast;
 pub(crate) use super::domcore_move_before::perform_atomic_move_before;
 use super::domcore_move_before::{
@@ -59,8 +60,7 @@ fn node_type_fast(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) 
         }
     }
     if let Some(id) = nid_i32(scope, obj).filter(|&n| n >= 0)
-        && let Some(t) =
-            crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_type(id)).filter(|&t| t > 0)
+        && let Some(t) = with_dom_tree_fast(scope, |h| h.node_type(id)).filter(|&t| t > 0)
     {
         return t;
     }
@@ -72,7 +72,30 @@ fn node_type_fast(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) 
 #[inline]
 fn parent_nid_fast(scope: &mut v8::PinScope<'_, '_>, cnid: Local<'_, v8::Value>) -> Option<i32> {
     let id = cnid.int32_value(scope)?;
-    crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(id))
+    with_dom_tree_fast(scope, |h| h.parent_node(id))
+}
+
+#[inline]
+fn probe_pre_insert_nids_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    parent: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> Option<(bool, u8)> {
+    if parent.strict_equals(node.into()) {
+        return Some((true, 0));
+    }
+    let p = crate::dom_wrapper::dom_node_nid_and_brand_fast(parent)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, parent))
+        .filter(|&i| i >= 0)?;
+    let n = crate::dom_wrapper::dom_node_nid_and_brand_fast(node)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, node))
+        .filter(|&i| i >= 0)?;
+    if let Some(res) = with_dom_tree_fast(scope, |h| h.probe_pre_insert(p, n)).flatten() {
+        return Some(res);
+    }
+    probe_pre_insert_nids(scope, parent, node)
 }
 
 #[inline]
@@ -202,7 +225,7 @@ pub(crate) fn check_pre_insert_valid(
     is_replace: bool,
     mth: &str,
 ) -> bool {
-    let probe = probe_pre_insert_nids(scope, parent, node);
+    let probe = probe_pre_insert_nids_fast(scope, parent, node);
     // Step 2: Host-including inclusive ancestor check (BEFORE NotFoundError step 3!).
     let is_anc = probe.map_or_else(
         || is_host_including_inclusive_ancestor(scope, parent, node),
@@ -560,6 +583,101 @@ fn append_child_single(
     }
     finish_single_insert_native(scope, global, sr_arr, this, c, c_is_elem, &payload, 0);
     true
+}
+
+#[inline]
+fn resolve_elem_kind_from_brand(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    this: Local<'_, v8::Object>,
+    pbrand: i32,
+) -> u8 {
+    if (pbrand & DOM_BRAND_ELEMENT) == 0 {
+        return ELEM_KIND_OTHER;
+    }
+    let tid = crate::dom_wrapper::dom_brand_tag_id(pbrand);
+    if tid != 0 {
+        return match tid {
+            crate::dom_wrapper::HTML_TAG_SCRIPT => ELEM_KIND_SCRIPT,
+            crate::dom_wrapper::HTML_TAG_STYLE => ELEM_KIND_STYLE,
+            _ => ELEM_KIND_OTHER,
+        };
+    }
+    elem_special_kind(scope, global, sr_arr, this)
+}
+
+/// Zero-reunpack, zero-TLS fast path for connected/iframe/shadow `appendChild`
+/// when `cb_tt_node_append_child` already unpacked `(pnid, pbrand)` and
+/// `(cnid, cbrand)` and verified `clean_parent && clean_child`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn node_append_child_packed<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &FunctionCallbackArguments<'s>,
+    this: Local<'s, v8::Object>,
+    pnid: i32,
+    pbrand: i32,
+    c: Local<'s, v8::Object>,
+    cnid: i32,
+    cbrand: i32,
+    rv: &mut ReturnValue<v8::Value>,
+) {
+    if pnid < 0 || cnid < 0 || (cbrand & DOM_BRAND_FRAGMENT) != 0 {
+        node_append_child_direct(scope, args, rv);
+        return;
+    }
+    let c_is_elem = (cbrand & DOM_BRAND_ELEMENT) != 0;
+    let is_anc = pnid == cnid
+        || (c_is_elem
+            && with_dom_tree_fast(scope, |h| {
+                h.0.is_host_including_inclusive_ancestor(
+                    diting_dom::NodeId::new(pnid as u32),
+                    diting_dom::NodeId::new(cnid as u32),
+                )
+            })
+            .unwrap_or_else(|| is_host_including_inclusive_ancestor(scope, this, c)));
+    if is_anc {
+        throw_dom_in_node_realm(
+            scope,
+            this,
+            "Failed to execute 'appendChild' on 'Node': The new child element contains the parent.",
+            "HierarchyRequestError",
+        );
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let sr_arr = sr_slot_arr(scope, global);
+    if super::selection_text::has_live_ranges(scope, global)
+        && let Some(old_pid) =
+            with_dom_tree_fast(scope, |h| h.parent_node(cnid)).filter(|&p| p >= 0)
+        && let Ok(old_p) = Local::<v8::Object>::try_from(wrap_nid_fast(scope, global, old_pid))
+    {
+        super::selection_text::adjust_ranges_for_pre_remove(scope, global, old_p, c, None);
+    }
+    let this_kind = resolve_elem_kind_from_brand(scope, global, sr_arr, this, pbrand);
+    if this_kind == ELEM_KIND_SCRIPT {
+        maybe_mark_parser_script_started_before_mutation(scope, global, this);
+    }
+    note_cross_doc_move_before_reparent(scope, global, this, c);
+    let is_batch = args.length() >= 2 && args.get(1).boolean_value(scope);
+    let Some(Some(payload)) = super::dom_tokens_life::run_scan_op_native(
+        scope,
+        global,
+        0,
+        pnid,
+        cnid,
+        is_batch,
+        Some((cnid, c)),
+    ) else {
+        return;
+    };
+    if this_kind == ELEM_KIND_SCRIPT || this_kind == ELEM_KIND_STYLE {
+        notify_element_children_changed(scope, global, this);
+    }
+    finish_single_insert_native(scope, global, sr_arr, this, c, c_is_elem, &payload, 0);
+    super::named_access::sync_node_non_main_doc_for_children(scope, this, &[c]);
+    rv.set(c.into());
 }
 
 webidl_cb!(pub(crate) fn cb_node_append_child(scope, args, mut rv) {
@@ -1186,7 +1304,14 @@ pub(crate) fn node_insert_before_direct<'s>(
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
         .filter(|v| v.is_object());
-    let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
+    let p_nb = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        .or_else(|| dom_node_nid_and_brand(scope, this));
+    let this_brand = p_nb.map_or(0, |(_, b)| b);
+    let this_is_elem = if this_brand != 0 {
+        (this_brand & DOM_BRAND_ELEMENT) != 0
+    } else {
+        ep.is_some_and(|p| has_proto_fast(scope, this, p))
+    };
     if !check_can_have_children(scope, this, this_is_elem, "insertBefore") {
         return;
     }
@@ -1214,8 +1339,13 @@ pub(crate) fn node_insert_before_direct<'s>(
         }
         return;
     };
-    let n_is_elem = ep.is_some_and(|p| has_proto_fast(scope, n_o, p));
-    if !nid_val(scope, this).is_number() && is_iframe_doc_obj(scope, this) {
+    let n_nb = crate::dom_wrapper::dom_node_nid_and_brand_fast(n_o)
+        .or_else(|| dom_node_nid_and_brand(scope, n_o));
+    let n_is_elem = match n_nb {
+        Some((_, b)) => (b & DOM_BRAND_ELEMENT) != 0,
+        None => ep.is_some_and(|p| has_proto_fast(scope, n_o, p)),
+    };
+    if p_nb.is_none() && !nid_val(scope, this).is_number() && is_iframe_doc_obj(scope, this) {
         attach_iframe_doc_node_or_frag(scope, global, this, n_o, n_is_elem);
         rv.set(n_v);
         return;
@@ -1269,11 +1399,26 @@ pub(crate) fn node_insert_before_direct<'s>(
         rv.set(n_v);
         return;
     }
-    let nnid = nid_val(scope, n_o);
-    let rnid = nid_val(scope, ref_o);
+    let nnid_i = match n_nb {
+        Some((id, _)) => Some(id),
+        None => nid_i32(scope, n_o),
+    };
+    let rnid_i = crate::dom_wrapper::dom_node_nid_and_brand_fast(ref_o)
+        .map(|(id, _)| id)
+        .or_else(|| nid_i32(scope, ref_o));
     if super::selection_text::has_live_ranges(scope, global) {
-        let old_p_opt = parent_obj_for_range(scope, global, nnid, n_o);
-        let this_has_ranges = nid_i32(scope, this)
+        let old_p_opt = match nnid_i {
+            Some(id) => with_dom_tree_fast(scope, |h| h.parent_node(id))
+                .filter(|&p| p >= 0)
+                .and_then(|pid| {
+                    Local::<v8::Object>::try_from(wrap_nid_fast(scope, global, pid)).ok()
+                }),
+            None => get_prop(scope, n_o, "parentNode")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        };
+        let this_has_ranges = p_nb
+            .map(|(id, _)| id)
+            .or_else(|| nid_i32(scope, this))
             .is_some_and(|pid| super::selection_text::has_live_ranges_for_nid(scope, global, pid));
         if old_p_opt.is_some() || this_has_ranges {
             let mut ins_idx = if this_has_ranges {
@@ -1299,11 +1444,20 @@ pub(crate) fn node_insert_before_direct<'s>(
             }
         }
     }
-    if this_is_elem {
+    let this_kind = if this_is_elem {
+        if this_brand != 0 {
+            resolve_elem_kind_from_brand(scope, global, sr_arr, this, this_brand)
+        } else {
+            elem_special_kind(scope, global, sr_arr, this)
+        }
+    } else {
+        ELEM_KIND_OTHER
+    };
+    if this_kind == ELEM_KIND_SCRIPT {
         maybe_mark_parser_script_started_before_mutation(scope, global, this);
     }
     note_cross_doc_move_before_reparent(scope, global, this, n_o);
-    let (Some(nnid_i), Some(rnid_i)) = (nnid.int32_value(scope), rnid.int32_value(scope)) else {
+    let (Some(nnid_i), Some(rnid_i)) = (nnid_i, rnid_i) else {
         return;
     };
     let is_batch = batch.boolean_value(scope);
@@ -1318,7 +1472,7 @@ pub(crate) fn node_insert_before_direct<'s>(
     ) else {
         return;
     };
-    if this_is_elem {
+    if this_kind == ELEM_KIND_SCRIPT || this_kind == ELEM_KIND_STYLE {
         notify_element_children_changed(scope, global, this);
     }
     finish_single_insert_native(scope, global, sr_arr, this, n_o, n_is_elem, &payload, 1);

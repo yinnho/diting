@@ -37,9 +37,8 @@ fn with_script_tt_rewrite<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 use crate::dom_wrapper::{
-    DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
-    DOM_BRAND_TEXT, HTML_TAG_HEAD, HTML_TAG_IFRAME, HTML_TAG_LINK, HTML_TAG_SCRIPT,
-    dom_brand_tag_id,
+    DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_TEXT, HTML_TAG_HEAD,
+    HTML_TAG_IFRAME, HTML_TAG_LINK, HTML_TAG_SCRIPT, dom_brand_tag_id,
 };
 use crate::webidl::core::convert::{illegal_invocation, new_dom_exception};
 use crate::webidl::core::v8_util::{
@@ -289,23 +288,35 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
         let opts = unsafe { &*options };
+        // fast-path: non-element / script / style / non-ASCII falls back to fast_tt_node_text_content_set_slow.
         if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv)
             && (brand & DOM_BRAND_ELEMENT) != 0
             && nid >= 0
         {
             let tid = dom_brand_tag_id(brand);
-            if tid != HTML_TAG_SCRIPT
-                && tid != crate::dom_wrapper::HTML_TAG_STYLE
-                && let Ok(s) = Local::<v8::String>::try_from(val)
-            {
+            if tid != HTML_TAG_SCRIPT && tid != crate::dom_wrapper::HTML_TAG_STYLE {
                 // SAFETY: `opts` belongs to the currently entered isolate on this thread.
                 let isolate = unsafe { opts.isolate_unchecked() };
                 let mut buf = [0u8; 256];
-                if let Some(text_str) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
-                {
-                    let addr = diting_runtime::isolate_identity(isolate);
+                let mut ibuf = [0u8; 16];
+                let text_opt: Option<&str> = if let Ok(s) = Local::<v8::String>::try_from(val) {
+                    crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                } else if let Ok(iv) = Local::<v8::Int32>::try_from(val) {
+                    Some(crate::dom_core::mutate::fmt_i32_ascii(
+                        iv.value(),
+                        &mut ibuf,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(text_str) = text_opt {
                     let mut detached_text = Vec::new();
-                    if crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
+                    let run_fast_text = |c: &crate::dom_core::DomCore,
+                                         dom: &diting_dom::DomTree,
+                                         h: Option<&dyn crate::layout_host::LayoutStyleHost>,
+                                         is_live: &dyn Fn(i32) -> bool,
+                                         detached_text: &mut Vec<i32>|
+                     -> bool {
                         if tid == 0
                             && dom.with_node(diting_dom::NodeId::new(nid as u32), |n| {
                                 matches!(
@@ -323,14 +334,48 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
                             h,
                             nid,
                             text_str,
-                            &|cid| crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid),
+                            is_live,
                             false,
-                            &mut detached_text,
+                            detached_text,
                         )
-                    }) == Some(true)
+                    };
+                    let ok = if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(isolate)
+                        && !fp.realm_state.get().is_null()
                     {
+                        let st = unsafe { &*fp.realm_state.get() };
+                        let dom_g = st.dom_tree.borrow();
+                        if let Some(dom) = dom_g.as_ref() {
+                            let core_g = st.dom_core.borrow();
+                            let host_g = st.layout_host.borrow();
+                            let wrappers_g = st.dom_wrappers.borrow();
+                            Some(run_fast_text(
+                                core_g.as_ref(),
+                                dom,
+                                host_g.as_deref(),
+                                &|cid| wrappers_g.is_live_ref(cid),
+                                &mut detached_text,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        let addr = diting_runtime::isolate_identity(isolate);
+                        crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
+                            run_fast_text(
+                                c,
+                                dom,
+                                h,
+                                &|cid| crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid),
+                                &mut detached_text,
+                            )
+                        })
+                    };
+                    if ok == Some(true) {
                         if !detached_text.is_empty() {
-                            crate::dom_wrapper::queue_pending_gc_by_addr(addr, &detached_text);
+                            crate::dom_wrapper::queue_pending_gc_by_addr(
+                                diting_runtime::isolate_identity(isolate),
+                                &detached_text,
+                            );
                         }
                         return;
                     }
@@ -885,8 +930,7 @@ webidl_cb!(
                     crate::dom_wrapper::dom_node_nid_and_brand_fast(child_obj),
                 ) {
                     let mut p_zero_nid = None;
-                    let clean_parent = ((pbrand & DOM_BRAND_FRAGMENT) != 0
-                        && (pbrand & DOM_BRAND_SHADOW_ROOT) == 0)
+                    let clean_parent = (pbrand & DOM_BRAND_FRAGMENT) != 0
                         || ((pbrand & DOM_BRAND_ELEMENT) != 0 && {
                             let tid = dom_brand_tag_id(pbrand);
                             if tid != 0 {
@@ -914,13 +958,13 @@ webidl_cb!(
                             || tt_zero_tid_pair_clean(scope, p_zero_nid, c_zero_nid))
                     {
                         if crate::webidl::dom::dom_tokens_life::try_append_child_detached_packed(
-                            scope, pnid, pbrand, cnid, cbrand,
+                            scope, this, pnid, pbrand, child_obj, cnid, cbrand,
                         ) {
                             rv.set(arg0);
                             return;
                         }
-                        crate::webidl::dom::domcore_node_tree::node_append_child_direct(
-                            scope, &args, &mut rv,
+                        crate::webidl::dom::domcore_node_tree::node_append_child_packed(
+                            scope, &args, this, pnid, pbrand, child_obj, cnid, cbrand, &mut rv,
                         );
                         return;
                     }

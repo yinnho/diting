@@ -15,7 +15,7 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use diting_dom::diting_html5ever::{LocalName, Namespace, QualName, local_name};
+use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
 use diting_dom::tree::{Attribute, BatchNode};
 use diting_dom::{DomTree, NodeData, NodeId};
 
@@ -34,6 +34,7 @@ const TAG_FLAG_DD_DT: u8 = 1 << 6;
 
 const ATTR_FLAG_NAMED: u8 = 1 << 0;
 const ATTR_FLAG_STYLE: u8 = 1 << 1;
+const ATTR_FLAG_ID: u8 = 1 << 2;
 
 /// 256-byte lookup table for tag-name characters:
 /// `0` = stop, `1` = lowercase/digit/hyphen, `2` = ASCII uppercase.
@@ -242,7 +243,7 @@ fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u8) {
 fn lookup_attr_name(s: &str) -> (LocalName, u8) {
     match s {
         "class" => (local_name!("class"), 0),
-        "id" => (local_name!("id"), ATTR_FLAG_NAMED),
+        "id" => (local_name!("id"), ATTR_FLAG_NAMED | ATTR_FLAG_ID),
         "type" => (local_name!("type"), 0),
         "value" => (local_name!("value"), 0),
         "name" => (local_name!("name"), ATTR_FLAG_NAMED),
@@ -387,23 +388,152 @@ fn lookup_attr_name(s: &str) -> (LocalName, u8) {
     }
 }
 
-#[inline]
-fn html_ns() -> Namespace {
-    static NS: OnceLock<Namespace> = OnceLock::new();
-    NS.get_or_init(|| Namespace::from(HTML_NS_STR)).clone()
-}
-
-#[inline]
-fn empty_ns() -> Namespace {
-    static NS: OnceLock<Namespace> = OnceLock::new();
-    NS.get_or_init(|| Namespace::from("")).clone()
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FastParseStats {
     pub(crate) has_named_attr: bool,
+    pub(crate) has_id_attr: bool,
+    pub(crate) inline_style_count: usize,
     #[allow(dead_code)]
     pub(crate) has_style_attr: bool,
+}
+
+/// SIMD/SWAR scan from `start` for the first byte in `{stop, b'&', b'\r', 0}`.
+#[inline]
+fn find_text_or_attr_special(bytes: &[u8], start: usize, stop: u8) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
+            vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        // SAFETY: NEON is mandatory on aarch64; `i + 16 <= len` bounds every load.
+        unsafe {
+            let v_stop = vdupq_n_u8(stop);
+            let v_amp = vdupq_n_u8(b'&');
+            let v_cr = vdupq_n_u8(b'\r');
+            let v_nul = vdupq_n_u8(0);
+            let ptr = bytes.as_ptr();
+            while i + 16 <= len {
+                let c = vld1q_u8(ptr.add(i));
+                let m = vorrq_u8(
+                    vorrq_u8(vceqq_u8(c, v_stop), vceqq_u8(c, v_amp)),
+                    vorrq_u8(vceqq_u8(c, v_cr), vceqq_u8(c, v_nul)),
+                );
+                if vmaxvq_u8(m) != 0 {
+                    let narrow = vshrn_n_u16::<4>(vreinterpretq_u16_u8(m));
+                    let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(narrow));
+                    return i + (mask.trailing_zeros() >> 2) as usize;
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        let s_stop = u64::from(stop) * LO;
+        const S_AMP: u64 = (b'&' as u64) * LO;
+        const S_CR: u64 = (b'\r' as u64) * LO;
+        while i + 8 <= len {
+            let w = u64::from_le_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            let x0 = w ^ s_stop;
+            let x1 = w ^ S_AMP;
+            let x2 = w ^ S_CR;
+            let m = ((x0.wrapping_sub(LO) & !x0)
+                | (x1.wrapping_sub(LO) & !x1)
+                | (x2.wrapping_sub(LO) & !x2)
+                | (w.wrapping_sub(LO) & !w))
+                & HI;
+            if m != 0 {
+                return i + (m.trailing_zeros() >> 3) as usize;
+            }
+            i += 8;
+        }
+    }
+    let hi = stop.max(b'&');
+    while i < len {
+        let b = bytes[i];
+        if b <= hi && (b == stop || b == b'&' || b == b'\r' || b == 0) {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// SIMD/SWAR scan from `start` for the first byte in `{stop, 0}` (used after
+/// `has_special` is already set so `&` and `\r` no longer interrupt the scan).
+#[inline]
+fn find_stop_or_nul(bytes: &[u8], start: usize, stop: u8) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
+            vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        // SAFETY: NEON is mandatory on aarch64; `i + 16 <= len` bounds every load.
+        unsafe {
+            let v_stop = vdupq_n_u8(stop);
+            let v_nul = vdupq_n_u8(0);
+            let ptr = bytes.as_ptr();
+            while i + 16 <= len {
+                let c = vld1q_u8(ptr.add(i));
+                let m = vorrq_u8(vceqq_u8(c, v_stop), vceqq_u8(c, v_nul));
+                if vmaxvq_u8(m) != 0 {
+                    let narrow = vshrn_n_u16::<4>(vreinterpretq_u16_u8(m));
+                    let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(narrow));
+                    return i + (mask.trailing_zeros() >> 2) as usize;
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        let s_stop = u64::from(stop) * LO;
+        while i + 8 <= len {
+            let w = u64::from_le_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            let x0 = w ^ s_stop;
+            let m = ((x0.wrapping_sub(LO) & !x0) | (w.wrapping_sub(LO) & !w)) & HI;
+            if m != 0 {
+                return i + (m.trailing_zeros() >> 3) as usize;
+            }
+            i += 8;
+        }
+    }
+    while i < len {
+        let b = bytes[i];
+        if b == stop || b == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    len
 }
 
 #[inline]
@@ -518,13 +648,11 @@ fn has_implicit_close_conflict(
 }
 
 /// Decode common HTML5 character references and normalize `\r\n`/`\r` -> `\n`.
-/// Caller guarantees `raw` contains no NUL bytes. Returns `None` on any entity
-/// outside the exact fast table so callers fall back cleanly to `html5ever`.
-fn decode_html_text(raw: &str) -> Option<String> {
+/// Caller guarantees `raw` contains no NUL bytes and at least one `&` or `\r`.
+/// Returns `None` on any entity outside the exact fast table so callers fall
+/// back cleanly to `html5ever`.
+fn decode_html_text_known_special(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
-    if !bytes.iter().any(|&b| b == b'&' || b == b'\r') {
-        return Some(raw.to_string());
-    }
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
     let mut seg_start = 0usize;
@@ -559,17 +687,38 @@ fn decode_html_text(raw: &str) -> Option<String> {
         let semi_rel = bytes[i + 1..scan_end].iter().position(|&c| c == b';')?;
         let semi = i + 1 + semi_rel;
         let ent = &raw[i + 1..semi];
-        let ch: char = if let Some(num) = ent.strip_prefix('#') {
-            let cp = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
-                if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        let ch: char = if nb == b'#' {
+            let num = &bytes[i + 2..semi];
+            let cp = if let Some(&first) = num.first()
+                && (first == b'x' || first == b'X')
+            {
+                let hex = &num[1..];
+                if hex.is_empty() || hex.len() > 6 {
                     return None;
                 }
-                u32::from_str_radix(hex, 16).ok()?
+                let mut acc = 0u32;
+                for &c in hex {
+                    let d = match c {
+                        b'0'..=b'9' => (c - b'0') as u32,
+                        b'a'..=b'f' => (c - b'a' + 10) as u32,
+                        b'A'..=b'F' => (c - b'A' + 10) as u32,
+                        _ => return None,
+                    };
+                    acc = (acc << 4) | d;
+                }
+                acc
             } else {
-                if num.is_empty() || num.len() > 7 || !num.bytes().all(|c| c.is_ascii_digit()) {
+                if num.is_empty() || num.len() > 7 {
                     return None;
                 }
-                num.parse::<u32>().ok()?
+                let mut acc = 0u32;
+                for &c in num {
+                    if !c.is_ascii_digit() {
+                        return None;
+                    }
+                    acc = acc * 10 + (c - b'0') as u32;
+                }
+                acc
             };
             // Defer NUL, Windows-1252 C1 remaps (0x80..=0x9F), surrogates, and out-of-range.
             if cp == 0
@@ -608,6 +757,7 @@ struct FastParseScratch {
     tag_stack: Vec<InlineTag>,
     ids: Vec<NodeId>,
     top_roots: Vec<NodeId>,
+    last_top_root: usize,
 }
 
 impl FastParseScratch {
@@ -618,6 +768,7 @@ impl FastParseScratch {
             tag_stack: Vec::with_capacity(16),
             ids: Vec::new(),
             top_roots: Vec::new(),
+            last_top_root: NONE_IDX,
         }
     }
 
@@ -627,6 +778,7 @@ impl FastParseScratch {
         self.tag_stack.clear();
         self.ids.clear();
         self.top_roots.clear();
+        self.last_top_root = NONE_IDX;
         if self.nodes.capacity() > 8192 {
             self.nodes.shrink_to(2048);
         }
@@ -644,7 +796,7 @@ impl FastParseScratch {
         let prev_sibling = if parent != NONE_IDX {
             self.nodes[parent].last_child
         } else {
-            NONE_IDX
+            self.last_top_root
         };
         self.nodes.push(BatchNode {
             data,
@@ -663,6 +815,11 @@ impl FastParseScratch {
             }
             self.nodes[parent].last_child = idx;
             self.nodes[parent].child_count = self.nodes[parent].child_count.saturating_add(1);
+        } else {
+            if prev_sibling != NONE_IDX {
+                self.nodes[prev_sibling].next_sibling = idx;
+            }
+            self.last_top_root = idx;
         }
         idx
     }
@@ -693,14 +850,15 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
     scratch.nodes.clear();
     scratch.idx_stack.clear();
     scratch.tag_stack.clear();
+    scratch.last_top_root = NONE_IDX;
     let est = (len / 24).clamp(8, 2048);
     if scratch.nodes.capacity() < est {
         scratch.nodes.reserve(est - scratch.nodes.len());
     }
     let mut pos = 0usize;
     let mut stats = FastParseStats::default();
-    let ns_html = html_ns();
-    let ns_empty = empty_ns();
+    let ns_html = ns!(html);
+    let ns_empty = ns!();
     let mut name_buf = [0u8; 64];
     let mut open_p: u32 = 0;
     let mut open_a: u32 = 0;
@@ -711,27 +869,27 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
         let cur_parent = scratch.idx_stack.last().copied().unwrap_or(NONE_IDX);
         if bytes[pos] != b'<' {
             let start = pos;
-            let mut has_special = false;
-            while pos < len {
-                let b = bytes[pos];
-                if b > b'<' {
-                    pos += 1;
-                    continue;
-                }
+            let hit = find_text_or_attr_special(bytes, pos, b'<');
+            let (end_pos, has_special) = if hit < len {
+                let b = bytes[hit];
                 if b == b'<' {
-                    break;
-                }
-                if b == 0 {
+                    (hit, false)
+                } else if b == 0 {
                     return None;
+                } else {
+                    let end = find_stop_or_nul(bytes, hit + 1, b'<');
+                    if end < len && bytes[end] == 0 {
+                        return None;
+                    }
+                    (end, true)
                 }
-                if b == b'&' || b == b'\r' {
-                    has_special = true;
-                }
-                pos += 1;
-            }
+            } else {
+                (len, false)
+            };
+            pos = end_pos;
             let text_raw = &html[start..pos];
             let contents = if has_special {
-                decode_html_text(text_raw)?
+                decode_html_text_known_special(text_raw)?
             } else {
                 text_raw.to_string()
             };
@@ -922,6 +1080,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                 }
                 if (attr_flags & ATTR_FLAG_STYLE) != 0 {
                     stats.has_style_attr = true;
+                    stats.inline_style_count += 1;
                 }
             }
 
@@ -940,34 +1099,29 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                 if q == b'"' || q == b'\'' {
                     i += 1;
                     let v_start = i;
-                    let mut v_special = false;
-                    let hi = q.max(b'&');
-                    while i < len {
-                        let b = bytes[i];
-                        if b > hi {
-                            i += 1;
-                            continue;
-                        }
-                        if b == q {
-                            break;
-                        }
-                        if b == 0 {
-                            return None;
-                        }
-                        if b == b'&' || b == b'\r' {
-                            v_special = true;
-                        }
-                        i += 1;
-                    }
-                    if i >= len {
+                    let hit = find_text_or_attr_special(bytes, i, q);
+                    if hit >= len {
                         return None;
                     }
-                    let v_end = i;
-                    i += 1;
+                    let (v_end, v_special) = {
+                        let b = bytes[hit];
+                        if b == q {
+                            (hit, false)
+                        } else if b == 0 {
+                            return None;
+                        } else {
+                            let end = find_stop_or_nul(bytes, hit + 1, q);
+                            if end >= len || bytes[end] == 0 {
+                                return None;
+                            }
+                            (end, true)
+                        }
+                    };
+                    i = v_end + 1;
                     if v_start == v_end {
                         String::new()
                     } else if v_special {
-                        decode_html_text(&html[v_start..v_end])?
+                        decode_html_text_known_special(&html[v_start..v_end])?
                     } else {
                         html[v_start..v_end].to_string()
                     }
@@ -988,7 +1142,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                         return None;
                     }
                     if v_special {
-                        decode_html_text(&html[v_start..i])?
+                        decode_html_text_known_special(&html[v_start..i])?
                     } else {
                         html[v_start..i].to_string()
                     }
@@ -996,6 +1150,9 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             } else {
                 String::new()
             };
+            if (attr_flags & ATTR_FLAG_ID) != 0 && !val.is_empty() {
+                stats.has_id_attr = true;
+            }
             if attrs.is_empty() {
                 attrs.reserve(3);
             }
@@ -1075,15 +1232,15 @@ fn attach_top_roots(dom: &DomTree, target: NodeId, roots: &[NodeId], detach_exis
 }
 
 /// Fast single-pass HTML fragment parser & optional combined child replacement
-/// into `target` in `dom`. Parses into flat reusable `Vec<ParsedNode>`, moves
-/// `NodeData` straight into `dom` with ZERO cloning, and attaches via a single
-/// `replace_children_fast` (no `within_match_dirty` overflow, no stylesheet
-/// epoch bust, and `dom` untouched on bailout).
-pub(crate) fn try_fast_replace_fragment_into(
+/// into `target` in `dom`, accepting an optional pre-scanned `(old_inline_styles,
+/// old_stylesheet_elems)` summary from `mutate_html.rs` so the fused single-borrow
+/// replacement skips scanning both old and new subtrees.
+pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
     dom: &DomTree,
     target: NodeId,
     html: &str,
     detach_existing: bool,
+    old_style_summary: Option<(usize, usize)>,
 ) -> Option<FastParseStats> {
     if dom.is_xml_document() {
         return None;
@@ -1108,7 +1265,7 @@ pub(crate) fn try_fast_replace_fragment_into(
     }
     let bytes = html.as_bytes();
     // Ultra-fast plain text fast path (no tags, entities, CR, or NUL).
-    if !bytes.iter().any(|&b| matches!(b, b'<' | b'&' | b'\r' | 0)) {
+    if find_text_or_attr_special(bytes, 0, b'<') >= bytes.len() {
         let tid = dom.new_node(NodeData::Text {
             contents: html.to_string(),
         });
@@ -1118,10 +1275,33 @@ pub(crate) fn try_fast_replace_fragment_into(
 
     with_fast_scratch(|scratch| {
         let stats = parse_into_scratch(scratch, html)?;
-        materialize_parsed_into_dom(dom, scratch);
-        attach_top_roots(dom, target, &scratch.top_roots, detach_existing);
+        if !dom.materialize_and_replace_children_fast(
+            target,
+            &mut scratch.nodes,
+            &mut scratch.ids,
+            &mut scratch.top_roots,
+            stats.inline_style_count,
+            stats.has_id_attr,
+            detach_existing,
+            old_style_summary,
+        ) {
+            materialize_parsed_into_dom(dom, scratch);
+            attach_top_roots(dom, target, &scratch.top_roots, detach_existing);
+        }
         Some(stats)
     })
+}
+
+/// Fast single-pass HTML fragment parser & optional combined child replacement
+/// into `target` in `dom`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn try_fast_replace_fragment_into(
+    dom: &DomTree,
+    target: NodeId,
+    html: &str,
+    detach_existing: bool,
+) -> Option<FastParseStats> {
+    try_fast_replace_fragment_into_with_old_summary(dom, target, html, detach_existing, None)
 }
 
 /// Fast single-pass HTML fragment parser appending into `target` in `dom`.
@@ -1171,9 +1351,11 @@ pub(crate) fn try_fast_parse_detached_html(
     };
 
     with_fast_scratch(|scratch| {
-        if !rest.is_empty() && parse_into_scratch(scratch, rest).is_none() {
-            return None;
-        }
+        let stats = if !rest.is_empty() {
+            parse_into_scratch(scratch, rest)?
+        } else {
+            FastParseStats::default()
+        };
         dom.with_node_mut(target, |n| {
             if let NodeData::Element { attrs, .. } = &mut n.data {
                 attrs.clear();
@@ -1181,7 +1363,18 @@ pub(crate) fn try_fast_parse_detached_html(
         });
         let head = dom.new_plain_html_element(local_name!("head"), false);
         let body = dom.new_plain_html_element(local_name!("body"), false);
-        if !scratch.nodes.is_empty() {
+        if !scratch.nodes.is_empty()
+            && !dom.materialize_and_replace_children_fast(
+                body,
+                &mut scratch.nodes,
+                &mut scratch.ids,
+                &mut scratch.top_roots,
+                stats.inline_style_count,
+                stats.has_id_attr,
+                false,
+                Some((0, 0)),
+            )
+        {
             materialize_parsed_into_dom(dom, scratch);
             attach_top_roots(dom, body, &scratch.top_roots, false);
         }
@@ -1246,7 +1439,7 @@ mod tests {
             let ref_dom = DomTree::new();
             let ref_div = ref_dom.new_plain_html_element(LocalName::from("div"), false);
             ref_dom.append_child(ref_dom.document(), ref_div);
-            let ctx_name = QualName::new(None, html_ns(), LocalName::from("div"));
+            let ctx_name = QualName::new(None, ns!(html), LocalName::from("div"));
             let parsed = diting_dom::parse_fragment_without_dsd_with_context(html, ctx_name);
             ref_dom.import_children_from(ref_div, &parsed, parsed.fragment_root());
             assert_eq!(
@@ -1418,7 +1611,7 @@ mod tests {
         // Byte-for-byte parity with html5ever.
         let ref_dom = DomTree::new();
         let ref_ul = ref_dom.new_plain_html_element(local_name!("ul"), false);
-        let ctx_name = QualName::new(None, html_ns(), local_name!("ul"));
+        let ctx_name = QualName::new(None, ns!(html), local_name!("ul"));
         let parsed = diting_dom::parse_fragment_without_dsd_with_context(&html, ctx_name);
         ref_dom.import_children_from(ref_ul, &parsed, parsed.fragment_root());
         assert_eq!(

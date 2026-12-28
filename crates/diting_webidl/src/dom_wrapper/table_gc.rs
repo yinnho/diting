@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
 use v8::Local;
 
 /// Minimal non-cryptographic Fx-style hasher for internal `i32` node-ID sets
@@ -35,8 +36,8 @@ impl Hasher for FxIntHasher {
 type FxIntSet = HashSet<i32, BuildHasherDefault<FxIntHasher>>;
 
 use super::table::{
-    DomWrapperTable, WrapperSlot, with_fast_dom_tree, with_wrappers_ref, with_wrappers_ref_mut,
-    wrapper_demote_nids, wrapper_promote_nids,
+    DomWrapperTable, WrapperSlot, fast_ptrs_from_iso, with_fast_dom_tree, with_wrappers_ref,
+    with_wrappers_ref_mut, wrapper_demote_nids, wrapper_promote_nids,
 };
 use super::{KNOWN_HTML_TAGS, html_tag_pair, istr};
 use crate::dom_direct::{DirectDom, with_dom_tree_ref};
@@ -86,8 +87,80 @@ impl DomWrapperTable {
         }
     }
 
+    /// True if `nid` currently maps to a live wrapper. Cleans up dead weak
+    /// slots in place, and lazily upgrades any surviving unarmed `Weak` wrapper
+    /// to `WeakArmed` so it notifies `pending_gc` when JS eventually drops it.
+    #[inline]
+    pub(super) fn is_live_or_arm(&mut self, nid: i32) -> bool {
+        if let Some(idx) = Self::dense_index(nid) {
+            let Some(slot_opt) = self.dense.get_mut(idx) else {
+                return false;
+            };
+            let Some((stored_nid, slot)) = slot_opt.as_ref() else {
+                return false;
+            };
+            if *stored_nid != nid {
+                return false;
+            }
+            match slot {
+                WrapperSlot::Strong(_) => return true,
+                WrapperSlot::WeakArmed(w) => {
+                    if !w.is_empty() {
+                        return true;
+                    }
+                    *slot_opt = None;
+                    return false;
+                }
+                WrapperSlot::Weak(w) => {
+                    if w.is_empty() {
+                        *slot_opt = None;
+                        return false;
+                    }
+                    let pg = Rc::clone(&self.pending_gc);
+                    let armed = w.clone_with_guaranteed_finalizer(Box::new(move || {
+                        diting_runtime::op_reg::guard_v8_boundary((), || {
+                            pg.push(nid);
+                        });
+                    }));
+                    *slot_opt = Some((nid, WrapperSlot::WeakArmed(armed)));
+                    return true;
+                }
+            }
+        }
+        let upgrade_armed = match self.overflow.get(&nid) {
+            Some(WrapperSlot::Strong(_)) => return true,
+            Some(WrapperSlot::WeakArmed(w)) => {
+                if !w.is_empty() {
+                    return true;
+                }
+                self.overflow.remove(&nid);
+                return false;
+            }
+            Some(WrapperSlot::Weak(w)) => {
+                if w.is_empty() {
+                    self.overflow.remove(&nid);
+                    return false;
+                }
+                let pg = Rc::clone(&self.pending_gc);
+                Some(w.clone_with_guaranteed_finalizer(Box::new(move || {
+                    diting_runtime::op_reg::guard_v8_boundary((), || {
+                        pg.push(nid);
+                    });
+                })))
+            }
+            None => return false,
+        };
+        if let Some(armed) = upgrade_armed {
+            self.overflow.insert(nid, WrapperSlot::WeakArmed(armed));
+            return true;
+        }
+        false
+    }
+
     /// Stackless preorder live-wrapper scan over an already-borrowed `DomReadView`
-    /// (zero `Vec` allocation when `!has_shadow && !has_tmpl`).
+    /// (zero `Vec` allocation when `!has_shadow && !has_tmpl`), optionally
+    /// recording visited `nid`s into `visited_out` so callers can purge
+    /// `creation_realms` without a second tree traversal.
     pub(super) fn has_live_in_subtree_view(
         &mut self,
         view: &diting_dom::DomReadView<'_>,
@@ -95,6 +168,7 @@ impl DomWrapperTable {
         pinned: Option<&HashSet<i32>>,
         has_shadow: bool,
         has_tmpl: bool,
+        mut visited_out: Option<&mut Vec<i32>>,
     ) -> bool {
         if root < 0 {
             return false;
@@ -110,33 +184,51 @@ impl DomWrapperTable {
                     break;
                 }
                 let n = cur.raw() as i32;
-                if self.is_live(n) || pinned.is_some_and(|p| p.contains(&n)) {
+                if self.is_live_or_arm(n) || pinned.is_some_and(|p| p.contains(&n)) {
                     return true;
                 }
-                if let Some(child) = view.get(cur).and_then(|nd| nd.first_child)
+                if let Some(ref mut out) = visited_out {
+                    out.push(n);
+                }
+                let Some(cur_node) = view.get(cur) else {
+                    break;
+                };
+                if let Some(child) = cur_node.first_child
                     && child != cur
                 {
                     cur = child;
                     continue;
                 }
+                if cur == root_id {
+                    break;
+                }
+                if let Some(next) = cur_node.next_sibling
+                    && next != cur
+                {
+                    cur = next;
+                    continue;
+                }
+                let mut parent = cur_node.parent;
                 loop {
-                    if cur == root_id {
+                    let Some(p) = parent else {
+                        cur = root_id;
+                        break;
+                    };
+                    if p == root_id {
+                        cur = root_id;
                         break;
                     }
-                    let node = view.get(cur);
-                    if let Some(next) = node.and_then(|nd| nd.next_sibling)
-                        && next != cur
+                    let Some(pnode) = view.get(p) else {
+                        cur = root_id;
+                        break;
+                    };
+                    if let Some(next) = pnode.next_sibling
+                        && next != p
                     {
                         cur = next;
                         break;
                     }
-                    match node.and_then(|nd| nd.parent) {
-                        Some(p) if p != cur => cur = p,
-                        _ => {
-                            cur = root_id;
-                            break;
-                        }
-                    }
+                    parent = pnode.parent.filter(|&gp| gp != p);
                 }
                 if cur == root_id {
                     break;
@@ -151,8 +243,11 @@ impl DomWrapperTable {
                 continue;
             }
             let n = id.raw() as i32;
-            if self.is_live(n) || pinned.is_some_and(|p| p.contains(&n)) {
+            if self.is_live_or_arm(n) || pinned.is_some_and(|p| p.contains(&n)) {
                 return true;
+            }
+            if let Some(ref mut out) = visited_out {
+                out.push(n);
             }
             let Some(node) = view.get(id) else {
                 continue;
@@ -558,7 +653,6 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
     let Some(dom_tree) = state.dom_tree.borrow().clone() else {
         return false;
     };
-    let dom = DirectDom(&dom_tree);
     let mo_pinned = {
         let core = state.dom_core.borrow();
         if core.mo_has_pending_records() {
@@ -589,22 +683,40 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
     let mut deferred_mo: Vec<i32> = Vec::new();
     let mut checked_roots: FxIntSet =
         HashSet::with_capacity_and_hasher(pending.len().min(64), BuildHasherDefault::default());
-    let mut roots_to_free: Vec<i32> = Vec::new();
-    {
+    let mut roots_to_free: Vec<diting_dom::NodeId> = Vec::new();
+    let mut cr_buf: Vec<i32> = Vec::new();
+    let had_shadow_or_tmpl = {
         let view = dom_tree.read_view();
-        let doc_nid = dom_tree.document().raw() as i32;
+        let doc_nid = view.document().raw() as i32;
         let has_shadow = view.has_shadow_roots();
         let has_tmpl = view.has_template_hosts();
         let mut tbl = state.dom_wrappers.borrow_mut();
         let has_cr = tbl.creation_realms.has_any_tracked_nodes_or_attrs();
         let mut last_parent: i32 = -1;
+        let mut last_root: i32 = -1;
         for nid in pending {
-            if nid < 0 || tbl.is_live(nid) {
+            if nid < 0 {
                 continue;
             }
             let Some(node) = view.get(diting_dom::NodeId::new(nid as u32)) else {
+                // Node already freed: clear any stale dead weak slot without arming.
+                let _ = tbl.is_live_or_arm(nid);
                 continue;
             };
+            // Fast short-circuit for siblings/children of a root already checked
+            // in this pass (skipping `is_live_or_arm`, ancestor walk, and hashing).
+            if !has_shadow
+                && !has_tmpl
+                && let Some(p) = node.parent
+            {
+                let p_raw = p.raw() as i32;
+                if p_raw == last_parent || p_raw == last_root {
+                    continue;
+                }
+            }
+            if tbl.is_live_or_arm(nid) {
+                continue;
+            }
             // Fast path for unnested detached leaves & sibling-leaf dedup.
             let root = if !has_shadow && !has_tmpl {
                 if node.parent.is_none() && node.first_child.is_none() {
@@ -619,16 +731,13 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
                     if has_cr {
                         tbl.creation_realms.purge_single_nid(nid);
                     }
-                    roots_to_free.push(nid);
+                    roots_to_free.push(diting_dom::NodeId::new(nid as u32));
                     continue;
                 }
                 match node.parent {
                     None => nid,
                     Some(p) => {
                         let p_raw = p.raw() as i32;
-                        if p_raw == last_parent {
-                            continue;
-                        }
                         last_parent = p_raw;
                         dom_subtree_root_view(&view, p_raw, false, false)
                     }
@@ -643,30 +752,40 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
                 }
                 dom_subtree_root_view(&view, nid, has_shadow, has_tmpl)
             };
+            last_root = root;
             if !checked_roots.insert(root) || root == doc_nid || tbl.is_iframe_root(root) {
                 continue;
             }
-            if !tbl.has_live_in_subtree_view(&view, root, mo_pinned.as_ref(), has_shadow, has_tmpl)
-            {
+            cr_buf.clear();
+            let visited_arg = has_cr.then_some(&mut cr_buf);
+            if !tbl.has_live_in_subtree_view(
+                &view,
+                root,
+                mo_pinned.as_ref(),
+                has_shadow,
+                has_tmpl,
+                visited_arg,
+            ) {
                 tbl.remove_doc_root_nid(root);
                 if has_cr {
-                    tbl.creation_realms
-                        .purge_subtree_in_view(&view, root, has_shadow, has_tmpl);
+                    tbl.creation_realms.purge_nids_slice(&cr_buf);
                 }
-                roots_to_free.push(root);
+                roots_to_free.push(diting_dom::NodeId::new(root as u32));
             } else if mo_pinned.is_some()
-                && !tbl.has_live_in_subtree_view(&view, root, None, has_shadow, has_tmpl)
+                && !tbl.has_live_in_subtree_view(&view, root, None, has_shadow, has_tmpl, None)
             {
                 deferred_mo.push(root);
             }
         }
-    }
-    let mut freed_any = false;
-    for root in roots_to_free {
-        if dom.free_subtree(root) {
-            freed_any = true;
-        }
-    }
+        has_shadow || has_tmpl
+    };
+    let freed_any = if roots_to_free.is_empty() {
+        false
+    } else if had_shadow_or_tmpl && roots_to_free.len() == 1 {
+        DirectDom(&dom_tree).free_subtree(roots_to_free[0].raw() as i32)
+    } else {
+        dom_tree.free_detached_subtrees_bulk(&roots_to_free)
+    };
     if freed_any {
         let host = state.layout_host.borrow().clone();
         if let Some(host) = host {
@@ -765,7 +884,10 @@ pub(crate) fn wrapper_demote_subtrees(scope: &mut v8::PinScope<'_, '_>, roots: &
     }
     let all = with_dom_tree_ref(scope, |dom| collect_subtrees_nids(dom, roots))
         .unwrap_or_else(|| roots.to_vec());
-    wrapper_demote_nids(scope, &all);
+    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+        tbl.borrow_mut()
+            .demote_nids_with_roots(scope, &all, Some(roots));
+    });
     queue_detached_roots_for_gc(scope, roots);
 }
 
@@ -861,17 +983,22 @@ pub(crate) fn resolve_fast_wrap_template<'s>(
 }
 
 /// Zero-`ContextScope`, zero-`drain_pending_gc` element wrapper for hot live
-/// `HTMLCollection` indexed traversal (`hc_idx_getter`): uses `owner_nid` to
-/// resolve the owning tree root in minimal parent hops and inserts directly
-/// into `DomWrapperTable` without bumping `dom_mutation_epoch`.
+/// `HTMLCollection` indexed traversal (`hc_idx_getter`): uses `IsolateFastPtrs`
+/// in a single hop to read `DomTree` and `DomWrapperTable` directly without
+/// extra `get_data(0)` or `DomTree::document()` double borrows.
 #[inline]
 pub(crate) fn try_wrap_hc_elem_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     nid: i32,
     owner_nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let (tag_id, in_main_doc, root_nid) = with_fast_dom_tree(scope, |h| {
-        let rv = h.0.read_view();
+    #[inline]
+    fn inspect_hc_node(
+        dom: &diting_dom::DomTree,
+        nid: i32,
+        owner_nid: i32,
+    ) -> Option<(u8, bool, i32)> {
+        let rv = dom.read_view();
         let id = diting_dom::NodeId::new(nid as u32);
         let node = rv.get(id)?;
         let tag_id = match &node.data {
@@ -892,7 +1019,7 @@ pub(crate) fn try_wrap_hc_elem_fast<'s>(
         };
         let has_shadow = rv.has_shadow_roots();
         let has_tmpl = rv.has_template_hosts();
-        let doc_nid = h.0.document().raw() as i32;
+        let doc_nid = rv.document().raw() as i32;
         let start = if owner_nid >= 0 && rv.get(diting_dom::NodeId::new(owner_nid as u32)).is_some()
         {
             owner_nid
@@ -901,7 +1028,43 @@ pub(crate) fn try_wrap_hc_elem_fast<'s>(
         };
         let root_nid = dom_subtree_root_view(&rv, start, has_shadow, has_tmpl);
         Some((tag_id, root_nid == doc_nid, root_nid))
-    })??;
+    }
+
+    if let Some(fp) = fast_ptrs_from_iso(scope) {
+        let st_ptr = fp.realm_state.get();
+        let w_ptr = fp.wrappers.get();
+        if !st_ptr.is_null() && !w_ptr.is_null() {
+            // SAFETY: `fp.alive && fp.active` guarantees both pointers are valid
+            // for the active realm turn.
+            let st = unsafe { &*st_ptr };
+            let tbl = unsafe { &*w_ptr };
+            let (tag_id, in_main_doc, root_nid) = {
+                let dom_g = st.dom_tree.borrow();
+                inspect_hc_node(dom_g.as_ref()?, nid, owner_nid)?
+            };
+            let (tmpl, is_strong) = tbl.borrow().resolve_wrap_template_inner(
+                scope,
+                nid,
+                tag_id,
+                None,
+                in_main_doc,
+                root_nid,
+            )?;
+            let brand =
+                super::dom_brand_with_tag(super::DOM_BRAND_ELEMENT | super::DOM_BRAND_HTML, tag_id);
+            let el = super::alloc_dom_node_from_template(scope, tmpl, nid, brand)?;
+            let mut t = tbl.borrow_mut();
+            if is_strong {
+                t.insert_strong(scope, nid, el);
+            } else {
+                t.insert_weak(scope, nid, el);
+            }
+            return Some(el);
+        }
+    }
+
+    let (tag_id, in_main_doc, root_nid) =
+        with_fast_dom_tree(scope, |h| inspect_hc_node(h.0, nid, owner_nid))??;
     let (tmpl, is_strong) =
         resolve_fast_wrap_template(scope, nid, tag_id, None, in_main_doc, root_nid)?;
     let brand = super::dom_brand_with_tag(super::DOM_BRAND_ELEMENT | super::DOM_BRAND_HTML, tag_id);

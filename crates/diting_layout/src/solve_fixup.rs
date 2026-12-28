@@ -24,11 +24,15 @@ use crate::float_lines;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::replaced::{bust_subtree_cache, taffy_depth};
 
+#[path = "solve_fixup_static.rs"]
+pub(crate) mod static_pos_fast;
+pub(crate) use static_pos_fast::{
+    StaticHarvestPlan, apply_post_solve_static_positions, collect_candidate_img_nodes,
+    composed_preorder_cmp, plan_static_positions, render_children_fast, sort_reparents_fast,
+};
+
 pub(crate) trait StyleLookup {
     fn get_style(&self, id: &NodeId) -> Option<&ComputedStyle>;
-    fn contains_style(&self, id: &NodeId) -> bool {
-        self.get_style(id).is_some()
-    }
     fn style_len(&self) -> usize;
     fn any_style(&self, f: impl FnMut(&ComputedStyle) -> bool) -> bool;
 }
@@ -36,10 +40,6 @@ impl StyleLookup for HashMap<NodeId, ComputedStyle> {
     #[inline]
     fn get_style(&self, id: &NodeId) -> Option<&ComputedStyle> {
         self.get(id)
-    }
-    #[inline]
-    fn contains_style(&self, id: &NodeId) -> bool {
-        self.contains_key(id)
     }
     #[inline]
     fn style_len(&self) -> usize {
@@ -54,10 +54,6 @@ impl StyleLookup for crate::style_tree::SharedStyleMap {
     #[inline]
     fn get_style(&self, id: &NodeId) -> Option<&ComputedStyle> {
         self.get(id).map(std::sync::Arc::as_ref)
-    }
-    #[inline]
-    fn contains_style(&self, id: &NodeId) -> bool {
-        self.contains_key(id)
     }
     #[inline]
     fn style_len(&self) -> usize {
@@ -78,9 +74,9 @@ pub(crate) struct SolveAborted;
 
 #[derive(Clone, Copy)]
 pub(crate) struct AbsNodeState {
-    rect: Rect,
-    child_base: (f32, f32),
-    child_cb: (f32, f32),
+    pub(crate) rect: Rect,
+    pub(crate) child_base: (f32, f32),
+    pub(crate) child_cb: (f32, f32),
 }
 
 #[inline]
@@ -93,18 +89,18 @@ fn translate_px_static(l: &diting_css::Length, basis: f32) -> f32 {
     }
 }
 
-/// Resolve one Taffy node's absolute border-box rect by walking ONLY its
-/// ancestor chain (`O(depth)`), memoized across calls.
-pub(crate) fn resolve_abs_rect_chain<S: StyleLookup>(
+/// Resolve one Taffy node's absolute border-box state (`rect`, `child_base`,
+/// `child_cb`) by walking ONLY its ancestor chain (`O(depth)`), memoized across calls.
+pub(crate) fn resolve_abs_state_chain<S: StyleLookup>(
     taffy_tree: &TaffyTree<TextLeaf>,
     styles: &S,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     target: diting_taffy::tree::NodeId,
     memo: &mut FxHashMap<diting_taffy::tree::NodeId, AbsNodeState>,
-) -> Option<Rect> {
-    if let Some(st) = memo.get(&target) {
-        return Some(st.rect);
+) -> Option<AbsNodeState> {
+    if let Some(&st) = memo.get(&target) {
+        return Some(st);
     }
     let mut chain: Vec<diting_taffy::tree::NodeId> = Vec::with_capacity(24);
     let mut cur = target;
@@ -164,7 +160,20 @@ pub(crate) fn resolve_abs_rect_chain<S: StyleLookup>(
         offset = child_base;
         cb = child_cb;
     }
-    memo.get(&target).map(|st| st.rect)
+    memo.get(&target).copied()
+}
+
+/// Resolve one Taffy node's absolute border-box rect by walking ONLY its
+/// ancestor chain (`O(depth)`), memoized across calls.
+pub(crate) fn resolve_abs_rect_chain<S: StyleLookup>(
+    taffy_tree: &TaffyTree<TextLeaf>,
+    styles: &S,
+    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
+    target: diting_taffy::tree::NodeId,
+    memo: &mut FxHashMap<diting_taffy::tree::NodeId, AbsNodeState>,
+) -> Option<Rect> {
+    resolve_abs_state_chain(taffy_tree, styles, node_map, icb_node, target, memo).map(|st| st.rect)
 }
 
 pub(crate) fn oof_parent_rel_rect<S: StyleLookup>(
@@ -186,62 +195,26 @@ pub(crate) fn oof_parent_rel_rect<S: StyleLookup>(
     Some((pr.x - cx, pr.y - cy, pr.width, pr.height))
 }
 
-fn find_oof_cb_tnid<S: StyleLookup>(
-    view: &diting_dom::DomReadView<'_>,
-    styles: &S,
-    dom_of: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
-    icb_node: diting_taffy::tree::NodeId,
-    dom_id: NodeId,
-    fixed: bool,
-) -> diting_taffy::tree::NodeId {
-    let mut cur = view.get(dom_id).and_then(|n| n.parent);
-    while let Some(nid) = cur {
-        if let Some(anc) = styles.get_style(&nid)
-            && (anc.creates_fixed_containing_block()
-                || (!fixed
-                    && matches!(
-                        anc.position,
-                        Some(PositionMode::Relative | PositionMode::Absolute | PositionMode::Fixed)
-                    )))
-        {
-            break;
-        }
-        cur = view.get(nid).and_then(|n| n.parent);
-    }
-    cur.and_then(|d| dom_of.get(&d).copied())
-        .unwrap_or(icb_node)
-}
-
-/// Harvest static positions for `candidates` (full `node_map` on cold solve, or
-/// spliced subtree nodes on incremental solve) into `static_pos`. Returns `true`
-/// when a pre-reparent Taffy layout pass ran.
+/// Run the pre-reparent Taffy layout pass and harvest static positions for a
+/// pre-filtered `needs_static` list into `static_pos`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn harvest_static_positions_into<S: StyleLookup>(
+pub(crate) fn harvest_needs_static_into<S: StyleLookup>(
     tree: &DomTree,
     styles: &S,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
-    candidates: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     dom_of_ext: Option<&FxHashMap<NodeId, diting_taffy::tree::NodeId>>,
     icb_node: diting_taffy::tree::NodeId,
     available: Size<AvailableSpace>,
+    needs_static: &[(
+        diting_taffy::tree::NodeId,
+        NodeId,
+        diting_taffy::tree::NodeId,
+    )],
     static_pos: &mut HashMap<NodeId, (f32, f32)>,
 ) -> bool {
-    let raw_candidates: Vec<(diting_taffy::tree::NodeId, NodeId)> = candidates
-        .iter()
-        .filter(|(_, dom_id)| {
-            styles.get_style(dom_id).is_some_and(|s| {
-                matches!(
-                    s.position,
-                    Some(PositionMode::Absolute | PositionMode::Fixed)
-                ) && ((s.left.is_none() && s.right.is_none())
-                    || (s.top.is_none() && s.bottom.is_none()))
-            })
-        })
-        .map(|(t, d)| (*t, *d))
-        .collect();
-    if raw_candidates.is_empty() {
+    if needs_static.is_empty() {
         return false;
     }
     let dom_of_owned;
@@ -253,50 +226,6 @@ pub(crate) fn harvest_static_positions_into<S: StyleLookup>(
         }
     };
     let view = tree.read_view();
-    let needs_static: Vec<(
-        diting_taffy::tree::NodeId,
-        NodeId,
-        diting_taffy::tree::NodeId,
-    )> = raw_candidates
-        .into_iter()
-        .filter_map(|(tnid, dom_id)| {
-            let fixed = styles
-                .get_style(&dom_id)
-                .is_some_and(|s| s.position == Some(PositionMode::Fixed));
-            let cb_tnid = find_oof_cb_tnid(&view, styles, dom_of, icb_node, dom_id, fixed);
-            if taffy_tree.parent(tnid) == Some(cb_tnid) {
-                let parent_style = view
-                    .get(dom_id)
-                    .and_then(|n| n.parent)
-                    .and_then(|pd| styles.get_style(&pd));
-                let needs_align_fixup = match parent_style.and_then(|p| p.display) {
-                    Some(CssDisplay::Grid) => true,
-                    Some(CssDisplay::Flex) => styles.get_style(&dom_id).is_some_and(|st| {
-                        if st.align_self.is_none() {
-                            return false;
-                        }
-                        let column = matches!(
-                            parent_style.and_then(|p| p.flex_direction),
-                            Some(CssFlexDirection::Column | CssFlexDirection::ColumnReverse)
-                        );
-                        if column {
-                            st.left.is_none() && st.right.is_none()
-                        } else {
-                            st.top.is_none() && st.bottom.is_none()
-                        }
-                    }),
-                    _ => false,
-                };
-                if !needs_align_fixup {
-                    return None;
-                }
-            }
-            Some((tnid, dom_id, cb_tnid))
-        })
-        .collect();
-    if needs_static.is_empty() {
-        return false;
-    }
     let laid_out = taffy_tree
         .compute_layout_with_block_measure(icb_node, available, |inputs, id, ctx, style, block| {
             float_lines::measure_node(fonts, inputs, id, ctx, style, block)
@@ -327,7 +256,7 @@ pub(crate) fn harvest_static_positions_into<S: StyleLookup>(
             resolve_abs_rect_chain(taffy_tree, styles, node_map, icb_node, n, &mut chain_memo)
         }
     };
-    for &(tnid, dom_id, cb_tnid) in &needs_static {
+    for &(tnid, dom_id, cb_tnid) in needs_static {
         if let Some(r) = rect_of(tnid) {
             let cb_orig = if cb_tnid == icb_node {
                 (0.0, 0.0)
@@ -338,7 +267,7 @@ pub(crate) fn harvest_static_positions_into<S: StyleLookup>(
         }
     }
     // #188-2 (blitz#977): self-alignment of out-of-flow boxes inside flex/grid parents.
-    for &(tnid, dom_id, cb_tnid) in &needs_static {
+    for &(tnid, dom_id, cb_tnid) in needs_static {
         let (Some(style), Some(parent_dom), Some(entry)) = (
             styles.get_style(&dom_id),
             view.get(dom_id).and_then(|n| n.parent),
@@ -455,7 +384,9 @@ pub(crate) fn reparent_out_of_flow_subset<S: StyleLookup>(
                 if style.position != Some(PositionMode::Absolute) && !fixed {
                     return None;
                 }
-                let target = find_oof_cb_tnid(&view, styles, dom_of, icb_node, *dom_id, fixed);
+                let target = static_pos_fast::find_oof_cb_tnid(
+                    &view, styles, dom_of, icb_node, *dom_id, fixed,
+                );
                 let current = taffy_tree.parent(*taffy_nid)?;
                 (current != target).then_some((*taffy_nid, target))
             })
@@ -464,60 +395,7 @@ pub(crate) fn reparent_out_of_flow_subset<S: StyleLookup>(
     if reparents.is_empty() {
         return;
     }
-    if reparents.len() > 1 {
-        let mut rank: FxHashMap<NodeId, usize> = FxHashMap::default();
-        const MAX_FIXUP_WALK_DEPTH: usize = 512;
-        fn preorder_plain(
-            view: &diting_dom::DomReadView<'_>,
-            id: NodeId,
-            rank: &mut FxHashMap<NodeId, usize>,
-            ctr: &mut usize,
-            depth: usize,
-        ) {
-            if depth >= MAX_FIXUP_WALK_DEPTH {
-                return;
-            }
-            rank.insert(id, *ctr);
-            *ctr += 1;
-            let mut child = view.get(id).and_then(|n| n.first_child);
-            while let Some(cid) = child {
-                preorder_plain(view, cid, rank, ctr, depth + 1);
-                child = view.get(cid).and_then(|n| n.next_sibling);
-            }
-        }
-        fn preorder_composed(
-            tree: &DomTree,
-            id: NodeId,
-            rank: &mut FxHashMap<NodeId, usize>,
-            ctr: &mut usize,
-            depth: usize,
-        ) {
-            if depth >= MAX_FIXUP_WALK_DEPTH {
-                return;
-            }
-            rank.insert(id, *ctr);
-            *ctr += 1;
-            for child in render_children(tree, id) {
-                preorder_composed(tree, child, rank, ctr, depth + 1);
-            }
-        }
-        let mut ctr = 0usize;
-        for &root_id in roots {
-            if !tree.subtree_has_shadow_roots(root_id) {
-                let view = tree.read_view();
-                preorder_plain(&view, root_id, &mut rank, &mut ctr, 0);
-            } else {
-                preorder_composed(tree, root_id, &mut rank, &mut ctr, 0);
-            }
-        }
-        reparents.sort_by_key(|(taffy_nid, _)| {
-            node_map
-                .get(taffy_nid)
-                .and_then(|d| rank.get(d))
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
-    }
+    sort_reparents_fast(tree, node_map, roots, &mut reparents);
     for (node, target) in reparents {
         if let Some(old) = taffy_tree.parent(node) {
             let _ = taffy_tree.remove_child(old, node);

@@ -345,31 +345,31 @@ pub(crate) fn store_iframe_viewport(
 /// geometry caches owned by an unloaded or navigated iframe rooted at `old_root`.
 #[cfg(feature = "screenshot")]
 pub(crate) fn purge_iframe_caches(gs: &JsState, old_root: NodeId) {
-    let drop_layout_slot = gs
+    if gs
         .iframe_layout_cache
         .borrow()
         .as_ref()
-        .is_some_and(|(_, r, ..)| *r == old_root);
-    if drop_layout_slot {
+        .is_some_and(|(_, r, ..)| *r == old_root)
+    {
         *gs.iframe_layout_cache.borrow_mut() = None;
     }
-    let drop_style_slot = gs
+    if gs
         .iframe_style_cache
         .borrow()
         .as_ref()
-        .is_some_and(|(_, r, ..)| *r == old_root);
-    if drop_style_slot {
+        .is_some_and(|(_, r, ..)| *r == old_root)
+    {
         *gs.iframe_style_cache.borrow_mut() = None;
     }
     gs.iframe_vp_cache.borrow_mut().remove(&old_root);
-    *gs.iframe_sheet_parse_cache.borrow_mut() = None;
+    // Keep Tier 2 `gs.iframe_sheet_parse_cache` across iframe reload/teardown
+    // (content-addressed, zero DOM refs; reclaimed by `release_layout_quiet`).
     gs.incremental_sessions.borrow_mut().purge_iframe(old_root);
-    {
-        let mut snap = gs.scroll_snap_css_cache.borrow_mut();
-        if snap.1.is_some_and(|(r, ..)| r == old_root) {
-            snap.1 = None;
-        }
+    let mut snap = gs.scroll_snap_css_cache.borrow_mut();
+    if snap.1.is_some_and(|(r, ..)| r == old_root) {
+        snap.1 = None;
     }
+    drop(snap);
     purge_thread_iframe_caches_for_root(old_root);
     if let Some(dom) = gs.dom.as_ref() {
         dom.invalidate_iframe_subtree_caches(old_root);
@@ -409,51 +409,33 @@ struct IframeGeomCacheEntry {
 fn iframe_geom_collect_digest(styles: &HashMap<NodeId, diting_css::ComputedStyle>) -> u64 {
     use std::hash::{Hash, Hasher};
     let hash_len = |l: diting_css::Length, h: &mut rustc_hash::FxHasher| match l {
-        diting_css::Length::Px(v) => {
-            1u8.hash(h);
-            v.to_bits().hash(h);
-        }
-        diting_css::Length::Percent(v) => {
-            2u8.hash(h);
-            v.to_bits().hash(h);
-        }
-        diting_css::Length::Calc { percent, px } => {
-            3u8.hash(h);
-            percent.to_bits().hash(h);
-            px.to_bits().hash(h);
-        }
-        _ => {
-            0u8.hash(h);
-        }
+        diting_css::Length::Px(v) => (1u8, v.to_bits()).hash(h),
+        diting_css::Length::Percent(v) => (2u8, v.to_bits()).hash(h),
+        diting_css::Length::Calc { percent, px } => (3u8, percent.to_bits(), px.to_bits()).hash(h),
+        _ => 0u8.hash(h),
     };
-    let mut sum = 0u64;
-    let mut xor = 0u64;
+    let (mut sum, mut xor) = (0u64, 0u64);
     for (&id, st) in styles {
-        let tf = st.effective_transform();
-        let has_3d = st.transform_3d.is_some();
-        let low_op = st.opacity.is_some_and(|o| o < 1.0);
-        let has_filter = st.filter.is_some();
+        let (tf, has_3d, low_op, has_filter) = (
+            st.effective_transform(),
+            st.transform_3d.is_some(),
+            st.opacity.is_some_and(|o| o < 1.0),
+            st.filter.is_some(),
+        );
         if tf.is_none() && !has_3d && !low_op && !has_filter && st.z_index.is_none() {
             continue;
         }
         let mut h = rustc_hash::FxHasher::default();
         id.raw().hash(&mut h);
         if let Some(m) = tf {
-            m.a.to_bits().hash(&mut h);
-            m.b.to_bits().hash(&mut h);
-            m.c.to_bits().hash(&mut h);
-            m.d.to_bits().hash(&mut h);
+            (m.a.to_bits(), m.b.to_bits(), m.c.to_bits(), m.d.to_bits()).hash(&mut h);
             hash_len(m.tx, &mut h);
             hash_len(m.ty, &mut h);
         }
         if let Some(ref m3) = st.transform_3d {
-            for v in m3.iter() {
-                v.to_bits().hash(&mut h);
-            }
+            m3.iter().for_each(|v| v.to_bits().hash(&mut h));
         }
-        low_op.hash(&mut h);
-        has_filter.hash(&mut h);
-        st.z_index.hash(&mut h);
+        (low_op, has_filter, st.z_index).hash(&mut h);
         let v = h.finish();
         sum = sum.wrapping_add(v);
         xor ^= v.rotate_left(17);
@@ -489,16 +471,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static IFRAME_SHEET_FAST_CACHE: std::cell::RefCell<Vec<(IframeSheetFastKey, IframeSheetFastVal)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static IFRAME_CSS_PARSE_LRU: std::cell::RefCell<Vec<(u64, super::super::state::ParsedShadowSheet)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(feature = "screenshot")]
 pub(super) fn clear_thread_iframe_caches() {
-    IFRAME_GEOM_CACHE.with(|c| {
-        *c.borrow_mut() = None;
-    });
-    IFRAME_SHEET_FAST_CACHE.with(|c| {
-        c.borrow_mut().clear();
-    });
+    IFRAME_GEOM_CACHE.with(|c| *c.borrow_mut() = None);
+    IFRAME_SHEET_FAST_CACHE.with(|c| c.borrow_mut().clear());
+    IFRAME_CSS_PARSE_LRU.with(|c| c.borrow_mut().clear());
     sheet_cache::clear_iframe_sheet_scan_cache();
     super::svg_geom::clear_thread_svg_geom_cache();
 }
@@ -557,8 +538,20 @@ fn iframe_parse_css(
         .iframe_sheet_parse_cache
         .borrow()
         .as_ref()
-        .and_then(|(k, arc)| (*k == key).then(|| std::sync::Arc::clone(arc)))
+        .and_then(|(k, a)| (*k == key).then(|| std::sync::Arc::clone(a)))
     {
+        return (key, hit);
+    }
+    if let Some(hit) = IFRAME_CSS_PARSE_LRU.with(|c| {
+        let mut v = c.borrow_mut();
+        v.iter().position(|(k, _)| *k == key).map(|pos| {
+            let entry = v.remove(pos);
+            let arc = std::sync::Arc::clone(&entry.1);
+            v.push(entry);
+            arc
+        })
+    }) {
+        *gs.iframe_sheet_parse_cache.borrow_mut() = Some((key, std::sync::Arc::clone(&hit)));
         return (key, hit);
     }
     *gs.iframe_sheet_parse_cache.borrow_mut() = None;
@@ -570,6 +563,13 @@ fn iframe_parse_css(
             &gs.media_overrides,
         );
         std::sync::Arc::new((rules, keyframes, diting_css::props::registry_snapshot()))
+    });
+    IFRAME_CSS_PARSE_LRU.with(|c| {
+        let mut v = c.borrow_mut();
+        if v.len() >= 16 {
+            v.remove(0);
+        }
+        v.push((key, std::sync::Arc::clone(&parsed)));
     });
     *gs.iframe_sheet_parse_cache.borrow_mut() = Some((key, std::sync::Arc::clone(&parsed)));
     (key, parsed)
@@ -951,7 +951,8 @@ fn ensure_iframe_layout_inc(
     *gs.iframe_style_cache.borrow_mut() = None;
     let fonts = diting_layout::diting_fonts::font_book();
     let sb_hidden = gs.scrollbars_hidden.get() || no_scroll;
-    let trace = std::env::var_os("DITING_LAYOUT_TRACE").is_some();
+    static TRACE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace = *TRACE_ON.get_or_init(|| std::env::var_os("DITING_LAYOUT_TRACE").is_some());
     let t0 = trace.then(std::time::Instant::now);
     let ink = super::super::fonts::with_doc_web_fonts_keyed(
         gs,

@@ -2,9 +2,8 @@
 //! `trusted_types_sinks_ext.rs` to keep both files well under the 1,500-line cap.
 
 use crate::dom_wrapper::{
-    DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
-    DOM_BRAND_TEXT, HTML_TAG_HEAD, HTML_TAG_IFRAME, HTML_TAG_LINK, HTML_TAG_SCRIPT,
-    dom_brand_tag_id, dom_node_nid_and_brand,
+    DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_TEXT, HTML_TAG_HEAD,
+    HTML_TAG_IFRAME, HTML_TAG_LINK, HTML_TAG_SCRIPT, dom_brand_tag_id, dom_node_nid_and_brand,
 };
 use crate::webidl::core::v8_util::{as_obj, idx_obj, prop_u32};
 use crate::webidl::dom::domcore_node::ops_obj;
@@ -90,7 +89,7 @@ pub(super) fn is_clean_tt_insert_parent(
     let Some((nid, b)) = dom_node_nid_and_brand(scope, obj) else {
         return false;
     };
-    if (b & DOM_BRAND_FRAGMENT) != 0 && (b & DOM_BRAND_SHADOW_ROOT) == 0 {
+    if (b & DOM_BRAND_FRAGMENT) != 0 {
         return true;
     }
     if (b & DOM_BRAND_ELEMENT) != 0 {

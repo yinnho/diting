@@ -6,6 +6,301 @@ use std::fmt;
 
 use super::{DomTree, DomTreeInner, Node, NodeData, NodeId};
 
+type SlotEntry = (NodeId, Vec<NodeId>);
+type ShadowSlotSnapshot = Vec<(NodeId, Vec<SlotEntry>)>;
+
+#[inline]
+fn is_html_slot_node(node: &Node) -> bool {
+    node.as_element().is_some_and(|name| {
+        name.ns == diting_html5ever::ns!(html)
+            && name.local == diting_html5ever::local_name!("slot")
+    })
+}
+
+/// Single parent-chain walk returning `(in_doc_order, connected, containing_shadow_root)`.
+/// Follows ordinary parent links to the local tree-scope root first; only
+/// crosses `ShadowRoot -> host` if the local root is a `ShadowRoot`.
+#[inline]
+fn scope_walk_inner(inner: &DomTreeInner, node: NodeId) -> (bool, bool, Option<NodeId>) {
+    let doc = inner.document;
+    let has_shadow = !inner.shadow_roots.is_empty();
+    let max_steps = inner.nodes.len();
+    let mut cur = node;
+    for _ in 0..=max_steps {
+        if cur == doc {
+            return (true, true, None);
+        }
+        let Some(cn) = inner.nodes.get(cur.index()).and_then(Option::as_ref) else {
+            return (false, false, None);
+        };
+        if let Some(p) = cn.parent {
+            cur = p;
+        } else {
+            if !has_shadow {
+                return (false, false, None);
+            }
+            let Some(sr_info) = inner.shadow_roots.get(&cur) else {
+                return (false, false, None);
+            };
+            let connected = DomTree::is_connected_inner(inner, sr_info.host);
+            return (false, connected, Some(cur));
+        }
+    }
+    (false, false, None)
+}
+
+/// True iff `root` or any same-tree descendant (without crossing shadow roots)
+/// is an HTML `<slot>` element. O(1) for leaves and Text/Comment nodes.
+fn subtree_has_html_slot_inner(inner: &DomTreeInner, root: NodeId) -> bool {
+    let Some(root_node) = inner.nodes.get(root.index()).and_then(Option::as_ref) else {
+        return false;
+    };
+    if is_html_slot_node(root_node) {
+        return true;
+    }
+    let Some(mut cur) = root_node.first_child else {
+        return false;
+    };
+    let cap = inner.nodes.len().saturating_mul(2).saturating_add(4);
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > cap {
+            return false;
+        }
+        let Some(node) = inner.nodes.get(cur.index()).and_then(Option::as_ref) else {
+            return false;
+        };
+        if is_html_slot_node(node) {
+            return true;
+        }
+        if let Some(child) = node.first_child {
+            cur = child;
+            continue;
+        }
+        loop {
+            steps += 1;
+            if steps > cap || cur == root {
+                return false;
+            }
+            let Some(cn) = inner.nodes.get(cur.index()).and_then(Option::as_ref) else {
+                return false;
+            };
+            if let Some(sib) = cn.next_sibling {
+                cur = sib;
+                break;
+            }
+            let Some(p) = cn.parent else {
+                return false;
+            };
+            cur = p;
+        }
+    }
+}
+
+/// Collect all HTML `<slot>` elements inside shadow root `sr` in tree order
+/// without allocating a full `descendants(sr)` Vec or re-borrowing `DomTree`.
+fn collect_shadow_root_slots_inner(inner: &DomTreeInner, sr: NodeId) -> Vec<NodeId> {
+    let mut slots = Vec::new();
+    let Some(sr_node) = inner.nodes.get(sr.index()).and_then(Option::as_ref) else {
+        return slots;
+    };
+    let Some(mut cur) = sr_node.first_child else {
+        return slots;
+    };
+    let cap = inner.nodes.len().saturating_mul(2).saturating_add(4);
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        let Some(node) = inner.nodes.get(cur.index()).and_then(Option::as_ref) else {
+            break;
+        };
+        if is_html_slot_node(node) {
+            slots.push(cur);
+        }
+        if let Some(child) = node.first_child {
+            cur = child;
+            continue;
+        }
+        loop {
+            steps += 1;
+            if steps > cap || cur == sr {
+                return slots;
+            }
+            let Some(cn) = inner.nodes.get(cur.index()).and_then(Option::as_ref) else {
+                return slots;
+            };
+            if let Some(sib) = cn.next_sibling {
+                cur = sib;
+                break;
+            }
+            let Some(p) = cn.parent else {
+                return slots;
+            };
+            cur = p;
+        }
+    }
+    slots
+}
+
+/// Single-borrow O(|sr| + |host_children|) snapshot of every `<slot>` in `sr`
+/// and its effective assigned nodes list.
+fn snapshot_one_shadow_root_inner(inner: &DomTreeInner, sr: NodeId) -> Vec<SlotEntry> {
+    let Some(host) = inner.shadow_roots.get(&sr).map(|info| info.host) else {
+        return Vec::new();
+    };
+    let slots = collect_shadow_root_slots_inner(inner, sr);
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let manual = inner
+        .shadow_root_flags
+        .get(&sr)
+        .is_some_and(|flags| flags.manual_slots);
+    let mut host_slottables: Vec<(NodeId, &str)> = Vec::new();
+    if let Some(host_node) = inner.nodes.get(host.index()).and_then(Option::as_ref) {
+        let mut child = host_node.first_child;
+        let cap = inner.nodes.len();
+        let mut steps = 0usize;
+        while let Some(cid) = child {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let Some(cn) = inner.nodes.get(cid.index()).and_then(Option::as_ref) else {
+                break;
+            };
+            match &cn.data {
+                NodeData::Element { .. } => {
+                    let sname = cn.get_attribute_ns("", "slot").unwrap_or("");
+                    host_slottables.push((cid, sname));
+                }
+                NodeData::Text { .. } => {
+                    host_slottables.push((cid, ""));
+                }
+                _ => {}
+            }
+            child = cn.next_sibling;
+        }
+    }
+    if manual {
+        return slots
+            .into_iter()
+            .map(|s| {
+                let assigned = inner
+                    .manual_slot_assignments
+                    .get(&s)
+                    .map(|list| {
+                        list.iter()
+                            .copied()
+                            .filter(|c| host_slottables.iter().any(|(hc, _)| hc == c))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (s, assigned)
+            })
+            .collect();
+    }
+    let mut seen_names: Vec<&str> = Vec::with_capacity(slots.len());
+    slots
+        .into_iter()
+        .map(|s| {
+            let sname = inner
+                .nodes
+                .get(s.index())
+                .and_then(Option::as_ref)
+                .and_then(|n| n.get_attribute_ns("", "name"))
+                .unwrap_or("");
+            if seen_names.contains(&sname) {
+                (s, Vec::new())
+            } else {
+                seen_names.push(sname);
+                let assigned = host_slottables
+                    .iter()
+                    .filter_map(|&(cid, cname)| (cname == sname).then_some(cid))
+                    .collect();
+                (s, assigned)
+            }
+        })
+        .collect()
+}
+
+#[inline]
+fn classify_child_node(inner: &DomTreeInner, child: NodeId, node: &Node) -> (u8, bool, bool, bool) {
+    // Returns `(leaf_kind, may_bear_name, is_head_or_frag, is_slottable)`.
+    match &node.data {
+        NodeData::Text { .. } => {
+            let kind = if node.first_child.is_none() {
+                DomTree::MUTATION_LEAF_TEXT_OR_COMMENT
+            } else {
+                DomTree::MUTATION_LEAF_COMPLEX
+            };
+            (kind, false, false, true)
+        }
+        NodeData::Comment { .. } => {
+            let kind = if node.first_child.is_none() {
+                DomTree::MUTATION_LEAF_TEXT_OR_COMMENT
+            } else {
+                DomTree::MUTATION_LEAF_COMPLEX
+            };
+            (kind, false, false, false)
+        }
+        NodeData::DocumentFragment => (DomTree::MUTATION_LEAF_COMPLEX, true, true, false),
+        NodeData::Element {
+            name,
+            attrs,
+            template_contents,
+            ..
+        } => {
+            let local = name.local.as_str();
+            let is_head = local.eq_ignore_ascii_case("head");
+            let is_leaf = node.first_child.is_none()
+                && template_contents.is_none()
+                && !inner.shadow_roots_by_host.contains_key(&child);
+            if !is_leaf {
+                return (DomTree::MUTATION_LEAF_COMPLEX, true, is_head, true);
+            }
+            let may_bear_name = attrs.iter().any(|a| {
+                a.name.ns == diting_html5ever::ns!()
+                    && matches!(a.name.local.as_str(), "id" | "name")
+                    && !a.value.is_empty()
+            });
+            let is_special = local.contains('-')
+                || matches!(
+                    local,
+                    "script"
+                        | "link"
+                        | "style"
+                        | "iframe"
+                        | "frame"
+                        | "base"
+                        | "details"
+                        | "selectedcontent"
+                        | "option"
+                        | "dialog"
+                );
+            let kind = if is_special {
+                DomTree::MUTATION_LEAF_COMPLEX
+            } else {
+                DomTree::MUTATION_LEAF_PLAIN_ELEMENT
+            };
+            (kind, may_bear_name, is_head, true)
+        }
+        _ => (DomTree::MUTATION_LEAF_COMPLEX, true, false, false),
+    }
+}
+
+#[inline]
+fn push_unique_sr(buf: &mut [Option<NodeId>; 4], len: &mut usize, sr: NodeId) {
+    if !buf[..*len].contains(&Some(sr)) && *len < buf.len() {
+        buf[*len] = Some(sr);
+        *len += 1;
+    }
+}
+
 /// The encapsulation mode recorded by a native shadow root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShadowRootMode {
@@ -461,6 +756,352 @@ impl DomTree {
         // mutation if pre-existing corruption ever violates that invariant.
         true
     }
+
+    pub const MUTATION_LEAF_COMPLEX: u8 = 0;
+    pub const MUTATION_LEAF_TEXT_OR_COMMENT: u8 = 1;
+    pub const MUTATION_LEAF_PLAIN_ELEMENT: u8 = 2;
+
+    pub const MUT_FLAG_PARENT_CONN: u16 = 1 << 0;
+    pub const MUT_FLAG_MOVED_CONN: u16 = 1 << 1;
+    pub const MUT_FLAG_PARENT_IN_DOC_ORDER: u16 = 1 << 2;
+    pub const MUT_FLAG_OLD_IN_DOC_ORDER: u16 = 1 << 3;
+    pub const MUT_FLAG_PARENT_IS_STYLE: u16 = 1 << 4;
+    pub const MUT_FLAG_PARENT_IS_HEAD: u16 = 1 << 5;
+    pub const MUT_FLAG_SELECT_PARENT: u16 = 1 << 6;
+    pub const MUT_FLAG_CHILD_IS_HEAD_OR_FRAG: u16 = 1 << 7;
+    pub const MUT_FLAG_CHILD_MAY_BEAR_NAME: u16 = 1 << 8;
+
+    /// Single-borrow pre-mutation probe for `scan_append` / `scan_insert_before`.
+    ///
+    /// Computes connectivity, document-order reachability, parent tag flags,
+    /// child leaf classification, and — ONLY when `child` can actually affect a
+    /// shadow root's slot assignments — the pre-mutation slot snapshot.
+    ///
+    /// Returns `(resolved_parent, mv, flags, leaf_kind, slot_before)`.
+    #[allow(clippy::type_complexity)]
+    pub fn probe_child_insert(
+        &self,
+        parent_or_ref: NodeId,
+        child: NodeId,
+        resolve_ref_parent: bool,
+    ) -> (
+        NodeId,
+        Option<(NodeId, Option<NodeId>, Option<NodeId>)>,
+        u16,
+        u8,
+        ShadowSlotSnapshot,
+    ) {
+        let inner = self.inner.borrow();
+        let parent = if resolve_ref_parent {
+            inner
+                .nodes
+                .get(parent_or_ref.index())
+                .and_then(Option::as_ref)
+                .and_then(|n| n.parent)
+                .unwrap_or(parent_or_ref)
+        } else {
+            parent_or_ref
+        };
+        let (parent_in_doc, parent_conn, parent_sr) = scope_walk_inner(&inner, parent);
+        let child_node = inner.nodes.get(child.index()).and_then(Option::as_ref);
+        let mv = child_node.and_then(|cn| {
+            cn.parent
+                .map(|old_p| (old_p, cn.prev_sibling, cn.next_sibling))
+        });
+        let (old_in_doc, moved_conn, old_sr) = match mv {
+            Some((old_p, _, _)) if old_p == parent => (parent_in_doc, parent_conn, parent_sr),
+            Some((old_p, _, _)) => scope_walk_inner(&inner, old_p),
+            None => {
+                if child == inner.document {
+                    (true, true, None)
+                } else if let Some(sr_info) = inner.shadow_roots.get(&child) {
+                    (
+                        false,
+                        Self::is_connected_inner(&inner, sr_info.host),
+                        Some(child),
+                    )
+                } else {
+                    (false, false, None)
+                }
+            }
+        };
+        let (parent_is_style, parent_is_head, select_parent) = inner
+            .nodes
+            .get(parent.index())
+            .and_then(Option::as_ref)
+            .and_then(Node::as_element)
+            .map_or((false, false, false), |el| {
+                let l = el.local.as_str();
+                (
+                    l.eq_ignore_ascii_case("style"),
+                    l.eq_ignore_ascii_case("head"),
+                    matches!(l, "select" | "optgroup"),
+                )
+            });
+        let (leaf_kind, may_bear_name, child_is_head_or_frag, child_is_slottable) = match child_node
+        {
+            Some(cn) => classify_child_node(&inner, child, cn),
+            None => (Self::MUTATION_LEAF_COMPLEX, false, false, false),
+        };
+        let mut flags = 0u16;
+        if parent_conn {
+            flags |= Self::MUT_FLAG_PARENT_CONN;
+        }
+        if moved_conn {
+            flags |= Self::MUT_FLAG_MOVED_CONN;
+        }
+        if parent_in_doc {
+            flags |= Self::MUT_FLAG_PARENT_IN_DOC_ORDER;
+        }
+        if old_in_doc {
+            flags |= Self::MUT_FLAG_OLD_IN_DOC_ORDER;
+        }
+        if parent_is_style {
+            flags |= Self::MUT_FLAG_PARENT_IS_STYLE;
+        }
+        if parent_is_head {
+            flags |= Self::MUT_FLAG_PARENT_IS_HEAD;
+        }
+        if select_parent {
+            flags |= Self::MUT_FLAG_SELECT_PARENT;
+        }
+        if child_is_head_or_frag {
+            flags |= Self::MUT_FLAG_CHILD_IS_HEAD_OR_FRAG;
+        }
+        if may_bear_name {
+            flags |= Self::MUT_FLAG_CHILD_MAY_BEAR_NAME;
+        }
+
+        let mut slot_before = Vec::new();
+        if !inner.shadow_roots.is_empty() {
+            let mut affected = [None; 4];
+            let mut n_affected = 0usize;
+            if child_is_slottable {
+                if let Some(&sr) = inner.shadow_roots_by_host.get(&parent) {
+                    push_unique_sr(&mut affected, &mut n_affected, sr);
+                }
+                if let Some((old_p, _, _)) = mv
+                    && let Some(&sr) = inner.shadow_roots_by_host.get(&old_p)
+                {
+                    push_unique_sr(&mut affected, &mut n_affected, sr);
+                }
+            }
+            if parent_sr.is_some() || old_sr.is_some() {
+                let child_has_slot = match leaf_kind {
+                    Self::MUTATION_LEAF_TEXT_OR_COMMENT => false,
+                    Self::MUTATION_LEAF_PLAIN_ELEMENT => child_node.is_some_and(is_html_slot_node),
+                    _ => subtree_has_html_slot_inner(&inner, child),
+                };
+                if child_has_slot {
+                    if let Some(sr) = parent_sr {
+                        push_unique_sr(&mut affected, &mut n_affected, sr);
+                    }
+                    if let Some(sr) = old_sr {
+                        push_unique_sr(&mut affected, &mut n_affected, sr);
+                    }
+                }
+            }
+            if n_affected > 0 {
+                slot_before.reserve(n_affected);
+                for sr in affected[..n_affected].iter().flatten().copied() {
+                    slot_before.push((sr, snapshot_one_shadow_root_inner(&inner, sr)));
+                }
+            }
+        }
+        (parent, mv, flags, leaf_kind, slot_before)
+    }
+
+    /// Single-borrow pre-mutation probe for `scan_remove`.
+    ///
+    /// Returns `None` when `expected_parent` mismatches `child.parent`.
+    #[allow(clippy::type_complexity)]
+    pub fn probe_child_remove(
+        &self,
+        child: NodeId,
+        expected_parent: Option<NodeId>,
+    ) -> Option<(
+        Option<NodeId>,
+        Option<NodeId>,
+        Option<NodeId>,
+        u16,
+        u8,
+        ShadowSlotSnapshot,
+    )> {
+        let inner = self.inner.borrow();
+        let child_node = inner.nodes.get(child.index()).and_then(Option::as_ref);
+        let (parent_before, rm_prev, rm_next) = child_node.map_or((None, None, None), |cn| {
+            (cn.parent, cn.prev_sibling, cn.next_sibling)
+        });
+        if let Some(exp) = expected_parent
+            && parent_before != Some(exp)
+        {
+            return None;
+        }
+        let (child_in_doc, child_conn, parent_sr) = match parent_before {
+            Some(p) => scope_walk_inner(&inner, p),
+            None => {
+                if child == inner.document {
+                    (true, true, None)
+                } else if let Some(sr_info) = inner.shadow_roots.get(&child) {
+                    (
+                        false,
+                        Self::is_connected_inner(&inner, sr_info.host),
+                        Some(child),
+                    )
+                } else {
+                    (false, false, None)
+                }
+            }
+        };
+        let (parent_is_style, select_parent) = parent_before
+            .and_then(|p| inner.nodes.get(p.index()).and_then(Option::as_ref))
+            .and_then(Node::as_element)
+            .map_or((false, false), |el| {
+                let l = el.local.as_str();
+                (
+                    l.eq_ignore_ascii_case("style"),
+                    matches!(l, "select" | "optgroup"),
+                )
+            });
+        let (leaf_kind, may_bear_name, _, child_is_slottable) = match child_node {
+            Some(cn) => classify_child_node(&inner, child, cn),
+            None => (Self::MUTATION_LEAF_COMPLEX, false, false, false),
+        };
+        let mut flags = 0u16;
+        if child_conn {
+            flags |= Self::MUT_FLAG_MOVED_CONN;
+        }
+        if child_in_doc {
+            flags |= Self::MUT_FLAG_OLD_IN_DOC_ORDER;
+        }
+        if parent_is_style {
+            flags |= Self::MUT_FLAG_PARENT_IS_STYLE;
+        }
+        if select_parent {
+            flags |= Self::MUT_FLAG_SELECT_PARENT;
+        }
+        if may_bear_name {
+            flags |= Self::MUT_FLAG_CHILD_MAY_BEAR_NAME;
+        }
+
+        let mut slot_before = Vec::new();
+        if !inner.shadow_roots.is_empty()
+            && let Some(p) = parent_before
+        {
+            let mut affected = [None; 4];
+            let mut n_affected = 0usize;
+            if child_is_slottable && let Some(&sr) = inner.shadow_roots_by_host.get(&p) {
+                push_unique_sr(&mut affected, &mut n_affected, sr);
+            }
+            if let Some(sr) = parent_sr {
+                let child_has_slot = match leaf_kind {
+                    Self::MUTATION_LEAF_TEXT_OR_COMMENT => false,
+                    Self::MUTATION_LEAF_PLAIN_ELEMENT => child_node.is_some_and(is_html_slot_node),
+                    _ => subtree_has_html_slot_inner(&inner, child),
+                };
+                if child_has_slot {
+                    push_unique_sr(&mut affected, &mut n_affected, sr);
+                }
+            }
+            if n_affected > 0 {
+                slot_before.reserve(n_affected);
+                for sr in affected[..n_affected].iter().flatten().copied() {
+                    slot_before.push((sr, snapshot_one_shadow_root_inner(&inner, sr)));
+                }
+            }
+        }
+        Some((
+            parent_before,
+            rm_prev,
+            rm_next,
+            flags,
+            leaf_kind,
+            slot_before,
+        ))
+    }
+
+    /// Single-borrow pre-mutation shadow slot snapshot for `slot` / `name`
+    /// attribute writes or removals. Returns an empty Vec unless `node` can
+    /// actually affect a shadow root's slot assignments:
+    /// - `attr_name == "slot"` -> only when `node` is an Element whose parent hosts a ShadowRoot.
+    /// - `attr_name == "name"` -> only when `node` is an HTML `<slot>` inside a ShadowRoot.
+    #[allow(clippy::type_complexity)]
+    pub fn snapshot_shadow_slots_for_attr(
+        &self,
+        node: NodeId,
+        attr_name: &str,
+    ) -> ShadowSlotSnapshot {
+        let inner = self.inner.borrow();
+        if inner.shadow_roots.is_empty() {
+            return Vec::new();
+        }
+        let Some(nd) = inner.nodes.get(node.index()).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        let sr_opt = if attr_name == "slot" {
+            if nd.is_element() {
+                nd.parent
+                    .and_then(|p| inner.shadow_roots_by_host.get(&p).copied())
+            } else {
+                None
+            }
+        } else if attr_name == "name" {
+            if is_html_slot_node(nd) {
+                scope_walk_inner(&inner, node).2
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match sr_opt {
+            Some(sr) => vec![(sr, snapshot_one_shadow_root_inner(&inner, sr))],
+            None => Vec::new(),
+        }
+    }
+
+    /// Single-borrow post-mutation diff against a `slot_before` snapshot,
+    /// returning every `<slot>` raw `NodeId` that must fire `slotchange`
+    /// (preserving the exact lost -> changed -> removed signaling order).
+    pub fn diff_shadow_root_slots(&self, before: ShadowSlotSnapshot) -> Vec<i32> {
+        if before.is_empty() {
+            return Vec::new();
+        }
+        let inner = self.inner.borrow();
+        let mut signaled: Vec<i32> = Vec::new();
+        for (sr, prev_slots) in before {
+            let cur_with_nodes = snapshot_one_shadow_root_inner(&inner, sr);
+            for (s, now) in &cur_with_nodes {
+                let lost = prev_slots
+                    .iter()
+                    .find(|(ps, _)| *ps == *s)
+                    .is_some_and(|(_, prev)| prev.iter().any(|n| !now.contains(n)));
+                let raw = s.raw() as i32;
+                if lost && !signaled.contains(&raw) {
+                    signaled.push(raw);
+                }
+            }
+            for (s, now) in &cur_with_nodes {
+                let changed = match prev_slots.iter().find(|(ps, _)| *ps == *s) {
+                    Some((_, prev)) => prev != now,
+                    None => !now.is_empty(),
+                };
+                let raw = s.raw() as i32;
+                if changed && !signaled.contains(&raw) {
+                    signaled.push(raw);
+                }
+            }
+            for (ps, prev) in prev_slots {
+                if !cur_with_nodes.iter().any(|(cs, _)| *cs == ps) && !prev.is_empty() {
+                    let raw = ps.raw() as i32;
+                    if !signaled.contains(&raw) {
+                        signaled.push(raw);
+                    }
+                }
+            }
+        }
+        signaled
+    }
 }
 
 #[cfg(test)]
@@ -481,5 +1122,82 @@ mod template_hierarchy_tests {
         assert!(tree.is_host_including_inclusive_ancestor(div, outer));
         assert!(tree.is_host_including_inclusive_ancestor(div, inner));
         assert!(!tree.is_host_including_inclusive_ancestor(outer, div));
+    }
+
+    #[test]
+    fn probe_child_insert_skips_slots_for_non_slot_nodes_inside_shadow_root() {
+        use super::{DomTree, ShadowRootMode};
+        use diting_html5ever::LocalName;
+
+        let tree = crate::parse_html(
+            "<html><body><div id='host'><span id='l'>hi</span></div></body></html>",
+        );
+        let host = tree.get_element_by_id("host").unwrap();
+        let light = tree.get_element_by_id("l").unwrap();
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let wrap = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.append_child(sr, wrap);
+
+        // Appending a plain non-slot element inside the shadow root must NOT
+        // snapshot any shadow root.
+        let td = tree.new_plain_html_element(LocalName::from("td"), false);
+        let (_, _, flags, leaf, before) = tree.probe_child_insert(wrap, td, false);
+        assert!(
+            before.is_empty(),
+            "non-slot element inside shadow root must skip slot snapshot"
+        );
+        assert_eq!(leaf, DomTree::MUTATION_LEAF_PLAIN_ELEMENT);
+        assert_ne!(flags & DomTree::MUT_FLAG_PARENT_CONN, 0);
+        assert_eq!(flags & DomTree::MUT_FLAG_PARENT_IN_DOC_ORDER, 0);
+
+        // Appending a `<slot>` element inside the shadow root MUST snapshot `sr`
+        // and fire `slotchange` because `host` has a light child `<span>`.
+        let slot = tree.new_plain_html_element(LocalName::from("slot"), false);
+        let (_, _, _, _, before_slot) = tree.probe_child_insert(wrap, slot, false);
+        assert_eq!(before_slot.len(), 1);
+        tree.append_child(wrap, slot);
+        let sc = tree.diff_shadow_root_slots(before_slot);
+        assert_eq!(sc, vec![slot.raw() as i32]);
+
+        // Appending a light Comment to `host` is not slottable -> skips slot snapshot.
+        let comment = tree.new_node(super::NodeData::Comment {
+            contents: "c".into(),
+        });
+        let (_, _, _, _, before_comment) = tree.probe_child_insert(host, comment, false);
+        assert!(before_comment.is_empty());
+
+        // Appending a light Text child to `host` IS slottable -> snapshots & fires `slotchange`.
+        let text = tree.new_node(super::NodeData::Text {
+            contents: "t".into(),
+        });
+        let (_, _, _, _, before_text) = tree.probe_child_insert(host, text, false);
+        assert_eq!(before_text.len(), 1);
+        tree.append_child(host, text);
+        assert_eq!(
+            tree.diff_shadow_root_slots(before_text),
+            vec![slot.raw() as i32]
+        );
+
+        // Removing a non-slot element inside `sr` skips slot snapshot; removing `light` fires `slotchange`.
+        tree.append_child(wrap, td);
+        let (_, _, _, _, _, rm_td_before) = tree.probe_child_remove(td, Some(wrap)).unwrap();
+        assert!(rm_td_before.is_empty());
+        let (_, _, _, _, _, rm_light_before) = tree.probe_child_remove(light, Some(host)).unwrap();
+        assert_eq!(rm_light_before.len(), 1);
+        tree.remove_child(light);
+        assert_eq!(
+            tree.diff_shadow_root_slots(rm_light_before),
+            vec![slot.raw() as i32]
+        );
+
+        // `name` attr on a non-`<slot>` skips snapshot; `name` attr on `<slot>` fires `slotchange`.
+        assert!(tree.snapshot_shadow_slots_for_attr(td, "name").is_empty());
+        let attr_before = tree.snapshot_shadow_slots_for_attr(slot, "name");
+        assert_eq!(attr_before.len(), 1);
+        let _ = tree.set_attribute_fast(slot, "name", "x", false, false);
+        assert_eq!(
+            tree.diff_shadow_root_slots(attr_before),
+            vec![slot.raw() as i32]
+        );
     }
 }

@@ -5,7 +5,8 @@
 //! and 64-pass `stamp_seg` loops on `beginPath(); arc(x, y, r, 0, 2π);
 //! closePath(); fill(); stroke();` workloads (e.g. Chart.js scatter plots).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use super::canvas2d_clip::{
     C2dClip, clear_polys_clipped, clear_rect_device_clipped, fill_polys_clipped,
@@ -46,6 +47,243 @@ pub(crate) fn is_uniform_axis_aligned(m: [f64; 6]) -> bool {
     m[1] == 0.0 && m[2] == 0.0 && (m[0].abs() - m[3].abs()).abs() <= 1e-6
 }
 
+/// Packed 4-channel `u32` alpha-blending LUT for aligned 32-bit `Cell<u32>`
+/// pixel writes, bit-exact with [`BlendStyle`] (`canvas2d_raster::compute_blend_lut`).
+struct Lut32 {
+    r: [u32; 256],
+    g: [u32; 256],
+    b: [u32; 256],
+    a: [u32; 256],
+}
+
+impl Lut32 {
+    fn compute(rgba: [u8; 4], global_alpha: f64) -> Self {
+        let alpha = if rgba[3] == 255 {
+            global_alpha
+        } else {
+            (f64::from(rgba[3]) / 255.0) * global_alpha
+        };
+        let inv = 1.0 - alpha;
+        let sr = f64::from(rgba[0]) * alpha;
+        let sg = f64::from(rgba[1]) * alpha;
+        let sb = f64::from(rgba[2]) * alpha;
+        let sa = f64::from(rgba[3]) * alpha;
+        let mut r = [0u32; 256];
+        let mut g = [0u32; 256];
+        let mut b = [0u32; 256];
+        let mut a = [0u32; 256];
+        for d in 0..256usize {
+            let df = (d as f64) * inv;
+            r[d] = u32::from_ne_bytes([js_round(sr + df) as u8, 0, 0, 0]);
+            g[d] = u32::from_ne_bytes([0, js_round(sg + df) as u8, 0, 0]);
+            b[d] = u32::from_ne_bytes([0, 0, js_round(sb + df) as u8, 0]);
+            a[d] = u32::from_ne_bytes([0, 0, 0, js_round(sa + df).min(255.0) as u8]);
+        }
+        Self { r, g, b, a }
+    }
+
+    #[inline(always)]
+    fn blend_u32(&self, p: u32) -> u32 {
+        let [pr, pg, pb, pa] = p.to_ne_bytes();
+        self.r[pr as usize] | self.g[pg as usize] | self.b[pb as usize] | self.a[pa as usize]
+    }
+}
+
+struct Lut32Entry {
+    rgba: [u8; 4],
+    ga_bits: u64,
+    lut: Lut32,
+}
+
+#[derive(Default)]
+struct Lut32Cache {
+    slots: [Option<Box<Lut32Entry>>; 4],
+}
+
+impl Lut32Cache {
+    #[inline]
+    fn get_or_build(&mut self, rgba: [u8; 4], ga: f64) -> &Lut32 {
+        let ga_bits = ga.to_bits();
+        if let Some(e) = &self.slots[0]
+            && e.rgba == rgba
+            && e.ga_bits == ga_bits
+        {
+            return &self.slots[0].as_ref().unwrap().lut;
+        }
+        for i in 1..4 {
+            if let Some(e) = &self.slots[i]
+                && e.rgba == rgba
+                && e.ga_bits == ga_bits
+            {
+                self.slots.swap(0, i);
+                return &self.slots[0].as_ref().unwrap().lut;
+            }
+        }
+        let lut = Lut32::compute(rgba, ga);
+        let reused = self.slots[3].take();
+        self.slots[3] = self.slots[2].take();
+        self.slots[2] = self.slots[1].take();
+        self.slots[1] = self.slots[0].take();
+        let mut entry = reused.unwrap_or_else(|| {
+            Box::new(Lut32Entry {
+                rgba,
+                ga_bits,
+                lut: Lut32 {
+                    r: [0; 256],
+                    g: [0; 256],
+                    b: [0; 256],
+                    a: [0; 256],
+                },
+            })
+        });
+        entry.rgba = rgba;
+        entry.ga_bits = ga_bits;
+        entry.lut = lut;
+        self.slots[0] = Some(entry);
+        &self.slots[0].as_ref().unwrap().lut
+    }
+}
+
+thread_local! {
+    static LUT32_CACHE: RefCell<Lut32Cache> = RefCell::new(Lut32Cache::default());
+}
+
+#[inline]
+fn with_lut32<R>(rgba: [u8; 4], ga: f64, f: impl FnOnce(&Lut32) -> R) -> R {
+    LUT32_CACHE.with(|c| f(c.borrow_mut().get_or_build(rgba, ga)))
+}
+
+#[inline(always)]
+fn is_aligned_full_buf(store: &[Cell<u8>], w: i32, h: i32) -> bool {
+    let stride = (w as usize).saturating_mul(4);
+    stride > 0
+        && store.len() >= (h as usize).saturating_mul(stride)
+        && ((store.as_ptr() as usize) & 3) == 0
+}
+
+#[inline(always)]
+fn fill_cells32_opaque(store: &[Cell<u8>], row: usize, px0: i32, px1: i32, px32: u32) {
+    let s = row + (px0 as usize) * 4;
+    let n = (px1 - px0) as usize;
+    // SAFETY: Caller verified `store` is 4-byte aligned, `row` is a multiple of 4,
+    // and `s + n * 4 <= store.len()`. Single-threaded V8 isolate preserves `Cell` rules.
+    let cells32 =
+        unsafe { std::slice::from_raw_parts(store.as_ptr().add(s).cast::<Cell<u32>>(), n) };
+    for c in cells32 {
+        c.set(px32);
+    }
+}
+
+#[inline(always)]
+fn blend_cells32_lut(store: &[Cell<u8>], row: usize, px0: i32, px1: i32, lut: &Lut32) {
+    let s = row + (px0 as usize) * 4;
+    let n = (px1 - px0) as usize;
+    // SAFETY: Caller verified `store` is 4-byte aligned, `row` is a multiple of 4,
+    // and `s + n * 4 <= store.len()`. Single-threaded V8 isolate preserves `Cell` rules.
+    let cells32 =
+        unsafe { std::slice::from_raw_parts(store.as_ptr().add(s).cast::<Cell<u32>>(), n) };
+    for c in cells32 {
+        c.set(lut.blend_u32(c.get()));
+    }
+}
+
+#[inline(always)]
+fn clamp_x<const UNCLIPPED: bool>(x: f64, bx0_f: f64, bx1_f: f64) -> i32 {
+    if UNCLIPPED {
+        x.ceil() as i32
+    } else {
+        x.ceil().clamp(bx0_f, bx1_f) as i32
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fill_circle_rows_32<const UNCLIPPED: bool>(
+    store: &[Cell<u8>],
+    py0: i32,
+    py1: i32,
+    stride: usize,
+    r2: f64,
+    tcx_m: f64,
+    mut dy: f64,
+    bx0_f: f64,
+    bx1_f: f64,
+    mut fill_span: impl FnMut(&[Cell<u8>], usize, i32, i32),
+) -> bool {
+    let mut row = (py0 as usize) * stride;
+    let mut touched = false;
+    for _ in py0..=py1 {
+        let rem = r2 - dy * dy;
+        dy += 1.0;
+        if rem > 0.0 {
+            let dx = rem.sqrt();
+            let px0 = clamp_x::<UNCLIPPED>(tcx_m - dx, bx0_f, bx1_f);
+            let px1 = clamp_x::<UNCLIPPED>(tcx_m + dx, bx0_f, bx1_f);
+            if px0 < px1 {
+                fill_span(store, row, px0, px1);
+                touched = true;
+            }
+        }
+        row += stride;
+    }
+    touched
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn stroke_circle_rows_32<const UNCLIPPED: bool>(
+    store: &[Cell<u8>],
+    py0: i32,
+    py1: i32,
+    stride: usize,
+    r_outer2: f64,
+    r_inner2: f64,
+    tcx_m: f64,
+    mut dy: f64,
+    bx0_f: f64,
+    bx1_f: f64,
+    mut fill_span: impl FnMut(&[Cell<u8>], usize, i32, i32),
+) -> bool {
+    let mut row = (py0 as usize) * stride;
+    let mut touched = false;
+    for _ in py0..=py1 {
+        let dy2 = dy * dy;
+        dy += 1.0;
+        let rem_out = r_outer2 - dy2;
+        if rem_out > 0.0 {
+            let dx_out = rem_out.sqrt();
+            let px_lo = clamp_x::<UNCLIPPED>(tcx_m - dx_out, bx0_f, bx1_f);
+            let px_ro = clamp_x::<UNCLIPPED>(tcx_m + dx_out, bx0_f, bx1_f);
+            if px_lo < px_ro {
+                let rem_in = r_inner2 - dy2;
+                if rem_in <= 0.0 {
+                    fill_span(store, row, px_lo, px_ro);
+                    touched = true;
+                } else {
+                    let dx_in = rem_in.sqrt();
+                    let px_li = clamp_x::<UNCLIPPED>(tcx_m - dx_in, bx0_f, bx1_f);
+                    let px_ri = clamp_x::<UNCLIPPED>(tcx_m + dx_in, bx0_f, bx1_f);
+                    if px_li >= px_ri {
+                        fill_span(store, row, px_lo, px_ro);
+                        touched = true;
+                    } else {
+                        if px_lo < px_li {
+                            fill_span(store, row, px_lo, px_li);
+                            touched = true;
+                        }
+                        if px_ri < px_ro {
+                            fill_span(store, row, px_ri, px_ro);
+                            touched = true;
+                        }
+                    }
+                }
+            }
+        }
+        row += stride;
+    }
+    touched
+}
+
 /// Exact horizontal-span rasterization of a filled circle under an axis-aligned
 /// uniform-scale transform and `C2dClip::None` or `C2dClip::Rect`.
 #[inline]
@@ -71,10 +309,7 @@ pub(crate) fn fill_fast_circle(
     if !tcx.is_finite() || !tcy.is_finite() || !tr.is_finite() || tr <= 0.0 {
         return false;
     }
-    let bx0_f = bx0 as f64;
-    let bx1_f = bx1 as f64;
-    let by0_f = by0 as f64;
-    let by1_f = by1 as f64;
+    let (bx0_f, bx1_f, by0_f, by1_f) = (bx0 as f64, bx1 as f64, by0 as f64, by1 as f64);
     if tcx + tr < bx0_f || tcx - tr > bx1_f || tcy + tr < by0_f || tcy - tr > by1_f {
         return false;
     }
@@ -88,61 +323,90 @@ pub(crate) fn fill_fast_circle(
     let r2 = tr * tr;
     let tcx_m = tcx - 0.5;
     let mut dy = (py0 as f64 + 0.5) - tcy;
-    let mut touched = false;
     if full_buf
         && let BlendStyleRef::Opaque(rgba) = style
         && (store.as_ptr() as usize) & 3 == 0
     {
         let px32 = u32::from_ne_bytes(rgba);
-        let mut row = (py0 as usize) * stride;
-        for _ in py0..=py1 {
-            let rem = r2 - dy * dy;
-            dy += 1.0;
-            if rem > 0.0 {
-                let dx = rem.sqrt();
-                let px0 = (tcx_m - dx).ceil().clamp(bx0_f, bx1_f) as i32;
-                let px1 = (tcx_m + dx).ceil().clamp(bx0_f, bx1_f) as i32;
-                if px0 < px1 {
-                    let s = row + (px0 as usize) * 4;
-                    let n = (px1 - px0) as usize;
-                    // SAFETY: `store` is 4-byte aligned, `stride` is a multiple of 4,
-                    // `full_buf` guarantees `s + n * 4 <= store.len()`, and `Cell<u32>`
-                    // writes preserve single-threaded V8 isolate aliasing rules.
-                    let cells32 = unsafe {
-                        std::slice::from_raw_parts(store.as_ptr().add(s).cast::<Cell<u32>>(), n)
-                    };
-                    for c in cells32 {
-                        c.set(px32);
-                    }
-                    touched = true;
-                }
-            }
-            row += stride;
-        }
-        return touched;
+        let unclipped_x = tcx - tr >= bx0_f + 1.0 && tcx + tr <= bx1_f - 1.0;
+        let span = |s: &[Cell<u8>], r: usize, x0: i32, x1: i32| {
+            fill_cells32_opaque(s, r, x0, x1, px32);
+        };
+        return if unclipped_x {
+            fill_circle_rows_32::<true>(store, py0, py1, stride, r2, tcx_m, dy, bx0_f, bx1_f, span)
+        } else {
+            fill_circle_rows_32::<false>(store, py0, py1, stride, r2, tcx_m, dy, bx0_f, bx1_f, span)
+        };
     }
+    let mut touched = false;
+    let mut row = (py0 as usize) * stride;
     for py in py0..=py1 {
         let rem = r2 - dy * dy;
         dy += 1.0;
-        if rem <= 0.0 {
-            continue;
-        }
-        let dx = rem.sqrt();
-        let px0 = (tcx_m - dx).ceil().clamp(bx0_f, bx1_f) as i32;
-        let px1 = (tcx_m + dx).ceil().clamp(bx0_f, bx1_f) as i32;
-        if px0 < px1 {
-            if full_buf {
-                let row = (py as usize) * stride;
-                style.fill_slice_unchecked(
-                    &store[row + (px0 as usize) * 4..row + (px1 as usize) * 4],
-                );
-                touched = true;
-            } else if style.fill_span_unclipped(store, w, h, py, px0, px1) {
-                touched = true;
+        if rem > 0.0 {
+            let dx = rem.sqrt();
+            let px0 = (tcx_m - dx).ceil().clamp(bx0_f, bx1_f) as i32;
+            let px1 = (tcx_m + dx).ceil().clamp(bx0_f, bx1_f) as i32;
+            if px0 < px1 {
+                if full_buf {
+                    style.fill_slice_unchecked(
+                        &store[row + (px0 as usize) * 4..row + (px1 as usize) * 4],
+                    );
+                    touched = true;
+                } else if style.fill_span_unclipped(store, w, h, py, px0, px1) {
+                    touched = true;
+                }
             }
         }
+        row += stride;
     }
     touched
+}
+
+/// Aligned 32-bit translucent circle fill using [`Lut32`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fill_fast_circle_lut32(
+    store: &[Cell<u8>],
+    clip: &C2dClip,
+    w: i32,
+    h: i32,
+    fc: FastCircle,
+    m: [f64; 6],
+    lut: &Lut32,
+) -> bool {
+    if matches!(clip, C2dClip::Mask(_)) {
+        return false;
+    }
+    let Some((bx0, by0, bx1, by1)) = clip.rect_bounds(w, h) else {
+        return false;
+    };
+    let tcx = m[0] * fc.cx + m[4];
+    let tcy = m[3] * fc.cy + m[5];
+    let tr = fc.r * m[0].abs();
+    if !tcx.is_finite() || !tcy.is_finite() || !tr.is_finite() || tr <= 0.0 {
+        return false;
+    }
+    let (bx0_f, bx1_f, by0_f, by1_f) = (bx0 as f64, bx1 as f64, by0 as f64, by1 as f64);
+    if tcx + tr < bx0_f || tcx - tr > bx1_f || tcy + tr < by0_f || tcy - tr > by1_f {
+        return false;
+    }
+    let py0 = (tcy - tr - 0.5).ceil().clamp(by0_f, by1_f) as i32;
+    let py1 = (tcy + tr - 0.5).floor().clamp(by0_f - 1.0, by1_f - 1.0) as i32;
+    if py0 > py1 {
+        return false;
+    }
+    let stride = (w as usize).saturating_mul(4);
+    let r2 = tr * tr;
+    let tcx_m = tcx - 0.5;
+    let dy = (py0 as f64 + 0.5) - tcy;
+    let unclipped_x = tcx - tr >= bx0_f + 1.0 && tcx + tr <= bx1_f - 1.0;
+    let span = |s: &[Cell<u8>], r: usize, x0: i32, x1: i32| blend_cells32_lut(s, r, x0, x1, lut);
+    if unclipped_x {
+        fill_circle_rows_32::<true>(store, py0, py1, stride, r2, tcx_m, dy, bx0_f, bx1_f, span)
+    } else {
+        fill_circle_rows_32::<false>(store, py0, py1, stride, r2, tcx_m, dy, bx0_f, bx1_f, span)
+    }
 }
 
 /// Exact horizontal-span rasterization of a stroked circular ring
@@ -174,10 +438,7 @@ pub(crate) fn stroke_fast_circle(
     if !tcx.is_finite() || !tcy.is_finite() || !r_outer.is_finite() || r_outer <= 0.0 {
         return false;
     }
-    let bx0_f = bx0 as f64;
-    let bx1_f = bx1 as f64;
-    let by0_f = by0 as f64;
-    let by1_f = by1 as f64;
+    let (bx0_f, bx1_f, by0_f, by1_f) = (bx0 as f64, bx1 as f64, by0 as f64, by1 as f64);
     if tcx + r_outer < bx0_f
         || tcx - r_outer > bx1_f
         || tcy + r_outer < by0_f
@@ -197,14 +458,36 @@ pub(crate) fn stroke_fast_circle(
     let r_inner2 = r_inner * r_inner;
     let stride = (w as usize).saturating_mul(4);
     let full_buf = stride > 0 && store.len() >= (h as usize).saturating_mul(stride);
-    let mut touched = false;
+    let tcx_m = tcx - 0.5;
+    let mut dy = (py0 as f64 + 0.5) - tcy;
 
-    let mut blit = |py: i32, px0: i32, px1: i32| {
+    if full_buf
+        && let BlendStyleRef::Opaque(rgba) = style
+        && (store.as_ptr() as usize) & 3 == 0
+    {
+        let px32 = u32::from_ne_bytes(rgba);
+        let unclipped_x = tcx - r_outer >= bx0_f + 1.0 && tcx + r_outer <= bx1_f - 1.0;
+        let span = |s: &[Cell<u8>], r: usize, x0: i32, x1: i32| {
+            fill_cells32_opaque(s, r, x0, x1, px32);
+        };
+        return if unclipped_x {
+            stroke_circle_rows_32::<true>(
+                store, py0, py1, stride, r_outer2, r_inner2, tcx_m, dy, bx0_f, bx1_f, span,
+            )
+        } else {
+            stroke_circle_rows_32::<false>(
+                store, py0, py1, stride, r_outer2, r_inner2, tcx_m, dy, bx0_f, bx1_f, span,
+            )
+        };
+    }
+
+    let mut row = (py0 as usize) * stride;
+    let mut touched = false;
+    let mut blit = |py: i32, row_off: usize, px0: i32, px1: i32| {
         if px0 < px1 {
             if full_buf {
-                let row = (py as usize) * stride;
                 style.fill_slice_unchecked(
-                    &store[row + (px0 as usize) * 4..row + (px1 as usize) * 4],
+                    &store[row_off + (px0 as usize) * 4..row_off + (px1 as usize) * 4],
                 );
                 touched = true;
             } else if style.fill_span_unclipped(store, w, h, py, px0, px1) {
@@ -214,34 +497,94 @@ pub(crate) fn stroke_fast_circle(
     };
 
     for py in py0..=py1 {
-        let dy = (py as f64 + 0.5) - tcy;
         let dy2 = dy * dy;
+        dy += 1.0;
         let rem_out = r_outer2 - dy2;
-        if rem_out <= 0.0 {
-            continue;
-        }
-        let dx_out = rem_out.sqrt();
-        let px_lo = (tcx - dx_out - 0.5).ceil().clamp(bx0_f, bx1_f) as i32;
-        let px_ro = (tcx + dx_out - 0.5).ceil().clamp(bx0_f, bx1_f) as i32;
-        if px_lo >= px_ro {
-            continue;
-        }
-        let rem_in = r_inner2 - dy2;
-        if rem_in <= 0.0 {
-            blit(py, px_lo, px_ro);
-        } else {
-            let dx_in = rem_in.sqrt();
-            let px_li = (tcx - dx_in - 0.5).ceil().clamp(bx0_f, bx1_f) as i32;
-            let px_ri = (tcx + dx_in - 0.5).ceil().clamp(bx0_f, bx1_f) as i32;
-            if px_li >= px_ri {
-                blit(py, px_lo, px_ro);
-            } else {
-                blit(py, px_lo, px_li);
-                blit(py, px_ri, px_ro);
+        if rem_out > 0.0 {
+            let dx_out = rem_out.sqrt();
+            let px_lo = (tcx_m - dx_out).ceil().clamp(bx0_f, bx1_f) as i32;
+            let px_ro = (tcx_m + dx_out).ceil().clamp(bx0_f, bx1_f) as i32;
+            if px_lo < px_ro {
+                let rem_in = r_inner2 - dy2;
+                if rem_in <= 0.0 {
+                    blit(py, row, px_lo, px_ro);
+                } else {
+                    let dx_in = rem_in.sqrt();
+                    let px_li = (tcx_m - dx_in).ceil().clamp(bx0_f, bx1_f) as i32;
+                    let px_ri = (tcx_m + dx_in).ceil().clamp(bx0_f, bx1_f) as i32;
+                    if px_li >= px_ri {
+                        blit(py, row, px_lo, px_ro);
+                    } else {
+                        blit(py, row, px_lo, px_li);
+                        blit(py, row, px_ri, px_ro);
+                    }
+                }
             }
         }
+        row += stride;
     }
     touched
+}
+
+/// Aligned 32-bit translucent circular ring stroke using [`Lut32`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn stroke_fast_circle_lut32(
+    store: &[Cell<u8>],
+    clip: &C2dClip,
+    w: i32,
+    h: i32,
+    fc: FastCircle,
+    m: [f64; 6],
+    lw: f64,
+    lut: &Lut32,
+) -> bool {
+    if matches!(clip, C2dClip::Mask(_)) {
+        return false;
+    }
+    let Some((bx0, by0, bx1, by1)) = clip.rect_bounds(w, h) else {
+        return false;
+    };
+    let tcx = m[0] * fc.cx + m[4];
+    let tcy = m[3] * fc.cy + m[5];
+    let tr = fc.r * m[0].abs();
+    let hw = lw.max(1.0) * 0.5;
+    let r_outer = tr + hw;
+    if !tcx.is_finite() || !tcy.is_finite() || !r_outer.is_finite() || r_outer <= 0.0 {
+        return false;
+    }
+    let (bx0_f, bx1_f, by0_f, by1_f) = (bx0 as f64, bx1 as f64, by0 as f64, by1 as f64);
+    if tcx + r_outer < bx0_f
+        || tcx - r_outer > bx1_f
+        || tcy + r_outer < by0_f
+        || tcy - r_outer > by1_f
+    {
+        return false;
+    }
+    let py0 = (tcy - r_outer - 0.5).ceil().clamp(by0_f, by1_f) as i32;
+    let py1 = (tcy + r_outer - 0.5)
+        .floor()
+        .clamp(by0_f - 1.0, by1_f - 1.0) as i32;
+    if py0 > py1 {
+        return false;
+    }
+    let r_inner = (tr - hw).max(0.0);
+    let r_outer2 = r_outer * r_outer;
+    let r_inner2 = r_inner * r_inner;
+    let stride = (w as usize).saturating_mul(4);
+    let tcx_m = tcx - 0.5;
+    let dy = (py0 as f64 + 0.5) - tcy;
+    let unclipped_x = tcx - r_outer >= bx0_f + 1.0 && tcx + r_outer <= bx1_f - 1.0;
+    let span = |s: &[Cell<u8>], r: usize, x0: i32, x1: i32| blend_cells32_lut(s, r, x0, x1, lut);
+    if unclipped_x {
+        stroke_circle_rows_32::<true>(
+            store, py0, py1, stride, r_outer2, r_inner2, tcx_m, dy, bx0_f, bx1_f, span,
+        )
+    } else {
+        stroke_circle_rows_32::<false>(
+            store, py0, py1, stride, r_outer2, r_inner2, tcx_m, dy, bx0_f, bx1_f, span,
+        )
+    }
 }
 
 #[inline]
@@ -625,6 +968,9 @@ pub(super) fn fill_native_path_into(
     ga: f64,
     evenodd: bool,
 ) -> bool {
+    if rgba[3] == 0 || ga <= 0.0 {
+        return false;
+    }
     if ns.p2d_deferred {
         materialize_deferred_p2d_native(ns);
     }
@@ -634,26 +980,34 @@ pub(super) fn fill_native_path_into(
     if !use_fast && ns.fast_circle.is_some() {
         ns.materialize_fast_circle();
     }
+    if use_fast && let Some(fc) = ns.fast_circle {
+        if rgba[3] == 255 && ga >= 1.0 {
+            return fill_fast_circle(store, &ns.clip, w, h, fc, m, BlendStyleRef::Opaque(rgba));
+        }
+        if is_aligned_full_buf(store, w, h) {
+            return with_lut32(rgba, ga, |lut| {
+                fill_fast_circle_lut32(store, &ns.clip, w, h, fc, m, lut)
+            });
+        }
+        let style = resolve_cached_blend(&mut ns.cached_fill_lut, rgba, ga);
+        return fill_fast_circle(store, &ns.clip, w, h, fc, m, style);
+    }
     let style = resolve_cached_blend(&mut ns.cached_fill_lut, rgba, ga);
     if style.is_transparent() {
         return false;
     }
-    if use_fast && let Some(fc) = ns.fast_circle {
-        fill_fast_circle(store, &ns.clip, w, h, fc, m, style)
-    } else {
-        fill_subs_clipped_ref(
-            store,
-            &ns.clip,
-            w,
-            h,
-            &ns.path.subs,
-            m,
-            evenodd,
-            rgba,
-            ga,
-            style,
-        )
-    }
+    fill_subs_clipped_ref(
+        store,
+        &ns.clip,
+        w,
+        h,
+        &ns.path.subs,
+        m,
+        evenodd,
+        rgba,
+        ga,
+        style,
+    )
 }
 
 #[inline]
@@ -668,6 +1022,9 @@ pub(super) fn stroke_native_path_into(
     ga: f64,
     lw: f64,
 ) -> bool {
+    if rgba[3] == 0 || ga <= 0.0 {
+        return false;
+    }
     if ns.p2d_deferred {
         materialize_deferred_p2d_native(ns);
     }
@@ -678,16 +1035,33 @@ pub(super) fn stroke_native_path_into(
     if !use_fast && ns.fast_circle.is_some() {
         ns.materialize_fast_circle();
     }
+    if use_fast && let Some(fc) = ns.fast_circle {
+        if rgba[3] == 255 && ga >= 1.0 {
+            return stroke_fast_circle(
+                store,
+                &ns.clip,
+                w,
+                h,
+                fc,
+                m,
+                lw,
+                BlendStyleRef::Opaque(rgba),
+            );
+        }
+        if is_aligned_full_buf(store, w, h) {
+            return with_lut32(rgba, ga, |lut| {
+                stroke_fast_circle_lut32(store, &ns.clip, w, h, fc, m, lw, lut)
+            });
+        }
+        let style = resolve_cached_blend(&mut ns.cached_stroke_lut, rgba, ga);
+        return stroke_fast_circle(store, &ns.clip, w, h, fc, m, lw, style);
+    }
     let style = resolve_cached_blend(&mut ns.cached_stroke_lut, rgba, ga);
     if style.is_transparent() {
         return false;
     }
-    if use_fast && let Some(fc) = ns.fast_circle {
-        stroke_fast_circle(store, &ns.clip, w, h, fc, m, lw, style)
-    } else {
-        let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
-        stroke_subs_ref(store, &ns.clip, w, h, m, &ns.path.subs, rad, style)
-    }
+    let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
+    stroke_subs_ref(store, &ns.clip, w, h, m, &ns.path.subs, rad, style)
 }
 
 #[inline]
@@ -777,9 +1151,9 @@ pub(super) fn clear_rect_into(
     }
 }
 
-/// Zero-`CallbackScope` fast path for 0-arg `ctx.fill()`.
+/// Zero-`CallbackScope` single-borrow fast path for `ctx.fill(rule?)`.
 #[inline]
-pub(super) fn try_fast_fill_native(c2d_id: u64) -> bool {
+pub(super) fn try_fast_fill_native_rule(c2d_id: u64, evenodd: bool) -> bool {
     with_c2d_native_mut(c2d_id, |ns| {
         if ns.clip.is_empty() || ns.global_alpha <= 0.0 {
             return true;
@@ -809,24 +1183,43 @@ pub(super) fn try_fast_fill_native(c2d_id: u64) -> bool {
             let Some(store) = ns.backing_store.as_deref() else {
                 return false;
             };
-            let style = resolve_cached_blend(&mut ns.cached_fill_lut, rgba, ga);
-            if style.is_transparent() {
-                false
-            } else if use_fast && let Some(fc) = ns.fast_circle {
-                fill_fast_circle(store, &ns.clip, ns.w, ns.h, fc, ns.mat, style)
+            if use_fast && let Some(fc) = ns.fast_circle {
+                if rgba[3] == 255 && ga >= 1.0 {
+                    fill_fast_circle(
+                        store,
+                        &ns.clip,
+                        ns.w,
+                        ns.h,
+                        fc,
+                        ns.mat,
+                        BlendStyleRef::Opaque(rgba),
+                    )
+                } else if is_aligned_full_buf(store, ns.w, ns.h) {
+                    with_lut32(rgba, ga, |lut| {
+                        fill_fast_circle_lut32(store, &ns.clip, ns.w, ns.h, fc, ns.mat, lut)
+                    })
+                } else {
+                    let style = resolve_cached_blend(&mut ns.cached_fill_lut, rgba, ga);
+                    fill_fast_circle(store, &ns.clip, ns.w, ns.h, fc, ns.mat, style)
+                }
             } else {
-                fill_subs_clipped_ref(
-                    store,
-                    &ns.clip,
-                    ns.w,
-                    ns.h,
-                    &ns.path.subs,
-                    ns.mat,
-                    false,
-                    rgba,
-                    ga,
-                    style,
-                )
+                let style = resolve_cached_blend(&mut ns.cached_fill_lut, rgba, ga);
+                if style.is_transparent() {
+                    false
+                } else {
+                    fill_subs_clipped_ref(
+                        store,
+                        &ns.clip,
+                        ns.w,
+                        ns.h,
+                        &ns.path.subs,
+                        ns.mat,
+                        evenodd,
+                        rgba,
+                        ga,
+                        style,
+                    )
+                }
             }
         };
         if touched {
@@ -835,6 +1228,12 @@ pub(super) fn try_fast_fill_native(c2d_id: u64) -> bool {
         true
     })
     .unwrap_or(false)
+}
+
+/// Zero-`CallbackScope` fast path for 0-arg `ctx.fill()`.
+#[inline]
+pub(super) fn try_fast_fill_native(c2d_id: u64) -> bool {
+    try_fast_fill_native_rule(c2d_id, false)
 }
 
 /// Zero-`CallbackScope` fast path for 0-arg `ctx.stroke()`.
@@ -871,23 +1270,43 @@ pub(super) fn try_fast_stroke_native(c2d_id: u64) -> bool {
             let Some(store) = ns.backing_store.as_deref() else {
                 return false;
             };
-            let style = resolve_cached_blend(&mut ns.cached_stroke_lut, rgba, ga);
-            if style.is_transparent() {
-                false
-            } else if use_fast && let Some(fc) = ns.fast_circle {
-                stroke_fast_circle(store, &ns.clip, ns.w, ns.h, fc, ns.mat, lw, style)
+            if use_fast && let Some(fc) = ns.fast_circle {
+                if rgba[3] == 255 && ga >= 1.0 {
+                    stroke_fast_circle(
+                        store,
+                        &ns.clip,
+                        ns.w,
+                        ns.h,
+                        fc,
+                        ns.mat,
+                        lw,
+                        BlendStyleRef::Opaque(rgba),
+                    )
+                } else if is_aligned_full_buf(store, ns.w, ns.h) {
+                    with_lut32(rgba, ga, |lut| {
+                        stroke_fast_circle_lut32(store, &ns.clip, ns.w, ns.h, fc, ns.mat, lw, lut)
+                    })
+                } else {
+                    let style = resolve_cached_blend(&mut ns.cached_stroke_lut, rgba, ga);
+                    stroke_fast_circle(store, &ns.clip, ns.w, ns.h, fc, ns.mat, lw, style)
+                }
             } else {
-                let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
-                stroke_subs_ref(
-                    store,
-                    &ns.clip,
-                    ns.w,
-                    ns.h,
-                    ns.mat,
-                    &ns.path.subs,
-                    rad,
-                    style,
-                )
+                let style = resolve_cached_blend(&mut ns.cached_stroke_lut, rgba, ga);
+                if style.is_transparent() {
+                    false
+                } else {
+                    let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
+                    stroke_subs_ref(
+                        store,
+                        &ns.clip,
+                        ns.w,
+                        ns.h,
+                        ns.mat,
+                        &ns.path.subs,
+                        rad,
+                        style,
+                    )
+                }
             }
         };
         if touched {
@@ -896,6 +1315,174 @@ pub(super) fn try_fast_stroke_native(c2d_id: u64) -> bool {
         true
     })
     .unwrap_or(false)
+}
+
+/// Zero-`CallbackScope` single-borrow fast path for `ctx.fillRect(x, y, rw, rh)`.
+#[inline]
+pub(super) fn try_fast_fill_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, rh: f64) -> bool {
+    with_c2d_native_mut(c2d_id, |ns| {
+        if ns.clip.is_empty() || ns.global_alpha <= 0.0 {
+            return true;
+        }
+        if let Some(rgba) = ns.fill_rgba
+            && rgba[3] == 0
+        {
+            return true;
+        }
+        if ns.gpu_active || !ns.global_composite_default {
+            return false;
+        }
+        let Some(rgba) = ns.fill_rgba else {
+            return false;
+        };
+        let Some(store) = ns.backing_store.as_deref() else {
+            return false;
+        };
+        let touched = fill_rect_into(
+            store,
+            &ns.clip,
+            ns.w,
+            ns.h,
+            ns.mat,
+            x,
+            y,
+            rw,
+            rh,
+            rgba,
+            ns.global_alpha,
+        );
+        if touched {
+            ns.bump_dirty();
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Zero-`CallbackScope` single-borrow fast path for `ctx.clearRect(x, y, rw, rh)`.
+#[inline]
+pub(super) fn try_fast_clear_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, rh: f64) -> bool {
+    with_c2d_native_mut(c2d_id, |ns| {
+        if ns.clip.is_empty() {
+            return true;
+        }
+        if ns.gpu_active {
+            return false;
+        }
+        let Some(store) = ns.backing_store.as_deref() else {
+            return false;
+        };
+        let touched = clear_rect_into(store, &ns.clip, ns.w, ns.h, ns.mat, x, y, rw, rh);
+        if touched {
+            ns.bump_dirty();
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Native snapshot of the 5 hot style properties mirrored in [`NativeC2dState`],
+/// letting `c2d_save_impl` / `c2d_restore_impl` skip 5 V8 getter/setter FFI calls
+/// and CSS color re-parsing per `save()`/`restore()` pair.
+pub(super) struct NativeStyleSnap {
+    pub(super) depth: usize,
+    pub(super) fill_str: String,
+    pub(super) fill_rgba: Option<[u8; 4]>,
+    pub(super) last_fill_rgba: [u8; 4],
+    pub(super) fill_is_obj: bool,
+    pub(super) stroke_str: String,
+    pub(super) stroke_rgba: Option<[u8; 4]>,
+    pub(super) last_stroke_rgba: [u8; 4],
+    pub(super) stroke_is_obj: bool,
+    pub(super) global_alpha: f64,
+    pub(super) line_width: f64,
+    pub(super) global_composite_op: &'static str,
+    pub(super) global_composite_default: bool,
+}
+
+thread_local! {
+    static NATIVE_STYLE_STACKS: RefCell<HashMap<u64, Vec<NativeStyleSnap>>> =
+        RefCell::new(HashMap::new());
+}
+
+pub(super) fn clear_native_style_stack(c2d_id: u64) {
+    NATIVE_STYLE_STACKS.with(|m| {
+        m.borrow_mut().remove(&c2d_id);
+    });
+}
+
+#[inline]
+pub(super) fn push_native_style_snap(c2d_id: u64, ns: &NativeC2dState, depth: usize) {
+    let entry = NativeStyleSnap {
+        depth,
+        fill_str: if ns.fill_is_obj {
+            String::new()
+        } else {
+            ns.last_fill_str.clone()
+        },
+        fill_rgba: ns.fill_rgba,
+        last_fill_rgba: ns.last_fill_rgba,
+        fill_is_obj: ns.fill_is_obj,
+        stroke_str: if ns.stroke_is_obj {
+            String::new()
+        } else {
+            ns.last_stroke_str.clone()
+        },
+        stroke_rgba: ns.stroke_rgba,
+        last_stroke_rgba: ns.last_stroke_rgba,
+        stroke_is_obj: ns.stroke_is_obj,
+        global_alpha: ns.global_alpha,
+        line_width: ns.line_width,
+        global_composite_op: ns.global_composite_op,
+        global_composite_default: ns.global_composite_default,
+    };
+    NATIVE_STYLE_STACKS.with(|m| {
+        let mut map = m.borrow_mut();
+        let v = map.entry(c2d_id).or_default();
+        if depth == 1 || v.last().is_some_and(|last| last.depth >= depth) {
+            v.retain(|e| e.depth < depth);
+        }
+        v.push(entry);
+    });
+}
+
+#[inline]
+pub(super) fn pop_restore_native_style_snap(
+    c2d_id: u64,
+    ns: &mut NativeC2dState,
+    expected_depth: usize,
+) -> Option<(bool, bool)> {
+    let ss = NATIVE_STYLE_STACKS.with(|m| {
+        let mut map = m.borrow_mut();
+        let popped = map.get_mut(&c2d_id).and_then(|v| {
+            if v.last().is_some_and(|e| e.depth == expected_depth) {
+                v.pop()
+            } else {
+                None
+            }
+        });
+        if map.get(&c2d_id).is_some_and(Vec::is_empty) {
+            map.remove(&c2d_id);
+        }
+        popped
+    })?;
+    ns.global_alpha = ss.global_alpha;
+    ns.line_width = ss.line_width;
+    ns.global_composite_op = ss.global_composite_op;
+    ns.global_composite_default = ss.global_composite_default;
+    if !ss.fill_is_obj {
+        ns.fill_is_obj = false;
+        ns.fill_rgba = ss.fill_rgba;
+        ns.last_fill_rgba = ss.last_fill_rgba;
+        ns.last_fill_str = ss.fill_str;
+    }
+    if !ss.stroke_is_obj {
+        ns.stroke_is_obj = false;
+        ns.stroke_rgba = ss.stroke_rgba;
+        ns.last_stroke_rgba = ss.last_stroke_rgba;
+        ns.last_stroke_str = ss.stroke_str;
+    }
+    Some((ss.fill_is_obj, ss.stroke_is_obj))
 }
 
 #[cfg(test)]
@@ -1445,6 +2032,123 @@ mod tests {
                 extra_ok,
                 "setTransform Fast API, empty lineTo spec, bulk clearRect, empty clip, and measureText cache must match"
             );
+
+            // 4. Translucent scatter loop + hot Fast API style setters + color parse cache +
+            //    native save/restore stack round-trip (gradient <-> color + nested).
+            let style_ok = run(
+                scope,
+                r#"
+                __ctx.reset();
+                const colors = [
+                    'rgba(255, 99, 132, 0.5)',
+                    'rgba(54, 162, 235, 0.5)',
+                    'rgba(255, 206, 86, 0.5)',
+                    'rgba(75, 192, 192, 0.5)',
+                    'rgba(153, 102, 255, 0.5)',
+                ];
+                for (let i = 0; i < 600; i++) {
+                    __ctx.fillStyle = colors[i % colors.length];
+                    __ctx.strokeStyle = colors[(i + 1) % colors.length];
+                    __ctx.lineWidth = (i % 3) + 1;
+                    __ctx.globalAlpha = 0.8;
+                    __ctx.beginPath();
+                    __ctx.arc(32, 32, 6, 0, Math.PI * 2);
+                    __ctx.closePath();
+                    __ctx.fill();
+                    __ctx.stroke();
+                }
+                const blended = __ctx.getImageData(32, 32, 1, 1).data;
+                // Nested save/restore with gradient -> different gradient -> color -> restore -> restore
+                __ctx.fillStyle = '#112233';
+                __ctx.strokeStyle = '#445566';
+                __ctx.globalAlpha = 0.6;
+                __ctx.lineWidth = 4;
+                __ctx.save();
+                const g1 = __ctx.createLinearGradient(0, 0, 10, 10);
+                const g2 = __ctx.createLinearGradient(1, 1, 20, 20);
+                __ctx.fillStyle = g1;
+                __ctx.save();
+                __ctx.fillStyle = g2;
+                __ctx.fillStyle = '#aabbcc';
+                __ctx.lineWidth = 9;
+                __ctx.restore();
+                const gradRestored = (__ctx.fillStyle === g1 && __ctx.lineWidth === 4);
+                __ctx.restore();
+                const outerRestored = (__ctx.fillStyle === '#112233'
+                    && __ctx.strokeStyle === '#445566'
+                    && __ctx.globalAlpha === 0.6
+                    && __ctx.lineWidth === 4);
+                `${blended[3]},${gradRestored},${outerRestored}`;
+                "#,
+            )
+            .to_rust_string_lossy(scope);
+            assert_eq!(
+                style_ok, "127,true,true",
+                "Fast API style setters, translucent Lut32 circles, and native save/restore must match"
+            );
         });
+    }
+
+    #[test]
+    fn lut32_fill_and_stroke_circles_match_blend_style_bit_for_bit() {
+        let (w, h) = (64, 64);
+        let init_grad = || -> Vec<Cell<u8>> {
+            (0..(w * h * 4) as usize)
+                .map(|i| Cell::new(((i * 37 + 11) % 256) as u8))
+                .collect()
+        };
+        let clips = [
+            C2dClip::None,
+            C2dClip::Rect {
+                x0: 8,
+                y0: 10,
+                x1: 52,
+                y1: 54,
+            },
+        ];
+        let cases = [
+            (20.0, 20.0, 3.0, 1.0, [255, 99, 132, 128], 1.0),
+            (32.4, 28.7, 7.5, 2.0, [54, 162, 235, 200], 0.5),
+            (10.0, 12.0, 6.0, 1.5, [255, 206, 86, 90], 0.75), // clipped left
+            (50.0, 50.0, 5.0, 3.0, [75, 192, 192, 180], 0.6), // clipped right/bottom
+            (24.5, 24.5, 0.5, 2.0, [153, 102, 255, 110], 0.8), // solid-disk stroke + 5th color (evicts 4-slot LRU)
+        ];
+        let id = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        for clip in &clips {
+            for &(cx, cy, r, lw, rgba, ga) in &cases {
+                let fc = FastCircle {
+                    cx,
+                    cy,
+                    r,
+                    start: 0.0,
+                    end: std::f64::consts::TAU,
+                    ccw: false,
+                    closed: true,
+                };
+                let style = BlendStyle::new(rgba, ga);
+
+                let b_lut_fill = init_grad();
+                let b_ref_fill = init_grad();
+                let t1 = with_lut32(rgba, ga, |lut| {
+                    fill_fast_circle_lut32(&b_lut_fill, clip, w, h, fc, id, lut)
+                });
+                let t2 = fill_fast_circle(&b_ref_fill, clip, w, h, fc, id, style.as_ref());
+                assert_eq!(t1, t2);
+                assert_eq!(snap(&b_lut_fill), snap(&b_ref_fill), "fill lut32 mismatch");
+
+                let b_lut_stroke = init_grad();
+                let b_ref_stroke = init_grad();
+                let s1 = with_lut32(rgba, ga, |lut| {
+                    stroke_fast_circle_lut32(&b_lut_stroke, clip, w, h, fc, id, lw, lut)
+                });
+                let s2 = stroke_fast_circle(&b_ref_stroke, clip, w, h, fc, id, lw, style.as_ref());
+                assert_eq!(s1, s2);
+                assert_eq!(
+                    snap(&b_lut_stroke),
+                    snap(&b_ref_stroke),
+                    "stroke lut32 mismatch"
+                );
+            }
+        }
     }
 }

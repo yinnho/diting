@@ -7,6 +7,8 @@
 //!   (`getLineDash`, `setLineDash`, `isContextLost`, `getContextAttributes`,
 //!   `drawFocusIfNeeded`, `reset`, `roundRect`).
 
+use std::cell::RefCell;
+
 use super::canvas_font::PRIV_C2D_FONT;
 use crate::webidl::core::convert::{
     boolean, dom_string, double, fail, illegal_invocation, sequence, throw_dom_exception,
@@ -19,7 +21,9 @@ use crate::webidl::core::value_families::{
     seal_iface,
 };
 use crate::webidl::finalize::finalize_core::{get_proto, obj_helpers};
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
+use crate::webidl::finalize::finalize_window::{
+    define_accessor, make_native_fn, make_native_fn_fast,
+};
 use v8::{Local, Name};
 
 const PRIV_C2D_GRAD: &[u8] = b"diting#c2d_grad";
@@ -735,13 +739,64 @@ fn get_or_init_style_slot<'s>(
     s
 }
 
+#[derive(Clone, Copy)]
+struct ColorCacheSlot {
+    len: u8,
+    buf: [u8; 40],
+    rgba: [u8; 4],
+}
+
+impl ColorCacheSlot {
+    const EMPTY: Self = Self {
+        len: 0,
+        buf: [0; 40],
+        rgba: [0; 4],
+    };
+}
+
+thread_local! {
+    static COLOR_PARSE_CACHE: RefCell<[ColorCacheSlot; 16]> =
+        const { RefCell::new([ColorCacheSlot::EMPTY; 16]) };
+}
+
 #[inline]
-fn set_native_paint_str(ns: &mut super::canvas2d_raster::NativeC2dState, is_fill: bool, raw: &str) {
+pub(super) fn parse_css_color_cached(raw: &str) -> [u8; 4] {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    if len == 0 || len > 40 {
+        return super::canvas2d_elem::parse_css_color(raw);
+    }
+    let mut h = 0x811c_9dc5u32;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let idx = (h as usize) & 15;
+    COLOR_PARSE_CACHE.with(|cache| {
+        let mut slots = cache.borrow_mut();
+        let slot = &mut slots[idx];
+        if slot.len as usize == len && &slot.buf[..len] == bytes {
+            return slot.rgba;
+        }
+        let rgba = super::canvas2d_elem::parse_css_color(raw);
+        slot.len = len as u8;
+        slot.buf[..len].copy_from_slice(bytes);
+        slot.rgba = rgba;
+        rgba
+    })
+}
+
+#[inline]
+pub(super) fn set_native_paint_str(
+    ns: &mut super::canvas2d_raster::NativeC2dState,
+    is_fill: bool,
+    raw: &str,
+) {
     if is_fill {
         if !ns.fill_is_obj && ns.fill_rgba.is_some() && ns.last_fill_str == raw {
             return;
         }
-        let rgba = super::canvas2d_elem::parse_css_color(raw);
+        let rgba = parse_css_color_cached(raw);
         ns.last_fill_str.clear();
         ns.last_fill_str.push_str(raw);
         ns.last_fill_rgba = rgba;
@@ -751,7 +806,7 @@ fn set_native_paint_str(ns: &mut super::canvas2d_raster::NativeC2dState, is_fill
         if !ns.stroke_is_obj && ns.stroke_rgba.is_some() && ns.last_stroke_str == raw {
             return;
         }
-        let rgba = super::canvas2d_elem::parse_css_color(raw);
+        let rgba = parse_css_color_cached(raw);
         ns.last_stroke_str.clear();
         ns.last_stroke_str.push_str(raw);
         ns.last_stroke_rgba = rgba;
@@ -845,24 +900,22 @@ webidl_cb!(fn cb_ctx_hot_style_get(scope, args, mut rv) -> Option<()> {
     }
 });
 
-webidl_cb!(fn cb_ctx_hot_style_set(scope, args) -> Option<()> {
-    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX);
-    if idx >= HOT_STYLE_ATTRS.len() as u32 {
-        illegal_invocation(scope);
-        return None;
-    }
-    let this = args.this();
+#[inline]
+pub(super) fn set_hot_style_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    idx: u32,
+    v: Local<'_, v8::Value>,
+) {
     let id_opt = super::canvas2d_raster::c2d_id_fast(this)
         .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this));
-    let v = args.get(0);
     if let Some(id) = id_opt {
         match idx {
             0 | 1 => {
                 let is_fill = idx == 0;
                 if let Ok(s) = Local::<v8::String>::try_from(v) {
                     let mut buf = [0u8; 64];
-                    if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut buf)
-                    {
+                    if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut buf) {
                         let _ = super::canvas2d_raster::with_c2d_native_mut(id, |ns| {
                             set_native_paint_str(ns, is_fill, ascii);
                         });
@@ -917,7 +970,9 @@ webidl_cb!(fn cb_ctx_hot_style_set(scope, args) -> Option<()> {
                 }
             }
             4 => {
-                let s = v.to_string(scope)?;
+                let Some(s) = v.to_string(scope) else {
+                    return;
+                };
                 let mut buf = [0u8; 32];
                 let matched = if let Some(ascii) =
                     crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut buf)
@@ -936,14 +991,23 @@ webidl_cb!(fn cb_ctx_hot_style_set(scope, args) -> Option<()> {
             }
             _ => {}
         }
-        return None;
+        return;
     }
     if !check_ctx_receiver(scope, this) {
-        return None;
+        return;
     }
     let slot = get_or_init_style_slot(scope, this);
     let name = HOT_STYLE_ATTRS[idx as usize];
     set_istr(scope, slot, name.as_bytes(), v);
+}
+
+webidl_cb!(fn cb_ctx_hot_style_set(scope, args) -> Option<()> {
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX);
+    if idx >= HOT_STYLE_ATTRS.len() as u32 {
+        illegal_invocation(scope);
+        return None;
+    }
+    set_hot_style_val(scope, args.this(), idx, args.get(0));
 });
 
 webidl_cb!(fn cb_ctx_is_lost(scope, args, mut rv) {
@@ -1007,6 +1071,7 @@ webidl_cb!(fn cb_ctx_reset(scope, args) -> Option<()> {
         }
         if let Some(c2d_id) = super::canvas2d_raster::c2d_id_of(scope, this) {
             super::canvas2d_raster::reset_c2d_native(c2d_id);
+            super::canvas2d_fast_api::clear_native_style_stack(c2d_id);
         }
         let null_v: Local<v8::Value> = v8::null(scope).into();
         set_istr(scope, c2d_st, b"attrSnap", null_v);
@@ -1260,7 +1325,17 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         let gname = format!("get {name}");
         let sname = format!("set {name}");
         let gf = make_native_fn(scope, cb_ctx_hot_style_get, &gname, 0, Some(idx_v));
-        let sf = make_native_fn(scope, cb_ctx_hot_style_set, &sname, 1, Some(idx_v));
+        let sf = match super::canvas2d_fast_api::hot_style_set_fast_cfunc(i) {
+            Some(cf) => make_native_fn_fast(
+                scope,
+                cb_ctx_hot_style_set,
+                cf.as_slice(),
+                &sname,
+                1,
+                Some(idx_v),
+            ),
+            None => make_native_fn(scope, cb_ctx_hot_style_set, &sname, 1, Some(idx_v)),
+        };
         let fk: Local<Name> = v8::String::new(scope, name).unwrap().into();
         define_accessor(scope, &h, ctx_proto, fk, gf, sf, true, true);
     }
