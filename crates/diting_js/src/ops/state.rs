@@ -96,6 +96,68 @@ pub(crate) type ParsedShadowSheet = std::sync::Arc<(
     diting_css::props::RegistrySnapshot,
 )>;
 
+/// Bounded LRU cache (cap 32) for parsed shadow-root stylesheets so repeated
+/// iframe / component iterations never accumulate stale multi-MB rule pools.
+#[cfg(feature = "screenshot")]
+pub(crate) const SHADOW_SHEET_CACHE_CAP: usize = 32;
+
+#[cfg(feature = "screenshot")]
+#[derive(Default)]
+pub(crate) struct BoundedShadowSheetCache {
+    entries: Vec<(u64, ParsedShadowSheet)>,
+}
+
+#[cfg(feature = "screenshot")]
+impl BoundedShadowSheetCache {
+    pub(crate) fn get(&mut self, key: u64) -> Option<ParsedShadowSheet> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self.entries.remove(pos);
+        let out = std::sync::Arc::clone(&entry.1);
+        self.entries.push(entry);
+        Some(out)
+    }
+
+    pub(crate) fn insert(&mut self, key: u64, val: ParsedShadowSheet) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= SHADOW_SHEET_CACHE_CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, val));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Cached 1-level iframe viewport `(w, h, no_scroll, host_layout_epoch,
+/// host_layout_rev, host_vw_bits, host_vh_bits)` keyed by iframe root `NodeId`.
+#[cfg(feature = "screenshot")]
+type IframeVpCache =
+    std::cell::RefCell<rustc_hash::FxHashMap<NodeId, (f32, f32, bool, u64, u64, u32, u32)>>;
+
+/// Memoized scan of whether active stylesheets mention `scroll-margin` or
+/// `scroll-padding` (`(main_doc_stamp, iframe_doc_stamp)`).
+#[cfg(feature = "screenshot")]
+type ScrollSnapCssCache = std::cell::RefCell<(
+    Option<(u64, usize, usize, bool)>,
+    Option<(NodeId, u64, usize, usize, bool)>,
+)>;
+
 /// One pre-filtered stylesheet rule carrying only non-`--*` declarations that
 /// mention `var(`, `background-attachment`, or `perspective-origin`:
 /// `(selector, Vec<(prop, value_without_important, is_important)>)`.
@@ -441,6 +503,17 @@ pub struct JsState {
     /// keyed `(epoch, subtree root, vw bits, vh bits)`.
     #[cfg(feature = "screenshot")]
     pub(super) iframe_style_cache: IframeStyleCache,
+    /// Cached 1-level iframe viewport measurements keyed by iframe root `NodeId`
+    /// and stamped with `(host_layout_epoch, host_layout_rev, host_viewport)`.
+    #[cfg(feature = "screenshot")]
+    pub(super) iframe_vp_cache: IframeVpCache,
+    /// Memoized `scroll-margin` / `scroll-padding` stylesheet presence stamps.
+    #[cfg(feature = "screenshot")]
+    pub(super) scroll_snap_css_cache: ScrollSnapCssCache,
+    /// Per-document incremental layout session scaffolding (LRU cap 4 for iframes).
+    #[cfg(feature = "screenshot")]
+    pub(super) incremental_sessions:
+        std::cell::RefCell<super::layout_run::incremental::IncrementalLayoutSessions>,
     /// Full taffy solves this state has run — a test probe, so the
     /// paint-only path can assert it stays flat across seeks.
     #[cfg(feature = "screenshot")]
@@ -479,8 +552,7 @@ pub struct JsState {
     #[cfg(feature = "screenshot")]
     pub(super) var_rules_cache: UnmodeledVarRulesCache,
     #[cfg(feature = "screenshot")]
-    pub(super) shadow_sheet_parse_cache:
-        std::cell::RefCell<std::collections::HashMap<u64, ParsedShadowSheet>>,
+    pub(super) shadow_sheet_parse_cache: std::cell::RefCell<BoundedShadowSheetCache>,
     /// Parsed stylesheet cache for fabricated iframe subtrees, keyed by
     /// `(css_bytes, viewport, media_type, media_overrides)` digest so repeated
     /// DOM mutations inside an iframe do not re-parse unchanged stylesheets.
@@ -845,6 +917,7 @@ impl JsState {
             || self.geometry_cache.borrow().is_some()
             || self.iframe_layout_cache.borrow().is_some()
             || self.iframe_style_cache.borrow().is_some()
+            || !self.incremental_sessions.borrow().is_empty()
             || self.attr_selector_names.borrow().is_some()
     }
 
@@ -884,6 +957,7 @@ impl JsState {
         self.invalidate_layout_caches_for_burst();
         *self.geometry_cache.borrow_mut() = None;
         *self.sticky_shift_cache.borrow_mut() = None;
+        self.iframe_vp_cache.borrow_mut().clear();
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
         self.css_style_rev
             .set(self.css_style_rev.get().wrapping_add(1));
@@ -973,6 +1047,8 @@ impl JsState {
         *self.style_cache.borrow_mut() = None;
         *self.iframe_layout_cache.borrow_mut() = None;
         *self.iframe_style_cache.borrow_mut() = None;
+        self.iframe_vp_cache.borrow_mut().clear();
+        self.incremental_sessions.borrow_mut().clear();
         *self.sticky_shift_cache.borrow_mut() = None;
         *self.xpath_snapshot_cache.borrow_mut() = None;
         self.image_decode_cache.clear_rgba();
@@ -1001,6 +1077,7 @@ impl JsState {
             shadow_cache.shrink_to_fit();
         }
         *self.iframe_sheet_parse_cache.borrow_mut() = None;
+        *self.scroll_snap_css_cache.borrow_mut() = (None, None);
         if let Some(dom) = self.dom.as_ref() {
             dom.clear_idle_caches();
         }
@@ -1017,6 +1094,8 @@ impl JsState {
             || self.style_cache.borrow().is_some()
             || self.iframe_layout_cache.borrow().is_some()
             || self.iframe_style_cache.borrow().is_some()
+            || !self.iframe_vp_cache.borrow().is_empty()
+            || !self.incremental_sessions.borrow().is_empty()
             || self.sticky_shift_cache.borrow().is_some()
             || self.xpath_snapshot_cache.borrow().is_some()
             || self.image_decode_cache.has_rgba()
@@ -1143,6 +1222,14 @@ impl JsState {
             #[cfg(feature = "screenshot")]
             iframe_style_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
+            iframe_vp_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
+            #[cfg(feature = "screenshot")]
+            scroll_snap_css_cache: std::cell::RefCell::new((None, None)),
+            #[cfg(feature = "screenshot")]
+            incremental_sessions: std::cell::RefCell::new(
+                super::layout_run::incremental::IncrementalLayoutSessions::default(),
+            ),
+            #[cfg(feature = "screenshot")]
             solves: std::cell::Cell::new(0),
             #[cfg(feature = "screenshot")]
             band_paints: std::cell::Cell::new(0),
@@ -1201,7 +1288,7 @@ impl JsState {
             #[cfg(feature = "screenshot")]
             var_rules_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
-            shadow_sheet_parse_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            shadow_sheet_parse_cache: std::cell::RefCell::new(BoundedShadowSheetCache::default()),
             #[cfg(feature = "screenshot")]
             iframe_sheet_parse_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
@@ -1303,6 +1390,11 @@ mod tests {
         {
             let dom = gs.dom.as_ref().unwrap();
             crate::ops::layout_run::ensure_layout_run(&gs, dom, epoch);
+            // Seed a DomTree idle style_memo sentinel after the incremental run
+            // (which clears stale legacy digests and stores its own StyleTree
+            // in `incremental_sessions`) so we verify Tier 1 keeps DomTree idle
+            // caches warm while Tier 2 reclaims them.
+            dom.set_style_memo(Box::new(1u8));
         }
         assert!(gs.has_layout_run_caches());
         assert!(gs.has_layout_parse_caches());
@@ -1357,6 +1449,37 @@ mod tests {
         assert!(
             gs.dom.as_ref().unwrap().take_style_memo().is_none(),
             "Tier 2 must clear DomTree idle caches"
+        );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[test]
+    fn bounded_shadow_sheet_cache_enforces_lru_cap_32() {
+        use super::{BoundedShadowSheetCache, SHADOW_SHEET_CACHE_CAP};
+        let mut cache = BoundedShadowSheetCache::default();
+        let mk = || {
+            std::sync::Arc::new((
+                Vec::new(),
+                diting_css::KeyframesMap::default(),
+                diting_css::props::RegistrySnapshot::default(),
+            ))
+        };
+        for i in 0..(SHADOW_SHEET_CACHE_CAP as u64) {
+            cache.insert(i, mk());
+        }
+        assert_eq!(cache.len(), SHADOW_SHEET_CACHE_CAP);
+        // Touch key 0 so it becomes MRU and key 1 becomes LRU.
+        assert!(cache.get(0).is_some());
+        cache.insert(999, mk());
+        assert_eq!(cache.len(), SHADOW_SHEET_CACHE_CAP);
+        assert!(cache.get(0).is_some(), "MRU key 0 must stay cached");
+        assert!(
+            cache.get(1).is_none(),
+            "LRU key 1 must be evicted at cap 32"
+        );
+        assert!(
+            cache.get(999).is_some(),
+            "newly inserted key must be present"
         );
     }
 }

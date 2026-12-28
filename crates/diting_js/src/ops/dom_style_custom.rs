@@ -2,11 +2,558 @@
 //! observer geometry stamp helpers split out of [`super::dom_style`].
 
 #[cfg(feature = "screenshot")]
+use std::collections::HashMap;
+#[cfg(feature = "screenshot")]
+use std::sync::Arc;
+
+#[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
 
 use super::JsState;
 #[cfg(feature = "screenshot")]
-use super::layout_run::{cached_iframe_layout_run, iframe_styles_only, parse_iframe_viewport_opts};
+use super::layout_run::{
+    cached_iframe_layout_run, iframe_styles_only, parse_iframe_viewport_opts,
+    with_iframe_styles_shared,
+};
+
+/// Zero-clone read view over `PersistentLayoutSession`'s `SharedStyleMap` plus
+/// sparse per-node scrollbar/pseudo-overflow overrides.
+#[cfg(feature = "screenshot")]
+#[derive(Clone, Copy)]
+pub(crate) struct SharedStylesRef<'a> {
+    base: &'a diting_layout::SharedStyleMap,
+    overrides: Option<&'a rustc_hash::FxHashMap<NodeId, Arc<diting_css::ComputedStyle>>>,
+}
+
+#[cfg(feature = "screenshot")]
+impl<'a> SharedStylesRef<'a> {
+    #[inline]
+    pub(crate) fn new(
+        base: &'a diting_layout::SharedStyleMap,
+        overrides: Option<&'a rustc_hash::FxHashMap<NodeId, Arc<diting_css::ComputedStyle>>>,
+    ) -> Self {
+        Self { base, overrides }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: &NodeId) -> Option<&'a diting_css::ComputedStyle> {
+        self.overrides
+            .and_then(|o| o.get(id))
+            .or_else(|| self.base.get(id))
+            .map(Arc::as_ref)
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, id: &NodeId) -> bool {
+        self.base.contains_key(id) || self.overrides.is_some_and(|o| o.contains_key(id))
+    }
+}
+
+/// Unified zero-clone lookup over owned `HashMap<NodeId, ComputedStyle>` and
+/// `SharedStylesRef<'_>`.
+#[cfg(feature = "screenshot")]
+pub(crate) trait StyleMapView {
+    fn get_style(&self, id: &NodeId) -> Option<&diting_css::ComputedStyle>;
+    fn contains_style(&self, id: &NodeId) -> bool;
+}
+
+#[cfg(feature = "screenshot")]
+impl StyleMapView for HashMap<NodeId, diting_css::ComputedStyle> {
+    #[inline]
+    fn get_style(&self, id: &NodeId) -> Option<&diting_css::ComputedStyle> {
+        self.get(id)
+    }
+    #[inline]
+    fn contains_style(&self, id: &NodeId) -> bool {
+        self.contains_key(id)
+    }
+}
+
+#[cfg(feature = "screenshot")]
+impl StyleMapView for SharedStylesRef<'_> {
+    #[inline]
+    fn get_style(&self, id: &NodeId) -> Option<&diting_css::ComputedStyle> {
+        self.get(id)
+    }
+    #[inline]
+    fn contains_style(&self, id: &NodeId) -> bool {
+        self.contains_key(id)
+    }
+}
+
+/// Unified zero-clone lookup over packed `[f32; 4]` rects and `IncrementalLayoutOutput::rects`.
+#[cfg(feature = "screenshot")]
+pub(crate) trait RectMapView {
+    fn get_rect(&self, id: &NodeId) -> Option<[f32; 4]>;
+    fn contains_rect(&self, id: &NodeId) -> bool;
+}
+
+#[cfg(feature = "screenshot")]
+impl RectMapView for HashMap<NodeId, [f32; 4]> {
+    #[inline]
+    fn get_rect(&self, id: &NodeId) -> Option<[f32; 4]> {
+        self.get(id).copied()
+    }
+    #[inline]
+    fn contains_rect(&self, id: &NodeId) -> bool {
+        self.contains_key(id)
+    }
+}
+
+#[cfg(feature = "screenshot")]
+impl RectMapView for rustc_hash::FxHashMap<NodeId, diting_layout::Rect> {
+    #[inline]
+    fn get_rect(&self, id: &NodeId) -> Option<[f32; 4]> {
+        self.get(id).map(|r| [r.x, r.y, r.width, r.height])
+    }
+    #[inline]
+    fn contains_rect(&self, id: &NodeId) -> bool {
+        self.contains_key(id)
+    }
+}
+
+#[cfg(feature = "screenshot")]
+impl<T: RectMapView + ?Sized> RectMapView for std::rc::Rc<T> {
+    #[inline]
+    fn get_rect(&self, id: &NodeId) -> Option<[f32; 4]> {
+        (**self).get_rect(id)
+    }
+    #[inline]
+    fn contains_rect(&self, id: &NodeId) -> bool {
+        (**self).contains_rect(id)
+    }
+}
+
+/// Unified zero-clone lookup over packed local geometry and `IncrementalLayoutOutput::local_geom`.
+#[cfg(feature = "screenshot")]
+pub(crate) trait LocalGeomView {
+    fn get_local(&self, id: &NodeId) -> Option<([f32; 4], [f32; 6])>;
+}
+
+#[cfg(feature = "screenshot")]
+impl LocalGeomView for HashMap<NodeId, ([f32; 4], [f32; 6])> {
+    #[inline]
+    fn get_local(&self, id: &NodeId) -> Option<([f32; 4], [f32; 6])> {
+        self.get(id).copied()
+    }
+}
+
+#[cfg(feature = "screenshot")]
+impl LocalGeomView for rustc_hash::FxHashMap<NodeId, (diting_layout::Rect, [f32; 6])> {
+    #[inline]
+    fn get_local(&self, id: &NodeId) -> Option<([f32; 4], [f32; 6])> {
+        self.get(id)
+            .map(|(r, m)| ([r.x, r.y, r.width, r.height], *m))
+    }
+}
+
+#[cfg(feature = "screenshot")]
+impl<T: LocalGeomView + ?Sized> LocalGeomView for std::rc::Rc<T> {
+    #[inline]
+    fn get_local(&self, id: &NodeId) -> Option<([f32; 4], [f32; 6])> {
+        (**self).get_local(id)
+    }
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn body_overflow_propagates_view<S: StyleMapView + ?Sized>(
+    dom: &DomTree,
+    styles: &S,
+    body: NodeId,
+    has_box: impl Fn(NodeId) -> bool,
+) -> bool {
+    let Some(html) = dom.get_node(body).and_then(|n| n.parent) else {
+        return false;
+    };
+    let html_ov = styles
+        .get_style(&html)
+        .map(|s| s.effective_overflow())
+        .unwrap_or(diting_css::Overflow::Visible);
+    if html_ov != diting_css::Overflow::Visible {
+        return false;
+    }
+    let first_body = dom.children(html).into_iter().find(|c| {
+        dom.get_node(*c)
+            .and_then(|n| {
+                n.as_element()
+                    .map(|e| e.local.to_ascii_lowercase().as_str() == "body")
+            })
+            .unwrap_or(false)
+    });
+    first_body == Some(body)
+        && has_box(body)
+        && styles
+            .get_style(&body)
+            .map(|s| s.effective_overflow())
+            .unwrap_or(diting_css::Overflow::Visible)
+            != diting_css::Overflow::Visible
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn is_viewport_fixed_view<S: StyleMapView + ?Sized>(
+    dom: &DomTree,
+    styles: &S,
+    node: NodeId,
+    root: NodeId,
+) -> bool {
+    if !styles
+        .get_style(&node)
+        .is_some_and(|st| st.position == Some(diting_css::PositionMode::Fixed))
+    {
+        return false;
+    }
+    let mut cur = super::hit_test::flat_parent(dom, node);
+    while let Some(id) = cur {
+        if id == root {
+            return true;
+        }
+        if styles
+            .get_style(&id)
+            .is_some_and(|st| st.creates_fixed_containing_block())
+        {
+            return false;
+        }
+        cur = super::hit_test::flat_parent(dom, id);
+    }
+    true
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn is_in_viewport_fixed_subtree_view<S: StyleMapView + ?Sized>(
+    dom: &DomTree,
+    styles: &S,
+    node: NodeId,
+    root: NodeId,
+) -> bool {
+    let mut cur = Some(node);
+    while let Some(id) = cur {
+        if id == root {
+            break;
+        }
+        if is_viewport_fixed_view(dom, styles, id, root) {
+            return true;
+        }
+        cur = super::hit_test::flat_parent(dom, id);
+    }
+    false
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn is_element_scroller_view<R: RectMapView + ?Sized, S: StyleMapView + ?Sized>(
+    dom: &DomTree,
+    rects: &R,
+    styles: &S,
+    id: NodeId,
+) -> bool {
+    if !rects.contains_rect(&id) {
+        return false;
+    }
+    let Some(s) = styles.get_style(&id) else {
+        return false;
+    };
+    let tag = dom
+        .with_node(id, |n| {
+            n.as_element()
+                .map(|e| e.local.to_ascii_lowercase().to_string())
+        })
+        .flatten();
+    if tag.as_deref() == Some("input") {
+        return true;
+    }
+    if !(s.clips_descendants() && s.effective_overflow() != diting_css::Overflow::Clip) {
+        return false;
+    }
+    match tag.as_deref() {
+        Some("html") => false,
+        Some("body") => {
+            !body_overflow_propagates_view(dom, styles, id, |x| rects.contains_rect(&x))
+        }
+        _ => true,
+    }
+}
+
+/// Zero-allocation single-node `display: none` ancestor walk.
+#[cfg(feature = "screenshot")]
+pub(crate) fn has_display_none_direct<S: StyleMapView + ?Sized>(
+    dom: &DomTree,
+    styles: &S,
+    doc_root: NodeId,
+    nid: NodeId,
+) -> Option<bool> {
+    let mut cur = Some(nid);
+    for _ in 0..4096 {
+        let Some(id) = cur else {
+            return Some(false);
+        };
+        if let Some(p) = dom.with_node(id, |n| n.parent).flatten()
+            && dom.shadow_root(p).is_some()
+            && dom.assigned_slot(id).is_none()
+        {
+            return None;
+        }
+        let st = styles.get_style(&id)?;
+        if st.display == Some(diting_css::Display::None) {
+            return Some(true);
+        }
+        cur = super::layout_run::incremental::flat_elem_parent_within(dom, id, doc_root);
+    }
+    Some(false)
+}
+
+/// Materialize only `nid`'s flat-tree ancestor chain (plus `html`/`body`) into
+/// tiny local `HashMap`s so `cssom_value` / `cssom_used` resolve without cloning
+/// the entire document's `ComputedStyle` map.
+#[cfg(feature = "screenshot")]
+#[allow(clippy::type_complexity)]
+pub(crate) fn collect_ancestor_cssom_slice(
+    dom: &DomTree,
+    doc_root: NodeId,
+    nid: NodeId,
+    rects_opt: Option<&rustc_hash::FxHashMap<NodeId, diting_layout::Rect>>,
+    styles: SharedStylesRef<'_>,
+    local_opt: Option<&rustc_hash::FxHashMap<NodeId, (diting_layout::Rect, [f32; 6])>>,
+) -> (
+    HashMap<NodeId, [f32; 4]>,
+    HashMap<NodeId, diting_css::ComputedStyle>,
+    HashMap<NodeId, ([f32; 4], [f32; 6])>,
+) {
+    let doc_root = if dom.shadow_host(doc_root).is_some() {
+        super::layout_run::incremental::subtree_doc_root(dom, doc_root)
+    } else {
+        doc_root
+    };
+    let mut r_map = HashMap::with_capacity(16);
+    let mut s_map = HashMap::with_capacity(16);
+    let mut l_map = HashMap::with_capacity(16);
+    let mut push = |id: NodeId| {
+        if s_map.contains_key(&id) {
+            return;
+        }
+        if let Some(st) = styles.get(&id) {
+            s_map.insert(id, st.clone());
+        }
+        if let Some(rm) = rects_opt
+            && let Some(r) = rm.get(&id)
+        {
+            r_map.insert(id, [r.x, r.y, r.width, r.height]);
+        }
+        if let Some(lm) = local_opt
+            && let Some((r, m)) = lm.get(&id)
+        {
+            l_map.insert(id, ([r.x, r.y, r.width, r.height], *m));
+        }
+    };
+    let mut cur = Some(nid);
+    for _ in 0..512 {
+        let Some(id) = cur else { break };
+        push(id);
+        cur = super::layout_run::incremental::flat_elem_parent_within(dom, id, doc_root);
+    }
+    if let Some(hr) = super::dom_style::root_html_node(dom, doc_root, &styles) {
+        push(hr);
+        if let Some(b) = super::layout_run::incremental::doc_body_node(dom, Some(hr)) {
+            push(b);
+        }
+    }
+    (r_map, s_map, l_map)
+}
+
+#[cfg(feature = "screenshot")]
+fn parse_len_pct(tok: &str, basis: f64) -> Option<f64> {
+    let t = tok.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(p) = t.strip_suffix('%') {
+        let n = p.trim().parse::<f64>().ok()?;
+        return n.is_finite().then_some(basis * n / 100.0);
+    }
+    if let Some(px) = t.strip_suffix("px") {
+        let n = px.trim().parse::<f64>().ok()?;
+        return n.is_finite().then_some(n);
+    }
+    if let Some(rem) = t.strip_suffix("rem").or_else(|| t.strip_suffix("em")) {
+        let n = rem.trim().parse::<f64>().ok()?;
+        return n.is_finite().then_some(n * 16.0);
+    }
+    if let Some(pt) = t.strip_suffix("pt") {
+        let n = pt.trim().parse::<f64>().ok()?;
+        return n.is_finite().then_some(n * (96.0 / 72.0));
+    }
+    let n = t.parse::<f64>().ok()?;
+    (n == 0.0).then_some(0.0)
+}
+
+#[cfg(feature = "screenshot")]
+fn extract_fn_args<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+    let lower = raw.to_ascii_lowercase();
+    let needle = format!("{name}(");
+    let pos = lower.find(&needle)?;
+    let after = &raw[pos + needle.len()..];
+    let mut depth = 1i32;
+    for (i, ch) in after.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(after[..i].trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn parse_clip_path_inset(
+    clip_path: &str,
+    bx: f64,
+    by: f64,
+    bw: f64,
+    bh: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let trimmed = clip_path.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let args = extract_fn_args(trimmed, "inset")?;
+    let before_round: Vec<&str> = args
+        .split_whitespace()
+        .take_while(|t| !t.eq_ignore_ascii_case("round"))
+        .collect();
+    let (t, r, b, l) = match before_round.as_slice() {
+        [a] => (
+            parse_len_pct(a, bh)?,
+            parse_len_pct(a, bw)?,
+            parse_len_pct(a, bh)?,
+            parse_len_pct(a, bw)?,
+        ),
+        [tb, lr] => (
+            parse_len_pct(tb, bh)?,
+            parse_len_pct(lr, bw)?,
+            parse_len_pct(tb, bh)?,
+            parse_len_pct(lr, bw)?,
+        ),
+        [t, lr, b] => (
+            parse_len_pct(t, bh)?,
+            parse_len_pct(lr, bw)?,
+            parse_len_pct(b, bh)?,
+            parse_len_pct(lr, bw)?,
+        ),
+        [t, r, b, l] => (
+            parse_len_pct(t, bh)?,
+            parse_len_pct(r, bw)?,
+            parse_len_pct(b, bh)?,
+            parse_len_pct(l, bw)?,
+        ),
+        _ => return None,
+    };
+    Some((bx + l, by + t, bx + bw - r, by + bh - b))
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn style_has_bailout_transform(st: &diting_css::ComputedStyle) -> bool {
+    if st.transform_3d.is_some() {
+        return true;
+    }
+    if let Some(t) = st.effective_transform() {
+        let det = f64::from(t.a) * f64::from(t.d) - f64::from(t.b) * f64::from(t.c);
+        if !det.is_finite() || det.abs() <= 1e-4 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn style_padding_sides_px(st: &diting_css::ComputedStyle) -> [f64; 4] {
+    let side = |l: Option<diting_css::Length>| match l {
+        Some(diting_css::Length::Px(v)) if v.is_finite() => f64::from(v.max(0.0)),
+        _ => 0.0,
+    };
+    [
+        side(st.padding.top),
+        side(st.padding.right),
+        side(st.padding.bottom),
+        side(st.padding.left),
+    ]
+}
+
+#[cfg(feature = "screenshot")]
+#[inline]
+pub(crate) fn clean_f32_coord(v: f64) -> f64 {
+    if !v.is_finite() || v == 0.0 {
+        return 0.0;
+    }
+    if v.abs() < 262_144.0 && (v * 64.0).fract() == 0.0 {
+        return v;
+    }
+    use std::io::Write;
+    let mut buf = [0u8; 32];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    if write!(cur, "{}", v as f32).is_ok() {
+        let n = cur.position() as usize;
+        if let Ok(s) = std::str::from_utf8(&buf[..n])
+            && let Ok(parsed) = s.parse::<f64>()
+        {
+            return parsed;
+        }
+    }
+    v
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn establishes_fixed_cb(
+    st: &diting_css::ComputedStyle,
+    include_preserve_3d: bool,
+) -> bool {
+    if st.creates_fixed_containing_block() || st.transform_3d.is_some() {
+        return true;
+    }
+    if include_preserve_3d && st.transform_style_preserve_3d {
+        return true;
+    }
+    if let Some(ref rl) = st.rare_layout {
+        if let Some(ref c) = rl.contain_raw
+            && c.split_ascii_whitespace().any(|t| {
+                t.eq_ignore_ascii_case("paint")
+                    || t.eq_ignore_ascii_case("layout")
+                    || t.eq_ignore_ascii_case("strict")
+                    || t.eq_ignore_ascii_case("content")
+            })
+        {
+            return true;
+        }
+        if let Some(ref wc) = rl.will_change
+            && wc
+                .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+                .any(|t| {
+                    t.eq_ignore_ascii_case("transform")
+                        || t.eq_ignore_ascii_case("perspective")
+                        || t.eq_ignore_ascii_case("filter")
+                        || t.eq_ignore_ascii_case("backdrop-filter")
+                        || (include_preserve_3d
+                            && (t.eq_ignore_ascii_case("contain")
+                                || t.eq_ignore_ascii_case("transform-style")))
+                })
+        {
+            return true;
+        }
+    }
+    false
+}
 
 #[cfg(feature = "screenshot")]
 fn parse_custom_arg2(arg2: &str) -> (u8, Option<&str>) {
@@ -32,15 +579,19 @@ fn with_style_for_custom_direct<R>(
     vp_override: Option<&str>,
     f: impl Fn(&diting_css::ComputedStyle, (f32, f32), bool) -> R,
 ) -> Option<R> {
-    let mut tree_root = nid;
-    while let Some(p) = dom.get_node(tree_root).and_then(|n| n.parent) {
-        tree_root = p;
-    }
+    let tree_root = super::layout_run::incremental::subtree_doc_root(dom, nid);
     let is_iframe = vp_override.is_some() && !dom.is_connected(nid) && tree_root != dom.document();
     if is_iframe {
         let (vw, vh, no_scroll) = vp_override
             .map(parse_iframe_viewport_opts)
             .unwrap_or((300.0, 150.0, false));
+        if let Some(res) =
+            with_iframe_styles_shared(gs, dom, tree_root, vw, vh, no_scroll, |styles| {
+                styles.get(&nid).map(|s| f(s, (vw, vh), true))
+            })
+        {
+            return res;
+        }
         if let Some(run) = cached_iframe_layout_run(gs, dom, tree_root, vw, vh, no_scroll) {
             let style = run.2.get(&nid)?;
             return Some(f(style, (vw, vh), true));
@@ -508,5 +1059,57 @@ mod observer_geom_stamp_tests {
 
         gs.layout_burst_borrowed.set(true);
         assert!(observer_geom_stamp(&gs).is_empty());
+    }
+
+    #[test]
+    fn shadow_dom_iframe_custom_prop_resolves_canonical_root() {
+        use diting_dom::{NodeData, ShadowRootMode, parse_html};
+        use diting_html5ever::{LocalName, QualName, ns};
+
+        let dom = parse_html("<html><body></body></html>");
+        let gs = JsState::new();
+        let mk_el = |tag: &str, style: &str| {
+            let id = dom.new_node(NodeData::Element {
+                name: QualName::new(None, ns!(html), LocalName::from(tag)),
+                attrs: Vec::new(),
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            });
+            if !style.is_empty() {
+                dom.set_attribute_noted(id, "style", style);
+            }
+            id
+        };
+
+        let iframe_root = mk_el("html", "--accent: rgb(12, 34, 56)");
+        let iframe_body = mk_el("body", "margin:0");
+        let host = mk_el("div", "");
+        dom.append_child(iframe_root, iframe_body);
+        dom.append_child(iframe_body, host);
+
+        let sr = dom
+            .attach_shadow_root(host, ShadowRootMode::Open)
+            .expect("attach shadow root");
+        let inner = mk_el("div", "");
+        dom.append_child(sr, inner);
+
+        let val = dom_custom_prop_for_impl(&gs, &dom, inner, "|vp=400,300", "--accent");
+        assert_eq!(val, "rgb(12, 34, 56)");
+
+        let slot_roots: Vec<NodeId> = gs
+            .incremental_sessions
+            .borrow()
+            .iframes
+            .iter()
+            .map(|(root, _)| *root)
+            .collect();
+        assert_eq!(
+            slot_roots,
+            vec![iframe_root],
+            "custom prop query in iframe ShadowRoot must reuse canonical iframe_root slot"
+        );
     }
 }

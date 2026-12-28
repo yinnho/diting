@@ -12,6 +12,12 @@ use super::cssom_value;
 #[cfg(feature = "screenshot")]
 use super::dom::parse_nid;
 #[cfg(feature = "screenshot")]
+pub(crate) use super::dom_style_custom::{
+    LocalGeomView, RectMapView, SharedStylesRef, StyleMapView, body_overflow_propagates_view,
+    collect_ancestor_cssom_slice, has_display_none_direct, is_element_scroller_view,
+    is_in_viewport_fixed_subtree_view, is_viewport_fixed_view,
+};
+#[cfg(feature = "screenshot")]
 pub(super) use super::dom_style_custom::{
     dom_custom_prop_for_impl, dom_custom_props_all_for_impl, lookup_registered_initial,
 };
@@ -21,13 +27,77 @@ pub(super) use super::dom_style_custom::{
 #[cfg(all(feature = "screenshot", test))]
 pub(super) use super::hit_test::hit_test_point_impl;
 #[cfg(feature = "screenshot")]
-use super::hit_test::is_in_viewport_fixed_subtree_root;
-#[cfg(feature = "screenshot")]
 use super::layout_run::{
     ensure_layout_run, ensure_paint_layout_run, iframe_layout_run_for_node, iframe_layout_run_opts,
-    is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed,
-    parse_iframe_viewport_opts, sticky_shifts,
+    is_element_scroller, is_in_viewport_fixed_subtree, parse_iframe_viewport_opts, sticky_shifts,
+    with_iframe_layout_shared,
 };
+
+#[cfg(feature = "screenshot")]
+pub(crate) type LocalGeomMapRc = std::rc::Rc<HashMap<NodeId, ([f32; 4], [f32; 6])>>;
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn pack_rects_rc(
+    rects: HashMap<NodeId, diting_layout::Rect>,
+) -> std::rc::Rc<HashMap<NodeId, [f32; 4]>> {
+    std::rc::Rc::new(
+        rects
+            .into_iter()
+            .map(|(id, r)| (id, [r.x, r.y, r.width, r.height]))
+            .collect(),
+    )
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn pack_local_geom_rc(
+    local_geom: HashMap<NodeId, (diting_layout::Rect, [f32; 6])>,
+) -> LocalGeomMapRc {
+    std::rc::Rc::new(
+        local_geom
+            .into_iter()
+            .map(|(id, (r, m))| (id, ([r.x, r.y, r.width, r.height], m)))
+            .collect(),
+    )
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn pack_fx_rects_rc(
+    rects: &rustc_hash::FxHashMap<NodeId, diting_layout::Rect>,
+) -> std::rc::Rc<HashMap<NodeId, [f32; 4]>> {
+    std::rc::Rc::new(
+        rects
+            .iter()
+            .map(|(&id, r)| (id, [r.x, r.y, r.width, r.height]))
+            .collect(),
+    )
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn pack_fx_local_geom_rc(
+    local_geom: &rustc_hash::FxHashMap<NodeId, (diting_layout::Rect, [f32; 6])>,
+) -> LocalGeomMapRc {
+    std::rc::Rc::new(
+        local_geom
+            .iter()
+            .map(|(&id, (r, m))| (id, ([r.x, r.y, r.width, r.height], *m)))
+            .collect(),
+    )
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn materialize_shared_styles(
+    shared: &diting_layout::SharedStyleMap,
+    solved: Option<&diting_layout::SolvedGeometry>,
+) -> HashMap<NodeId, diting_css::ComputedStyle> {
+    let mut out = HashMap::with_capacity(shared.len());
+    for (&id, arc) in shared {
+        out.insert(id, (**arc).clone());
+    }
+    if let Some(s) = solved {
+        s.annotate_styles(&mut out);
+    }
+    out
+}
 
 #[cfg(feature = "screenshot")]
 pub(super) fn border_sides_px(style: &diting_css::ComputedStyle) -> [f32; 4] {
@@ -112,17 +182,17 @@ pub(super) fn is_non_replaced_inline(
 }
 
 #[cfg(feature = "screenshot")]
-pub(super) fn root_html_node(
+pub(super) fn root_html_node<S: StyleMapView + ?Sized>(
     dom: &DomTree,
     root: NodeId,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &S,
 ) -> Option<NodeId> {
-    if styles.contains_key(&root) {
+    if styles.contains_style(&root) {
         Some(root)
     } else {
         dom.children(root)
             .into_iter()
-            .find(|c| styles.contains_key(c))
+            .find(|c| styles.contains_style(c))
     }
 }
 
@@ -205,21 +275,26 @@ fn input_value_advance_px(
 
 #[cfg(feature = "screenshot")]
 #[allow(clippy::too_many_arguments)] // Box geometry helper takes borrowed DOM, style, and layout caches
-pub(super) fn compute_client_offset_box(
+pub(super) fn compute_client_offset_box<R, S, L>(
     dom: &DomTree,
     nid: NodeId,
     box_rect: [f32; 4],
-    rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
-    local_geom: &HashMap<NodeId, ([f32; 4], [f32; 6])>,
+    rects: &R,
+    styles: &S,
+    local_geom: &L,
     op_arg: &str,
     inv_z: f32,
     shift_of: &dyn Fn(NodeId) -> [f32; 2],
-) -> [i32; 6] {
+) -> [i32; 6]
+where
+    R: RectMapView + ?Sized,
+    S: StyleMapView + ?Sized,
+    L: LocalGeomView + ?Sized,
+{
     let [bx, by, bw, bh] = box_rect;
     let sh = shift_of(nid);
     let (lx, ly) = (bx + sh[0], by + sh[1]);
-    let (ct, cl, cw, ch) = match styles.get(&nid) {
+    let (ct, cl, cw, ch) = match styles.get_style(&nid) {
         Some(st) if is_non_replaced_inline(dom, nid, st) => (0, 0, 0, 0),
         Some(st) => {
             // CSS 2.1 §17.4: the principal CSSOM box of a table is its
@@ -266,21 +341,24 @@ pub(super) fn compute_client_offset_box(
                     .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("body"))
             })
             .unwrap_or(false);
-        let op_pos = styles.get(&op_nid).and_then(|s| s.position);
+        let op_pos = styles.get_style(&op_nid).and_then(|s| s.position);
         let is_static_body =
             is_body && matches!(op_pos, None | Some(diting_css::PositionMode::Static));
         if !is_static_body
             && let Some([px, py, _, _]) = local_geom
-                .get(&op_nid)
-                .map(|(r, _)| *r)
-                .or_else(|| rects.get(&op_nid).copied())
+                .get_local(&op_nid)
+                .map(|(r, _)| r)
+                .or_else(|| rects.get_rect(&op_nid))
         {
             let psh = shift_of(op_nid);
             if is_body {
                 ox = px + psh[0];
                 oy = py + psh[1];
             } else {
-                let [pbt, _, _, pbl] = styles.get(&op_nid).map(border_sides_px).unwrap_or([0.0; 4]);
+                let [pbt, _, _, pbl] = styles
+                    .get_style(&op_nid)
+                    .map(border_sides_px)
+                    .unwrap_or([0.0; 4]);
                 ox = px + psh[0] + pbl;
                 oy = py + psh[1] + pbt;
             }
@@ -293,21 +371,26 @@ pub(super) fn compute_client_offset_box(
 
 #[cfg(feature = "screenshot")]
 #[allow(clippy::too_many_arguments)] // Scroll extent calculation takes borrowed state, layout, and overflow flags
-pub(super) fn compute_scroll_extent(
+pub(super) fn compute_scroll_extent<R, S, L>(
     gs: &JsState,
     dom: &DomTree,
     nid: NodeId,
     root: NodeId,
-    rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
-    local_geom: &HashMap<NodeId, ([f32; 4], [f32; 6])>,
+    rects: &R,
+    styles: &S,
+    local_geom: &L,
     viewport: (f32, f32),
     ink_extent: impl FnOnce() -> (f32, f32),
-) -> Option<(f32, f32)> {
+) -> Option<(f32, f32)>
+where
+    R: RectMapView + ?Sized,
+    S: StyleMapView + ?Sized,
+    L: LocalGeomView + ?Sized,
+{
     let [ox, oy, ow, oh] = local_geom
-        .get(&nid)
-        .map(|(r, _)| *r)
-        .or_else(|| rects.get(&nid).copied())?;
+        .get_local(&nid)
+        .map(|(r, _)| r)
+        .or_else(|| rects.get_rect(&nid))?;
     let is_root = dom
         .with_node(nid, |n| {
             n.as_element()
@@ -315,21 +398,24 @@ pub(super) fn compute_scroll_extent(
         })
         .unwrap_or(false);
     let is_table = styles
-        .get(&nid)
+        .get_style(&nid)
         .is_some_and(|st| matches!(st.display, Some(diting_css::Display::Table)));
     let [bt, br, bb, bl] = if !is_root && !is_table {
-        styles.get(&nid).map(border_sides_px).unwrap_or([0.0; 4])
+        styles
+            .get_style(&nid)
+            .map(border_sides_px)
+            .unwrap_or([0.0; 4])
     } else {
         [0.0; 4]
     };
     let reserved = styles
-        .get(&nid)
+        .get_style(&nid)
         .and_then(|st| st.used_scrollbar)
         .filter(|_| !is_root)
         .unwrap_or_default();
     if !is_root
         && is_text_clip_input(dom, nid)
-        && let Some(st) = styles.get(&nid)
+        && let Some(st) = styles.get_style(&nid)
     {
         let [pt, pr, pb, pl] = padding_sides_px(st);
         let vertical = is_vertical_writing_mode(st);
@@ -385,7 +471,7 @@ pub(super) fn compute_scroll_extent(
             }
         }
     }
-    let self_st = styles.get(&nid);
+    let self_st = styles.get_style(&nid);
     let [pt, pr, pb, pl] = self_st.map(padding_sides_px).unwrap_or([0.0; 4]);
     let content_w = (max_w - pl - pr).max(0.0);
     let content_h = (max_h - pt - pb).max(0.0);
@@ -409,16 +495,13 @@ pub(super) fn compute_scroll_extent(
     let direct_kids: Vec<NodeId> = dom.children(nid);
     let mut stack: Vec<(NodeId, bool)> = direct_kids.into_iter().map(|c| (c, true)).collect();
     while let Some((cur, is_direct)) = stack.pop() {
-        if is_viewport_fixed(dom, styles, cur, nid) {
+        if is_viewport_fixed_view(dom, styles, cur, nid) {
             continue;
         }
-        let cur_st = styles.get(&cur);
-        // CSS Overflow 3 §2.2: use post-transform `rects` for scrollable
-        // overflow of descendants (transforms extend scrollable overflow).
+        let cur_st = styles.get_style(&cur);
         if let Some([x, y, w, h]) = rects
-            .get(&cur)
-            .copied()
-            .or_else(|| local_geom.get(&cur).map(|(r, _)| *r))
+            .get_rect(&cur)
+            .or_else(|| local_geom.get_local(&cur).map(|(r, _)| r))
         {
             let r_rel = x + w - origin_x;
             let b_rel = y + h - origin_y;
@@ -441,9 +524,6 @@ pub(super) fn compute_scroll_extent(
                         )
                     })
                     .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                // CSS Overflow 3 §2.2 & CSS 2.1 §10.3.3: an in-flow block child
-                // directly inside a scroll container keeps its positive used
-                // inline-end margin in scrollable overflow.
                 let is_in_flow_block = cur_st.is_some_and(|s| {
                     s.display != Some(diting_css::Display::Inline)
                         && !matches!(
@@ -461,18 +541,12 @@ pub(super) fn compute_scroll_extent(
                 {
                     max_w = max_w.max((r_rel + mr).max(0.0));
                 }
-                // Apply only negative margins to the direct-child extent used
-                // for end-side padding: positive collapsed margins do not
-                // create scrollable overflow, while negative margins pull the
-                // margin edge back inside the container's end padding.
                 child_min_l = child_min_l.min(l_rel - ml.min(0.0));
                 child_min_t = child_min_t.min(t_rel - mt.min(0.0));
                 child_max_r = child_max_r.max(r_rel + mr.min(0.0));
                 child_max_b = child_max_b.max(b_rel + mb.min(0.0));
             }
         }
-        // Stop descending past elements that clip or contain their overflow
-        // (unless `cur` is `<body>` whose overflow propagated to the viewport).
         let is_body_prop = is_root
             && dom
                 .with_node(cur, |n| {
@@ -480,21 +554,13 @@ pub(super) fn compute_scroll_extent(
                         .is_some_and(|e| str::eq_ignore_ascii_case(&e.local, "body"))
                 })
                 .unwrap_or(false)
-            && diting_layout::body_overflow_propagates(dom, styles, cur, |id| {
-                rects.contains_key(&id)
-            });
+            && body_overflow_propagates_view(dom, styles, cur, |id| rects.contains_rect(&id));
         let clips_here = !is_body_prop
             && cur_st.is_some_and(|s| s.clips_descendants() || s.contain_layout || s.contain_paint);
         if !clips_here {
             stack.extend(dom.children(cur).into_iter().map(|c| (c, false)));
         }
     }
-    // CSS Overflow 3 §2.2: when in-flow/descendant content overflows the
-    // container's content box, include end-side padding in scrollable overflow.
-    // Start-edge negative overflow (`child_min_l < pl` / `child_min_t < pt`)
-    // only contributes to scrollable overflow on reverse-direction axes (e.g.
-    // `flex-direction: row-reverse` / `column-reverse`, `direction: rtl`,
-    // `writing-mode: vertical-rl`), never in normal LTR/TTB containers.
     if !is_root && child_max_r.is_finite() {
         let rev_x = self_st.is_some_and(|s| {
             matches!(
@@ -530,7 +596,7 @@ pub(super) fn compute_scroll_extent(
     if is_root {
         let (mut min_w, mut min_h) = viewport;
         if let Some(u) = root_html_node(dom, root, styles)
-            .and_then(|h| styles.get(&h))
+            .and_then(|h| styles.get_style(&h))
             .and_then(|st| st.used_scrollbar)
         {
             min_w = (min_w - u.left - u.right).max(0.0);
@@ -691,48 +757,33 @@ pub(super) fn paint_order_vals(gs: &JsState, dom: &DomTree) -> Vec<i32> {
 }
 
 #[cfg(feature = "screenshot")]
-pub(super) fn iframe_layout_rect_vals(
-    gs: &JsState,
+fn iframe_rect_from_views<R: RectMapView + ?Sized, S: StyleMapView + ?Sized>(
     dom: &DomTree,
+    rects: &R,
+    styles: &S,
+    root: NodeId,
     nid: NodeId,
-    vw: f32,
-    vh: f32,
-    no_scroll: bool,
 ) -> Option<[f64; 4]> {
-    if !gs.layout_policy.uses_real_layout() {
-        return None;
-    }
-    let mut root = nid;
-    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-        root = p;
-    }
-    if root == dom.document() {
-        return None;
-    }
-    let run = iframe_layout_run_for_node(gs, dom, root, nid, vw, vh, no_scroll);
-    let Some(&[mut x, mut y, w, h]) = run.0.get(&nid) else {
+    let Some([mut x, mut y, w, h]) = rects.get_rect(&nid) else {
         return Some([0.0; 4]);
     };
     let scrolls = dom.scroll_offsets();
     if !scrolls.is_empty() {
-        let html_root = root_html_node(dom, root, &run.2);
-        let fixed_to_vp = is_in_viewport_fixed_subtree_root(dom, &run.2, nid, root);
-        // Walk up the containing-block chain within the iframe subtracting
-        // each scrolled element scroller's offset, then the iframe root scroll
-        // when not fixed to the iframe viewport.
+        let html_root = root_html_node(dom, root, styles);
+        let fixed_to_vp = is_in_viewport_fixed_subtree_view(dom, styles, nid, root);
         let mut cur = nid;
         for _ in 0..512 {
-            let cst = run.2.get(&cur);
+            let cst = styles.get_style(&cur);
             let is_fixed = cst.is_some_and(|s| s.position == Some(diting_css::PositionMode::Fixed));
             let is_abs =
                 cst.is_some_and(|s| s.position == Some(diting_css::PositionMode::Absolute));
             let mut next_cb = None;
-            let mut p = dom.get_node(cur).and_then(|n| n.parent);
+            let mut p = super::layout_run::incremental::flat_elem_parent_within(dom, cur, root);
             while let Some(anc) = p {
                 if anc == root {
                     break;
                 }
-                let ast = run.2.get(&anc);
+                let ast = styles.get_style(&anc);
                 let qualifies = if is_fixed {
                     ast.is_some_and(|s| s.creates_fixed_containing_block())
                 } else if is_abs {
@@ -747,13 +798,13 @@ pub(super) fn iframe_layout_rect_vals(
                     next_cb = Some(anc);
                     break;
                 }
-                p = dom.get_node(anc).and_then(|n| n.parent);
+                p = super::layout_run::incremental::flat_elem_parent_within(dom, anc, root);
             }
             let Some(cb) = next_cb else {
                 break;
             };
             if Some(cb) != html_root
-                && is_element_scroller(dom, &run.0, &run.2, cb)
+                && is_element_scroller_view(dom, rects, styles, cb)
                 && let Some(o) = scrolls.get(&cb)
             {
                 x -= o[0];
@@ -773,6 +824,35 @@ pub(super) fn iframe_layout_rect_vals(
 }
 
 #[cfg(feature = "screenshot")]
+pub(super) fn iframe_layout_rect_vals(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    vw: f32,
+    vh: f32,
+    no_scroll: bool,
+) -> Option<[f64; 4]> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let root = super::layout_run::incremental::subtree_doc_root(dom, nid);
+    if root == dom.document() {
+        return None;
+    }
+    let inc_res = with_iframe_layout_shared(gs, dom, root, vw, vh, no_scroll, |out, styles| {
+        if !out.rects.contains_key(&nid) && is_svg_descendant(dom, nid) {
+            return None;
+        }
+        iframe_rect_from_views(dom, &out.rects, &styles, root, nid)
+    });
+    if let Some(Some(rect)) = inc_res {
+        return Some(rect);
+    }
+    let run = iframe_layout_run_for_node(gs, dom, root, nid, vw, vh, no_scroll);
+    iframe_rect_from_views(dom, &*run.0, &run.2, root, nid)
+}
+
+#[cfg(feature = "screenshot")]
 pub(super) fn iframe_local_geom_vals(
     gs: &JsState,
     dom: &DomTree,
@@ -784,15 +864,11 @@ pub(super) fn iframe_local_geom_vals(
     if !gs.layout_policy.uses_real_layout() {
         return None;
     }
-    let mut root = nid;
-    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-        root = p;
-    }
+    let root = super::layout_run::incremental::subtree_doc_root(dom, nid);
     if root == dom.document() {
         return None;
     }
-    let run = iframe_layout_run_for_node(gs, dom, root, nid, vw, vh, no_scroll);
-    run.4.get(&nid).map(|&([x, y, w, h], [a, b, c, d, e, f])| {
+    let pack = |([x, y, w, h], [a, b, c, d, e, f]): ([f32; 4], [f32; 6])| {
         [
             f64::from(x),
             f64::from(y),
@@ -805,7 +881,67 @@ pub(super) fn iframe_local_geom_vals(
             f64::from(e),
             f64::from(f),
         ]
-    })
+    };
+    let inc_res = with_iframe_layout_shared(gs, dom, root, vw, vh, no_scroll, |out, _| {
+        if !out.rects.contains_key(&nid) && is_svg_descendant(dom, nid) {
+            return None;
+        }
+        Some(out.local_geom.get_local(&nid).map(pack))
+    });
+    if let Some(Some(ans)) = inc_res {
+        return ans;
+    }
+    let run = iframe_layout_run_for_node(gs, dom, root, nid, vw, vh, no_scroll);
+    run.4.get(&nid).copied().map(pack)
+}
+
+#[cfg(feature = "screenshot")]
+fn extract_host_geom_views<
+    R: RectMapView + ?Sized,
+    S: StyleMapView + ?Sized,
+    L: LocalGeomView + ?Sized,
+>(
+    rects: &R,
+    styles: &S,
+    local_geom: &L,
+    nid: NodeId,
+    sh: [f32; 2],
+    fixed: f32,
+) -> Option<[f64; 15]> {
+    let (box_rect, mat) = match local_geom.get_local(&nid) {
+        Some((r, m)) => (r, m),
+        None => (rects.get_rect(&nid)?, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+    };
+    let [bx, by, bw, bh] = box_rect;
+    let [bt, br, bb, bl] = styles
+        .get_style(&nid)
+        .map(border_sides_px)
+        .unwrap_or([0.0; 4]);
+    let [pt, pr, pb, pl] = styles
+        .get_style(&nid)
+        .map(padding_sides_px)
+        .unwrap_or([0.0; 4]);
+    let cw = (bw - bl - br - pl - pr).max(0.0);
+    let ch = (bh - bt - bb - pt - pb).max(0.0);
+    let [a, b, c, d, ex, ey] = mat;
+    let f = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
+    Some([
+        f(bx),
+        f(by),
+        f(cw),
+        f(ch),
+        f(a),
+        f(b),
+        f(c),
+        f(d),
+        f(ex),
+        f(ey),
+        f(sh[0]),
+        f(sh[1]),
+        f(bl + pl),
+        f(bt + pt),
+        f(fixed),
+    ])
 }
 
 #[cfg(feature = "screenshot")]
@@ -818,41 +954,7 @@ pub(super) fn iframe_host_geom_vals(
     if !gs.layout_policy.uses_real_layout() {
         return None;
     }
-    let mut root = nid;
-    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-        root = p;
-    }
-    let extract =
-        |run: &super::layout_run::LayoutRun, sh: [f32; 2], fixed: f32| -> Option<[f64; 15]> {
-            let (box_rect, mat) = match run.4.get(&nid) {
-                Some(&(r, m)) => (r, m),
-                None => (*run.0.get(&nid)?, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
-            };
-            let [bx, by, bw, bh] = box_rect;
-            let [bt, br, bb, bl] = run.2.get(&nid).map(border_sides_px).unwrap_or([0.0; 4]);
-            let [pt, pr, pb, pl] = run.2.get(&nid).map(padding_sides_px).unwrap_or([0.0; 4]);
-            let cw = (bw - bl - br - pl - pr).max(0.0);
-            let ch = (bh - bt - bb - pt - pb).max(0.0);
-            let [a, b, c, d, ex, ey] = mat;
-            let f = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
-            Some([
-                f(bx),
-                f(by),
-                f(cw),
-                f(ch),
-                f(a),
-                f(b),
-                f(c),
-                f(d),
-                f(ex),
-                f(ey),
-                f(sh[0]),
-                f(sh[1]),
-                f(bl + pl),
-                f(bt + pt),
-                f(fixed),
-            ])
-        };
+    let root = super::layout_run::incremental::subtree_doc_root(dom, nid);
     if root == dom.document() {
         let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
         let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
@@ -863,11 +965,27 @@ pub(super) fn iframe_host_geom_vals(
         } else {
             0.0
         };
-        extract(run, sh, fixed)
+        extract_host_geom_views(&*run.0, &run.2, &*run.4, nid, sh, fixed)
     } else {
         let (pw, ph, no_scroll) = parse_iframe_viewport_opts(parent_vp);
+        let inc_res = with_iframe_layout_shared(gs, dom, root, pw, ph, no_scroll, |out, styles| {
+            if !out.rects.contains_key(&nid) && is_svg_descendant(dom, nid) {
+                return None;
+            }
+            Some(extract_host_geom_views(
+                &out.rects,
+                &styles,
+                &out.local_geom,
+                nid,
+                [0.0, 0.0],
+                0.0,
+            ))
+        });
+        if let Some(Some(ans)) = inc_res {
+            return ans;
+        }
         let run = iframe_layout_run_for_node(gs, dom, root, nid, pw, ph, no_scroll);
-        extract(&run, [0.0, 0.0], 0.0)
+        extract_host_geom_views(&*run.0, &run.2, &*run.4, nid, [0.0, 0.0], 0.0)
     }
 }
 
@@ -962,12 +1080,16 @@ pub(super) fn is_scroll_container_val(
     if !gs.layout_policy.uses_real_layout() {
         return false;
     }
-    let mut root = nid;
-    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-        root = p;
-    }
+    let root = super::layout_run::incremental::subtree_doc_root(dom, nid);
     if root != dom.document() && !iframe_vp.is_empty() {
         let (vw, vh, no_scroll) = parse_iframe_viewport_opts(iframe_vp);
+        if let Some(ans) =
+            with_iframe_layout_shared(gs, dom, root, vw, vh, no_scroll, |out, styles| {
+                is_element_scroller_view(dom, &out.rects, &styles, nid)
+            })
+        {
+            return ans;
+        }
         let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
         return is_element_scroller(dom, &run.0, &run.2, nid);
     }
@@ -978,25 +1100,6 @@ pub(super) fn is_scroll_container_val(
         return false;
     };
     is_element_scroller(dom, rects, styles, nid)
-}
-
-#[cfg(feature = "screenshot")]
-fn parse_json_f64_array<const N: usize>(raw: &str) -> Option<[f64; N]> {
-    let s = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let mut out = [0.0f64; N];
-    let mut count = 0usize;
-    for part in s.split(',') {
-        if count >= N {
-            return None;
-        }
-        let v = part.trim().parse::<f64>().ok()?;
-        if !v.is_finite() {
-            return None;
-        }
-        out[count] = v;
-        count += 1;
-    }
-    (count == N).then_some(out)
 }
 
 #[cfg(feature = "screenshot")]
@@ -1011,8 +1114,7 @@ pub(super) fn client_offset_geom_vals(
     }
     let nid = nid?;
     if let Some((op_s, ivp_s)) = arg2.split_once('@') {
-        let raw = super::scrollbar_items::iframe_client_offset_geom(gs, dom, nid, op_s, ivp_s);
-        return parse_json_f64_array::<6>(&raw);
+        return super::scrollbar_items::iframe_client_offset_geom_vals(gs, dom, nid, op_s, ivp_s);
     }
     let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let shifts = sticky_shifts(gs, dom);
@@ -1044,12 +1146,12 @@ pub(super) fn client_offset_geom_vals(
                         g = true;
                         break;
                     }
-                    c = dom.get_node(a).and_then(|nd| nd.parent);
+                    c = super::hit_test::flat_parent(dom, a);
                 }
                 g
             };
             if !gated {
-                let mut cur = dom.get_node(id).and_then(|nd| nd.parent);
+                let mut cur = super::hit_test::flat_parent(dom, id);
                 while let Some(anc) = cur {
                     if let Some(o) = scrolls.get(&anc)
                         && (o[0] != 0.0 || o[1] != 0.0)
@@ -1058,7 +1160,7 @@ pub(super) fn client_offset_geom_vals(
                         sh[0] += o[0];
                         sh[1] += o[1];
                     }
-                    cur = dom.get_node(anc).and_then(|nd| nd.parent);
+                    cur = super::hit_test::flat_parent(dom, anc);
                 }
             }
         }
@@ -1106,13 +1208,9 @@ pub(super) fn scroll_extent_vals(
         return None;
     }
     let nid = nid?;
-    let mut root = nid;
-    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-        root = p;
-    }
+    let root = super::layout_run::incremental::subtree_doc_root(dom, nid);
     if root != dom.document() && !arg2.is_empty() {
-        let raw = super::scrollbar_items::iframe_scroll_extent(gs, dom, nid, root, arg2);
-        return parse_json_f64_array::<2>(&raw);
+        return super::scrollbar_items::iframe_scroll_extent_vals(gs, dom, nid, root, arg2);
     }
     let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let guard = gs.layout_cache.borrow();
@@ -1146,13 +1244,10 @@ pub(super) fn viewport_bars_vals(
     if gs.scrollbars_hidden.get() {
         return Some([0.0; 6]);
     }
-    let mut root = nid;
-    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-        root = p;
-    }
-    let pack = |html: Option<NodeId>, styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
+    let root = super::layout_run::incremental::subtree_doc_root(dom, nid);
+    let pack = |html: Option<NodeId>, styles: &dyn StyleMapView| {
         let u = html
-            .and_then(|h| styles.get(&h))
+            .and_then(|h| styles.get_style(&h))
             .and_then(|s| s.used_scrollbar)
             .unwrap_or_default();
         [
@@ -1164,17 +1259,22 @@ pub(super) fn viewport_bars_vals(
             f64::from(u.bottom),
         ]
     };
-    let html_of =
-        |styles: &HashMap<NodeId, diting_css::ComputedStyle>| root_html_node(dom, root, styles);
     if root != dom.document() && !arg2.is_empty() {
         let (vw, vh, no_scroll) = parse_iframe_viewport_opts(arg2);
+        if let Some(bars) =
+            with_iframe_layout_shared(gs, dom, root, vw, vh, no_scroll, |_, styles| {
+                pack(root_html_node(dom, root, &styles), &styles)
+            })
+        {
+            return Some(bars);
+        }
         let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
-        return Some(pack(html_of(&run.2), &run.2));
+        return Some(pack(root_html_node(dom, root, &run.2), &run.2));
     }
     let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let guard = gs.layout_cache.borrow();
     let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
-    Some(pack(html_of(&run.2), &run.2))
+    Some(pack(root_html_node(dom, root, &run.2), &run.2))
 }
 
 #[cfg(feature = "screenshot")]

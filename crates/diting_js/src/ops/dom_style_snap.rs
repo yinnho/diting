@@ -121,13 +121,7 @@ fn is_iframe_subtree(dom: &DomTree, nid: NodeId, vp_override: Option<&str>) -> (
     if vp_override.is_none() {
         return (nid, false);
     }
-    let mut tree_root = nid;
-    while let Some(p) = dom.with_node(tree_root, |n| n.parent).flatten() {
-        tree_root = p;
-    }
-    // Shadow-DOM nodes stop at their ShadowRoot (`parent == None`) even though
-    // `dom.is_connected(nid)` is true — only treat orphan iframe subtrees (which
-    // also pass `|vp=w,h` from `computed_style_d1q.rs`) as iframe nodes.
+    let tree_root = super::layout_run::incremental::subtree_doc_root(dom, nid);
     let is_iframe = !dom.is_connected(nid) && tree_root != dom.document();
     (tree_root, is_iframe)
 }
@@ -200,6 +194,23 @@ fn with_style_for_custom<R>(
         let (vw, vh, no_scroll) = vp_override
             .map(super::layout_run::parse_iframe_viewport_opts)
             .unwrap_or((300.0, 150.0, false));
+        let mut f = Some(f);
+        if let Some(res) = super::layout_run::with_iframe_styles_shared(
+            gs,
+            dom,
+            tree_root,
+            vw,
+            vh,
+            no_scroll,
+            |styles| {
+                styles
+                    .get(&nid)
+                    .map(|s| f.take().expect("called once")(s, (vw, vh), true))
+            },
+        ) {
+            return res;
+        }
+        let f = f.expect("unused when shared returned None");
         if let Some(run) =
             super::layout_run::cached_iframe_layout_run(gs, dom, tree_root, vw, vh, no_scroll)
         {
@@ -566,6 +577,17 @@ fn collect_computed_style_entries(
                     .then(|| solved.used_grid_templates(nid))
                     .flatten()
             })
+            .or_else(|| {
+                let inc = gs.incremental_sessions.borrow();
+                inc.main
+                    .as_ref()
+                    .filter(|m| m.last_epoch == dom.layout_epoch())
+                    .and_then(|m| {
+                        m.session
+                            .solved_geometry()
+                            .and_then(|solved| solved.used_grid_templates(nid))
+                    })
+            })
     } else {
         None
     };
@@ -705,6 +727,98 @@ pub(super) fn computed_style_snapshot_entries(
             .map(super::layout_run::parse_iframe_viewport_opts)
             .unwrap_or((300.0, 150.0, false));
         let effective_style_only = style_only && !matches!(pseudo_kind, 1 | 2);
+        let use_layout = !effective_style_only
+            || super::layout_run::has_warm_iframe_layout_shared(
+                gs, dom, tree_root, vw, vh, no_scroll,
+            );
+        if use_layout {
+            let slice_opt = super::layout_run::with_iframe_layout_shared(
+                gs,
+                dom,
+                tree_root,
+                vw,
+                vh,
+                no_scroll,
+                |out, styles| {
+                    if !out.rects.contains_key(&nid)
+                        && super::dom_style::is_svg_descendant(dom, nid)
+                    {
+                        return None;
+                    }
+                    Some(super::dom_style::collect_ancestor_cssom_slice(
+                        dom,
+                        tree_root,
+                        nid,
+                        Some(&out.rects),
+                        styles,
+                        Some(&out.local_geom),
+                    ))
+                },
+            );
+            if let Some(Some((rects, styles, local_geom))) = slice_opt {
+                let s = styles.get(&nid)?;
+                let inputs = compute_layout_inputs(
+                    dom,
+                    &rects,
+                    &styles,
+                    &local_geom,
+                    nid,
+                    s,
+                    pseudo_kind,
+                    (vw, vh),
+                );
+                return Some(collect_computed_style_entries(
+                    gs,
+                    dom,
+                    nid,
+                    s,
+                    cssom_tag,
+                    pseudo_kind,
+                    pseudo_raw,
+                    true,
+                    epoch,
+                    (vw, vh),
+                    inputs,
+                ));
+            }
+        } else if let Some((_, styles, _)) = super::layout_run::with_iframe_styles_shared(
+            gs,
+            dom,
+            tree_root,
+            vw,
+            vh,
+            no_scroll,
+            |styles| {
+                super::dom_style::collect_ancestor_cssom_slice(
+                    dom, tree_root, nid, None, styles, None,
+                )
+            },
+        ) {
+            let s = styles.get(&nid)?;
+            let extras = cssom_value::compute_style_only_extras(dom, &styles, nid, s, pseudo_kind);
+            let inputs = LayoutInputs {
+                cb: None,
+                cb_block: None,
+                origin_box: None,
+                placed: None,
+                sticky_port: (vw, vh),
+                extras,
+                pseudo_host_cb: None,
+            };
+            return Some(collect_computed_style_entries(
+                gs,
+                dom,
+                nid,
+                s,
+                cssom_tag,
+                pseudo_kind,
+                pseudo_raw,
+                true,
+                epoch,
+                (vw, vh),
+                inputs,
+            ));
+        }
         let run_opt = if effective_style_only {
             super::layout_run::cached_iframe_layout_run(gs, dom, tree_root, vw, vh, no_scroll)
         } else {
@@ -990,16 +1104,27 @@ fn resolve_single_prop_from_style(
             && target.display == Some(diting_css::Display::Grid)
         {
             let struct_epoch = dom.structure_epoch();
-            if let Some((rows, cols)) =
-                gs.geometry_cache
-                    .borrow()
-                    .as_ref()
-                    .and_then(|(e, solved, _)| {
-                        (*e == struct_epoch)
-                            .then(|| solved.used_grid_templates(nid))
-                            .flatten()
-                    })
-            {
+            let grid_tpl = gs
+                .geometry_cache
+                .borrow()
+                .as_ref()
+                .and_then(|(e, solved, _)| {
+                    (*e == struct_epoch)
+                        .then(|| solved.used_grid_templates(nid))
+                        .flatten()
+                })
+                .or_else(|| {
+                    let inc = gs.incremental_sessions.borrow();
+                    inc.main
+                        .as_ref()
+                        .filter(|m| m.last_epoch == dom.layout_epoch())
+                        .and_then(|m| {
+                            m.session
+                                .solved_geometry()
+                                .and_then(|solved| solved.used_grid_templates(nid))
+                        })
+                });
+            if let Some((rows, cols)) = grid_tpl {
                 return if prop == "grid-template-rows" {
                     rows
                 } else {
@@ -1060,8 +1185,10 @@ fn resolve_single_prop_from_style(
     ) {
         return ov;
     }
-    let has_box = pseudo_kind != 0 || super::cssom_used::element_has_box(dom, all_styles, nid, s);
-    let cb_uz = if has_box && is_cb_prop && style_needs_cb_inline(&target) {
+    let cb_uz = if is_cb_prop
+        && style_needs_cb_inline(&target)
+        && (pseudo_kind != 0 || super::cssom_used::element_has_box(dom, all_styles, nid, s))
+    {
         layout_refs
             .as_ref()
             .and_then(|lr| cb_inline_for(dom, lr.rects, lr.styles, nid, 8))
@@ -1111,6 +1238,86 @@ pub(super) fn computed_style_prop_str(
             .unwrap_or((300.0, 150.0, false));
         let effective_style_only = style_only
             && !(matches!(pseudo_kind, 1 | 2) && matches!(prop.as_ref(), "width" | "height"));
+        let use_layout = !effective_style_only
+            || super::layout_run::has_warm_iframe_layout_shared(
+                gs, dom, tree_root, vw, vh, no_scroll,
+            );
+        if use_layout {
+            let slice_opt = super::layout_run::with_iframe_layout_shared(
+                gs,
+                dom,
+                tree_root,
+                vw,
+                vh,
+                no_scroll,
+                |out, styles| {
+                    if !out.rects.contains_key(&nid)
+                        && super::dom_style::is_svg_descendant(dom, nid)
+                    {
+                        return None;
+                    }
+                    Some(super::dom_style::collect_ancestor_cssom_slice(
+                        dom,
+                        tree_root,
+                        nid,
+                        Some(&out.rects),
+                        styles,
+                        Some(&out.local_geom),
+                    ))
+                },
+            );
+            if let Some(Some((rects, styles, local_geom))) = slice_opt {
+                let Some(s) = styles.get(&nid) else {
+                    return String::new();
+                };
+                return resolve_single_prop_from_style(
+                    gs,
+                    dom,
+                    nid,
+                    &prop,
+                    s,
+                    pseudo_kind,
+                    pseudo_raw,
+                    epoch,
+                    (vw, vh),
+                    Some(LayoutRefs {
+                        rects: &rects,
+                        styles: &styles,
+                        local_geom: &local_geom,
+                    }),
+                    Some(&styles),
+                );
+            }
+        } else if let Some((_, styles, _)) = super::layout_run::with_iframe_styles_shared(
+            gs,
+            dom,
+            tree_root,
+            vw,
+            vh,
+            no_scroll,
+            |styles| {
+                super::dom_style::collect_ancestor_cssom_slice(
+                    dom, tree_root, nid, None, styles, None,
+                )
+            },
+        ) {
+            let Some(s) = styles.get(&nid) else {
+                return String::new();
+            };
+            return resolve_single_prop_from_style(
+                gs,
+                dom,
+                nid,
+                &prop,
+                s,
+                pseudo_kind,
+                pseudo_raw,
+                epoch,
+                (vw, vh),
+                None,
+                Some(&styles),
+            );
+        }
         let run_opt = if effective_style_only {
             super::layout_run::cached_iframe_layout_run(gs, dom, tree_root, vw, vh, no_scroll)
         } else {

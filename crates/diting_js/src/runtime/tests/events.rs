@@ -1716,7 +1716,7 @@ async fn nested_iframe_pointer_capture_coordinate_mapping() {
                     const sr = document.getElementById('host').attachShadow({ mode: 'open' });
                     const cap = document.createElement('div');
                     cap.id = 'cap';
-                    cap.style.cssText = 'position:fixed;left:0;top:0;width:80px;height:80px';
+                    cap.style.cssText = 'position:fixed;left:0;top:100px;width:80px;height:80px';
                     sr.appendChild(cap);
                     window.__shadowCap = cap;
                     window.__shadowLog = [];

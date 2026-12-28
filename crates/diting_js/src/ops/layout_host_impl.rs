@@ -4,11 +4,12 @@
 
 use diting_dom::NodeId;
 use diting_webidl::layout_host::{
-    DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle, DomIoStyleProps, LayoutStyleHost,
-    RegisteredPropReply,
+    DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle, DomIoStyleProps, HitTestPointResult,
+    IframeVpLookup, IoBatchRequest, IoBatchTargetResult, LayoutStyleHost, RegisteredPropReply,
+    ScrollIntoViewPlan,
 };
 #[cfg(feature = "screenshot")]
-use diting_webidl::layout_host::{DomFallbackFloat, DomFallbackWidth};
+use diting_webidl::layout_host::{DomFallbackFloat, DomFallbackWidth, ScrollAncestorInfo};
 
 use super::SharedState;
 
@@ -388,7 +389,7 @@ impl LayoutStyleHost for JsLayoutStyleHost {
             if !dom.is_connected(id) {
                 return None;
             }
-            let mut epoch = dom.layout_epoch();
+            let mut epoch = dom.main_doc_layout_epoch();
             let layout_fresh = gs
                 .layout_cache
                 .borrow()
@@ -438,10 +439,23 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         {
             self.with_nid_or(nid, None, |gs, dom, id| match iframe_vp {
                 Some((w, h, no_scroll)) => {
+                    if let Some(ans) = super::layout_run::svg_geom::svg_iframe_layout_rect(
+                        gs, dom, id, w, h, no_scroll,
+                    ) {
+                        return ans;
+                    }
                     super::dom_style::iframe_layout_rect_vals(gs, dom, id, w, h, no_scroll)
                 }
-                None => super::dom_style::layout_rect_vals(gs, dom, id)
-                    .map(|[x, y, w, h]| [f64::from(x), f64::from(y), f64::from(w), f64::from(h)]),
+                None => {
+                    if let Some(ans) =
+                        super::layout_run::svg_geom::svg_main_layout_rect(gs, dom, id)
+                    {
+                        return ans;
+                    }
+                    super::dom_style::layout_rect_vals(gs, dom, id).map(|[x, y, w, h]| {
+                        [f64::from(x), f64::from(y), f64::from(w), f64::from(h)]
+                    })
+                }
             })
         }
         #[cfg(not(feature = "screenshot"))]
@@ -541,7 +555,7 @@ impl LayoutStyleHost for JsLayoutStyleHost {
             let gs = self.shared.borrow();
             if gs.live_css_time.get() != valid {
                 gs.live_css_time.set(valid);
-                gs.drop_paint_only();
+                super::scrollbar_items::on_live_css_time_changed(&gs);
                 return true;
             }
             false
@@ -573,19 +587,20 @@ impl LayoutStyleHost for JsLayoutStyleHost {
                 (!map.is_empty()).then(|| std::sync::Arc::new(map))
             };
             let gs = self.shared.borrow();
-            let changed = {
+            let prev_ov = {
                 let mut cur = gs.anim_custom_overrides.borrow_mut();
                 if *cur == next {
-                    false
+                    None
                 } else {
-                    *cur = next;
-                    true
+                    Some(std::mem::replace(&mut *cur, next.clone()))
                 }
             };
-            if changed {
-                gs.drop_paint_only();
+            if let Some(prev) = prev_ov {
+                super::scrollbar_items::on_anim_custom_overrides_changed(&gs, &prev, &next);
+                true
+            } else {
+                false
             }
-            changed
         }
         #[cfg(not(feature = "screenshot"))]
         {
@@ -678,9 +693,20 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         {
             self.with_nid_or(nid, None, |gs, dom, id| match iframe_vp {
                 Some((w, h, no_scroll)) => {
+                    if let Some(ans) = super::layout_run::svg_geom::svg_iframe_local_geom(
+                        gs, dom, id, w, h, no_scroll,
+                    ) {
+                        return ans;
+                    }
                     super::dom_style::iframe_local_geom_vals(gs, dom, id, w, h, no_scroll)
                 }
-                None => super::dom_style::local_geom_vals(gs, dom, id),
+                None => {
+                    if let Some(ans) = super::layout_run::svg_geom::svg_main_local_geom(gs, dom, id)
+                    {
+                        return ans;
+                    }
+                    super::dom_style::local_geom_vals(gs, dom, id)
+                }
             })
         }
         #[cfg(not(feature = "screenshot"))]
@@ -729,6 +755,664 @@ impl LayoutStyleHost for JsLayoutStyleHost {
     fn release_allocator_memory(&self) {
         crate::invoke_thread_release_hook();
     }
+
+    fn cached_iframe_viewport(&self, nid: i32) -> Option<IframeVpLookup> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                Some(super::layout_run::iframe_run::lookup_iframe_viewport(
+                    gs, dom, id,
+                ))
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = nid;
+            None
+        }
+    }
+
+    fn store_iframe_viewport(&self, root_nid: i32, w: f32, h: f32, no_scroll: bool) {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(root_nid, (), |gs, dom, root| {
+                super::layout_run::iframe_run::store_iframe_viewport(
+                    gs, dom, root, w, h, no_scroll,
+                );
+            });
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = (root_nid, w, h, no_scroll);
+    }
+
+    fn compute_intersection_batch(&self, req: &IoBatchRequest<'_>) -> Vec<IoBatchTargetResult> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_dom_or(Vec::new(), |gs, dom| {
+                super::layout_run::incremental::compute_intersection_batch_impl(gs, dom, req)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = req;
+            Vec::new()
+        }
+    }
+
+    fn io_v2_doc_rects(
+        &self,
+        doc_root_nid: Option<i32>,
+        iframe_vp: Option<(f32, f32, bool)>,
+    ) -> Option<Vec<(i32, [f64; 4])>> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_dom_or(None, |gs, dom| {
+                io_v2_doc_rects_impl(gs, dom, doc_root_nid, iframe_vp)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (doc_root_nid, iframe_vp);
+            None
+        }
+    }
+
+    fn offset_parent_nid(
+        &self,
+        nid: i32,
+        iframe_vp: Option<(f32, f32, bool)>,
+    ) -> Option<Option<i32>> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                offset_parent_nid_impl(gs, dom, id, iframe_vp)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, iframe_vp);
+            None
+        }
+    }
+
+    fn scroll_into_view_plan(
+        &self,
+        nid: i32,
+        iframe_vp: Option<(f32, f32, bool)>,
+    ) -> Option<ScrollIntoViewPlan> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                scroll_into_view_plan_impl(gs, dom, id, iframe_vp)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, iframe_vp);
+            None
+        }
+    }
+
+    fn hit_test_point(
+        &self,
+        doc_root_nid: i32,
+        iframe_vp: Option<(f32, f32, bool)>,
+        x: f32,
+        y: f32,
+        plural: bool,
+    ) -> Option<HitTestPointResult> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(doc_root_nid, None, |gs, dom, root| {
+                super::scrollbar_items::hit_test_doc_point_impl(
+                    gs, dom, root, iframe_vp, x, y, plural,
+                )
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (doc_root_nid, iframe_vp, x, y, plural);
+            None
+        }
+    }
+
+    fn purge_iframe_layout_caches(&self, old_root_nid: i32) {
+        #[cfg(feature = "screenshot")]
+        {
+            if old_root_nid < 0 {
+                return;
+            }
+            let Ok(gs) = self.shared.try_borrow() else {
+                return;
+            };
+            super::layout_run::iframe_run::purge_iframe_caches(
+                &gs,
+                NodeId::new(old_root_nid as u32),
+            );
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = old_root_nid;
+    }
+}
+
+#[cfg(feature = "screenshot")]
+fn io_v2_doc_rects_impl(
+    gs: &super::JsState,
+    dom: &diting_dom::DomTree,
+    doc_root_nid: Option<i32>,
+    iframe_vp: Option<(f32, f32, bool)>,
+) -> Option<Vec<(i32, [f64; 4])>> {
+    use super::dom_style::root_html_node;
+    use super::hit_test::sticky_shifts;
+    use super::layout_run::incremental::{
+        clean_f32_coord, iframe_node_viewport_rect, main_node_viewport_rect,
+    };
+    use super::layout_run::{ensure_layout_run, iframe_layout_run_opts, with_iframe_layout_shared};
+
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    if let (Some(root_raw), Some((vw, vh, no_scroll))) = (doc_root_nid, iframe_vp) {
+        if root_raw < 0 {
+            return None;
+        }
+        let root = NodeId::new(root_raw as u32);
+        if root == dom.document() {
+            return None;
+        }
+        let scrolls = dom.scroll_offsets();
+        if let Some(out) =
+            with_iframe_layout_shared(gs, dom, root, vw, vh, no_scroll, |out, styles| {
+                let html_root = root_html_node(dom, root, &styles);
+                let mut res = Vec::with_capacity(out.rects.len());
+                for &id in out.rects.keys() {
+                    let r = iframe_node_viewport_rect(
+                        dom, &out.rects, &styles, root, html_root, &scrolls, id,
+                    );
+                    res.push((id.raw() as i32, r));
+                }
+                res
+            })
+        {
+            return Some(out);
+        }
+        let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
+        let html_root = root_html_node(dom, root, &run.2);
+        let mut out = Vec::with_capacity(run.0.len());
+        for &id in run.0.keys() {
+            let r = iframe_node_viewport_rect(dom, &*run.0, &run.2, root, html_root, &scrolls, id);
+            out.push((id.raw() as i32, r));
+        }
+        return Some(out);
+    }
+    let epoch = ensure_layout_run(gs, dom, dom.main_doc_layout_epoch());
+    let shifts = sticky_shifts(gs, dom);
+    let root_scroll = (
+        clean_f32_coord(f64::from(gs.scroll_offset.0)),
+        clean_f32_coord(f64::from(gs.scroll_offset.1)),
+    );
+    let guard = gs.layout_cache.borrow();
+    let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
+    let mut out = Vec::with_capacity(run.0.len());
+    for &id in run.0.keys() {
+        let r = main_node_viewport_rect(dom, &run.0, &run.2, &shifts, root_scroll, id);
+        out.push((id.raw() as i32, r));
+    }
+    Some(out)
+}
+
+#[cfg(feature = "screenshot")]
+fn compute_offset_parent_from_styles<S: super::dom_style::StyleMapView + ?Sized>(
+    dom: &diting_dom::DomTree,
+    styles: &S,
+    doc_root: NodeId,
+    nid: NodeId,
+) -> Option<Option<i32>> {
+    use super::dom_style::{has_display_none_direct, root_html_node};
+    use super::layout_run::incremental::{
+        doc_body_node, establishes_fixed_cb, flat_elem_parent_within,
+    };
+    use diting_css::PositionMode;
+
+    let html_root = root_html_node(dom, doc_root, styles);
+    if Some(nid) == html_root {
+        return Some(None);
+    }
+    let is_self_body = dom
+        .with_node(nid, |n| {
+            n.as_element()
+                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("body"))
+        })
+        .unwrap_or(false);
+    if is_self_body {
+        return Some(None);
+    }
+    if has_display_none_direct(dom, styles, doc_root, nid)? {
+        return Some(None);
+    }
+    let el_st = styles.get_style(&nid)?;
+    let el_is_fixed = el_st.position == Some(PositionMode::Fixed);
+    let el_is_static = matches!(el_st.position, None | Some(PositionMode::Static));
+    let body_node = doc_body_node(dom, html_root);
+
+    let mut cur = flat_elem_parent_within(dom, nid, doc_root);
+    for _ in 0..512 {
+        let Some(anc) = cur else {
+            break;
+        };
+        let ast = styles.get_style(&anc)?;
+        if !ast.display_contents {
+            if el_is_fixed {
+                if establishes_fixed_cb(ast, true) {
+                    return Some(Some(anc.raw() as i32));
+                }
+            } else {
+                if Some(anc) == body_node {
+                    return Some(Some(anc.raw() as i32));
+                }
+                if !matches!(ast.position, None | Some(PositionMode::Static)) {
+                    return Some(Some(anc.raw() as i32));
+                }
+                if establishes_fixed_cb(ast, true) {
+                    return Some(Some(anc.raw() as i32));
+                }
+                if el_is_static {
+                    let is_table_cell_or_table = dom
+                        .with_node(anc, |n| {
+                            n.as_element().is_some_and(|e| {
+                                e.local.as_str().eq_ignore_ascii_case("td")
+                                    || e.local.as_str().eq_ignore_ascii_case("th")
+                                    || e.local.as_str().eq_ignore_ascii_case("table")
+                            })
+                        })
+                        .unwrap_or(false);
+                    if is_table_cell_or_table {
+                        return Some(Some(anc.raw() as i32));
+                    }
+                }
+            }
+        }
+        cur = flat_elem_parent_within(dom, anc, doc_root);
+    }
+    Some(None)
+}
+
+#[cfg(feature = "screenshot")]
+fn offset_parent_nid_impl(
+    gs: &super::JsState,
+    dom: &diting_dom::DomTree,
+    nid: NodeId,
+    iframe_vp: Option<(f32, f32, bool)>,
+) -> Option<Option<i32>> {
+    use super::layout_run::incremental::subtree_doc_root;
+    use super::layout_run::{
+        cached_iframe_layout_run, ensure_styles_needed, iframe_styles_only,
+        with_iframe_styles_shared,
+    };
+
+    if let Some((vw, vh, no_scroll)) = iframe_vp {
+        if vw <= 0.0 || vh <= 0.0 {
+            return None;
+        }
+        let root = subtree_doc_root(dom, nid);
+        if root == dom.document() {
+            return None;
+        }
+        if let Some(res) = with_iframe_styles_shared(gs, dom, root, vw, vh, no_scroll, |styles| {
+            compute_offset_parent_from_styles(dom, &styles, root, nid)
+        }) {
+            return res;
+        }
+        if let Some(run) = cached_iframe_layout_run(gs, dom, root, vw, vh, no_scroll) {
+            return compute_offset_parent_from_styles(dom, &run.2, root, nid);
+        }
+        let styles = iframe_styles_only(gs, dom, root, vw, vh);
+        return compute_offset_parent_from_styles(dom, &*styles, root, nid);
+    }
+    if !dom.is_connected(nid) {
+        return Some(None);
+    }
+    let epoch = ensure_styles_needed(gs, dom, dom.main_doc_layout_epoch(), Some(nid));
+    if gs.layout_policy.uses_real_layout() {
+        let guard = gs.layout_cache.borrow();
+        if let Some((e, run)) = guard.as_ref()
+            && *e == epoch
+        {
+            return compute_offset_parent_from_styles(dom, &run.2, dom.document(), nid);
+        }
+    }
+    let guard = gs.style_cache.borrow();
+    let (_, styles) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
+    compute_offset_parent_from_styles(dom, styles, dom.document(), nid)
+}
+
+#[cfg(feature = "screenshot")]
+fn sheets_have_scroll_snap_box_css(
+    gs: &super::JsState,
+    dom: &diting_dom::DomTree,
+    iframe_root: Option<NodeId>,
+) -> bool {
+    let ext_fp = {
+        let ext = gs.ext_sheets.borrow();
+        (ext.len(), ext.values().map(String::len).sum::<usize>())
+    };
+    if let Some(root) = iframe_root {
+        let stamp = (root, dom.within_stylesheet_epoch(), ext_fp.0, ext_fp.1);
+        {
+            let cache = gs.scroll_snap_css_cache.borrow();
+            if let Some((cr, cep, clen, cbytes, val)) = cache.1
+                && cr == stamp.0
+                && cep == stamp.1
+                && clen == stamp.2
+                && cbytes == stamp.3
+            {
+                return val;
+            }
+        }
+        let found = super::layout_run::iframe_run::iframe_has_scroll_snap_box_css(gs, dom, root);
+        gs.scroll_snap_css_cache.borrow_mut().1 = Some((stamp.0, stamp.1, stamp.2, stamp.3, found));
+        return found;
+    }
+
+    let stamp = (dom.stylesheet_epoch(), ext_fp.0, ext_fp.1);
+    {
+        let cache = gs.scroll_snap_css_cache.borrow();
+        if let Some((cep, clen, cbytes, val)) = cache.0
+            && cep == stamp.0
+            && clen == stamp.1
+            && cbytes == stamp.2
+        {
+            return val;
+        }
+    }
+    let found = super::layout_run::svg_geom::main_doc_has_scroll_snap_box_css(gs, dom);
+    gs.scroll_snap_css_cache.borrow_mut().0 = Some((stamp.0, stamp.1, stamp.2, found));
+    found
+}
+
+#[cfg(feature = "screenshot")]
+fn node_inline_has_scroll_snap(dom: &diting_dom::DomTree, nid: NodeId) -> bool {
+    use super::layout_run::incremental::contains_ascii_ci;
+    dom.with_node(nid, |n| {
+        n.get_attribute("style").is_some_and(|s| {
+            contains_ascii_ci(s, "scroll-margin") || contains_ascii_ci(s, "scroll-padding")
+        })
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(feature = "screenshot")]
+fn subtree_has_lazy_img(dom: &diting_dom::DomTree, nid: NodeId) -> bool {
+    super::layout_run::svg_geom::subtree_has_lazy_img_fast(dom, nid)
+}
+
+#[cfg(feature = "screenshot")]
+fn style_has_non_default_scroll_props(st: Option<&diting_css::ComputedStyle>) -> bool {
+    let Some(s) = st else {
+        return false;
+    };
+    s.scroll_behavior_smooth
+        || matches!(s.direction, Some(diting_css::TextDirection::Rtl))
+        || matches!(
+            s.writing_mode,
+            Some(
+                diting_css::WritingMode::VerticalRl
+                    | diting_css::WritingMode::VerticalLr
+                    | diting_css::WritingMode::SidewaysRl
+                    | diting_css::WritingMode::SidewaysLr
+            )
+        )
+}
+
+#[cfg(feature = "screenshot")]
+#[allow(clippy::too_many_arguments)]
+fn build_scroll_into_view_plan<
+    R: super::dom_style::RectMapView + ?Sized,
+    S: super::dom_style::StyleMapView + ?Sized,
+>(
+    gs: &super::JsState,
+    dom: &diting_dom::DomTree,
+    rects: &R,
+    styles: &S,
+    doc_root: NodeId,
+    viewport: (f64, f64),
+    is_iframe: bool,
+    nid: NodeId,
+    vp_rect_of: &dyn Fn(NodeId) -> [f64; 4],
+) -> Option<ScrollIntoViewPlan> {
+    use super::dom_style::{
+        border_sides_px, has_display_none_direct, is_element_scroller_view, is_non_replaced_inline,
+        root_html_node,
+    };
+    use super::layout_run::incremental::{cb_parent_rust, doc_body_node};
+    use diting_css::{Display, PositionMode};
+
+    if has_display_none_direct(dom, styles, doc_root, nid)? {
+        return Some(ScrollIntoViewPlan {
+            has_box: false,
+            target_rect: [0.0; 4],
+            viewport,
+            hit_fixed: false,
+            root_non_default_scroll: false,
+            has_scroll_snap_box_css: false,
+            has_lazy_img: false,
+            is_iframe,
+            scroll_ancestors: Vec::new(),
+        });
+    }
+    if !rects.contains_rect(&nid) || styles.get_style(&nid).is_some_and(|s| s.display_contents) {
+        return None;
+    }
+    let [rl, rt, rw, rh] = vp_rect_of(nid);
+    let target_rect = [rt, rl, rw, rh];
+    let html_root = root_html_node(dom, doc_root, styles);
+    let body_node = doc_body_node(dom, html_root);
+    let is_quirks = dom.is_quirks();
+    let stop_root = if is_quirks {
+        body_node.or(html_root)
+    } else {
+        html_root
+    };
+
+    let mut hit_fixed = false;
+    let mut scroll_ancestors: Vec<ScrollAncestorInfo> = Vec::new();
+    let mut cur = nid;
+    for _ in 0..4096 {
+        let cur_is_fixed = styles
+            .get_style(&cur)
+            .is_some_and(|s| s.position == Some(PositionMode::Fixed));
+        let next = cb_parent_rust(dom, styles, cur, doc_root, true, true);
+        let Some(anc) = next else {
+            if cur_is_fixed {
+                hit_fixed = true;
+            }
+            break;
+        };
+        if Some(anc) == html_root || Some(anc) == stop_root {
+            if cur_is_fixed && Some(anc) == html_root {
+                hit_fixed = true;
+            }
+            break;
+        }
+        if is_element_scroller_view(dom, rects, styles, anc) {
+            let [bl, bt, bw, bh] = vp_rect_of(anc);
+            let ast = styles.get_style(&anc);
+            let (ct, cl, cw, ch) = match ast {
+                Some(s) if !is_non_replaced_inline(dom, anc, s) => {
+                    let [b_t, b_r, b_b, b_l] = if matches!(s.display, Some(Display::Table)) {
+                        [0.0; 4]
+                    } else {
+                        border_sides_px(s)
+                    };
+                    let u = s.used_scrollbar.unwrap_or_default();
+                    let z = if s.zoom_accum.is_finite() && s.zoom_accum > 0.0 {
+                        f64::from(s.zoom_accum)
+                    } else {
+                        1.0
+                    };
+                    let inv_z = if (z - 1.0).abs() > 1e-6 { 1.0 / z } else { 1.0 };
+                    let gt = (f64::from(b_t + u.top) * inv_z).round();
+                    let gl = (f64::from(b_l + u.left) * inv_z).round();
+                    let gw =
+                        ((bw - f64::from(b_l + b_r + u.left + u.right)).max(0.0) * inv_z).round();
+                    let gh =
+                        ((bh - f64::from(b_t + b_b + u.top + u.bottom)).max(0.0) * inv_z).round();
+                    (bt + gt, bl + gl, gw, gh)
+                }
+                _ => (bt, bl, bw, bh),
+            };
+            scroll_ancestors.push(ScrollAncestorInfo {
+                nid: anc.raw() as i32,
+                scrollport: [ct, cl, cw, ch],
+            });
+        }
+        cur = anc;
+    }
+
+    let root_non_default_scroll =
+        style_has_non_default_scroll_props(html_root.and_then(|hr| styles.get_style(&hr)))
+            || (is_quirks
+                && style_has_non_default_scroll_props(
+                    body_node.and_then(|b| styles.get_style(&b)),
+                ));
+
+    let has_scroll_snap_box_css = node_inline_has_scroll_snap(dom, nid)
+        || html_root.is_some_and(|hr| node_inline_has_scroll_snap(dom, hr))
+        || (is_quirks && body_node.is_some_and(|b| node_inline_has_scroll_snap(dom, b)))
+        || scroll_ancestors
+            .iter()
+            .any(|a| node_inline_has_scroll_snap(dom, NodeId::new(a.nid as u32)))
+        || sheets_have_scroll_snap_box_css(gs, dom, is_iframe.then_some(doc_root));
+
+    let has_lazy_img = subtree_has_lazy_img(dom, nid);
+
+    Some(ScrollIntoViewPlan {
+        has_box: true,
+        target_rect,
+        viewport,
+        hit_fixed,
+        root_non_default_scroll,
+        has_scroll_snap_box_css,
+        has_lazy_img,
+        is_iframe,
+        scroll_ancestors,
+    })
+}
+
+#[cfg(feature = "screenshot")]
+fn scroll_into_view_plan_impl(
+    gs: &super::JsState,
+    dom: &diting_dom::DomTree,
+    nid: NodeId,
+    iframe_vp: Option<(f32, f32, bool)>,
+) -> Option<ScrollIntoViewPlan> {
+    use super::dom_style::root_html_node;
+    use super::hit_test::sticky_shifts;
+    use super::layout_run::incremental::{
+        clean_f32_coord, iframe_node_viewport_rect, main_node_viewport_rect, subtree_doc_root,
+    };
+    use super::layout_run::{ensure_layout_run, iframe_layout_run_opts, with_iframe_layout_shared};
+
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    if let Some((vw, vh, no_scroll)) = iframe_vp {
+        if vw <= 0.0 || vh <= 0.0 {
+            return None;
+        }
+        let root = subtree_doc_root(dom, nid);
+        if root == dom.document() {
+            return None;
+        }
+        let scrolls = dom.scroll_offsets();
+        if let Some(plan) =
+            with_iframe_layout_shared(gs, dom, root, vw, vh, no_scroll, |out, styles| {
+                let html_root = root_html_node(dom, root, &styles);
+                let vp_rect_of = |id: NodeId| {
+                    iframe_node_viewport_rect(
+                        dom, &out.rects, &styles, root, html_root, &scrolls, id,
+                    )
+                };
+                build_scroll_into_view_plan(
+                    gs,
+                    dom,
+                    &out.rects,
+                    &styles,
+                    root,
+                    (f64::from(vw), f64::from(vh)),
+                    true,
+                    nid,
+                    &vp_rect_of,
+                )
+            })
+        {
+            return plan;
+        }
+        let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
+        let html_root = root_html_node(dom, root, &run.2);
+        let vp_rect_of = |id: NodeId| {
+            iframe_node_viewport_rect(dom, &*run.0, &run.2, root, html_root, &scrolls, id)
+        };
+        return build_scroll_into_view_plan(
+            gs,
+            dom,
+            &*run.0,
+            &run.2,
+            root,
+            (f64::from(vw), f64::from(vh)),
+            true,
+            nid,
+            &vp_rect_of,
+        );
+    }
+    if !dom.is_connected(nid) {
+        return Some(ScrollIntoViewPlan {
+            has_box: false,
+            target_rect: [0.0; 4],
+            viewport: (f64::from(gs.viewport.0), f64::from(gs.viewport.1)),
+            hit_fixed: false,
+            root_non_default_scroll: false,
+            has_scroll_snap_box_css: false,
+            has_lazy_img: false,
+            is_iframe: false,
+            scroll_ancestors: Vec::new(),
+        });
+    }
+    let epoch = ensure_layout_run(gs, dom, dom.main_doc_layout_epoch());
+    let shifts = sticky_shifts(gs, dom);
+    let root_scroll = (
+        clean_f32_coord(f64::from(gs.scroll_offset.0)),
+        clean_f32_coord(f64::from(gs.scroll_offset.1)),
+    );
+    let guard = gs.layout_cache.borrow();
+    let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
+    let html_root = root_html_node(dom, dom.document(), &run.2);
+    let (mut vw, mut vh) = (f64::from(gs.viewport.0), f64::from(gs.viewport.1));
+    if !gs.scrollbars_hidden.get()
+        && let Some(u) = html_root
+            .and_then(|hr| run.2.get(&hr))
+            .and_then(|s| s.used_scrollbar)
+    {
+        if u.vertical {
+            vw = (vw - f64::from(u.thickness)).max(0.0);
+        }
+        if u.horizontal {
+            vh = (vh - f64::from(u.thickness)).max(0.0);
+        }
+    }
+    let vp_rect_of =
+        |id: NodeId| main_node_viewport_rect(dom, &run.0, &run.2, &shifts, root_scroll, id);
+    build_scroll_into_view_plan(
+        gs,
+        dom,
+        &run.0,
+        &run.2,
+        dom.document(),
+        (vw, vh),
+        false,
+        nid,
+        &vp_rect_of,
+    )
 }
 
 #[cfg(test)]
@@ -1472,5 +2156,234 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.value.unwrap(), serde_json::json!("OK"));
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn track_d_batch_io_scroll_offset_hit_and_iframe_purge() {
+        let mut rt = JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html(
+            r#"<!doctype html><html><head><style>
+                body { margin: 0; }
+                #rel { position: relative; width: 200px; height: 200px; }
+                #child { position: absolute; top: 10px; left: 20px; width: 50px; height: 30px; }
+                #hidden { display: none; }
+                #scroller { overflow: auto; width: 100px; height: 60px; }
+                #spacer { height: 200px; }
+                #target { width: 40px; height: 20px; }
+                #hit { position: fixed; top: 10px; left: 10px; width: 40px; height: 40px; }
+                iframe { width: 320px; height: 240px; border: 0; }
+            </style></head><body>
+                <div id="rel"><div id="child"></div></div>
+                <div id="hidden"><div id="hiddenChild"></div></div>
+                <div id="scroller"><div id="spacer"></div><div id="target"></div></div>
+                <div id="hit"></div>
+                <iframe id="f"></iframe>
+            </body></html>"#,
+        ));
+        rt.set_url("http://example.com/track-d");
+        let script = r#"
+        async () => {
+            // 1) Pure-Rust offsetParent (main doc + display:none)
+            const rel = document.getElementById('rel');
+            const child = document.getElementById('child');
+            const hiddenChild = document.getElementById('hiddenChild');
+            if (child.offsetParent !== rel) throw new Error('offsetParent mismatch');
+            if (hiddenChild.offsetParent !== null) throw new Error('hidden offsetParent must be null');
+            if (document.body.offsetParent !== null) throw new Error('body offsetParent must be null');
+
+            // 2) Cascade-free elementFromPoint (main doc)
+            const hit = document.getElementById('hit');
+            if (document.elementFromPoint(20, 20) !== hit) throw new Error('elementFromPoint main mismatch');
+
+            // 3) Pure-Rust scrollIntoView (both zero-scroll early exit and scrollable ancestor)
+            const scroller = document.getElementById('scroller');
+            const target = document.getElementById('target');
+            child.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            target.scrollIntoView({ block: 'start', inline: 'nearest' });
+            if (scroller.scrollTop <= 0) throw new Error('scroller did not scroll: ' + scroller.scrollTop);
+
+            // 4) Iframe: cached viewport, offsetParent, elementFromPoint, and Rust-batch IntersectionObserver
+            const f = document.getElementById('f');
+            const fdoc = f.contentDocument;
+            fdoc.body.style.margin = '0';
+            fdoc.body.innerHTML = '<div id="ir" style="position:relative;width:120px;height:120px"><a id="ia" style="display:block;width:80px;height:40px">link</a></div><div id="ioff" style="margin-top:900px;width:40px;height:40px">far</div>';
+            const ir = fdoc.getElementById('ir');
+            const ia = fdoc.getElementById('ia');
+            const ioff = fdoc.getElementById('ioff');
+            if (ia.offsetParent !== ir) throw new Error('iframe offsetParent mismatch');
+            const r1 = ia.getBoundingClientRect();
+            const r2 = ia.getBoundingClientRect();
+            if (r1.width !== 80 || r2.height !== 40) throw new Error('iframe gBCR mismatch: ' + r1.width + 'x' + r2.height);
+            if (fdoc.elementFromPoint(10, 10) !== ia) throw new Error('iframe elementFromPoint mismatch');
+
+            const entries = await new Promise((resolve) => {
+                const seen = [];
+                const io = new IntersectionObserver((list) => {
+                    seen.push(...list);
+                    if (seen.length >= 2) {
+                        io.disconnect();
+                        resolve(seen);
+                    }
+                });
+                io.observe(ia);
+                io.observe(ioff);
+            });
+            const eA = entries.find(e => e.target === ia);
+            const eOff = entries.find(e => e.target === ioff);
+            if (!eA || !eA.isIntersecting || eA.intersectionRatio < 0.99) {
+                throw new Error('iframe IO visible target wrong: ' + (eA && eA.intersectionRatio));
+            }
+            if (!eOff || eOff.isIntersecting) {
+                throw new Error('iframe IO offscreen target wrong');
+            }
+            return 'OK';
+        }"#;
+        let res = rt
+            .call_function_on_remote(script, None, &[], true, true)
+            .await
+            .unwrap();
+        assert_eq!(res.value.unwrap(), serde_json::json!("OK"));
+
+        // Verify iframe viewport cache was populated, then synchronously purged on iframe detach.
+        let had_vp_before = rt.with_state(|st| !st.iframe_vp_cache.borrow().is_empty());
+        assert!(
+            had_vp_before,
+            "iframe_vp_cache must warm on 1-level iframe geometry reads"
+        );
+
+        rt.evaluate("document.getElementById('f').remove()")
+            .unwrap();
+        let (vp_after, layout_after) = rt.with_state(|st| {
+            (
+                st.iframe_vp_cache.borrow().is_empty(),
+                st.iframe_layout_cache.borrow().is_none(),
+            )
+        });
+        assert!(
+            vp_after,
+            "iframe detach must synchronously purge iframe_vp_cache"
+        );
+        assert!(
+            layout_after,
+            "iframe detach must synchronously purge iframe_layout_cache"
+        );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[test]
+    fn svg_descendant_gbcr_avoids_paint_upgrade_and_scroll_snap_is_iframe_scoped() {
+        let mut rt = JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html(
+            r#"<!DOCTYPE html><html><body style="margin:0">
+                <svg id="m-svg" viewBox="0 0 100 50" style="display:block;width:200px;height:100px">
+                    <rect id="m-rect" x="10" y="5" width="20" height="10" />
+                    <path id="m-path" d="M 0 0 L 40 0 L 40 25 Z" />
+                </svg>
+                <iframe id="f" style="width:400px;height:300px;border:0"></iframe>
+            </body></html>"#,
+        ));
+        rt.set_url("http://example.com/svg-test");
+        // Inject an unrelated external sheet containing `scroll-margin` into
+        // `gs.ext_sheets` to verify iframe `scroll_into_view_plan` does not
+        // suffer false positives from unrelated sheets.
+        rt.with_state(|st| {
+            st.ext_sheets.borrow_mut().insert(
+                "http://other.example/unrelated.css".to_string(),
+                ".x { scroll-margin-top: 24px; }".to_string(),
+            );
+        });
+
+        let main_r = rt
+            .evaluate(
+                r#"JSON.stringify((() => {
+                    const r = document.getElementById('m-rect').getBoundingClientRect();
+                    const p = document.getElementById('m-path').getBoundingClientRect();
+                    return [r.x, r.y, r.width, r.height, p.width, p.height];
+                })())"#,
+            )
+            .unwrap();
+        assert_eq!(main_r, "[20,10,40,20,80,50]");
+        let main_paint_ready = rt.with_state(|st| st.layout_paint_ready.get());
+        assert!(
+            !main_paint_ready,
+            "main-doc SVG descendant gBCR must not upgrade full document to paint layout"
+        );
+
+        let iframe_res = rt
+            .evaluate(
+                r#"JSON.stringify((() => {
+                    const f = document.getElementById('f');
+                    const d = f.contentDocument;
+                    d.body.style.margin = '0';
+                    d.body.innerHTML = '<svg id="i-svg" viewBox="0 0 100 100" style="display:block;width:200px;height:200px"><g transform="translate(5, 10)"><rect id="i-r" x="10" y="5" width="25" height="15"/><path id="i-p" d="M 0 0 L 30 0 L 30 20 Z"/></g></svg><input id="inp" style="display:block;width:100px;height:20px" />';
+                    const r1 = d.getElementById('i-r').getBoundingClientRect();
+                    const p1 = d.getElementById('i-p').getBoundingClientRect();
+                    d.getElementById('i-r').setAttribute('x', '20');
+                    d.getElementById('i-p').setAttribute('d', 'M 0 0 L 50 0 L 50 40 Z');
+                    const r2 = d.getElementById('i-r').getBoundingClientRect();
+                    const p2 = d.getElementById('i-p').getBoundingClientRect();
+                    return [r1.x, r1.y, r1.width, r1.height, p1.width, r2.x, p2.width, p2.height];
+                })())"#,
+            )
+            .unwrap();
+        assert_eq!(iframe_res, "[30,30,50,30,60,50,100,80]");
+        let iframe_upgraded_paint = rt.with_state(|st| {
+            st.iframe_layout_cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, _, _, _, has_paint, _, _)| *has_paint)
+        });
+        assert!(
+            !iframe_upgraded_paint,
+            "iframe SVG descendant gBCR must not upgrade full iframe to paint layout"
+        );
+
+        // Verify `scroll_into_view_plan` inside iframe ignores unrelated `ext_sheets`
+        // scroll-margin rules and detects real iframe `<style>` scroll-margin rules.
+        let inp_nid = rt.with_state(|st| {
+            let dom = st.dom.as_ref().unwrap();
+            let view = dom.read_view();
+            (0..view.node_slot_count())
+                .find_map(|slot| {
+                    let nid = dom.live_node_id_at_slot(slot)?;
+                    view.get(nid)
+                        .is_some_and(|n| n.get_attribute("id") == Some("inp"))
+                        .then_some(nid)
+                })
+                .expect("iframe #inp node")
+        });
+        let has_snap_before = rt.with_state(|st| {
+            let dom = st.dom.as_ref().unwrap();
+            let plan =
+                super::scroll_into_view_plan_impl(st, dom, inp_nid, Some((400.0, 300.0, false)))
+                    .expect("iframe scroll_into_view_plan");
+            plan.has_scroll_snap_box_css
+        });
+        assert!(
+            !has_snap_before,
+            "unrelated ext_sheets scroll-margin must not poison iframe scroll_into_view_plan"
+        );
+
+        rt.evaluate(
+            r#"(() => {
+                const d = document.getElementById('f').contentDocument;
+                const st = d.createElement('style');
+                st.textContent = '#inp { scroll-margin-top: 12px; }';
+                d.head.appendChild(st);
+            })()"#,
+        )
+        .unwrap();
+        let has_snap_after = rt.with_state(|st| {
+            let dom = st.dom.as_ref().unwrap();
+            let plan =
+                super::scroll_into_view_plan_impl(st, dom, inp_nid, Some((400.0, 300.0, false)))
+                    .expect("iframe scroll_into_view_plan after style");
+            plan.has_scroll_snap_box_css
+        });
+        assert!(
+            has_snap_after,
+            "iframe's own <style> scroll-margin must be detected by scroll_into_view_plan"
+        );
     }
 }

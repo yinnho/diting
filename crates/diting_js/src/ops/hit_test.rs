@@ -1097,6 +1097,14 @@ pub(super) fn hit_test_point_mode_impl(
         .borrow()
         .as_ref()
         .map(|(_, solved, _)| solved.pseudo_hits())
+        .or_else(|| {
+            gs.incremental_sessions
+                .borrow()
+                .main
+                .as_ref()
+                .and_then(|m| m.session.solved_geometry())
+                .map(|solved| solved.pseudo_hits())
+        })
         .unwrap_or_default();
     for ph in pseudo_hits {
         if ph.rect.width <= 0.0 || ph.rect.height <= 0.0 {

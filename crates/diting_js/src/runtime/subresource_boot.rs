@@ -33,6 +33,17 @@ fn adjust_inflight_parser_subres(
     diting_webidl::global_priv_set(scope, global, b"diting#g:inflightParserSubres", nv.into());
 }
 
+fn cb_font_ready_done(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_>,
+) {
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, _args, _rv| {
+        let global = scope.get_current_context().global(scope);
+        adjust_inflight_parser_subres(scope, global, -1);
+    });
+}
+
 #[inline]
 fn s_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::String> {
     v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)
@@ -1113,8 +1124,21 @@ impl JsRuntime {
             }
             // CSS Fonts 4 §4.4 & CSS Images / SVG2: trigger demand-loading for
             // parser-loaded `@font-face` rules and matched CSS image/SVG URLs.
+            // HTML §13.2.7: CSS-demanded `@font-face` loads started during
+            // initial document load delay `window.onload` until
+            // `document.fonts.ready` settles.
             if let Some(fonts_obj) = get_obj(tc, doc, "fonts") {
-                let _ = get_prop(tc, fonts_obj, "status");
+                let is_loading = get_prop(tc, fonts_obj, "status")
+                    .is_some_and(|v| v.to_rust_string_lossy(tc) == "loading");
+                if is_loading
+                    && let Some(ready_p) = get_prop(tc, fonts_obj, "ready")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    && let Some(cb_done) = v8::Function::builder(cb_font_ready_done).build(tc)
+                    && call_method(tc, ready_p, "then", &[cb_done.into(), cb_done.into()])
+                        .is_some()
+                {
+                    adjust_inflight_parser_subres(tc, global, 1);
+                }
                 if tc.has_caught() {
                     tc.reset();
                 }

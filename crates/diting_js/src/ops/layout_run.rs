@@ -12,13 +12,16 @@ use url::Url;
 use super::JsState;
 
 pub(super) mod iframe_run;
+pub(super) mod incremental;
 pub(super) mod sheet_cache;
+pub(super) mod svg_geom;
 
 #[cfg(feature = "screenshot")]
 pub(crate) use iframe_run::{
-    cached_iframe_layout_run, iframe_layout_run_for_node, iframe_layout_run_opts,
-    iframe_layout_run_opts_with_ink, iframe_layout_run_paint, iframe_styles_only,
-    parse_iframe_viewport_opts,
+    cached_iframe_layout_run, has_warm_iframe_layout_shared, iframe_layout_run_for_node,
+    iframe_layout_run_opts, iframe_layout_run_opts_with_ink, iframe_layout_run_paint,
+    iframe_styles_only, parse_iframe_viewport_opts, with_iframe_layout_shared,
+    with_iframe_styles_shared,
 };
 #[cfg(feature = "screenshot")]
 pub(crate) fn clear_thread_sheet_piece_cache() {
@@ -42,11 +45,11 @@ pub(super) type LayoutIdentity = (usize, u64, u64);
 /// ops, blitz #663 family).
 #[cfg(feature = "screenshot")]
 pub(crate) type LayoutRun = (
-    HashMap<NodeId, [f32; 4]>,
+    std::rc::Rc<HashMap<NodeId, [f32; 4]>>,
     Vec<NodeId>,
     HashMap<NodeId, diting_css::ComputedStyle>,
     Vec<diting_layout::PaintItem>,
-    HashMap<NodeId, ([f32; 4], [f32; 6])>,
+    std::rc::Rc<HashMap<NodeId, ([f32; 4], [f32; 6])>>,
     // Sticky subtree item spans (root-scroller v1): (node, start, end) into
     // the items vec — see layout_collect. Readers pair them with the
     // scroll-dependent shift map (sticky_shifts).
@@ -306,8 +309,123 @@ pub(super) fn layout_run_all(
             .map(|u| u.to_string())
             .or_else(|| (!doc_url.is_empty()).then_some(doc_url))
     };
-    let mut shadow_ranges: Vec<(usize, usize, Vec<NodeId>)> = Vec::new();
     let anim_custom_ov = gs.anim_custom_overrides.borrow().clone();
+    let can_inc_main = shadow_groups.is_empty()
+        && lease
+            .parsed
+            .as_ref()
+            .expect("lease holds parsed sheets")
+            .2
+            .is_empty()
+        && (!solve || (!collect_paint && gs.image_bytes.borrow().is_empty()));
+    if can_inc_main {
+        *gs.effective_props_snap.borrow_mut() = None;
+        if !cache_hit || gs.attr_selector_names.borrow().is_none() {
+            let rules = &lease.parsed.as_ref().expect("lease").0;
+            *gs.attr_selector_names.borrow_mut() =
+                Some(diting_css::collect_selector_attr_names(rules));
+        }
+        if !solve {
+            let parsed_ref = lease.parsed.as_ref().expect("lease holds parsed sheets");
+            let styles_map = iframe_run::run_main_inc_styles(
+                gs,
+                dom,
+                &parsed_ref.0,
+                &parsed_ref.1,
+                (viewport_width, viewport_height),
+                css_key,
+                doc_base_str.as_deref(),
+                anim_custom_ov,
+                None,
+                true,
+            )
+            .expect("materialize=true returns styles");
+            drop(lease);
+            return (
+                (
+                    std::rc::Rc::new(HashMap::new()),
+                    Vec::new(),
+                    styles_map,
+                    Vec::new(),
+                    std::rc::Rc::new(HashMap::new()),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                (0.0, 0.0),
+            );
+        }
+        *gs.geometry_cache.borrow_mut() = None;
+        drop(precomputed_styles);
+        let sb_hidden = gs.scrollbars_hidden.get();
+        gs.web_fonts.borrow_mut().record_doc0_hint(
+            dom.main_doc_layout_epoch(),
+            gs.layout_rev.get(),
+            font_hint_key,
+        );
+        let (packed, t_styles, solve_src, dirty_cnt, cache_cnt) =
+            super::fonts::with_doc_web_fonts_keyed(gs, dom, 0, font_hint_key, || {
+                let web_fonts_key = diting_layout::web_fonts::active_web_fonts_key();
+                {
+                    let parsed_ref = lease.parsed.as_ref().expect("lease holds parsed sheets");
+                    iframe_run::run_main_inc_styles(
+                        gs,
+                        dom,
+                        &parsed_ref.0,
+                        &parsed_ref.1,
+                        (viewport_width, viewport_height),
+                        css_key,
+                        doc_base_str.as_deref(),
+                        anim_custom_ov,
+                        Some((sb_hidden, web_fonts_key)),
+                        false,
+                    );
+                }
+                drop(lease);
+                let t_styles = t0.elapsed();
+                let (packed, solve_src, dirty_cnt, cache_cnt) = iframe_run::run_main_inc_solve(
+                    gs,
+                    dom,
+                    (viewport_width, viewport_height),
+                    sb_hidden,
+                    doc_base_str.as_deref(),
+                );
+                (packed, t_styles, solve_src, dirty_cnt, cache_cnt)
+            });
+        let (rects_rc, paint_order, styles_map, local_rc, ink_extent) = packed;
+        if trace {
+            let t_layout = t0.elapsed();
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "[layout-trace] total={:?} solve={} paint=false css_collect={:?} css_parse={:?} compute_styles={:?} layout={:?} css_bytes={} rects={} dirty_rects={} taffy_caches={}\n",
+                    t_layout,
+                    solve_src,
+                    t_css,
+                    t_parse - t_css,
+                    t_styles - t_parse,
+                    t_layout - t_styles,
+                    css_bytes,
+                    rects_rc.len(),
+                    dirty_cnt,
+                    cache_cnt,
+                ),
+            );
+        }
+        return (
+            (
+                rects_rc,
+                paint_order,
+                styles_map,
+                Vec::new(),
+                local_rc,
+                Vec::new(),
+                Vec::new(),
+            ),
+            ink_extent,
+        );
+    }
+    gs.incremental_sessions.borrow_mut().clear_main();
+    let mut shadow_ranges: Vec<(usize, usize, Vec<NodeId>)> = Vec::new();
     let used_precomputed = shadow_groups.is_empty() && precomputed_styles.is_some();
     let mut styles_map = diting_css::with_doc_base_url(doc_base_str.as_deref(), || {
         diting_layout::with_anim_custom_overrides(anim_custom_ov.clone(), || {
@@ -343,7 +461,7 @@ pub(super) fn layout_run_all(
                         h.finish()
                     };
                     let parsed_shadow = {
-                        let hit = gs.shadow_sheet_parse_cache.borrow().get(&skey).cloned();
+                        let hit = gs.shadow_sheet_parse_cache.borrow_mut().get(skey);
                         match hit {
                             Some(cached) => cached,
                             None => {
@@ -360,11 +478,9 @@ pub(super) fn layout_run_all(
                                         (r, kf, diting_css::props::registry_snapshot())
                                     });
                                 let arc = std::sync::Arc::new((s_rules, s_kf, s_snap));
-                                let mut cache = gs.shadow_sheet_parse_cache.borrow_mut();
-                                if cache.len() >= 256 {
-                                    cache.clear();
-                                }
-                                cache.insert(skey, arc.clone());
+                                gs.shadow_sheet_parse_cache
+                                    .borrow_mut()
+                                    .insert(skey, arc.clone());
                                 arc
                             }
                         }
@@ -586,11 +702,11 @@ pub(super) fn layout_run_all(
     if !solve {
         return (
             (
-                HashMap::new(),
+                std::rc::Rc::new(HashMap::new()),
                 Vec::new(),
                 styles_map,
                 Vec::new(),
-                HashMap::new(),
+                std::rc::Rc::new(HashMap::new()),
                 Vec::new(),
                 Vec::new(),
             ),
@@ -614,7 +730,7 @@ pub(super) fn layout_run_all(
         .is_some_and(|(e, _, key)| *e == struct_epoch && *key == ident);
     let solve_src = if reuse { "cached" } else { "full" };
     gs.web_fonts.borrow_mut().record_doc0_hint(
-        dom.layout_epoch(),
+        dom.main_doc_layout_epoch(),
         gs.layout_rev.get(),
         font_hint_key,
     );
@@ -748,20 +864,12 @@ fn pack_layout_run(
     sticky_spans: Vec<diting_layout::StickySpan>,
     scroller_spans: Vec<diting_layout::StickySpan>,
 ) -> LayoutRun {
-    let mut packed_rects = HashMap::with_capacity(rects.len());
-    for (id, r) in rects {
-        packed_rects.insert(id, [r.x, r.y, r.width, r.height]);
-    }
-    let mut packed_local = HashMap::with_capacity(local_geom.len());
-    for (id, (r, m)) in local_geom {
-        packed_local.insert(id, ([r.x, r.y, r.width, r.height], m));
-    }
     (
-        packed_rects,
+        super::dom_style::pack_rects_rc(rects),
         paint_order,
         styles_map,
         items,
-        packed_local,
+        super::dom_style::pack_local_geom_rc(local_geom),
         sticky_spans,
         scroller_spans,
     )
@@ -842,7 +950,7 @@ pub(crate) fn with_computed_styles_map<R>(
     f: impl FnOnce(&DomTree, &HashMap<NodeId, diting_css::ComputedStyle>, Option<Url>, (u64, u64)) -> R,
 ) -> Option<R> {
     let dom = gs.dom.as_ref()?;
-    let epoch = dom.layout_epoch();
+    let epoch = dom.main_doc_layout_epoch();
     let rev = gs.css_style_rev.get();
     let base = sheet_base_url(dom, &gs.document.url());
     let epoch = ensure_styles_needed(gs, dom, epoch, None);
@@ -922,11 +1030,11 @@ pub(crate) fn ensure_styles_needed(
     {
         clear_layout_cache_slot(gs);
     }
-    let pre_dom_epoch = dom.layout_epoch();
+    let pre_dom_epoch = dom.main_doc_layout_epoch();
     let solve_start = std::time::Instant::now();
     let (run, _) = layout_run_all(gs, dom, LayoutMode::StyleOnly, None);
     let stored_epoch = if epoch == pre_dom_epoch {
-        dom.layout_epoch()
+        dom.main_doc_layout_epoch()
     } else {
         epoch
     };
@@ -981,11 +1089,11 @@ pub(crate) fn ensure_layout_run_needed(
         {
             *gs.geometry_cache.borrow_mut() = None;
         }
-        let pre_dom_epoch = dom.layout_epoch();
+        let pre_dom_epoch = dom.main_doc_layout_epoch();
         let solve_start = std::time::Instant::now();
         let (run, ink) = layout_run_all(gs, dom, LayoutMode::GeometryOnly, pre_styles);
         let stored_epoch = if epoch == pre_dom_epoch {
-            dom.layout_epoch()
+            dom.main_doc_layout_epoch()
         } else {
             epoch
         };
@@ -1020,58 +1128,21 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) -
     if fresh && gs.layout_paint_ready.get() {
         return epoch;
     }
-    // Lazy upgrade: geometry-only layout already ran for `epoch` and
-    // `geometry_cache` holds the live `SolvedGeometry` — collect paint items
-    // on demand without re-cascading or re-solving.
+    // Lazy upgrade: geometry-only layout already ran for `epoch` and either
+    // `geometry_cache` or `incremental_sessions.main` holds the live
+    // `SolvedGeometry` — collect paint items on demand without re-cascading or
+    // re-solving.
     let struct_epoch = dom.structure_epoch();
     let geom_fresh = gs
         .geometry_cache
         .borrow()
         .as_ref()
         .is_some_and(|(e, _, _)| *e == struct_epoch);
-    if fresh && geom_fresh {
-        let taken = gs.layout_cache.borrow_mut().take();
-        if let Some((e, (_, _, styles_map, _, _, _, _))) = taken {
-            let fonts = diting_layout::diting_fonts::font_book();
-            let (viewport_width, _) = gs.viewport;
-            let font_hint = gs
-                .web_fonts
-                .borrow()
-                .doc0_hint_for(epoch, gs.layout_rev.get());
-            let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) =
-                super::fonts::with_doc_web_fonts_keyed(gs, dom, 0, font_hint, || {
-                    {
-                        let mut guard = gs.geometry_cache.borrow_mut();
-                        let (_, solved, _) = guard.as_mut().expect("freshness checked above");
-                        upgrade_solved_images(gs, solved);
-                    }
-                    let guard = gs.geometry_cache.borrow();
-                    let (_, solved, _) = guard.as_ref().expect("freshness checked above");
-                    let canvases = gs.canvas_images.borrow();
-                    diting_layout::layout_collect_with_images(
-                        dom,
-                        &styles_map,
-                        &fonts,
-                        solved,
-                        viewport_width,
-                        Some(&canvases),
-                    )
-                });
-            let ink = diting_layout::paint::text_ink_extent(&items);
-            let upgraded = pack_layout_run(
-                rects,
-                paint_order,
-                styles_map,
-                items,
-                local_geom,
-                sticky_spans,
-                scroller_spans,
-            );
-            *gs.layout_cache.borrow_mut() = Some((e, upgraded));
-            gs.layout_paint_ready.set(true);
-            gs.layout_text_ink_extent.set(ink);
-            return e;
-        }
+    if fresh
+        && let Some(upgraded_epoch) =
+            iframe_run::lazy_upgrade_main_paint(gs, dom, epoch, geom_fresh)
+    {
+        return upgraded_epoch;
     }
     clear_layout_cache_slot(gs);
     let pre_styles = gs
@@ -1082,10 +1153,10 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) -
     if !geom_fresh {
         *gs.geometry_cache.borrow_mut() = None;
     }
-    let pre_dom_epoch = dom.layout_epoch();
+    let pre_dom_epoch = dom.main_doc_layout_epoch();
     let (run, ink) = layout_run_all(gs, dom, LayoutMode::WithPaint, pre_styles);
     let stored_epoch = if epoch == pre_dom_epoch {
-        dom.layout_epoch()
+        dom.main_doc_layout_epoch()
     } else {
         epoch
     };
@@ -1116,7 +1187,7 @@ pub(crate) use super::hit_test::{
 #[cfg(feature = "screenshot")]
 pub fn text_ink_extent(gs: &JsState) -> Option<(f32, f32)> {
     let dom = gs.dom.as_ref()?;
-    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
+    let epoch = ensure_layout_run(gs, dom, dom.main_doc_layout_epoch());
     let guard = gs.layout_cache.borrow();
     let _ = guard.as_ref().filter(|(e, _)| *e == epoch)?;
     Some(gs.layout_text_ink_extent.get())
@@ -1232,7 +1303,7 @@ pub(crate) fn export_computed_styles_map<R>(
     // or `style_cache`: both caches re-stamp stale maps under burst/mock
     // freezes (`LAYOUT_BURST_FREEZE` / `MOCK_CASCADE_FREEZE`), which would
     // hide containers revealed during SPA hydration.
-    let epoch = dom.layout_epoch();
+    let epoch = dom.main_doc_layout_epoch();
     let layout_already_fresh = gs.layout_policy.uses_real_layout()
         && !gs.layout_burst_borrowed.get()
         && gs
@@ -1299,6 +1370,143 @@ pub(crate) fn export_computed_styles_map<R>(
 #[cfg(all(test, feature = "screenshot"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_d_persistent_layout_session_incremental_main_and_iframe() {
+        let dom = diting_dom::parse_html(
+            "<html><head><style>\
+             body { margin: 0; }\
+             .card { width: 100px; height: 24px; color: black; }\
+             #target { width: 100px; height: 30px; color: black; }\
+             #target:hover { color: red; }\
+             #target.wide { width: 240px; height: 60px; }\
+             </style></head><body>\
+             <div class='card'>a</div><div class='card'>b</div>\
+             <div class='card'>c</div><div class='card'>d</div>\
+             <div class='card'>e</div><div class='card'>f</div>\
+             <div class='card'>g</div><div class='card'>h</div>\
+             <div id='target'>leaf</div>\
+             </body></html>",
+        );
+        let gs = JsState {
+            layout_policy: crate::LayoutPolicy::OnDemand,
+            viewport: (800.0, 600.0),
+            ..Default::default()
+        };
+        let target = dom.get_element_by_id("target").unwrap();
+
+        // 1. Cold solve populates main PersistentLayoutSession with warm Taffy caches.
+        ensure_layout_run(&gs, &dom, dom.layout_epoch());
+        assert_eq!(gs.solves.get(), 1);
+        {
+            let sessions = gs.incremental_sessions.borrow();
+            let main = sessions.main.as_ref().expect("main session populated");
+            assert!(
+                main.session.live_taffy_cache_count() > 0,
+                "Taffy caches must stay live after cold solve"
+            );
+        }
+        let w0 = gs
+            .layout_cache
+            .borrow()
+            .as_ref()
+            .and_then(|(_, r)| r.0.get(&target).map(|b| b[2]))
+            .unwrap();
+        assert!((w0 - 100.0).abs() < 0.5, "initial width={w0}");
+
+        // 2. Paint-only :hover uses incremental Case 1 without incrementing solves.
+        dom.set_hovered_node(Some(target));
+        ensure_layout_run(&gs, &dom, dom.layout_epoch());
+        assert_eq!(gs.solves.get(), 1, "paint-only hover must not run Taffy");
+        {
+            let sessions = gs.incremental_sessions.borrow();
+            let main = sessions.main.as_ref().expect("main session alive");
+            assert!(main.session.last_used_incremental_solve());
+            assert!(
+                !main.dirty_visual_rects.is_empty(),
+                "paint-only hover must emit dirty_visual_rects"
+            );
+        }
+
+        // 3. Localized leaf layout mutation hits incremental Case 2 & updates rect.
+        dom.set_attribute_noted(target, "class", "wide");
+        gs.drop_layout();
+        ensure_layout_run(&gs, &dom, dom.layout_epoch());
+        assert_eq!(gs.solves.get(), 2, "layout change must solve");
+        {
+            let sessions = gs.incremental_sessions.borrow();
+            let main = sessions.main.as_ref().expect("main session alive");
+            assert!(
+                main.session.last_used_incremental_solve(),
+                "localized leaf edit must use incremental Taffy solve"
+            );
+            assert!(!main.dirty_visual_rects.is_empty());
+            assert!(main.session.live_taffy_cache_count() > 0);
+        }
+        let w1 = gs
+            .layout_cache
+            .borrow()
+            .as_ref()
+            .and_then(|(_, r)| r.0.get(&target).map(|b| b[2]))
+            .unwrap();
+        assert!((w1 - 240.0).abs() < 0.5, "updated width={w1}");
+
+        // 4. Orphan iframe subtree uses bounded-LRU PersistentLayoutSession & purges synchronously.
+        let mk_el = |tag: &str| dom.new_plain_html_element(tag.into(), false);
+        let ihtml = mk_el("html");
+        dom.set_subdoc_root(ihtml, true);
+        let ihead = mk_el("head");
+        let istyle = mk_el("style");
+        dom.append_text(
+            istyle,
+            "body{margin:0}.row{width:100px;height:20px}\
+             #ibox{width:80px;height:30px}#ibox.grow{width:190px;height:50px}",
+        );
+        dom.append_child(ihead, istyle);
+        let ibody = mk_el("body");
+        for _ in 0..8 {
+            let r = mk_el("div");
+            dom.set_attribute_noted(r, "class", "row");
+            dom.append_child(ibody, r);
+        }
+        let ibox = mk_el("div");
+        dom.set_attribute_noted(ibox, "id", "ibox");
+        dom.append_child(ibody, ibox);
+        dom.append_child(ihtml, ihead);
+        dom.append_child(ihtml, ibody);
+
+        let r_cold = iframe_run::iframe_layout_run_opts(&gs, &dom, ihtml, 400.0, 300.0, false);
+        let b0 = r_cold.0.get(&ibox).copied().expect("iframe box rect");
+        assert!((b0[2] - 80.0).abs() < 0.5 && (b0[3] - 30.0).abs() < 0.5);
+        assert_eq!(gs.incremental_sessions.borrow().iframes.len(), 1);
+
+        dom.set_attribute_noted(ibox, "class", "grow");
+        let r_inc = iframe_run::iframe_layout_run_opts(&gs, &dom, ihtml, 400.0, 300.0, false);
+        let b1 = r_inc
+            .0
+            .get(&ibox)
+            .copied()
+            .expect("iframe box updated rect");
+        assert!((b1[2] - 190.0).abs() < 0.5 && (b1[3] - 50.0).abs() < 0.5);
+        {
+            let sessions = gs.incremental_sessions.borrow();
+            let (_, slot) = sessions
+                .iframes
+                .iter()
+                .find(|(r, _)| *r == ihtml)
+                .expect("iframe session alive");
+            assert!(
+                slot.session.last_used_incremental_solve(),
+                "localized iframe leaf edit must use incremental Taffy solve"
+            );
+            assert!(!slot.dirty_visual_rects.is_empty());
+        }
+
+        // Synchronous iframe teardown purge drops the iframe PersistentLayoutSession.
+        iframe_run::purge_iframe_caches(&gs, ihtml);
+        assert!(gs.incremental_sessions.borrow().iframes.is_empty());
+        assert!(gs.iframe_layout_cache.borrow().is_none());
+    }
 
     #[test]
     fn layout_cache_population_clears_redundant_style_cache() {
