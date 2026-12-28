@@ -68,6 +68,7 @@ __pycache__/
 !.gitattributes
 !/ARCHITECTURE.md
 !/BENCHMARKS.md
+!/CHANGELOG.md
 !/CODE_OF_CONDUCT.md
 !/CONFORMANCE.md
 !/CONTRIBUTING.md
