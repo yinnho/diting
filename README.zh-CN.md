@@ -162,8 +162,6 @@ cargo build --release -p diting-browser --features stealth,screenshot
 
 [![Star History Chart](https://api.star-history.com/svg?repos=yinnho/diting&type=Date)](https://star-history.com/#yinnho/diting&Date)
 
-## 致谢与许可
+## 许可协议
 
-Diting 的 JavaScript 运行时层建立在 [Obscura](https://github.com/h4ckf0r0day/obscura)（Apache-2.0）的工作之上，相关兼容性修复在源码注释中以 `upstream <commit>` 标注。详见 [`NOTICE`](NOTICE)。
-
-基于 **Apache-2.0** 协议开源 —— 详见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)。
+基于 **Apache-2.0** 协议开源 —— 详见 [`LICENSE`](LICENSE) 及完整第三方声明 [`NOTICE`](NOTICE)。

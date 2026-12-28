@@ -159,8 +159,6 @@ cargo build --release -p diting-browser --features stealth,screenshot
 
 [![Star History Chart](https://api.star-history.com/svg?repos=yinnho/diting&type=Date)](https://star-history.com/#yinnho/diting&Date)
 
-## Acknowledgements & License
+## License
 
-Diting's JavaScript runtime layer builds on work from [Obscura](https://github.com/h4ckf0r0day/obscura) (Apache-2.0); compatibility fixes tracking Obscura are credited as `upstream <commit>`. See [`NOTICE`](NOTICE).
-
-Licensed under **Apache-2.0** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+Licensed under **Apache-2.0** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full third-party attributions and licenses.
