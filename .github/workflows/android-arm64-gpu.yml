@@ -291,14 +291,17 @@ jobs:
           # Dedicated rustc linker wrapper: links BoringSSL's static NDK C++
           # runtime (`libc++_static.a` + `libc++abi.a`) and compiler-rt builtins
           # (`__clear_cache` needed by V8 ARM64 FlushICache under rustc's
-          # `-nodefaultlibs`) with zero `libc++_shared.so`.
+          # `-nodefaultlibs`) by absolute path — NEVER add `-L${SYSROOT}/usr/lib/aarch64-linux-android`
+          # ahead of clang's implicit `${API_LEVEL}` dir or `-lc/-lm/-ldl` resolve to static `.a`.
           cat > "${TOOLCHAIN}/bin/diting-android-linker" <<EOF
           #!/usr/bin/env bash
           exec /usr/bin/clang-18 --target=aarch64-linux-android${API_LEVEL} \
             --sysroot="${SYSROOT}" -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind \
             -fuse-ld=/usr/bin/ld.lld-18 -Qunused-arguments \
-            -L"${CLANG_RES}/lib/linux/aarch64" -L"${SYSROOT}/usr/lib/aarch64-linux-android" "\$@" \
-            -Wl,-Bstatic -lc++_static -lc++abi "${CLANG_RES}/lib/linux/libclang_rt.builtins-aarch64-android.a" -Wl,-Bdynamic
+            -L"${CLANG_RES}/lib/linux/aarch64" "\$@" \
+            "${SYSROOT}/usr/lib/aarch64-linux-android/libc++_static.a" \
+            "${SYSROOT}/usr/lib/aarch64-linux-android/libc++abi.a" \
+            "${CLANG_RES}/lib/linux/libclang_rt.builtins-aarch64-android.a"
           EOF
           chmod +x "${TOOLCHAIN}/bin/"*
           ln -sf /usr/bin/llvm-ar-18 "${TOOLCHAIN}/bin/llvm-ar"
@@ -313,12 +316,18 @@ jobs:
           ln -sf /usr/bin/ld.lld-18 "${TOOLCHAIN}/bin/ld.lld"
           ln -sf /usr/bin/ld.lld-18 "${TOOLCHAIN}/bin/ld"
 
-          # Smoke-test C and C++ Android cross-compile + link before starting Cargo
+          # Smoke-test C and C++ Android cross-compile + dynamic Bionic link before starting Cargo
           printf 'int main(void){return 0;}\n' > /tmp/ndk_smoke.c
           "${TOOLCHAIN}/bin/clang" --target=aarch64-none-linux-android21 --sysroot="${SYSROOT}" -static-libstdc++ /tmp/ndk_smoke.c -o /tmp/ndk_smoke_c
           printf '#include <string>\nint main(){std::string s="ok"; return (int)s.size()-2;}\n' > /tmp/ndk_smoke.cpp
           "${TOOLCHAIN}/bin/clang++" --target=aarch64-none-linux-android21 --sysroot="${SYSROOT}" -static-libstdc++ /tmp/ndk_smoke.cpp -o /tmp/ndk_smoke_cpp
-          rm -f /tmp/ndk_smoke.c /tmp/ndk_smoke.cpp /tmp/ndk_smoke_c /tmp/ndk_smoke_cpp
+          printf '#include <math.h>\n#include <dlfcn.h>\nint main(void){volatile double x=0.5; void* h=dlopen(0,0); return (int)sin(x) + (h == 0);}\n' > /tmp/ndk_smoke_dyn.c
+          "${TOOLCHAIN}/bin/diting-android-linker" /tmp/ndk_smoke_dyn.c -lm -ldl -lc -o /tmp/ndk_smoke_dyn
+          readelf -d /tmp/ndk_smoke_dyn | grep NEEDED
+          for req in libc.so libm.so libdl.so; do
+            readelf -d /tmp/ndk_smoke_dyn | grep NEEDED | grep -q "\[${req}\]"
+          done
+          rm -f /tmp/ndk_smoke.c /tmp/ndk_smoke.cpp /tmp/ndk_smoke_dyn.c /tmp/ndk_smoke_c /tmp/ndk_smoke_cpp /tmp/ndk_smoke_dyn
 
           {
             echo "ANDROID_NDK_HOME=${NDK_ROOT}"
@@ -351,8 +360,15 @@ jobs:
           file "$BIN"
           readelf -l "$BIN" | grep -E 'INTERP|Requesting program interpreter'
           readelf -d "$BIN" | grep NEEDED
-          # Must use Android Bionic dynamic linker and zero NDK/glibc `.so` deps.
+          # Must use Android Bionic dynamic linker, dynamically link Bionic core libs
+          # (guards against accidental static `libc.a` preemption), and have zero NDK/glibc `.so` deps.
           readelf -l "$BIN" | grep -q '/system/bin/linker64'
+          for req in libc.so libm.so libdl.so; do
+            if ! readelf -d "$BIN" | grep NEEDED | grep -q "\[${req}\]"; then
+              echo "ERROR: missing required dynamic Bionic library ${req} (accidental static libc.a link?)" >&2
+              exit 1
+            fi
+          done
           if readelf -d "$BIN" | grep NEEDED | grep -Eq 'libc\+\+_shared|libstdc\+\+|glibc|ld-linux'; then
             echo "ERROR: unexpected non-Bionic shared library dependency" >&2
             exit 1
