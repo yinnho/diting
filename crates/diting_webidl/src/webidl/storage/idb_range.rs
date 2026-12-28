@@ -388,7 +388,7 @@ pub(crate) fn idb_clone<'s>(
         let r = call_global(tc, global, "structuredClone", &[val]);
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             (None, ex)
         } else {
             (r, None)
@@ -469,7 +469,7 @@ pub(crate) fn idb_fire(
     v8::tc_scope!(let tc, scope);
     let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -838,7 +838,7 @@ pub(crate) fn idb_persist_meta(
         );
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -978,7 +978,7 @@ pub(crate) fn idb_record<'s>(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 

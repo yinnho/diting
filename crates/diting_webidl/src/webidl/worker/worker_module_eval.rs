@@ -205,7 +205,7 @@ pub(crate) fn eval_script_in_worker_context<'s>(
         if tc.has_caught() || compiled.is_none() {
             let ex = tc.exception();
             let msg = tc.message();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             if let Some(e) = ex {
                 stamp_err_loc(tc, e, msg, script_url);
             }
@@ -216,7 +216,7 @@ pub(crate) fn eval_script_in_worker_context<'s>(
             if tc.has_caught() {
                 let ex = tc.exception();
                 let msg = tc.message();
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 if let Some(e) = ex {
                     stamp_err_loc(tc, e, msg, script_url);
                 }

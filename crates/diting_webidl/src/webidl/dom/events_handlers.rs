@@ -412,7 +412,7 @@ fn dispatch_pointer_capture_ev(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -1028,7 +1028,7 @@ pub(crate) fn release_pointer_capture_for_doc(
         let _ = map.delete(tc, pid);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 

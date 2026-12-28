@@ -82,7 +82,7 @@ pub(crate) fn sync_version(scope: &mut v8::PinScope<'_, '_>, ctx: Local<v8::Arra
             Some(inst)
         })();
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             st.set(&tc, mk.into(), v8::Boolean::new(&tc, false).into());
             None
         } else if let Some(inst) = created {
@@ -574,7 +574,7 @@ pub(crate) fn resolve_map<'s>(
                 };
                 if tc.has_caught() {
                     let exc = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     if let Some(e) = exc {
                         report_err(tc, e);
                     }
@@ -587,7 +587,7 @@ pub(crate) fn resolve_map<'s>(
                             Some(us) => Some(us.to_rust_string_lossy(tc)),
                             None => {
                                 let exc = tc.exception();
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                                 if let Some(e) = exc {
                                     report_err(tc, e);
                                 }

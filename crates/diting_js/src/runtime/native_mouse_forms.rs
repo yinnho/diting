@@ -76,7 +76,7 @@ fn update_range_value_from_x(
         dispatch_trusted_form_ev(tc, global, t, "input", true);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     Some(old)
 }
@@ -157,7 +157,7 @@ pub(super) fn resize_handle_mouse_down(
             })
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         if let Some(cs) = cs {
             let rz = get_str_opt(tc, cs, "resize")
@@ -509,7 +509,7 @@ fn find_selectable_text_caret<'s>(
             })
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         if let Some(cs) = cs {
             let us = get_str_opt(tc, cs, "userSelect").unwrap_or_default();
@@ -626,7 +626,7 @@ pub(super) fn text_selection_mouse_down(
     v8::tc_scope!(let tc, scope);
     let _ = call_method(tc, sel, "collapse", &[node.into(), off_v.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return;
     }
     if let Some(md) = get_obj(tc, global, "__diting_mouse_down") {
@@ -667,6 +667,6 @@ pub(super) fn text_selection_mouse_move(
     v8::tc_scope!(let tc, scope);
     let _ = call_method(tc, sel, "extend", &[node.into(), off_v.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }

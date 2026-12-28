@@ -34,7 +34,7 @@ pub(super) fn mark_trusted<'s>(
             return Local::new(tc, res);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     ev
@@ -74,7 +74,7 @@ pub(super) fn dispatch_native_event(
         call_method(tc, target, "dispatchEvent", &[ev.into()]).is_none_or(|v| v.boolean_value(tc))
     };
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return true;
     }
     res
@@ -268,7 +268,7 @@ pub(super) fn focus_text_entry(scope: &mut v8::PinScope<'_, '_>, target: Local<'
         && super::native_keyboard_edit::focus_and_place_caret_in_editable(tc, global, target)
     {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     }
@@ -312,7 +312,7 @@ pub(super) fn focus_text_entry(scope: &mut v8::PinScope<'_, '_>, target: Local<'
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
@@ -334,7 +334,7 @@ pub(super) fn focus_text_entry(scope: &mut v8::PinScope<'_, '_>, target: Local<'
         let _ = call_method(tc, ft, "setSelectionRange", &[len.into(), len.into()]);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -366,7 +366,7 @@ pub(super) fn set_field_value(
             {
                 let _ = setter.call(tc, el.into(), &[value]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
                 return;
             }
@@ -376,11 +376,11 @@ pub(super) fn set_field_value(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     set_prop(tc, el, field, value);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -401,7 +401,7 @@ fn dispatch_bubbles_event(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -427,7 +427,7 @@ fn enter_default(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
     if activatable {
         let _ = call_method(tc, el, "click", &[]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     }
@@ -444,7 +444,7 @@ fn enter_default(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -471,7 +471,7 @@ fn composed_disabled_or_inert(
         let m =
             call_method(tc, node, "matches", &[dsel.into()]).is_some_and(|v| v.boolean_value(tc));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         } else if m {
             return true;
         }
@@ -610,11 +610,11 @@ impl JsRuntime {
             set_prop(tc, opts, "block", cv.into());
             let _ = call_method(tc, el, "scrollIntoView", &[opts.into()]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             let _ = call_method(tc, el, "click", &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             true
         });
@@ -695,7 +695,7 @@ impl JsRuntime {
                     }
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if get_fn(tc, el, "checkVisibility").is_some() {
@@ -705,7 +705,7 @@ impl JsRuntime {
                 let vis_ok = call_method(tc, el, "checkVisibility", &[opts.into()])
                     .is_none_or(|v| v.boolean_value(tc));
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 } else if !vis_ok {
                     return json!({"clicked": false, "reason": "not_visible"});
                 }
@@ -716,7 +716,7 @@ impl JsRuntime {
                 set_prop(tc, opts, "block", cv.into());
                 let _ = call_method(tc, el, "scrollIntoView", &[opts.into()]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             let (left, top, width, height) = call_method(tc, el, "getBoundingClientRect", &[])
@@ -792,7 +792,7 @@ impl JsRuntime {
                 let _ = call_method(tc, el, "click", &[]);
             });
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             json!({"clicked": true})
         });
@@ -984,7 +984,7 @@ impl JsRuntime {
                 })
             });
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             out
         });
@@ -1117,7 +1117,7 @@ impl JsRuntime {
                 resp.insert("armed_ms_ago".into(), Value::from(ago));
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             Value::Object(resp)
         });
@@ -1141,7 +1141,7 @@ impl JsRuntime {
             let el = call_method(tc, doc, "querySelector", &[sv.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return None;
             }
             let el = el?;

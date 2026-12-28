@@ -925,7 +925,7 @@ webidl_cb!(fn cb_cu_update(scope, args, mut rv) {
         let c = idb_clone(tc, global, args.get(0), "update", "IDBCursor");
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             (None, ex)
         } else {
             (c, None)

@@ -352,7 +352,7 @@ webidl_cb!(fn cb_deliver_spv(scope, args) -> Option<()> {
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, target, "dispatchEvent", &[ev]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 });
@@ -417,7 +417,7 @@ fn dispatch_spv(
         let ev_name = v8_str(tc, "securitypolicyviolation");
         let built = spv_ctor.new_instance(tc, &[ev_name.into(), fields.into()]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else if let Some(ev) = built {
             let uh_k = v8_str(tc, "urlHash");
@@ -429,7 +429,7 @@ fn dispatch_spv(
             let _ =
                 ev.define_own_property(tc, eh_k.into(), eh_v.into(), PropertyAttribute::READ_ONLY);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 Some(ev)
@@ -492,7 +492,7 @@ fn post_csp_report(
             let _ = call_method(tc, p_obj, "catch", &[noop.into()]);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     set_prop(scope, global, "_initiatorHint", prev_hint);

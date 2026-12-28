@@ -47,7 +47,7 @@ pub(crate) fn hist_fire_popstate(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -243,7 +243,7 @@ fn hist_resolve_state_url(
             .and_then(|u| get_prop(tc, u, "origin"))
             .map(|v| v.to_rust_string_lossy(tc));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             "null".to_string()
         } else {
             res.unwrap_or_else(|| "null".to_string())
@@ -262,7 +262,7 @@ fn hist_resolve_state_url(
                 Some((o, h))
             });
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             out
@@ -322,7 +322,7 @@ fn hist_sync_css_target(
         crate::dom_direct::mutate_dom_and_invalidate_epoch(tc, |d| d.set_css_target(stripped));
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 

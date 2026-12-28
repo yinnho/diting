@@ -185,7 +185,7 @@ webidl_cb!(fn cb_xrt_r_onmsg(scope, args) -> Option<()> {
             v8::tc_scope!(let tc, scope);
             let _ = call_method(tc, ctrl, "enqueue", &[val]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         "close" => {
@@ -194,7 +194,7 @@ webidl_cb!(fn cb_xrt_r_onmsg(scope, args) -> Option<()> {
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, ctrl, "close", &[]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             let _ = call_method(scope, port, "close", &[]);
@@ -205,7 +205,7 @@ webidl_cb!(fn cb_xrt_r_onmsg(scope, args) -> Option<()> {
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, ctrl, "error", &[val]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             let _ = call_method(scope, port, "close", &[]);
@@ -229,7 +229,7 @@ webidl_cb!(fn cb_xrt_r_onmsgerr(scope, args) -> Option<()> {
     v8::tc_scope!(let tc, scope);
     let _ = call_method(tc, ctrl, "error", &[err]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 });
 
@@ -362,7 +362,7 @@ webidl_cb!(fn cb_xrt_w_onmsg(scope, args) -> Option<()> {
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, ctrl, "error", &[val]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if let Some(bp_box) = idx_arr(scope, st, 2) {
@@ -390,7 +390,7 @@ webidl_cb!(fn cb_xrt_w_onmsgerr(scope, args) -> Option<()> {
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, ctrl, "error", &[err]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if let Some(bp_box) = idx_arr(scope, st, 2) {

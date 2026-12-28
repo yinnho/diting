@@ -74,7 +74,7 @@ fn collect_submit_entries<'s>(
             }
             return entries;
         } else {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     let fields: Local<v8::Object> =
@@ -1175,7 +1175,7 @@ webidl_cb!(pub(crate) fn cb_form_request_submit(scope, args) {
             }
         let ex = if tc.has_caught() {
             let e = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             e
         } else {
             None

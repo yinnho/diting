@@ -149,7 +149,7 @@ webidl_cb!(fn cb_sched_timer_or_abort(scope, args) -> Option<()> {
             let r = cb.call(tc, undef, &[]);
             if let Some(ex) = tc.exception() {
                 caught = Some(ex);
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 r
@@ -434,7 +434,7 @@ fn make_transition<'s>(
                     collected.push(it.to_rust_string_lossy(tc));
                 }
             } else {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         for s in collected {

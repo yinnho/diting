@@ -238,7 +238,7 @@ fn cancel_reader_quiet(scope: &mut v8::PinScope<'_, '_>, reader: Local<'_, v8::O
         let _ = call_method(tc, cp, "catch", &[noop.into()]);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -313,7 +313,7 @@ fn xhr_stream_decode_chunk<'s>(
                 v8::tc_scope!(let tc, scope);
                 let res = td_ctor.new_instance(tc, &[lv.into()]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
                 res
             }

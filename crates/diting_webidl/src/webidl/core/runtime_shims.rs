@@ -641,7 +641,7 @@ fn is_document_render_blocked(
             .and_then(|mq| crate::webidl::fetch::blob_form::get_prop(tc, mq, "matches"))
             .is_none_or(|v| v.boolean_value(tc));
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             if !matches {
                 continue;
@@ -754,7 +754,7 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
         let _ = f.call(&tc, global.into(), &[ts]);
         if tc.has_caught() {
             let exc = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             if let Some(e) = exc
                 && let Some(rf) = report_fn {
                     let _ = rf.call(&tc, global.into(), &[e]);

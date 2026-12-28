@@ -88,7 +88,7 @@ impl FromV8Arg for FormPairsArg {
                 return Self(decode_pairs_arr(tc, arr));
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         Self(Vec::new())

@@ -165,7 +165,7 @@ fn wrap_iframe_fn_native_inner<'s>(
                     .define_own_property(tc, pk.into(), eff_pval, attrs)
                     .unwrap_or(false);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
                 if !ok {
                     set_prop(tc, s.into(), "prototype", eff_pval);
@@ -204,7 +204,7 @@ fn wrap_iframe_fn_native_inner<'s>(
                     PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
                 );
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -249,7 +249,7 @@ fn wrap_iframe_fn_native_inner<'s>(
                     &[shadow.into(), k, d.into()],
                 );
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -268,7 +268,7 @@ fn wrap_iframe_fn_native_inner<'s>(
                 | PropertyAttribute::DONT_DELETE,
         );
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 
@@ -352,7 +352,7 @@ pub(crate) fn install_lazy_iframe_fn(
         v8::SideEffectType::HasSideEffect,
     );
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -453,7 +453,7 @@ fn install_child_subproto_ctor(
         PropertyAttribute::DONT_ENUM,
     );
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -515,7 +515,7 @@ pub(crate) fn install_iframe_globals_native(
                             &[child_de_ctor.into(), ck, cd],
                         );
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                     }
                 }
@@ -570,7 +570,7 @@ pub(crate) fn install_iframe_globals_native(
                     PropertyAttribute::DONT_ENUM,
                 );
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -590,7 +590,7 @@ pub(crate) fn install_iframe_globals_native(
         v8::tc_scope!(let tc, scope);
         let _ = win.define_own_property(tc, tk.into(), isolated.into(), PropertyAttribute::NONE);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 
@@ -633,7 +633,7 @@ pub(crate) fn install_iframe_globals_native(
             let k = v8_str(tc, ctor_name);
             let _ = win.define_own_property(tc, k.into(), c.into(), PropertyAttribute::DONT_ENUM);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -688,7 +688,7 @@ pub(crate) fn install_iframe_globals_native(
             v8::tc_scope!(let tc, scope);
             let _ = call_method(tc, obj_ctor, "defineProperty", &[win.into(), k, d.into()]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -762,7 +762,7 @@ pub(crate) fn make_iframe_doc_ctor_proxy<'s>(
                 | PropertyAttribute::DONT_DELETE,
         );
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     for prop in ["name", "length"] {
@@ -776,7 +776,7 @@ pub(crate) fn make_iframe_doc_ctor_proxy<'s>(
                 PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
             );
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }

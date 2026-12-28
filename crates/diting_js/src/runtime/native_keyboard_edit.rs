@@ -108,7 +108,7 @@ pub(super) fn dispatch_synthetic_activation_click(
     set_prop(tc, init, "detail", zv.into());
     let Some(ev) = ctor.new_instance(tc, &[kv.into(), init.into()]) else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
@@ -122,7 +122,7 @@ pub(super) fn dispatch_synthetic_activation_click(
         let _ = dispatch_native_event(tc, global, el, ev);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -204,7 +204,7 @@ pub(super) fn handle_text_control_caret_key(
             &[sv.into(), ev.into(), dv.into()],
         );
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     } else {
         super::native_keyboard_forms::set_edit_sel_caret(scope, active, next_pos);
@@ -322,7 +322,7 @@ pub(super) fn handle_contenteditable_caret_key(
                         let ev = mark_trusted(tc, global, ev);
                         if !dispatch_native_event(tc, global, st, ev) {
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                             }
                             return;
                         }
@@ -336,7 +336,7 @@ pub(super) fn handle_contenteditable_caret_key(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -424,7 +424,7 @@ pub(super) fn focus_and_place_caret_in_editable(
         let _ = call_method(tc, sel, "collapse", &[caret_node.into(), zv.into()]);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     true
 }
@@ -488,7 +488,7 @@ pub(super) fn handle_contenteditable_delete(
         let _ = call_method(tc, sel, "addRange", &[range.into()]);
         mutated = !tc.has_caught();
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     } else if let Some(sc) = get_obj(scope, range, "startContainer") {
         let so = get_prop(scope, range, "startOffset")
@@ -569,7 +569,7 @@ pub(super) fn handle_contenteditable_delete(
             let _ = call_method(tc, sel, "addRange", &[range.into()]);
             mutated = !tc.has_caught();
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }

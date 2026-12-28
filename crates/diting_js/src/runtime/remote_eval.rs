@@ -184,7 +184,7 @@ fn eval_top_level_script_native(
             let _ = f.call(tc, global.into(), &[]);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     let name =
@@ -844,7 +844,7 @@ impl JsRuntime {
                                     f.call(tc, global.into(), &[n.into()])
                                 });
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                                 Some(v8::null(tc).into())
                             } else {
                                 Some(res.unwrap_or_else(|| v8::null(tc).into()))

@@ -754,7 +754,7 @@ fn resolve_import_abs_url(
         .and_then(|u| get_prop(tc, u, "href"))
         .map(|v| v.to_rust_string_lossy(tc));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         raw_href.to_string()
     } else {
         res.unwrap_or_else(|| raw_href.to_string())

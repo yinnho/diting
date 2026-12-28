@@ -261,7 +261,7 @@ pub(crate) fn eh_lifecycle_post_direct(
                 let _ = call_method(tc, global, "dispatchEvent", &[ev_obj.into()]);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         crate::webidl::perf::perf_api::set_lifecycle_flag(

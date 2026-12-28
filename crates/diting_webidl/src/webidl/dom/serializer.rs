@@ -260,7 +260,7 @@ pub(crate) fn build_dp_stylesheets<'s>(
                     sheets.set_index(tc, count, sheet.into());
                     count += 1;
                 } else {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }

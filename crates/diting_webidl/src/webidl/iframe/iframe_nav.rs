@@ -42,7 +42,7 @@ fn parse_url_obj<'s>(
         url_ctor.new_instance(tc, &[rs.into()])
     };
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     res
@@ -538,7 +538,7 @@ pub(crate) fn frame_loc_navigate(
                 .new_instance(tc, &[ty.into(), init.into()])
                 .or_else(|| {
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                     prop_fn(tc, global, "Event")
                         .and_then(|ec| ec.new_instance(tc, &[ty.into(), init.into()]))
@@ -547,7 +547,7 @@ pub(crate) fn frame_loc_navigate(
                 let _ = call_method(tc, win_et, "dispatchEvent", &[ev.into()]);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         restore_incumbent_window(scope, global, saved_inc);
@@ -953,7 +953,7 @@ pub(crate) fn try_iframe_same_doc_hash_nav(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     restore_incumbent_window(scope, global, saved_inc);

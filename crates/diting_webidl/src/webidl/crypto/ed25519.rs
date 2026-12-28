@@ -870,7 +870,7 @@ webidl_cb!(fn cb_subtle_sleep_wrap(scope, args, mut rv) -> Option<()> {
             Some(v) => Ok(v),
             None => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }

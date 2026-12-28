@@ -423,7 +423,7 @@ fn match_sheet_obj_recursive(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     if direct_match { href } else { None }
 }

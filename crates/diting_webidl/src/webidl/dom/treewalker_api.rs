@@ -249,7 +249,7 @@ fn invoke_filter_in_scope(
     let num = call_res.and_then(|v| v.number_value(tc));
     if tc.has_caught() {
         let ex = tc.exception().map(|e| v8::Global::new(tc, e));
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         (None, ex)
     } else {
         (num, None)

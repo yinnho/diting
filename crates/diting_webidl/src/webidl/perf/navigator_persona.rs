@@ -358,7 +358,7 @@ webidl_cb!(fn cb_nav_method(scope, args, mut rv) {
                     }
                 });
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else {
                     u_obj.and_then(|u| {

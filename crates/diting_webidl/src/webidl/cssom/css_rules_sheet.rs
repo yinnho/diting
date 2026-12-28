@@ -733,7 +733,7 @@ webidl_cb!(pub(crate) fn cb_sheet_method(scope, args, mut rv) -> Option<()> {
                 let _ = call_method(tc, this, "replaceSync", &[args.get(0)]);
                 if tc.has_caught() {
                     let ex = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     ex
                 } else {
                     None

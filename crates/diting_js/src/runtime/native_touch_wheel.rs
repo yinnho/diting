@@ -72,7 +72,7 @@ fn is_scrollable_el(
                 a2 = arg;
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         v8::tc_scope!(let tc, scope);
@@ -81,7 +81,7 @@ fn is_scrollable_el(
             .call(tc, global.into(), &[cur.into(), a2_v.into()])
             .is_some_and(|v| v.boolean_value(tc));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         } else if ok {
             return true;
         }
@@ -110,7 +110,7 @@ fn is_scrollable_el(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     false
@@ -252,7 +252,7 @@ fn build_touch_obj<'s>(
             return Local::new(tc, inst);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     init
@@ -275,7 +275,7 @@ pub(super) fn wheel_computed_style_props(
         })
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     let cs = cs?;
@@ -864,7 +864,7 @@ impl JsRuntime {
 
             let _ = apply_scroll_chain(tc, global, doc, target, dx, dy, false);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
         let fired = self.disarm_watchdog(token);
@@ -1208,7 +1208,7 @@ impl JsRuntime {
                             );
                         }
                         if itc.has_caught() {
-                            itc.reset();
+                            diting_runtime::tc_reset_safe!(itc);
                         }
                     }
                 }
@@ -1259,7 +1259,7 @@ impl JsRuntime {
                         ctor.new_instance(itc, &[kv.into(), init.into()])
                     });
                     if itc.has_caught() {
-                        itc.reset();
+                        diting_runtime::tc_reset_safe!(itc);
                     }
                     built.or_else(|| {
                         let ctor = get_native_ctor(itc, global, "Event")?;
@@ -1378,7 +1378,7 @@ impl JsRuntime {
                 _ => {}
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
         let fired = self.disarm_watchdog(token);
@@ -1419,7 +1419,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
         if self.disarm_watchdog(token) {
@@ -1467,7 +1467,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
         if self.disarm_watchdog(token) {

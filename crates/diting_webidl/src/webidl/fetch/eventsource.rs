@@ -55,7 +55,7 @@ fn dispatch_simple_event(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -98,7 +98,7 @@ fn try_url_href(
         .and_then(|v| v.to_string(tc))
         .map(|s| s.to_rust_string_lossy(tc));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         None
     } else {
         out
@@ -120,7 +120,7 @@ fn try_url_origin(
         .and_then(|v| v.to_string(tc))
         .map(|s| s.to_rust_string_lossy(tc));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         String::new()
     } else {
         out.unwrap_or_default()
@@ -158,7 +158,7 @@ fn sse_emit_cdp(
         let _ = call_method(tc, ops, "op_console_msg", &[dl.into(), mv.into()]);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -471,7 +471,7 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
                         .and_then(|rs| v8::json::parse(tc, rs))
                         .and_then(as_obj);
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         None
                     } else {
                         p
@@ -547,7 +547,7 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
                         .and_then(|rs| v8::json::parse(tc, rs))
                         .and_then(as_obj);
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         None
                     } else {
                         p

@@ -53,7 +53,7 @@ impl VmWebidlExt for Vm {
             let global = tc.get_current_context().global(tc);
             crate::webidl::perf::timer_belt::set_timer_background_native(tc, global, level);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -64,7 +64,7 @@ impl VmWebidlExt for Vm {
             let global = tc.get_current_context().global(tc);
             crate::webidl::perf::timer_belt::recover_mt_termination_native(tc, global);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -75,7 +75,7 @@ impl VmWebidlExt for Vm {
             let global = tc.get_current_context().global(tc);
             let stalled = crate::webidl::perf::timer_belt::is_event_loop_stalled_native(tc, global);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return false;
             }
             stalled
@@ -88,7 +88,7 @@ impl VmWebidlExt for Vm {
             let global = tc.get_current_context().global(tc);
             let out = crate::webidl::perf::timer_belt::mt_dump_native(tc, global);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return None;
             }
             out
@@ -116,7 +116,7 @@ impl VmWebidlExt for Vm {
             let q =
                 crate::webidl::core::async_shims::settle_quiet_native(tc, global, window_ms as f64);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return false;
             }
             q
@@ -151,7 +151,7 @@ impl VmWebidlExt for Vm {
                 soon_window_ms as f64,
             );
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             snap
         })

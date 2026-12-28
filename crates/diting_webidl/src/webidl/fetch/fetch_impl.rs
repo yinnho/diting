@@ -155,7 +155,7 @@ pub(crate) fn continue_network_fetch<'s>(
             let inst = hdrs_ctor.and_then(|c| c.new_instance(tc, &[hs]));
             if tc.has_caught() {
                 let ex = tc.exception();
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             } else {
                 Ok(inst)
@@ -900,7 +900,7 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
         let u = fetch_input_url(tc, global, input);
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             Err(ex)
         } else {
             Ok(u)
@@ -973,7 +973,7 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
                         let _ = call_method(tc, cp, "catch", &[noop.into()]);
                     }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if let Some(p) = p_reject(scope, global, reason) {

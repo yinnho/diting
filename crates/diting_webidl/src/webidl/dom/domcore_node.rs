@@ -946,7 +946,7 @@ webidl_cb!(fn cb_node_base_uri_get(scope, global, args, mut rv) {
             .unwrap_or_else(|| v8_str(tc, "").into())
     };
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         rv.set(v8_str(tc, "").into());
     } else {
         rv.set(v);

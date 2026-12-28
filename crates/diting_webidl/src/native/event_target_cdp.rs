@@ -261,7 +261,7 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn get_listeners(scope, args
                             .get(tc, k_he.into())
                             .and_then(|v| Local::<v8::Function>::try_from(v).ok());
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                         match hf {
                             Some(f) => (f.into(), Some(f)),

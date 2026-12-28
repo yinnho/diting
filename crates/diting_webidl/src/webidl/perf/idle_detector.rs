@@ -57,7 +57,7 @@ fn fire_change_event(
     v8::tc_scope!(let tc, scope);
     let _ = call_method(tc, detector, "dispatchEvent", &[ev.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 

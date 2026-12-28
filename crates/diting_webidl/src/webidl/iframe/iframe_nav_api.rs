@@ -732,7 +732,7 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
                                 let r = hfn.call(tc, undef, &[]);
                                 if tc.has_caught() {
                                     let ex = tc.exception().unwrap_or(undef);
-                                    tc.reset();
+                                    diting_runtime::tc_reset_safe!(tc);
                                     if let Some(rp) = crate::webidl::streams::streams_qs::p_reject_native(tc, ex) {
                                         proms.set_index(tc, i, rp.into());
                                     }
@@ -933,7 +933,7 @@ fn abort_frame_navigation_state(
         crate::webidl::core::convert::new_dom_exception(tc, "Navigation was aborted", "AbortError");
     let _ = call_method(tc, ac, "abort", &[err]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 

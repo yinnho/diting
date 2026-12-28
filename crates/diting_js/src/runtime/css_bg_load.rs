@@ -292,7 +292,7 @@ fn cb_bg_sw_ab_done_inner(
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, hdr_obj, "forEach", &[each_cb.into()]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if status == 200 && !sw_b64.is_empty() {
@@ -566,7 +566,7 @@ impl JsRuntime {
                 .filter(|o| !o.is_empty() && o != "null")
                 .unwrap_or_default();
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             origin
         });
@@ -596,7 +596,7 @@ impl JsRuntime {
                             .call(tc, global.into(), &[abs_v, init.into()])
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                         if let Some(sw_p) = sw_p {
                             let data = v8::Array::new(tc, 3);
@@ -627,7 +627,7 @@ impl JsRuntime {
 
                 let all_p = call_method(tc, promise_ctor, "all", &[promises.into()])?;
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     return None;
                 }
                 let box_arr = match attach_thenable_native(tc, all_p) {
@@ -749,7 +749,7 @@ impl JsRuntime {
                             load_count += 1;
                         }
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                     }
                 }
@@ -762,7 +762,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             pending_box
         });

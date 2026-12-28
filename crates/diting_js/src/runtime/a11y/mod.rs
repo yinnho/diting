@@ -267,7 +267,7 @@ impl<'s> AxBuilder<'s> {
                 .call(tc, dom.into(), &[node.into()])
                 .and_then(|v| v.integer_value(tc));
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             } else if let Some(bid) = res {
                 return bid;
             }
@@ -275,7 +275,7 @@ impl<'s> AxBuilder<'s> {
             v8::tc_scope!(let tc, scope);
             let res = call_method(tc, dom, "id", &[node.into()]).and_then(|v| v.integer_value(tc));
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             } else if let Some(bid) = res {
                 return bid;
             }
@@ -671,7 +671,7 @@ fn ensure_cdp_dom<'s>(
         .call(tc, global.into(), &[nv.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return Err("failed to initialize CDP DOM registry".to_string());
     }
     Ok(dom)
@@ -770,7 +770,7 @@ impl JsRuntime {
                                 .or_else(|| diting_webidl::get_iframe_doc(tc, ifr))
                         });
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                             return Err("Frame with the given id was not found.".to_string());
                         }
                         found.ok_or_else(|| "Frame with the given id was not found.".to_string())?
@@ -793,7 +793,7 @@ impl JsRuntime {
                             let n = call_method(tc, dom, "byFrontId", &[idv.into(), sidv])
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                                 return Err("Could not find node with given id".to_string());
                             }
                             n.ok_or_else(|| "Could not find node with given id".to_string())?
@@ -805,7 +805,7 @@ impl JsRuntime {
                             let n = call_method(tc, dom, "byId", &[idv.into()])
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                                 return Err("No node found for given backend id".to_string());
                             }
                             n.ok_or_else(|| "No node found for given backend id".to_string())?
@@ -900,7 +900,7 @@ impl JsRuntime {
                 builder.build_node(tc, root_node, None, 0, anc);
                 let dom_next = builder.final_dom_next(tc);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
 
                 let nodes = if let Some((ref want_name, ref want_role)) = req.query {

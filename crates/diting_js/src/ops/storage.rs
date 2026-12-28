@@ -1030,7 +1030,7 @@ impl FromV8Arg for StorageWrite {
                 return decode_storage_write_obj(tc, obj);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         StorageWrite::Invalid

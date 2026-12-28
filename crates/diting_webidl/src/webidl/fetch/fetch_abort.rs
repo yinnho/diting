@@ -114,7 +114,7 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
                 let r = call_global(tc, global, "_dataUrlBytes", &[uv]);
                 if tc.has_caught() {
                     let ex = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Err(ex)
                 } else {
                     Ok(r)

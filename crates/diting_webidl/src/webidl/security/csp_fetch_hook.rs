@@ -195,7 +195,7 @@ pub(super) fn parse_json_obj<'s>(
     let s = v8_str(tc, raw);
     let parsed = v8::json::parse(tc, s).and_then(as_obj);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         None
     } else {
         parsed
@@ -264,7 +264,7 @@ pub(super) fn dispatch_simple_event(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -473,7 +473,7 @@ pub(super) fn post_json_report(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -1161,14 +1161,14 @@ pub(crate) fn ensure_ops_fetch_hooked(
         v8::tc_scope!(let tc, scope);
         install_ops_fetch_hook(tc, global, ops);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     {
         v8::tc_scope!(let tc, scope);
         super::dom_hook::install_extra_csp_dom_hooks(tc, global, ops);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }

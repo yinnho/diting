@@ -594,7 +594,7 @@ webidl_cb!(fn cb_fa_delete_mt(scope, args) {
         let sk_opt = (!sk.is_empty()).then_some(sk.as_str());
         super::idb_range::idb_meta_write(tc, global, sk_opt, "remove", &nm, None);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     let has_more_parked = prop_arr(scope, rec, "parked").is_some_and(|p| p.length() > 0);
@@ -681,7 +681,7 @@ webidl_cb!(fn cb_fa_databases(scope, global, args, mut rv) {
                                     .unwrap_or(0.0);
                             }
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                         let entry = v8::Object::new(tc);
                         set_prop_str(tc, entry, "name", &nm);
@@ -692,7 +692,7 @@ webidl_cb!(fn cb_fa_databases(scope, global, args, mut rv) {
                 }
             }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if let Some(res) = v8::PromiseResolver::new(scope) {

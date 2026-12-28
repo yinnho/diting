@@ -214,7 +214,7 @@ fn strict_resolve_import_url(
             None => u_ctor.new_instance(tc, &[uv.into()]),
         };
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return None;
         }
         inst.and_then(|o| get_prop(tc, o, "href"))

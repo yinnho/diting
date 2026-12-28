@@ -20,6 +20,12 @@ cross-realm and CDP isolated-world bugs:
                   `dom_node_nid_unwrapped`, `nid_i32`, or `nid_val`) or an
                   explicit `// fast-path:` comment explaining why the slow path
                   is handled by the caller.
+  R-TC-RESET      Calling raw `<tc>.reset()` on a `v8::TryCatch` scope across
+                  `diting_runtime`/`diting_webidl`/`diting_js` without checking
+                  `has_terminated()` / `is_execution_terminating()` /
+                  `can_continue()`. Swallowing V8 `TerminateExecution()` turns
+                  a runaway page into an unkillable zombie realm; use
+                  `diting_runtime::tc_reset_safe!(tc)` (or `tc_reset_or_terminate!`).
 
 Runs in CI (ci.yml `layers` job) and locally (`python3 scripts/gate_realm.py`).
 """
@@ -35,6 +41,12 @@ import gate_borrow as gb      # sibling script: comment/string stripping
 
 ROOT = Path(__file__).resolve().parent.parent
 WEBIDL_SRC = ROOT / "crates" / "diting_webidl" / "src"
+TC_RESET_ROOTS = (
+    ROOT / "crates" / "diting_runtime" / "src",
+    ROOT / "crates" / "diting_webidl" / "src",
+    ROOT / "crates" / "diting_js" / "src",
+)
+TC_RESET_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.reset\s*\(\s*\)")
 
 # Audited non-WebIDL-instance / security-barrier raw `v8::Proxy::new` files.
 # Platform WebIDL objects (elements, collections, navigators, sheets, etc.)
@@ -150,6 +162,42 @@ def scan_source(rel: str, src: str) -> list[tuple[str, int, str]]:
     return hits
 
 
+def scan_tc_reset(rel: str, src: str) -> list[tuple[str, int, str]]:
+    """R-TC-RESET: reject raw TryCatch `.reset()` calls that can swallow V8 termination."""
+    if rel == "crates/diting_runtime/src/lib.rs":
+        return []
+    hits: list[tuple[str, int, str]] = []
+    prod = gb.production_text(src.splitlines())
+    clean = gb.strip_comments(prod)
+    lines = clean.splitlines()
+    for m in TC_RESET_RE.finditer(clean):
+        var = m.group(1)
+        ln = line_of(clean, m.start())
+        back = "\n".join(lines[max(0, ln - 250) : ln])
+        is_tc = bool(
+            re.search(rf"tc_scope!\s*\(\s*let\s+(?:mut\s+)?{re.escape(var)}\b", back)
+            or re.search(rf"\b{re.escape(var)}\.has_caught\(", back)
+            or re.search(rf"\b{re.escape(var)}\.has_terminated\(", back)
+        )
+        if not is_tc:
+            continue
+        near = "\n".join(lines[max(0, ln - 8) : ln])
+        if (
+            "has_terminated" in near
+            or "is_execution_terminating" in near
+            or "can_continue" in near
+        ):
+            continue
+        hits.append(
+            (
+                "R-TC-RESET",
+                ln,
+                f"raw `{var}.reset()` on a V8 TryCatch can swallow `TerminateExecution()`; use `tc_reset_safe!({var})`",
+            )
+        )
+    return hits
+
+
 def run_self_test() -> int:
     # 1. R-PROXY catches unmarked raw proxy, allows marked membrane proxy.
     bad_proxy = "fn mk(scope: &mut S, t: O, h: O) { let _ = v8::Proxy::new(scope, t, h); }\n"
@@ -192,7 +240,23 @@ def run_self_test() -> int:
     assert any(r == "R-FAST-FALLBACK" for r, _, _ in scan_source("crates/diting_webidl/src/webidl/foo.rs", bad_fast))
     assert not scan_source("crates/diting_webidl/src/webidl/foo.rs", ok_fast)
 
-    print("ok   realm gate self-test: 6/6 cases")
+    # 4. R-TC-RESET catches raw TryCatch.reset(), allows tc_reset_safe! and guarded reset.
+    bad_tc = (
+        "fn f(scope: &mut S) {\n"
+        "  v8::tc_scope!(let tc, scope);\n"
+        "  if tc.has_caught() { tc.reset(); }\n"
+        "}\n"
+    )
+    ok_tc = (
+        "fn f(scope: &mut S) {\n"
+        "  v8::tc_scope!(let tc, scope);\n"
+        "  if tc.has_caught() && !tc.has_terminated() { tc.reset(); }\n"
+        "}\n"
+    )
+    assert any(r == "R-TC-RESET" for r, _, _ in scan_tc_reset("crates/diting_js/src/foo.rs", bad_tc))
+    assert not scan_tc_reset("crates/diting_js/src/foo.rs", ok_tc)
+
+    print("ok   realm gate self-test: 8/8 cases")
     return 0
 
 
@@ -209,6 +273,16 @@ def main(argv: list[str]) -> int:
         for rule, ln, msg in scan_source(rel, src):
             print(f"FAIL {rule} {rel}:{ln}: {msg}")
             total_hits += 1
+
+    for tc_root in TC_RESET_ROOTS:
+        for rs in sorted(tc_root.rglob("*.rs")):
+            if rs.name == "tests.rs" or rs.name.endswith("_tests.rs") or "tests" in rs.parts:
+                continue
+            rel = rs.relative_to(ROOT).as_posix()
+            src = rs.read_text(encoding="utf-8")
+            for rule, ln, msg in scan_tc_reset(rel, src):
+                print(f"FAIL {rule} {rel}:{ln}: {msg}")
+                total_hits += 1
 
     if total_hits:
         print(f"realm gate: FAILED ({total_hits} hit(s))")

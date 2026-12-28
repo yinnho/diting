@@ -216,7 +216,7 @@ pub(crate) fn run_audio_worklet_processors(
                     )
                     .is_some_and(|v| v.boolean_value(tc));
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     alive[idx] = false;
                 } else if !keep {
                     alive[idx] = false;

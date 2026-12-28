@@ -176,7 +176,7 @@ pub(super) fn as_obj_or_parse_json<'s>(
     v8::tc_scope!(let tc, scope);
     let parsed = v8::json::parse(tc, s);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     parsed.and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -293,7 +293,7 @@ fn check_element_csp(
     let uv = s_val(tc, url);
     let res = chk.call(tc, global.into(), &[kv.into(), uv.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return true;
     }
     res.is_none_or(|v| v.boolean_value(tc))
@@ -504,7 +504,7 @@ fn cb_subres_done_inner(
             .unwrap_or_else(|| v8::null(tc).into());
         let _ = rec_fn.call(tc, global.into(), &[t0_v, url_v.into(), init_v, parsed_v]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if is_img {
@@ -544,7 +544,7 @@ fn cb_subres_done_inner(
                         }
                     }
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                 }
                 let has_no_store = parsed_opt
@@ -684,7 +684,7 @@ impl JsRuntime {
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 else {
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                     continue;
                 };
@@ -1140,12 +1140,12 @@ impl JsRuntime {
                     adjust_inflight_parser_subres(tc, global, 1);
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             diting_webidl::boot_doc_css_resources(tc, global, doc);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }

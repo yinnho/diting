@@ -321,7 +321,7 @@ fn sw_connect_port(
             if let Some(e) = ex {
                 super::worker_classic::stamp_err_loc(tc, e, msg, Some(&sw_url));
             }
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None

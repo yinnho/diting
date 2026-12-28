@@ -1048,7 +1048,7 @@ where
                     Some(v) => call_method(tc, pctor, "resolve", &[v]),
                     None => {
                         let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         call_method(tc, pctor, "reject", &[ex])
                     }
                 }

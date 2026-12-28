@@ -119,7 +119,7 @@ webidl_cb!(fn cb_slot_lazy_get(scope, global, args, mut rv) -> Option<()> {
                                 set_prop(tc, dst, "cssText", ct);
                             }
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                     }
                     get_prop(scope, el, "attributeStyleMap")
@@ -166,7 +166,7 @@ webidl_cb!(fn cb_media_prop_get(scope, global, args, mut rv) {
                     .filter(|n| n.is_finite())
                     .unwrap_or(0.0);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     0.0
                 } else {
                     res
@@ -353,7 +353,7 @@ webidl_cb!(fn cb_to_json(scope, global, args, mut rv) {
                     .and_then(|f| f.call(tc, this.into(), &[]))
                     .and_then(as_obj);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else {
                     res
@@ -393,7 +393,7 @@ webidl_cb!(fn cb_to_json(scope, global, args, mut rv) {
 fn read_css_text(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> String {
     v8::tc_scope!(let tc, scope);
     let Some(v) = get_prop(tc, this, "cssText") else {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return String::new();
     };
     if !v.boolean_value(tc) {

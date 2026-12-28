@@ -624,7 +624,7 @@ pub(crate) fn compile_and_register_module(
                     let m = v8_str(tc, "Invalid JSON module");
                     v8::Exception::syntax_error(tc, m)
                 });
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return Err((v8::Global::new(tc, ex), true));
             }
             parsed.unwrap()

@@ -545,7 +545,7 @@ fn make_drop_input_ev<'s>(
         ctor.new_instance(tc, &[kv.into(), init.into()])
     });
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     let ev = built.or_else(|| {
         let ctor = get_native_ctor(tc, global, "Event")?;
@@ -997,7 +997,7 @@ impl JsRuntime {
                 NativeDragKind::DragCancel => {}
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
         let fired = self.disarm_watchdog(token);

@@ -116,7 +116,7 @@ pub(crate) fn call_self_method<'s>(
         Some(v) if !tc.has_caught() => Ok(v),
         _ => {
             let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             Err(ex)
         }
     }
@@ -472,7 +472,7 @@ fn finish_unwrap<'s>(
             v8::tc_scope!(let tc, scope);
             let p = v8::json::parse(tc, js_s);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 p

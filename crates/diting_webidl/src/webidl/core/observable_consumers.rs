@@ -63,7 +63,7 @@ fn parse_consumer_opts<'s>(
             let ex = tc
                 .exception()
                 .unwrap_or_else(|| mk_type_err(tc, "Invalid SubscribeOptions"));
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             Err(ex)
         }
     }
@@ -175,7 +175,7 @@ webidl_cb!(fn cb_foreach_next(scope, args) -> Option<()> {
     let _ = cb.call(tc, undef, &[args.get(0), idx_v]);
     if tc.has_caught() {
         let ex = tc.exception().unwrap();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         settle_deferred(tc, pair, 1, ex);
         let _ = call_method(tc, ac, "abort", &[ex]);
     }
@@ -208,7 +208,7 @@ webidl_cb!(fn cb_pred_next(scope, args) -> Option<()> {
     let res = pred.call(tc, undef, &[val, idx_v]);
     if tc.has_caught() {
         let ex = tc.exception().unwrap();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         settle_deferred(tc, pair, 1, ex);
         let _ = call_method(tc, ac, "abort", &[ex]);
         return None;
@@ -271,7 +271,7 @@ webidl_cb!(fn cb_reduce_next(scope, args) -> Option<()> {
     let res = reducer.call(tc, undef, &[acc, val, idx_v]);
     if tc.has_caught() {
         let ex = tc.exception().unwrap();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         settle_deferred(tc, pair, 1, ex);
         let _ = call_method(tc, ac, "abort", &[ex]);
         return None;

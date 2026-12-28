@@ -72,7 +72,7 @@ pub(crate) fn parse_pipe_options<'s>(
         let v = opt_obj.get(tc, k.into());
         if tc.has_caught() {
             let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return Err(ex);
         }
         Ok(v.is_some_and(|x| x.boolean_value(tc)))
@@ -88,7 +88,7 @@ pub(crate) fn parse_pipe_options<'s>(
         let v = opt_obj.get(tc, k.into());
         if tc.has_caught() {
             let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return Err(ex);
         }
         v
@@ -940,7 +940,7 @@ pub(crate) fn handle_tee_clone_step<'s>(
                 let out = sc_fn.call(tc, global.into(), &[val]);
                 if tc.has_caught() {
                     let ex = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Err(ex)
                 } else {
                     Ok(out)
@@ -975,14 +975,14 @@ pub(crate) fn handle_tee_clone_step<'s>(
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, c, "enqueue", &[val]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if !canceled2 && let Some(c) = c2 {
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, c, "enqueue", &[val2]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if idx_bool(scope, ts, 18) {

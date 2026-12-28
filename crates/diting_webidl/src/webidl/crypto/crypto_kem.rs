@@ -463,7 +463,7 @@ fn read_usage_sequence<'s>(
                     .and_then(|o| get_prop(tc, o, "name"))
                     .is_some_and(|n| n.to_rust_string_lossy(tc) == "RangeError");
                 let g = ex.filter(|_| is_range).map(|e| v8::Global::new(tc, e));
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 match g {
                     Some(rg) => Err(Ok(rg)),
                     None => Err(Err(())),

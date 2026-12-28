@@ -414,7 +414,7 @@ pub(crate) fn run_dialog_and_autofocus_init(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -1187,7 +1187,7 @@ pub(crate) fn dialog_request_close_impl(
         }
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None
@@ -1274,7 +1274,7 @@ fn modal_backdrop_is_display_none(
         .filter(|v| v.is_string())
         .is_some_and(|v| v.to_rust_string_lossy(tc) == "none");
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     if cs_none {
         return true;
@@ -1295,7 +1295,7 @@ fn modal_backdrop_is_display_none(
         };
         let Some(rules) = prop_obj(tc, sheet, "cssRules") else {
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             continue;
         };
@@ -1326,7 +1326,7 @@ fn modal_backdrop_is_display_none(
                 let ok = call_method(tc, modal, "matches", &[bv.into()])
                     .is_some_and(|v| v.boolean_value(tc));
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     false
                 } else {
                     ok
@@ -1348,7 +1348,7 @@ fn modal_backdrop_is_display_none(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     display_none
 }

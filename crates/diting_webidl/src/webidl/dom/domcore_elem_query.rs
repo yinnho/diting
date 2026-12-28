@@ -1314,7 +1314,7 @@ webidl_cb!(pub(crate) fn cb_resolve_inline_handler(scope, args, mut rv) {
             });
             let err = if tc.has_caught() {
                 let ex = tc.exception().map(|e| v8::Global::new(tc, e));
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 ex
             } else {
                 None
@@ -1360,7 +1360,7 @@ webidl_cb!(pub(crate) fn cb_resolve_inline_handler(scope, args, mut rv) {
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     rv.set(fn_val);

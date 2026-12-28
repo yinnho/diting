@@ -180,7 +180,7 @@ fn buf_is_blank(scope: &mut v8::PinScope<'_, '_>, canvas: Local<'_, v8::Object>)
         return true;
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return false;
     }
     false
@@ -214,7 +214,7 @@ webidl_cb!(fn cb_canvas_to_data_url(scope, global, args, mut rv) {
                 return;
             }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if let Some(prev) = priv_get_fn(scope, global, b"diting#s:canvas_prev_url") {
@@ -266,7 +266,7 @@ webidl_cb!(fn cb_canvas_to_blob(scope, args, mut rv) {
                         }
                     }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if let Some(prev) = priv_get_fn(scope, global, b"diting#s:canvas_prev_blob") {

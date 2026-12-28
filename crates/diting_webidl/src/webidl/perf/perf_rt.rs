@@ -422,7 +422,7 @@ fn extract_scheme_and_origin(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     let scheme = url_s
         .split_once(':')

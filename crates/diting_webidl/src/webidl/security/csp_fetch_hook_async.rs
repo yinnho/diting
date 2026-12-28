@@ -436,7 +436,7 @@ fn finish_post_response<'s>(
                     post_json_report(tc, global, &ep, arr.into());
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -1195,7 +1195,7 @@ webidl_cb!(pub(in super::super) fn cb_op_fetch_url_sync_wrap(scope, global, args
                     blocked_obj = Some(bobj.into());
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
                 if let Some(bo) = blocked_obj {
                     rv.set(bo);
@@ -1227,7 +1227,7 @@ fn record_prefetch_timing(
         );
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -1315,7 +1315,7 @@ fn handle_prefetch_link_el(
             let _ = fl.call(tc, global.into(), &[el.into()]);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             true
         } else {
             r

@@ -96,7 +96,7 @@ fn resolve_url_str(
             Some(href.to_string(tc)?.to_rust_string_lossy(tc))
         })();
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             res
@@ -141,7 +141,7 @@ fn loc_parts_url<'s>(
                 ctor.new_instance(tc, &[hv.into()])
             });
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 v8::null(tc).into()
             } else {
                 match u {
@@ -365,7 +365,7 @@ fn call_console_error(
         let _ = call_method(tc, c_obj, "error", &[arg]);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -414,7 +414,7 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
         };
         call_console_error(tc, global, log_v);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     }
@@ -450,7 +450,7 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
                 &[m_v.into(), s_v.into(), l_v.into(), c_v.into(), e_v],
             );
             if tc2.has_caught() {
-                tc2.reset();
+                diting_runtime::tc_reset_safe!(tc2);
             }
         }
 
@@ -480,7 +480,7 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
                 }
             }
         if tc2.has_caught() {
-            tc2.reset();
+            diting_runtime::tc_reset_safe!(tc2);
         }
     }
 
@@ -541,7 +541,7 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
                     let _ = call_method(tc2, ops, "op_console_msg", &[lvl.into(), body_v.into()]);
                 }
         if tc2.has_caught() {
-            tc2.reset();
+            diting_runtime::tc_reset_safe!(tc2);
         }
     }
 
@@ -555,7 +555,7 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
 
     priv_set_bool(tc, global, b"diting#g:reporting", false);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     if !tc.is_execution_terminating() {
         diting_runtime::vm::perform_current_microtask_checkpoint(tc);

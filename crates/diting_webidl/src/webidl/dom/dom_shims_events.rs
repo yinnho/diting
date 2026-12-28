@@ -517,7 +517,7 @@ webidl_cb!(fn cb_details_toggle_fire(scope, args) -> Option<()> {
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 });
 
@@ -1063,6 +1063,6 @@ pub(crate) fn run_details_parser_init(scope: &mut v8::PinScope<'_, '_>, global: 
         details_notify(tc, global, el, false);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }

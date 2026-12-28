@@ -570,7 +570,7 @@ fn win_child_proto_inner<'s>(
             v8::tc_scope!(let tc, scope);
             let _ = call_method(tc, obj_ctor, "defineProperty", &[cp.into(), k, desc.into()]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -705,7 +705,7 @@ fn proto_map_child_proto_inner<'s>(
             v8::tc_scope!(let tc, scope);
             let _ = call_method(tc, obj_ctor, "defineProperty", &[cp.into(), k, desc.into()]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }

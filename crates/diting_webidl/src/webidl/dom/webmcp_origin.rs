@@ -21,7 +21,7 @@ pub(super) fn frame_el_of<'s>(s: &mut Scope<'s, '_>, doc: Obj<'_>) -> Option<Obj
         crate::webidl::iframe::iframe_nav::frame_el_of_win(tc, w)
     });
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     res
@@ -43,7 +43,7 @@ pub(super) fn window_origin_str(
         .and_then(|v| v.to_string(tc))
         .map(|st| st.to_rust_string_lossy(tc));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     out
@@ -65,7 +65,7 @@ pub(super) fn origin_of_opt(s: &mut Scope<'_, '_>, g: Obj<'_>, doc_opt: Option<O
             .and_then(|u| url::Url::parse(&u).ok())
             .map(|p| p.origin().ascii_serialization());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         } else if let Some(o) = url_orig {
             return o;
         }
@@ -209,7 +209,7 @@ fn policy_ok_depth(s: &mut Scope<'_, '_>, g: Obj<'_>, doc_opt: Option<Obj<'_>>, 
     v8::tc_scope!(let tc, s);
     let res = policy_ok_inner(tc, g, doc, depth);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return false;
     }
     res
@@ -250,7 +250,7 @@ pub(super) fn top_of<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, doc: Obj<'_>) -> Opt
     v8::tc_scope!(let tc, s);
     let res = top_of_inner(tc, g, doc);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     res
@@ -273,7 +273,7 @@ pub(super) fn active(s: &mut Scope<'_, '_>, doc: Obj<'_>) -> bool {
         prop_obj(tc, doc, "defaultView").is_some_and(|w| !prop_bool(tc, w, "closed"))
     };
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return false;
     }
     res
@@ -315,7 +315,7 @@ pub(super) fn frame_id_of(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> Op
     v8::tc_scope!(let tc, s);
     let res = frame_id_inner(tc, g, doc);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     res

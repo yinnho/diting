@@ -723,13 +723,13 @@ webidl_cb!(pub(crate) fn cb_hit_target(scope, args, mut rv) {
             .and_then(|a| a.get_index(tc, 0))
             .and_then(as_obj);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         let el_opt = cand_el.or_else(|| {
             let e =
                 call_method(tc, doc, "elementFromPoint", &[px.into(), py.into()]).and_then(as_obj);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             e
         });

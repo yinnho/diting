@@ -641,13 +641,13 @@ pub(crate) fn eval_scroll_coords<'s>(
     v8::tc_scope!(let tc, scope);
     let Some((left, top, behavior)) = parse_scroll_args_for(tc, args, iface, method) else {
         let exc = tc.exception();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return Err(exc);
     };
     let left_num = if !left.is_undefined() {
         let Some(n) = left.number_value(tc) else {
             let exc = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return Err(exc);
         };
         Some(if n.is_finite() { n } else { 0.0 })
@@ -657,7 +657,7 @@ pub(crate) fn eval_scroll_coords<'s>(
     let top_num = if !top.is_undefined() {
         let Some(n) = top.number_value(tc) else {
             let exc = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return Err(exc);
         };
         Some(if n.is_finite() { n } else { 0.0 })

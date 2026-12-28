@@ -58,6 +58,42 @@ pub mod foreground;
 pub mod hooks;
 pub mod inspector;
 pub mod modules;
+
+/// Reset a `v8::TryCatch` scope only when it caught an ordinary JS exception.
+/// When V8 execution is terminating (`TerminateExecution()` from the watchdog),
+/// never swallow the termination: rethrow it so enclosing scopes and V8 frames
+/// unwind immediately instead of turning into a zombie realm.
+#[macro_export]
+macro_rules! tc_reset_safe {
+    ($tc:expr) => {
+        if $tc.has_caught() {
+            if $tc.has_terminated() || $tc.is_execution_terminating() {
+                let _ = $tc.rethrow();
+            } else {
+                $tc.reset();
+            }
+        }
+    };
+}
+
+/// Like [`tc_reset_safe!`], and additionally evaluates `$on_term` (e.g. `break`
+/// or `return`) when V8 execution is terminating so Rust loops over DOM nodes,
+/// storage keys, or callbacks exit on the first terminating iteration.
+#[macro_export]
+macro_rules! tc_reset_or_terminate {
+    ($tc:expr, $on_term:expr) => {
+        if $tc.has_caught() {
+            if $tc.has_terminated() || $tc.is_execution_terminating() {
+                let _ = $tc.rethrow();
+                $on_term;
+            } else {
+                $tc.reset();
+            }
+        } else if $tc.has_terminated() || $tc.is_execution_terminating() {
+            $on_term;
+        }
+    };
+}
 pub mod op_glue;
 pub mod op_reg;
 pub mod settle;

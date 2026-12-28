@@ -316,7 +316,7 @@ pub(crate) fn pick_img_source_url_dom(
                             .and_then(as_obj)
                             .map(|o| prop_bool(tc, o, "matches"));
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                             None
                         } else {
                             res

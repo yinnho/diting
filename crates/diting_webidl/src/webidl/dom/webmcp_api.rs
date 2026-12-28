@@ -352,7 +352,7 @@ fn realm_of<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, st: Option<Arr<'_>>) -> Obj<'
             .filter(|w| prop_fn(tc, *w, "DOMException").is_some())
             .or_else(|| idx_obj(tc, st_arr, ST_DOC).and_then(|d| win_of_doc(tc, d)));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         } else if let Some(w) = found {
             return w;
         }
@@ -472,7 +472,7 @@ fn rm_ev_tc(s: &mut Scope<'_, '_>, target: Obj<'_>, ty: &str, cb: FnL<'_>, captu
         let _ = call_method(tc, target, "removeEventListener", &[t.into(), cb_l.into()]);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -493,7 +493,7 @@ fn emit_cdp_event(s: &mut Scope<'_, '_>, g: Obj<'_>, method: &str, params: Obj<'
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -656,7 +656,7 @@ fn qsa_objs<'s>(s: &mut Scope<'s, '_>, root: Obj<'_>, sel: &str) -> Vec<Obj<'s>>
         .map(|list| collect_objs(tc, list))
         .unwrap_or_default();
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     out
 }
@@ -680,7 +680,7 @@ fn compile_pattern<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, pat: &str) -> Option<O
             return Some(re);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     None
@@ -699,7 +699,7 @@ fn controls_of<'s>(s: &mut Scope<'s, '_>, form: Obj<'_>) -> Vec<Obj<'s>> {
             .map(|e| collect_objs(tc, e))
             .unwrap_or_default();
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         list
     };
@@ -726,7 +726,7 @@ fn label_nodes<'s>(s: &mut Scope<'s, '_>, c: Obj<'_>) -> Vec<Obj<'s>> {
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     let mut out = Vec::new();
@@ -815,7 +815,7 @@ fn eligible(s: &mut Scope<'_, '_>, doc: Obj<'_>) -> bool {
         false
     };
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return false;
     }
     res
@@ -1440,7 +1440,7 @@ pub(crate) fn on_iframe_doc_unload(
     v8::tc_scope!(let tc, scope);
     core_d2::on_unload_doc(tc, global, doc, is_detach);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -1457,7 +1457,7 @@ pub(crate) fn on_iframe_doc_replaced(scope: &mut Scope<'_, '_>, global: Obj<'_>,
         let _ = raw.delete_private(tc, pk_tm);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -1469,6 +1469,6 @@ pub(crate) fn on_iframe_doc_ready(scope: &mut Scope<'_, '_>, global: Obj<'_>, el
     v8::tc_scope!(let tc, scope);
     forms_d2::on_iframe_doc_ready(tc, global, el);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }

@@ -604,7 +604,7 @@ fn compute_validity<'s>(
             let vv = v8_str(scope, &v);
             v8::tc_scope!(let tc, scope);
             if uc.new_instance(tc, &[vv.into()]).is_none() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 out.type_mismatch = true;
             }
         }
@@ -646,7 +646,7 @@ fn compute_validity<'s>(
                     }
                 }
             } else {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         if matches!(

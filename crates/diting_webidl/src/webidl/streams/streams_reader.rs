@@ -583,7 +583,7 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 let r = next_fn.call(tc, iter_obj.into(), &[]);
                 if tc.has_caught() {
                     let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Err(ex)
                 } else {
                     Ok(r)
@@ -617,7 +617,7 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, ctrl, "close", &[]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
                 return None;
             }
@@ -640,7 +640,7 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, ctrl, "enqueue", &[val]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             None
@@ -663,7 +663,7 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 let rv = iter_obj.get(tc, rk.into());
                 if tc.has_caught() {
                     let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Err(ex)
                 } else {
                     Ok(rv)
@@ -686,7 +686,7 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 let r = ret_fn.call(tc, iter_obj.into(), &[reason]);
                 if tc.has_caught() {
                     let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Err(ex)
                 } else {
                     Ok(r)

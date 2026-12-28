@@ -1651,4 +1651,58 @@ mod cancel_grace_tests {
         let violations = hc.take_sandbox_violations();
         assert_eq!(violations.len(), 2, "expected 2 violations: {violations:?}");
     }
+
+    #[test]
+    fn tc_reset_safe_preserves_termination_and_resets_normal_exceptions() {
+        let mut rt = super::super::JsRuntime::new();
+        // 1. Ordinary JS exception is reset cleanly by `tc_reset_safe!`.
+        let normal_ok = rt.runtime.with_scope(|scope| {
+            v8::tc_scope!(let outer, scope);
+            {
+                v8::tc_scope!(let inner, outer);
+                let src = v8::String::new(inner, "throw new Error('boom')").unwrap();
+                let script = v8::Script::compile(inner, src, None).unwrap();
+                let _ = script.run(inner);
+                assert!(inner.has_caught());
+                assert!(!inner.has_terminated());
+                diting_runtime::tc_reset_safe!(inner);
+                assert!(!inner.has_caught(), "ordinary exception must be reset");
+            }
+            !outer.has_caught()
+        });
+        assert!(
+            normal_ok,
+            "resetting ordinary exception must not leak to outer TryCatch"
+        );
+
+        // 2. Watchdog `TerminateExecution()` is NEVER swallowed by `tc_reset_safe!`
+        //    and `tc_reset_or_terminate!(inner, break)` exits a Rust loop immediately.
+        let handle = rt.isolate_handle.clone();
+        let (outer_terminated, loop_iters) = rt.runtime.with_scope(|scope| {
+            v8::tc_scope!(let outer, scope);
+            let mut iters = 0usize;
+            {
+                v8::tc_scope!(let inner, outer);
+                let src = v8::String::new(inner, "1 + 1").unwrap();
+                let script = v8::Script::compile(inner, src, None).unwrap();
+                handle.terminate_execution();
+                for _ in 0..10_000 {
+                    iters += 1;
+                    let _ = script.run(inner);
+                    diting_runtime::tc_reset_or_terminate!(inner, break);
+                }
+            }
+            let term = outer.has_terminated() || outer.is_execution_terminating();
+            (term, iters)
+        });
+        handle.cancel_terminate_execution();
+        assert!(
+            outer_terminated,
+            "tc_reset_safe!/tc_reset_or_terminate! must rethrow TerminateExecution to outer scope"
+        );
+        assert_eq!(
+            loop_iters, 1,
+            "terminating Rust loop must break on the very first iteration"
+        );
+    }
 }

@@ -143,7 +143,7 @@ pub(crate) fn call_ec_import_op<'s>(
             Some(v) if !tc.has_caught() => Ok(v),
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }
@@ -281,7 +281,7 @@ fn call_rsa_import_op<'s>(
             Some(v) if !tc.has_caught() => Ok(v),
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }
@@ -1068,7 +1068,7 @@ webidl_cb!(fn cb_hook_run_op(scope, args, mut rv) -> Option<()> {
             Some(v) if !tc.has_caught() => Ok(v),
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }

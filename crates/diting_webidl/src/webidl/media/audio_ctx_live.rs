@@ -424,7 +424,7 @@ webidl_cb!(pub(crate) fn cb_oac_ctor_method(scope, global, args, mut rv) -> Opti
                         }
                     }
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                 }
             let len_frames = blen.uint32_value(scope).unwrap_or(128);

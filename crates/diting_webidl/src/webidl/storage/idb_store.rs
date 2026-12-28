@@ -434,7 +434,7 @@ webidl_cb!(fn cb_os_put_or_add(scope, global, args, mut rv) -> Option<()> {
         let c = idb_clone(tc, global, args.get(0), meth, "IDBObjectStore");
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             (None, ex)
         } else {
             (c, None)

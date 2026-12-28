@@ -131,7 +131,7 @@ impl JsRuntime {
                 let _ = f.call(tc, global.into(), &[]);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -139,6 +139,15 @@ impl JsRuntime {
     pub fn with_state<R>(&self, f: impl FnOnce(&JsState) -> R) -> R {
         let state = self.state.borrow();
         f(&state)
+    }
+
+    /// Snapshot live streaming fetches held open by this realm (headers already
+    /// arrived so `in_flight` is 0, while the reader task or unconsumed stream
+    /// stays active on `bg-net-rt`).
+    pub fn active_live_fetch_streams(&self) -> Vec<crate::ops::LiveFetchStreamInfo> {
+        let state = self.state.borrow();
+        let streams = state.fetch_streams.borrow();
+        crate::ops::snapshot_live_streams(&streams)
     }
 
     #[cfg(feature = "screenshot")]
@@ -681,7 +690,7 @@ impl JsRuntime {
             let global = tc.get_current_context().global(tc);
             diting_webidl::stamp_navigation_network_timing(tc, global, info);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -711,7 +720,7 @@ impl JsRuntime {
             let global = tc.get_current_context().global(tc);
             let _ = diting_webidl::global_priv_call(tc, global, b"diting#g:syncCssTarget", &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -748,7 +757,7 @@ impl JsRuntime {
             let _ =
                 diting_webidl::global_priv_call(tc, g, b"diting#g:setTouch", &[e.into(), p.into()]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -770,7 +779,7 @@ impl JsRuntime {
                 );
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -782,7 +791,7 @@ impl JsRuntime {
             let g = tc.get_current_context().global(tc);
             let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:clearViewport", &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -803,7 +812,7 @@ impl JsRuntime {
                 &[wv.into(), hv.into(), mv.into(), dv.into()],
             );
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -838,7 +847,7 @@ impl JsRuntime {
                 let _ = f.call(tc, g.into(), &[wv, hv, kv, av]);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -947,7 +956,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -990,7 +999,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -1015,7 +1024,7 @@ impl JsRuntime {
                 let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:flushCspViolations", &[]);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -1029,7 +1038,7 @@ impl JsRuntime {
             let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
             let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:sweepParserCsp", &[nv]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -1077,7 +1086,7 @@ impl JsRuntime {
             diting_webidl::global_priv_set(tc, g, b"diting#g:parserStyledNids", styled_set.into());
             let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:flushCspViolations", &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -1109,7 +1118,7 @@ impl JsRuntime {
                 let _ = f.call(tc, g.into(), &[nv, ev_v.into(), av]);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }

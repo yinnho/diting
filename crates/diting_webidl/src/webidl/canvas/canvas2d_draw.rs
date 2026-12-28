@@ -156,7 +156,7 @@ fn decode_html_image_rgba(
         let res =
             call_method(tc, ops, "op_decode_image_rgba", &[uv.into(), bv.into()]).and_then(as_obj);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return None;
         }
         let obj = res?;

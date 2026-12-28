@@ -297,7 +297,7 @@ fn collect_dom_xslt_refs<'s>(
                 includes.push(href.trim().to_string());
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         for attr in ["select", "test"] {
@@ -311,7 +311,7 @@ fn collect_dom_xslt_refs<'s>(
                 extract_xpath_document_urls(&val, doc_urls);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -780,7 +780,7 @@ fn iter_close_suppress(scope: &mut v8::PinScope<'_, '_>, iter: Local<'_, v8::Val
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, obj, "return", &[]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }

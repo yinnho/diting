@@ -435,7 +435,7 @@ impl ModuleMap {
                     .unwrap_or_else(|| v8::String::empty(tc));
                 v8::Exception::error(tc, msg)
             });
-            tc.reset();
+            crate::tc_reset_safe!(tc);
             self.dynamic_import_reject(tc, load_id, exc);
         }
         Ok(())

@@ -453,7 +453,7 @@ fn is_doc_loaded_script(
             false
         });
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return false;
     }
     res
@@ -880,7 +880,7 @@ webidl_cb!(fn cb_sw_swc_register(scope, global, args, mut rv) -> Option<()> {
             );
             if tc.has_caught() {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             } else {
                 Ok(out.map(|(s, _)| s))

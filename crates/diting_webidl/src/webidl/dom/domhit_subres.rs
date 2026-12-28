@@ -416,7 +416,7 @@ webidl_cb!(pub(super) fn cb_style_import_settled(scope, global, args) -> Option<
                     &[t0, abs_v.into(), init_v.into(), parsed.into(), opts.into()],
                 );
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -1128,7 +1128,7 @@ webidl_cb!(pub(super) fn cb_css_res_settled(scope, global, args) -> Option<()> {
                     &[t0, uv.into(), iv.into(), parsed.into(), opts.into()],
                 );
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -1272,7 +1272,7 @@ pub(crate) fn boot_doc_css_resources(
             .and_then(as_obj)
         }) else {
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             continue;
         };

@@ -175,7 +175,7 @@ pub(crate) fn subscribe_from_sync_iter(
         let m_opt = iterable.get(tc, sym.into());
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return;
         }
@@ -190,7 +190,7 @@ pub(crate) fn subscribe_from_sync_iter(
         let it_opt = m_fn.call(tc, iterable.into(), &[]);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return;
         }
@@ -206,7 +206,7 @@ pub(crate) fn subscribe_from_sync_iter(
         let n_opt = it_obj.get(tc, nk.into());
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return;
         }
@@ -341,7 +341,7 @@ webidl_cb!(fn cb_async_iter_abort(scope, args) -> Option<()> {
     let ret_val = iter_obj.get(tc, ret_key.into());
     if tc.has_caught() {
         let ex = tc.exception().unwrap();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         if let Some(sv) = saved {
             restore_incumbent_window(tc, global, sv);
         }
@@ -368,7 +368,7 @@ webidl_cb!(fn cb_async_iter_abort(scope, args) -> Option<()> {
     }
     if tc.has_caught() {
         let ex = tc.exception().unwrap();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         reject_p(tc, ex);
         return None;
     }
@@ -401,14 +401,14 @@ fn async_iter_step(
         let n_val = iter_obj.get(tc, nk.into());
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             call_method(tc, p_ctor, "reject", &[ex])
                 .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
         } else if let Some(Ok(n_fn)) = n_val.map(Local::<v8::Function>::try_from) {
             let res = n_fn.call(tc, iter_obj.into(), &[]);
             if tc.has_caught() {
                 let ex = tc.exception().unwrap();
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 call_method(tc, p_ctor, "reject", &[ex])
                     .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
             } else {
@@ -452,7 +452,7 @@ webidl_cb!(fn cb_async_iter_fulfilled(scope, global, args) -> Option<()> {
         let dv = res_obj.get(tc, dk.into());
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             if sub_is_active(tc, sub_st) {
                 state_box.set_index(tc, 0, tv);
                 subscriber_error(tc, global, sub_st, ex);
@@ -475,7 +475,7 @@ webidl_cb!(fn cb_async_iter_fulfilled(scope, global, args) -> Option<()> {
         let vv = res_obj.get(tc, vk.into());
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             state_box.set_index(tc, 0, tv);
             subscriber_error(tc, global, sub_st, ex);
             return None;
@@ -519,7 +519,7 @@ pub(crate) fn subscribe_from_async_iter(
         let am_opt = iterable.get(tc, asym.into());
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return;
         }
@@ -531,7 +531,7 @@ pub(crate) fn subscribe_from_async_iter(
             let sm_opt = iterable.get(tc, ssym.into());
             if tc.has_caught() {
                 let ex = tc.exception().unwrap();
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 subscriber_error(tc, global, sub_st, ex);
                 return;
             }
@@ -556,7 +556,7 @@ pub(crate) fn subscribe_from_async_iter(
         let it_opt = method_fn.call(tc, iterable.into(), &[]);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return;
         }
@@ -652,7 +652,7 @@ webidl_cb!(fn cb_et_when_abort(scope, args) -> Option<()> {
     v8::tc_scope!(let tc, scope);
     let _ = call_method(tc, target, "removeEventListener", &[ty, listener, cap]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 });
 
@@ -700,7 +700,7 @@ pub(crate) fn subscribe_event_target(
         &[ty, listener.into(), opts.into()],
     );
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 

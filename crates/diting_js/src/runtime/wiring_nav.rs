@@ -73,7 +73,7 @@ impl JsRuntime {
             let g = tc.get_current_context().global(tc);
             let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:flush_canvas_bitmaps", &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -269,7 +269,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -285,7 +285,7 @@ impl JsRuntime {
                 .and_then(|k| h.get(tc, k.into()))
                 .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())?;
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return None;
             }
             Some(stack.length() as usize)
@@ -370,7 +370,7 @@ impl JsRuntime {
                 let tag: v8::Local<v8::Value> = v8::String::new(tc, "__sync").unwrap().into();
                 let _ = go_fn.call(tc, hist.into(), &[dv, tag]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     return false;
                 }
                 return true;
@@ -421,7 +421,7 @@ impl JsRuntime {
                     Some((out, idx))
                 });
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             Some(VirtualUrlSnapshot {
                 url: v_str,
@@ -528,7 +528,7 @@ impl JsRuntime {
                     let _ = arm_fn.call(tc, g.into(), &[]);
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             scope.perform_microtask_checkpoint();

@@ -465,7 +465,7 @@ pub(crate) fn as_obj_or_parse_json<'s>(
     v8::tc_scope!(let tc, scope);
     let parsed = v8::json::parse(tc, s);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     parsed.and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1399,11 +1399,4 @@ pub(crate) fn slice_utf16(s: &str, start: usize, end: Option<usize>) -> String {
 
 /// Reset a `v8::TryCatch` scope only when it caught an ordinary JS exception,
 /// never swallowing V8 Watchdog / `terminate_execution` termination.
-macro_rules! tc_reset_safe {
-    ($tc:expr) => {
-        if $tc.has_caught() && !$tc.has_terminated() && !$tc.is_execution_terminating() {
-            $tc.reset();
-        }
-    };
-}
-pub(crate) use tc_reset_safe;
+pub(crate) use diting_runtime::tc_reset_safe;

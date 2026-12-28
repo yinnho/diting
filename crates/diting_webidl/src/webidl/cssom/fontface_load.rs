@@ -143,7 +143,7 @@ pub(crate) fn sync_ffs_native(scope: &mut v8::PinScope<'_, '_>, ffs_st: Local<'_
         .unwrap_or(0);
     let _ = crate::layout_host::with_layout_host_ref(tc, |h| h.font_sync(doc_nid, faces));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -160,7 +160,7 @@ pub(crate) fn sync_owners_native(scope: &mut v8::PinScope<'_, '_>, st: Local<'_,
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -244,7 +244,7 @@ fn record_font_rt(
         &[t0, rv_u.into(), init_v.into(), parsed_val, opts.into()],
     );
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -515,7 +515,7 @@ fn advance_source_loop(
                 .and_then(|u| get_prop(tc, u, "href"))
                 .map(|v| v.to_rust_string_lossy(tc));
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 r
@@ -557,7 +557,7 @@ fn advance_source_loop(
                     .call(tc, global.into(), &[uv.into(), init.into()])
                     .and_then(|v| Local::<v8::Promise>::try_from(v).ok());
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else {
                     p
@@ -643,7 +643,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
                 let p = call_method(tc, resp_obj, "arrayBuffer", &[])
                     .and_then(|v| Local::<v8::Promise>::try_from(v).ok());
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else {
                     p
@@ -676,7 +676,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
                     v8::tc_scope!(let tc, scope);
                     let _ = call_method(tc, hdrs_obj, "forEach", &[collector.into()]);
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                 }
             let meta = v8::Object::new(scope);
@@ -747,7 +747,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
                 v8::tc_scope!(let tc, scope);
                 let v = v8::json::parse(tc, s).and_then(as_obj);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else {
                     v
@@ -784,7 +784,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
                         let p = call_method(tc, resp, "arrayBuffer", &[])
                             .and_then(|v| Local::<v8::Promise>::try_from(v).ok());
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                             None
                         } else {
                             p

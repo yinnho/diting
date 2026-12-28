@@ -627,7 +627,7 @@ fn apply_doc_query_encoding<'s>(
             .and_then(|v| v.to_string(tc))
             .map(|s| s.to_rust_string_lossy(tc));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r
@@ -655,7 +655,7 @@ fn apply_doc_query_encoding<'s>(
             .and_then(|v| v.to_string(tc))
             .map(|s| s.to_rust_string_lossy(tc));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r

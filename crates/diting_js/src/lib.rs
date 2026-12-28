@@ -26,6 +26,7 @@ pub use diting_webidl::{
 pub use import_map::ImportMap;
 pub use layout_policy::LayoutPolicy;
 pub use ops::ed25519::verify_ed25519;
+pub use ops::{BgNetStats, LiveFetchStreamInfo, bg_net_stats};
 pub use runtime::{
     MarkdownStyle, NativeDragKind, NativeInputOp, NativeKeyEvent, NativeKeyKind, NativeMouseEvent,
     NativeMouseKind, NativeTouchKind, NativeTouchPoint, SharedIsolateScope,

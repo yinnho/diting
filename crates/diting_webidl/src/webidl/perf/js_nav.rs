@@ -438,7 +438,7 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
                     None => EvalDefaultPolicyResult::Rejected,
                 };
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     EvalDefaultPolicyResult::Threw
                 } else {
                     r
@@ -524,7 +524,7 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
                 v8::tc_scope!(let tc, scope);
                 let r = invoke_default_policy_raw(tc, global, 1, &body, "Location href");
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     EvalDefaultPolicyResult::Threw
                 } else {
                     r
@@ -834,7 +834,7 @@ webidl_cb!(fn cb_anchor_ping_settled(scope, global, args) -> Option<()> {
         &[t0, uv.into(), iv.into(), pv, opts.into()],
     );
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 });
 
@@ -947,7 +947,7 @@ fn fire_anchor_ping(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }

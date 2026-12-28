@@ -20,7 +20,7 @@ fn read_location_origin(
         })
         .map(|v| v.to_rust_string_lossy(tc));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     origin
@@ -38,7 +38,7 @@ fn read_storage_map(
         .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
     else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return store;
     };
@@ -47,7 +47,7 @@ fn read_storage_map(
         .and_then(|v| v.uint32_value(tc))
         .unwrap_or(0);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return store;
     }
     if len == 0 {
@@ -68,9 +68,7 @@ fn read_storage_map(
                 .call(tc, storage.into(), &[iv])
                 .filter(|v| v.is_string())
             else {
-                if tc.has_caught() {
-                    tc.reset();
-                }
+                diting_runtime::tc_reset_or_terminate!(tc, break);
                 continue;
             };
             if let Some(vv) = get_fn
@@ -79,13 +77,11 @@ fn read_storage_map(
             {
                 store.insert(kv.to_rust_string_lossy(tc), vv.to_rust_string_lossy(tc));
             }
-            if tc.has_caught() {
-                tc.reset();
-            }
+            diting_runtime::tc_reset_or_terminate!(tc, break);
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     store
 }
@@ -102,7 +98,7 @@ fn write_storage_map(
         .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
     else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
@@ -111,16 +107,14 @@ fn write_storage_map(
         .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
     else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
     for (k, v) in entries {
         if let (Some(kv), Some(vv)) = (v8::String::new(tc, k), v8::String::new(tc, v)) {
             let _ = set_fn.call(tc, storage.into(), &[kv.into(), vv.into()]);
-            if tc.has_caught() {
-                tc.reset();
-            }
+            diting_runtime::tc_reset_or_terminate!(tc, break);
         }
     }
 }
@@ -429,7 +423,7 @@ impl super::JsRuntime {
                 );
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -541,7 +535,7 @@ impl super::JsRuntime {
                         .and_then(|e| e.to_string(tc))
                         .map(|s| s.to_rust_string_lossy(tc))
                         .unwrap_or_else(|| "uncaught error".to_string());
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Some((exc, line, col, summary))
                 } else {
                     None
@@ -639,7 +633,7 @@ impl super::JsRuntime {
                 .and_then(|k| el.get(tc, k.into()))
                 .filter(|v| v.boolean_value(tc));
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return false;
             }
             matches!((prep, owner), (Some(p), Some(o)) if !o.strict_equals(p))
@@ -700,7 +694,7 @@ impl super::JsRuntime {
                 .and_then(|k| entry.get(tc, k.into()))
                 .filter(|v| v.is_string())?;
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return None;
             }
             let s = url_v.to_rust_string_lossy(tc);
@@ -720,7 +714,7 @@ impl super::JsRuntime {
                 .and_then(|k| doc.get(tc, k.into()))
                 .filter(|v| v.is_string())?;
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return None;
             }
             Some(tv.to_rust_string_lossy(tc))

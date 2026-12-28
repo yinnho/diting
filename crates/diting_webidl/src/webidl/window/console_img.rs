@@ -114,7 +114,7 @@ fn err_stack_safe(
     v8::tc_scope!(let tc, scope);
     let res = gf.call(tc, val, &[]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     let v = res?;
@@ -202,7 +202,7 @@ fn fmt_val_rec(
         v8::tc_scope!(let tc, scope);
         let res = fmt_obj_inner(tc, global, v, depth, seen, sentinel, native_stack_get);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             res
@@ -400,7 +400,7 @@ fn fmt_obj_inner(
             v8::tc_scope!(let tc, scope);
             let k = obj.get_own_property_names(tc, v8::GetPropertyNamesArgs::default());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 0
             } else {
                 k.map(|a| a.length()).unwrap_or(0)
@@ -413,7 +413,7 @@ fn fmt_obj_inner(
         v8::tc_scope!(let tc, scope);
         let k = obj.get_own_property_names(tc, v8::GetPropertyNamesArgs::default());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             k
@@ -438,7 +438,7 @@ fn fmt_obj_inner(
             v8::tc_scope!(let tc, scope);
             let pv = peek_value(tc, global, v, k);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 "[Getter threw]".to_string()
             } else {
                 match pv {
@@ -511,7 +511,7 @@ pub fn install_console_format(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             })
             .and_then(|d| get_prop(tc, d, "get"));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             v8::undefined(tc).into()
         } else {
             g.unwrap_or_else(|| v8::undefined(tc).into())
@@ -990,7 +990,7 @@ webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
                                             Some((w, h))
                                         });
                                     if tc.has_caught() {
-                                        tc.reset();
+                                        diting_runtime::tc_reset_safe!(tc);
                                         None
                                     } else {
                                         res

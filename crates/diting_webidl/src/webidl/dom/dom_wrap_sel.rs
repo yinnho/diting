@@ -1104,7 +1104,7 @@ webidl_cb!(fn cb_doc_get(scope, args, mut rv) {
             let nid_v = v8::Integer::new(tc, nid);
             let doc_v = wrap_impl(tc, global, state, nid_v.into());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 set_prop(tc, state, "doc", doc_v);
@@ -1155,13 +1155,13 @@ webidl_cb!(fn cb_doc_get(scope, args, mut rv) {
                                 );
                             }
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                     }
                 }
                 let _ = call_global(tc, global, "_namedBoot", &[]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
                 Some(doc_v)
             }
@@ -1383,7 +1383,7 @@ webidl_cb!(fn cb_ns_mirror_selection(scope, args) {
         });
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 });
 

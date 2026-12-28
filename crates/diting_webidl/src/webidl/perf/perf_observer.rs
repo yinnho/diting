@@ -191,7 +191,7 @@ webidl_cb!(fn cb_po_kick(scope, global, args) -> Option<()> {
                     let _ = call_method(tc, con, "error", &[err]);
                 }
             } else {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }

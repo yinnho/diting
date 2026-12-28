@@ -485,7 +485,7 @@ fn launch_media_fetch(
                 .call(tc, global.into(), &[uv.into(), init.into()])
                 .and_then(|v| Local::<v8::Promise>::try_from(v).ok());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 p
@@ -542,7 +542,7 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
                 let p = call_method(tc, resp_obj, "arrayBuffer", &[])
                     .and_then(|v| Local::<v8::Promise>::try_from(v).ok());
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else {
                     p
@@ -577,7 +577,7 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
                     v8::tc_scope!(let tc, scope);
                     let _ = call_method(tc, hdrs_obj, "forEach", &[collector.into()]);
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                 }
             let meta = v8::Object::new(scope);
@@ -666,7 +666,7 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
                 v8::tc_scope!(let tc, scope);
                 let v = v8::json::parse(tc, s).and_then(as_obj);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else {
                     v

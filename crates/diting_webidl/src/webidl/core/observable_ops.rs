@@ -106,7 +106,7 @@ webidl_cb!(fn cb_map_next(scope, args) -> Option<()> {
     let res = mapper.call(tc, undef, &[args.get(0), idx_v]);
     if tc.has_caught() {
         let ex = tc.exception().unwrap();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         subscriber_error(tc, global, sub_st, ex);
         return None;
     }
@@ -132,7 +132,7 @@ webidl_cb!(fn cb_filter_next(scope, args) -> Option<()> {
     let res = pred.call(tc, undef, &[val, idx_v]);
     if tc.has_caught() {
         let ex = tc.exception().unwrap();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         subscriber_error(tc, global, sub_st, ex);
         return None;
     }
@@ -208,7 +208,7 @@ fn flatmap_process_value(
         let mapped = mapper.call(tc, undef, &[val, idx_v]);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return;
         }
@@ -216,7 +216,7 @@ fn flatmap_process_value(
         let converted = convert_from_value(tc, global, m_val, ow);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return;
         }
@@ -306,7 +306,7 @@ webidl_cb!(fn cb_switchmap_outer_next(scope, args) -> Option<()> {
         let mapped = mapper.call(tc, undef, &[args.get(0), idx_v]);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return None;
         }
@@ -314,7 +314,7 @@ webidl_cb!(fn cb_switchmap_outer_next(scope, args) -> Option<()> {
         let converted = convert_from_value(tc, global, m_val, ow);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return None;
         }
@@ -381,7 +381,7 @@ webidl_cb!(fn cb_catch_error(scope, args) -> Option<()> {
         let res = handler.call(tc, undef, &[args.get(0)]);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return None;
         }
@@ -389,7 +389,7 @@ webidl_cb!(fn cb_catch_error(scope, args) -> Option<()> {
         let converted = convert_from_value(tc, global, rv, ow);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return None;
         }
@@ -428,7 +428,7 @@ webidl_cb!(fn cb_inspect_next(scope, args) -> Option<()> {
         let _ = nf.call(tc, undef, &[val]);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             st.set_index(tc, 5, v8::Boolean::new(tc, true).into());
             subscriber_error(tc, global, sub_st, ex);
             return None;
@@ -449,7 +449,7 @@ webidl_cb!(fn cb_inspect_error(scope, args) -> Option<()> {
         let _ = ef.call(tc, undef, &[err]);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return None;
         }
@@ -468,7 +468,7 @@ webidl_cb!(fn cb_inspect_complete(scope, args) -> Option<()> {
         let _ = cf.call(tc, undef, &[]);
         if tc.has_caught() {
             let ex = tc.exception().unwrap();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             subscriber_error(tc, global, sub_st, ex);
             return None;
         }
@@ -489,7 +489,7 @@ webidl_cb!(fn cb_inspect_abort(scope, args) -> Option<()> {
     let _ = af.call(tc, undef, &[args.get(0)]);
     if tc.has_caught() {
         let ex = tc.exception().unwrap();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         report_observable_error(tc, global, ow, ex);
     }
 });
@@ -669,7 +669,7 @@ pub(crate) fn run_operator_subscribe(
                 let _ = sub_fn.call(tc, undef, &[]);
                 if tc.has_caught() {
                     let ex = tc.exception().unwrap();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     subscriber_error(tc, global, sub_st, ex);
                     return;
                 }

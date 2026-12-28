@@ -56,7 +56,7 @@ fn get_style<'s>(
         .call(tc, global.into(), &[el.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     res
@@ -178,7 +178,7 @@ fn is_interactive_el(
         let matched =
             call_method(tc, el, "matches", &[sel_v.into()]).is_some_and(|v| v.boolean_value(tc));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         } else if matched {
             return true;
         }
@@ -391,7 +391,7 @@ fn walk_element<'s>(
             let d = get_obj(tc, el, "contentDocument")
                 .or_else(|| diting_webidl::get_iframe_doc(tc, el));
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 d
@@ -445,7 +445,7 @@ fn walk_element<'s>(
         v8::tc_scope!(let tc, scope);
         let r = get_obj(tc, el, "shadowRoot");
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r
@@ -481,7 +481,7 @@ fn walk_element<'s>(
             let r = call_method(tc, el, "assignedNodes", &[opts.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 r
@@ -709,7 +709,7 @@ impl JsRuntime {
                     let m = call_method(tc2, el, "matches", &[disabled_sel.into()])
                         .is_some_and(|v| v.boolean_value(tc2));
                     if tc2.has_caught() {
-                        tc2.reset();
+                        diting_runtime::tc_reset_safe!(tc2);
                         false
                     } else {
                         m
@@ -782,7 +782,7 @@ impl JsRuntime {
                 .and_then(|v| v.int32_value(tc))
                 .unwrap_or(0);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             Ok(serde_json::json!({
                 "url": top_href,

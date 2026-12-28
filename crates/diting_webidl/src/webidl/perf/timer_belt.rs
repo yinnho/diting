@@ -126,7 +126,7 @@ fn recover_mt_termination_in(
         v8::tc_scope!(let tc, scope);
         let _ = call_global(tc, global, "_animHealAfterBehead", &[]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if mt_qlen(scope, st) > 0 {
@@ -1026,7 +1026,7 @@ webidl_cb!(fn cb_tb_run_mt(scope, global, args) -> Option<()> {
         let _ = cb.call(tc, undef.into(), &[]);
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None

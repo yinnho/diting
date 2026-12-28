@@ -1049,7 +1049,7 @@ pub(crate) fn snapshot_user_props_before_dispose(
             let _ = win.set(tc, ks.into(), val);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }

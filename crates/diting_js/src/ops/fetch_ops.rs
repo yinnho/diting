@@ -27,7 +27,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 #[path = "fetch_ops_preload.rs"]
 pub(super) mod fetch_ops_preload;
 #[path = "fetch_ops_xhr_bg.rs"]
-pub(super) mod fetch_ops_xhr_bg;
+pub mod fetch_ops_xhr_bg;
 use fetch_ops_preload::serve_document_script_preload;
 
 use super::{DocumentScriptPreload, SharedState};

@@ -932,7 +932,7 @@ pub(crate) fn snapshot_input_natives(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     priv_set(tc, global, b"diting#g:inputNatives", nat.into());
 }

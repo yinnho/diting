@@ -215,7 +215,7 @@ fn read_derive_public<'s>(
             Some(v) if !tc.has_caught() => Ok(v),
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }
@@ -691,7 +691,7 @@ pub(crate) fn subtle_cipher<'s>(
             Some(v) if !tc.has_caught() => Ok(v),
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }

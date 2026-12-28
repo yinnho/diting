@@ -250,7 +250,7 @@ pub(crate) fn run_abort_steps(scope: &mut v8::PinScope<'_, '_>, sig: Local<'_, v
             v8::tc_scope!(let tc, scope);
             let _ = f.call(tc, sig.into(), &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }

@@ -213,7 +213,7 @@ impl ChildModuleGraph {
                     v8::Exception::syntax_error(tc, m)
                 });
                 let msg = tc.message().map(|m| v8::Global::new(tc, m));
-                tc.reset();
+                crate::tc_reset_safe!(tc);
                 return Err(ChildCompileError::Syntax {
                     exception: v8::Global::new(tc, ex),
                     message: msg,
@@ -360,7 +360,7 @@ impl ChildModuleGraph {
                 let inst = module.instantiate_module(tc, resolve_cb);
                 if inst.is_none() || tc.has_caught() {
                     let ex = tc.exception().map(|e| v8::Global::new(tc, e));
-                    tc.reset();
+                    crate::tc_reset_safe!(tc);
                     return ChildEvalOutcome::LinkError(ex);
                 }
             }
@@ -370,7 +370,7 @@ impl ChildModuleGraph {
         if tc.has_caught() || ev.is_none() {
             let ex = tc.exception().map(|e| v8::Global::new(tc, e));
             let msg = tc.message().map(|m| v8::Global::new(tc, m));
-            tc.reset();
+            crate::tc_reset_safe!(tc);
             return ChildEvalOutcome::EvalError {
                 exception: ex,
                 message: msg,

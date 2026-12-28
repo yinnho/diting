@@ -1078,7 +1078,7 @@ webidl_cb!(fn cb_dm_fs_timer(scope, args) -> Option<()> {
             v8::tc_scope!(let tc, scope);
             let _ = call_method(tc, ev_target, "dispatchEvent", &[ev.into()]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }

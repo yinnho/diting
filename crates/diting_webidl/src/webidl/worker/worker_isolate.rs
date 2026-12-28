@@ -169,7 +169,7 @@ fn compute_worker_origin_and_location<'s>(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     let low = effective_url.to_ascii_lowercase();
@@ -301,7 +301,7 @@ fn resolve_worker_import_script_url(
             _ => u_ctor.new_instance(tc, &[uv.into()]),
         };
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return None;
         }
         inst.and_then(|o| get_prop(tc, o, "href"))
@@ -600,7 +600,7 @@ webidl_cb!(pub(crate) fn cb_threaded_import_scripts(scope, args) -> Option<()> {
                     && let Some(e) = ex {
                         stamp_direct_script_err_loc(tc, e, msg, &final_url);
                     }
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 if muted_errors {
                     (true, None)
                 } else {
@@ -1271,7 +1271,7 @@ pub fn eval_dedicated_classic_top_level(
             if let Some(e) = ex {
                 stamp_direct_script_err_loc(tc, e, msg, script_url);
             }
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None
@@ -1338,7 +1338,7 @@ pub fn dispatch_dedicated_worker_inbound_message(
             if let Some(e) = ex {
                 stamp_direct_script_err_loc(tc, e, msg, &script_url);
             }
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None

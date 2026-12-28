@@ -331,7 +331,7 @@ pub(crate) fn load_iframe_request_impl(
         let seq_v = v8::Number::new(tc, seq);
         let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
         if let Some(ex) = tc.exception() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             let _ = crate::webidl::core::v8_util::priv_call(
                 tc,
                 global,
@@ -567,7 +567,7 @@ pub(crate) fn load_iframe_request_impl(
                             &[el.into(), seq_v.into()],
                         );
                         if let Some(ex) = tc.exception() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                             let _ = crate::webidl::core::v8_util::priv_call(
                                 tc,
                                 global,

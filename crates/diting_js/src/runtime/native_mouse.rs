@@ -91,7 +91,7 @@ pub(super) fn map_into_iframe(
                     parent_arg = a;
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if let Some(de) = get_obj(scope, parent_doc, "documentElement") {
@@ -122,7 +122,7 @@ pub(super) fn map_into_iframe(
             .call(tc, global.into(), &[ifr.into(), arg_v.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         } else if let Some(g) = g {
             let len = get_prop(tc, g, "length")
                 .and_then(|v| v.uint32_value(tc))
@@ -172,7 +172,7 @@ pub(super) fn map_into_iframe(
     let r = call_method(tc, ifr, "getBoundingClientRect", &[])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     let r = r?;
@@ -276,7 +276,7 @@ fn pierce_shadow_hit<'s>(
             let r = call_method(tc, sr, "elementFromPoint", &[lxv.into(), lyv.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 r
@@ -325,7 +325,7 @@ pub(super) fn hit_target<'s>(
                     }
                 });
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 res
@@ -336,7 +336,7 @@ pub(super) fn hit_target<'s>(
             let r = call_method(tc, doc, "elementFromPoint", &[lxv.into(), lyv.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 r
@@ -447,7 +447,7 @@ pub(super) fn focus_text_entry_or_iframe(
                     })
                     .or_else(|| {
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                         let ctor = get_native_ctor(tc, global, "Event")?;
                         let kv = s_val(tc, kind);
@@ -462,7 +462,7 @@ pub(super) fn focus_text_entry_or_iframe(
                     let _ = dispatch_native_event(tc, global, fe, ev);
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         });
@@ -476,7 +476,7 @@ pub(super) fn focus_text_entry_or_iframe(
                 let _ = call_method(tc, fe, "setSelectionRange", &[len.into(), len.into()]);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -1460,7 +1460,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
         let fired = self.disarm_watchdog(token);

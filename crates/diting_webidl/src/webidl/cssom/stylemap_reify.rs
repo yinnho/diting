@@ -153,7 +153,7 @@ fn new_unit_val<'s>(
     v8::tc_scope!(let tc, scope);
     let inst = ctor.new_instance(tc, &[nv.into(), uv.into()])?;
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     Some(inst.into())
@@ -169,7 +169,7 @@ fn new_keyword_val<'s>(
     v8::tc_scope!(let tc, scope);
     let inst = ctor.new_instance(tc, &[sv.into()])?;
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     Some(inst.into())
@@ -185,7 +185,7 @@ fn parse_numeric_math<'s>(
     v8::tc_scope!(let tc, scope);
     let out = call_method(tc, cnv, "parse", &[sv.into()])?;
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     Some(out)

@@ -51,6 +51,8 @@ mod fetch_auth;
 mod fetch_gate;
 mod fetch_intercept;
 mod fetch_stream;
+pub use fetch_stream::LiveFetchStreamInfo;
+pub(crate) use fetch_stream::snapshot_live_streams;
 pub(crate) mod fetch_types;
 mod fetch_walk;
 mod fetch_walk_finalize;
@@ -280,6 +282,7 @@ mod dom_style;
 mod dom_style_custom;
 mod dom_style_snap;
 mod fetch_ops;
+pub use fetch_ops::fetch_ops_xhr_bg::{BgNetStats, bg_net_stats};
 #[cfg(feature = "screenshot")]
 mod hit_stacking;
 mod hit_test;

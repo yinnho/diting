@@ -518,7 +518,7 @@ fn timer_wake(
                                 tc, e, msg, "",
                             );
                         }
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         ex
                     } else {
                         None
@@ -618,7 +618,7 @@ fn timer_wake(
                         tc, e, msg, "",
                     );
                 }
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 ex
             } else {
                 None
@@ -965,7 +965,7 @@ fn pump_one_macrotask(
                     handled = r.is_true();
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if !handled && let Some(ee_ctor) = prop_fn(scope, global, "ErrorEvent") {
@@ -1051,7 +1051,7 @@ fn pump_one_macrotask(
                     .unwrap_or_else(|| "?".to_string())
             };
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             res
         };

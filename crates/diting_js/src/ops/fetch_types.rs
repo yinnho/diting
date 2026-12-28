@@ -113,7 +113,7 @@ fn decode_headers_obj(
                     out.sw_hop = parse_sw_hop_obj(tc, hop_obj);
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             continue;
@@ -147,7 +147,7 @@ impl FromV8Arg for FetchHeadersArg {
                 return arg;
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         Self::default()

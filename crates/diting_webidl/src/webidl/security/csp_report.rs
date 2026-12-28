@@ -336,7 +336,7 @@ pub(crate) fn parse_reporting_endpoints_and_report_to(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     map
@@ -378,7 +378,7 @@ fn post_csp_report(
     v8::tc_scope!(let tc, scope);
     let Some(body_s) = v8::json::stringify(tc, body_val) else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
@@ -421,7 +421,7 @@ fn post_csp_report(
     }
     set_prop(tc, global, "_initiatorHint", prev_hint);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -618,7 +618,7 @@ pub(super) fn emit_single_csp_violation(
     }
     deliver_network_reports(tc, global, v);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -681,7 +681,7 @@ fn flush_csp_violations_inner(
     };
     let Some(raw_v) = call_method(tc, ops, "op_csp_take_violations", &[]) else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
@@ -732,7 +732,7 @@ fn flush_csp_violations_inner(
         emit_single_csp_violation(tc, global, v, Some(spv_target));
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -773,7 +773,7 @@ pub(crate) fn check_eval_csp(
     };
     if !doc_has_csp_fast(tc, ops) {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return true;
     }
@@ -786,7 +786,7 @@ pub(crate) fn check_eval_csp(
         sample,
     ) {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return eh_allowed;
     }
@@ -806,7 +806,7 @@ pub(crate) fn check_eval_csp(
     )
     .is_none_or(|v| v.boolean_value(tc));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     flush_csp_violations_inner(tc, global, None, 0, 0, true);
     allowed
@@ -1070,7 +1070,7 @@ webidl_cb!(fn cb_ro_deliver_microtask(scope, args) -> Option<()> {
     v8::tc_scope!(let tc, scope);
     let _ = cb_fn.call(tc, obs.into(), &[q.into(), obs.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 });
 
@@ -1123,7 +1123,7 @@ webidl_cb!(fn cb_spv_dispatch_microtask(scope, global, args) -> Option<()> {
         let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 });
 
@@ -1257,7 +1257,7 @@ webidl_cb!(fn cb_iframe_blocked_load(scope, args) -> Option<()> {
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 });
 

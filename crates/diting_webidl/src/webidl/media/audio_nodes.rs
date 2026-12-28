@@ -251,7 +251,7 @@ webidl_cb!(pub(crate) fn cb_an_connect(scope, args, mut rv) {
                     }
                 }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if dest.boolean_value(scope) {

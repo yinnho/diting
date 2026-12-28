@@ -162,7 +162,7 @@ fn call_fetch_take_control(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     v8::tc_scope!(let tc, scope);
     let _ = take_fn.call(tc, ops.into(), &[arg.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -219,7 +219,7 @@ webidl_cb!(fn cb_probe_inflight_fetches(scope, global, _) -> Option<()> {
             v8::tc_scope!(let tc, scope);
             let r = take_fn.call(tc, ops.into(), &[key]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 r
@@ -716,7 +716,7 @@ fn fr_decode_text<'s>(
             v8::tc_scope!(let inner_tc, tc);
             let td = td_ctor.new_instance(inner_tc, &[enc_arg.into()]);
             if inner_tc.has_caught() {
-                inner_tc.reset();
+                diting_runtime::tc_reset_safe!(inner_tc);
                 None
             } else {
                 td
@@ -862,7 +862,7 @@ webidl_cb!(fn cb_fr_read_tick(scope, args) -> Option<()> {
         };
         if tc.has_caught() {
             let exc = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             had_error = true;
             call_def_hidden(tc, global, this, "_error", exc);
         } else if let Some(val) = res_opt {

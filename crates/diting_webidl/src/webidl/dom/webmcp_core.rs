@@ -88,8 +88,12 @@ macro_rules! promise_cb {
                 return;
             }
         }
+        if $tc.has_terminated() || $tc.is_execution_terminating() {
+            let _ = $tc.rethrow();
+            return;
+        }
         if let Some(exc) = $tc.exception() {
-            $tc.reset();
+            diting_runtime::tc_reset_safe!($tc);
             if let Some(p) = rejected_promise($tc, exc) {
                 $rv.set(p);
             }
@@ -327,7 +331,7 @@ pub(super) fn win_face_of<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, o: Arr<'_>) -> 
             w = res;
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     w
@@ -1228,7 +1232,7 @@ pub(super) fn execute_tool_core<'s>(
         };
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             (None, ex)
         } else {
             (r, None)
@@ -1304,7 +1308,7 @@ pub(super) fn execute_tool_promise<'s>(
         return Some(prom);
     }
     let exc = tc.exception()?;
-    tc.reset();
+    diting_runtime::tc_reset_safe!(tc);
     rejected_promise(tc, exc)
 }
 
@@ -1375,7 +1379,7 @@ webidl_cb!(pub(super) fn cb_inv_fulfilled(scope, global, args) -> Option<()> {
                 .ok_or(CrossRealmCloneFail::Serialize),
         };
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             Err(CrossRealmCloneFail::Serialize)
         } else {
             out
@@ -1467,7 +1471,7 @@ pub(super) fn on_unload_doc(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, is_
                 inv_done(tc, g, inv, false, reason, "Canceled", None);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }

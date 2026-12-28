@@ -89,7 +89,7 @@ pub(crate) fn is_constructor_ce(
     let empty = v8::Array::new(tc, 0);
     let ok = call_method(tc, refl, "construct", &[obj_ctor, empty.into(), val]).is_some();
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return false;
     }
     ok
@@ -434,7 +434,7 @@ pub(crate) fn upgrade_element(
         }
         if inner_tc.has_caught() {
             ctor_err = inner_tc.exception();
-            inner_tc.reset();
+            diting_runtime::tc_reset_safe!(inner_tc);
         }
     }
     if let Some(st) = get_state(tc, slot) {
@@ -454,7 +454,7 @@ pub(crate) fn upgrade_element(
             &[ex],
         );
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     }
@@ -502,7 +502,7 @@ pub(crate) fn upgrade_element(
             v8::tc_scope!(let cb_tc, tc);
             let _ = call_method(cb_tc, el, "connectedCallback", &[]);
             if cb_tc.has_caught() {
-                cb_tc.reset();
+                diting_runtime::tc_reset_safe!(cb_tc);
             }
         }
         if let Some(orig) = deferred_nonce_hide {
@@ -523,7 +523,7 @@ pub(crate) fn upgrade_element(
     crate::webidl::window::face::sync_face_form_one(tc, global, el);
     crate::webidl::window::face::sync_face_disabled_one(tc, el);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -612,7 +612,7 @@ pub(crate) fn fire_disconnected(
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, el, "disconnectedCallback", &[]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }

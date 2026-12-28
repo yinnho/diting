@@ -204,7 +204,7 @@ webidl_cb!(fn cb_emit_cdp_json_cap(scope, global, args) {
         let clean = clone_json_safe(tc, args.get(1), 6);
         let s = v8::json::stringify(tc, clean).map(|v| v.to_rust_string_lossy(tc));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             "{}".to_string()
         } else {
             s.unwrap_or_else(|| "{}".to_string())
@@ -565,7 +565,7 @@ webidl_cb!(fn cb_fn_to_string(scope, args, mut rv) -> Option<()> {
             return None;
         }
         let ex = tc.exception();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         ex
     };
     if let Some(ex) = caught {

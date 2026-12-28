@@ -571,7 +571,7 @@ fn checkbox_commit_native_direct(
                 let _ = crate::native::event_target::dispatch_maybe_direct(tc, global, el, ev);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -866,7 +866,7 @@ fn run_single_activation_behavior(
                             let rect = call_method(tc, act_el, "getBoundingClientRect", &[])
                                 .and_then(as_obj);
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                             }
                             rect.map(|r| {
                                 let l = get_prop(tc, r, "left")
@@ -904,7 +904,7 @@ fn run_single_activation_behavior(
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, form, "requestSubmit", &[act_el.into()]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
                 if is_img_input {
                     let undef = v8::undefined(tc);
@@ -973,7 +973,7 @@ fn run_single_activation_behavior(
                     }
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if !allow_default {
@@ -1000,7 +1000,7 @@ fn run_single_activation_behavior(
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, target, mth, &[opts.into()]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }

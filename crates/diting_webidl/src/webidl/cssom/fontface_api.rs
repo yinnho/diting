@@ -95,7 +95,7 @@ fn current_base_url(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Obje
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     "about:blank".to_string()
 }

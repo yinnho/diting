@@ -198,7 +198,7 @@ fn adopted_set_host_attr(
         v8::tc_scope!(let tc, scope);
         set_prop_str(tc, host, "_ditingCssHost", &next);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     {
@@ -211,7 +211,7 @@ fn adopted_set_host_attr(
             let _ = call_method(tc, host, "removeAttribute", &[ak.into()]);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }

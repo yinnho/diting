@@ -636,7 +636,7 @@ fn drain_body_inner<'s>(
     let reader_v = call_method(&mut tc, stream, "getReader", &[]);
     if tc.has_caught() {
         let exc = tc.exception();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         if let Some(exc) = exc {
             resolver.reject(&tc, exc);
         }
@@ -682,7 +682,7 @@ fn drain_body_inner<'s>(
             crate::webidl::streams::streams_reader::rs_read_internal_null_proto(&mut tc, global, r);
         if tc.has_caught() {
             let exc = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             if let Some(exc) = exc {
                 resolver.reject(&tc, exc);
             }
@@ -699,7 +699,7 @@ fn drain_body_inner<'s>(
         let read_p = call_method(&mut tc, reader, "read", &[]);
         if tc.has_caught() {
             let exc = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             if let Some(exc) = exc {
                 resolver.reject(&tc, exc);
             }
@@ -712,7 +712,7 @@ fn drain_body_inner<'s>(
                 let _ = call_method(&mut tc, po, "then", &[step_fn.into(), rej_fn.into()]);
                 if tc.has_caught() {
                     let exc = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     if let Some(exc) = exc {
                         resolver.reject(&tc, exc);
                     }
@@ -1345,7 +1345,7 @@ webidl_cb!(fn cb_body_proxy_step(scope, args) -> Option<()> {
                 if !tc.has_caught() {
                     val = cloned;
                 } else {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }

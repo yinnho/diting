@@ -749,7 +749,7 @@ webidl_cb!(pub(crate) fn cb_async_step(scope, args, mut rv) -> Option<()> {
                 v8::tc_scope!(let tc, scope);
                 let b = boot_worker(tc, global, slot, worker);
                 if let Some(exc) = tc.exception() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     log_console_error(tc, global, exc);
                     fire_worker_error(tc, global, worker, exc);
                 }

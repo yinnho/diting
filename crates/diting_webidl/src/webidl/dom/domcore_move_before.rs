@@ -890,7 +890,7 @@ webidl_cb!(
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, owner_el, "removeAttributeNode", &[node.into()]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if let Some(slot_o) =

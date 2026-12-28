@@ -88,7 +88,7 @@ fn fs_record_rt_once(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -176,7 +176,7 @@ fn fs_fire_abort_op(
         let _ = call_method(tc, p_obj, "catch", &[noop.into()]);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -191,7 +191,7 @@ fn fs_on_abort(
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, ctrl, "error", &[err]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }
@@ -305,7 +305,7 @@ webidl_cb!(fn cb_fs_pull_ok(scope, global, args) -> Option<()> {
             let z = v8::Integer::new(tc, 0);
             let _ = call_method(tc, byob, "respond", &[z.into()]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -503,7 +503,7 @@ pub(crate) fn make_streaming_fetch_body<'s>(
                 let _ = call_method(tc, po, "then", &[on_ok.into(), noop.into()]);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         return stream_obj.into();
@@ -636,7 +636,7 @@ pub(crate) fn build_validated_fetch_req<'s>(
                 let m = v8_str(tc, "Failed to construct 'Request'");
                 v8::Exception::type_error(tc, m)
             });
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             if let Some(eo) = as_obj(ex)
                 && let Some(msg) = prop_str(tc, eo, "message")
                 && let Some(stripped) =

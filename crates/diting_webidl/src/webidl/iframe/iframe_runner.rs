@@ -667,7 +667,7 @@ pub(crate) fn boot_iframe_parser_images_in_with_barrier(
     let Some(list) = call_method(tc, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return 0;
     };
@@ -705,7 +705,7 @@ pub(crate) fn boot_iframe_parser_images_in_with_barrier(
         crate::webidl::html::htmlelem_img_win::trigger_img_load(tc, global, img);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     booted
 }
@@ -1096,7 +1096,7 @@ pub(crate) fn eval_in_frame<'s>(
         );
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None

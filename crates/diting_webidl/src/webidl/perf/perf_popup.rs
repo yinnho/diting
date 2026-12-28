@@ -105,7 +105,7 @@ fn is_same_origin_url(
         .and_then(|u| get_prop(tc, u, "origin"))
         .is_some_and(|uo| uo.strict_equals(loc_origin));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return false;
     }
     ok
@@ -152,7 +152,7 @@ fn sync_same_origin_popup_handle(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -390,7 +390,7 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
                     }
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if let Some(resolver) = v8::PromiseResolver::new(scope) {
@@ -554,7 +554,7 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
                     let _ = cb.call(tc, h.into(), &[ev.into()]);
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if let Some(arr) = idx_arr(scope, pst, PST_LOAD_LISTENERS) {
@@ -572,7 +572,7 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
                         let _ = f.call(tc, h.into(), &[ev.into()]);
                     }
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                 }
             }
@@ -931,7 +931,7 @@ pub(crate) fn create_aux_popup_window_with_opener<'s>(
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -1044,7 +1044,7 @@ webidl_cb!(fn cb_popup_open_wrap(scope, global, args, mut rv) -> Option<()> {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         return None;
@@ -1288,7 +1288,7 @@ webidl_cb!(fn cb_popup_open_wrap(scope, global, args, mut rv) -> Option<()> {
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 
@@ -1319,6 +1319,6 @@ pub(crate) fn wrap_window_open_for_popups(scope: &mut v8::PinScope<'_, '_>) {
         set_prop(tc, global, "open", wrapped.into());
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }

@@ -403,7 +403,7 @@ fn fire_observer(
             {
                 tc.exception().map(|exc| {
                     let g = v8::Global::new(tc, exc);
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     g
                 })
             } else {

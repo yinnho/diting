@@ -323,7 +323,7 @@ fn dimension_for(
     v8::tc_scope!(let tc, scope);
     let res = call_method(tc, el_o, "getBoundingClientRect", &[]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     let r_obj = res.filter(|v| !v.is_null_or_undefined()).and_then(as_obj)?;
@@ -347,7 +347,7 @@ fn read_inline_prop(
         .map(|s| s.to_rust_string_lossy(tc))
         .unwrap_or_default();
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     // Never leak raw unresolved `var(...)` tokens through the inline fallback.
     if out

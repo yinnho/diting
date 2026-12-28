@@ -795,7 +795,7 @@ fn boot_iframe_written_nested_frames(
     let Some(list) = call_method(tc, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
@@ -833,7 +833,7 @@ fn boot_iframe_written_nested_frames(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 

@@ -527,7 +527,7 @@ webidl_cb!(fn cb_doc_open(scope, args, mut rv) -> Option<()> {
                 let _ = el.set(tc, ik.into(), emp.into());
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -1069,7 +1069,7 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
                         v8::tc_scope!(let tc, scope);
                         let _ = call_method(tc, *el, "adoptedCallback", &[old_d, this_doc.into()]);
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                     }
                 }

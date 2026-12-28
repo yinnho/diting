@@ -682,7 +682,7 @@ webidl_cb!(fn cb_dispatch_trusted_click(scope, global, args, mut rv) {
                                         let _ = call_method(tc2, fel, "dispatchEvent", &[ev_v]);
                                     }
                                     if tc2.has_caught() {
-                                        tc2.reset();
+                                        diting_runtime::tc_reset_safe!(tc2);
                                     }
                                 }
                             }
@@ -727,7 +727,7 @@ webidl_cb!(fn cb_dispatch_trusted_click(scope, global, args, mut rv) {
         }
         if tc.has_caught() {
             threw = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     set_prop(scope, target, "_ditingClickInProgress", fl.into());
@@ -939,7 +939,7 @@ webidl_cb!(fn cb_commit_pre_click_flip(scope, global, args) -> Option<()> {
                 let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -1050,7 +1050,7 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
                             .and_then(|u| get_prop(tc, u, "href"))
                             .map(|v| v.to_rust_string_lossy(tc));
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                             href.clone()
                         } else {
                             res.unwrap_or_else(|| href.clone())
@@ -1123,7 +1123,7 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
                                 .and_then(|u| get_prop(tc, u, "href"))
                                 .map(|v| v.to_rust_string_lossy(tc));
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                                 href.clone()
                             } else {
                                 res.unwrap_or_else(|| href.clone())
@@ -1233,7 +1233,7 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
                                 .and_then(|u| get_prop(tc, u, "href"))
                                 .map(|v| v.to_rust_string_lossy(tc));
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                                 href.clone()
                             } else {
                                 res.unwrap_or_else(|| href.clone())
@@ -1359,7 +1359,7 @@ webidl_cb!(
                     v8::tc_scope!(let tc, scope);
                     let _ = call_method(tc, f, "formResetCallback", &[]);
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                 }
                 continue;

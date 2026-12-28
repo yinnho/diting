@@ -218,7 +218,7 @@ pub struct DocumentScriptPreload {
 }
 
 pub(crate) enum StreamChunkEvent {
-    Chunk(Vec<u8>),
+    Chunk(bytes::Bytes),
     Done,
     Error(String, diting_net::NetFailure),
 }

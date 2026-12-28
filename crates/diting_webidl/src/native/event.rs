@@ -380,7 +380,7 @@ fn event_timestamp_now(scope: &mut v8::PinScope<'_, '_>) -> f64 {
                         v8::tc_scope!(let tc, scope);
                         let res = f.call(tc, p.into(), &[]);
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                             None
                         } else {
                             res.and_then(|n| n.number_value(tc))

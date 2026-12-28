@@ -425,7 +425,7 @@ pub(crate) fn deliver_resize_observations_on_frame(
                     if tc.has_caught() {
                         let exc = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
                         let g = v8::Global::new(tc, exc);
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         Some(g)
                     } else {
                         None
@@ -523,7 +523,7 @@ fn ro_fire_batch(
     let _ = cb.call(tc, this.into(), &[records.into(), this.into()]);
     if tc.has_caught() {
         let exc = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         report_ro_callback_exception(tc, global, cb, exc);
     }
     true

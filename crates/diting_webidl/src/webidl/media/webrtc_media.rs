@@ -465,7 +465,7 @@ fn to_string_strict<'s>(
                 .map(|v| v.to_rust_string_lossy(tc))
                 .unwrap_or_else(|| "Cannot convert value to string".to_string());
             err_msg = Some(msg);
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r
@@ -493,7 +493,7 @@ fn to_number_strict(
                 .map(|v| v.to_rust_string_lossy(tc))
                 .unwrap_or_else(|| "Cannot convert value to number".to_string());
             err_msg = Some(msg);
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r

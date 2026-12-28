@@ -171,7 +171,7 @@ pub(super) fn global_eval_code_opts(
                     )
                 })
                 .unwrap_or((0, 0));
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex.map(|e| (e, line, col))
         } else {
             None

@@ -287,6 +287,43 @@ pub(super) fn finish_blocked_fetch(
     )
 }
 
+/// Snapshot of one live streaming fetch currently held open by a realm
+/// (response headers already arrived so `in_flight` is 0, while the body reader
+/// task or unconsumed `ReadableStream` remains alive on `bg-net-rt`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LiveFetchStreamInfo {
+    pub id: u64,
+    pub url: String,
+    pub method: String,
+    pub status: u16,
+    pub started_ms: u64,
+    pub received_bytes: usize,
+    pub net_done: bool,
+}
+
+pub(crate) fn snapshot_live_streams(
+    streams: &std::collections::HashMap<u64, Arc<LiveFetchStream>>,
+) -> Vec<LiveFetchStreamInfo> {
+    let mut out: Vec<LiveFetchStreamInfo> = streams
+        .iter()
+        .map(|(&id, s)| LiveFetchStreamInfo {
+            id,
+            url: s.url.clone(),
+            method: s.method.clone(),
+            status: s.status,
+            started_ms: (s.started * 1000.0).max(0.0) as u64,
+            received_bytes: s.received_bytes.load(Ordering::Relaxed),
+            net_done: s.net_done.borrow().is_some(),
+        })
+        .collect();
+    out.sort_by_key(|s| s.id);
+    out
+}
+
+/// Abort after this many consecutive 0-byte chunks from a misbehaving peer or
+/// proxy so a broken stream can never spin a `bg-net-rt` worker at 100% CPU.
+const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 64;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_live_fetch_stream(
     mut live: diting_net::wire::Response,
@@ -309,7 +346,9 @@ pub(crate) fn spawn_live_fetch_stream(
     let net_done_tx = net_done.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamChunkEvent>(32);
     tokio::spawn(async move {
+        let _active_stream = super::fetch_ops::fetch_ops_xhr_bg::BgNetActiveGuard::enter_stream();
         let mut net_total: usize = 0;
+        let mut consecutive_empty: usize = 0;
         loop {
             let next = tokio::select! {
                 biased;
@@ -319,13 +358,30 @@ pub(crate) fn spawn_live_fetch_stream(
             match next {
                 Ok(Some(chunk)) => {
                     if chunk.is_empty() {
+                        super::fetch_ops::fetch_ops_xhr_bg::record_bg_stream_empty_chunk();
+                        consecutive_empty += 1;
+                        if consecutive_empty >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
+                            super::fetch_ops::fetch_ops_xhr_bg::record_bg_stream_empty_abort();
+                            let _ = net_done_tx.send(Some(net_total));
+                            let _ = tx
+                                .send(StreamChunkEvent::Error(
+                                    "fetch stream aborted after consecutive empty chunks"
+                                        .to_string(),
+                                    diting_net::NetFailure::Other,
+                                ))
+                                .await;
+                            break;
+                        }
+                        tokio::task::yield_now().await;
                         continue;
                     }
+                    consecutive_empty = 0;
+                    super::fetch_ops::fetch_ops_xhr_bg::record_bg_stream_chunk(chunk.len());
                     net_total = net_total.saturating_add(chunk.len());
                     let send_ok = tokio::select! {
                         biased;
                         _ = abort_rx.wait_for(|v| *v) => false,
-                        res = tx.send(StreamChunkEvent::Chunk(chunk.to_vec())) => res.is_ok(),
+                        res = tx.send(StreamChunkEvent::Chunk(chunk)) => res.is_ok(),
                     };
                     if !send_ok {
                         break;
@@ -632,7 +688,7 @@ pub(crate) async fn handle_stream_op(
             }
             Ok(FetchStreamReply {
                 done: Some(coalesced_done),
-                chunk: Some(chunk),
+                chunk: Some(chunk.to_vec()),
                 ..FetchStreamReply::default()
             })
         }
@@ -782,5 +838,43 @@ mod tests {
             .unwrap();
         assert_eq!(second_reply.done, Some(true));
         assert_eq!(second_reply.error, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_live_streams_reports_open_stream_metadata() {
+        let (aborted, _) = tokio::sync::watch::channel(false);
+        let (net_done, _) = tokio::sync::watch::channel::<Option<usize>>(None);
+        let (_tx, rx) = tokio::sync::mpsc::channel::<StreamChunkEvent>(4);
+        let ls = Arc::new(LiveFetchStream {
+            channel: tokio::sync::Mutex::new(Some(StreamChannelState { rx, peeked: None })),
+            aborted,
+            net_done,
+            recorded: std::sync::atomic::AtomicBool::new(false),
+            bytes: tokio::sync::Mutex::new(Vec::new()),
+            received_bytes: std::sync::atomic::AtomicUsize::new(128),
+            body_limit: 1024 * 1024,
+            url: "https://shop.example/stream".to_string(),
+            method: "GET".to_string(),
+            status: 200,
+            response_headers: std::collections::HashMap::new(),
+            request_headers: std::collections::HashMap::new(),
+            final_url: "https://shop.example/stream".to_string(),
+            redirects: Vec::new(),
+            started: 1_700_000_000.0,
+            post_data: None,
+            intercept_row_id: None,
+            worker_wid: None,
+            http_cache: None,
+            cache_meta: None,
+        });
+        let mut map = std::collections::HashMap::new();
+        map.insert(7, ls);
+        let snap = snapshot_live_streams(&map);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, 7);
+        assert_eq!(snap[0].url, "https://shop.example/stream");
+        assert_eq!(snap[0].status, 200);
+        assert_eq!(snap[0].received_bytes, 128);
+        assert!(!snap[0].net_done);
     }
 }

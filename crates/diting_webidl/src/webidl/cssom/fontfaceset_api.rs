@@ -364,7 +364,7 @@ pub(crate) fn sync_ffs_ready_state(
             v8::tc_scope!(let tc, scope);
             let _ = res_fn.call(tc, undef, &[ffs_v]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -468,7 +468,7 @@ pub(crate) fn demand_load_used_css_fonts(
                 let _ = pr.then2(tc, noop, noop);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -488,7 +488,7 @@ pub(crate) fn trigger_demand_font_loads_for_doc(
         v8::tc_scope!(let tc, scope);
         let v = doc.get(tc, fk.into());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             v
@@ -591,7 +591,7 @@ fn dispatch_ffs_event(
         .and_then(|c| c.new_instance(tc, &[tv.into()]))
     else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
@@ -607,7 +607,7 @@ fn dispatch_ffs_event(
     );
     let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 

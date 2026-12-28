@@ -814,7 +814,7 @@ webidl_cb!(fn cb_ms_method(scope, global, args, mut rv) {
                 v8::tc_scope!(let tc, scope);
                 dispatch_ev(tc, global, el, "resize");
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }

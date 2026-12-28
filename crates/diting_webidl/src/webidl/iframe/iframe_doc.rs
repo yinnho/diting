@@ -757,7 +757,7 @@ fn iframe_root_matches_fast(
     v8::tc_scope!(let tc, scope);
     let m = call_method(tc, root, "matches", &[sel_v]).is_some_and(|v| v.boolean_value(tc));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return false;
     }
     m

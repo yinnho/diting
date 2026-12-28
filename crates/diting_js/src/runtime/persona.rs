@@ -24,7 +24,7 @@ impl JsRuntime {
             diting_webidl::global_priv_set(tc, g, b"diting#g:hw_plat", uv.into());
             let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:setPersona", &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -41,7 +41,7 @@ impl JsRuntime {
             let arg = v8::Integer::new_from_unsigned(tc, s32);
             let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:setFpSeed", &[arg.into()]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }

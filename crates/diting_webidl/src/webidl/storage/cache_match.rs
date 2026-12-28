@@ -45,7 +45,7 @@ pub(crate) fn normalize_req<'s>(
     v8::tc_scope!(let tc, scope);
     let r = rc.new_instance(tc, &[input]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     r

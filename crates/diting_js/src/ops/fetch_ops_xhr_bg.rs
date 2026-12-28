@@ -9,6 +9,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::super::fetch_intercept::run_sync_walk_with_intercept;
 use super::super::fetch_types::{FetchOpPayload, FetchOpResponse};
@@ -19,6 +20,83 @@ use super::{
     rekey_js_network_row, replay_fetch_failures,
 };
 use diting_runtime::state::OpState;
+
+/// Process-wide live telemetry for the shared `bg-net-rt` background Tokio
+/// runtime so `/health` and diagnostics can tell whether `bg-net-rt` is actively
+/// pumping streaming fetches or walks even after response headers dropped
+/// `in_flight` to zero.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct BgNetStats {
+    pub active_walks: usize,
+    pub active_sync_xhr: usize,
+    pub active_streams: usize,
+    pub total_walks: u64,
+    pub total_sync_xhr: u64,
+    pub total_streams: u64,
+    pub total_stream_chunks: u64,
+    pub total_stream_bytes: u64,
+    pub empty_chunks_seen: u64,
+    pub empty_chunk_aborts: u64,
+}
+
+static BG_NET_ACTIVE_WALKS: AtomicUsize = AtomicUsize::new(0);
+static BG_NET_ACTIVE_SYNC_XHR: AtomicUsize = AtomicUsize::new(0);
+static BG_NET_ACTIVE_STREAMS: AtomicUsize = AtomicUsize::new(0);
+static BG_NET_TOTAL_WALKS: AtomicU64 = AtomicU64::new(0);
+static BG_NET_TOTAL_SYNC_XHR: AtomicU64 = AtomicU64::new(0);
+static BG_NET_TOTAL_STREAMS: AtomicU64 = AtomicU64::new(0);
+static BG_NET_TOTAL_STREAM_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static BG_NET_TOTAL_STREAM_BYTES: AtomicU64 = AtomicU64::new(0);
+static BG_NET_EMPTY_CHUNKS_SEEN: AtomicU64 = AtomicU64::new(0);
+static BG_NET_EMPTY_CHUNK_ABORTS: AtomicU64 = AtomicU64::new(0);
+
+pub struct BgNetActiveGuard(&'static AtomicUsize);
+
+impl BgNetActiveGuard {
+    fn enter(active: &'static AtomicUsize, total: &'static AtomicU64) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        total.fetch_add(1, Ordering::Relaxed);
+        Self(active)
+    }
+
+    pub(crate) fn enter_stream() -> Self {
+        Self::enter(&BG_NET_ACTIVE_STREAMS, &BG_NET_TOTAL_STREAMS)
+    }
+}
+
+impl Drop for BgNetActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn record_bg_stream_chunk(len: usize) {
+    BG_NET_TOTAL_STREAM_CHUNKS.fetch_add(1, Ordering::Relaxed);
+    BG_NET_TOTAL_STREAM_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn record_bg_stream_empty_chunk() {
+    BG_NET_EMPTY_CHUNKS_SEEN.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_bg_stream_empty_abort() {
+    BG_NET_EMPTY_CHUNK_ABORTS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn bg_net_stats() -> BgNetStats {
+    BgNetStats {
+        active_walks: BG_NET_ACTIVE_WALKS.load(Ordering::Relaxed),
+        active_sync_xhr: BG_NET_ACTIVE_SYNC_XHR.load(Ordering::Relaxed),
+        active_streams: BG_NET_ACTIVE_STREAMS.load(Ordering::Relaxed),
+        total_walks: BG_NET_TOTAL_WALKS.load(Ordering::Relaxed),
+        total_sync_xhr: BG_NET_TOTAL_SYNC_XHR.load(Ordering::Relaxed),
+        total_streams: BG_NET_TOTAL_STREAMS.load(Ordering::Relaxed),
+        total_stream_chunks: BG_NET_TOTAL_STREAM_CHUNKS.load(Ordering::Relaxed),
+        total_stream_bytes: BG_NET_TOTAL_STREAM_BYTES.load(Ordering::Relaxed),
+        empty_chunks_seen: BG_NET_EMPTY_CHUNKS_SEEN.load(Ordering::Relaxed),
+        empty_chunk_aborts: BG_NET_EMPTY_CHUNK_ABORTS.load(Ordering::Relaxed),
+    }
+}
 
 pub(crate) fn shared_xhr_bg_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     static SYNC_XHR_RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
@@ -103,6 +181,7 @@ pub(crate) fn spawn_bg_fetch_walk(
         (None, None)
     };
     rt.spawn(async move {
+        let _active_guard = BgNetActiveGuard::enter(&BG_NET_ACTIVE_WALKS, &BG_NET_TOTAL_WALKS);
         let _keepalive_permit = keepalive_permit;
         let run_walk = async {
             if let Some(ms) = effective_timeout_ms {
@@ -256,6 +335,8 @@ pub(crate) fn run_sync_xhr_driver(
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let walk_budget = std::time::Duration::from_millis(timeout_ms.saturating_add(1_000));
     rt.spawn(async move {
+        let _active_guard =
+            BgNetActiveGuard::enter(&BG_NET_ACTIVE_SYNC_XHR, &BG_NET_TOTAL_SYNC_XHR);
         let _permit = permit;
         let result = tokio::select! {
             r = run_sync_walk_with_intercept(&mut deps) => r,

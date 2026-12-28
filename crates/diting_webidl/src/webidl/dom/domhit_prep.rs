@@ -745,7 +745,7 @@ fn prepare_stylesheet_link(
                 .and_then(|o| get_prop(tc, o, "message"))
                 .map(|v| v.to_rust_string_lossy(tc))
                 .unwrap_or_default();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             Err(msg)
         } else {
             Ok(r)

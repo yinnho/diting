@@ -725,8 +725,13 @@ fn invoke_lock_cb_and_release(
         v8::tc_scope!(let tc, scope);
         let ret = cb.call(tc, global.into(), &[lock_v]);
         if tc.has_caught() {
+            if tc.has_terminated() || tc.is_execution_terminating() {
+                let _ = tc.rethrow();
+                release_now(tc);
+                return;
+            }
             let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             release_now(tc);
             let _ = rej_fn.call(tc, global.into(), &[ex]);
             return;

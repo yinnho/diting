@@ -291,7 +291,7 @@ fn ws_fire_abort_signal(
             let _ = call_method(tc, ac, "abort", &[reason]);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }

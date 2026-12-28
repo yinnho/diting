@@ -34,7 +34,7 @@ webidl_cb!(pub(crate) fn cb_ctx_statechange_mt(scope, global, args, mut rv) -> O
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     } else {
         let ctx = idx_obj(scope, cfg, 1)?;
@@ -48,7 +48,7 @@ webidl_cb!(pub(crate) fn cb_ctx_statechange_mt(scope, global, args, mut rv) -> O
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, ctx, "dispatchEvent", &[ev.into()]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }

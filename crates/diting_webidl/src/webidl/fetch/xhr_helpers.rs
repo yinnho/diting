@@ -436,7 +436,7 @@ pub(crate) fn parse_xhr_document<'s>(
         return v8::null(tc).into();
     };
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return v8::null(tc).into();
     }
     if is_xml {
@@ -606,7 +606,7 @@ pub(crate) fn xhr_validate_open_url(
         };
         let caught = tc.has_caught();
         if caught {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         inst.is_some() && !caught
     };

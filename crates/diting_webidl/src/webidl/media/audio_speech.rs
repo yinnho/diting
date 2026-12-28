@@ -349,7 +349,7 @@ fn speech_fire(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -373,7 +373,7 @@ webidl_cb!(fn cb_speech_timer(scope, global, args) -> Option<()> {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         1 => {

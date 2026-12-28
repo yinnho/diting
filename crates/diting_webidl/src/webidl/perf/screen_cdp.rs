@@ -343,7 +343,7 @@ fn dispatch_vv_event(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -594,7 +594,7 @@ webidl_cb!(fn cb_install_vp_accessors(scope, global, args) {
         d.set_configurable(true);
         let _ = global.define_property(tc, k.into(), &d);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 });
@@ -874,14 +874,14 @@ fn cdp_dispatch_resize_and_mq_flush(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     {
         v8::tc_scope!(let tc, scope);
         let _ = priv_call(tc, global, b"diting#g:mqFlush", &[]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }
@@ -1073,7 +1073,7 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             v8::tc_scope!(let tc, scope);
             let _ = priv_call(tc, global, b"diting#g:mqFlush", &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         3 => {
@@ -1087,7 +1087,7 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
                     .and_then(|s| v8::json::parse(tc, s))
                     .and_then(as_arr);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else {
                     parsed
@@ -1141,7 +1141,7 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             v8::tc_scope!(let tc, scope);
             let _ = priv_call(tc, global, b"diting#g:mqFlush", &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         4 => {

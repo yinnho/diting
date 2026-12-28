@@ -798,7 +798,7 @@ impl JsRuntime {
                 None
             };
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             diting_webidl::global_priv_delete(tc, g, b"diting#g:install_all");
             err

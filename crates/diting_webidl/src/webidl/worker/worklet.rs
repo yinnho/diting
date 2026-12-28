@@ -252,7 +252,7 @@ fn compile_worklet_module_once(
                 let parsed = v8::json::parse(tc, s);
                 if tc.has_caught() || parsed.is_none() {
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                     return Err("Invalid JSON module".to_string());
                 }
@@ -805,7 +805,7 @@ webidl_cb!(fn cb_worklet_add_module(scope, global, args, mut rv) {
                 let m = v8_str(tc, "Invalid moduleURL");
                 v8::Exception::type_error(tc, m)
             });
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             rv_opt(&mut rv, promise_reject(tc, global, ex));
             return;
         };
@@ -1000,7 +1000,7 @@ webidl_cb!(fn cb_worklet_step(scope, global, args, mut rv) -> Option<()> {
                     &[t0, uv.into(), iv.into(), res.into()],
                 );
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if !ok || csp_blocked {
@@ -1248,7 +1248,7 @@ webidl_cb!(fn cb_audio_worklet_node_ctor(scope, args, mut rv) -> Option<()> {
         v8::tc_scope!(let tc, wscope);
         let created = ctor.new_instance(tc, &[opt_v]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             created.map(|obj| v8::Global::new(tc, obj))

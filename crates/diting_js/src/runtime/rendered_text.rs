@@ -90,7 +90,7 @@ fn veil_text_walk(
             .call(tc, global.into(), &[node.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return None;
         }
         r
@@ -167,7 +167,7 @@ fn collect_frames<'s>(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     out
@@ -188,7 +188,7 @@ fn add_frames_text(
             v8::tc_scope!(let tc, scope);
             let c = diting_webidl::get_iframe_doc(tc, frame);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 c
@@ -229,7 +229,7 @@ impl JsRuntime {
                     .and_then(|el| get_str_opt(tc, el, "innerText"))
                     .unwrap_or_default();
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     return String::new();
                 }
                 return res;
@@ -239,7 +239,7 @@ impl JsRuntime {
                 .and_then(|body| get_str_opt(tc, body, "innerText"))
                 .unwrap_or_default();
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
 
             add_frames_text(tc, doc, 0, &mut b);
@@ -277,7 +277,7 @@ impl JsRuntime {
                                 }
                             }
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                             }
                         }
                     let lprobe = trim_probe(&lt);
@@ -316,7 +316,7 @@ impl JsRuntime {
                                 continue;
                             }
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                                 continue;
                             }
                             let Some(bcs) = f
@@ -324,7 +324,7 @@ impl JsRuntime {
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                             else {
                                 if tc.has_caught() {
-                                    tc.reset();
+                                    diting_runtime::tc_reset_safe!(tc);
                                 }
                                 continue;
                             };
@@ -352,7 +352,7 @@ impl JsRuntime {
                 b = format!("{title}\n{b}");
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             b
         })
@@ -382,7 +382,7 @@ impl JsRuntime {
                 &[e, fv.into()],
             );
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -404,7 +404,7 @@ impl JsRuntime {
                 let _ = report.call(tc, global.into(), &[err, fv.into()]);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -431,7 +431,7 @@ impl JsRuntime {
                 .is_some()
                 && !tc.has_caught();
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             ok
         })
@@ -508,7 +508,7 @@ impl JsRuntime {
                         .call(ctc, global.into(), &[n.into()])
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                     if ctc.has_caught() {
-                        ctc.reset();
+                        diting_runtime::tc_reset_safe!(ctc);
                     } else if let Some(cs) = cs {
                         let disp = get_str_opt(ctc, cs, "display");
                         let vis = get_str_opt(ctc, cs, "visibility");
@@ -534,7 +534,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             let trimmed = acc.trim().to_ascii_lowercase();
             if trimmed.is_empty() || trimmed.chars().count() > 300 {
@@ -630,7 +630,7 @@ impl JsRuntime {
                     add(&dv);
                 }
                 if otc.has_caught() {
-                    otc.reset();
+                    diting_runtime::tc_reset_safe!(otc);
                 }
             }
             if let Some(app) = get_obj(tc, global, "PDFViewerApplication") {
@@ -642,7 +642,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             out
         });

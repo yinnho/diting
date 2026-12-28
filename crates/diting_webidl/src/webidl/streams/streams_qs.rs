@@ -319,13 +319,13 @@ pub(crate) fn compute_chunk_size<'s>(
         let sv = sfn.call(tc, undef, &[chunk]);
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             (None, ex)
         } else if let Some(v) = sv {
             let nv = v.to_number(tc);
             if tc.has_caught() {
                 let ex = tc.exception();
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 (None, ex)
             } else {
                 (nv.map(|n| n.value()), None)
@@ -659,7 +659,7 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                         v8::tc_scope!(let tc, scope);
                         let _ = call_method(tc, c, "close", &[]);
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                     }
                 }
@@ -674,7 +674,7 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                                 let _ = call_method(tc, br, "respond", &[z.into()]);
                             }
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                             }
                         }
                     }
@@ -684,7 +684,7 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                             let z = v8::Integer::new(tc, 0);
                             let _ = call_method(tc, br, "respond", &[z.into()]);
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                             }
                         }
                     }
@@ -696,7 +696,7 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                                 let z = v8::Integer::new(tc, 0);
                                 let _ = call_method(tc, br, "respond", &[z.into()]);
                                 if tc.has_caught() {
-                                    tc.reset();
+                                    diting_runtime::tc_reset_safe!(tc);
                                 }
                             }
                         }
@@ -733,14 +733,14 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                             let _ = call_method(tc, c, "enqueue", &[val]);
                         }
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                     }
                     if !oth_c && let Some(c) = oth_ctrl {
                         v8::tc_scope!(let tc, scope);
                         let _ = call_method(tc, c, "enqueue", &[cloned_other]);
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                     }
                 } else {
@@ -753,14 +753,14 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                         v8::tc_scope!(let tc, scope);
                         let _ = call_method(tc, c, "enqueue", &[val]);
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                     }
                     if !canceled2 && let Some(c) = c2 {
                         v8::tc_scope!(let tc, scope);
                         let _ = call_method(tc, c, "enqueue", &[val2]);
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                     }
                 }
@@ -1131,7 +1131,7 @@ pub(crate) fn transfer_array_buffer<'s>(
             let m = v8_str(tc, "ArrayBuffer is not detachable");
             v8::Exception::type_error(tc, m)
         });
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return Err(ex);
     }
     transferred.ok_or_else(|| {

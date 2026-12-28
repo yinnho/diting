@@ -206,7 +206,7 @@ fn collect_iframe_csp_policies(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     let low_url = iframe_url.trim().to_ascii_lowercase();
@@ -240,7 +240,7 @@ webidl_cb!(pub(crate) fn cb_iframe_ws_spv_microtask(scope, global, args) -> Opti
     let ty = v8_str(tc, "securitypolicyviolation");
     let Some(ev) = ctor.new_instance(tc, &[ty.into(), init.into()]) else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return None;
     };
@@ -249,7 +249,7 @@ webidl_cb!(pub(crate) fn cb_iframe_ws_spv_microtask(scope, global, args) -> Opti
     if let Some(idoc) = prop_obj(tc, iwin, "document") {
         let _ = call_method(tc, idoc, "dispatchEvent", &[ev.into()]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         stopped = prop_bool(tc, ev, "cancelBubble");
     }
@@ -257,7 +257,7 @@ webidl_cb!(pub(crate) fn cb_iframe_ws_spv_microtask(scope, global, args) -> Opti
         let et = crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(tc, global, iwin);
         let _ = call_method(tc, et, "dispatchEvent", &[ev.into()]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     crate::webidl::iframe::iframe_nav::restore_incumbent_window(tc, global, saved);

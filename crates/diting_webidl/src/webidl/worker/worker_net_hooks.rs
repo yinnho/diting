@@ -44,7 +44,7 @@ fn resolve_against_worker(
         .and_then(|u| get_prop(tc, u, "href"))
         .map(|v| v.to_rust_string_lossy(tc));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return s;
     }
     resolved.unwrap_or(s)
@@ -100,7 +100,7 @@ fn wire_wrapped_ctor_proto(
         .unwrap_or_else(|| orig_ctor.into());
     let _ = wrapped.set_prototype(tc, target_proto);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -210,7 +210,7 @@ webidl_cb!(fn cb_worker_fetch(scope, global, args, mut rv) -> Option<()> {
                             let m = v8_str(tc, "Invalid URL");
                             v8::Exception::type_error(tc, m)
                         });
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         Err(ex)
                     } else {
                         Ok(res.unwrap_or(target))
@@ -321,7 +321,7 @@ webidl_cb!(fn cb_xhr_csp_fail_task(scope, global, args) -> Option<()> {
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 });
 
@@ -429,7 +429,7 @@ webidl_cb!(fn cb_worker_xhr_ctor(scope, global, args, mut rv) -> Option<()> {
                 )
                 .unwrap_or(false);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             if !ok {
                 set_prop(tc, xhr, "__diting_worker_wid", wv.into());
@@ -494,7 +494,7 @@ fn install_worker_xhr(
                     &[worker_proto.into(), k, desc.into()],
                 );
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -512,7 +512,7 @@ fn install_worker_xhr(
             let _ =
                 worker_proto.define_own_property(tc, k.into(), f.into(), PropertyAttribute::NONE);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         if let Some(orig_send) = prop_fn(scope, orig_proto, "send") {
@@ -525,7 +525,7 @@ fn install_worker_xhr(
             let _ =
                 worker_proto.define_own_property(tc, k.into(), f.into(), PropertyAttribute::NONE);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         let type_k = v8_str(scope, "responseType");
@@ -566,7 +566,7 @@ fn install_worker_xhr(
             PropertyAttribute::DONT_ENUM,
         );
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     wire_wrapped_ctor_proto(scope, wrapped, worker_proto.into(), orig_xhr);
@@ -695,7 +695,7 @@ webidl_cb!(fn cb_worker_nested_ctor(scope, global, args, mut rv) -> Option<()> {
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, co, "terminate", &[]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
     }
@@ -848,7 +848,7 @@ pub(crate) fn attach_worker_network_wrappers_native(
                     PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE,
                 );
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -917,7 +917,7 @@ webidl_cb!(fn cb_bw_remap_fn(scope, args, mut rv) -> Option<()> {
         let res = orig.call(tc, args.this().into(), &fwd);
         if tc.has_caught() {
             let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             Err(ex)
         } else {
             Ok(res)
@@ -958,7 +958,7 @@ webidl_cb!(fn cb_bw_ctor_proxy(scope, global, args, mut rv) -> Option<()> {
         let res = reflect_construct(tc, global, orig, &fwd, orig.into());
         if tc.has_caught() {
             let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             Err(ex)
         } else {
             Ok(res)
@@ -1053,7 +1053,7 @@ fn wrap_proto_accessors_in_realm(
                 &[dst_proto.into(), k, desc.into()],
             );
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }

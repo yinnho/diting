@@ -459,7 +459,7 @@ webidl_cb!(fn cb_notif_ctor(scope, args, mut rv) {
                 Some(v) => Ok(v),
                 None => {
                     let exc = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     let msg = exc
                         .and_then(as_obj)
                         .and_then(|eo| {

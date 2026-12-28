@@ -111,7 +111,7 @@ pub(crate) fn sync_face_form_one(
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, el, "formAssociatedCallback", &[cur]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }
@@ -131,7 +131,7 @@ pub(crate) fn sync_face_disabled_one(scope: &mut v8::PinScope<'_, '_>, el: Local
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, el, "formDisabledCallback", &[bv.into()]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }
@@ -465,7 +465,7 @@ pub(crate) fn adopt_node_impl<'s>(
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, el, "adoptedCallback", &[old_d, new_doc.into()]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -496,7 +496,7 @@ pub(crate) fn connect_upgraded_ces_in_foreign_doc(
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, el, "connectedCallback", &[]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }

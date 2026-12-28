@@ -907,7 +907,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_into_view(scope, args, mut rv) {
             let pk = v8_str(tc, prop);
             let Some(v) = o.get(tc, pk.into()) else {
                 if let Some(exc) = tc.exception() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     rv_opt(&mut rv, promises::make_rejected_promise(tc, exc));
                 }
                 return;
@@ -915,7 +915,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_into_view(scope, args, mut rv) {
             if !v.is_undefined() {
                 let Some(s) = v.to_string(tc) else {
                     if let Some(exc) = tc.exception() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         rv_opt(&mut rv, promises::make_rejected_promise(tc, exc));
                     }
                     return;

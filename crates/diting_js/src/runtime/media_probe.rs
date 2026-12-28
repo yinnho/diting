@@ -192,7 +192,7 @@ fn qsa<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return Vec::new();
     };
@@ -354,7 +354,7 @@ fn scan_media_root(
             v8::tc_scope!(let tc, scope);
             let d = diting_webidl::get_iframe_doc(tc, f);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 d
@@ -438,7 +438,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             out
         })
@@ -463,7 +463,7 @@ impl JsRuntime {
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             else {
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
                 return Vec::new();
             };
@@ -497,7 +497,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             out
         })

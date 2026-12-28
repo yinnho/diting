@@ -178,7 +178,7 @@ pub(crate) fn call_op_raw<'s>(
             Some(v) if !tc.has_caught() => Ok(v),
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }
@@ -202,7 +202,7 @@ pub(crate) fn val_to_str<'s>(
         Some(s) => Ok(s.to_rust_string_lossy(tc)),
         None => {
             let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             Err(ex)
         }
     }
@@ -272,7 +272,7 @@ pub(crate) fn enforce_opt_ulong<'s>(
             Some(n) => Ok(n),
             None => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }
@@ -424,7 +424,7 @@ pub(crate) fn read_usages_arg<'s>(
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
                 let g = v8::Global::new(tc, ex);
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(g)
             }
         }
@@ -457,7 +457,7 @@ webidl_cb!(fn cb_offthread_ok(scope, args) -> Option<()> {
             }
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 resolver.reject(tc, ex);
             }
         }
@@ -522,7 +522,7 @@ pub(crate) fn off_thread_promise<'s>(
             Some(v) if !tc.has_caught() => Ok(v),
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }
@@ -657,7 +657,7 @@ pub(crate) fn normalize_algo<'s>(
             Some(v) if !tc.has_caught() => Ok(v),
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }
@@ -787,7 +787,7 @@ pub(crate) fn enforce_int_member<'s>(
             Some(v) if !tc.has_caught() => Ok(v),
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }
@@ -798,7 +798,7 @@ pub(crate) fn enforce_int_member<'s>(
             Some(n) => Ok(n),
             None => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 Err(ex)
             }
         }

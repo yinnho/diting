@@ -200,7 +200,7 @@ pub fn dispatch_shared_worker_connect_port(
             if let Some(e) = ex {
                 stamp_direct_script_err_loc(tc, e, msg, &script_url);
             }
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None

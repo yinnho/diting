@@ -630,7 +630,7 @@ fn record_worker_top_script_timing(
         &[t0v.into(), uv.into(), iv.into(), parsed.into()],
     );
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 

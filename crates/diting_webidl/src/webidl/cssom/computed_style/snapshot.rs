@@ -285,7 +285,7 @@ pub(super) fn refresh_rendered(
         }
         set_prop(tc, snapshot, "rendered", obj.into());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }

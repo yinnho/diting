@@ -564,7 +564,7 @@ fn compile_and_register_iframe_module(
                         let m = v8_str(tc, "Failed to parse JSON module");
                         v8::Exception::syntax_error(tc, m)
                     });
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     return Err(v8::Global::new(tc, ex));
                 }
                 parsed.unwrap()

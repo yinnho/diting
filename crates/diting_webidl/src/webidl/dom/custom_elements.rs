@@ -156,7 +156,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     }
                     _ => {
                         let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         Some(ex)
                     }
                 }
@@ -190,7 +190,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                 let _ = call_method(tc, this, "_defineInner", &[name_v, cls, opts]);
                 if tc.has_caught() {
                     let ex = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     ex
                 } else {
                     None
@@ -254,7 +254,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     }
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             if let Some(wdr) = prop_obj(scope, this, "_whenDefinedResolvers")

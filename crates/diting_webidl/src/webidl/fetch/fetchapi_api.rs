@@ -157,7 +157,7 @@ pub(crate) fn parse_url<'s>(
         let b_js: Local<v8::Value> = v8::String::new(&tc, &base).unwrap().into();
         let inst = url_ctor.and_then(|f| f.new_instance(&tc, &[s_js, b_js]));
         if tc.has_caught() || inst.is_none() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             inst
@@ -471,7 +471,7 @@ webidl_cb!(fn cb_body_async_method(scope, args, mut rv) -> Option<()> {
     };
     let Some(s) = slot else {
         if let Some(exc) = tc.exception() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             if let Some(res) = v8::PromiseResolver::new(&tc) {
                 res.reject(&tc, exc);
                 rv.set(res.get_promise(&tc).into());
@@ -541,7 +541,7 @@ webidl_cb!(fn cb_body_async_method(scope, args, mut rv) -> Option<()> {
     let p_opt = consume_body(&mut tc, rec, method, cls);
     if tc.has_caught() {
         if let Some(exc) = tc.exception() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             if let Some(res) = v8::PromiseResolver::new(&tc) {
                 res.reject(&tc, exc);
                 rv.set(res.get_promise(&tc).into());
@@ -707,7 +707,7 @@ webidl_cb!(fn cb_res_static_json(scope, args, mut rv) -> Option<()> {
         let out = stringify_fn.call(&tc, json_obj.into(), &[args.get(0)]);
         if tc.has_caught() {
             let exc = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             if let Some(e) = exc {
                 let bigint_msg = as_obj(e).and_then(|o| {
                     let nk = v8::String::new(&tc, "name").unwrap();

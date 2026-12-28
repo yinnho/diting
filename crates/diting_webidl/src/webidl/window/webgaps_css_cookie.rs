@@ -409,13 +409,13 @@ fn match_cookies<'s>(
             let nv = get_prop(tc, ao, "name");
             if let Some(ex) = tc.exception() {
                 caught = Some(ex);
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else if let Some(nv) = nv.filter(|v| !v.is_undefined()) {
                 let s = nv.to_string(tc);
                 if let Some(ex) = tc.exception() {
                     caught = Some(ex);
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else {
                     s.map(|x| x.to_rust_string_lossy(tc))
@@ -518,14 +518,14 @@ webidl_cb!(fn cb_cookie_method(scope, global, args, mut rv) {
                 };
                 if let Some(ex) = tc.exception() {
                     caught = Some(ex);
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 } else if let Some(doc) = prop_obj(tc, global, "document") {
                     let line =
                         format!("{n}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path={path}{domain}");
                     set_prop_str(tc, doc, "cookie", &line);
                     if let Some(ex) = tc.exception() {
                         caught = Some(ex);
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                 }
             }
@@ -544,7 +544,7 @@ webidl_cb!(fn cb_cookie_method(scope, global, args, mut rv) {
                 let h = match_cookies(tc, global, args.get(0));
                 if let Some(ex) = tc.exception() {
                     caught = Some(ex);
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else {
                     h
@@ -659,14 +659,14 @@ webidl_cb!(fn cb_cookie_method(scope, global, args, mut rv) {
                 };
                 if let Some(ex) = tc.exception() {
                     caught = Some(ex);
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 } else if let Some(doc) = prop_obj(tc, global, "document") {
                     let pv = v8_str(tc, &pair);
                     let _ = &mut pair;
                     set_prop(tc, doc, "cookie", pv.into());
                     if let Some(ex) = tc.exception() {
                         caught = Some(ex);
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                 }
             }

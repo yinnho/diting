@@ -465,7 +465,7 @@ fn start_fetch_attempt(
         );
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             Err(ex)
         } else {
             Ok(res)
@@ -725,7 +725,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 let p = crate::webidl::core::v8_util::as_obj_or_parse_json(tc, args.get(0));
                 if tc.has_caught() {
                     let ex = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Err(ex)
                 } else {
                     Ok(p)
@@ -1164,7 +1164,7 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
             let res = call_method(tc, ops, "op_add_import_map", &[code_v, base_v.into()]);
             if tc.has_caught() {
                 let ex = tc.exception();
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 ex.and_then(|e| {
                     as_obj(e)
                         .and_then(|o| get_prop(tc, o, "message"))

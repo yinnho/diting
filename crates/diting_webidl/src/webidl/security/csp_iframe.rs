@@ -231,7 +231,7 @@ fn dispatch_iframe_spv(
                     ev.define_own_property(itc, kk.into(), kv.into(), PropertyAttribute::READ_ONLY);
             }
             if itc.has_caught() {
-                itc.reset();
+                diting_runtime::tc_reset_safe!(itc);
             }
         }
         let tgt = target_el_opt
@@ -244,7 +244,7 @@ fn dispatch_iframe_spv(
         send_iframe_net_report(tc, global, doc_opt, win_opt, v);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -465,7 +465,7 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             def_hidden_rw(itc, doc, "__diting_iframeCsp", restored.into());
             def_hidden_rw(itc, win, "__diting_iframeCsp", restored.into());
             if itc.has_caught() {
-                itc.reset();
+                diting_runtime::tc_reset_safe!(itc);
                 set_prop(itc, doc, "__diting_iframeCsp", restored.into());
                 set_prop(itc, win, "__diting_iframeCsp", restored.into());
             }
@@ -712,7 +712,7 @@ fn setup_iframe_csp_on_srcdoc<'s>(
         def_hidden_rw(itc, doc, "__diting_iframeCsp", iframe_csp.into());
         def_hidden_rw(itc, win, "__diting_iframeCsp", iframe_csp.into());
         if itc.has_caught() {
-            itc.reset();
+            diting_runtime::tc_reset_safe!(itc);
             set_prop(itc, doc, "__diting_iframeCsp", iframe_csp.into());
             set_prop(itc, win, "__diting_iframeCsp", iframe_csp.into());
         }
@@ -745,14 +745,14 @@ fn setup_iframe_csp_on_srcdoc<'s>(
                     v8::tc_scope!(let d2, itc);
                     def_hidden_rw(d2, win, "Document", dc.into());
                     if d2.has_caught() {
-                        d2.reset();
+                        diting_runtime::tc_reset_safe!(d2);
                         set_prop(d2, win, "Document", dc.into());
                     }
                 }
             }
         }
         if itc.has_caught() {
-            itc.reset();
+            diting_runtime::tc_reset_safe!(itc);
         }
     }
 
@@ -813,7 +813,7 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             }
         }
         if itc.has_caught() {
-            itc.reset();
+            diting_runtime::tc_reset_safe!(itc);
         }
     }
 
@@ -828,7 +828,7 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             def_hidden_rw(itc, ftt, "__diting_iframeWin", win.into());
         }
         if itc.has_caught() {
-            itc.reset();
+            diting_runtime::tc_reset_safe!(itc);
         }
     }
 
@@ -871,7 +871,7 @@ fn setup_iframe_csp_on_srcdoc<'s>(
                 v8::tc_scope!(let itc, tc);
                 set_prop(itc, win, "WebSocket", wws_obj.into());
                 if itc.has_caught() {
-                    itc.reset();
+                    diting_runtime::tc_reset_safe!(itc);
                 }
             }
         }
@@ -1025,7 +1025,7 @@ fn setup_iframe_csp_on_srcdoc<'s>(
                 v8::tc_scope!(let itc, tc);
                 set_prop_str(itc, st, "textContent", "");
                 if itc.has_caught() {
-                    itc.reset();
+                    diting_runtime::tc_reset_safe!(itc);
                 }
             }
         }
@@ -1135,7 +1135,7 @@ webidl_cb!(fn cb_run_srcdoc_scripts_wrap(scope, global, args, mut rv) -> Option<
         v8::tc_scope!(let tc, scope);
         setup_iframe_csp_on_srcdoc(tc, global, ops, iframe_resp_headers, el);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
@@ -1205,7 +1205,7 @@ pub(crate) fn init_iframe_csp_for_el(
     let el_l = Local::new(tc, el);
     setup_iframe_csp_on_srcdoc(tc, global, ops, iframe_resp_headers, el_l);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 

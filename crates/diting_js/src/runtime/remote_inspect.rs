@@ -78,7 +78,7 @@ fn call_named_boot(scope: &mut v8::PinScope<'_, '_>) {
         let _ = f.call(tc, global.into(), &[]);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -516,7 +516,7 @@ fn inspect_v8_function(
             desc = s;
         }
     } else {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         cn = "Function".to_string();
         desc = "function () { [native code] }".to_string();
     }
@@ -557,7 +557,7 @@ fn inspect_v8_object(
                 unserializable_value: None,
             };
         }
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return fallback_object_info(object_id);
     }
 
@@ -605,7 +605,7 @@ fn inspect_v8_object(
                 unserializable_value: None,
             };
         }
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return fallback_object_info(object_id);
     }
 
@@ -625,11 +625,11 @@ fn inspect_v8_object(
                 unserializable_value: None,
             };
         }
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return fallback_object_info(object_id);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return fallback_object_info(object_id);
     }
 
@@ -734,7 +734,7 @@ fn inspect_v8_object(
     }
 
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return fallback_object_info(object_id);
     }
 
@@ -835,7 +835,7 @@ pub(super) fn inspect_v8_exception(
                 "Uncaught exception".to_string()
             };
         } else {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 
@@ -940,7 +940,7 @@ fn copy_by_value(
         .build();
     let keys = obj.get_own_property_names(tc, args);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         stack.pop();
         return Err(ByValueError::Throw);
     }
@@ -955,7 +955,7 @@ fn copy_by_value(
                 };
                 let child = obj.get(tc, k);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     stack.pop();
                     return Err(ByValueError::Throw);
                 }
@@ -990,7 +990,7 @@ fn copy_by_value(
                 };
                 let child = obj.get(tc, k);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     stack.pop();
                     return Err(ByValueError::Throw);
                 }
@@ -1049,7 +1049,7 @@ pub(super) fn v8_local_to_json(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     serde_json::Value::String(local.to_rust_string_lossy(scope))
@@ -1158,7 +1158,7 @@ fn try_get_prop_str(
     v8::tc_scope!(let tc, scope);
     let out = get_prop_exact_str(tc, obj, name);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     out
@@ -1172,7 +1172,7 @@ fn try_get_prop_nonempty_str(
     v8::tc_scope!(let tc, scope);
     let out = get_prop_nonempty_str(tc, obj, name);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     out
@@ -1186,7 +1186,7 @@ fn read_ctor_name_direct(
     let ctor = get_prop_obj(tc, obj, "constructor")?;
     let name = get_prop_exact_str(tc, ctor, "name");
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     name
@@ -1205,7 +1205,7 @@ fn data_prop_walk(
         let cur_local = Local::new(tc, &cur);
         let desc_val = cur_local.get_own_property_descriptor(tc, key);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return None;
         }
         if let Some(desc_obj) = desc_val.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
@@ -1221,7 +1221,7 @@ fn data_prop_walk(
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|p| v8::Global::new(tc, p));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return None;
         }
         cur = next?;
@@ -1279,7 +1279,7 @@ fn proto_chain_contains(
     for _ in 0..64 {
         let proto = cur.get_prototype(tc);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             return false;
         }
         let Some(p) = proto.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {

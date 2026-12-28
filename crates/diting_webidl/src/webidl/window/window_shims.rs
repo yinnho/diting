@@ -72,7 +72,7 @@ webidl_cb!(fn cb_win_stop(scope, global, args) {
                 v8::tc_scope!(let tc, scope);
                 let _ = close_fn.call(tc, es.into(), &[]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             let ev_k = istr(scope, b"Event");
@@ -93,7 +93,7 @@ webidl_cb!(fn cb_win_stop(scope, global, args) {
                     let _ = de_fn.call(tc, es.into(), &[ev.into()]);
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -106,7 +106,7 @@ webidl_cb!(fn cb_win_stop(scope, global, args) {
                 v8::tc_scope!(let tc, scope);
                 let _ = f.call(tc, global.into(), &[]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }
@@ -152,7 +152,7 @@ webidl_cb!(fn cb_css_supports(scope, global, args, mut rv) -> Option<()> {
             .map(|v| v.boolean_value(tc))
             .unwrap_or(false);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             false
         } else {
             val
@@ -514,14 +514,14 @@ pub(crate) fn loc_scroll_to_fragment_on(
             scroll_doc_to_top(tc, global, doc);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
     if raw_frag.is_empty() {
         scroll_doc_to_top(tc, global, doc);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     }
@@ -533,7 +533,7 @@ pub(crate) fn loc_scroll_to_fragment_on(
             .and_then(as_fn)
             .and_then(|f| f.call(tc, global.into(), &[rs.into()]));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             rs
         } else {
             dec.and_then(|v| v.to_string(tc)).unwrap_or(rs)
@@ -585,7 +585,7 @@ pub(crate) fn loc_scroll_to_fragment_on(
         scroll_doc_to_top(tc, global, doc);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -627,7 +627,7 @@ fn loc_go_raw(
                 true
             };
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             ok
         };
@@ -729,7 +729,7 @@ fn loc_go_raw(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     priv_set_bool(scope, global, b"diting#g:nav_replace", replace);
@@ -869,7 +869,7 @@ webidl_cb!(fn cb_loc_part_set(scope, args) -> Option<()> {
             u.get(tc, hk.into()).map(|v| v.to_rust_string_lossy(tc))
         })();
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             res
@@ -898,7 +898,7 @@ webidl_cb!(fn cb_loc_hash_set(scope, args) -> Option<()> {
             u.get(tc, hk.into()).map(|v| v.to_rust_string_lossy(tc))
         })();
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             res
@@ -1011,7 +1011,7 @@ fn call_dialog<'s>(
         crate::webidl::core::v8_util::as_obj_or_parse_json(tc, raw)
     })();
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return (false, None);
     }
     if let Some(o) = parsed {
@@ -1156,7 +1156,7 @@ webidl_cb!(fn cb_win_open(scope, global, args, mut rv) {
                 }
             }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     rv.set_null();

@@ -211,7 +211,7 @@ pub(crate) fn report_iframe_uncaught_error(
                 handled = true;
             }
             if tc2.has_caught() {
-                tc2.reset();
+                diting_runtime::tc_reset_safe!(tc2);
             }
         }
         if let Some(ee_ctor) = prop_fn(tc, global, "ErrorEvent") {
@@ -231,11 +231,11 @@ pub(crate) fn report_iframe_uncaught_error(
                 let _ = call_method(tc2, win_et, "dispatchEvent", &[ev.into()]);
             }
             if tc2.has_caught() {
-                tc2.reset();
+                diting_runtime::tc_reset_safe!(tc2);
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     set_prop(scope, win, "_ditingIframeReportingError", fl.into());
@@ -893,7 +893,7 @@ pub(crate) fn script_resolve_url_safe(
     v8::tc_scope!(let tc, scope);
     let u = uct.new_instance(tc, &[sv.into(), bv.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     u.and_then(|o| get_prop(tc, o, "href"))
@@ -955,7 +955,7 @@ pub(crate) fn decode_script_body_with_fallback_charset<'s>(
                     if !tc.has_caught() {
                         return out;
                     }
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }

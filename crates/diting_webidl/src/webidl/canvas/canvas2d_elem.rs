@@ -604,7 +604,7 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
                     Some(v) if !tc.has_caught() => (true, v.boolean_value(tc)),
                     _ => {
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                         (false, false)
                     }
@@ -639,7 +639,7 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
                 Some(v) if !tc.has_caught() => (true, v.boolean_value(tc)),
                 _ => {
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                     (false, false)
                 }

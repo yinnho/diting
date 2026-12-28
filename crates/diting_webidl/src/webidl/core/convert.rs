@@ -150,7 +150,7 @@ pub fn new_dom_exception<'s>(
             return obj.into();
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     let key = safe_err_v8_str(scope, "DOMException");

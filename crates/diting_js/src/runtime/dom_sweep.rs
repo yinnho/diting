@@ -205,7 +205,7 @@ impl super::JsRuntime {
                     }
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             });
         }
@@ -256,7 +256,7 @@ impl super::JsRuntime {
                     }
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             });
         }
@@ -306,7 +306,7 @@ impl super::JsRuntime {
                     }
                 }
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             });
         }
@@ -366,7 +366,7 @@ impl super::JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
     }
@@ -388,7 +388,7 @@ impl super::JsRuntime {
             let sel_v: v8::Local<v8::Value> = v8::String::new(tc, selector)?.into();
             let res = qs_fn.call(tc, doc_obj.into(), &[sel_v]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return None;
             }
             let el = v8::Local::<v8::Object>::try_from(res?).ok()?;
@@ -414,7 +414,7 @@ impl super::JsRuntime {
             let k = v8::String::new(tc, key)?;
             let v = obj.get(tc, k.into());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return None;
             }
             let v = v?;
@@ -434,7 +434,7 @@ impl super::JsRuntime {
             let k = v8::String::new(tc, key)?;
             let v = obj.get(tc, k.into());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return None;
             }
             let o = v8::Local::<v8::Object>::try_from(v?).ok()?;
@@ -474,7 +474,7 @@ impl super::JsRuntime {
                     };
                     let v = r.get(tc, k.into());
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         continue;
                     }
                     let Some(f) = v.and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
@@ -492,7 +492,7 @@ impl super::JsRuntime {
                     if let Some(sel) = v8::String::new(tc, "iframe, frame") {
                         let res = qsa.call(tc, r.into(), &[sel.into()]);
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         } else if let Some(fs) =
                             res.and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
                         {
@@ -501,7 +501,7 @@ impl super::JsRuntime {
                                 .and_then(|v| v.uint32_value(tc))
                                 .unwrap_or(0);
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                             } else {
                                 for i in 0..len {
                                     if let Some(el) = fs
@@ -511,7 +511,7 @@ impl super::JsRuntime {
                                         out.push(v8::Global::new(tc, el));
                                     }
                                     if tc.has_caught() {
-                                        tc.reset();
+                                        diting_runtime::tc_reset_safe!(tc);
                                         break;
                                     }
                                 }
@@ -528,7 +528,7 @@ impl super::JsRuntime {
                     };
                     let res = qsa.call(tc, r.into(), &[sel.into()]);
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         continue;
                     }
                     let Some(all) = res.and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
@@ -540,7 +540,7 @@ impl super::JsRuntime {
                         .and_then(|v| v.uint32_value(tc))
                         .unwrap_or(0);
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         continue;
                     }
                     (v8::Global::new(tc, all), len.min(4000))
@@ -554,7 +554,7 @@ impl super::JsRuntime {
                         .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
                     else {
                         if tc.has_caught() {
-                            tc.reset();
+                            diting_runtime::tc_reset_safe!(tc);
                         }
                         continue;
                     };
@@ -563,14 +563,14 @@ impl super::JsRuntime {
                         .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
                         .or_else(|| {
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                             }
                             v8::String::new(tc, "shadowRoot")
                                 .and_then(|k| el.get(tc, k.into()))
                                 .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
                         });
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         continue;
                     }
                     if let Some(sr) = sr
@@ -669,7 +669,7 @@ impl super::JsRuntime {
                                 out = v.to_rust_string_lossy(tc);
                             }
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                             }
                             out
                         };

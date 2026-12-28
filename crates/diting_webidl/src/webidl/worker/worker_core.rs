@@ -412,7 +412,7 @@ pub(crate) fn resolve_worker_ctor_url(
                 c.new_instance(tc, &[rv.into(), bv.into()])
             };
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 inst.and_then(|o| get_prop(tc, o, "href"))
@@ -421,7 +421,7 @@ pub(crate) fn resolve_worker_ctor_url(
             }
         });
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         out
     };
@@ -742,7 +742,7 @@ pub(crate) fn run_worker_message<'s>(
             let msg = tc.message();
             let wurl = prop_str(tc, worker, "_url");
             stamp_err_loc(tc, exc, msg, wurl.as_deref());
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             log_console_error(tc, global, exc);
             fire_worker_error(tc, global, worker, exc);
         }
@@ -999,7 +999,7 @@ webidl_cb!(fn cb_worker_self_fn(scope, args, mut rv) -> Option<()> {
                 );
                 if tc.has_caught() {
                     let ex = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Err(ex)
                 } else {
                     Ok(cloned_opt)

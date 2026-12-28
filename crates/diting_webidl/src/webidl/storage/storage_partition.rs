@@ -318,7 +318,7 @@ pub(crate) fn storage_notify(
         let loc_v: Local<v8::Value> = v8::Boolean::new(tc, persistent).into();
         let _ = cb.call(tc, global.into(), &[orig_v, loc_v, k_val, o_val, n_val]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 
@@ -357,7 +357,7 @@ pub(crate) fn storage_notify(
             .get(itc, ak.into())
             .unwrap_or_else(|| v8::null(itc).into());
         if itc.has_caught() {
-            itc.reset();
+            diting_runtime::tc_reset_safe!(itc);
             continue;
         }
         let init = v8::Object::new(itc);

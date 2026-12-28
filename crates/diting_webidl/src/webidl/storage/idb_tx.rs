@@ -95,7 +95,7 @@ webidl_cb!(fn cb_idb_queue_mt(scope, args) -> Option<()> {
                 Some(v) => Ok(v),
                 None => {
                     let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Err(ex)
                 }
             }
@@ -262,7 +262,7 @@ webidl_cb!(fn cb_idb_internal_step_mt(scope, args) -> Option<()> {
         let res = step_fn.call(tc, undef.into(), &[]);
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             idb_abort(tc, global, tx, ex);
         } else if let Some(err_v) = res.filter(|v| !v.is_null_or_undefined()) {
             idb_abort(tc, global, tx, Some(err_v));
@@ -419,7 +419,7 @@ pub(crate) fn idb_abort(
                 let undef = v8::undefined(tc);
                 let _ = uf.call(tc, undef.into(), &[]);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
         }

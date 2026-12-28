@@ -240,7 +240,7 @@ pub(crate) fn seed_parser_svg_scripts_once(
     let Some(list) = call_method(tc, doc, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
@@ -266,7 +266,7 @@ pub(crate) fn seed_parser_svg_scripts_once(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -280,7 +280,7 @@ pub(crate) fn tt_sink_flags(
         .and_then(|v| v.int32_value(tc))
         .unwrap_or(0);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     if flags != 0 {
         seed_parser_svg_scripts_once(tc, global);
@@ -466,7 +466,7 @@ pub(crate) fn record_tt_violation_with_callsite(
         &[sv.into(), vv.into(), fv.into(), lv.into(), cv.into()],
     );
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     super::csp_report::flush_csp_violations(tc, global);
 }
@@ -841,7 +841,7 @@ pub(crate) fn check_script_text_on_prepare<'s>(
         let r = get_trusted_type_compliant_string(tc, global, 1, code_v, sink)
             .map(|(s, _)| s.to_rust_string_lossy(tc));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r

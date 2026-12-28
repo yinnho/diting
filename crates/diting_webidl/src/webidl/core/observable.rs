@@ -305,7 +305,7 @@ pub(crate) fn report_observable_error(
             .and_then(|v| parse_error_location(&v.to_rust_string_lossy(tc)))
             .unwrap_or_else(|| (String::new(), 0, 0));
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         (full, loc.0, loc.1, loc.2)
     };
@@ -353,7 +353,7 @@ pub(crate) fn report_observable_error(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -615,7 +615,7 @@ pub(crate) fn sub_add_teardown_fn(
         if tc.has_caught()
             && let Some(ex) = tc.exception()
         {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             report_observable_error(tc, global, ow, ex);
         }
     }
@@ -676,7 +676,7 @@ pub(crate) fn close_subscription(
             if tc.has_caught()
                 && let Some(ex) = tc.exception()
             {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 report_observable_error(tc, global, ow, ex);
             }
         }
@@ -728,7 +728,7 @@ fn invoke_io_callback(
     };
     let caught = if tc.has_caught() {
         let ex = tc.exception();
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         ex
     } else {
         None
@@ -1056,7 +1056,7 @@ pub(crate) fn subscribe_internal(
                 if tc.has_caught()
                     && let Some(ex) = tc.exception()
                 {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     subscriber_error(tc, global, sub_st, ex);
                 }
             }

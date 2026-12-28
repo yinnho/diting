@@ -621,7 +621,7 @@ fn attach_frame_doc(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, el: Obj<'_>)
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -658,7 +658,7 @@ fn watch_frame(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, el: Obj<'_>) {
         let load_s = istr(tc, b"load");
         let _ = call_method(tc, el, "addEventListener", &[load_s.into(), cb.into()]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }
@@ -710,7 +710,7 @@ fn walk_frames(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, depth: u8) {
             v8::tc_scope!(let tc, s);
             let d = prop_obj(tc, el, "contentDocument");
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 d
@@ -721,7 +721,7 @@ fn walk_frames(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, depth: u8) {
                 v8::tc_scope!(let tc, s);
                 let _ = for_doc(tc, g, d);
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             }
             walk_frames(s, g, d, depth + 1);
@@ -740,14 +740,14 @@ pub(super) fn discover(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>) {
             let _ = for_doc(tc, g, top_doc);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     for o in peers(s, g, st) {
         v8::tc_scope!(let tc, s);
         reconcile(tc, g, o, true);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }
@@ -804,7 +804,7 @@ webidl_cb!(pub(super) fn cb_decl_mo(scope, global, args) -> Option<()> {
         reconcile(tc, global, st, true);
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 });
 
@@ -1058,7 +1058,7 @@ fn ex_clear_shadow(s: &mut Scope<'_, '_>, ex: Arr<'_>) {
         let k = istr(tc, b"submit");
         let _ = form.delete(tc, k.into());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }
@@ -1097,7 +1097,7 @@ fn ex_settle(s: &mut Scope<'_, '_>, g: Obj<'_>, ex: Arr<'_>, resolve: bool, val:
             set_tool_active(tc, g, btn, true, false);
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if let Some(res) =
@@ -1219,7 +1219,7 @@ pub(super) fn execute_declarative<'s>(
         v8::tc_scope!(let tc, s);
         let _ = call_method(tc, btn, "focus", &[]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     Some(prom.into())
@@ -1270,7 +1270,7 @@ webidl_cb!(pub(super) fn cb_decl_submit_cap(scope, args) -> Option<()> {
                 }
             }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if let Some(ev_u) = unwrap_platform_proxy(scope, ev) {
@@ -1380,7 +1380,7 @@ webidl_cb!(pub(super) fn cb_decl_autosubmit(scope, global, args) -> Option<()> {
         }
         if tc.has_caught() {
             let exc = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             exc
         } else {
             None

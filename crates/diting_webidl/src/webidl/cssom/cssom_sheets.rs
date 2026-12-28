@@ -468,7 +468,7 @@ fn parse_sheet_rules_impl<'s>(
     v8::tc_scope!(let tc, scope);
     let res = call_global(tc, global, "__cssParseRules", &[css_text, sheet]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         v8::Array::new(tc, 0).into()
     } else {
         res.unwrap_or_else(|| v8::Array::new(tc, 0).into())
@@ -707,7 +707,7 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
                 .and_then(|u| get_prop(tc, u, "href"))
                 .map(|v| v.to_rust_string_lossy(tc));
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 res
@@ -973,7 +973,7 @@ pub(crate) fn call_dom_state_op<'s>(
         v8::tc_scope!(let tc, scope);
         let r = call_method(tc, ops, op_name, args);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r

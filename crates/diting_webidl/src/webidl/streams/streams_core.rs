@@ -396,7 +396,7 @@ pub(crate) fn ctrl_enqueue_impl<'s>(
                     .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok());
                 if tc.has_caught() {
                     let ex = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Err(ex)
                 } else {
                     Ok(t)

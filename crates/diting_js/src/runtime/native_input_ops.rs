@@ -377,7 +377,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             Value::Null
         });
@@ -406,7 +406,7 @@ impl JsRuntime {
                 dispatch_trusted_simple(tc, global, el, "change", true, false);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             Value::Null
         });
@@ -724,7 +724,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             Value::Null
         });
@@ -751,7 +751,7 @@ impl JsRuntime {
             let el = call_method(tc, doc, "querySelector", &[sv.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return String::new();
             }
             let Some(el) = el else {
@@ -759,7 +759,7 @@ impl JsRuntime {
             };
             let _ = call_method(tc, el, "click", &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
 
             if get_str_opt(tc, el, "tagName").as_deref() == Some("A") {
@@ -798,7 +798,7 @@ impl JsRuntime {
             let el = call_method(tc, doc, "querySelector", &[sv.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 return false;
             }
             let Some(el) = el else {
@@ -809,7 +809,7 @@ impl JsRuntime {
             dispatch_trusted_simple(tc, global, el, "input", true, false);
             dispatch_trusted_simple(tc, global, el, "change", true, false);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             true
         });
@@ -847,7 +847,7 @@ impl JsRuntime {
                 String::new()
             };
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             out
         });
@@ -885,7 +885,7 @@ impl JsRuntime {
                 let el = call_method(tc, doc, "querySelector", &[sv.into()])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     None
                 } else if let Some(el) = el {
                     fallback_pos = Some((
@@ -993,7 +993,7 @@ impl JsRuntime {
                 })
             };
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             result
         });
@@ -1049,7 +1049,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
             Some(sel)
         });

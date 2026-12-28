@@ -483,7 +483,7 @@ webidl_cb!(fn cb_sw_fetch_ok(scope, global, args, mut rv) {
                                         set_prop(tc, follow_init, "headers", cloned_h.into());
                                     }
                                     if tc.has_caught() {
-                                        tc.reset();
+                                        diting_runtime::tc_reset_safe!(tc);
                                     }
                                 }
                             } else {
@@ -599,7 +599,7 @@ webidl_cb!(fn cb_sw_abort_bridge(scope, global, args) -> Option<()> {
         v8::tc_scope!(let tc, scope);
         let cloned = call_global(tc, global, "structuredClone", &[raw_reason]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             if let Some(ro) = as_obj(raw_reason) {
                 let name_s = get_prop(tc, ro, "name")
                     .filter(|v| !v.is_undefined())
@@ -928,7 +928,7 @@ fn try_dispatch_sw_fetch_ex<'s>(
             req_ctor.new_instance(tc, &[uv.into(), rinit.into()])
         };
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             built.map(Into::into)

@@ -433,7 +433,7 @@ pub(crate) fn idb_valid_key_checked<'s>(
                 let r = arr.has(tc, iv.into()).unwrap_or(false);
                 if tc.has_caught() {
                     let e = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     (false, e)
                 } else {
                     (r, None)
@@ -453,7 +453,7 @@ pub(crate) fn idb_valid_key_checked<'s>(
                 let r = arr.get_index(tc, i);
                 if tc.has_caught() {
                     let e = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     (None, e)
                 } else {
                     (r, None)
@@ -857,7 +857,7 @@ fn idb_extract_rec<'s>(
             let r = obj.get(tc, pk.into());
             if tc.has_caught() {
                 let e = tc.exception();
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 (None, e)
             } else {
                 (r, None)

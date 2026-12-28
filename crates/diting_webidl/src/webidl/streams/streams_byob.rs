@@ -596,7 +596,7 @@ pub(crate) fn byob_reader_read<'s>(
                 let v = opt_obj.get(tc, mk.into());
                 if tc.has_caught() {
                     let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     Err(ex)
                 } else {
                     Ok(v)
@@ -612,7 +612,7 @@ pub(crate) fn byob_reader_read<'s>(
                     let n = mv.to_number(tc).map(|x| x.value());
                     if tc.has_caught() {
                         let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         Err(ex)
                     } else {
                         Ok(n.unwrap_or(f64::NAN))

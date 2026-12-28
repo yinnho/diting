@@ -270,7 +270,7 @@ pub(super) fn track_wait_for_tools_until(
                 ctx.set_index(tc, 2, tid);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -291,7 +291,7 @@ webidl_cb!(pub(super) fn cb_wait_settle(scope, global, args) -> Option<()> {
             v8::tc_scope!(let tc, scope);
             let _ = cf.call(tc, u, &[tid]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
     }
@@ -569,7 +569,7 @@ webidl_cb!(pub(super) fn cb_tm_register_tool(scope, global, args, mut rv) {
         return;
     }
     if let Some(exc) = tc.exception() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         if let Some(p) = rejected_promise(tc, exc) {
             rv.set(p);
         }
@@ -604,7 +604,7 @@ webidl_cb!(pub(super) fn cb_tool_execute(scope, global, args, mut rv) {
         return;
     }
     if let Some(exc) = tc.exception() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         if let Some(p) = rejected_promise(tc, exc) {
             rv.set(p);
         }
@@ -649,7 +649,7 @@ fn is_source_bc_live(s: &mut Scope<'_, '_>, g: Obj<'_>, fe_opt: Option<Obj<'_>>)
         !prop_bool(tc, g, "closed")
     };
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return false;
     }
     live
@@ -730,7 +730,7 @@ fn refresh_tool_source(s: &mut Scope<'_, '_>, g: Obj<'_>, ts_st: Arr<'_>) {
                 forms_d2::reconcile(tc, g, tst, false);
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         if let Some(tst) = state_of_doc(s, tdoc) {
@@ -1035,7 +1035,7 @@ fn seed_top_doc(s: &mut Scope<'_, '_>, g: Obj<'_>) {
         v8::tc_scope!(let tc, s);
         let _ = for_doc(tc, g, doc);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     let Some(live) = get_realm(s, g).and_then(|r| idx_set(s, r, REALM_LIVE)) else {
@@ -1195,7 +1195,7 @@ webidl_cb!(pub(super) fn cb_mc_resume_tool(scope, global, args, mut rv) {
         return;
     }
     if let Some(exc) = tc.exception() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         if let Some(p) = rejected_promise(tc, exc) {
             rv.set(p);
         }

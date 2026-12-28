@@ -619,7 +619,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                     &[this.into(), ks.into(), d.into()],
                 );
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
             } else {
                 let kind = match k {
@@ -657,7 +657,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                         &[this.into(), ks.into(), nd.into()],
                     );
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                 }
             }
@@ -757,7 +757,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                     v8::tc_scope!(let tc, scope);
                     let _ = call_method(tc, oc, "defineProperty", &[this.into(), kv, d.into()]);
                     if tc.has_caught() {
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                     }
                 }
             }
@@ -1066,7 +1066,7 @@ fn dispatch_win_unload_events_inner(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
             let nm = v8_str(tc, "unload");
@@ -1079,7 +1079,7 @@ fn dispatch_win_unload_events_inner(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     super::iframe_nav::restore_incumbent_window(scope, global, saved);
@@ -1123,7 +1123,7 @@ webidl_cb!(fn cb_iframe_blank_load(scope, global, args) -> Option<()> {
         }
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None

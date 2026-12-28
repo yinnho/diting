@@ -280,7 +280,7 @@ fn make_text_event<'s>(
         v8::tc_scope!(let tc, scope);
         let _ = ev.set_prototype(tc, te_proto);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     let dv = s_val(scope, data);
@@ -329,7 +329,7 @@ fn make_input_event<'s>(
         ctor.new_instance(tc, &[kv.into(), init.into()])
     });
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     if let Some(ev) = built {
         return Some(Local::new(tc, ev));
@@ -444,7 +444,7 @@ pub(super) fn set_control_val_native(
         if !tc.has_caught() {
             return;
         }
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
     set_prop(scope, el, "value", val_v.into());
 }
@@ -499,7 +499,7 @@ fn set_sel_caret(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, po
     let p = v8::Integer::new(tc, pos as i32);
     let _ = call_method(tc, el, "setSelectionRange", &[p.into(), p.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -597,7 +597,7 @@ fn run_text_insert(
             .is_some();
             if tc.has_caught() || !ok {
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 }
                 let mut tc_str = get_str_opt(tc, el, "textContent").unwrap_or_default();
                 tc_str.push('\n');
@@ -782,7 +782,7 @@ fn run_text_insert(
             v8::tc_scope!(let tc, scope);
             let _ = call_method(tc, edit_el, "focus", &[]);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         }
         if let Some(in_ev) = make_input_event(
@@ -832,7 +832,7 @@ fn run_text_insert(
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 inserted = false;
             }
         }
@@ -927,7 +927,7 @@ fn do_select_all(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
         let lv = v8::Integer::new(tc, len as i32);
         let _ = call_method(tc, el, "setSelectionRange", &[zv.into(), lv.into()]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     } else if get_bool(scope, el, "isContentEditable") {
         v8::tc_scope!(let tc, scope);
@@ -952,7 +952,7 @@ fn do_select_all(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
                         let ev = mark_trusted(tc, global, ev);
                         if !dispatch_native_event(tc, global, ss_target, ev) {
                             if tc.has_caught() {
-                                tc.reset();
+                                diting_runtime::tc_reset_safe!(tc);
                             }
                             return;
                         }
@@ -968,7 +968,7 @@ fn do_select_all(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }
@@ -1065,7 +1065,7 @@ impl JsRuntime {
             let global = tc.get_current_context().global(tc);
             run_text_insert(tc, global, text, true, false);
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
         let fired = self.disarm_watchdog(token);
@@ -1300,7 +1300,7 @@ impl JsRuntime {
                 }
             }
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             }
         });
         let fired = self.disarm_watchdog(token);

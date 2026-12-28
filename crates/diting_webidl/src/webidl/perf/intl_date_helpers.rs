@@ -430,7 +430,7 @@ pub(crate) fn locales_fell_back_to_default(
     let supported =
         call_method(tc, ctor_obj, "supportedLocalesOf", &[tags.into()]).and_then(as_arr);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return false;
     }
     supported.is_some_and(|arr| arr.length() == 0)

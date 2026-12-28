@@ -343,7 +343,7 @@ fn mp_fire(
             if let Some(e) = ex {
                 crate::webidl::worker::worker_classic::stamp_err_loc(tc, e, msg, None);
             }
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None
@@ -485,7 +485,7 @@ fn mp_fire_error(
             }
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if let Some(saved) = saved_inc {

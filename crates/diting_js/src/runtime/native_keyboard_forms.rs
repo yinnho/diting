@@ -116,7 +116,7 @@ pub(super) fn set_edit_sel_caret(
     let p = v8::Integer::new(tc, pos as i32);
     let _ = call_method(tc, el, "setSelectionRange", &[p.into(), p.into()]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -288,7 +288,7 @@ pub(super) fn do_implicit_submit_form(
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, form, "requestSubmit", &[btn.into()]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
         return;
     }
@@ -302,7 +302,7 @@ pub(super) fn do_implicit_submit_form(
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, form, "requestSubmit", &[]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }
@@ -599,7 +599,7 @@ pub(super) fn handle_tab_key(
     v8::tc_scope!(let tc, scope);
     let _ = call_method(tc, next_el, "focus", &[]);
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 
@@ -676,7 +676,7 @@ pub(super) fn handle_radio_arrow_key(
         set_prop(tc, opts, "inline", nearest.into());
         let _ = call_method(tc, next, "scrollIntoView", &[opts.into()]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     dispatch_trusted_ev(scope, global, next, "input", true);

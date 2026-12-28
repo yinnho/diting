@@ -82,7 +82,7 @@ pub(super) fn resolve_by_ids(
         let r = call_method(tc, el, "getRootNode", &[])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r
@@ -110,7 +110,7 @@ pub(super) fn resolve_by_ids(
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 });
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 t
@@ -172,7 +172,7 @@ fn text_from_descendants(
                 let contains = call_method(tc, env.outer_root, "contains", &[c.into()])
                     .is_some_and(|v| v.boolean_value(tc));
                 if tc.has_caught() {
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                 } else if contains {
                     let _ = env.consumed_text.add(tc, c.into());
                 }
@@ -437,7 +437,7 @@ fn lookup_labels_for_id<'s>(
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 });
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 list
@@ -492,7 +492,7 @@ fn label_for_control(
         let r = call_method(tc, el, "getRootNode", &[])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r
@@ -662,7 +662,7 @@ pub(crate) fn compute_accessible_name(
             let r = call_method(tc, el, "querySelector", &[sv.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 r

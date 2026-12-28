@@ -1071,7 +1071,7 @@ webidl_cb!(fn cb_vf_method(scope, args, mut rv) -> Option<()> {
                     Some(arr) => Ok(arr),
                     None => {
                         let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         Err(ex)
                     }
                 }

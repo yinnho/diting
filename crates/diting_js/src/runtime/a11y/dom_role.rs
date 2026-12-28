@@ -173,7 +173,7 @@ fn get_shadow<'s>(
     v8::tc_scope!(let tc, scope);
     let sr = get_obj(tc, el, "shadowRoot").or_else(|| get_obj(tc, el, "_shadowRoot"));
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     sr
@@ -193,7 +193,7 @@ pub(super) fn get_style<'s>(
         .call(tc, global.into(), &[el.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         return None;
     }
     res
@@ -240,7 +240,7 @@ fn slot_assigned<'s>(
         let r = call_method(tc, slot_el, "getRootNode", &[])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r
@@ -316,7 +316,7 @@ fn flat_parent<'s>(
             let r = call_method(tc, sr, "querySelectorAll", &[qv.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
                 None
             } else {
                 r
@@ -347,7 +347,7 @@ fn shadow_rule_display(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Objec
         let r = call_method(tc, el, "getRootNode", &[])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r
@@ -365,7 +365,7 @@ fn shadow_rule_display(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Objec
         let r = call_method(tc, root, "querySelectorAll", &[qv.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             r
@@ -414,7 +414,7 @@ fn shadow_rule_display(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Objec
             let matched =
                 call_method(tc, el, "matches", &[sv.into()]).is_some_and(|v| v.boolean_value(tc));
             if tc.has_caught() {
-                tc.reset();
+                diting_runtime::tc_reset_safe!(tc);
             } else if matched {
                 found = disp;
             }

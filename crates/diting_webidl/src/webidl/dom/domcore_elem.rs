@@ -1096,7 +1096,7 @@ webidl_cb!(fn cb_el_inner_text_get(scope, args, mut rv) {
             Some(v8_str(tc, &acc).into())
         })();
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             res

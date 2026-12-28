@@ -66,7 +66,7 @@ pub(crate) fn hist_dispatch_hashchange_raw(
         }
     }
     if tc.has_caught() {
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
     }
 }
 

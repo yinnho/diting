@@ -560,7 +560,7 @@ webidl_cb!(pub(crate) fn cb_worker_timer_bridge(scope, args) -> Option<()> {
             if let Some(e) = ex {
                 stamp_err_loc(tc, e, msg, Some(&wurl));
             }
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None
@@ -759,7 +759,7 @@ pub(crate) fn report_worker_exception(
                         if let Some(e) = ex {
                             stamp_err_loc(tc, e, em, Some(&filename));
                         }
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         nested_err = ex;
                     }
                 }
@@ -772,7 +772,7 @@ pub(crate) fn report_worker_exception(
                         if let Some(e) = ex {
                             stamp_err_loc(tc, e, em, Some(&filename));
                         }
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         if nested_err.is_none() {
                             nested_err = ex;
                         }
@@ -867,7 +867,7 @@ pub(crate) fn dispatch_outer_worker_error(
             win_handled = true;
         }
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
     if !win_handled
@@ -876,7 +876,7 @@ pub(crate) fn dispatch_outer_worker_error(
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, global, "dispatchEvent", &[win_ev.into()]);
         if tc.has_caught() {
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
         }
     }
 }

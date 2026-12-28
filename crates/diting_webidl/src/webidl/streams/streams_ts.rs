@@ -447,7 +447,7 @@ fn ts_perform_transform<'s>(
         }
         if tc.has_caught() {
             let ex = tc.exception();
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None
@@ -519,7 +519,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                     let _ = call_method(tc, rc, "enqueue", &[args.get(0)]);
                     if tc.has_caught() {
                         let ex = tc.exception();
-                        tc.reset();
+                        diting_runtime::tc_reset_safe!(tc);
                         ex
                     } else {
                         None
@@ -647,7 +647,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                 }
                 if tc.has_caught() {
                     let ex = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     ex
                 } else {
                     None
@@ -747,7 +747,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                 }
                 if tc.has_caught() {
                     let ex = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     ex
                 } else {
                     None
