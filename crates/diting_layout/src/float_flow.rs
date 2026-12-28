@@ -64,7 +64,6 @@
 //! probing the next face before it's eaten.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use diting_taffy::prelude::*;
@@ -72,6 +71,8 @@ use diting_taffy::{Clear, Float};
 
 use diting_css::{ClearSide, ComputedStyle, Display as CssDisplay, FloatSide, Length, TextAlign};
 use diting_dom::tree::{DomTree, NodeId};
+
+use crate::solve_fixup::StyleLookup;
 
 thread_local! {
     static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
@@ -127,11 +128,29 @@ pub(crate) fn wrap_all() -> bool {
     *WRAP_ALL.get_or_init(|| std::env::var("DITING_FLOAT_WRAP_ALL").is_ok())
 }
 
-pub(crate) fn eligible(
+pub(crate) fn eligible<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     id: NodeId,
     container: &ComputedStyle,
+    child_ids: &[NodeId],
+) -> bool {
+    eligible_with_display(
+        tree,
+        styles,
+        id,
+        container,
+        container.display.unwrap_or(CssDisplay::Block),
+        child_ids,
+    )
+}
+
+pub(crate) fn eligible_with_display<S: StyleLookup>(
+    tree: &DomTree,
+    styles: &S,
+    id: NodeId,
+    container: &ComputedStyle,
+    display: CssDisplay,
     child_ids: &[NodeId],
 ) -> bool {
     if !enabled() {
@@ -145,11 +164,7 @@ pub(crate) fn eligible(
     if child_ids.is_empty() {
         return false;
     }
-    let block = matches!(
-        container.display.unwrap_or(CssDisplay::Block),
-        CssDisplay::Block
-    );
-    if !block {
+    if display != CssDisplay::Block {
         return false;
     }
     if matches!(
@@ -180,7 +195,7 @@ pub(crate) fn eligible(
     let parent_display = tree
         .with_node(id, |n| n.parent)
         .flatten()
-        .and_then(|p| styles.get(&p))
+        .and_then(|p| styles.get_style(&p))
         .map(|ps| ps.display.unwrap_or(CssDisplay::Block));
     let parent_is_block = parent_display.is_none_or(|d| matches!(d, CssDisplay::Block));
     let parent_is_flex_grid = matches!(
@@ -196,10 +211,10 @@ pub(crate) fn eligible(
     // contributes nothing (Chrome's host preferred width stays the float).
     let mut floats = 0;
     for cid in child_ids {
-        if tree.with_node(*cid, |n| n.is_text()).unwrap_or(false) {
-            continue;
-        }
-        let Some(s) = styles.get(cid) else {
+        let Some(s) = styles.get_style(cid) else {
+            if tree.with_node(*cid, |n| n.is_text()).unwrap_or(false) {
+                continue;
+            }
             return false;
         };
         let display = s.display.unwrap_or(CssDisplay::Block);
@@ -264,13 +279,12 @@ pub(crate) fn mark(
     if style.float_side.is_none() && style.clear_side.is_none() {
         return;
     }
-    if let Ok(mut st) = taffy_tree.style(node).cloned() {
+    let _ = taffy_tree.with_style_mut(node, |st| {
         st.float = match style.float_side {
             Some(FloatSide::Left) => Float::Left,
             Some(FloatSide::Right) => Float::Right,
             None => Float::None,
         };
         st.clear = clear_of(style.clear_side);
-        let _ = taffy_tree.set_style(node, st);
-    }
+    });
 }

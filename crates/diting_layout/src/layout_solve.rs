@@ -20,8 +20,9 @@ use crate::layout_collect::layout_collect;
 use crate::paint_items::PaintItem;
 use crate::replaced::{repair_replaced_sizes, resolve_img_source};
 use crate::solve_fixup::{
-    continue_floats, harvest_static_positions, pre_resolve_icb_calc_widths, repair_box_sizes,
-    repair_calc_widths, repair_wrap_host_intrinsics, reparent_out_of_flow,
+    StyleLookup, continue_floats, harvest_static_positions_into, pre_resolve_icb_calc_widths,
+    repair_box_sizes, repair_calc_widths, repair_wrap_host_intrinsics, reparent_out_of_flow_subset,
+    scan_fixup_candidates,
 };
 use crate::sticky::{LayoutCollect, PseudoHit};
 use crate::table::{TableBuildMeta, place_table_spans};
@@ -371,10 +372,10 @@ fn subtree_last_baseline(
 /// item drops by (line max baseline − its own baseline). For uniform-font
 /// runs every dy is zero, leaving existing geometry bit-identical — only
 /// runs mixing font metrics or atomic boxes move.
-fn compute_baseline_shifts(
+pub(crate) fn compute_baseline_shifts<S: StyleLookup>(
     tree: &DomTree,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     taffy_tree: &TaffyTree<TextLeaf>,
     run_wrappers: &std::collections::HashSet<diting_taffy::tree::NodeId>,
     fonts: &FontBook,
@@ -505,17 +506,17 @@ fn compute_baseline_shifts(
 /// (inline-block or replaced): positive values raise the box (increase its
 /// effective baseline offset from top so siblings drop relative to it),
 /// negative values lower the box below the line baseline.
-fn atomic_vertical_align_raise(
+fn atomic_vertical_align_raise<S: StyleLookup>(
     tree: &DomTree,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     child: diting_taffy::tree::NodeId,
     fonts: &FontBook,
 ) -> f32 {
     let Some(&dom_id) = node_map.get(&child) else {
         return 0.0;
     };
-    let Some(st) = styles.get(&dom_id) else {
+    let Some(st) = styles.get_style(&dom_id) else {
         return 0.0;
     };
     match st.vertical_align {
@@ -546,10 +547,10 @@ fn atomic_vertical_align_raise(
 
 /// Baseline of one run item below its border-box top.
 #[allow(clippy::too_many_arguments)] // Recursive baseline measurement carrying borrowed Taffy/DOM/style tables
-fn item_baseline(
+fn item_baseline<S: StyleLookup>(
     tree: &DomTree,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     taffy_tree: &TaffyTree<TextLeaf>,
     child: diting_taffy::tree::NodeId,
     shifts: &HashMap<diting_taffy::tree::NodeId, f32>,
@@ -631,17 +632,6 @@ pub fn layout_dom_with_paint_order_and_images(
     layout_collect(tree, styles, fonts, &solved, viewport_width)
 }
 
-/// The solved half of a layout run, split out for #395: the taffy tree after
-/// every pass (build, static-position harvest, reparent, main solve, float
-/// continuation, calc repair, table span placement) plus the auxiliary maps
-/// the collect walk consumes. Paint-only property writes — transform and
-/// opacity, everything a GSAP-style timeline seek lands — are invisible to
-/// all of it: `to_taffy_style` maps only geometry families, the solve passes
-/// consume only those, and baseline shifts read pure layout. A fresh
-/// [`layout_collect`] over a cached [`SolvedGeometry`] is therefore
-/// bit-identical to re-running the whole pipeline — which is what lets the
-/// video pump repaint per-seek frames without the full-page relayout it used
-/// to pay (43 solves × 114ms on the probe page).
 /// Whether `layout_solve*` decodes full RGBA8 pixel buffers (for painting /
 /// screenshots) or reads image headers only (for `GeometryOnly` queries).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,6 +672,8 @@ pub struct SolvedGeometry {
     /// Hit-testable `::before`/`::after` boxes populated during the most recent
     /// `collect` walk over this solved geometry (both geometry-only and paint passes).
     pub(crate) pseudo_hits: std::cell::RefCell<Vec<PseudoHit>>,
+    /// True when `continue_floats` mutated at least one later BFC sibling's width.
+    pub(crate) floats_continued: bool,
 }
 
 impl SolvedGeometry {
@@ -761,7 +753,7 @@ impl SolvedGeometry {
 
     /// The empty solve the early-return paths hand back: nothing walked,
     /// nothing collected.
-    fn aborted() -> Self {
+    pub(crate) fn aborted() -> Self {
         float_lines::reset();
         SolvedGeometry {
             taffy_tree: TaffyTree::new(),
@@ -780,6 +772,7 @@ impl SolvedGeometry {
             used_scrollbars: HashMap::new(),
             viewport_height: 0.0,
             pseudo_hits: std::cell::RefCell::new(Vec::new()),
+            floats_continued: false,
         }
     }
 }
@@ -878,10 +871,8 @@ pub fn layout_solve_rooted(
 }
 
 /// [`layout_solve_rooted`] with a persistent [`PersistentImageCache`] and
-/// [`ImageDecodeMode`]. Even when `image_cache` is `None`, one local cache is
-/// shared across classic-scrollbar retry passes so images never re-decode
-/// within a single solve.
-#[allow(clippy::too_many_arguments)] // Public cached subtree layout solve API taking explicit borrowed inputs
+/// [`ImageDecodeMode`].
+#[allow(clippy::too_many_arguments)]
 pub fn layout_solve_rooted_with_cache(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -894,6 +885,40 @@ pub fn layout_solve_rooted_with_cache(
     image_cache: Option<&PersistentImageCache>,
     decode_mode: ImageDecodeMode,
 ) -> SolvedGeometry {
+    layout_solve_rooted_core(
+        tree,
+        styles,
+        fonts,
+        viewport_width,
+        viewport_height,
+        network_bytes,
+        base_url,
+        root,
+        image_cache,
+        decode_mode,
+        false,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)] // Core scrollbar-converging solve shared by cold and incremental paths
+pub(crate) fn layout_solve_rooted_core<S: StyleLookup>(
+    tree: &DomTree,
+    styles: &S,
+    fonts: &FontBook,
+    viewport_width: f32,
+    viewport_height: f32,
+    network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>>,
+    base_url: Option<&str>,
+    root: Option<NodeId>,
+    image_cache: Option<&PersistentImageCache>,
+    decode_mode: ImageDecodeMode,
+    keep_caches: bool,
+) -> (
+    SolvedGeometry,
+    diting_css::UsedScrollbar,
+    rustc_hash::FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+) {
     let owned_cache;
     let cache: &PersistentImageCache = match image_cache {
         Some(c) => c,
@@ -902,18 +927,11 @@ pub fn layout_solve_rooted_with_cache(
             &owned_cache
         }
     };
-    // Classic scrollbars: an `overflow: auto` box (or the viewport) only
-    // reserves its bar once its content is seen to overflow, so solve,
-    // measure, and re-solve until no new bar appears. Each round only ever
-    // adds a bar, so this ends; nothing overflows on most pages and the
-    // first solve stands.
     crate::scrollbars::reset();
-    // A stable gutter reserves from the first solve; bars join as overflow
-    // shows up.
     let mut vp = root.map_or_else(diting_css::UsedScrollbar::default, |r| {
         crate::scrollbars::viewport_plan(tree, styles, r)
     });
-    let (mut solved, mut can_fast_vp) = solve_pass(
+    let (mut solved, mut can_fast_vp, mut dom_of) = solve_pass(
         tree,
         styles,
         fonts,
@@ -927,8 +945,10 @@ pub fn layout_solve_rooted_with_cache(
         decode_mode,
     );
     let Some(root_id) = root else {
-        solved.taffy_tree.drop_caches();
-        return solved;
+        if !keep_caches {
+            solved.taffy_tree.drop_caches();
+        }
+        return (solved, vp, dom_of);
     };
     let available = Size {
         width: AvailableSpace::Definite(viewport_width),
@@ -944,14 +964,18 @@ pub fn layout_solve_rooted_with_cache(
         }
         vp = crate::scrollbars::viewport_plan(tree, styles, root_id);
         if !outcome.elem_changed && can_fast_vp {
-            if let Ok(mut icb_style) = solved.taffy_tree.style(icb_node).cloned() {
-                icb_style.border = diting_taffy::geometry::Rect {
-                    left: diting_taffy::style::LengthPercentage::length(vp.left),
-                    right: diting_taffy::style::LengthPercentage::length(vp.right),
-                    top: diting_taffy::style::LengthPercentage::length(vp.top),
-                    bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
-                };
-                let _ = solved.taffy_tree.set_style(icb_node, icb_style);
+            if solved
+                .taffy_tree
+                .with_style_mut(icb_node, |icb_style| {
+                    icb_style.border = diting_taffy::geometry::Rect {
+                        left: diting_taffy::style::LengthPercentage::length(vp.left),
+                        right: diting_taffy::style::LengthPercentage::length(vp.right),
+                        top: diting_taffy::style::LengthPercentage::length(vp.top),
+                        bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
+                    };
+                })
+                .is_ok()
+            {
                 let pre_resolved = pre_resolve_icb_calc_widths(
                     styles,
                     &mut solved.taffy_tree,
@@ -961,6 +985,13 @@ pub fn layout_solve_rooted_with_cache(
                 );
                 let mut repaired = HashMap::new();
                 float_lines::reset();
+                let cands = scan_fixup_candidates(
+                    styles,
+                    &solved.taffy_tree,
+                    &solved.node_map,
+                    &pre_resolved,
+                    &repaired,
+                );
                 let re_ok = solved
                     .taffy_tree
                     .compute_layout_with_block_measure(
@@ -975,10 +1006,9 @@ pub fn layout_solve_rooted_with_cache(
                         styles,
                         fonts,
                         &mut solved.taffy_tree,
-                        &solved.node_map,
+                        &cands.calc_cands,
                         icb_node,
                         available,
-                        &pre_resolved,
                         &mut repaired,
                     )
                     .is_ok()
@@ -986,7 +1016,7 @@ pub fn layout_solve_rooted_with_cache(
                         styles,
                         fonts,
                         &mut solved.taffy_tree,
-                        &solved.node_map,
+                        &cands.box_cands,
                         icb_node,
                         available,
                         &mut repaired,
@@ -1006,6 +1036,7 @@ pub fn layout_solve_rooted_with_cache(
                 }
             }
             solved = SolvedGeometry::aborted();
+            dom_of.clear();
             break;
         }
         let next = solve_pass(
@@ -1023,19 +1054,27 @@ pub fn layout_solve_rooted_with_cache(
         );
         solved = next.0;
         can_fast_vp = next.1;
+        dom_of = next.2;
     }
     if solved.icb_node.is_some() {
         solved.used_scrollbars = crate::scrollbars::finalize(&solved, tree, styles, root_id);
-        solved.taffy_tree.drop_caches();
+        vp = solved
+            .used_scrollbars
+            .get(&root_id)
+            .copied()
+            .unwrap_or_default();
+        if !keep_caches {
+            solved.taffy_tree.drop_caches();
+        }
     }
     crate::scrollbars::reset();
-    solved
+    (solved, vp, dom_of)
 }
 
 #[allow(clippy::too_many_arguments)] // Core layout solve pass passing borrowed DOM, styles, fonts, and caches
-fn solve_pass(
+pub(crate) fn solve_pass<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     viewport_width: f32,
     viewport_height: f32,
@@ -1045,13 +1084,17 @@ fn solve_pass(
     vp: diting_css::UsedScrollbar,
     image_cache: &PersistentImageCache,
     decode_mode: ImageDecodeMode,
-) -> (SolvedGeometry, bool) {
+) -> (
+    SolvedGeometry,
+    bool,
+    rustc_hash::FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+) {
     text_src::reset();
     float_lines::reset();
     crate::style_map::reset_track_exprs();
     let mut taffy_tree = TaffyTree::new();
     let mut node_map: HashMap<diting_taffy::tree::NodeId, NodeId> =
-        HashMap::with_capacity(styles.len());
+        HashMap::with_capacity(styles.style_len());
 
     // Image pre-pass backed by the persistent realm cache:
     // - `DimensionsOnly` (`GeometryOnly` layouts): reads only headers (0 RGBA8
@@ -1182,7 +1225,7 @@ fn solve_pass(
     // places the lifted absolute cells over their spanned band.
     let mut table_meta = TableBuildMeta::default();
     let Some(root_id) = root else {
-        return (SolvedGeometry::aborted(), false);
+        return (SolvedGeometry::aborted(), false, Default::default());
     };
     let Some(root_node) = build_element(
         tree,
@@ -1196,44 +1239,31 @@ fn solve_pass(
         &mut run_wrappers,
         &mut table_meta,
     ) else {
-        return (SolvedGeometry::aborted(), false);
+        return (SolvedGeometry::aborted(), false, Default::default());
     };
-    // CSS 2.1 §8.3.1 / §10.6.7: the root element establishes a block
-    // formatting context, so descendant margins never collapse through `<html>`
-    // into the ICB (paint clipping reads `ComputedStyle`, not taffy overflow).
-    if let Ok(mut root_taffy) = taffy_tree.style(root_node).cloned() {
+    // CSS 2.1 §8.3.1 / §10.6.7: root establishes a BFC so margins never collapse into ICB.
+    let _ = taffy_tree.with_style_mut(root_node, |root_taffy| {
         root_taffy.overflow = diting_taffy::geometry::Point {
             x: diting_taffy::style::Overflow::Hidden,
             y: diting_taffy::style::Overflow::Hidden,
         };
-        let _ = taffy_tree.set_style(root_node, root_taffy);
+    });
+    let mut dom_of: rustc_hash::FxHashMap<NodeId, diting_taffy::tree::NodeId> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(node_map.len(), Default::default());
+    for (&t, &d) in &node_map {
+        dom_of.insert(d, t);
     }
 
-    // The initial containing block (obscura#675 lineage fix): CSS anchors a
-    // fixed box's insets — and every percentage that bottoms out at the root
-    // — to the VIEWPORT, a notional box DISTINCT from the root element's own
-    // content-driven box (blitz keeps html at content height too; conflating
-    // the two made the cross-check read html=600 vs blitz=140). Wrap the
-    // root element in a synthetic definite viewport-sized taffy node; the
-    // reparent pass below lands fixed boxes — and ancestor-less absolutes,
-    // whose containing block is also the ICB — on it, so taffy's inset math
-    // has a real viewport to resolve against. The wrapper has no DOM node,
-    // so collect/paint walks keyed by node_map skip it. Children taller
-    // than the viewport overflow visibly; taffy doesn't clip.
+    // Synthetic definite viewport-sized ICB wrapper (obscura#675): anchors
+    // fixed boxes and root-level percentages to the viewport rather than html's
+    // content height; absent from node_map so collect/paint skip it.
     let icb_node = taffy_tree
         .new_leaf(Style {
-            // Block, not taffy's Flex default: the root element must stay a
-            // stretching BLOCK child (a flex item would shrink html to
-            // max-content — probe: 500px child → html=500 instead of VW).
             display: Display::Block,
             size: Size {
                 width: diting_taffy::style::Dimension::length(viewport_width),
                 height: diting_taffy::style::Dimension::length(viewport_height),
             },
-            // Viewport scrollbars/gutters inset the initial containing
-            // block: border widths shrink both the content box html lays
-            // out in and the padding box fixed/absolute boxes resolve
-            // their insets against.
             border: diting_taffy::geometry::Rect {
                 left: diting_taffy::style::LengthPercentage::length(vp.left),
                 right: diting_taffy::style::LengthPercentage::length(vp.right),
@@ -1253,19 +1283,19 @@ fn solve_pass(
     let mut vp = vp;
     let trace_solve = std::env::var("DITING_LAYOUT_TRACE").is_ok();
     let t_s0 = trace_solve.then(std::time::Instant::now);
-    let mut static_pos = harvest_static_positions(
+    let mut static_pos = HashMap::new();
+    harvest_static_positions_into(
         tree,
         styles,
         fonts,
         &mut taffy_tree,
         &node_map,
+        &node_map,
+        Some(&dom_of),
         icb_node,
         available,
+        &mut static_pos,
     );
-    // If `harvest_static_positions` already ran a full flow layout and proved
-    // vertical viewport overflow, reserve the vertical viewport bar right now
-    // (while out-of-flow boxes are still in their DOM parents) so the single
-    // `TaffyTree` finishes in ONE `solve_pass` without rebuilding from scratch.
     if !static_pos.is_empty()
         && vp.left == 0.0
         && vp.right == 0.0
@@ -1279,28 +1309,45 @@ fn solve_pass(
         )
     {
         vp = new_vp;
-        if let Ok(mut icb_style) = taffy_tree.style(icb_node).cloned() {
-            icb_style.border = diting_taffy::geometry::Rect {
-                left: diting_taffy::style::LengthPercentage::length(vp.left),
-                right: diting_taffy::style::LengthPercentage::length(vp.right),
-                top: diting_taffy::style::LengthPercentage::length(vp.top),
-                bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
-            };
-            let _ = taffy_tree.set_style(icb_node, icb_style);
+        if taffy_tree
+            .with_style_mut(icb_node, |icb_style| {
+                icb_style.border = diting_taffy::geometry::Rect {
+                    left: diting_taffy::style::LengthPercentage::length(vp.left),
+                    right: diting_taffy::style::LengthPercentage::length(vp.right),
+                    top: diting_taffy::style::LengthPercentage::length(vp.top),
+                    bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
+                };
+            })
+            .is_ok()
+        {
             float_lines::reset();
-            static_pos = harvest_static_positions(
+            static_pos.clear();
+            harvest_static_positions_into(
                 tree,
                 styles,
                 fonts,
                 &mut taffy_tree,
                 &node_map,
+                &node_map,
+                Some(&dom_of),
                 icb_node,
                 available,
+                &mut static_pos,
             );
         }
     }
     let t_harvest = t_s0.map(|t| t.elapsed()).unwrap_or_default();
-    reparent_out_of_flow(tree, styles, &mut taffy_tree, &node_map, icb_node, root);
+    let reparent_roots: Vec<NodeId> = root.into_iter().collect();
+    reparent_out_of_flow_subset(
+        tree,
+        styles,
+        &mut taffy_tree,
+        &node_map,
+        &node_map,
+        Some(&dom_of),
+        icb_node,
+        &reparent_roots,
+    );
     let pre_resolved = pre_resolve_icb_calc_widths(
         styles,
         &mut taffy_tree,
@@ -1309,14 +1356,7 @@ fn solve_pass(
         (viewport_width - vp.left - vp.right).max(0.0),
     );
     let mut repaired = HashMap::new();
-    // Clear any float-slot measurements recorded during `harvest_static_positions`
-    // before reparenting out-of-flow boxes.
     float_lines::reset();
-    // Measured-leaf dispatch (batch 3a): pure-text runs carry a TextLeaf
-    // context and measure through the FontBook; every other leaf must fall
-    // through to taffy's own style-based sizing — the closure fires for ALL
-    // childless nodes, so returning HIDDEN here would zero plain leaves
-    // (that's exactly what stock compute_layout does below via the same fn).
     let measured = taffy_tree.compute_layout_with_block_measure(
         icb_node,
         available,
@@ -1325,45 +1365,46 @@ fn solve_pass(
         },
     );
     if measured.is_err() {
-        return (SolvedGeometry::aborted(), false);
+        return (SolvedGeometry::aborted(), false, Default::default());
     }
     let t_main = t_s0.map(|t| t.elapsed()).unwrap_or_default();
 
+    let cands = scan_fixup_candidates(styles, &taffy_tree, &node_map, &pre_resolved, &repaired);
     let Ok(floats_changed) = continue_floats(
         tree,
         styles,
         fonts,
         &mut taffy_tree,
-        &node_map,
+        &cands.floats,
+        &dom_of,
         icb_node,
         available,
     ) else {
-        return (SolvedGeometry::aborted(), false);
+        return (SolvedGeometry::aborted(), false, Default::default());
     };
     if repair_calc_widths(
         styles,
         fonts,
         &mut taffy_tree,
-        &node_map,
+        &cands.calc_cands,
         icb_node,
         available,
-        &pre_resolved,
         &mut repaired,
     )
     .is_err()
     {
-        return (SolvedGeometry::aborted(), false);
+        return (SolvedGeometry::aborted(), false, Default::default());
     }
     let Ok(box_repaired) = repair_box_sizes(
         styles,
         fonts,
         &mut taffy_tree,
-        &node_map,
+        &cands.box_cands,
         icb_node,
         available,
         &mut repaired,
     ) else {
-        return (SolvedGeometry::aborted(), false);
+        return (SolvedGeometry::aborted(), false, Default::default());
     };
     let Ok(replaced_repaired) = repair_replaced_sizes(
         tree,
@@ -1371,12 +1412,12 @@ fn solve_pass(
         &images,
         fonts,
         &mut taffy_tree,
-        &node_map,
+        &cands.replaced_cands,
         &run_wrappers,
         icb_node,
         available,
     ) else {
-        return (SolvedGeometry::aborted(), false);
+        return (SolvedGeometry::aborted(), false, Default::default());
     };
     let Ok(wrap_repaired) = repair_wrap_host_intrinsics(
         tree,
@@ -1384,17 +1425,20 @@ fn solve_pass(
         fonts,
         &mut taffy_tree,
         &node_map,
+        &cands.floats,
+        &dom_of,
+        has_shadows,
         icb_node,
         available,
     ) else {
-        return (SolvedGeometry::aborted(), false);
+        return (SolvedGeometry::aborted(), false, Default::default());
     };
     if place_table_spans(fonts, &mut taffy_tree, icb_node, available, &table_meta).is_err() {
-        return (SolvedGeometry::aborted(), false);
+        return (SolvedGeometry::aborted(), false, Default::default());
     }
     let has_table_spans = !table_meta.span_jobs.is_empty();
     let calc_repaired = !pre_resolved.is_empty() || !repaired.is_empty();
-    let has_floats = styles.values().any(|s| s.float_side.is_some());
+    let has_floats = !cands.floats.is_empty();
     let can_fast_vp = static_pos.is_empty()
         && !had_imgs
         && !floats_changed
@@ -1405,8 +1449,6 @@ fn solve_pass(
         && !wrap_repaired
         && !has_table_spans;
     let t_fixup = t_s0.map(|t| t.elapsed()).unwrap_or_default();
-    // Baseline alignment of inline runs (blitz#750 family): per-line shifts
-    // computed against the FINAL layout, applied during the collect walk.
     let baseline_shifts =
         compute_baseline_shifts(tree, &node_map, styles, &taffy_tree, &run_wrappers, fonts);
     if let Some(t0) = t_s0 {
@@ -1445,7 +1487,9 @@ fn solve_pass(
             used_scrollbars: HashMap::new(),
             viewport_height,
             pseudo_hits: std::cell::RefCell::new(Vec::new()),
+            floats_continued: floats_changed,
         },
         can_fast_vp,
+        dom_of,
     )
 }

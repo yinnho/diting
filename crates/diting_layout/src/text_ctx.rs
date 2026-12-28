@@ -15,6 +15,7 @@
 //!    nodes, and standalone entry points (`build_normal_sibling`,
 //!    `flow_column`, `counters`).
 
+#[cfg(test)]
 use std::collections::HashMap;
 
 use diting_css::{
@@ -23,6 +24,7 @@ use diting_css::{
 };
 use diting_dom::tree::{DomTree, NodeId};
 
+use crate::solve_fixup::StyleLookup;
 use crate::text::{self, FontBook};
 use crate::text_run::{effective_line_height, font_context};
 
@@ -144,10 +146,10 @@ impl ResolvedTextCtx {
 /// `color_context`, `decoration_context`, `valign_shift`, `mono_context`,
 /// `word_spacing_context`, `small_caps_context`, `text_transform_context`,
 /// `han_context`, plus parent `white-space`) individually on `id`.
-pub(crate) fn resolve_text_context(
+pub(crate) fn resolve_text_context<S: StyleLookup>(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
 ) -> ResolvedTextCtx {
     resolve_upward(tree, id, styles, fonts, false)
@@ -156,19 +158,19 @@ pub(crate) fn resolve_text_context(
 /// Resolve the [`ResolvedTextCtx`] seen by an unstyled text child whose
 /// immediate DOM parent is `elem_id`, in ONE single upward DOM walk starting at
 /// `elem_id`.
-pub(crate) fn resolve_text_context_for_children_of(
+pub(crate) fn resolve_text_context_for_children_of<S: StyleLookup>(
     tree: &DomTree,
     elem_id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
 ) -> ResolvedTextCtx {
     resolve_upward(tree, elem_id, styles, fonts, true)
 }
 
-fn resolve_upward(
+fn resolve_upward<S: StyleLookup>(
     tree: &DomTree,
     start: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     start_is_strict_ancestor: bool,
 ) -> ResolvedTextCtx {
@@ -191,7 +193,7 @@ fn resolve_upward(
     let mut step = 0usize;
     while let Some(nid) = current {
         let is_strict_ancestor = start_is_strict_ancestor || step > 0;
-        if let Some(s) = styles.get(&nid) {
+        if let Some(s) = styles.get_style(&nid) {
             if (start_is_strict_ancestor && step == 0) || (!start_is_strict_ancestor && step == 1) {
                 white_space = s.white_space.unwrap_or(WhiteSpace::Normal);
             }

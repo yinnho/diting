@@ -1,8 +1,6 @@
 //! Inline run partitioning types (`RunSeg`, `RunOwner`) and `flush_run_into`
 //! (split out of `element_build.rs`).
 
-use std::collections::HashMap;
-
 use diting_css::{
     ComputedStyle, Display as CssDisplay, TextAlign, TextDecorations, TextOverflow, WhiteSpace,
 };
@@ -11,6 +9,7 @@ use diting_taffy::prelude::JustifyContent;
 
 use crate::float_flow;
 use crate::flow_tree::FlowTree as TaffyTree;
+use crate::solve_fixup::StyleLookup;
 use crate::text::{self, FontBook};
 use crate::text_ctx::ResolvedTextCtx;
 use crate::text_run::{
@@ -47,6 +46,7 @@ pub(crate) enum RunOwner<'a> {
     Element {
         id: NodeId,
         style: &'a ComputedStyle,
+        eff_display: CssDisplay,
         elem_ctx: ResolvedTextCtx,
         atomic_container: bool,
         float_host: bool,
@@ -60,9 +60,9 @@ pub(crate) enum RunOwner<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn flush_run_into(
+pub(crate) fn flush_run_into<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     owner: RunOwner<'_>,
     run_frame: u32,
@@ -80,7 +80,10 @@ pub(crate) fn flush_run_into(
     let mut pending_it = pending.iter().copied();
     let is_inline_owner = matches!(
         owner,
-        RunOwner::Element { style, .. } if style.display == Some(CssDisplay::Inline)
+        RunOwner::Element {
+            eff_display: CssDisplay::Inline,
+            ..
+        }
     );
     let all_text = segs.iter().all(|s| matches!(s, RunSeg::Text(..)));
     let inline_edge_ws = is_inline_owner
@@ -168,24 +171,21 @@ pub(crate) fn flush_run_into(
         let (fs, bold, color, lh, deco, vs, mono, wsp, sc, han) =
             (&fs, &bold, &color, &lh, &deco, &vs, &mono, &wsp, &sc, &han);
         let (run_ellipsis, run_clamp, run_align, atomic) = match owner {
-            RunOwner::Element { id, style, .. } => {
+            RunOwner::Element {
+                id, eff_display, ..
+            } => {
                 // text-overflow / line-clamp act on the OWNING block (#271/#275);
                 // text-align is inherited and bakes band-relative alignment (#313).
-                let ellipsis = styles.get(&id).is_some_and(|s| {
+                let st = styles.get_style(&id);
+                let ellipsis = st.is_some_and(|s| {
                     s.clips_descendants() && s.text_overflow == Some(TextOverflow::Ellipsis)
                 });
-                let clamp = styles.get(&id).and_then(|s| s.clamp_lines());
-                let align = styles
-                    .get(&id)
+                let clamp = st.and_then(|s| s.clamp_lines());
+                let align = st
                     .and_then(|s| s.physical_text_align())
                     .unwrap_or(TextAlign::Left);
                 // An inline ELEMENT's run is the element's box (#313).
-                (
-                    ellipsis,
-                    clamp,
-                    align,
-                    style.display == Some(CssDisplay::Inline),
-                )
+                (ellipsis, clamp, align, eff_display == CssDisplay::Inline)
             }
             RunOwner::AnonymousColumn { .. } => (false, None, TextAlign::Left, false),
         };
@@ -193,7 +193,7 @@ pub(crate) fn flush_run_into(
         if crate::web_fonts::has_active_web_fonts() {
             match owner {
                 RunOwner::Element { style, .. } => {
-                    let cs = clip.and_then(|c| styles.get(&c)).or(Some(style));
+                    let cs = clip.and_then(|c| styles.get_style(&c)).or(Some(style));
                     crate::web_fonts::with_style_web_font(cs, || {
                         let _ = crate::text_run::run_tokens(
                             &text, *fs, *bold, fonts, *mono, *wsp, run_ws, &tokens, *sc, *han,
@@ -265,7 +265,7 @@ pub(crate) fn flush_run_into(
     // only pin further (the ranked "any nowrap pins the run" precedent).
     let container_ws = match owner {
         RunOwner::Element { id, .. } => styles
-            .get(&id)
+            .get_style(&id)
             .and_then(|s| s.white_space)
             .unwrap_or(WhiteSpace::Normal),
         RunOwner::AnonymousColumn { container_ws, .. } => container_ws,
@@ -303,7 +303,7 @@ pub(crate) fn flush_run_into(
                 };
                 match owner {
                     RunOwner::Element { style, .. } => {
-                        let cs = node_opt.and_then(|n| styles.get(&n)).or(Some(style));
+                        let cs = node_opt.and_then(|n| styles.get_style(&n)).or(Some(style));
                         crate::web_fonts::with_style_web_font(cs, emit_words);
                     }
                     RunOwner::AnonymousColumn { .. } => {
@@ -340,7 +340,7 @@ pub(crate) fn flush_run_into(
         let mut wstyle = run_wrapper_style_dir(ws, is_vert_owner);
         // #313: the host's center/right text-align rides the wrapper's justify.
         if let RunOwner::Element { id, .. } = owner {
-            match styles.get(&id).and_then(|s| s.physical_text_align()) {
+            match styles.get_style(&id).and_then(|s| s.physical_text_align()) {
                 Some(TextAlign::Center) => wstyle.justify_content = JustifyContent::CENTER,
                 Some(TextAlign::Right) => wstyle.justify_content = JustifyContent::FLEX_END,
                 _ => {}

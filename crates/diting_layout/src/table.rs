@@ -16,6 +16,7 @@ use crate::element_build::{build_element, build_normal_sibling};
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::DecodedImage;
 use crate::replaced::pct_height_resolves;
+use crate::solve_fixup::StyleLookup;
 use crate::style_map::{side_px, to_taffy_style};
 pub(crate) use crate::table_sizing::place_table_spans;
 use crate::table_sizing::size_table;
@@ -132,10 +133,10 @@ enum RowItem {
 /// of each cell (rowspan/colspan claims, placeholders owed to rows below),
 /// anonymous cell synthesis and the row wrappers.
 #[allow(clippy::too_many_arguments)]
-fn build_table_rows(
+fn build_table_rows<S: StyleLookup>(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
@@ -173,7 +174,7 @@ fn build_table_rows(
         };
         let mut items: Vec<RowItem> = Vec::new();
         for cid in members {
-            if styles.get(&cid).and_then(|s| s.display) == Some(CssDisplay::TableCell) {
+            if styles.get_style(&cid).and_then(|s| s.display) == Some(CssDisplay::TableCell) {
                 items.push(RowItem::Cell(cid));
                 continue;
             }
@@ -193,7 +194,7 @@ fn build_table_rows(
                 .with_node(cid, |n| n.as_element().map(|_| ()))
                 .flatten()
                 .is_none()
-                || styles.get(&cid).and_then(|s| s.display) == Some(CssDisplay::None)
+                || styles.get_style(&cid).and_then(|s| s.display) == Some(CssDisplay::None)
                 || crate::composed::is_suppressed_html_noscript(tree, cid)
             {
                 continue;
@@ -305,7 +306,7 @@ fn build_table_rows(
                             // Same default as build_normal_sibling: an element
                             // with no computed display is block-level.
                             !matches!(
-                                styles.get(&mid).and_then(|s| s.display),
+                                styles.get_style(&mid).and_then(|s| s.display),
                                 Some(CssDisplay::Inline) | Some(CssDisplay::InlineBlock)
                             )
                         });
@@ -394,7 +395,7 @@ fn build_table_rows(
             // auto.
             if fixed && !anon && row_idx == 0 && col_span == 1 {
                 let w = styles
-                    .get(&cell_dom)
+                    .get_style(&cell_dom)
                     .and_then(|s| s.width)
                     .and_then(|l| match l {
                         diting_css::Length::Px(px) => Some(px),
@@ -513,7 +514,7 @@ fn build_table_rows(
         // An anonymous row has no tr: no authored height to carry.
         let row_height = match row_src {
             RowSrc::Tr(rid) => styles
-                .get(rid)
+                .get_style(rid)
                 .and_then(|s| s.height)
                 .and_then(|l| match l {
                     diting_css::Length::Px(px) => Some(px),
@@ -570,9 +571,9 @@ fn build_table_rows(
 /// moved out verbatim): under collapse the cell borders are the grid lines,
 /// each cell carries half its gutters as padding. Returns (column, row)
 /// gutter widths.
-fn collapsed_gutters(
+fn collapsed_gutters<S: StyleLookup>(
     style: &ComputedStyle,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     taffy_tree: &mut TaffyTree<TextLeaf>,
     n_rows: usize,
     row_wrappers: &[(usize, diting_taffy::tree::NodeId, Vec<CellSlot>)],
@@ -597,7 +598,7 @@ fn collapsed_gutters(
     ) {
         let edge_px = |dom: NodeId| -> [f32; 4] {
             styles
-                .get(&dom)
+                .get_style(&dom)
                 .map(|s| {
                     if s.border_style.is_some() {
                         [
@@ -687,7 +688,7 @@ fn collapsed_gutters(
             // border and padding at build time — retarget it at the new
             // gutter halves so the authored CONTENT size survives.
             if let Some(dom) = cell_dom
-                && let Some(cs) = styles.get(&dom)
+                && let Some(cs) = styles.get_style(&dom)
             {
                 let border_box = matches!(cs.box_sizing, Some(diting_css::BoxSizing::BorderBox));
                 let e = edge_px(dom);
@@ -765,11 +766,11 @@ fn collapsed_gutters(
 /// `table-layout: fixed` requires an authored table width (an auto-width
 /// fixed table falls back to the auto algorithm).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_table(
+pub(crate) fn build_table<S: StyleLookup>(
     tree: &DomTree,
     id: NodeId,
     style: &ComputedStyle,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
@@ -798,7 +799,7 @@ pub(crate) fn build_table(
             .flatten()
             .unwrap_or(false)
         } else {
-            styles.get(&child).and_then(|s| s.display) != Some(CssDisplay::None)
+            styles.get_style(&child).and_then(|s| s.display) != Some(CssDisplay::None)
                 && !crate::composed::is_suppressed_html_noscript(tree, child)
         };
         match tag_of(child).as_str() {
@@ -808,7 +809,9 @@ pub(crate) fn build_table(
                 row_group.push(None);
             }
             "caption" => caption_id = caption_id.or(Some(child)),
-            _ if styles.get(&child).and_then(|s| s.display) == Some(CssDisplay::TableCaption) => {
+            _ if styles.get_style(&child).and_then(|s| s.display)
+                == Some(CssDisplay::TableCaption) =>
+            {
                 caption_id = caption_id.or(Some(child))
             }
             "colgroup" | "col" => col_nodes.push(child),
@@ -824,7 +827,7 @@ pub(crate) fn build_table(
                 }
             }
             _ => {
-                if styles.get(&child).and_then(|s| s.display) == Some(CssDisplay::TableRow) {
+                if styles.get_style(&child).and_then(|s| s.display) == Some(CssDisplay::TableRow) {
                     flush_anon(&mut anon_pending, &mut rows, &mut row_group);
                     rows.push(RowSrc::Tr(child));
                     row_group.push(None);
@@ -1152,11 +1155,11 @@ pub(crate) fn build_table(
 
     if let (Some(cap_node), Some(mut ws)) = (caption_node, wrapper_outer_style) {
         let cap_margin_x = caption_id
-            .and_then(|cid| styles.get(&cid))
+            .and_then(|cid| styles.get_style(&cid))
             .map(|cs| side_px(cs.margin.left) + side_px(cs.margin.right))
             .unwrap_or(0.0);
         let cap_has_explicit_w = caption_id
-            .and_then(|cid| styles.get(&cid))
+            .and_then(|cid| styles.get_style(&cid))
             .is_some_and(|cs| matches!(cs.width, Some(diting_css::Length::Px(_))));
         let cap_avail = if cap_has_explicit_w || row_wrappers.is_empty() {
             diting_taffy::prelude::AvailableSpace::MaxContent

@@ -6,10 +6,10 @@ use std::collections::HashMap;
 
 use super::flow_tree::FlowTree as TaffyTree;
 
-use diting_css::ComputedStyle;
 use diting_dom::tree::{DomTree, NodeId};
 
 use super::FontBook;
+use super::solve_fixup::StyleLookup;
 use super::text_ctx::resolve_text_context;
 use super::text_run::{TextLeaf, build_word_leaves};
 
@@ -214,11 +214,11 @@ pub(crate) fn resolve_content_into(
 /// open/close leaves directly around the flattened q's children, in the q's
 /// own font context.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn wrap_q_quotes(
+pub(crate) fn wrap_q_quotes<S: StyleLookup>(
     tree: &DomTree,
     child: NodeId,
     child_tag: &str,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
     sub_children: &mut Vec<diting_taffy::tree::NodeId>,

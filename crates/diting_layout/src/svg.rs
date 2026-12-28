@@ -33,12 +33,14 @@ use super::{FontBook, Rect};
 // — the text/wrap.rs precedent) lives in `svg/measure.rs`. The path-data
 // lexer moved along with it; `parse_path` here consumes it through the
 // re-export below.
+mod fast_geom;
 mod geom;
 mod measure;
 mod raster;
 
 pub use diting_imgcodec::parse_view_box;
 pub(crate) use diting_imgcodec::{SvgAttrLen, parse_svg_attr_len};
+pub use fast_geom::{SvgDescendantGeoms, compute_svg_descendant_geoms};
 pub use geom::point_near_polylines;
 pub use measure::{PathMeasure, build_path_measure};
 use raster::{fill_even_odd, polyline_length, stroke_polyline};

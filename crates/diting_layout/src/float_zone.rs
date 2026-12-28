@@ -18,7 +18,8 @@ use crate::flow_column::{build_flow_column, subtree_paints_nothing};
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::DecodedImage;
 use crate::replaced::pct_height_resolves;
-use crate::style_map::to_taffy_style;
+use crate::solve_fixup::StyleLookup;
+use crate::style_map::to_taffy_style_with_display;
 use crate::table::TableBuildMeta;
 use crate::text::FontBook;
 use crate::text_run::{
@@ -33,13 +34,9 @@ use crate::text_run::{
 /// band. The 200px floor covers the no-information case (an empty/icon
 /// float); an explicit or content-derived estimate is almost always better
 /// than a generous floor.
-fn estimate_float_height(
-    tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
-    id: NodeId,
-) -> f32 {
+fn estimate_float_height<S: StyleLookup>(tree: &DomTree, styles: &S, id: NodeId) -> f32 {
     let mut est: f32 = styles
-        .get(&id)
+        .get_style(&id)
         .and_then(|s| s.height)
         .map(|h| match h {
             diting_css::Length::Px(v) => v,
@@ -47,10 +44,10 @@ fn estimate_float_height(
         })
         .unwrap_or(0.0);
     const MAX_FLOAT_ZONE_DEPTH: usize = 256;
-    fn estimate_into(
+    fn estimate_into<S: StyleLookup>(
         tree: &DomTree,
         id: NodeId,
-        styles: &HashMap<NodeId, ComputedStyle>,
+        styles: &S,
         est: &mut f32,
         depth: usize,
     ) {
@@ -61,7 +58,7 @@ fn estimate_float_height(
             .with_node(id, |n| n.as_element().map(|e| e.local.to_string()))
             .flatten()
             .unwrap_or_default();
-        let st = styles.get(&id);
+        let st = styles.get_style(&id);
         if let Some(diting_css::Length::Px(v)) = st.and_then(|s| s.height) {
             *est += v;
             return;
@@ -114,9 +111,9 @@ fn estimate_float_height(
 /// reflow ends when normal flow passes the float's bottom edge. Without the
 /// budget a short float drags every following section into the narrow
 /// column.
-fn zone_end_at_budget(
+fn zone_end_at_budget<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     child_ids: &[NodeId],
     start: usize,
     budget: f32,
@@ -124,7 +121,7 @@ fn zone_end_at_budget(
 ) -> usize {
     let is_float = |cid: &NodeId| -> bool {
         styles
-            .get(cid)
+            .get_style(cid)
             .is_some_and(|s| s.float_side.is_some() && s.display != Some(CssDisplay::None))
     };
     let mut zone_end = child_ids.len();
@@ -132,7 +129,7 @@ fn zone_end_at_budget(
     const ASSUMED_FLOW_WIDTH: f32 = 500.0;
     for (i, cid) in child_ids.iter().enumerate().skip(start) {
         let clears_this = styles
-            .get(cid)
+            .get_style(cid)
             .and_then(|s| s.clear_side)
             .is_some_and(|c| match c {
                 diting_css::ClearSide::Both => true,
@@ -149,7 +146,7 @@ fn zone_end_at_budget(
         // Rough per-sibling height contribution at the assumed width:
         // explicit px height wins, else structural-row lines plus a
         // character-count wrap estimate (same heuristic as the float side).
-        let st = styles.get(cid);
+        let st = styles.get_style(cid);
         // Whitespace-only text between blocks contributes nothing.
         let ws_text = tree
             .with_node(*cid, |n| {
@@ -207,9 +204,9 @@ fn zone_end_at_budget(
 /// verbatim): normal siblings append to `direct`, float runs and their
 /// following anonymous siblings become zones, `clear` ends a zone.
 #[allow(clippy::too_many_arguments)]
-fn float_zone_walk(
+fn float_zone_walk<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
@@ -259,14 +256,16 @@ fn float_zone_walk(
             continue;
         }
         let float_idx = cursor;
-        let run_side = styles.get(&child_ids[float_idx]).and_then(|s| s.float_side);
+        let run_side = styles
+            .get_style(&child_ids[float_idx])
+            .and_then(|s| s.float_side);
         // Extend the run across consecutive same-side floats, skipping
         // formatting whitespace between them.
         let mut run_end = float_idx + 1;
         while run_end < child_ids.len() {
             let rc = child_ids[run_end];
             let extends_run =
-                is_float_child(&rc) && styles.get(&rc).and_then(|s| s.float_side) == run_side;
+                is_float_child(&rc) && styles.get_style(&rc).and_then(|s| s.float_side) == run_side;
             if extends_run || is_whitespace_text(&rc) {
                 run_end += 1;
             } else {
@@ -295,7 +294,7 @@ fn float_zone_walk(
         let opposite_at = (bridge_end < child_ids.len()
             && is_float_child(&child_ids[bridge_end])
             && styles
-                .get(&child_ids[bridge_end])
+                .get_style(&child_ids[bridge_end])
                 .and_then(|s| s.float_side)
                 == opposite_side)
             .then_some(bridge_end);
@@ -392,7 +391,7 @@ fn float_zone_walk(
             && bridge_end < child_ids.len()
             && is_float_child(&child_ids[bridge_end])
             && styles
-                .get(&child_ids[bridge_end])
+                .get_style(&child_ids[bridge_end])
                 .and_then(|s| s.float_side)
                 == run_side
         {
@@ -405,7 +404,7 @@ fn float_zone_walk(
                 }
                 if b < child_ids.len()
                     && is_float_child(&child_ids[b])
-                    && styles.get(&child_ids[b]).and_then(|s| s.float_side) == run_side
+                    && styles.get_style(&child_ids[b]).and_then(|s| s.float_side) == run_side
                 {
                     rail_end = b + 1;
                 } else {
@@ -636,8 +635,8 @@ fn float_zone_walk(
             lh_elem,
             style.white_space.unwrap_or(WhiteSpace::Normal),
         );
-        let float_right =
-            styles.get(&float_dom).and_then(|s| s.float_side) == Some(diting_css::FloatSide::Right);
+        let float_right = styles.get_style(&float_dom).and_then(|s| s.float_side)
+            == Some(diting_css::FloatSide::Right);
         let mut row_children: Vec<diting_taffy::tree::NodeId> = Vec::new();
         if !flow_children.is_empty()
             && let Ok(column) = taffy_tree.new_with_children(
@@ -706,10 +705,10 @@ fn float_zone_walk(
 /// siblings mount as zones in document order. `Some(node)` is a finished
 /// element (the 8e right-float navigation bar) the caller returns as is.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_float_zone(
+pub(crate) fn build_float_zone<S: StyleLookup>(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
@@ -718,6 +717,7 @@ pub(crate) fn build_float_zone(
     run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     style: &ComputedStyle,
+    eff_display: CssDisplay,
     child_ids: &[NodeId],
     atomic_container: bool,
     font_size: f32,
@@ -746,7 +746,7 @@ pub(crate) fn build_float_zone(
         if !subtree_paints_nothing(tree, *cid) {
             return false;
         }
-        styles.get(cid).is_some_and(|s| {
+        styles.get_style(cid).is_some_and(|s| {
             s.width.is_none()
                 && s.height.is_none()
                 && s.margin.top.is_none()
@@ -770,24 +770,24 @@ pub(crate) fn build_float_zone(
     let first_float_side = child_ids
         .iter()
         .find(|cid| is_float_child(cid))
-        .and_then(|cid| styles.get(cid).and_then(|s| s.float_side));
+        .and_then(|cid| styles.get_style(cid).and_then(|s| s.float_side));
     let all_right = first_float_side == Some(diting_css::FloatSide::Right)
         && !child_ids.iter().any(|cid| {
-            styles.get(cid).and_then(|s| s.float_side) == Some(diting_css::FloatSide::Left)
+            styles.get_style(cid).and_then(|s| s.float_side) == Some(diting_css::FloatSide::Left)
         });
     let flow_is_inline = child_ids.iter().all(|cid| {
         if is_float_child(cid) || is_empty_bridge(cid) {
             return true;
         }
         styles
-            .get(cid)
+            .get_style(cid)
             .is_none_or(|s| s.display != Some(CssDisplay::Block))
     });
     let right_floats: Vec<NodeId> = child_ids
         .iter()
         .copied()
         .filter(|cid| {
-            styles.get(cid).is_some_and(|s| {
+            styles.get_style(cid).is_some_and(|s| {
                 s.float_side == Some(diting_css::FloatSide::Right)
                     && s.display != Some(CssDisplay::None)
             })
@@ -897,7 +897,8 @@ pub(crate) fn build_float_zone(
             }
         }
         collapse_adjacent_sibling_margins(taffy_tree, styles, node_map, direct);
-        let taffy_style = to_taffy_style(style, pct_height_resolves(tree, styles, id));
+        let taffy_style =
+            to_taffy_style_with_display(style, eff_display, pct_height_resolves(tree, styles, id));
         if is_alignment_promote(&taffy_style, style) {
             let vert_rl = crate::style_map::is_non_scrolling_vert_rl(style);
             stretch_block_children_in_aligned_parent(taffy_tree, node_map, styles, direct, vert_rl);

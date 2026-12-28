@@ -8,17 +8,20 @@ use std::collections::HashMap;
 
 use diting_css::{ComputedStyle, Overflow};
 use diting_dom::tree::{DomTree, NodeId};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Rect;
-use crate::collect::{self, Xf, ZEscape, collect};
+use crate::collect::{self, Xf, ZEscape, collect, collect_geometry_shared};
 use crate::float_lines;
+use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::DecodedImage;
 use crate::layout_solve::{SolvedGeometry, expand_wrapped_leaves};
 use crate::paint_items::PaintItem;
-use crate::sticky::{LayoutCollect, StickySpan};
+use crate::sticky::{LayoutCollect, PseudoHit, StickySpan};
 use crate::style_map::side_px;
+use crate::style_tree::SharedStyleMap;
 use crate::text::FontBook;
-use crate::text_run::{clamp_corner_radii, font_context};
+use crate::text_run::{TextLeaf, clamp_corner_radii, effective_line_height, font_context};
 use crate::text_src;
 
 /// css-overflow-3 §3.3 overflow propagation (blitz#880): overflow on the
@@ -77,11 +80,20 @@ pub fn body_overflow_propagates(
     body: NodeId,
     has_box: impl Fn(NodeId) -> bool,
 ) -> bool {
+    body_overflow_propagates_with(dom, styles, body, has_box)
+}
+
+pub(crate) fn body_overflow_propagates_with<S: crate::solve_fixup::StyleLookup>(
+    dom: &DomTree,
+    styles: &S,
+    body: NodeId,
+    has_box: impl Fn(NodeId) -> bool,
+) -> bool {
     let Some(html) = dom.get_node(body).and_then(|n| n.parent) else {
         return false;
     };
     let html_ov = styles
-        .get(&html)
+        .get_style(&html)
         .map(|s| s.effective_overflow())
         .unwrap_or(Overflow::Visible);
     if html_ov != Overflow::Visible {
@@ -101,7 +113,7 @@ pub fn body_overflow_propagates(
     first_body == Some(body)
         && has_box(body)
         && styles
-            .get(&body)
+            .get_style(&body)
             .map(|s| s.effective_overflow())
             .unwrap_or(Overflow::Visible)
             != Overflow::Visible
@@ -276,6 +288,298 @@ pub fn layout_collect_geometry_opts(
         &mut rects,
     );
     (rects, paint_order, local_geom, text_ink_extent)
+}
+
+/// Incremental geometry-only collect directly over `&SharedStyleMap` used by
+/// [`crate::PersistentLayoutSession`]: skips clean subtrees via `cache`,
+/// updates `rects` / `local_geom` / `paint_order` in place, prunes
+/// `removed_nodes`, and emits exact `dirty_visual_rects` (old + new rects of
+/// every moved, resized, added, removed, or paint-dirty element).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_collect_geometry_incremental_shared(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    fonts: &FontBook,
+    solved: &SolvedGeometry,
+    viewport_width: f32,
+    compute_ink: bool,
+    dirty_taffy: Option<&FxHashSet<diting_taffy::tree::NodeId>>,
+    dirty_paint_dom: &FxHashSet<NodeId>,
+    removed_nodes: &[NodeId],
+    newly_flattened: &[NodeId],
+    candidate_stale_doms: Option<&[NodeId]>,
+    dom_to_taffy: Option<&FxHashMap<NodeId, diting_taffy::tree::NodeId>>,
+    cache: &mut SubtreeCollectCache,
+    rects: &mut FxHashMap<NodeId, Rect>,
+    paint_order: &mut Vec<NodeId>,
+    local_geom: &mut FxHashMap<NodeId, (Rect, [f32; 6])>,
+    dirty_visual_rects: &mut Vec<Rect>,
+) -> (f32, f32) {
+    dirty_visual_rects.clear();
+    let had_prev_rects = !rects.is_empty();
+    let is_cold = dirty_taffy.is_none();
+    if is_cold {
+        paint_order.clear();
+        cache.entries.clear();
+        cache.prev_paint_order.clear();
+        cache.prev_pseudo_hits.clear();
+        cache.abs_by_node.clear();
+    } else {
+        std::mem::swap(&mut cache.prev_paint_order, paint_order);
+        paint_order.clear();
+    }
+    for &rm in removed_nodes {
+        if let Some(old_r) = rects.remove(&rm)
+            && (old_r.width > 0.0 || old_r.height > 0.0)
+        {
+            dirty_visual_rects.push(old_r);
+        }
+        local_geom.remove(&rm);
+    }
+    let Some(icb_node) = solved.icb_node else {
+        rects.clear();
+        local_geom.clear();
+        cache.clear();
+        return (0.0, 0.0);
+    };
+    if is_cold {
+        let cap = solved.node_map.len();
+        paint_order.reserve(cap);
+        if !had_prev_rects {
+            rects.reserve(cap);
+            local_geom.reserve(cap);
+            dirty_visual_rects.reserve(cap);
+            cache.entries.reserve(cap);
+            if !solved.flattened.is_empty() {
+                cache.abs_by_node.reserve(cap);
+            }
+        }
+    }
+    let track_touched = !is_cold && !solved.flattened.is_empty();
+    let mut touched_abs: Vec<diting_taffy::tree::NodeId> = Vec::new();
+    let mut root_escapes: Vec<SharedZEscape> = Vec::new();
+    let mut pseudo_hits_buf = solved.pseudo_hits.borrow_mut();
+    pseudo_hits_buf.clear();
+    let dom_view = tree.read_view();
+    let cx = SharedGeomCtx {
+        dom_view: &dom_view,
+        taffy_tree: &solved.taffy_tree,
+        node_map: &solved.node_map,
+        styles,
+        static_pos: &solved.static_pos,
+        baseline_shifts: &solved.baseline_shifts,
+        viewport_width,
+        compute_ink,
+        record_abs_by_node: !solved.flattened.is_empty(),
+        dirty_taffy,
+        dirty_paint_dom,
+    };
+    let mut out = SharedGeomOut {
+        rects,
+        local_geom,
+        paint_order,
+        pseudo_hits: &mut pseudo_hits_buf,
+        dirty_visual_rects,
+        text_ink_extent: (0.0, 0.0),
+        cache,
+        touched_abs_nodes: track_touched.then_some(&mut touched_abs),
+    };
+    collect_geometry_shared(
+        &cx,
+        &mut out,
+        &mut root_escapes,
+        icb_node,
+        (0.0, 0.0),
+        (0.0, 0.0),
+        Xf::IDENTITY,
+        0,
+        0,
+        0,
+    );
+    let ink = out.text_ink_extent;
+    cache.prev_pseudo_hits.clear();
+    if !pseudo_hits_buf.is_empty() {
+        cache.prev_pseudo_hits.extend_from_slice(&pseudo_hits_buf);
+    }
+    drop(pseudo_hits_buf);
+
+    // Union rects for flattened inline wrappers (`<span>`/`<a>`/`<label>`)
+    // directly over `&SharedStyleMap` — O(dirty) when incremental; builds
+    // `kid_to_flattened` lazily on the first incremental collect so cold
+    // layouts skip the reverse index entirely.
+    if !solved.flattened.is_empty() {
+        let mut last_lh: Option<(u32, bool, Option<diting_css::LineHeightSpec>, f32)> = None;
+        let mut union_one = |dom: NodeId, kids: &[diting_taffy::tree::NodeId]| {
+            let mut min_x = f32::MAX;
+            let mut min_y = f32::MAX;
+            let mut max_x = f32::MIN;
+            let mut max_y = f32::MIN;
+            let mut any = false;
+            for k in kids {
+                let Some(r) = cache.abs_by_node.get(k) else {
+                    continue;
+                };
+                any = true;
+                min_x = min_x.min(r.x);
+                min_y = min_y.min(r.y);
+                max_x = max_x.max(r.x + r.width);
+                max_y = max_y.max(r.y + r.height);
+            }
+            if any {
+                let lh = shared_font_line_height_view(&dom_view, dom, styles, fonts, &mut last_lh);
+                let h = max_y - min_y;
+                if h > 0.0 && lh - h > 1.0 {
+                    let grow = (lh - h) / 2.0;
+                    min_y -= grow;
+                    max_y += grow;
+                }
+                let next_r = Rect {
+                    x: min_x,
+                    y: min_y,
+                    width: max_x - min_x,
+                    height: max_y - min_y,
+                };
+                let prev = rects.insert(dom, next_r);
+                if prev != Some(next_r) || dirty_paint_dom.contains(&dom) {
+                    if let Some(old_r) = prev
+                        && old_r != next_r
+                        && (old_r.width > 0.0 || old_r.height > 0.0)
+                    {
+                        dirty_visual_rects.push(old_r);
+                    }
+                    if next_r.width > 0.0 || next_r.height > 0.0 {
+                        dirty_visual_rects.push(next_r);
+                    }
+                }
+            }
+        };
+        if is_cold || !cache.flattened_index_ready {
+            cache.kid_to_flattened.clear();
+            cache.kid_to_flattened.reserve(solved.flattened.len());
+            for (&dom, kids) in &solved.flattened {
+                for &k in kids {
+                    cache
+                        .kid_to_flattened
+                        .entry(k)
+                        .and_modify(|e| e.push_unique(dom))
+                        .or_insert(FlattenedOwners::One(dom));
+                }
+                union_one(dom, kids);
+            }
+            cache.flattened_index_ready = true;
+        } else {
+            let mut affected: FxHashSet<NodeId> = FxHashSet::default();
+            for k in &touched_abs {
+                if let Some(owners) = cache.kid_to_flattened.get(k) {
+                    owners.extend_into(&mut affected);
+                }
+            }
+            for &dom in newly_flattened {
+                if solved.flattened.contains_key(&dom) {
+                    affected.insert(dom);
+                }
+            }
+            for &dom in dirty_paint_dom {
+                if solved.flattened.contains_key(&dom) {
+                    affected.insert(dom);
+                }
+            }
+            for dom in affected {
+                if let Some(kids) = solved.flattened.get(&dom) {
+                    union_one(dom, kids);
+                }
+            }
+        }
+    } else if is_cold {
+        cache.kid_to_flattened.clear();
+        cache.flattened_index_ready = true;
+    }
+    drop(dom_view);
+
+    // Prune any stale rect entries belonging to nodes no longer in `solved`
+    // (e.g. elements whose display transitioned to `none`). O(dirty) when
+    // candidate stale DOMs are supplied by the incremental splice pass.
+    if let (Some(cands), Some(d2t)) = (candidate_stale_doms, dom_to_taffy) {
+        for &dom_id in cands {
+            if !d2t.contains_key(&dom_id)
+                && !solved.flattened.contains_key(&dom_id)
+                && let Some(old_r) = rects.remove(&dom_id)
+            {
+                if old_r.width > 0.0 || old_r.height > 0.0 {
+                    dirty_visual_rects.push(old_r);
+                }
+                local_geom.remove(&dom_id);
+            }
+        }
+    } else if had_prev_rects {
+        let mut stale: Vec<NodeId> = Vec::new();
+        let live_boxed: FxHashSet<NodeId> = paint_order.iter().copied().collect();
+        for &dom_id in rects.keys() {
+            if !live_boxed.contains(&dom_id) && !solved.flattened.contains_key(&dom_id) {
+                stale.push(dom_id);
+            }
+        }
+        for dom_id in stale {
+            if let Some(old_r) = rects.remove(&dom_id)
+                && (old_r.width > 0.0 || old_r.height > 0.0)
+            {
+                dirty_visual_rects.push(old_r);
+            }
+            local_geom.remove(&dom_id);
+        }
+    }
+
+    ink
+}
+
+/// Resolve an element's line-height directly from `&SharedStyleMap` over an
+/// active `DomReadView` with a 1-slot cache (matching `text_run::font_context`).
+fn shared_font_line_height_view(
+    view: &diting_dom::DomReadView<'_>,
+    dom: NodeId,
+    styles: &SharedStyleMap,
+    fonts: &FontBook,
+    last: &mut Option<(u32, bool, Option<diting_css::LineHeightSpec>, f32)>,
+) -> f32 {
+    let mut cur = Some(dom);
+    let mut fs = None;
+    let mut bold = None;
+    let mut lh_spec = None;
+    let mut hops = 0usize;
+    while let Some(id) = cur {
+        hops += 1;
+        if hops > 512 {
+            break;
+        }
+        if let Some(s) = styles.get(&id) {
+            if fs.is_none() {
+                fs = s.font_size;
+            }
+            if bold.is_none() {
+                bold = s.font_weight.map(|w| w >= 600);
+            }
+            if lh_spec.is_none() {
+                lh_spec = s.line_height;
+            }
+            if fs.is_some() && bold.is_some() && lh_spec.is_some() {
+                break;
+            }
+        }
+        cur = view.get(id).and_then(|n| n.parent);
+    }
+    let fs = fs.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE);
+    let bold = bold.unwrap_or(false);
+    let key = (fs.to_bits(), bold, lh_spec);
+    if let Some((kfs, kb, klh, val)) = *last
+        && kfs == key.0
+        && kb == key.1
+        && klh == key.2
+    {
+        return val;
+    }
+    let val = effective_line_height(fonts, lh_spec.as_ref(), fs, bold);
+    *last = Some((key.0, key.1, key.2, val));
+    val
 }
 
 fn union_flattened_rects(
@@ -779,6 +1083,190 @@ pub fn layout_collect_with_images(
         sticky_spans,
         scroller_spans,
     )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SubtreeCollectEntry {
+    pub(crate) in_offset: (f32, f32),
+    pub(crate) in_raw_offset: (f32, f32),
+    pub(crate) in_xf: [f32; 6],
+    pub(crate) loc: (f32, f32),
+    pub(crate) size: (f32, f32),
+    pub(crate) ul_loc: (f32, f32),
+    pub(crate) ul_size: (f32, f32),
+    pub(crate) baseline_shift: f32,
+    pub(crate) static_pos: Option<(f32, f32)>,
+    pub(crate) order_start: u32,
+    pub(crate) order_len: u32,
+    pub(crate) pending_order_delta: i32,
+    pub(crate) pseudo_start: u32,
+    pub(crate) pseudo_len: u32,
+    pub(crate) pending_pseudo_delta: i32,
+    pub(crate) ink_extent: (f32, f32),
+    pub(crate) can_skip: bool,
+}
+
+/// Inline-allocated reverse map value for `kid_to_flattened`: 99%+ of hoisted
+/// leaves belong to 1 or 2 flattened wrappers (`<span>`, `<a><span>`), avoiding
+/// per-entry heap `Vec` allocations on cold build.
+pub(crate) enum FlattenedOwners {
+    One(NodeId),
+    Two(NodeId, NodeId),
+    Many(Vec<NodeId>),
+}
+
+impl FlattenedOwners {
+    #[inline]
+    fn push_unique(&mut self, dom: NodeId) {
+        match self {
+            FlattenedOwners::One(a) => {
+                if *a != dom {
+                    *self = FlattenedOwners::Two(*a, dom);
+                }
+            }
+            FlattenedOwners::Two(a, b) => {
+                if *a != dom && *b != dom {
+                    *self = FlattenedOwners::Many(vec![*a, *b, dom]);
+                }
+            }
+            FlattenedOwners::Many(v) => {
+                if !v.contains(&dom) {
+                    v.push(dom);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_dom(&mut self, dom: NodeId) -> bool {
+        match self {
+            FlattenedOwners::One(a) => *a == dom,
+            FlattenedOwners::Two(a, b) => {
+                if *a == dom {
+                    *self = FlattenedOwners::One(*b);
+                } else if *b == dom {
+                    *self = FlattenedOwners::One(*a);
+                }
+                false
+            }
+            FlattenedOwners::Many(v) => {
+                v.retain(|&d| d != dom);
+                v.is_empty()
+            }
+        }
+    }
+
+    #[inline]
+    fn extend_into(&self, out: &mut FxHashSet<NodeId>) {
+        match self {
+            FlattenedOwners::One(a) => {
+                out.insert(*a);
+            }
+            FlattenedOwners::Two(a, b) => {
+                out.insert(*a);
+                out.insert(*b);
+            }
+            FlattenedOwners::Many(v) => {
+                out.extend(v.iter().copied());
+            }
+        }
+    }
+}
+
+/// Per-Taffy-node geometry collect cache enabling O(dirty) subtree skipping
+/// during incremental geometry updates (`PersistentLayoutSession`).
+#[derive(Default)]
+pub(crate) struct SubtreeCollectCache {
+    pub(crate) entries: FxHashMap<diting_taffy::tree::NodeId, SubtreeCollectEntry>,
+    pub(crate) prev_paint_order: Vec<NodeId>,
+    pub(crate) prev_pseudo_hits: Vec<PseudoHit>,
+    pub(crate) abs_by_node: FxHashMap<diting_taffy::tree::NodeId, Rect>,
+    pub(crate) kid_to_flattened: FxHashMap<diting_taffy::tree::NodeId, FlattenedOwners>,
+    pub(crate) flattened_index_ready: bool,
+}
+
+impl SubtreeCollectCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.prev_paint_order.clear();
+        self.prev_pseudo_hits.clear();
+        self.abs_by_node.clear();
+        self.kid_to_flattened.clear();
+        self.flattened_index_ready = false;
+    }
+
+    pub(crate) fn remove(&mut self, id: diting_taffy::tree::NodeId) {
+        self.entries.remove(&id);
+        self.abs_by_node.remove(&id);
+        if self.flattened_index_ready {
+            self.kid_to_flattened.remove(&id);
+        }
+    }
+
+    pub(crate) fn unregister_flattened(
+        &mut self,
+        dom: NodeId,
+        kids: &[diting_taffy::tree::NodeId],
+    ) {
+        if !self.flattened_index_ready {
+            return;
+        }
+        for k in kids {
+            if let Some(owners) = self.kid_to_flattened.get_mut(k)
+                && owners.remove_dom(dom)
+            {
+                self.kid_to_flattened.remove(k);
+            }
+        }
+    }
+
+    pub(crate) fn register_flattened(&mut self, dom: NodeId, kids: &[diting_taffy::tree::NodeId]) {
+        if !self.flattened_index_ready {
+            return;
+        }
+        for &k in kids {
+            self.kid_to_flattened
+                .entry(k)
+                .and_modify(|e| e.push_unique(dom))
+                .or_insert(FlattenedOwners::One(dom));
+        }
+    }
+}
+
+pub(crate) struct SharedZEscape {
+    pub(crate) z: i32,
+    pub(crate) child: diting_taffy::tree::NodeId,
+    pub(crate) offset: (f32, f32),
+    pub(crate) raw_offset: (f32, f32),
+    pub(crate) xf: Xf,
+    pub(crate) order_delta: i32,
+    pub(crate) pseudo_delta: i32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SharedGeomCtx<'a> {
+    pub(crate) dom_view: &'a diting_dom::DomReadView<'a>,
+    pub(crate) taffy_tree: &'a TaffyTree<TextLeaf>,
+    pub(crate) node_map: &'a HashMap<diting_taffy::tree::NodeId, NodeId>,
+    pub(crate) styles: &'a SharedStyleMap,
+    pub(crate) static_pos: &'a HashMap<NodeId, (f32, f32)>,
+    pub(crate) baseline_shifts: &'a HashMap<diting_taffy::tree::NodeId, f32>,
+    pub(crate) viewport_width: f32,
+    pub(crate) compute_ink: bool,
+    pub(crate) record_abs_by_node: bool,
+    pub(crate) dirty_taffy: Option<&'a FxHashSet<diting_taffy::tree::NodeId>>,
+    pub(crate) dirty_paint_dom: &'a FxHashSet<NodeId>,
+}
+
+pub(crate) struct SharedGeomOut<'a> {
+    pub(crate) rects: &'a mut FxHashMap<NodeId, Rect>,
+    pub(crate) local_geom: &'a mut FxHashMap<NodeId, (Rect, [f32; 6])>,
+    pub(crate) paint_order: &'a mut Vec<NodeId>,
+    pub(crate) pseudo_hits: &'a mut Vec<PseudoHit>,
+    pub(crate) dirty_visual_rects: &'a mut Vec<Rect>,
+    pub(crate) text_ink_extent: (f32, f32),
+    pub(crate) cache: &'a mut SubtreeCollectCache,
+    pub(crate) touched_abs_nodes: Option<&'a mut Vec<diting_taffy::tree::NodeId>>,
 }
 
 #[cfg(test)]

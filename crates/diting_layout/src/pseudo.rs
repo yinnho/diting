@@ -15,6 +15,7 @@ use diting_css::{ComputedStyle, Display as CssDisplay, TextAlign, WhiteSpace};
 
 use super::flow_tree::FlowTree as TaffyTree;
 use super::replaced::is_replaced_tag;
+use super::solve_fixup::StyleLookup;
 use super::style_map::to_taffy_style;
 use super::text_run::{TextLeaf, effective_line_height, own_decorations, run_wrapper_style};
 use super::{FontBook, float_flow};
@@ -47,23 +48,27 @@ pub(crate) fn pseudo_leaf_style<'a>(
 /// into the host's child list. Replaced and table hosts are skipped in v1:
 /// replaced boxes own no layout children, and table hosts reify their own
 /// row structure through build_table.
-pub(crate) fn append_pseudo_leaves(
+pub(crate) fn append_pseudo_leaves<S: StyleLookup>(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     node: diting_taffy::tree::NodeId,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
 ) {
-    let Some(style) = styles.get(&id) else { return };
+    let Some(style) = styles.get_style(&id) else {
+        return;
+    };
     let Some(pair) = style.pseudos.as_deref() else {
         return;
     };
-    let tag = tree
-        .with_node(id, |n| n.as_element().map(|e| e.local.to_string()))
-        .flatten()
-        .unwrap_or_default();
-    if is_replaced_tag(&tag) || style.display == Some(CssDisplay::Table) {
+    let is_replaced = tree
+        .with_node(id, |n| {
+            n.as_element()
+                .is_some_and(|e| is_replaced_tag(e.local.as_str()))
+        })
+        .unwrap_or(false);
+    if is_replaced || style.display == Some(CssDisplay::Table) {
         return;
     }
     let mut children: Vec<diting_taffy::tree::NodeId> =

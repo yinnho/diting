@@ -240,8 +240,21 @@ pub(crate) fn is_vert_rtl_promote(s: &Style, style: &ComputedStyle) -> bool {
 /// no DOM access). Percent heights are folded to auto per §10.5 when the
 /// containing block is content-sized.
 pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Style {
+    to_taffy_style_with_display(
+        style,
+        style.display.unwrap_or(CssDisplay::Block),
+        pct_h_resolves,
+    )
+}
+
+/// Like [`to_taffy_style`], overriding the effective CSS `display` (e.g.
+/// blockifying a floated/abspos `inline` element without cloning `ComputedStyle`).
+pub(crate) fn to_taffy_style_with_display(
+    style: &ComputedStyle,
+    display: CssDisplay,
+    pct_h_resolves: bool,
+) -> Style {
     let mut s = Style::default();
-    let display = style.display.unwrap_or(CssDisplay::Block);
     // A block box (or table cell) with centered/right inline content needs a
     // flex-column stand-in because taffy's native block algorithm has no
     // line alignment (upstream to_taffy_style's promote_for_alignment).

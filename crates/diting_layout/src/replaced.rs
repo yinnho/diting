@@ -19,7 +19,7 @@ use diting_taffy::style::{AlignSelf, GridPlacement};
 use crate::Rect;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::{self, DecodedImage};
-use crate::solve_fixup::{SolveAborted, re_solve_taffy};
+use crate::solve_fixup::{SolveAborted, StyleLookup, re_solve_taffy};
 use crate::style_map::{grid_line, side_px};
 use crate::svg;
 use crate::text::FontBook;
@@ -288,18 +288,14 @@ fn auto_rows_has_fixed_px(spec: Option<&str>) -> bool {
 /// Whether `id`'s containing block has a definite inline width (not
 /// shrink-to-fit): document root, explicit `px`, normal-flow block chain,
 /// stretched/flexed flex item, or explicit-column grid item.
-pub(super) fn cb_width_definite(
-    tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
-    id: NodeId,
-) -> bool {
+pub(super) fn cb_width_definite<S: StyleLookup>(tree: &DomTree, styles: &S, id: NodeId) -> bool {
     let mut cur = tree.with_node(id, |n| n.parent).flatten();
     while let Some(nid) = cur {
         let parent = tree.with_node(nid, |n| n.parent).flatten();
         if parent.is_none() {
             return true;
         }
-        let Some(s) = styles.get(&nid) else {
+        let Some(s) = styles.get_style(&nid) else {
             return false;
         };
         match s.width {
@@ -337,7 +333,7 @@ pub(super) fn cb_width_definite(
             return false;
         }
         if let Some(pid) = parent
-            && let Some(ps) = styles.get(&pid)
+            && let Some(ps) = styles.get_style(&pid)
         {
             match ps.display {
                 Some(CssDisplay::Flex) => {
@@ -408,18 +404,14 @@ pub(super) fn cb_width_definite(
 /// flexed/stretched flex item inside a definite-height flex container, or a
 /// stretched grid item in definite/fr row tracks. The document root counts as
 /// definite (resolving against the viewport).
-pub(super) fn cb_height_definite(
-    tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
-    id: NodeId,
-) -> bool {
+pub(super) fn cb_height_definite<S: StyleLookup>(tree: &DomTree, styles: &S, id: NodeId) -> bool {
     let mut cur = tree.with_node(id, |n| n.parent).flatten();
     while let Some(nid) = cur {
         let parent = tree.with_node(nid, |n| n.parent).flatten();
         if parent.is_none() {
             return true;
         }
-        let Some(s) = styles.get(&nid) else {
+        let Some(s) = styles.get_style(&nid) else {
             return false;
         };
         let abspos = matches!(
@@ -454,7 +446,7 @@ pub(super) fn cb_height_definite(
         }
         if !abspos
             && let Some(pid) = parent
-            && let Some(ps) = styles.get(&pid)
+            && let Some(ps) = styles.get_style(&pid)
         {
             match ps.display {
                 Some(CssDisplay::Flex) => {
@@ -563,12 +555,8 @@ pub(crate) fn taffy_depth(
 /// §10.5 exception — its containing block is the nearest positioned
 /// ancestor's padding box, definite by construction once that ancestor has
 /// laid out).
-pub(crate) fn pct_height_resolves(
-    tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
-    id: NodeId,
-) -> bool {
-    let Some(s) = styles.get(&id) else {
+pub(crate) fn pct_height_resolves<S: StyleLookup>(tree: &DomTree, styles: &S, id: NodeId) -> bool {
+    let Some(s) = styles.get_style(&id) else {
         return false;
     };
     if !matches!(
@@ -595,10 +583,10 @@ pub(crate) fn pct_height_resolves(
 ///   transfers through it.
 /// - `video`/`iframe`/`embed`: attribute-or-300×150 per axis, NO ratio —
 ///   `<video width=600>` lays out 600×150, height does not transfer.
-pub(crate) fn build_replaced_leaf(
+pub(crate) fn build_replaced_leaf<S: StyleLookup>(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
@@ -610,10 +598,18 @@ pub(crate) fn build_replaced_leaf(
     // textareas — used to lay out as a real control and paint its value
     // (the raw `<style …>` template text) as visible content. One gate
     // here closes all three attach sites at once.
-    if styles.get(&id).and_then(|s| s.display) == Some(CssDisplay::None) {
+    let raw_style = styles.get_style(&id);
+    if raw_style.and_then(|s| s.display) == Some(CssDisplay::None) {
         return None;
     }
-    let style = styles.get(&id).cloned().unwrap_or_default();
+    let default_style;
+    let style: &ComputedStyle = match raw_style {
+        Some(s) => s,
+        None => {
+            default_style = ComputedStyle::default();
+            &default_style
+        }
+    };
     let tag = tree
         .with_node(id, |n| n.as_element().map(|e| e.local.to_string()))
         .flatten()
@@ -938,14 +934,14 @@ pub(crate) fn build_replaced_leaf(
         || style.margin.bottom.is_some()
         || style.margin.left.is_some()
     {
-        s.margin = crate::style_map::margin_rect(&style);
+        s.margin = crate::style_map::margin_rect(style);
     }
     if style.top.is_some()
         || style.right.is_some()
         || style.bottom.is_some()
         || style.left.is_some()
     {
-        s.inset = crate::style_map::inset_rect(&style);
+        s.inset = crate::style_map::inset_rect(style);
     }
     // UA/author border lays out on replaced boxes too (batch 7a): the
     // iframe's UA `2px inset` makes a width=600 attr box come out 604.
@@ -998,7 +994,7 @@ pub(crate) fn build_replaced_leaf(
     let parent_style = tree
         .with_node(id, |n| n.parent)
         .flatten()
-        .and_then(|p| styles.get(&p));
+        .and_then(|p| styles.get_style(&p));
     let abspos = matches!(
         style.position,
         Some(PositionMode::Absolute | PositionMode::Fixed)
@@ -1254,37 +1250,46 @@ fn resolve_replaced_min_max(
 ///    `max-*` (`max-width: 100%; max-height: 100%`), apply CSS 2.1 §10.4
 ///    proportional clamping and clear `aspect_ratio` so Taffy's leaf pass never
 ///    re-inflates height past `max-height`.
+#[inline]
+pub(crate) fn replaced_needs_repair_candidate(st: &ComputedStyle) -> bool {
+    let pct_or_calc =
+        |l: Option<Length>| matches!(l, Some(Length::Percent(_) | Length::Calc { .. }));
+    if pct_or_calc(st.height) || pct_or_calc(st.min_height) || pct_or_calc(st.max_height) {
+        return true;
+    }
+    let both_auto = matches!(st.width, None | Some(Length::Auto))
+        && matches!(st.height, None | Some(Length::Auto));
+    let has_clamp = st.min_width.is_some()
+        || st.max_width.is_some()
+        || st.min_height.is_some()
+        || st.max_height.is_some();
+    both_auto && has_clamp
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn repair_replaced_sizes(
+pub(crate) fn repair_replaced_sizes<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    candidates_in: &[(diting_taffy::tree::NodeId, NodeId)],
     run_wrappers: &HashSet<diting_taffy::tree::NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     available: Size<AvailableSpace>,
 ) -> Result<bool, SolveAborted> {
-    let mut candidates: Vec<(diting_taffy::tree::NodeId, NodeId)> = node_map
-        .iter()
-        .filter(|(t, _)| {
-            matches!(
-                taffy_tree.get_node_context(**t),
-                Some(TextLeaf::Replaced { .. })
-            )
-        })
-        .map(|(t, d)| (*t, *d))
-        .collect();
-    if candidates.is_empty() {
+    if candidates_in.is_empty() {
         return Ok(false);
     }
-    candidates.sort_by_key(|(t, _)| taffy_depth(taffy_tree, *t, icb_node));
+    let mut candidates: Vec<(diting_taffy::tree::NodeId, NodeId)> = candidates_in.to_vec();
+    if candidates.len() > 1 {
+        candidates.sort_by_key(|(t, _)| taffy_depth(taffy_tree, *t, icb_node));
+    }
     let mut any_changed = false;
     let mut float_fixups = false;
 
     for (tnid, dom_id) in candidates {
-        let Some(st) = styles.get(&dom_id) else {
+        let Some(st) = styles.get_style(&dom_id) else {
             continue;
         };
         let parent = taffy_tree.parent(tnid);

@@ -25,6 +25,7 @@ use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{LengthPercentage, Style};
 
 use crate::layout_solve::SolvedGeometry;
+use crate::solve_fixup::StyleLookup;
 use crate::style_map::side_px;
 
 /// Axes an auto box has been forced to reserve a bar on: (horizontal bar,
@@ -73,6 +74,14 @@ pub fn with_scrollbars_hidden<R>(hidden: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// True when active classic scrollbars are suppressed on this thread (either
+/// `without_classic_scrollbars` or `with_scrollbars_hidden(true)`), so content
+/// overflow never flips viewport scrollbar reservations.
+#[inline]
+pub(crate) fn active_bars_suppressed() -> bool {
+    !CLASSIC.with(std::cell::Cell::get) || HIDDEN.with(std::cell::Cell::get)
+}
+
 /// Drop every forced axis (start of a fresh solve sequence).
 pub(crate) fn reset() {
     FORCED.with(|f| *f.borrow_mut() = Forced::default());
@@ -112,12 +121,7 @@ fn is_vertical_mode(style: &ComputedStyle) -> bool {
 /// Elements that never grow a classic scrollbar through this path: replaced
 /// content and form controls paint their own, and tables/inlines have no
 /// scroll container box.
-fn eligible(
-    tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
-    id: NodeId,
-    style: &ComputedStyle,
-) -> bool {
+fn eligible<S: StyleLookup>(tree: &DomTree, styles: &S, id: NodeId, style: &ComputedStyle) -> bool {
     if style.display_contents {
         return false;
     }
@@ -156,7 +160,7 @@ fn eligible(
         .flatten();
     match cls {
         Some(TagClass::Body) => {
-            !crate::layout_collect::body_overflow_propagates(tree, styles, id, |x| {
+            !crate::layout_collect::body_overflow_propagates_with(tree, styles, id, |x| {
                 has_box(styles, x)
             })
         }
@@ -234,14 +238,22 @@ fn plan_axes(
     if u.is_empty() { None } else { Some(u) }
 }
 
-fn plan_for(
+fn plan_for<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     id: NodeId,
     style: &ComputedStyle,
 ) -> Option<UsedScrollbar> {
+    if !CLASSIC.with(std::cell::Cell::get) {
+        return None;
+    }
     let (ox, oy) = style.resolved_overflow();
-    if ox == Overflow::Visible && oy == Overflow::Visible && style.scrollbar_gutter.is_none() {
+    let stable_gutter = style.scrollbar_gutter_kw().stable;
+    if !stable_gutter
+        && (HIDDEN.with(std::cell::Cell::get)
+            || (!matches!(ox, Overflow::Scroll | Overflow::Auto)
+                && !matches!(oy, Overflow::Scroll | Overflow::Auto)))
+    {
         return None;
     }
     if !eligible(tree, styles, id, style) {
@@ -254,9 +266,9 @@ fn plan_for(
 /// inset so BOTH in-flow children and out-of-flow (`position: absolute;
 /// right: 0; bottom: 0`) descendants stay strictly inside the scrollport
 /// (CSS Positioning §2.1: scrollbar gutters shrink the padding-box CB).
-pub(crate) fn apply(
+pub(crate) fn apply<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     id: NodeId,
     style: &ComputedStyle,
     s: &mut Style,
@@ -283,15 +295,15 @@ pub(crate) fn apply(
 /// The viewport's `(overflow-x, overflow-y)`: the root element's, or the
 /// first body's when the root leaves both visible (css-overflow-3 §3.3).
 /// `visible` on the viewport behaves as `auto`.
-fn viewport_overflow(
+fn viewport_overflow<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     root: NodeId,
     has_box: impl Fn(NodeId) -> bool,
 ) -> (Overflow, Overflow) {
     let axes = |id: NodeId| {
         styles
-            .get(&id)
+            .get_style(&id)
             .map(|s| s.resolved_overflow())
             .unwrap_or((Overflow::Visible, Overflow::Visible))
     };
@@ -319,12 +331,12 @@ fn viewport_overflow(
 }
 
 /// The viewport reservation under the current forced axes.
-pub(crate) fn viewport_plan(
+pub(crate) fn viewport_plan<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     root: NodeId,
 ) -> UsedScrollbar {
-    let Some(root_style) = styles.get(&root) else {
+    let Some(root_style) = styles.get_style(&root) else {
         return UsedScrollbar::default();
     };
     let (ox, oy) = viewport_overflow(tree, styles, root, |b| has_box(styles, b));
@@ -339,9 +351,9 @@ struct Extent {
 const MAX_SCROLLBAR_WALK_DEPTH: usize = 256;
 
 #[allow(clippy::too_many_arguments)]
-fn walk(
+fn walk<S: StyleLookup>(
     solved: &SolvedGeometry,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     node: diting_taffy::tree::NodeId,
     ox: f32,
     oy: f32,
@@ -357,7 +369,7 @@ fn walk(
             continue;
         };
         let dom = solved.node_map.get(&c).copied();
-        let style = dom.and_then(|d| styles.get(&d));
+        let style = dom.and_then(|d| styles.get_style(&d));
         if style.is_some_and(|s| s.position == Some(diting_css::PositionMode::Fixed)) {
             continue;
         }
@@ -373,9 +385,9 @@ fn walk(
     }
 }
 
-fn measure(
+fn measure<S: StyleLookup>(
     solved: &SolvedGeometry,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     node: diting_taffy::tree::NodeId,
     transparent: &[Option<NodeId>; 2],
 ) -> Extent {
@@ -403,10 +415,10 @@ impl DetectOutcome {
 /// Measure every `overflow: auto` candidate and the viewport against the
 /// solved tree; record the axes that now need a bar. Returns whether
 /// anything new was forced (the caller re-solves when it did).
-pub(crate) fn detect(
+pub(crate) fn detect<S: StyleLookup>(
     solved: &SolvedGeometry,
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     root: NodeId,
 ) -> DetectOutcome {
     if HIDDEN.with(|h| h.get()) {
@@ -417,7 +429,7 @@ pub(crate) fn detect(
     let none = [None, None];
     let mut adds: Vec<(NodeId, Axes)> = Vec::new();
     for (&t, &d) in &solved.node_map {
-        let Some(style) = styles.get(&d) else {
+        let Some(style) = styles.get_style(&d) else {
             continue;
         };
         let (ox, oy) = style.resolved_overflow();
@@ -470,7 +482,7 @@ pub(crate) fn detect(
         }
     });
     // Viewport.
-    if let Some(root_style) = styles.get(&root) {
+    if let Some(root_style) = styles.get_style(&root) {
         let (ox, oy) = viewport_overflow(tree, styles, root, |b| has_box(styles, b));
         let forced = viewport_forced();
         let u = plan_axes(root_style, ox, oy, forced, false).unwrap_or_default();
@@ -488,7 +500,7 @@ pub(crate) fn detect(
                     .unwrap_or(false)
                 })
                 .filter(|b| {
-                    crate::layout_collect::body_overflow_propagates(tree, styles, *b, |x| {
+                    crate::layout_collect::body_overflow_propagates_with(tree, styles, *b, |x| {
                         has_box(styles, x)
                     })
                 });
@@ -512,9 +524,9 @@ pub(crate) fn detect(
 /// back below the viewport, force the vertical viewport bar right away so the
 /// existing `TaffyTree` finishes in ONE `solve_pass` instead of rebuilding
 /// from scratch after `detect()`.
-pub(crate) fn pre_check_viewport_vertical(
+pub(crate) fn pre_check_viewport_vertical<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     root: NodeId,
     taffy_tree: &crate::flow_tree::FlowTree<crate::text_run::TextLeaf>,
     root_node: diting_taffy::tree::NodeId,
@@ -523,7 +535,7 @@ pub(crate) fn pre_check_viewport_vertical(
     if !CLASSIC.with(|c| c.get()) || HIDDEN.with(|h| h.get()) {
         return None;
     }
-    let root_style = styles.get(&root)?;
+    let root_style = styles.get_style(&root)?;
     let (_ox, oy) = viewport_overflow(tree, styles, root, |b| has_box(styles, b));
     if oy != Overflow::Auto {
         return None;
@@ -538,7 +550,7 @@ pub(crate) fn pre_check_viewport_vertical(
         return None;
     }
     let is_pct = |l: Option<Length>| matches!(l, Some(Length::Percent(_)));
-    let has_in_flow_reflow_risk = styles.values().any(|s| {
+    let has_in_flow_reflow_risk = styles.any_style(|s| {
         if matches!(
             s.position,
             Some(diting_css::PositionMode::Absolute | diting_css::PositionMode::Fixed)
@@ -590,25 +602,32 @@ pub(crate) fn pre_check_viewport_vertical(
     Some(viewport_plan(tree, styles, root))
 }
 
-fn has_box(styles: &HashMap<NodeId, ComputedStyle>, id: NodeId) -> bool {
+fn has_box<S: StyleLookup>(styles: &S, id: NodeId) -> bool {
     styles
-        .get(&id)
+        .get_style(&id)
         .is_some_and(|s| s.display != Some(CssDisplay::None) && !s.display_contents)
 }
 
 /// The settled reservation of every scroll container in a finished solve
 /// (viewport verdict keyed by the root element).
-pub(crate) fn finalize(
+pub(crate) fn finalize<S: StyleLookup>(
     solved: &SolvedGeometry,
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     root: NodeId,
 ) -> HashMap<NodeId, UsedScrollbar> {
     let mut out = HashMap::new();
+    if !CLASSIC.with(std::cell::Cell::get) {
+        return out;
+    }
+    let hidden = HIDDEN.with(std::cell::Cell::get);
     for &d in solved.node_map.values() {
-        let Some(style) = styles.get(&d) else {
+        let Some(style) = styles.get_style(&d) else {
             continue;
         };
+        if hidden && style.scrollbar_gutter.is_none() {
+            continue;
+        }
         if let Some(u) = plan_for(tree, styles, d, style) {
             out.insert(d, u);
         }

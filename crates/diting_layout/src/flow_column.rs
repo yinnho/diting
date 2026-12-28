@@ -4,13 +4,14 @@
 
 use std::collections::HashMap;
 
-use diting_css::{ComputedStyle, WhiteSpace};
+use diting_css::WhiteSpace;
 use diting_dom::tree::{DomTree, NodeId};
 
 use crate::composed::render_children;
 use crate::element_build::{RunOwner, RunSeg, build_flow_children, flush_run_into};
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::DecodedImage;
+use crate::solve_fixup::StyleLookup;
 use crate::table::TableBuildMeta;
 use crate::text::FontBook;
 use crate::text_run::TextLeaf;
@@ -21,10 +22,10 @@ use crate::text_src;
 /// identity, so collect skips it and paints walk straight through to the
 /// real children.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_flow_column(
+pub(crate) fn build_flow_column<S: StyleLookup>(
     flow_dom: &[NodeId],
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,

@@ -4,6 +4,7 @@
 //! helpers the walk reads. Its child passes name what they take from here.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use diting_css::{ComputedStyle, PositionMode, WhiteSpace};
 use diting_dom::tree::{DomTree, NodeId};
@@ -11,10 +12,12 @@ use diting_dom::tree::{DomTree, NodeId};
 use crate::Rect;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::DecodedImage;
+use crate::layout_collect::{SharedGeomCtx, SharedGeomOut, SharedZEscape, SubtreeCollectEntry};
 use crate::layout_solve::map_rect_arr;
 use crate::paint_items::{PaintItem, TextGradient};
 use crate::pseudo::pseudo_leaf_style;
 use crate::sticky::{PseudoHit, StickySpan, establishes_stacking_context};
+use crate::style_tree::SharedStyleMap;
 use crate::text::FontBook;
 use crate::text_run::{TextLeaf, clamp_corner_radii};
 use crate::text_src;
@@ -41,12 +44,12 @@ use text_run::paint_text_run;
 /// SetXf/ClearXf local-coordinate paint path.
 #[derive(Clone, Copy)]
 pub(crate) struct Xf {
-    a: f32,
-    b: f32,
-    c: f32,
-    d: f32,
-    e: f32,
-    f: f32,
+    pub(crate) a: f32,
+    pub(crate) b: f32,
+    pub(crate) c: f32,
+    pub(crate) d: f32,
+    pub(crate) e: f32,
+    pub(crate) f: f32,
 }
 
 impl Xf {
@@ -61,12 +64,12 @@ impl Xf {
 
     /// Whether the linear part is diagonal (translate/scale lineage
     /// only) — the collect walk pre-bakes geometry on that path.
-    fn is_diagonal(&self) -> bool {
+    pub(crate) fn is_diagonal(&self) -> bool {
         self.b == 0.0 && self.c == 0.0
     }
 
     /// Compose two maps, `m` outer and `n` inner (matrix product m·n).
-    fn compose(m: Xf, n: Xf) -> Xf {
+    pub(crate) fn compose(m: Xf, n: Xf) -> Xf {
         Xf {
             a: m.a * n.a + m.c * n.b,
             b: m.b * n.a + m.d * n.b,
@@ -81,11 +84,11 @@ impl Xf {
     /// normalize (negative scales mirror); anything else maps all four
     /// corners and unions them — Chrome's gBCR bounding-box behavior
     /// under rotation.
-    fn map_rect(&self, r: Rect) -> Rect {
+    pub(crate) fn map_rect(&self, r: Rect) -> Rect {
         map_rect_arr(self.to_array(), r)
     }
 
-    fn to_array(self) -> [f32; 6] {
+    pub(crate) fn to_array(self) -> [f32; 6] {
         [self.a, self.b, self.c, self.d, self.e, self.f]
     }
 }
@@ -882,5 +885,613 @@ fn collect_depth(
         {
             out.sticky_spans.push((*dom_id, item0, out.items.len()));
         }
+    }
+}
+
+#[inline]
+fn shared_style<'a>(styles: &'a SharedStyleMap, id: &NodeId) -> Option<&'a ComputedStyle> {
+    styles.get(id).map(Arc::as_ref)
+}
+
+#[inline]
+fn pseudo_leaf_style_shared<'a>(
+    taffy_tree: &TaffyTree<TextLeaf>,
+    styles: &'a SharedStyleMap,
+    node: diting_taffy::tree::NodeId,
+) -> Option<&'a ComputedStyle> {
+    let TextLeaf::Pseudo { host, before } = taffy_tree.get_node_context(node)? else {
+        return None;
+    };
+    let pp = styles.get(host)?.pseudos.as_deref()?;
+    if *before {
+        pp.before.as_ref()
+    } else {
+        pp.after.as_ref()
+    }
+}
+
+#[inline]
+fn f32_pair_eq(a: (f32, f32), b: (f32, f32)) -> bool {
+    a.0.to_bits() == b.0.to_bits() && a.1.to_bits() == b.1.to_bits()
+}
+
+#[inline]
+fn opt_f32_pair_eq(a: Option<(f32, f32)>, b: Option<(f32, f32)>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => f32_pair_eq(x, y),
+        _ => false,
+    }
+}
+
+#[inline]
+fn xf_arr_eq(a: [f32; 6], b: [f32; 6]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+#[inline]
+fn resolve_t_len(l: diting_css::Length, basis: f32) -> f32 {
+    match l {
+        diting_css::Length::Px(v) => v,
+        diting_css::Length::Percent(p) => p / 100.0 * basis,
+        diting_css::Length::Calc { percent, px } => percent / 100.0 * basis + px,
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn is_table_row_group(dom_view: &diting_dom::DomReadView<'_>, d: NodeId) -> bool {
+    dom_view
+        .get(d)
+        .and_then(|n| n.as_element())
+        .is_some_and(|e| {
+            let l = e.local.as_str();
+            l.eq_ignore_ascii_case("thead")
+                || l.eq_ignore_ascii_case("tbody")
+                || l.eq_ignore_ascii_case("tfoot")
+        })
+}
+
+#[inline]
+fn is_positioned_style(s: &ComputedStyle) -> bool {
+    matches!(
+        s.position,
+        Some(
+            PositionMode::Relative
+                | PositionMode::Absolute
+                | PositionMode::Fixed
+                | PositionMode::Sticky
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_geometry_shared(
+    cx: &SharedGeomCtx<'_>,
+    out: &mut SharedGeomOut<'_>,
+    escaped: &mut Vec<SharedZEscape>,
+    node: diting_taffy::tree::NodeId,
+    offset: (f32, f32),
+    raw_offset: (f32, f32),
+    xf: Xf,
+    in_order_delta: i32,
+    in_pseudo_delta: i32,
+    depth: usize,
+) {
+    if depth >= MAX_COLLECT_DEPTH {
+        return;
+    }
+    let Ok(layout) = cx.taffy_tree.layout(node) else {
+        return;
+    };
+    let ul = cx.taffy_tree.unrounded_layout(node);
+    let xf_arr = xf.to_array();
+    let (loc, size) = (
+        (layout.location.x, layout.location.y),
+        (layout.size.width, layout.size.height),
+    );
+    let (ul_loc, ul_size) = (
+        (ul.location.x, ul.location.y),
+        (ul.size.width, ul.size.height),
+    );
+
+    let dom_opt = cx.node_map.get(&node).copied();
+    let dy = cx.baseline_shifts.get(&node).copied().unwrap_or(0.0);
+    let spos = dom_opt.and_then(|d| cx.static_pos.get(&d).copied());
+
+    if let Some(dirty_set) = cx.dirty_taffy
+        && !dirty_set.contains(&node)
+        && let Some(e) = out.cache.entries.get_mut(&node)
+        && e.can_skip
+        && e.baseline_shift.to_bits() == dy.to_bits()
+        && opt_f32_pair_eq(e.static_pos, spos)
+        && f32_pair_eq(e.in_offset, offset)
+        && f32_pair_eq(e.in_raw_offset, raw_offset)
+        && xf_arr_eq(e.in_xf, xf_arr)
+        && f32_pair_eq(e.loc, loc)
+        && f32_pair_eq(e.size, size)
+        && f32_pair_eq(e.ul_loc, ul_loc)
+        && f32_pair_eq(e.ul_size, ul_size)
+    {
+        let prev_order_start = (e.order_start as isize + in_order_delta as isize) as usize;
+        let order_len = e.order_len as usize;
+        let new_order_start = out.paint_order.len();
+        out.paint_order.extend_from_slice(
+            &out.cache.prev_paint_order[prev_order_start..prev_order_start + order_len],
+        );
+        let new_pseudo_start = out.pseudo_hits.len();
+        let pseudo_len = e.pseudo_len as usize;
+        if pseudo_len > 0 {
+            let prev_pseudo_start = (e.pseudo_start as isize + in_pseudo_delta as isize) as usize;
+            let rank_shift = new_order_start as isize - prev_order_start as isize;
+            for h in &out.cache.prev_pseudo_hits[prev_pseudo_start..prev_pseudo_start + pseudo_len]
+            {
+                out.pseudo_hits.push(PseudoHit {
+                    host: h.host,
+                    before: h.before,
+                    rect: h.rect,
+                    paint_rank: (h.paint_rank as isize + rank_shift) as usize,
+                });
+            }
+        }
+        let old_stored_order = e.order_start as i32;
+        e.order_start = new_order_start as u32;
+        e.pending_order_delta += new_order_start as i32 - old_stored_order;
+        let old_stored_pseudo = e.pseudo_start as i32;
+        e.pseudo_start = new_pseudo_start as u32;
+        e.pending_pseudo_delta += new_pseudo_start as i32 - old_stored_pseudo;
+        out.text_ink_extent.0 = out.text_ink_extent.0.max(e.ink_extent.0);
+        out.text_ink_extent.1 = out.text_ink_extent.1.max(e.ink_extent.1);
+        return;
+    }
+
+    let (child_order_delta, child_pseudo_delta) = match out.cache.entries.get(&node) {
+        Some(prev_e) => (
+            in_order_delta + prev_e.pending_order_delta,
+            in_pseudo_delta + prev_e.pending_pseudo_delta,
+        ),
+        None => (in_order_delta, in_pseudo_delta),
+    };
+
+    let (order_start, esc_start, pseudo_start) =
+        (out.paint_order.len(), escaped.len(), out.pseudo_hits.len());
+    let saved_ink = out.text_ink_extent;
+    out.text_ink_extent = (0.0, 0.0);
+
+    if let Some(dom_id) = dom_opt {
+        out.paint_order.push(dom_id);
+    }
+
+    let (mut cur_offset, mut cur_raw_offset) = (offset, raw_offset);
+    let (mut t_lin, mut t_tr) = ((1.0f32, 0.0f32, 0.0f32, 1.0f32), (0.0f32, 0.0f32));
+    if let Some(dom_id) = dom_opt
+        && let Some(t) = shared_style(cx.styles, &dom_id).and_then(|s| s.effective_transform())
+    {
+        t_tr = (resolve_t_len(t.tx, size.0), resolve_t_len(t.ty, size.1));
+        t_lin = (t.a, t.b, t.c, t.d);
+    }
+    if dy != 0.0 {
+        cur_offset.1 += dy;
+        cur_raw_offset.1 += dy;
+    }
+    let strut_pad = match cx.taffy_tree.get_node_context(node) {
+        Some(TextLeaf::Replaced { strut_descent }) => *strut_descent,
+        _ => 0.0,
+    };
+    let mut abs = (cur_offset.0 + loc.0, cur_offset.1 + loc.1);
+    let mut raw_abs = (cur_raw_offset.0 + ul_loc.0, cur_raw_offset.1 + ul_loc.1);
+    if let Some(dom_id) = dom_opt
+        && let Some((sx, sy)) = spos
+    {
+        let s = shared_style(cx.styles, &dom_id);
+        if s.is_none_or(|s| s.left.is_none() && s.right.is_none()) {
+            abs.0 = cur_offset.0 + sx;
+            raw_abs.0 = cur_raw_offset.0 + sx;
+        }
+        if s.is_none_or(|s| s.top.is_none() && s.bottom.is_none()) {
+            abs.1 = cur_offset.1 + sy;
+            raw_abs.1 = cur_raw_offset.1 + sy;
+        }
+    }
+
+    let mut child_xf = xf;
+    if cx.record_abs_by_node {
+        let h_raw = match cx.taffy_tree.get_node_context(node) {
+            Some(TextLeaf::EmptyInline { content_h, .. })
+                if cx.baseline_shifts.contains_key(&node) =>
+            {
+                *content_h
+            }
+            _ => ul_size.1 - strut_pad,
+        };
+        let mapped_abs = xf.map_rect(Rect {
+            x: raw_abs.0,
+            y: raw_abs.1,
+            width: ul_size.0,
+            height: h_raw,
+        });
+        out.cache.abs_by_node.insert(node, mapped_abs);
+        if let Some(ref mut touched) = out.touched_abs_nodes {
+            touched.push(node);
+        }
+    }
+
+    if let Some(dom_id) = dom_opt {
+        let rect = Rect {
+            x: abs.0,
+            y: abs.1,
+            width: size.0,
+            height: size.1 - strut_pad,
+        };
+        if t_lin != (1.0f32, 0.0, 0.0, 1.0) || t_tr != (0.0f32, 0.0) {
+            let origin = |l: diting_css::Length, basis: f32| match l {
+                diting_css::Length::Px(v) => v,
+                diting_css::Length::Percent(p) => p / 100.0 * basis,
+                diting_css::Length::Calc { percent, .. } => percent / 100.0 * basis,
+                _ => 0.0,
+            };
+            let (ox, oy) = match shared_style(cx.styles, &dom_id).and_then(|s| s.transform_origin) {
+                Some((lx, ly, _)) => (origin(lx, rect.width), origin(ly, rect.height)),
+                None => (rect.width / 2.0, rect.height / 2.0),
+            };
+            let (rcx, rcy) = (rect.x + ox, rect.y + oy);
+            child_xf = Xf::compose(
+                xf,
+                Xf {
+                    a: t_lin.0,
+                    b: t_lin.1,
+                    c: t_lin.2,
+                    d: t_lin.3,
+                    e: rcx - (t_lin.0 * rcx + t_lin.2 * rcy) + t_tr.0,
+                    f: rcy - (t_lin.1 * rcx + t_lin.3 * rcy) + t_tr.1,
+                },
+            );
+        }
+        let raw_rect = Rect {
+            x: raw_abs.0,
+            y: raw_abs.1,
+            width: ul_size.0,
+            height: ul_size.1 - strut_pad,
+        };
+        let mapped = child_xf.map_rect(raw_rect);
+        let prev = out.rects.insert(dom_id, mapped);
+        if prev != Some(mapped) || cx.dirty_paint_dom.contains(&dom_id) {
+            if let Some(old_r) = prev
+                && old_r != mapped
+                && (old_r.width > 0.0 || old_r.height > 0.0)
+            {
+                out.dirty_visual_rects.push(old_r);
+            }
+            if mapped.width > 0.0 || mapped.height > 0.0 {
+                out.dirty_visual_rects.push(mapped);
+            }
+        }
+        out.local_geom
+            .insert(dom_id, (raw_rect, child_xf.to_array()));
+    } else if let Some(&TextLeaf::Pseudo { host, before }) = cx.taffy_tree.get_node_context(node)
+        && let Some(ps) = pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, node)
+    {
+        let raw_rect = Rect {
+            x: raw_abs.0,
+            y: raw_abs.1,
+            width: ul_size.0,
+            height: ul_size.1,
+        };
+        let mut p_xf = xf;
+        if let Some(t) = ps.effective_transform() {
+            let (tx, ty) = (
+                resolve_t_len(t.tx, raw_rect.width),
+                resolve_t_len(t.ty, raw_rect.height),
+            );
+            let (rcx, rcy) = (
+                raw_rect.x + raw_rect.width / 2.0,
+                raw_rect.y + raw_rect.height / 2.0,
+            );
+            p_xf = Xf::compose(
+                xf,
+                Xf {
+                    a: t.a,
+                    b: t.b,
+                    c: t.c,
+                    d: t.d,
+                    e: rcx - (t.a * rcx + t.c * rcy) + tx,
+                    f: rcy - (t.b * rcx + t.d * rcy) + ty,
+                },
+            );
+        }
+        out.pseudo_hits.push(PseudoHit {
+            host,
+            before,
+            rect: p_xf.map_rect(raw_rect),
+            paint_rank: out.paint_order.len(),
+        });
+    }
+
+    if cx.compute_ink {
+        let fold_ink = |out_ink: &mut (f32, f32), text: &str, fs: f32, lh: f32, wrap: f32| {
+            let mapped = if xf.is_diagonal() {
+                let wrap_at = if wrap.is_finite() {
+                    (wrap * xf.a).max(1.0)
+                } else {
+                    f32::INFINITY
+                };
+                let est = crate::paint::est_width(text, fs * xf.d);
+                let lines = (est / wrap_at).ceil().max(1.0);
+                Rect {
+                    x: abs.0 * xf.a + xf.e,
+                    y: abs.1 * xf.d + xf.f,
+                    width: est.min(wrap_at),
+                    height: lines * (lh * xf.d),
+                }
+            } else {
+                let wrap_at = wrap.max(1.0);
+                let est = crate::paint::est_width(text, fs);
+                let lines = (est / wrap_at).ceil().max(1.0);
+                xf.map_rect(Rect {
+                    x: abs.0,
+                    y: abs.1,
+                    width: est.min(wrap_at),
+                    height: lines * lh,
+                })
+            };
+            out_ink.0 = out_ink.0.max(mapped.x + mapped.width);
+            out_ink.1 = out_ink.1.max(mapped.y + mapped.height);
+        };
+        match cx.taffy_tree.get_node_context(node) {
+            Some(TextLeaf::Run {
+                text,
+                font_size,
+                line_height,
+                ws,
+                ..
+            }) => {
+                let wrap = if ws.no_soft_wrap() {
+                    f32::INFINITY
+                } else {
+                    cx.taffy_tree
+                        .parent(node)
+                        .and_then(|p| cx.taffy_tree.layout(p).ok())
+                        .map(|l| l.content_box_width())
+                        .unwrap_or(cx.viewport_width)
+                };
+                fold_ink(
+                    &mut out.text_ink_extent,
+                    text,
+                    *font_size,
+                    *line_height,
+                    wrap,
+                );
+            }
+            Some(TextLeaf::Word {
+                text,
+                font_size,
+                line_height,
+                ..
+            }) => {
+                fold_ink(
+                    &mut out.text_ink_extent,
+                    text,
+                    *font_size,
+                    *line_height,
+                    size.0,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let children = cx.taffy_tree.children_slice(node);
+    if !children.is_empty() {
+        let barrier = dom_opt.is_some_and(|d| is_table_row_group(cx.dom_view, d))
+            || match dom_opt.and_then(|d| shared_style(cx.styles, &d)) {
+                None => true,
+                Some(s) => {
+                    establishes_stacking_context(s)
+                        || s.clips_descendants()
+                        || s.position == Some(PositionMode::Sticky)
+                }
+            };
+        // Fast path: when no child is positioned, floated, or a table row group,
+        // every child stays in plain document order (lvl 0) with zero heap Vecs.
+        let mut all_plain = true;
+        for &child in children {
+            let child_dom = cx.node_map.get(&child).copied();
+            let child_style = child_dom
+                .and_then(|d| shared_style(cx.styles, &d))
+                .or_else(|| pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child));
+            if child_style.is_some_and(|s| is_positioned_style(s) || s.float_side.is_some())
+                || child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d))
+            {
+                all_plain = false;
+                break;
+            }
+        }
+        let mut pos: Vec<(i32, usize)> = Vec::new();
+        let mut pending: Vec<SharedZEscape> = Vec::new();
+        let mut below: Vec<SharedZEscape> = Vec::new();
+        if all_plain {
+            for &child in children {
+                collect_geometry_shared(
+                    cx,
+                    out,
+                    &mut below,
+                    child,
+                    abs,
+                    raw_abs,
+                    child_xf,
+                    child_order_delta,
+                    child_pseudo_delta,
+                    depth + 1,
+                );
+            }
+        } else {
+            let mut neg: Vec<(i32, usize)> = Vec::new();
+            let mut mid: Vec<(i32, usize)> = Vec::with_capacity(children.len());
+            for (i, &child) in children.iter().enumerate() {
+                let child_dom = cx.node_map.get(&child).copied();
+                let child_style = child_dom
+                    .and_then(|d| shared_style(cx.styles, &d))
+                    .or_else(|| pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child));
+                let mut positioned = child_style.is_some_and(is_positioned_style);
+                let mut member_z_override: Option<i32> = None;
+                if !positioned && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d)) {
+                    let (mut any_pos, mut max_z, mut min_z) = (false, 0i32, 0i32);
+                    for &m in cx.taffy_tree.children_slice(child) {
+                        if let Some(s) =
+                            cx.node_map.get(&m).and_then(|d| shared_style(cx.styles, d))
+                            && is_positioned_style(s)
+                        {
+                            any_pos = true;
+                            let mz = s.z_index.unwrap_or(0);
+                            max_z = max_z.max(mz);
+                            min_z = min_z.min(mz);
+                        }
+                    }
+                    if any_pos {
+                        positioned = true;
+                        member_z_override = if max_z > 0 {
+                            Some(max_z)
+                        } else if min_z < 0 {
+                            Some(min_z)
+                        } else {
+                            None
+                        };
+                    }
+                }
+                let floated = child_style.is_some_and(|s| s.float_side.is_some());
+                let z = member_z_override
+                    .unwrap_or_else(|| child_style.and_then(|s| s.z_index).unwrap_or(0));
+                if z != 0 && positioned {
+                    if z < 0 {
+                        neg.push((z, i));
+                    } else if barrier {
+                        pos.push((z, i));
+                    } else {
+                        pending.push(SharedZEscape {
+                            z,
+                            child,
+                            offset: abs,
+                            raw_offset: raw_abs,
+                            xf: child_xf,
+                            order_delta: child_order_delta,
+                            pseudo_delta: child_pseudo_delta,
+                        });
+                    }
+                } else {
+                    mid.push((
+                        if positioned {
+                            2
+                        } else if floated {
+                            1
+                        } else {
+                            0
+                        },
+                        i,
+                    ));
+                }
+            }
+            if neg.len() > 1 {
+                neg.sort_by_key(|(z, _)| *z);
+            }
+            if mid.len() > 1 && mid.iter().any(|(lvl, _)| *lvl != mid[0].0) {
+                mid.sort_by_key(|(lvl, _)| *lvl);
+            }
+            if pos.len() > 1 {
+                pos.sort_by_key(|(z, _)| *z);
+            }
+            for (_, i) in neg.into_iter().chain(mid) {
+                collect_geometry_shared(
+                    cx,
+                    out,
+                    &mut below,
+                    children[i],
+                    abs,
+                    raw_abs,
+                    child_xf,
+                    child_order_delta,
+                    child_pseudo_delta,
+                    depth + 1,
+                );
+            }
+        }
+        if !pos.is_empty() || (barrier && !below.is_empty()) {
+            enum PosSlot {
+                Own(usize),
+                Up(SharedZEscape),
+            }
+            let mut seq: Vec<(i32, PosSlot)> =
+                pos.into_iter().map(|(z, i)| (z, PosSlot::Own(i))).collect();
+            if barrier {
+                seq.extend(below.drain(..).map(|e| (e.z, PosSlot::Up(e))));
+            }
+            if seq.len() > 1 {
+                seq.sort_by_key(|(z, _)| *z);
+            }
+            for (_, slot) in seq {
+                match slot {
+                    PosSlot::Own(i) => collect_geometry_shared(
+                        cx,
+                        out,
+                        &mut below,
+                        children[i],
+                        abs,
+                        raw_abs,
+                        child_xf,
+                        child_order_delta,
+                        child_pseudo_delta,
+                        depth + 1,
+                    ),
+                    PosSlot::Up(e) => collect_geometry_shared(
+                        cx,
+                        out,
+                        &mut below,
+                        e.child,
+                        e.offset,
+                        e.raw_offset,
+                        e.xf,
+                        e.order_delta,
+                        e.pseudo_delta,
+                        depth + 1,
+                    ),
+                }
+            }
+        }
+        if !barrier {
+            escaped.append(&mut pending);
+            escaped.append(&mut below);
+        }
+    }
+
+    let subtree_ink = out.text_ink_extent;
+    out.text_ink_extent = (
+        saved_ink.0.max(subtree_ink.0),
+        saved_ink.1.max(subtree_ink.1),
+    );
+    let can_skip = escaped.len() == esc_start;
+    if can_skip {
+        out.cache.entries.insert(
+            node,
+            SubtreeCollectEntry {
+                in_offset: offset,
+                in_raw_offset: raw_offset,
+                in_xf: xf_arr,
+                loc,
+                size,
+                ul_loc,
+                ul_size,
+                baseline_shift: dy,
+                static_pos: spos,
+                order_start: order_start as u32,
+                order_len: (out.paint_order.len() - order_start) as u32,
+                pending_order_delta: 0,
+                pseudo_start: pseudo_start as u32,
+                pseudo_len: (out.pseudo_hits.len() - pseudo_start) as u32,
+                pending_pseudo_delta: 0,
+                ink_extent: subtree_ink,
+                can_skip: true,
+            },
+        );
+    } else {
+        out.cache.entries.remove(&node);
     }
 }

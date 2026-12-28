@@ -74,6 +74,8 @@ mod container_units;
 mod element_build;
 mod float_zone;
 mod flow_column;
+mod incremental_solve;
+mod incremental_solve_helpers;
 mod layout_collect;
 mod layout_solve;
 mod paint_items;
@@ -85,6 +87,10 @@ mod style_map;
 mod style_memo;
 #[cfg(test)]
 mod style_memo_tests;
+mod style_tree;
+mod style_tree_full;
+mod style_tree_hash;
+mod style_tree_shadow;
 mod text_ctx;
 mod text_run;
 pub use cascade::{
@@ -99,6 +105,7 @@ pub use composed::{
 };
 #[cfg(test)]
 use container_units::bake_container_units;
+pub use incremental_solve::{IncrementalLayoutOutput, PersistentLayoutSession};
 pub use layout_collect::{
     body_overflow_propagates, effective_viewport_overflow, layout_collect, layout_collect_geometry,
     layout_collect_geometry_opts, layout_collect_with_images,
@@ -115,6 +122,8 @@ pub use style_memo::{
     clear_style_memo, compute_layout_identity, last_cascade_has_animation,
     last_cascade_layout_identity, last_cascade_layout_identity_within,
 };
+pub use style_tree::{SharedStyleMap, StyleNodeMeta, StyleTree, style_inherited_hash};
+pub use svg::{SvgDescendantGeoms, compute_svg_descendant_geoms};
 #[cfg(test)]
 use text_run::{
     TextLeaf, build_word_leaves, leaf_descent, measure_text_leaf, run_tokens, shift_pad,

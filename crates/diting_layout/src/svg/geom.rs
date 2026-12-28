@@ -272,6 +272,31 @@ pub(super) fn layout_foreign_object(
     node_boxes: &mut Vec<(NodeId, [f32; 4])>,
     node_local: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
 ) -> Option<[f32; 4]> {
+    layout_foreign_object_with(
+        tree,
+        &|nid| styles.get(&nid),
+        id,
+        m,
+        view_box_extent,
+        doc_vp,
+        font_size,
+        node_boxes,
+        node_local,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layout_foreign_object_with<'a>(
+    tree: &DomTree,
+    style_of: &dyn Fn(NodeId) -> Option<&'a ComputedStyle>,
+    id: NodeId,
+    m: &[f32; 6],
+    view_box_extent: Option<(f32, f32)>,
+    doc_vp: (f32, f32),
+    font_size: f32,
+    node_boxes: &mut Vec<(NodeId, [f32; 4])>,
+    node_local: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
+) -> Option<[f32; 4]> {
     let (fo_bb, [fx, fy, fw, fh]) =
         rect_box_mapped(tree, id, m, view_box_extent, doc_vp, font_size)?;
     if m[1] != 0.0 || m[2] != 0.0 {
@@ -286,9 +311,9 @@ pub(super) fn layout_foreign_object(
         }
     }
     #[allow(clippy::too_many_arguments)] // Recursive HTML walk inside foreignObject carrying transform and clip state
-    fn walk_fo_html(
+    fn walk_fo_html<'a>(
         tree: &DomTree,
-        styles: &HashMap<NodeId, ComputedStyle>,
+        style_of: &dyn Fn(NodeId) -> Option<&'a ComputedStyle>,
         parent: NodeId,
         px: f32,
         py: f32,
@@ -312,7 +337,7 @@ pub(super) fn layout_foreign_object(
             if !is_el {
                 continue;
             }
-            let cs = styles.get(&child);
+            let cs = style_of(child);
             if cs.and_then(|s| s.display) == Some(diting_css::Display::None) {
                 continue;
             }
@@ -355,7 +380,7 @@ pub(super) fn layout_foreign_object(
             }
             walk_fo_html(
                 tree,
-                styles,
+                style_of,
                 child,
                 cx,
                 cy,
@@ -372,20 +397,31 @@ pub(super) fn layout_foreign_object(
         }
     }
     walk_fo_html(
-        tree, styles, id, fx, fy, fw, fh, m, doc_vp, font_size, node_boxes, node_local, 0,
+        tree, style_of, id, fx, fy, fw, fh, m, doc_vp, font_size, node_boxes, node_local, 0,
     );
     Some(fo_bb)
 }
 
 /// Resolve an SVG text element's effective font-family (CSS > attr > ancestor).
-fn svg_font_family(
+///
+/// CSS `font-family` is inherited, so comparing `style_of(nid)` against
+/// `style_of(parent)` prevents an inherited ancestor rule (such as `html { font-family: ... }`)
+/// from shadowing an SVG `font-family="..."` presentation attribute on `nid` or a closer ancestor.
+pub(super) fn svg_font_family<'a>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    style_of: &dyn Fn(NodeId) -> Option<&'a ComputedStyle>,
     id: NodeId,
 ) -> Option<String> {
     let mut cur = Some(id);
     while let Some(nid) = cur {
-        if let Some(f) = styles.get(&nid).and_then(|s| s.font_family.as_deref()) {
+        let parent = tree.with_node(nid, |n| n.parent).flatten();
+        let own_css = style_of(nid).and_then(|s| s.font_family.as_deref());
+        let parent_css = parent
+            .and_then(style_of)
+            .and_then(|s| s.font_family.as_deref());
+        if let Some(f) = own_css
+            && own_css != parent_css
+        {
             return Some(f.to_string());
         }
         if let Some(attr) = tree
@@ -395,14 +431,16 @@ fn svg_font_family(
         {
             return Some(attr);
         }
-        cur = tree.with_node(nid, |n| n.parent).flatten();
+        cur = parent;
     }
-    None
+    style_of(id)
+        .and_then(|s| s.font_family.as_deref())
+        .map(str::to_string)
 }
 
 /// Measure a run with web font binding and map its local bbox through `m`.
 #[allow(clippy::too_many_arguments)] // SVG text run measurement takes font metrics, spacing, and scale params
-fn measure_svg_run(
+pub(super) fn measure_svg_run(
     fonts: &FontBook,
     fams: Option<&str>,
     content: &str,
@@ -530,7 +568,7 @@ pub(super) fn layout_svg_text(
         Some("end") => TextAnchor::End,
         _ => TextAnchor::Start,
     };
-    let text_fams = svg_font_family(tree, styles, id);
+    let text_fams = svg_font_family(tree, &|nid| styles.get(&nid), id);
     let k = scale_of(m);
     let rotated = m[1] != 0.0 || m[2] != 0.0;
     let mut cur_x = x0;
@@ -601,7 +639,7 @@ pub(super) fn layout_svg_text(
                             .filter(|fs| Some(*fs) != p_css_fs)
                     })
                     .unwrap_or(user_fs);
-                let c_fams = svg_font_family(tree, styles, child);
+                let c_fams = svg_font_family(tree, &|nid| styles.get(&nid), child);
                 let content = super::collect_text(tree, child, 0);
                 if content.trim().is_empty() {
                     continue;
@@ -691,7 +729,7 @@ pub(super) fn layout_svg_text(
                             .and_then(|sp| sp.pts.first().copied())
                     })
                     .unwrap_or((cur_x, cur_y));
-                let c_fams = svg_font_family(tree, styles, child);
+                let c_fams = svg_font_family(tree, &|nid| styles.get(&nid), child);
                 let (mapped, local, adv) = measure_svg_run(
                     fonts,
                     c_fams.as_deref(),

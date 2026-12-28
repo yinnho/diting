@@ -26,10 +26,9 @@ use diting_taffy::{
     BlockContext, Cache, CacheTree, CoreStyle, DetailedGridInfo, DetailedLayoutInfo, Display,
     FlexboxItemStyle, Layout, LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer,
     LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, NodeId, Point, Rect,
-    RoundTree, RunMode, Size, Style, TaffyError, TraversePartialTree, TraverseTree,
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_hidden_layout, compute_leaf_layout, compute_oof_layout, compute_root_layout,
-    round_layout,
+    RunMode, Size, Style, TaffyError, TraversePartialTree, TraverseTree, compute_block_layout,
+    compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
+    compute_leaf_layout, compute_oof_layout, compute_root_layout,
 };
 use std::collections::HashSet;
 
@@ -82,6 +81,10 @@ struct Node<C> {
     /// Always unrounded; rounding reads this so it never rounds twice.
     unrounded: Layout,
     final_layout: Layout,
+    /// True if this node or any descendant needs its `final_layout` recomputed.
+    round_subtree_dirty: bool,
+    /// Parent cumulative `(x, y)` origin used when `final_layout` was computed.
+    last_round_origin: (f32, f32),
     hoisted: Vec<NodeId>,
     detailed: DetailedLayoutInfo,
 }
@@ -95,6 +98,8 @@ struct Word<C> {
     pinned: bool,
     unrounded: Layout,
     final_layout: Layout,
+    round_dirty: bool,
+    last_round_origin: (f32, f32),
 }
 
 impl<C> Word<C> {
@@ -112,10 +117,12 @@ impl<C> Word<C> {
 }
 
 pub struct FlowTree<C = ()> {
-    /// Slots are never reused: a stale id must not alias a newer node.
     nodes: Chunked<Option<Node<C>>>,
     words: Chunked<Option<Word<C>>>,
     caches: Vec<Cache>,
+    free_nodes: Vec<usize>,
+    free_words: Vec<usize>,
+    free_caches: Vec<u32>,
     rounding: bool,
     /// Boxes whose max-content width is their min-content width (table
     /// captions: they widen a table to their longest word, never to a line).
@@ -142,6 +149,9 @@ impl<C> FlowTree<C> {
             nodes: Chunked::new(),
             words: Chunked::new(),
             caches: Vec::new(),
+            free_nodes: Vec::new(),
+            free_words: Vec::new(),
+            free_caches: Vec::new(),
             rounding: true,
             min_as_max: HashSet::new(),
             blank: Style::default(),
@@ -162,11 +172,26 @@ impl<C> FlowTree<C> {
                 }
             }
             self.caches = Vec::new();
+            self.free_caches.clear();
         }
     }
 
+    /// Number of currently allocated live Taffy layout cache entries.
+    #[inline]
+    pub fn live_cache_count(&self) -> usize {
+        self.caches.len().saturating_sub(self.free_caches.len())
+    }
+
     pub fn enable_rounding(&mut self) {
-        self.rounding = true;
+        if !self.rounding {
+            self.rounding = true;
+            for n in self.nodes.chunks.iter_mut().flatten().flatten() {
+                n.round_subtree_dirty = true;
+            }
+            for w in self.words.chunks.iter_mut().flatten().flatten() {
+                w.round_dirty = true;
+            }
+        }
     }
 
     pub fn disable_rounding(&mut self) {
@@ -174,7 +199,7 @@ impl<C> FlowTree<C> {
     }
 
     fn push(&mut self, style: Style, ctx: Option<C>, children: Vec<NodeId>) -> NodeId {
-        let i = self.nodes.push(Some(Node {
+        let node = Node {
             style,
             ctx,
             children,
@@ -182,22 +207,38 @@ impl<C> FlowTree<C> {
             cache_idx: NO_CACHE,
             unrounded: Layout::new(),
             final_layout: Layout::new(),
+            round_subtree_dirty: true,
+            last_round_origin: (f32::NAN, f32::NAN),
             hoisted: Vec::new(),
             detailed: DetailedLayoutInfo::None,
-        }));
+        };
+        let i = if let Some(slot) = self.free_nodes.pop() {
+            *self.nodes.get_mut(slot).expect("free node slot in range") = Some(node);
+            slot
+        } else {
+            self.nodes.push(Some(node))
+        };
         NodeId::from(i)
     }
 
     /// A fixed-size text leaf (see the module doc).
     pub fn new_word(&mut self, width: f32, height: f32, ctx: C) -> NodeId {
-        let i = self.words.push(Some(Word {
+        let word = Word {
             ctx,
             parent: None,
             size: Size { width, height },
             pinned: false,
             unrounded: Layout::new(),
             final_layout: Layout::new(),
-        }));
+            round_dirty: true,
+            last_round_origin: (f32::NAN, f32::NAN),
+        };
+        let i = if let Some(slot) = self.free_words.pop() {
+            *self.words.get_mut(slot).expect("free word slot in range") = Some(word);
+            slot
+        } else {
+            self.words.push(Some(word))
+        };
         NodeId::from(WORD | i)
     }
 
@@ -207,9 +248,8 @@ impl<C> FlowTree<C> {
             if let Some(Some(w)) = self.words.get_mut(i) {
                 w.pinned = true;
             }
-        } else if let Ok(mut st) = self.style(node).cloned() {
-            st.flex_shrink = 0.0;
-            let _ = self.set_style(node, st);
+        } else {
+            let _ = self.with_style_mut(node, |st| st.flex_shrink = 0.0);
         }
     }
 
@@ -291,27 +331,50 @@ impl<C> FlowTree<C> {
         Ok(id)
     }
 
-    /// Drop a node; its children stay in the tree, detached.
+    /// Drop a node; its children stay in the tree, detached, and its slot is recycled.
     pub fn remove(&mut self, node: NodeId) -> Res<NodeId> {
         if !self.exists(node) {
             return Err(TaffyError::InvalidInputNode(node));
         }
-        let parent = self.parent(node);
-        let kids = self.children(node).unwrap_or_default();
-        if let Some(p) = parent {
+        let _ = self.take_children_and_remove(node);
+        Ok(node)
+    }
+
+    /// Detach a node, recycle its slot, and return its detached children without cloning.
+    pub fn take_children_and_remove(&mut self, node: NodeId) -> Vec<NodeId> {
+        if !self.exists(node) {
+            return Vec::new();
+        }
+        if let Some(p) = self.parent(node) {
             if let Ok(pn) = self.get_mut(p) {
                 pn.children.retain(|c| *c != node);
             }
-            self.mark_dirty(p)?;
+            self.mark_round_dirty(p);
+            let _ = self.mark_dirty(p);
         }
-        for k in kids {
-            let _ = self.set_parent(k, None);
-        }
+        self.min_as_max.remove(&node);
         match word_index(node) {
-            Some(i) => *self.words.get_mut(i).expect("exists") = None,
-            None => *self.nodes.get_mut(usize::from(node)).expect("exists") = None,
+            Some(i) => {
+                *self.words.get_mut(i).expect("exists") = None;
+                self.free_words.push(i);
+                Vec::new()
+            }
+            None => {
+                let slot = usize::from(node);
+                let Some(old) = self.nodes.get_mut(slot).and_then(Option::take) else {
+                    return Vec::new();
+                };
+                if old.cache_idx != NO_CACHE {
+                    self.caches[old.cache_idx as usize].clear();
+                    self.free_caches.push(old.cache_idx);
+                }
+                for &k in &old.children {
+                    let _ = self.set_parent(k, None);
+                }
+                self.free_nodes.push(slot);
+                old.children
+            }
         }
-        Ok(node)
     }
 
     pub fn get_node_context(&self, node: NodeId) -> Option<&C> {
@@ -328,7 +391,9 @@ impl<C> FlowTree<C> {
         self.get(parent)
             .map_err(|_| TaffyError::InvalidParentNode(parent))?;
         self.set_parent(child, Some(parent))?;
+        self.invalidate_round_origin(child);
         self.get_mut(parent)?.children.push(child);
+        self.mark_round_dirty(parent);
         self.mark_dirty(parent)
     }
 
@@ -349,8 +414,10 @@ impl<C> FlowTree<C> {
                 self.remove_child(prev, c)?;
             }
             self.set_parent(c, Some(parent))?;
+            self.invalidate_round_origin(c);
         }
         self.get_mut(parent)?.children = children.to_vec();
+        self.mark_round_dirty(parent);
         self.mark_dirty(parent)
     }
 
@@ -368,6 +435,7 @@ impl<C> FlowTree<C> {
         };
         pn.children.remove(idx);
         let _ = self.set_parent(child, None);
+        self.mark_round_dirty(parent);
         self.mark_dirty(parent)?;
         Ok(child)
     }
@@ -397,6 +465,14 @@ impl<C> FlowTree<C> {
 
     pub fn set_style(&mut self, node: NodeId, style: Style) -> Res<()> {
         self.get_mut(node)?.style = style;
+        self.mark_round_dirty(node);
+        self.mark_dirty(node)
+    }
+
+    /// Mutate a node's style in place without cloning `Style`, then invalidate.
+    pub fn with_style_mut(&mut self, node: NodeId, f: impl FnOnce(&mut Style)) -> Res<()> {
+        f(&mut self.get_mut(node)?.style);
+        self.mark_round_dirty(node);
         self.mark_dirty(node)
     }
 
@@ -551,6 +627,137 @@ impl<C> FlowTree<C> {
         Ok(())
     }
 
+    /// Persistent-tree invalidation: walk ALL the way from `node` to the root
+    /// clearing every allocated Taffy cache along the path without stopping
+    /// early on `NO_CACHE` or an already-empty intermediate cache (so splicing
+    /// a freshly-built child node with `NO_CACHE` still invalidates every
+    /// cached ancestor above it).
+    pub fn mark_dirty_node(&mut self, node: NodeId) -> Res<()> {
+        let max_steps = self.nodes.len + self.words.len + 16;
+        let mut steps = 0usize;
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            steps += 1;
+            if steps > max_steps {
+                break;
+            }
+            if word_index(id).is_some() {
+                cur = self.parent(id);
+                continue;
+            }
+            let (idx, parent) = {
+                let n = self.get(id)?;
+                (n.cache_idx, n.parent)
+            };
+            if idx != NO_CACHE {
+                self.caches[idx as usize].clear();
+            }
+            cur = parent;
+        }
+        Ok(())
+    }
+
+    /// Replace `parent.children[idx]` with `new_child`, updating parent links
+    /// and invalidating caches along `parent -> root`. Returns the replaced
+    /// old child id.
+    pub fn replace_child_at(
+        &mut self,
+        parent: NodeId,
+        idx: usize,
+        new_child: NodeId,
+    ) -> Res<NodeId> {
+        if !self.exists(new_child) {
+            return Err(TaffyError::InvalidChildNode(new_child));
+        }
+        let child_count = self
+            .get(parent)
+            .map_err(|_| TaffyError::InvalidParentNode(parent))?
+            .children
+            .len();
+        if idx >= child_count {
+            return Err(TaffyError::ChildIndexOutOfBounds {
+                parent,
+                child_index: idx,
+                child_count,
+            });
+        }
+        if let Some(prev_parent) = self.parent(new_child)
+            && prev_parent != parent
+        {
+            let _ = self.remove_child(prev_parent, new_child);
+        }
+        let old = self.get_mut(parent)?.children[idx];
+        self.get_mut(parent)?.children[idx] = new_child;
+        let _ = self.set_parent(old, None);
+        self.set_parent(new_child, Some(parent))?;
+        self.invalidate_round_origin(new_child);
+        self.mark_round_dirty(parent);
+        self.mark_dirty_node(parent)?;
+        Ok(old)
+    }
+
+    /// Insert `child` into `parent.children` at `idx` (clamped to `len`),
+    /// invalidating caches along `parent -> root`.
+    pub fn insert_child_at(&mut self, parent: NodeId, idx: usize, child: NodeId) -> Res<()> {
+        if !self.exists(child) {
+            return Err(TaffyError::InvalidChildNode(child));
+        }
+        if let Some(prev) = self.parent(child) {
+            let _ = self.remove_child(prev, child);
+        }
+        self.set_parent(child, Some(parent))?;
+        self.invalidate_round_origin(child);
+        let kids = &mut self
+            .get_mut(parent)
+            .map_err(|_| TaffyError::InvalidParentNode(parent))?
+            .children;
+        kids.insert(idx.min(kids.len()), child);
+        self.mark_round_dirty(parent);
+        self.mark_dirty_node(parent)
+    }
+
+    /// Detach `root` from its parent (marking parent dirty) and recycle every
+    /// node, word, and cache slot in `root`'s subtree.
+    pub fn recycle_subtree(&mut self, root: NodeId) {
+        if !self.exists(root) {
+            return;
+        }
+        if let Some(p) = self.parent(root) {
+            if let Ok(pn) = self.get_mut(p) {
+                pn.children.retain(|c| *c != root);
+            }
+            self.mark_round_dirty(p);
+            let _ = self.mark_dirty_node(p);
+        }
+        let mut stack = vec![root];
+        let cap = self.nodes.len + self.words.len + 16;
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > cap || !self.exists(cur) {
+                continue;
+            }
+            self.min_as_max.remove(&cur);
+            match word_index(cur) {
+                Some(i) => {
+                    *self.words.get_mut(i).expect("exists") = None;
+                    self.free_words.push(i);
+                }
+                None => {
+                    let slot = usize::from(cur);
+                    if let Some(old) = self.nodes.get_mut(slot).and_then(Option::take) {
+                        if old.cache_idx != NO_CACHE {
+                            self.caches[old.cache_idx as usize].clear();
+                            self.free_caches.push(old.cache_idx);
+                        }
+                        stack.extend(old.children);
+                        self.free_nodes.push(slot);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn compute_layout_with_measure<M>(
         &mut self,
         node: NodeId,
@@ -593,11 +800,15 @@ impl<C> FlowTree<C> {
         };
         compute_root_layout(&mut view, node, space);
         if rounding {
-            round_layout(&mut view, node);
+            self.round_layout_incremental(node);
         }
         Ok(())
     }
 }
+
+#[path = "flow_tree_round.rs"]
+mod round;
+use round::layout_bits_eq;
 
 /// A node's style as the algorithms read it: a full node's own, or the one a
 /// word node would have had.
@@ -894,9 +1105,27 @@ where
         }
     }
     fn set_unrounded_layout(&mut self, id: NodeId, layout: &Layout) {
-        match self.word_mut(id) {
-            Some(w) => w.unrounded = *layout,
-            None => self.n_mut(id).unrounded = *layout,
+        let changed = match self.word_mut(id) {
+            Some(w) => {
+                if layout_bits_eq(&w.unrounded, layout) {
+                    false
+                } else {
+                    w.unrounded = *layout;
+                    true
+                }
+            }
+            None => {
+                let n = self.n_mut(id);
+                if layout_bits_eq(&n.unrounded, layout) {
+                    false
+                } else {
+                    n.unrounded = *layout;
+                    true
+                }
+            }
+        };
+        if changed {
+            self.tree.mark_round_dirty(id);
         }
     }
     fn resolve_calc_value(&self, val: *const (), basis: f32) -> f32 {
@@ -926,12 +1155,17 @@ where
     }
     fn clear_hoisted_children(&mut self, id: NodeId) {
         if word_index(id).is_none() {
-            self.n_mut(id).hoisted.clear();
+            let hoisted = &mut self.n_mut(id).hoisted;
+            if !hoisted.is_empty() {
+                hoisted.clear();
+                self.tree.mark_round_dirty(id);
+            }
         }
     }
     fn add_hoisted_children(&mut self, id: NodeId, hoisted: &[NodeId]) {
-        if word_index(id).is_none() {
+        if word_index(id).is_none() && !hoisted.is_empty() {
             self.n_mut(id).hoisted.extend_from_slice(hoisted);
+            self.tree.mark_round_dirty(id);
         }
     }
     fn get_detailed_layout_info(&self, id: NodeId) -> &DetailedLayoutInfo {
@@ -968,10 +1202,18 @@ where
         if word_index(id).is_none() {
             let idx = self.n(id).cache_idx;
             if idx == NO_CACHE {
-                let new_idx = self.tree.caches.len() as u32;
-                let mut c = Cache::new();
-                c.store(input, out);
-                self.tree.caches.push(c);
+                let new_idx = if let Some(recycled) = self.tree.free_caches.pop() {
+                    let c = &mut self.tree.caches[recycled as usize];
+                    c.clear();
+                    c.store(input, out);
+                    recycled
+                } else {
+                    let i = self.tree.caches.len() as u32;
+                    let mut c = Cache::new();
+                    c.store(input, out);
+                    self.tree.caches.push(c);
+                    i
+                };
                 self.n_mut(id).cache_idx = new_idx;
             } else {
                 self.tree.caches[idx as usize].store(input, out);
@@ -1077,46 +1319,5 @@ where
     }
     fn set_detailed_grid_info(&mut self, id: NodeId, info: DetailedGridInfo) {
         self.n_mut(id).detailed = DetailedLayoutInfo::Grid(Box::new(info));
-    }
-}
-
-impl<C, M> RoundTree for View<'_, C, M>
-where
-    M: FnMut(
-        LayoutInput,
-        NodeId,
-        Option<&mut C>,
-        &Style,
-        Option<&mut BlockContext<'_>>,
-    ) -> LayoutOutput,
-{
-    fn get_unrounded_layout(&self, id: NodeId) -> Layout {
-        match self.word(id) {
-            Some(w) => w.unrounded,
-            None => self.n(id).unrounded,
-        }
-    }
-    fn set_final_layout(&mut self, id: NodeId, layout: &Layout) {
-        match self.word_mut(id) {
-            Some(w) => w.final_layout = *layout,
-            None => self.n_mut(id).final_layout = *layout,
-        }
-    }
-    fn is_out_of_flow(&self, id: NodeId) -> bool {
-        if word_index(id).is_some() {
-            return false;
-        }
-        let n = self.n(id);
-        n.style.position.is_out_of_flow() && n.style.display != Display::None
-    }
-    fn hoisted_child_count(&self, id: NodeId) -> usize {
-        if word_index(id).is_some() {
-            0
-        } else {
-            self.n(id).hoisted.len()
-        }
-    }
-    fn get_hoisted_child_id(&self, id: NodeId, index: usize) -> NodeId {
-        self.n(id).hoisted[index]
     }
 }

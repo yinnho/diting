@@ -17,7 +17,7 @@ use diting_taffy::prelude::{
 
 use crate::float_lines;
 use crate::flow_tree::FlowTree as TaffyTree;
-use crate::solve_fixup::SolveAborted;
+use crate::solve_fixup::{SolveAborted, StyleLookup};
 use crate::style_map::side_px;
 use crate::table::{CellSlot, SpanCell, TableBuildMeta, TableSpans};
 use crate::text::FontBook;
@@ -25,8 +25,8 @@ use crate::text_run::TextLeaf;
 
 /// The `vertical-align` slot (declaration or legacy `valign` attribute,
 /// already merged in the cascade) as the cell-content justify rule.
-fn cell_valign_justify(styles: &HashMap<NodeId, ComputedStyle>, dom: &NodeId) -> JustifyContent {
-    match styles.get(dom).and_then(|s| s.vertical_align) {
+fn cell_valign_justify<S: StyleLookup>(styles: &S, dom: &NodeId) -> JustifyContent {
+    match styles.get_style(dom).and_then(|s| s.vertical_align) {
         Some(diting_css::VerticalAlign::Top) | Some(diting_css::VerticalAlign::Baseline) => {
             JustifyContent::FLEX_START
         }
@@ -40,9 +40,9 @@ fn cell_valign_justify(styles: &HashMap<NodeId, ComputedStyle>, dom: &NodeId) ->
 /// pinned bases, rowspan row heights, collapsed edge marks, lifted rowspan
 /// cells, and shrink-to-fit.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn size_table(
+pub(super) fn size_table<S: StyleLookup>(
     style: &ComputedStyle,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
     meta: &mut TableBuildMeta,

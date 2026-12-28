@@ -2,7 +2,6 @@
 //! CSS Fonts 4 descriptor matching, and active per-layout font measurement.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -492,10 +491,10 @@ pub fn active_web_fonts_key() -> u64 {
 
 /// Bind the resolved custom web-font candidates for DOM node `id` while `f`
 /// runs, so `FontBook::advance_width` measures with the winning web font(s).
-pub(crate) fn with_node_web_font<R>(
+pub(crate) fn with_node_web_font<R, S: crate::solve_fixup::StyleLookup>(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     f: impl FnOnce() -> R,
 ) -> R {
     if !has_active_web_fonts() {
@@ -507,7 +506,7 @@ pub(crate) fn with_node_web_font<R>(
     let mut stretch = 100.0f32;
     let mut cur = Some(id);
     while let Some(nid) = cur {
-        if let Some(cs) = styles.get(&nid) {
+        if let Some(cs) = styles.get_style(&nid) {
             if fam_raw.is_none() {
                 fam_raw = cs.font_family.as_deref();
             }

@@ -28,6 +28,12 @@ impl Drop for AnimCustomGuard {
     }
 }
 
+/// Read the current thread-local animated custom-property overrides (if any).
+#[inline]
+pub(crate) fn current_anim_custom_overrides() -> Option<Arc<AnimCustomOverrides>> {
+    ANIM_CUSTOM_OVERRIDES.with(|cell| cell.borrow().clone())
+}
+
 /// Scope live WAAPI / `CSSTransition` `--*` custom-property overrides across
 /// a `compute_styles*` call without mutating its signature.
 pub fn with_anim_custom_overrides<R>(

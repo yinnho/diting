@@ -19,6 +19,7 @@ use crate::composed::render_children;
 use crate::float_flow;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::replaced::is_replaced_tag;
+use crate::solve_fixup::StyleLookup;
 use crate::style_map::side_px;
 use crate::text::{self, FontBook};
 use crate::text_src;
@@ -167,22 +168,21 @@ enum InlineChildKind {
     Other,
 }
 
-fn classify_inline_child(
+fn classify_inline_child<S: StyleLookup>(
     tree: &DomTree,
     cid: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
 ) -> InlineChildKind {
-    if tree.with_node(cid, |n| n.is_text()).unwrap_or(false) {
+    let is_non_replaced_elem = tree
+        .with_node(cid, |n| {
+            n.as_element()
+                .is_some_and(|e| !is_replaced_tag(e.local.as_str()))
+        })
+        .unwrap_or(false);
+    if !is_non_replaced_elem {
         return InlineChildKind::Other;
     }
-    let tag = tree
-        .with_node(cid, |n| n.as_element().map(|e| e.local.to_string()))
-        .flatten()
-        .unwrap_or_default();
-    if is_replaced_tag(&tag) {
-        return InlineChildKind::Other;
-    }
-    let Some(cs) = styles.get(&cid) else {
+    let Some(cs) = styles.get_style(&cid) else {
         return InlineChildKind::Other;
     };
     if matches!(
@@ -207,14 +207,102 @@ fn classify_inline_child(
 /// Whether an inline element has an in-flow block-level element child —
 /// the block-in-inline shape. Uses an iterative depth- and node-bounded walk
 /// so thousands of nested `<span>` elements cannot overflow the native stack.
-pub(crate) fn blockifies_for_block_child(
+pub(crate) fn blockifies_for_block_child<S: StyleLookup>(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
 ) -> bool {
     const MAX_BLOCKIFY_DEPTH: usize = 256;
     const MAX_BLOCKIFY_VISITED: usize = 4096;
-    if styles.get(&id).and_then(|s| s.display) != Some(CssDisplay::Inline) {
+    if styles.get_style(&id).and_then(|s| s.display) != Some(CssDisplay::Inline) {
+        return false;
+    }
+    // Fast zero-allocation light-DOM walk when `id` has no shadow roots or
+    // `<slot>`/`<noscript>` children (99%+ of `<span>`/`<a>`/`<label>`).
+    if !tree.has_connected_shadow_roots() {
+        let view = tree.read_view();
+        let Some(first) = view.get(id).and_then(|n| n.first_child) else {
+            return false;
+        };
+        // Common case: single text child (e.g. `<span>Label</span>`).
+        if view
+            .get(first)
+            .is_some_and(|n| n.is_text() && n.next_sibling.is_none())
+        {
+            return false;
+        }
+        let mut stack: Vec<(NodeId, usize)> = Vec::new();
+        let mut cur = Some(first);
+        while let Some(cid) = cur {
+            let Some(cn) = view.get(cid) else { break };
+            if let Some(el) = cn.as_element() {
+                let local = el.local.as_str();
+                if local == "noscript" && &*el.ns == "http://www.w3.org/1999/xhtml" {
+                    cur = cn.next_sibling;
+                    continue;
+                }
+                if !is_replaced_tag(local)
+                    && let Some(cs) = styles.get_style(&cid)
+                    && !matches!(
+                        cs.position,
+                        Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
+                    )
+                    && cs.float_side.is_none()
+                {
+                    match cs.display {
+                        None
+                        | Some(CssDisplay::Block)
+                        | Some(CssDisplay::Flex)
+                        | Some(CssDisplay::Grid)
+                        | Some(CssDisplay::Table) => return true,
+                        Some(CssDisplay::Inline) if cn.first_child.is_some() => {
+                            stack.push((cid, 1));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            cur = cn.next_sibling;
+        }
+        let mut visited = 0usize;
+        while let Some((inline_id, depth)) = stack.pop() {
+            if depth >= MAX_BLOCKIFY_DEPTH {
+                continue;
+            }
+            let mut c = view.get(inline_id).and_then(|n| n.first_child);
+            while let Some(cid) = c {
+                visited += 1;
+                if visited > MAX_BLOCKIFY_VISITED {
+                    return false;
+                }
+                let Some(cn) = view.get(cid) else { break };
+                if let Some(el) = cn.as_element() {
+                    let local = el.local.as_str();
+                    if !(local == "noscript" && &*el.ns == "http://www.w3.org/1999/xhtml")
+                        && !is_replaced_tag(local)
+                        && let Some(cs) = styles.get_style(&cid)
+                        && !matches!(
+                            cs.position,
+                            Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
+                        )
+                        && cs.float_side.is_none()
+                    {
+                        match cs.display {
+                            None
+                            | Some(CssDisplay::Block)
+                            | Some(CssDisplay::Flex)
+                            | Some(CssDisplay::Grid)
+                            | Some(CssDisplay::Table) => return true,
+                            Some(CssDisplay::Inline) if cn.first_child.is_some() => {
+                                stack.push((cid, depth + 1));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                c = cn.next_sibling;
+            }
+        }
         return false;
     }
     let mut stack: Vec<(NodeId, usize)> = Vec::new();
@@ -252,10 +340,10 @@ pub(crate) fn blockifies_for_block_child(
 /// carry). Runs at the flex parent's tail, where the parent's axis and
 /// the final child list are both known; border-box items already measure
 /// border-edge and synthetic children (no node_map entry) are skipped.
-pub(crate) fn fix_flex_basis_carry(
+pub(crate) fn fix_flex_basis_carry<S: StyleLookup>(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     parent: &ComputedStyle,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     children: &[diting_taffy::tree::NodeId],
 ) {
@@ -270,7 +358,9 @@ pub(crate) fn fix_flex_basis_carry(
         let Some(&dom) = node_map.get(&child) else {
             continue;
         };
-        let Some(cs) = styles.get(&dom) else { continue };
+        let Some(cs) = styles.get_style(&dom) else {
+            continue;
+        };
         let Some(diting_css::Length::Px(px)) = cs.flex_basis else {
             continue;
         };
@@ -293,10 +383,9 @@ pub(crate) fn fix_flex_basis_carry(
         if carry == 0.0 {
             continue;
         }
-        if let Ok(mut ts) = taffy_tree.style(child).cloned() {
+        let _ = taffy_tree.with_style_mut(child, |ts| {
             ts.flex_basis = Dimension::length(px + carry);
-            let _ = taffy_tree.set_style(child, ts);
-        }
+        });
     }
 }
 
@@ -339,10 +428,10 @@ pub(crate) fn clamp_corner_radii(radii: [(f32, f32); 4], w: f32, h: f32) -> [(f3
 /// Returns (font_size, bold, used_line_height): a Number spec multiplies the
 /// RUN's font-size (CSS computed-value semantics — the multiplier applies to
 /// whichever font-size the text actually uses), px passes through absolute.
-pub(crate) fn font_context(
+pub(crate) fn font_context<S: StyleLookup>(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
 ) -> (f32, bool, f32) {
     let mut font_size: Option<f32> = None;
@@ -350,7 +439,7 @@ pub(crate) fn font_context(
     let mut lh_spec: Option<diting_css::LineHeightSpec> = None;
     let mut current = Some(id);
     while let Some(nid) = current {
-        if let Some(style) = styles.get(&nid) {
+        if let Some(style) = styles.get_style(&nid) {
             if font_size.is_none()
                 && let Some(fs) = style.font_size
             {
@@ -378,14 +467,10 @@ pub(crate) fn font_context(
 /// Inherited text color for a node — the same nearest-set ancestor walk as
 /// [`font_context`] (the cascade inherits `color`, but text NODES carry no
 /// ComputedStyle, so the paint side resolves it here). Defaults to black.
-pub(crate) fn color_context(
-    tree: &DomTree,
-    id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
-) -> [u8; 4] {
+pub(crate) fn color_context<S: StyleLookup>(tree: &DomTree, id: NodeId, styles: &S) -> [u8; 4] {
     let mut current = Some(id);
     while let Some(nid) = current {
-        if let Some(c) = styles.get(&nid).and_then(|s| s.color) {
+        if let Some(c) = styles.get_style(&nid).and_then(|s| s.color) {
             return [c.0, c.1, c.2, c.3];
         }
         current = tree.with_node(nid, |n| n.parent).flatten();
@@ -904,10 +989,10 @@ pub(crate) fn is_alignment_promote(s: &Style, css: &ComputedStyle) -> bool {
 /// children carry a node_map entry (runs, float zones, bars and anonymous
 /// wrappers don't), and tables/images keep the centered shrink-to-fit Chrome
 /// gives them under text-align.
-pub(crate) fn stretch_block_children_in_aligned_parent(
+pub(crate) fn stretch_block_children_in_aligned_parent<S: StyleLookup>(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     children: &[diting_taffy::tree::NodeId],
     vert_rl: bool,
 ) {
@@ -915,7 +1000,9 @@ pub(crate) fn stretch_block_children_in_aligned_parent(
         let Some(&dom) = node_map.get(&n) else {
             continue;
         };
-        let Some(cs) = styles.get(&dom) else { continue };
+        let Some(cs) = styles.get_style(&dom) else {
+            continue;
+        };
         if !matches!(
             cs.display,
             Some(CssDisplay::Block)
@@ -925,7 +1012,7 @@ pub(crate) fn stretch_block_children_in_aligned_parent(
         ) {
             continue;
         }
-        if let Ok(mut st) = taffy_tree.style(n).cloned() {
+        let _ = taffy_tree.with_style_mut(n, |st| {
             // In `vertical-rl` / `sideways-rl`, definite-width block children
             // align to the right (block-start) edge via the parent's `FLEX_END`
             // rather than `STRETCH` (which would left-align definite widths).
@@ -937,14 +1024,13 @@ pub(crate) fn stretch_block_children_in_aligned_parent(
             // overflows a definite height instead (it would otherwise hide
             // that overflow from scroll extents and scrollbar detection).
             st.flex_shrink = 0.0;
-            let _ = taffy_tree.set_style(n, st);
-        }
+        });
     }
 }
 
-pub(crate) fn collapse_adjacent_sibling_margins(
+pub(crate) fn collapse_adjacent_sibling_margins<S: StyleLookup>(
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     direct: &[diting_taffy::tree::NodeId],
 ) {
@@ -957,7 +1043,7 @@ pub(crate) fn collapse_adjacent_sibling_margins(
         let (Some(&dprev), Some(&dnext)) = (node_map.get(&prev), node_map.get(&next)) else {
             continue; // run wrapper / synthetic node — not an element pair
         };
-        let (Some(sp), Some(sn)) = (styles.get(&dprev), styles.get(&dnext)) else {
+        let (Some(sp), Some(sn)) = (styles.get_style(&dprev), styles.get_style(&dnext)) else {
             continue;
         };
         // Both in-flow block-level: flex/grid containers, floats, and
@@ -993,15 +1079,12 @@ pub(crate) fn collapse_adjacent_sibling_margins(
             || (sn.border_style.is_some() && side_px(sn.border_width.top) > 0.0)
             || side_px(sn.padding.top) > 0.0;
         let gap = if separated { mp + mn } else { mp.max(mn) };
-        if let (Ok(mut prev_style), Ok(mut next_style)) = (
-            taffy_tree.style(prev).cloned(),
-            taffy_tree.style(next).cloned(),
-        ) {
+        let _ = taffy_tree.with_style_mut(prev, |prev_style| {
             prev_style.margin.bottom = diting_taffy::style::LengthPercentageAuto::length(0.0);
+        });
+        let _ = taffy_tree.with_style_mut(next, |next_style| {
             next_style.margin.top = diting_taffy::style::LengthPercentageAuto::length(gap);
-            let _ = taffy_tree.set_style(prev, prev_style);
-            let _ = taffy_tree.set_style(next, next_style);
-        }
+        });
     }
 }
 
@@ -1275,21 +1358,21 @@ pub(crate) fn pin_leaf_widths(
 /// child's own when it is an element that declared one. Text nodes have
 /// no style entry; their parent read mirrors the nws lookup the run
 /// builder uses.
-pub(crate) fn ifc_white_space(
+pub(crate) fn ifc_white_space<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     child: NodeId,
     is_text: bool,
 ) -> WhiteSpace {
     let parent_ws = tree
         .with_node(child, |n| n.parent)
         .flatten()
-        .and_then(|h| styles.get(&h))
+        .and_then(|h| styles.get_style(&h))
         .and_then(|s| s.white_space);
     let own_ws = if is_text {
         None
     } else {
-        styles.get(&child).and_then(|s| s.white_space)
+        styles.get_style(&child).and_then(|s| s.white_space)
     };
     match (parent_ws, own_ws) {
         (Some(p), Some(o)) => {
@@ -1342,10 +1425,10 @@ pub(crate) fn br_strut_leaf_dir(
 
 /// Zero-size layout anchor for an empty non-replaced inline element (`<span></span>`)
 /// that records its active font baseline + content height for line-box alignment.
-pub(crate) fn empty_inline_anchor(
+pub(crate) fn empty_inline_anchor<S: StyleLookup>(
     tree: &DomTree,
     child: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
 ) -> Option<diting_taffy::tree::NodeId> {
@@ -1395,7 +1478,7 @@ pub(crate) fn unwrap_inline_run_wrappers(
     let mut out = Vec::with_capacity(nodes.len());
     for n in nodes {
         let should_unwrap = run_wrappers.contains(&n)
-            && (taffy_tree.children(n).map_or(0, |c| c.len()) <= 1
+            && (taffy_tree.children_slice(n).len() <= 1
                 || (!enclosing_nowrap
                     && taffy_tree
                         .style(n)

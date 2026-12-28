@@ -22,8 +22,9 @@ use diting_taffy::style::Position;
 
 use super::Rect;
 use super::flow_tree::FlowTree as TaffyTree;
+use super::solve_fixup::StyleLookup;
 use super::text_run::TextLeaf;
-use diting_css::{ComputedStyle, Length};
+use diting_css::Length;
 use diting_dom::tree::NodeId;
 
 fn translate_px(l: &Length, basis: f32) -> f32 {
@@ -37,9 +38,9 @@ fn translate_px(l: &Length, basis: f32) -> f32 {
 
 const MAX_ABS_RECT_DEPTH: usize = 256;
 
-pub(crate) fn collect(
+pub(crate) fn collect<S: StyleLookup>(
     taffy_tree: &TaffyTree<TextLeaf>,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     node: diting_taffy::tree::NodeId,
     offset: (f32, f32),
@@ -50,9 +51,9 @@ pub(crate) fn collect(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_depth(
+fn collect_depth<S: StyleLookup>(
     taffy_tree: &TaffyTree<TextLeaf>,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     node: diting_taffy::tree::NodeId,
     offset: (f32, f32),
@@ -88,7 +89,7 @@ fn collect_depth(
     let mut child_base = abs;
     if let Some(t) = node_map
         .get(&node)
-        .and_then(|d| styles.get(d))
+        .and_then(|d| styles.get_style(d))
         .and_then(|s| s.effective_transform())
     {
         child_base.0 += translate_px(&t.tx, layout.size.width);

@@ -23,9 +23,15 @@
 //! recompute. Pseudo-elements, counters, animation sampling, zoom scaling
 //! and transitions run every pass on top of the (memoized) cascade output.
 
+use std::sync::Arc;
+
 use diting_css::{ComputedStyle, ParsedRule};
 use diting_dom::tree::{Attribute, DomTree, NodeId};
 use rustc_hash::{FxHashMap, FxHasher};
+
+/// Maximum number of iframe subtree roots retained in `StyleMemo`'s LRU caches
+/// (prevents single-slot thrashing on multi-iframe pages like `Perf-Dashboard`).
+const IFRAME_LRU_CAP: usize = 4;
 
 /// Parent version of a root element (no parent face). Real versions start
 /// at 1.
@@ -34,6 +40,185 @@ pub(crate) const ROOT_PARENT: u64 = 0;
 /// version ever equals it.
 const UNTRACKED_PARENT: u64 = u64::MAX;
 
+/// Slot-shifted or sparse per-node normal rule bucket storage so iframe
+/// subdocuments occupying high arena slot indices allocate O(live iframe nodes)
+/// instead of O(total arena slots).
+pub(crate) enum NodeRuleStore {
+    Empty,
+    Shifted {
+        base: usize,
+        buckets: Vec<Vec<(usize, u32)>>,
+    },
+    Sparse(FxHashMap<u32, Vec<(usize, u32)>>),
+}
+
+impl NodeRuleStore {
+    fn from_sets(rules_len: usize, sets: &diting_dom::selector::RuleMatchSets) -> Self {
+        let mut min_slot = usize::MAX;
+        let mut max_slot = 0usize;
+        let mut total_normal = 0usize;
+        for hits in sets.hits.values() {
+            total_normal += hits.len();
+            for &(slot, _) in hits {
+                if slot < min_slot {
+                    min_slot = slot;
+                }
+                if slot > max_slot {
+                    max_slot = slot;
+                }
+            }
+        }
+        if total_normal == 0 {
+            return Self::Empty;
+        }
+        let span = max_slot - min_slot + 1;
+        if span <= total_normal.saturating_mul(8).max(1024) {
+            let mut buckets: Vec<Vec<(usize, u32)>> = if total_normal > 4096 {
+                let mut counts = vec![0u32; span];
+                for hits in sets.hits.values() {
+                    for &(slot, _) in hits {
+                        counts[slot - min_slot] += 1;
+                    }
+                }
+                counts
+                    .into_iter()
+                    .map(|c| {
+                        if c == 0 {
+                            Vec::new()
+                        } else {
+                            Vec::with_capacity(c as usize)
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![Vec::new(); span]
+            };
+            for ri in 0..rules_len {
+                if let Some(hits) = sets.hits.get(&ri) {
+                    for &(slot, spec) in hits {
+                        buckets[slot - min_slot].push((ri, spec));
+                    }
+                }
+            }
+            Self::Shifted {
+                base: min_slot,
+                buckets,
+            }
+        } else {
+            let mut map: FxHashMap<u32, Vec<(usize, u32)>> =
+                FxHashMap::with_capacity_and_hasher(total_normal.min(4096), Default::default());
+            for ri in 0..rules_len {
+                if let Some(hits) = sets.hits.get(&ri) {
+                    for &(slot, spec) in hits {
+                        map.entry(slot as u32).or_default().push((ri, spec));
+                    }
+                }
+            }
+            Self::Sparse(map)
+        }
+    }
+
+    #[inline]
+    fn get(&self, slot: usize) -> &[(usize, u32)] {
+        match self {
+            Self::Empty => &[],
+            Self::Shifted { base, buckets } => {
+                if slot < *base {
+                    &[]
+                } else {
+                    buckets.get(slot - *base).map_or(&[], Vec::as_slice)
+                }
+            }
+            Self::Sparse(map) => map.get(&(slot as u32)).map_or(&[], Vec::as_slice),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, slot: usize) -> Option<&mut Vec<(usize, u32)>> {
+        match self {
+            Self::Empty => None,
+            Self::Shifted { base, buckets } => {
+                if slot < *base {
+                    None
+                } else {
+                    buckets.get_mut(slot - *base)
+                }
+            }
+            Self::Sparse(map) => map.get_mut(&(slot as u32)),
+        }
+    }
+
+    #[inline]
+    fn clear_slot(&mut self, slot: usize) {
+        match self {
+            Self::Empty => {}
+            Self::Shifted { base, buckets } => {
+                if slot >= *base
+                    && let Some(v) = buckets.get_mut(slot - *base)
+                {
+                    v.clear();
+                }
+            }
+            Self::Sparse(map) => {
+                map.remove(&(slot as u32));
+            }
+        }
+    }
+
+    fn entry_mut(&mut self, slot: usize) -> &mut Vec<(usize, u32)> {
+        let promote = match self {
+            Self::Empty => {
+                *self = Self::Shifted {
+                    base: slot,
+                    buckets: vec![Vec::new()],
+                };
+                false
+            }
+            Self::Shifted { base, buckets } => {
+                if slot < *base {
+                    true
+                } else {
+                    let rel = slot - *base;
+                    if rel < buckets.len() {
+                        false
+                    } else if rel - buckets.len() <= 4096 {
+                        buckets.resize_with(rel + 1, Vec::new);
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+            Self::Sparse(_) => false,
+        };
+        if promote {
+            let old = std::mem::replace(self, Self::Empty);
+            let mut map: FxHashMap<u32, Vec<(usize, u32)>> = FxHashMap::default();
+            if let Self::Shifted { base, buckets } = old {
+                for (i, v) in buckets.into_iter().enumerate() {
+                    if !v.is_empty() {
+                        map.insert((base + i) as u32, v);
+                    }
+                }
+            }
+            *self = Self::Sparse(map);
+        }
+        match self {
+            Self::Shifted { base, buckets } => &mut buckets[slot - *base],
+            Self::Sparse(map) => map.entry(slot as u32).or_default(),
+            Self::Empty => unreachable!(),
+        }
+    }
+
+    pub(crate) fn total_entries(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Shifted { buckets, .. } => buckets.iter().map(Vec::len).sum(),
+            Self::Sparse(map) => map.values().map(Vec::len).sum(),
+        }
+    }
+}
+
 /// Persistent per-node rule buckets cached on [`StyleMemo`] so incremental
 /// cascades patch only the mutated node slots instead of iterating all
 /// matched rules and rebuilding CSR buckets from scratch on every flush.
@@ -41,7 +226,7 @@ pub(crate) struct CachedNodeBuckets {
     pub(crate) css_key: u64,
     pub(crate) rules_len: usize,
     pub(crate) match_rev: u64,
-    pub(crate) node_rules: Vec<Vec<(usize, u32)>>,
+    pub(crate) node_rules: NodeRuleStore,
     pub(crate) node_pseudo: [FxHashMap<u32, Vec<(usize, u32)>>; 2],
     pub(crate) pseudo_content_rule: Vec<bool>,
     pub(crate) has_pseudo: bool,
@@ -67,40 +252,7 @@ impl CachedNodeBuckets {
         match_rev: u64,
         sets: &diting_dom::selector::RuleMatchSets,
     ) -> Self {
-        let mut max_slot = 0usize;
-        let mut total_normal = 0usize;
-        for hits in sets.hits.values() {
-            total_normal += hits.len();
-            for &(slot, _) in hits {
-                if slot > max_slot {
-                    max_slot = slot;
-                }
-            }
-        }
-        let mut node_rules: Vec<Vec<(usize, u32)>> = if total_normal > 0 {
-            if total_normal > 4096 {
-                let mut counts = vec![0u32; max_slot + 1];
-                for hits in sets.hits.values() {
-                    for &(slot, _) in hits {
-                        counts[slot] += 1;
-                    }
-                }
-                counts
-                    .into_iter()
-                    .map(|c| {
-                        if c == 0 {
-                            Vec::new()
-                        } else {
-                            Vec::with_capacity(c as usize)
-                        }
-                    })
-                    .collect()
-            } else {
-                vec![Vec::new(); max_slot + 1]
-            }
-        } else {
-            Vec::new()
-        };
+        let node_rules = NodeRuleStore::from_sets(rules.len(), sets);
         let mut node_pseudo: [FxHashMap<u32, Vec<(usize, u32)>>; 2] =
             [FxHashMap::default(), FxHashMap::default()];
         let mut pseudo_content_rule = Vec::new();
@@ -109,11 +261,6 @@ impl CachedNodeBuckets {
         // Iterate rules in strictly ascending index order so each slot's vec
         // is already in exact cascade order with zero per-slot sorting.
         for ri in 0..rules.len() {
-            if let Some(hits) = sets.hits.get(&ri) {
-                for &(slot, spec) in hits {
-                    node_rules[slot].push((ri, spec));
-                }
-            }
             if let Some(slots) = sets.pseudo_hits.get(&ri) {
                 for (kind, hits) in slots.iter().enumerate() {
                     if !hits.is_empty() {
@@ -185,9 +332,7 @@ impl CachedNodeBuckets {
             // 0: PurgeAll(slots)
             0 => {
                 for &slot in arg1 {
-                    if let Some(v) = self.node_rules.get_mut(slot) {
-                        v.clear();
-                    }
+                    self.node_rules.clear_slot(slot);
                     let k = slot as u32;
                     self.node_pseudo[0].remove(&k);
                     self.node_pseudo[1].remove(&k);
@@ -213,10 +358,7 @@ impl CachedNodeBuckets {
             // 2: AddNormal((slot, ri, spec))
             2 => {
                 for &(slot, ri, spec) in triples {
-                    if slot >= self.node_rules.len() {
-                        self.node_rules.resize_with(slot + 1, Vec::new);
-                    }
-                    let v = &mut self.node_rules[slot];
+                    let v = self.node_rules.entry_mut(slot);
                     if v.last().is_some_and(|&(prev, _)| prev >= ri) {
                         self.touched_normal.push(slot);
                     }
@@ -276,7 +418,21 @@ impl CachedNodeBuckets {
 
     #[inline]
     pub(crate) fn get_normal(&self, slot: usize) -> &[(usize, u32)] {
-        self.node_rules.get(slot).map_or(&[], Vec::as_slice)
+        self.node_rules.get(slot)
+    }
+
+    #[inline]
+    pub(crate) fn total_matched_entries(&self) -> usize {
+        self.node_rules.total_entries()
+    }
+
+    #[inline]
+    pub(crate) fn estimated_node_count(&self) -> usize {
+        match &self.node_rules {
+            NodeRuleStore::Empty => 64,
+            NodeRuleStore::Shifted { buckets, .. } => buckets.len().clamp(64, 32_768),
+            NodeRuleStore::Sparse(map) => map.len().clamp(64, 32_768),
+        }
     }
 
     #[inline]
@@ -333,9 +489,9 @@ pub fn compute_layout_identity(
 #[derive(Default)]
 struct StyleMemoExtra {
     cached_buckets: Option<CachedNodeBuckets>,
-    iframe_cached_buckets: Option<(NodeId, CachedNodeBuckets)>,
+    iframe_cached_buckets: Vec<(NodeId, CachedNodeBuckets)>,
     last_layout_identity: Option<(usize, u64, u64)>,
-    last_iframe_layout_identity: Option<(NodeId, (usize, u64, u64))>,
+    last_iframe_layout_identity: Vec<(NodeId, (usize, u64, u64))>,
     last_has_animation: Option<bool>,
 }
 
@@ -346,10 +502,11 @@ struct StyleMemo {
     /// remap surviving entries in place via [`FaceMemo::remap`] instead of
     /// holding two full copies alive simultaneously.
     face: Option<FaceMemo>,
-    /// Separate memo face for the active fabricated iframe subtree root so
-    /// iframe cascades never evict or collide with main-document entries.
+    /// 4-slot LRU of memo faces for fabricated iframe subtree roots so
+    /// multi-iframe dashboards (`Perf-Dashboard`) never thrash a single slot.
     /// Boxed so documents without iframes pay only 1 pointer in `StyleMemo`.
-    iframe_face: Option<Box<(NodeId, FaceMemo)>>,
+    #[allow(clippy::box_collection)]
+    iframe_face: Option<Box<Vec<(NodeId, FaceMemo)>>>,
     /// Boxed auxiliary cache (persistent rule buckets + O(1) layout digest)
     /// keeping `size_of::<StyleMemo>()` compact.
     extra: Option<Box<StyleMemoExtra>>,
@@ -380,7 +537,7 @@ struct FaceMemo {
     entries: FxHashMap<u32, Entry>,
 }
 
-fn layer_ranks_match(stored: &[u32], rules: &[ParsedRule]) -> bool {
+pub(crate) fn layer_ranks_match(stored: &[u32], rules: &[ParsedRule]) -> bool {
     stored.len() == rules.len()
         && stored.iter().zip(rules).all(|(&rank, r)| {
             let baked = if r.layer == 0 { u32::MAX } else { r.layer - 1 };
@@ -434,7 +591,7 @@ fn matched_eq(stored: &[(u32, u32)], live: &[(usize, u32)]) -> bool {
 
 /// Deterministic 128-bit fingerprint of a `ParsedRule` (dual-seed `FxHasher`
 /// over length-delimited `(layer, selector, declarations)`).
-fn rule_fingerprint(r: &ParsedRule) -> (u64, u64) {
+pub(crate) fn rule_fingerprint(r: &ParsedRule) -> (u64, u64) {
     use std::hash::Hasher;
     let mut h1 = FxHasher::with_seed(0x7275_6c65_5f66_7031usize);
     let mut h2 = FxHasher::with_seed(0xd6e8_feb8_6659_fd93usize);
@@ -511,16 +668,15 @@ enum PseudoValue {
     /// Resolved `content: none` / `normal`: no generated box (zero `ComputedStyle`
     /// storage).
     NoContent,
-    /// Box-generating pseudo style (boxed so a single-sided or `NoContent` slot
-    /// never reserves a full inline `ComputedStyle`).
-    Style(Box<ComputedStyle>),
+    /// Shared box-generating pseudo style (`Arc` eliminates 1.7 KB memcpy on
+    /// memo hits while staying 8 B inline).
+    Style(Arc<ComputedStyle>),
 }
 
 /// Outcome of a pseudo-element memo lookup.
 pub(crate) enum PseudoLookup {
-    /// Memo hit with a box-generating pseudo style (boxed to avoid a 1.7 KB
-    /// stack return on `NoContent` / miss).
-    Style(Box<ComputedStyle>),
+    /// Memo hit with a shared box-generating pseudo style (zero memcpy).
+    Style(Arc<ComputedStyle>),
     /// Memo hit confirming `content: none` / `normal` (no generated box).
     NoContent,
 }
@@ -542,13 +698,13 @@ struct Entry {
     focus_visible: bool,
     last_seen: u32,
     cacheable: bool,
-    raw: ComputedStyle,
+    raw: Arc<ComputedStyle>,
     /// Cached `style_layout_fields_hash(&raw)` when `zoom_accum == 1.0`,
     /// `pseudos.is_none()`, and `animation.is_none()`, avoiding re-hashing
     /// unchanged `ComputedStyle`s on memo hits.
     raw_layout_hash: Option<u64>,
     /// The face when the animation sample changed it; `None` = same as raw.
-    face: Option<Box<ComputedStyle>>,
+    face: Option<Arc<ComputedStyle>>,
     version: u64,
     /// Cacheable generated-content faces (`::before` slot 0, `::after` slot
     /// 1). Only counter/quote-free pseudos are stored; anything that can
@@ -610,9 +766,10 @@ impl MemoRun {
         }
         let prev_face = match within_root {
             None => memo.face.take(),
-            Some(root) => memo.iframe_face.take().and_then(|b| {
-                let (r, f) = *b;
-                (r == root).then_some(f)
+            Some(root) => memo.iframe_face.as_deref_mut().and_then(|lru| {
+                lru.iter()
+                    .position(|(r, _)| *r == root)
+                    .map(|pos| lru.remove(pos).1)
             }),
         };
         let face = match prev_face {
@@ -699,19 +856,24 @@ impl MemoRun {
                 }
             }
             Some(root) => {
-                memo.iframe_face = Some(Box::new((root, self.face)));
+                let lru = memo.iframe_face.get_or_insert_with(|| Box::new(Vec::new()));
+                lru.retain(|(r, _)| *r != root);
+                if lru.len() >= IFRAME_LRU_CAP {
+                    lru.remove(0);
+                }
+                lru.push((root, self.face));
                 if record_layout_summary {
                     let ex = memo.extra.get_or_insert_with(Default::default);
-                    ex.last_iframe_layout_identity = Some((
+                    ex.last_iframe_layout_identity.retain(|(r, _)| *r != root);
+                    if ex.last_iframe_layout_identity.len() >= IFRAME_LRU_CAP {
+                        ex.last_iframe_layout_identity.remove(0);
+                    }
+                    ex.last_iframe_layout_identity.push((
                         root,
                         (self.layout_count, self.layout_acc1, self.layout_acc2),
                     ));
-                } else if let Some(ex) = memo.extra.as_deref_mut()
-                    && ex
-                        .last_iframe_layout_identity
-                        .is_some_and(|(r, _)| r == root)
-                {
-                    ex.last_iframe_layout_identity = None;
+                } else if let Some(ex) = memo.extra.as_deref_mut() {
+                    ex.last_iframe_layout_identity.retain(|(r, _)| *r != root);
                 }
             }
         }
@@ -738,7 +900,7 @@ impl MemoRun {
         view: &diting_dom::DomReadView<'_>,
         k: &ElemKey,
         has_pseudo_in_sheet: bool,
-    ) -> Option<(ComputedStyle, u64, Option<u64>)> {
+    ) -> Option<(Arc<ComputedStyle>, u64, Option<u64>)> {
         let pv = k.parent_version?;
         let e = self.face.entries.get_mut(&(k.nid.index() as u32))?;
         if !(e.cacheable
@@ -769,7 +931,7 @@ impl MemoRun {
             e.pseudos = None;
             e.raw_layout_hash = None;
         }
-        Some((e.raw.clone(), e.version, e.raw_layout_hash))
+        Some((Arc::clone(&e.raw), e.version, e.raw_layout_hash))
     }
 
     /// Confirm that `nid` has no generated box for pseudo slot `kind` on this
@@ -809,7 +971,7 @@ impl MemoRun {
         &self,
         view: &diting_dom::DomReadView<'_>,
         k: &ElemKey,
-    ) -> Option<ComputedStyle> {
+    ) -> Option<Arc<ComputedStyle>> {
         let pv = k.parent_version?;
         let e = self.face.entries.get(&(k.nid.index() as u32))?;
         if !(e.cacheable
@@ -826,7 +988,7 @@ impl MemoRun {
                 .get(k.nid)
                 .and_then(|n| n.attrs())
                 .is_some_and(|a| attrs_fingerprint(a) == e.attrs_hash);
-        attrs_same.then(|| e.raw.clone())
+        attrs_same.then(|| Arc::clone(&e.raw))
     }
 
     /// Record this run's result and return `(version, cached_raw_layout_hash)`.
@@ -835,8 +997,8 @@ impl MemoRun {
         &mut self,
         view: &diting_dom::DomReadView<'_>,
         k: &ElemKey,
-        raw: Option<ComputedStyle>,
-        face: &ComputedStyle,
+        raw: Option<Arc<ComputedStyle>>,
+        face: &Arc<ComputedStyle>,
     ) -> (u64, Option<u64>) {
         let idx = k.nid.index() as u32;
         let live_attr_rev = view.attr_rev(k.nid);
@@ -853,10 +1015,13 @@ impl MemoRun {
                 let stable = if face.animation.is_none() && e.face.is_none() {
                     true
                 } else {
-                    face == e.face()
+                    face.as_ref() == e.face()
                 };
-                e.face = if face.animation.is_some() && *face != e.raw {
-                    Some(Box::new(face.clone()))
+                e.face = if face.animation.is_some()
+                    && !Arc::ptr_eq(face, &e.raw)
+                    && face.as_ref() != e.raw.as_ref()
+                {
+                    Some(Arc::clone(face))
                 } else {
                     None
                 };
@@ -871,7 +1036,7 @@ impl MemoRun {
             Some(raw) => {
                 self.misses += 1;
                 let (old_version, stable) = match self.face.entries.get(&idx) {
-                    Some(e) => (Some(e.version), e.face() == face),
+                    Some(e) => (Some(e.version), e.face() == face.as_ref()),
                     None => (None, false),
                 };
                 let (attrs_hash, cacheable) = view
@@ -890,8 +1055,10 @@ impl MemoRun {
                         )
                     })
                     .unwrap_or_default();
-                let face_copy =
-                    (face.animation.is_some() && *face != raw).then(|| Box::new(face.clone()));
+                let face_copy = (face.animation.is_some()
+                    && !Arc::ptr_eq(face, &raw)
+                    && face.as_ref() != raw.as_ref())
+                .then(|| Arc::clone(face));
                 let version = match (stable, old_version) {
                     (true, Some(v)) => v,
                     _ => {
@@ -981,7 +1148,7 @@ impl MemoRun {
         }
         Some(match &p.value {
             PseudoValue::NoContent => PseudoLookup::NoContent,
-            PseudoValue::Style(style) => PseudoLookup::Style(style.clone()),
+            PseudoValue::Style(style) => PseudoLookup::Style(Arc::clone(style)),
         })
     }
 
@@ -995,7 +1162,7 @@ impl MemoRun {
         kind: usize,
         matched: &[(usize, u32)],
         host_version: u64,
-        style: Option<&ComputedStyle>,
+        style: Option<&Arc<ComputedStyle>>,
         cacheable: bool,
     ) {
         let Some(entry) = self.face.entries.get_mut(&(nid.index() as u32)) else {
@@ -1004,7 +1171,7 @@ impl MemoRun {
         entry.raw_layout_hash = None;
         if cacheable {
             let value = match style {
-                Some(s) => PseudoValue::Style(Box::new(s.clone())),
+                Some(s) => PseudoValue::Style(Arc::clone(s)),
                 None => PseudoValue::NoContent,
             };
             let pair = entry.pseudos.get_or_insert_with(Box::default);
@@ -1058,7 +1225,8 @@ pub(crate) fn put_cached_buckets(tree: &DomTree, buckets: CachedNodeBuckets) {
     tree.set_style_memo(Box::new(memo));
 }
 
-/// Take the persistent iframe subtree rule buckets out of `DomTree`'s `StyleMemo`.
+/// Take the persistent iframe subtree rule buckets out of `DomTree`'s `StyleMemo`
+/// (4-slot LRU).
 pub(crate) fn take_cached_buckets_within(
     tree: &DomTree,
     root: NodeId,
@@ -1068,29 +1236,29 @@ pub(crate) fn take_cached_buckets_within(
         .and_then(|b| b.downcast::<StyleMemo>().ok())
         .map(|b| *b)?;
     let buckets = memo.extra.as_deref_mut().and_then(|e| {
-        if e.iframe_cached_buckets
-            .as_ref()
-            .is_some_and(|(r, _)| *r == root)
-        {
-            e.iframe_cached_buckets.take().map(|(_, b)| b)
-        } else {
-            None
-        }
+        e.iframe_cached_buckets
+            .iter()
+            .position(|(r, _)| *r == root)
+            .map(|pos| e.iframe_cached_buckets.remove(pos).1)
     });
     tree.set_style_memo(Box::new(memo));
     buckets
 }
 
-/// Store the persistent iframe subtree rule buckets back into `DomTree`'s `StyleMemo`.
+/// Store the persistent iframe subtree rule buckets back into `DomTree`'s
+/// `StyleMemo` (4-slot LRU).
 pub(crate) fn put_cached_buckets_within(tree: &DomTree, root: NodeId, buckets: CachedNodeBuckets) {
     let mut memo = tree
         .take_style_memo()
         .and_then(|b| b.downcast::<StyleMemo>().ok())
         .map(|b| *b)
         .unwrap_or_default();
-    memo.extra
-        .get_or_insert_with(Default::default)
-        .iframe_cached_buckets = Some((root, buckets));
+    let ex = memo.extra.get_or_insert_with(Default::default);
+    ex.iframe_cached_buckets.retain(|(r, _)| *r != root);
+    if ex.iframe_cached_buckets.len() >= IFRAME_LRU_CAP {
+        ex.iframe_cached_buckets.remove(0);
+    }
+    ex.iframe_cached_buckets.push((root, buckets));
     tree.set_style_memo(Box::new(memo));
 }
 
@@ -1122,12 +1290,8 @@ pub(crate) fn clear_last_layout_summary_within(tree: &DomTree, root: NodeId) {
         .and_then(|b| b.downcast::<StyleMemo>().ok())
         .map(|b| *b)
     {
-        if let Some(ex) = memo.extra.as_deref_mut()
-            && ex
-                .last_iframe_layout_identity
-                .is_some_and(|(r, _)| r == root)
-        {
-            ex.last_iframe_layout_identity = None;
+        if let Some(ex) = memo.extra.as_deref_mut() {
+            ex.last_iframe_layout_identity.retain(|(r, _)| *r != root);
         }
         tree.set_style_memo(Box::new(memo));
     }
@@ -1155,8 +1319,12 @@ pub fn last_cascade_layout_identity_within(
     let val = memo
         .downcast_ref::<StyleMemo>()
         .and_then(|m| m.extra.as_deref())
-        .and_then(|e| e.last_iframe_layout_identity)
-        .and_then(|(r, ident)| (r == root).then_some(ident));
+        .and_then(|e| {
+            e.last_iframe_layout_identity
+                .iter()
+                .find(|(r, _)| *r == root)
+                .map(|&(_, ident)| ident)
+        });
     tree.set_style_memo(memo);
     val
 }
@@ -1694,5 +1862,57 @@ mod tests {
         assert_eq!(warm, cold);
         assert_eq!(warm[&sib].color, Some(diting_css::Color(44, 55, 66, 255)));
         assert_eq!(warm[&deep].color, Some(diting_css::Color(20, 30, 40, 255)));
+    }
+
+    #[test]
+    fn four_slot_iframe_lru_avoids_thrashing_across_four_roots() {
+        let tree = parse_html("<html><body><div>host</div></body></html>");
+        let vp = (400.0, 300.0);
+        let (rules, kf, _) = parse_stylesheet_full(
+            ".item { color: rgb(1, 2, 3); }",
+            vp,
+            CssMediaType::Screen,
+            &Default::default(),
+        );
+        let mut roots = Vec::new();
+        for _ in 0..4 {
+            let r = tree.new_plain_html_element(LocalName::from("div"), false);
+            let c = tree.new_plain_html_element(LocalName::from("span"), false);
+            tree.set_attribute_noted(c, "class", "item");
+            tree.append_child(r, c);
+            tree.set_subdoc_root(r, true);
+            roots.push(r);
+        }
+        // Cold pass across all 4 iframe roots.
+        for (i, &r) in roots.iter().enumerate() {
+            let _ = crate::compute_styles_timed_within_cached(
+                &tree,
+                &rules,
+                &kf,
+                None,
+                r,
+                &[],
+                vp,
+                Some(100 + i as u64),
+            );
+        }
+        // Round-robin across all 4 roots must get 100% memo hits (zero thrashing!).
+        for (i, &r) in roots.iter().enumerate() {
+            let _ = crate::compute_styles_timed_within_cached(
+                &tree,
+                &rules,
+                &kf,
+                None,
+                r,
+                &[],
+                vp,
+                Some(100 + i as u64),
+            );
+            let (hits, misses) = last_stats(&tree);
+            assert!(
+                hits >= 2 && misses == 0,
+                "iframe {i} should stay warm in 4-slot LRU (hits={hits}, misses={misses})"
+            );
+        }
     }
 }
