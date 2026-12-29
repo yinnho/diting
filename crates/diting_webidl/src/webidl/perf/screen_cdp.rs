@@ -140,7 +140,9 @@ webidl_cb!(fn cb_screen_apply(scope, global, args) -> Option<()> {
     let store = prop_obj(scope, st, "store")?;
     let sw = args.get(0).number_value(scope).unwrap_or(1920.0);
     let sh = args.get(1).number_value(scope).unwrap_or(1080.0);
-    scr_set_panel(scope, store, sw, sh, sh - 40.0);
+    let mobile = args.get(2).boolean_value(scope);
+    let avail_h = if mobile { sh } else { sh - 40.0 };
+    scr_set_panel(scope, store, sw, sh, avail_h);
     let orient_s = if sw >= sh {
         "landscape-primary"
     } else {
@@ -150,6 +152,7 @@ webidl_cb!(fn cb_screen_apply(scope, global, args) -> Option<()> {
     set_prop(scope, store, "orientType", ov.into());
     set_prop_i32(scope, store, "orientAngle", 0);
     set_prop(scope, st, "ownOrient", ov.into());
+    set_prop_bool(scope, st, "ownMobile", mobile);
     let own = v8::Array::new(scope, 2);
     let sw_v = v8::Number::new(scope, sw);
     let sh_v = v8::Number::new(scope, sh);
@@ -169,7 +172,9 @@ webidl_cb!(fn cb_screen_override(scope, global, args) -> Option<()> {
     } else if let Some(own) = prop_arr(scope, st, "own") {
         let ow = idx_f64(scope, own, 0).unwrap_or(1920.0);
         let oh = idx_f64(scope, own, 1).unwrap_or(1080.0);
-        scr_set_panel(scope, store, ow, oh, oh - 40.0);
+        let own_mobile = get_prop(scope, st, "ownMobile")
+            .is_some_and(|v| v.boolean_value(scope));
+        scr_set_panel(scope, store, ow, oh, if own_mobile { oh } else { oh - 40.0 });
     }
     let t_arg = args.get(2);
     let has_t = !t_arg.is_null_or_undefined() && t_arg.boolean_value(scope);
@@ -886,7 +891,48 @@ fn cdp_dispatch_resize_and_mq_flush(
     }
 }
 
+const TOUCH_EVENT_HANDLERS: &[&str] =
+    &["ontouchstart", "ontouchmove", "ontouchend", "ontouchcancel"];
+
+fn sync_touch_event_handlers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    enabled: bool,
+) {
+    let mut targets: Vec<Local<'_, v8::Object>> = Vec::with_capacity(3);
+    targets.push(global);
+    for ctor_name in ["Document", "HTMLElement"] {
+        if let Some(proto) = prop_obj(scope, global, ctor_name)
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .and_then(as_obj)
+        {
+            targets.push(proto);
+        }
+    }
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    for target in targets {
+        for &name in TOUCH_EVENT_HANDLERS {
+            let k = v8_str(scope, name);
+            if enabled {
+                if target.has_own_property(scope, k.into()) != Some(true) {
+                    let _ = target.define_own_property(
+                        scope,
+                        k.into(),
+                        null_v,
+                        v8::PropertyAttribute::NONE,
+                    );
+                }
+            } else if target.has_own_property(scope, k.into()) == Some(true) {
+                let _ = target.delete(scope, k.into());
+            }
+        }
+    }
+}
+
 fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let ua_mobile = crate::webidl::perf::dom_ua::ua_is_mobile(
+        &crate::webidl::perf::dom_ua::current_ua_string(scope),
+    );
     let k_scr = v8_str(scope, "screen");
     let scr = call_global(scope, global, "_fp", &[k_scr.into()]).and_then(as_arr);
     let sw = scr
@@ -899,18 +945,20 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
         .unwrap_or(1080.0);
     let sw_v = v8::Number::new(scope, sw);
     let sh_v = v8::Number::new(scope, sh);
-    let sh80_v = v8::Number::new(scope, sh - 80.0);
+    let vp_h_num = if ua_mobile { sh } else { sh - 80.0 };
+    let sh_vp_v = v8::Number::new(scope, vp_h_num);
+    let mob_v = v8::Boolean::new(scope, ua_mobile);
     let _ = priv_call(
         scope,
         global,
         b"diting#g:screenApply",
-        &[sw_v.into(), sh_v.into()],
+        &[sw_v.into(), sh_v.into(), mob_v.into()],
     );
     if let Some(vv) = priv_call(
         scope,
         global,
         b"diting#g:makeVisualViewport",
-        &[sw_v.into(), sh80_v.into()],
+        &[sw_v.into(), sh_vp_v.into()],
     ) {
         set_prop(scope, global, "visualViewport", vv);
     }
@@ -920,11 +968,11 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
         .unwrap_or_else(|| v8::Integer::new(scope, if sw >= 2560.0 { 2 } else { 1 }).into());
     set_prop(scope, global, "devicePixelRatio", dpr_v);
     set_prop(scope, global, "__vpW", sw_v.into());
-    set_prop(scope, global, "__vpH", sh80_v.into());
+    set_prop(scope, global, "__vpH", sh_vp_v.into());
     set_prop(scope, global, "__vpOW", sw_v.into());
     set_prop(scope, global, "__vpOH", sh_v.into());
     let vp_w = sw_v.number_value(scope).unwrap_or(1920.0) as f32;
-    let vp_h = sh80_v.number_value(scope).unwrap_or(1000.0) as f32;
+    let vp_h = sh_vp_v.number_value(scope).unwrap_or(1000.0) as f32;
     let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.set_viewport(vp_w, vp_h));
     let plat = call_global(scope, global, "_fpPlatform", &[])
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -951,6 +999,32 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     let mem_v =
         priv_get(scope, global, b"diting#g:mem").unwrap_or_else(|| v8::undefined(scope).into());
     let _ = priv_call(scope, global, b"diting#g:navSet", &[mem_k.into(), mem_v]);
+    let pdf_k = v8_str(scope, "pdfViewerEnabled");
+    let pdf_v = v8::Boolean::new(scope, !ua_mobile);
+    let _ = priv_call(
+        scope,
+        global,
+        b"diting#g:navSet",
+        &[pdf_k.into(), pdf_v.into()],
+    );
+    let tm = cdp_touch_max(scope, global);
+    let is_mob = priv_get_bool(scope, global, b"diting#g:mq_mobile") || ua_mobile;
+    let mtp = if tm > 0.0 {
+        tm
+    } else if is_mob {
+        5.0
+    } else {
+        0.0
+    };
+    let mtp_k = v8_str(scope, "maxTouchPoints");
+    let mtp_v = v8::Number::new(scope, mtp);
+    let _ = priv_call(
+        scope,
+        global,
+        b"diting#g:navSet",
+        &[mtp_k.into(), mtp_v.into()],
+    );
+    sync_touch_event_handlers(scope, global, ua_mobile);
 }
 
 webidl_cb!(fn cb_cdp_set_persona(scope, global, _) {
@@ -1029,15 +1103,6 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             priv_set(scope, global, b"diting#g:mq_mobile", null_v.into());
             let _ = priv_call(scope, global, b"diting#g:mqRecompute", &[]);
             cdp_set_persona_impl(scope, global);
-            let mtp_k = v8_str(scope, "maxTouchPoints");
-            let tm = cdp_touch_max(scope, global);
-            let mtp_v = v8::Number::new(scope, tm);
-            let _ = priv_call(
-                scope,
-                global,
-                b"diting#g:navSet",
-                &[mtp_k.into(), mtp_v.into()],
-            );
             cdp_dispatch_resize_and_mq_flush(scope, global);
         }
         2 => {
@@ -1060,7 +1125,10 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             let mtp_v: Local<v8::Value> = if enabled {
                 tp_val
             } else {
-                let is_mob = priv_get_bool(scope, global, b"diting#g:mq_mobile");
+                let is_mob = priv_get_bool(scope, global, b"diting#g:mq_mobile")
+                    || crate::webidl::perf::dom_ua::ua_is_mobile(
+                        &crate::webidl::perf::dom_ua::current_ua_string(scope),
+                    );
                 v8::Integer::new(scope, if is_mob { 5 } else { 0 }).into()
             };
             let mtp_k = v8_str(scope, "maxTouchPoints");

@@ -656,38 +656,49 @@ webidl_cb!(fn cb_chrome_load_times(scope, global, _, mut rv) {
     let nav_types = ["BackForward", "Reload", "Link", "Other"];
     let nav_idx = ((fp_rand(scope, global, 617) * 4.0).floor() as usize).min(3);
 
+    // Chrome exposes all loadTimes timestamps in Unix seconds (not ms).
     let o = v8::Object::new(scope);
     for (k, val) in [
         ("requestTime", request),
-        ("startLoadTime", start_load * 1000.0),
-        ("commitLoadTime", commit * 1000.0),
-        ("finishDocumentLoadTime", finish_doc * 1000.0),
-        ("finishLoadTime", finish * 1000.0),
-        ("firstPaintTime", first_paint * 1000.0),
+        ("startLoadTime", start_load),
+        ("commitLoadTime", commit),
+        ("finishDocumentLoadTime", finish_doc),
+        ("finishLoadTime", finish),
+        ("firstPaintTime", first_paint),
         ("firstPaintAfterLoadTime", 0.0),
     ] {
         set_prop_f64(scope, o, k, val);
     }
+    let is_https = prop_obj(scope, global, "location")
+        .and_then(|loc| get_prop(scope, loc, "protocol"))
+        .map(|v| v.to_rust_string_lossy(scope) == "https:")
+        .unwrap_or(false);
     let nt = v8_str(scope, nav_types[nav_idx]);
     let fl = v8::Boolean::new(scope, false);
-    let h11 = v8_str(scope, "http/1.1");
+    let spdy = v8::Boolean::new(scope, is_https);
+    let proto = v8_str(scope, if is_https { "h2" } else { "http/1.1" });
     set_prop(scope, o, "navigationType", nt.into());
-    set_prop(scope, o, "wasFetchedViaSpdy", fl.into());
-    set_prop(scope, o, "wasNpnNegotiated", fl.into());
-    set_prop(scope, o, "npnNegotiatedProtocol", h11.into());
+    set_prop(scope, o, "wasFetchedViaSpdy", spdy.into());
+    set_prop(scope, o, "wasNpnNegotiated", spdy.into());
+    set_prop(scope, o, "npnNegotiatedProtocol", proto.into());
     set_prop(scope, o, "wasAlternateProtocolAvailable", fl.into());
-    set_prop(scope, o, "connectionInfo", h11.into());
+    set_prop(scope, o, "connectionInfo", proto.into());
     rv.set(o.into());
 });
 
 webidl_cb!(fn cb_chrome_csi(scope, global, _, mut rv) {
     let t = date_now(scope, global);
     let start_e = t - (100.0 + fp_rand(scope, global, 610) * 200.0).floor();
+    let page_t = prop_obj(scope, global, "performance")
+        .and_then(|perf| call_method(scope, perf, "now", &[]))
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or_else(|| (t - start_e).max(1.0));
     let o = v8::Object::new(scope);
     let v0 = v8::Number::new(scope, start_e);
     let v1 = v8::Number::new(scope, t);
-    let v2 = v8::Integer::new(scope, 0);
-    let v3 = v8::Integer::new(scope, 5);
+    let v2 = v8::Number::new(scope, page_t);
+    let v3 = v8::Integer::new(scope, 15);
     set_prop(scope, o, "startE", v0.into());
     set_prop(scope, o, "onloadT", v1.into());
     set_prop(scope, o, "pageT", v2.into());

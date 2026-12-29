@@ -340,7 +340,7 @@ pub const DITING_FULL_BUILD: [(&str, &str); 30] = [
     ("158", "8127.2"), ("159", "8129.0"),
 ];
 
-fn current_ua_string(scope: &mut v8::PinScope<'_, '_>) -> String {
+pub(crate) fn current_ua_string(scope: &mut v8::PinScope<'_, '_>) -> String {
     let global = scope.get_current_context().global(scope);
     priv_get(scope, global, b"diting#g:ua")
         .filter(|v| v.boolean_value(scope))
@@ -349,16 +349,73 @@ fn current_ua_string(scope: &mut v8::PinScope<'_, '_>) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn ua_is_mobile(ua: &str) -> bool {
+    ua.contains("Mobile")
+        || ua.contains("iPhone")
+        || (ua.contains("Android") && !ua.contains("Tablet"))
+}
+
+fn normalize_three_part_version(raw: &str) -> Option<String> {
+    const ZERO: &str = "0";
+    let mut parts = raw
+        .split(['.', '_'])
+        .take_while(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let major = parts.next()?;
+    let minor = parts.next().unwrap_or(ZERO);
+    let patch = parts.next().unwrap_or(ZERO);
+    Some(format!("{major}.{minor}.{patch}"))
+}
+
+pub(crate) fn ua_android_version(ua: &str) -> Option<String> {
+    let rest = ua.split("Android ").nth(1)?;
+    let ver = rest
+        .split([';', ')', ' '])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    normalize_three_part_version(ver)
+}
+
+pub(crate) fn ua_android_model(ua: &str) -> Option<String> {
+    let start = ua.find('(')?;
+    let end = ua[start + 1..].find(')')? + start + 1;
+    let inner = &ua[start + 1..end];
+    let mut after_android = false;
+    for part in inner.split(';').map(str::trim) {
+        if after_android {
+            let model = part.split(" Build/").next().map(str::trim).unwrap_or("");
+            if !model.is_empty() && model != "wv" && !model.eq_ignore_ascii_case("mobile") {
+                return Some(model.to_string());
+            }
+        } else if part.starts_with("Android") {
+            after_android = true;
+        }
+    }
+    None
+}
+
+pub(crate) fn ua_ios_version(ua: &str) -> Option<String> {
+    let rest = ua.split("OS ").nth(1)?;
+    let ver = rest
+        .split([' ', ';', ')'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    normalize_three_part_version(ver)
+}
+
 webidl_cb!(fn cb_platform_from_ua(scope, mut rv) {
     let ua = current_ua_string(scope);
     let out = if ua.contains("Windows") {
         "Win32"
-    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
-        "MacIntel"
-    } else if ua.contains("iPhone") || ua.contains("iPad") {
+    } else if ua.contains("iPad") {
+        "iPad"
+    } else if ua.contains("iPhone") {
         "iPhone"
     } else if ua.contains("Android") {
         "Linux armv8l"
+    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
+        "MacIntel"
     } else {
         "Linux x86_64"
     };
@@ -369,10 +426,12 @@ webidl_cb!(fn cb_uadata_platform_from_ua(scope, mut rv) {
     let ua = current_ua_string(scope);
     let out = if ua.contains("Windows") {
         "Windows"
-    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
-        "macOS"
+    } else if ua.contains("iPhone") || ua.contains("iPad") {
+        "iOS"
     } else if ua.contains("Android") {
         "Android"
+    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
+        "macOS"
     } else {
         "Linux"
     };

@@ -27,6 +27,15 @@ pub(super) async fn apply_launch_overrides(
         let ew = w.unwrap_or(if mobile { 390 } else { 1440 }).clamp(1, 16384);
         let eh = h.unwrap_or(if mobile { 844 } else { 900 }).clamp(1, 16384);
         page.set_viewport_override(ew as f32, eh as f32, mobile, None);
+        if mobile {
+            let orient = if ew >= eh {
+                ("landscape-primary", 0)
+            } else {
+                ("portrait-primary", 0)
+            };
+            page.inner
+                .set_screen_override(Some((ew as f32, eh as f32)), Some(orient));
+        }
         recorder.push(RecordedAction::Viewport {
             width: Some(ew),
             height: Some(eh),

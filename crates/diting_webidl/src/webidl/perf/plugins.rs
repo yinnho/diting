@@ -7,7 +7,7 @@ use v8::{self, Local};
 
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, define_hidden_live_accessor, idx_obj, pack_data, priv_get, priv_get_obj,
-    priv_set, prop_fn, prop_obj, prop_u32, read_slot_obj, unpack_op, unpack_slot, webidl_cb,
+    priv_set, prop_obj, prop_u32, read_slot_obj, unpack_op, unpack_slot, webidl_cb,
 };
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_ctor, mk_fn};
@@ -196,24 +196,23 @@ webidl_cb!(fn cb_arr_named_item(scope, args, mut rv) {
     rv.set_null();
 });
 
-webidl_cb!(fn cb_build_pdf_persona(scope, global, args) -> Option<()> {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let state = read_slot_obj(scope, global, slot)?;
-    if let Some(p) = get_prop(scope, state, "plugins")
-        && !p.is_null_or_undefined() && p.boolean_value(scope) {
-            return None;
-        }
-    let mt_ctor = prop_fn(scope, global, "MimeType")?;
-    let mta_ctor = prop_fn(scope, global, "MimeTypeArray")?;
-    let pl_ctor = prop_fn(scope, global, "Plugin")?;
-    let pla_ctor = prop_fn(scope, global, "PluginArray")?;
+fn populate_pdf_persona(
+    scope: &mut v8::PinScope<'_, '_>,
+    state: Local<'_, v8::Object>,
+    pl_ctor: Local<'_, v8::Function>,
+    mt_ctor: Local<'_, v8::Function>,
+    pla_ctor: Local<'_, v8::Function>,
+    mta_ctor: Local<'_, v8::Function>,
+) -> Option<()> {
     let desc = v8_str(scope, "Portable Document Format");
     let suf = v8_str(scope, "pdf");
     let null_v = v8::null(scope);
     let t1 = v8_str(scope, "application/pdf");
     let t2 = v8_str(scope, "text/pdf");
-    let mt_app = mt_ctor.new_instance(scope, &[t1.into(), desc.into(), suf.into(), null_v.into()])?;
-    let mt_text = mt_ctor.new_instance(scope, &[t2.into(), desc.into(), suf.into(), null_v.into()])?;
+    let mt_app =
+        mt_ctor.new_instance(scope, &[t1.into(), desc.into(), suf.into(), null_v.into()])?;
+    let mt_text =
+        mt_ctor.new_instance(scope, &[t2.into(), desc.into(), suf.into(), null_v.into()])?;
     let mimes_inst = mta_ctor.new_instance(scope, &[mt_app.into(), mt_text.into()])?;
     let members = v8::Array::new(scope, 2);
     members.set_index(scope, 0, mt_app.into());
@@ -243,8 +242,32 @@ webidl_cb!(fn cb_build_pdf_persona(scope, global, args) -> Option<()> {
             }
         }
     }
+    let empty_mimes = mta_ctor.new_instance(scope, &[])?;
+    let empty_plugins = pla_ctor.new_instance(scope, &[])?;
+    set_prop(scope, state, "desktop_mimes", mimes_inst.into());
+    set_prop(scope, state, "desktop_plugins", plugins_inst.into());
+    set_prop(scope, state, "mobile_mimes", empty_mimes.into());
+    set_prop(scope, state, "mobile_plugins", empty_plugins.into());
     set_prop(scope, state, "mimes", mimes_inst.into());
     set_prop(scope, state, "plugins", plugins_inst.into());
+    Some(())
+}
+
+webidl_cb!(fn cb_build_pdf_persona(scope, global, args) -> Option<()> {
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let state = read_slot_obj(scope, global, slot)?;
+    let ua_mobile = crate::webidl::perf::dom_ua::ua_is_mobile(
+        &crate::webidl::perf::dom_ua::current_ua_string(scope),
+    );
+    let (pk, mk) = if ua_mobile {
+        ("mobile_plugins", "mobile_mimes")
+    } else {
+        ("desktop_plugins", "desktop_mimes")
+    };
+    if let (Some(p), Some(m)) = (get_prop(scope, state, pk), get_prop(scope, state, mk)) {
+        set_prop(scope, state, "plugins", p);
+        set_prop(scope, state, "mimes", m);
+    }
 });
 
 webidl_cb!(fn cb_state_prop_get(scope, global, args, mut rv) {
@@ -301,6 +324,8 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     set_prop(scope, global, "MimeType", mime_ctor.into());
 
     // PluginArray & MimeTypeArray
+    let mut pla_ctor_opt: Option<Local<v8::Function>> = None;
+    let mut mta_ctor_opt: Option<Local<v8::Function>> = None;
     for (name, op, add_refresh) in [("PluginArray", 0, true), ("MimeTypeArray", 1, false)] {
         let op_v: Local<v8::Value> = v8::Integer::new(scope, op).into();
         let ctor = mk_ctor(scope, cb_named_arr_ctor, name, 0, op_v);
@@ -321,12 +346,20 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
             set_to_string_tag_data(scope, pr, name);
         }
         set_prop(scope, global, name, ctor.into());
+        if op == 0 {
+            pla_ctor_opt = Some(ctor);
+        } else {
+            mta_ctor_opt = Some(ctor);
+        }
     }
 
     let state = v8::Object::new(scope);
     let null_v = v8::null(scope);
     set_prop(scope, state, "plugins", null_v.into());
     set_prop(scope, state, "mimes", null_v.into());
+    if let (Some(pla_ctor), Some(mta_ctor)) = (pla_ctor_opt, mta_ctor_opt) {
+        let _ = populate_pdf_persona(scope, state, plugin_ctor, mime_ctor, pla_ctor, mta_ctor);
+    }
     let state_idx = alloc_patch_slot(scope, global, state.into());
     let state_v: Local<v8::Value> = v8::Integer::new(scope, state_idx).into();
 

@@ -9,7 +9,8 @@ use super::tail_dom_canvas::{define_accessor, seat_proto_order};
 use crate::webidl::core::convert::throw_type_error as fail;
 use crate::webidl::core::v8_helpers::{def_fn_ne, priv_set_fn, rv_opt, set_istr};
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_fn, idx_obj, istr, priv_get_set, priv_set_bool, webidl_cb,
+    as_arr, as_fn, as_obj, idx_fn, idx_obj, istr, priv_get_bool, priv_get_set, priv_set_bool,
+    webidl_cb,
 };
 use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
@@ -17,9 +18,9 @@ use crate::webidl::html::htmlelement_api::get_own_desc;
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_css_supports, cb_css_escape, cb_css_unit_factory, cb_uadata_brands, cb_uadata_platform,
-    cb_uadata_high_entropy, cb_uadata_to_json, cb_loc_nav_raw, cb_loc_nav, cb_loc_href_set,
-    cb_loc_assign, cb_loc_replace, cb_loc_part_set, cb_loc_hash_set, cb_win_alert,
+    cb_css_supports, cb_css_escape, cb_css_unit_factory, cb_uadata_brands, cb_uadata_mobile,
+    cb_uadata_platform, cb_uadata_high_entropy, cb_uadata_to_json, cb_loc_nav_raw, cb_loc_nav,
+    cb_loc_href_set, cb_loc_assign, cb_loc_replace, cb_loc_part_set, cb_loc_hash_set, cb_win_alert,
     cb_win_confirm, cb_win_prompt, cb_win_open, cb_win_post_message, cb_win_post_message_fire,
     cb_win_stop, cb_win_noop_branded,
 );
@@ -298,6 +299,17 @@ webidl_cb!(fn cb_uadata_brands(scope, global, _, mut rv) {
     rv_opt(&mut rv, call_global_1(scope, global, "__ditingBrandList", mv.into()));
 });
 
+fn is_mobile_persona(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> bool {
+    priv_get_bool(scope, global, b"diting#g:mq_mobile")
+        || crate::webidl::perf::dom_ua::ua_is_mobile(
+            &crate::webidl::perf::dom_ua::current_ua_string(scope),
+        )
+}
+
+webidl_cb!(fn cb_uadata_mobile(scope, global, _, mut rv) {
+    rv.set_bool(is_mobile_persona(scope, global));
+});
+
 webidl_cb!(fn cb_uadata_platform(scope, global, _, mut rv) {
     rv_opt(&mut rv, call_global_0(scope, global, "__ditingUADataPlatformFromUA"));
 });
@@ -372,22 +384,53 @@ webidl_cb!(fn cb_uadata_high_entropy(scope, global, _, mut rv) {
         .unwrap_or_else(|| v8::undefined(sc).into())
     }
     let res = v8::Object::new(scope);
-    let arch = dev_field(scope, dev, "arch");
-    let bitness = dev_field(scope, dev, "bitness");
-    let pv = dev_field(scope, dev, "platformVersion");
+    let mobile = is_mobile_persona(scope, global);
+    let ua = crate::webidl::perf::dom_ua::current_ua_string(scope);
+    let is_android = ua.contains("Android");
+    let arch: Local<v8::Value> = if mobile && is_android {
+        v8::String::empty(scope).into()
+    } else {
+        dev_field(scope, dev, "arch")
+    };
+    let bitness: Local<v8::Value> = if mobile && is_android {
+        v8::String::empty(scope).into()
+    } else {
+        dev_field(scope, dev, "bitness")
+    };
+    let pv: Local<v8::Value> = if is_android {
+        crate::webidl::perf::dom_ua::ua_android_version(&ua)
+            .and_then(|v| v8::String::new(scope, &v).map(Into::into))
+            .unwrap_or_else(|| dev_field(scope, dev, "platformVersion"))
+    } else if ua.contains("iPhone") || ua.contains("iPad") {
+        crate::webidl::perf::dom_ua::ua_ios_version(&ua)
+            .and_then(|v| v8::String::new(scope, &v).map(Into::into))
+            .unwrap_or_else(|| dev_field(scope, dev, "platformVersion"))
+    } else {
+        dev_field(scope, dev, "platformVersion")
+    };
     let ufv = v8::String::new(scope, &format!("{maj_str}.0.{build_str}")).unwrap();
-    let empty = v8::String::empty(scope);
+    let model_str = if mobile && is_android {
+        crate::webidl::perf::dom_ua::ua_android_model(&ua).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let model_v = v8::String::new(scope, &model_str).unwrap();
+    let mob_v = v8::Boolean::new(scope, mobile);
     let fv = v8::Boolean::new(scope, false);
-    let ff_desk = istr(scope, b"Desktop");
-    let ff_arr = v8::Array::new_with_elements(scope, &[ff_desk.into()]);
+    let ff_label = if mobile {
+        istr(scope, b"Mobile")
+    } else {
+        istr(scope, b"Desktop")
+    };
+    let ff_arr = v8::Array::new_with_elements(scope, &[ff_label.into()]);
     for (k, v) in [
         ("architecture", arch),
         ("bitness", bitness),
         ("brands", brands),
         ("formFactors", ff_arr.into()),
         ("fullVersionList", full_arr.into()),
-        ("mobile", fv.into()),
-        ("model", empty.into()),
+        ("mobile", mob_v.into()),
+        ("model", model_v.into()),
         ("platform", plat),
         ("platformVersion", pv),
         ("uaFullVersion", ufv.into()),
@@ -429,10 +472,7 @@ pub fn install_uadata(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     if let Some(proto) = ctor.get(scope, pk.into()).and_then(as_obj) {
         for (name, cb) in [
             ("brands", cb_uadata_brands as RawCb),
-            (
-                "mobile",
-                crate::webidl::core::v8_util::cb_ret_false as RawCb,
-            ),
+            ("mobile", cb_uadata_mobile as RawCb),
             ("platform", cb_uadata_platform as RawCb),
         ] {
             if let Some(g) = make_native_fn(scope, cb, &format!("get {name}"), 0, None) {

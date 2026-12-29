@@ -879,6 +879,178 @@ fn navigator_platform_matches_ua_os_family() {
         rt.evaluate("navigator.userAgentData.platform").unwrap(),
         serde_json::json!("macOS")
     );
+    assert_eq!(
+        rt.evaluate("navigator.userAgentData.mobile").unwrap(),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        rt.evaluate("'ontouchstart' in window || 'ontouchstart' in document")
+            .unwrap(),
+        serde_json::json!(false)
+    );
+}
+
+/// Mobile Android/iPhone personas must stay internally consistent across
+/// navigator.platform, userAgentData (low & high entropy), WebGL GPU pool,
+/// touch handlers (ontouchstart on window/document), plugins/pdfViewerEnabled,
+/// screen/dpr, chrome.loadTimes/csi, and getBattery.
+#[tokio::test(flavor = "current_thread")]
+async fn mobile_persona_and_chrome_timing_consistency() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://h5.ele.me/");
+
+    // 1. Android Chrome 157 Mobile
+    rt.set_user_agent(
+        "Mozilla/5.0 (Linux; Android 14; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
+    );
+    let raw = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const he = await navigator.userAgentData.getHighEntropyValues([
+                    'architecture', 'bitness', 'formFactors', 'mobile', 'model', 'platformVersion'
+                ]);
+                const gl = document.createElement('canvas').getContext('webgl');
+                const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+                const lt = chrome.loadTimes();
+                const csi = chrome.csi();
+                const bat = await navigator.getBattery();
+                return JSON.stringify({
+                    platform: navigator.platform,
+                    uadPlat: navigator.userAgentData.platform,
+                    uadMob: navigator.userAgentData.mobile,
+                    he,
+                    glVendor: gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL),
+                    glRenderer: gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL),
+                    touchWin: 'ontouchstart' in window,
+                    touchDoc: 'ontouchstart' in document,
+                    mtp: navigator.maxTouchPoints,
+                    pdf: navigator.pdfViewerEnabled,
+                    plugins: navigator.plugins.length,
+                    mimes: navigator.mimeTypes.length,
+                    dpr: devicePixelRatio,
+                    availEqHeight: screen.availHeight === screen.height,
+                    ltSecDelta: lt.finishLoadTime - lt.requestTime,
+                    ltProto: lt.npnNegotiatedProtocol,
+                    ltSpdy: lt.wasFetchedViaSpdy,
+                    csiPageT: csi.pageT,
+                    csiTran: csi.tran,
+                    batLevel: bat.level,
+                    batCharging: bat.charging,
+                    batChargingTime: bat.chargingTime,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(raw.value.as_ref().and_then(|x| x.as_str()).unwrap()).unwrap();
+    assert_eq!(v["platform"], "Linux armv8l");
+    assert_eq!(v["uadPlat"], "Android");
+    assert_eq!(v["uadMob"], true);
+    assert_eq!(v["he"]["mobile"], true);
+    assert_eq!(v["he"]["formFactors"], serde_json::json!(["Mobile"]));
+    assert_eq!(v["he"]["model"], "Pixel 5");
+    assert_eq!(v["he"]["platformVersion"], "14.0.0");
+    assert_eq!(v["he"]["architecture"], "");
+    assert_eq!(v["he"]["bitness"], "");
+    let gl_r = v["glRenderer"].as_str().unwrap();
+    assert!(
+        gl_r.contains("Adreno") || gl_r.contains("Mali"),
+        "Android persona must use mobile GPU, got {gl_r}"
+    );
+    assert_eq!(v["touchWin"], true);
+    assert_eq!(v["touchDoc"], true);
+    assert_eq!(v["mtp"], 5);
+    assert_eq!(v["pdf"], false);
+    assert_eq!(v["plugins"], 0);
+    assert_eq!(v["mimes"], 0);
+    assert!(v["dpr"].as_f64().unwrap() >= 2.5);
+    assert_eq!(v["availEqHeight"], true);
+    let lt_delta = v["ltSecDelta"].as_f64().unwrap();
+    assert!(
+        lt_delta > 0.0 && lt_delta < 10.0,
+        "chrome.loadTimes timestamps must all be in seconds, delta={lt_delta}"
+    );
+    assert_eq!(v["ltProto"], "h2");
+    assert_eq!(v["ltSpdy"], true);
+    assert!(v["csiPageT"].as_f64().unwrap() > 0.0);
+    assert_eq!(v["csiTran"], 15);
+    let bat_lv = v["batLevel"].as_f64().unwrap();
+    assert!(
+        ((bat_lv * 100.0).round() - bat_lv * 100.0).abs() < 1e-6,
+        "battery level must be quantized to 2 decimals, got {bat_lv}"
+    );
+    if v["batCharging"] == true && bat_lv < 1.0 {
+        assert!(v["batChargingTime"].as_f64().unwrap() > 0.0);
+    }
+
+    // 2. iPhone Safari UA must not fall into MacIntel/macOS because of "like Mac OS X"
+    rt.set_user_agent(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+    );
+    let ios_raw = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const he = await navigator.userAgentData.getHighEntropyValues(['formFactors', 'platformVersion']);
+                const gl = document.createElement('canvas').getContext('webgl');
+                const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+                return JSON.stringify({
+                    platform: navigator.platform,
+                    uadPlat: navigator.userAgentData.platform,
+                    uadMob: navigator.userAgentData.mobile,
+                    he,
+                    glVendor: gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL),
+                    glRenderer: gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL),
+                    touchDoc: 'ontouchstart' in document,
+                    plugins: navigator.plugins.length,
+                    pdf: navigator.pdfViewerEnabled,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let iv: serde_json::Value =
+        serde_json::from_str(ios_raw.value.as_ref().and_then(|x| x.as_str()).unwrap()).unwrap();
+    assert_eq!(iv["platform"], "iPhone");
+    assert_eq!(iv["uadPlat"], "iOS");
+    assert_eq!(iv["uadMob"], true);
+    assert_eq!(iv["he"]["formFactors"], serde_json::json!(["Mobile"]));
+    assert_eq!(iv["he"]["platformVersion"], "18.0.0");
+    assert_eq!(iv["glVendor"], "Apple Inc.");
+    assert_eq!(iv["glRenderer"], "Apple GPU");
+    assert_eq!(iv["touchDoc"], true);
+    assert_eq!(iv["plugins"], 0);
+    assert_eq!(iv["pdf"], false);
+
+    // 3. Switching back to desktop restores desktop plugins, pdfViewerEnabled, and removes ontouchstart
+    rt.set_user_agent(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36",
+    );
+    assert_eq!(
+        rt.evaluate("navigator.userAgentData.mobile").unwrap(),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        rt.evaluate("'ontouchstart' in window || 'ontouchstart' in document")
+            .unwrap(),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        rt.evaluate("navigator.plugins.length").unwrap().as_f64(),
+        Some(5.0)
+    );
+    assert_eq!(
+        rt.evaluate("navigator.pdfViewerEnabled").unwrap(),
+        serde_json::json!(true)
+    );
 }
 
 /// (#104) The Navigator interface object exists on window (the Douyin

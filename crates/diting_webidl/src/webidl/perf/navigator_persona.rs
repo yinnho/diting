@@ -455,15 +455,24 @@ webidl_cb!(fn cb_nav_method(scope, args, mut rv) {
             let ch_v = call_global(scope, global, "_fp", &[k_ch.into()])
                 .unwrap_or_else(|| v8::Boolean::new(scope, true).into());
             let is_ch = ch_v.boolean_value(scope);
-            let ch_time = if is_ch { 0.0 } else { f64::INFINITY };
+            let k_lv = v8_str(scope, "batteryLevel");
+            let lv_v = call_global(scope, global, "_fp", &[k_lv.into()])
+                .unwrap_or_else(|| v8::Number::new(scope, 1.0).into());
+            let lv = lv_v.number_value(scope).unwrap_or(1.0);
+            let ch_time = if is_ch {
+                if lv >= 1.0 {
+                    0.0
+                } else {
+                    ((1.0 - lv) * 5400.0).round().max(60.0)
+                }
+            } else {
+                f64::INFINITY
+            };
             let dis_time = if is_ch {
                 f64::INFINITY
             } else {
                 (3600.0 + fp_rand(scope, global, 250) * 7200.0).floor()
             };
-            let k_lv = v8_str(scope, "batteryLevel");
-            let lv_v = call_global(scope, global, "_fp", &[k_lv.into()])
-                .unwrap_or_else(|| v8::Number::new(scope, 1.0).into());
             let ct_v = v8::Number::new(scope, ch_time);
             let dt_v = v8::Number::new(scope, dis_time);
             set_prop(scope, bm, "_charging", ch_v);

@@ -262,6 +262,40 @@ const LINUX_POOL: PersonaPool = PersonaPool {
     dprs: &[1.0, 1.0, 1.0, 1.0, 1.0],
 };
 
+const ANDROID_POOL: PersonaPool = PersonaPool {
+    gpu: &[
+        "ANGLE (Qualcomm, Adreno (TM) 620, OpenGL ES 3.2)",
+        "ANGLE (Qualcomm, Adreno (TM) 650, OpenGL ES 3.2)",
+        "ANGLE (Qualcomm, Adreno (TM) 730, OpenGL ES 3.2)",
+        "ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)",
+        "ANGLE (ARM, Mali-G78, OpenGL ES 3.2)",
+        "ANGLE (ARM, Mali-G710, OpenGL ES 3.2)",
+    ],
+    hw: &[("", 8), ("", 8), ("", 8), ("", 8), ("", 8), ("", 8)],
+    mem: &[&[4, 8], &[8], &[8], &[8], &[8], &[8]],
+    vendor: &[
+        "Google Inc. (Qualcomm)",
+        "Google Inc. (Qualcomm)",
+        "Google Inc. (Qualcomm)",
+        "Google Inc. (Qualcomm)",
+        "Google Inc. (ARM)",
+        "Google Inc. (ARM)",
+    ],
+    platform_version: "14.0.0",
+    screens: &[(393, 851), (412, 915), (390, 844), (360, 800)],
+    dprs: &[2.75, 2.625, 3.0, 3.0],
+};
+
+const IOS_POOL: PersonaPool = PersonaPool {
+    gpu: &["Apple GPU"],
+    hw: &[("arm", 6)],
+    mem: &[&[4]],
+    vendor: &["Apple Inc."],
+    platform_version: "18.0.0",
+    screens: &[(390, 844), (393, 852), (430, 932)],
+    dprs: &[3.0, 3.0, 3.0],
+};
+
 #[rustfmt::skip]
 const EXTRA_HIDE: &[&str] = &[
     "makeKey", "keyBytes", "ecdsaUnflat", "ecMaterial", "requireEcdsaUsages", "ecUsagesFor",
@@ -300,6 +334,10 @@ fn fp_platform_str(
         .unwrap_or_default();
     if ua.contains("Windows") {
         "win"
+    } else if ua.contains("iPhone") || ua.contains("iPad") {
+        "ios"
+    } else if ua.contains("Android") {
+        "android"
     } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
         "mac"
     } else {
@@ -338,8 +376,18 @@ fn get_or_build_fp<'s>(
     let pool = match plat {
         "win" => &WIN_POOL,
         "mac" => &MAC_POOL,
+        "android" => &ANDROID_POOL,
+        "ios" => &IOS_POOL,
         _ => &LINUX_POOL,
     };
+    let ua = crate::webidl::perf::dom_ua::current_ua_string(scope);
+    let dyn_pv = match plat {
+        "android" => crate::webidl::perf::dom_ua::ua_android_version(&ua),
+        "ios" => crate::webidl::perf::dom_ua::ua_ios_version(&ua),
+        _ => None,
+    };
+    let eff_pv = dyn_pv.as_deref().unwrap_or(pool.platform_version);
+    let bitness = if plat == "android" { "" } else { "64" };
     let idx =
         ((fp_rand_pure(seed, 42) * pool.gpu.len() as f64).floor() as usize).min(pool.gpu.len() - 1);
     let s_idx = ((fp_rand_pure(seed, 300) * pool.screens.len() as f64).floor() as usize)
@@ -361,9 +409,9 @@ fn get_or_build_fp<'s>(
     set_prop_str(scope, obj, "gpuVendor", pool.vendor[idx]);
     set_prop_str(scope, obj, "arch", pool.hw[idx].0);
     set_prop_i32(scope, obj, "hw", pool.hw[idx].1);
-    set_prop_str(scope, obj, "bitness", "64");
+    set_prop_str(scope, obj, "bitness", bitness);
     set_prop_i32(scope, obj, "mem", mem_opts[mem_idx]);
-    set_prop_str(scope, obj, "platformVersion", pool.platform_version);
+    set_prop_str(scope, obj, "platformVersion", eff_pv);
     let scr = v8::Array::new(scope, 2);
     let sw = v8::Integer::new(scope, pool.screens[s_idx].0);
     let sh = v8::Integer::new(scope, pool.screens[s_idx].1);
@@ -405,7 +453,7 @@ fn get_or_build_fp<'s>(
         scope,
         obj,
         "batteryLevel",
-        0.5 + fp_rand_pure(seed, 200) * 0.5,
+        ((0.5 + fp_rand_pure(seed, 200) * 0.5) * 100.0).round() / 100.0,
     );
     set_prop_bool(scope, obj, "batteryCharging", fp_rand_pure(seed, 201) > 0.3);
     set_prop_str(scope, obj, "canvasFingerprint", &cfp);
