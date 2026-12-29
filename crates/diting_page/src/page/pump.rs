@@ -144,8 +144,12 @@ impl Page {
                 let gained = js.v8_active_ns().saturating_sub(before);
                 // 10ms: well under a saturated 50ms burst, well above a quiet
                 // page's housekeeping. Matches the "cool window clears storm
-                // backoff" posture — recovery without realm rebuild.
-                if gained < 10_000_000 {
+                // backoff" posture — recovery without realm rebuild. While
+                // backgrounded (`timer_background_level >= 1`), keep the low
+                // duty throttle latched instead of unfreezing on a burst that
+                // happened to land between 1s-aligned timers (avoiding 30s
+                // unfreeze/refreeze sawtooth CPU burn on idle keepalive tabs).
+                if self.timer_background_level == 0 && gained < 10_000_000 {
                     self.busy_frozen = false;
                     self.busy_mark = None;
                     tracing::info!(
@@ -420,11 +424,24 @@ impl Page {
             }
             self.busy_frozen = true;
             let secs = elapsed.as_secs();
-            tracing::error!(
-                "#66: throttling realm to 25% duty after {secs}s at {duty_pct}% V8 busy \
-                 (DITING_JS_BUSY_LIMIT_SECS={limit_secs}); \
-                 navigate/setContent to unfreeze"
-            );
+            if self.timer_background_level >= 1 {
+                let target_duty = if self.timer_background_level >= 2 {
+                    "2.5%"
+                } else {
+                    "5%"
+                };
+                tracing::warn!(
+                    "#66: throttling idle background realm (level {}) to {target_duty} duty after {secs}s at {duty_pct}% V8 busy \
+                     (DITING_JS_BUSY_LIMIT_SECS={limit_secs}); next command resumes full speed",
+                    self.timer_background_level
+                );
+            } else {
+                tracing::error!(
+                    "#66: throttling realm to 25% duty after {secs}s at {duty_pct}% V8 busy \
+                     (DITING_JS_BUSY_LIMIT_SECS={limit_secs}); \
+                     navigate/setContent to unfreeze"
+                );
+            }
             if let Some(js) = &self.js {
                 js.push_console_entry(
                     "error",
@@ -784,5 +801,50 @@ mod tests {
             "186s 99% burn must throttle immediately without exemption"
         );
         assert!(page.js_busy_frozen());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn background_overdue_raf_stays_throttled_and_busy_freeze_stays_latched() {
+        let mut page = super::super::tests::test_page();
+        page.navigate("about:blank").await.unwrap();
+        let _ = page.evaluate("window.__rafCount = 0;");
+
+        // Let the rAF clock go overdue (>16ms) before backgrounding, then schedule
+        // a self-rescheduling rAF loop while backgrounded. The overdue-vsync
+        // macrotask fast path must NOT bypass background 1Hz clamping.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        page.set_timer_background(1);
+        let _ = page
+            .evaluate("(function tick() { window.__rafCount++; requestAnimationFrame(tick); })();");
+        page.pump_event_loop_slice(280).await;
+        let bg_frames = page.evaluate("window.__rafCount").as_f64().unwrap_or(0.0);
+        assert!(
+            bg_frames <= 3.0,
+            "backgrounded overdue rAF must stay throttled at 1Hz (got {bg_frames} in 280ms)"
+        );
+
+        // Once busy-frozen in background, a single cool pump burst must NOT
+        // unfreeze the realm (prevents the 30s 44%-CPU unfreeze/refreeze sawtooth).
+        let t0 = tokio::time::Instant::now();
+        assert!(!page.eval_busy_window(30, t0, 0));
+        let t1 = t0 + tokio::time::Duration::from_secs(30);
+        assert!(page.eval_busy_window(30, t1, 9_000_000_000));
+        assert!(page.js_busy_frozen());
+        page.throttled_burst_mark = None;
+
+        page.pump_event_loop_slice(20).await;
+        assert!(
+            page.js_busy_frozen(),
+            "busy_frozen must stay latched while tab remains backgrounded"
+        );
+
+        // Lifting back to foreground resumes unfreezing on a cool burst.
+        page.set_timer_background(0);
+        page.throttled_burst_mark = None;
+        page.pump_event_loop_slice(20).await;
+        assert!(
+            !page.js_busy_frozen(),
+            "foreground lift + cool burst must release busy_frozen"
+        );
     }
 }

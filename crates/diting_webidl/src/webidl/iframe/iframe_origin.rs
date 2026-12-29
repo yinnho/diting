@@ -91,9 +91,97 @@ fn is_same_origin_with_host_depth(
     fo != "null" && host_origin == fo
 }
 
+/// Resolve the effective `(domain_set, domain_override)` of `doc`, following
+/// HTML §7.5.2 origin aliasing for `about:blank` / `about:srcdoc` / `javascript:`
+/// child documents that inherit their creator's origin tuple (including `domain`).
+fn effective_doc_domain_override(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> Option<String> {
+    let mut cur = Local::new(scope, doc);
+    for _ in 0..16 {
+        if prop_bool(scope, cur, "_domainSet") {
+            return prop_str(scope, cur, "_domainOverride").filter(|s| !s.is_empty());
+        }
+        let fe = prop_obj(scope, cur, "_iframeEl")?;
+        if is_sandboxed_opaque(scope, fe) {
+            return None;
+        }
+        let doc_url = prop_str(scope, cur, "_url").unwrap_or_default();
+        if !url_inherits_parent_origin(&doc_url) {
+            return None;
+        }
+        let parent_doc = parent_frame_el(scope, fe)
+            .and_then(|pfe| prop_obj(scope, pfe, "_iframeDoc"))
+            .or_else(|| prop_obj(scope, global, "document"))?;
+        if parent_doc.strict_equals(cur.into()) {
+            return None;
+        }
+        cur = parent_doc;
+    }
+    None
+}
+
+/// HTML §7.5.2: an initial `about:blank` / `about:srcdoc` / `javascript:`
+/// iframe document inherits its creator document's origin tuple, including any
+/// relaxed `document.domain`. Without copying `_domainSet`/`_domainOverride`
+/// onto the child doc, a parent that already set `document.domain` (common on
+/// `detail.tmall.com` / `s.taobao.com`) gets blocked with a `SecurityError`
+/// when accessing its own newly created `about:blank` iframe.
+pub(crate) fn inherit_creator_domain(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    iframe_el: Local<'_, v8::Value>,
+    doc_url: &str,
+) {
+    let Some(el) = as_obj(iframe_el) else {
+        return;
+    };
+    if is_sandboxed_opaque(scope, el) {
+        return;
+    }
+    if !url_inherits_parent_origin(doc_url) && el_attr_native(scope, el, "srcdoc").is_none() {
+        return;
+    }
+    let Some(creator_doc) = parent_frame_el(scope, el)
+        .and_then(|pfe| prop_obj(scope, pfe, "_iframeDoc"))
+        .or_else(|| prop_obj(scope, global, "document"))
+    else {
+        return;
+    };
+    if let Some(dom) = effective_doc_domain_override(scope, global, creator_doc) {
+        let norm_v = v8_str(scope, &dom);
+        super::iframe_doc::def_own_val(scope, global, doc, "_domainOverride", norm_v.into());
+        let tv = v8::Boolean::new(scope, true);
+        super::iframe_doc::def_own_val(scope, global, doc, "_domainSet", tv.into());
+        super::iframe_context::mark_iframe_domain_set(scope);
+    }
+}
+
+/// Resolve the inherited `document.domain` string for an `about:blank` /
+/// `about:srcdoc` child document from its immediate parent document.
+pub(crate) fn inherited_parent_domain(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> String {
+    let parent_doc = prop_obj(scope, doc, "_iframeEl")
+        .and_then(|el| parent_frame_el(scope, el))
+        .and_then(|pfe| prop_obj(scope, pfe, "_iframeDoc"))
+        .or_else(|| prop_obj(scope, global, "document"));
+    parent_doc
+        .and_then(|d| get_prop(scope, d, "domain"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
 /// HTML §7.5 "same origin-domain" check: true when both `win_a` and `win_b`
-/// explicitly relaxed `document.domain` to the same effective domain and share
-/// a non-opaque URL scheme.
+/// explicitly relaxed `document.domain` to the same effective domain (or
+/// alias a creator document that did via `about:blank`/`about:srcdoc`) and
+/// share a non-opaque URL scheme.
 pub(crate) fn is_same_origin_domain_windows(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -110,10 +198,7 @@ pub(crate) fn is_same_origin_domain_windows(
             prop_obj(sc, wo, "_doc")
                 .or_else(|| frame_el_of_win(sc, wo).and_then(|fe| prop_obj(sc, fe, "_iframeDoc")))?
         };
-        if !prop_bool(sc, doc, "_domainSet") {
-            return None;
-        }
-        let dom = prop_str(sc, doc, "_domainOverride").filter(|s| !s.is_empty())?;
+        let dom = effective_doc_domain_override(sc, global, doc)?;
         let orig = window_origin(sc, global, Some(wo), "");
         if orig.is_empty() || orig == "null" {
             return None;

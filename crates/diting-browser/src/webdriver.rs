@@ -671,9 +671,23 @@ async fn delete_session(State(hub): State<WdHub>, Path(sid): Path<String>) -> Re
         for (_, engine) in sess.windows {
             close_session_and_wait(&engine).await;
         }
+        if let Some(ctx) = disposed_ctx {
+            ctx.clear_storage();
+        }
+        return wd_ok(Value::Null);
     }
     if let Some(ctx) = disposed_ctx {
         ctx.clear_storage();
+    }
+    // If `sid` belongs to the native REST session table (`POST /session/create`),
+    // tear it down identically to `POST /session/{id}/close` (including dropping
+    // any persistent snapshot) rather than silently returning a no-op 200.
+    if close_session_and_wait(&sid).await {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "value": Value::Null })),
+        )
+            .into_response();
     }
     wd_ok(Value::Null)
 }
@@ -1728,5 +1742,70 @@ mod tests {
 
         let _ = call_json(&app, "DELETE", &format!("/session/{sid1}"), None).await;
         let _ = call_json(&app, "DELETE", &format!("/session/{sid2}"), None).await;
+    }
+
+    #[tokio::test]
+    async fn delete_session_closes_native_rest_session_and_preserves_wd_unknown_noop() {
+        let app = routes();
+        let sid = {
+            let mut mgr = crate::session::SESSIONS.lock().await;
+            mgr.create_with_strict_direct(
+                None,
+                false,
+                true,
+                vec![],
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+            )
+        };
+        assert!(
+            crate::session::SESSIONS
+                .lock()
+                .await
+                .list()
+                .iter()
+                .any(|s| s.session_id == sid),
+            "native session must be live before DELETE"
+        );
+
+        let (st, body) = call_json(&app, "DELETE", &format!("/session/{sid}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], json!(true), "{body}");
+        assert_eq!(body["value"], Value::Null, "{body}");
+        assert!(
+            !crate::session::SESSIONS
+                .lock()
+                .await
+                .list()
+                .iter()
+                .any(|s| s.session_id == sid),
+            "DELETE /session/{{id}} must close native REST session"
+        );
+
+        let (st2, body2) =
+            call_json(&app, "DELETE", "/session/nonexistent-wd-session-id", None).await;
+        assert_eq!(st2, StatusCode::OK, "{body2}");
+        assert_eq!(body2["value"], Value::Null, "{body2}");
+    }
+
+    #[test]
+    fn session_create_request_distinguishes_omitted_vs_explicit_false_use_proxy() {
+        let omitted: crate::routers::sessions::SessionCreateRequest =
+            serde_json::from_value(json!({ "url": "https://example.com" })).unwrap();
+        assert_eq!(omitted.use_proxy, None);
+
+        let explicit_false: crate::routers::sessions::SessionCreateRequest =
+            serde_json::from_value(json!({ "url": "https://passport.jd.com", "use_proxy": false }))
+                .unwrap();
+        assert_eq!(explicit_false.use_proxy, Some(false));
+
+        let explicit_true: crate::routers::sessions::SessionCreateRequest =
+            serde_json::from_value(json!({ "url": "https://example.com", "use_proxy": true }))
+                .unwrap();
+        assert_eq!(explicit_true.use_proxy, Some(true));
     }
 }

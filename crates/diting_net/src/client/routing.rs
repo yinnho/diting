@@ -261,7 +261,7 @@ impl HttpClient {
         if eff_proxy.is_some() {
             return (self.get_client().await, true);
         }
-        if self.proxy_url.is_some() {
+        if self.proxy_url.is_some() || self.auto_proxy_disabled() {
             return (self.get_direct_client().await, false);
         }
         if let Some(c) = self.get_auto_proxy_client(url).await {
@@ -271,7 +271,7 @@ impl HttpClient {
     }
 
     pub(super) async fn get_auto_proxy_client(&self, url: &Url) -> Option<Arc<Client>> {
-        if !diting_env::env_knobs::should_auto_proxy(url.as_str()) {
+        if self.auto_proxy_disabled() || !diting_env::env_knobs::should_auto_proxy(url.as_str()) {
             return None;
         }
         if !self.effective_allow_private_network() && !crate::env_allows_private_network() {

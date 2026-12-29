@@ -301,6 +301,16 @@ pub(crate) fn set_mt_host_wait_native(
     }
 }
 
+pub(crate) fn timer_background_level(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> i32 {
+    let Some((_, _, sc)) = lookup_timer_belt(scope, global) else {
+        return 0;
+    };
+    sc_f64(scope, sc, "timerBackground") as i32
+}
+
 pub(crate) fn set_timer_background_native(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

@@ -616,11 +616,40 @@ impl SessionManager {
         persistent: bool,
         account: Option<(String, String)>,
     ) -> String {
+        self.create_with_strict_direct(
+            start_url,
+            use_proxy,
+            false,
+            cookies,
+            storage,
+            ttl_secs,
+            pin_viewport,
+            keepalive,
+            persistent,
+            account,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_strict_direct(
+        &mut self,
+        start_url: Option<&str>,
+        use_proxy: bool,
+        strict_direct: bool,
+        cookies: Vec<String>,
+        storage: Option<Value>,
+        ttl_secs: Option<u64>,
+        pin_viewport: Option<(Option<u32>, Option<u32>, bool)>,
+        keepalive: bool,
+        persistent: bool,
+        account: Option<(String, String)>,
+    ) -> String {
         let session_id = self.allocate_session_id();
         self.spawn_session(
             &session_id,
             start_url,
             use_proxy,
+            strict_direct,
             cookies,
             Vec::new(),
             storage,
@@ -663,6 +692,7 @@ impl SessionManager {
             &session_id,
             start_url,
             false,
+            false,
             Vec::new(),
             Vec::new(),
             None,
@@ -689,6 +719,7 @@ impl SessionManager {
         session_id: &str,
         start_url: Option<&str>,
         use_proxy: bool,
+        strict_direct: bool,
         cookies: Vec<String>,
         cookies_v2: Vec<diting::diting_net::cookies::CookieInfo>,
         storage: Option<Value>,
@@ -771,6 +802,7 @@ impl SessionManager {
             session_id: session_id.to_string(),
             start_url: start_url.map(str::to_string),
             use_proxy,
+            strict_direct,
             cookies,
             cookies_v2,
             storage,
@@ -820,6 +852,7 @@ impl SessionManager {
                 timeout,
                 keepalive,
                 use_proxy,
+                strict_direct,
                 persistent,
                 account,
                 nav_frame: nav_shared,
@@ -1475,6 +1508,7 @@ mod evict_idle_tests {
             timeout: Duration::from_secs(10),
             keepalive: false,
             use_proxy: false,
+            strict_direct: false,
             persistent: false,
             account: None,
             nav_frame: std::sync::Arc::new(NavFrameShared::default()),

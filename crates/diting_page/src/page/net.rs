@@ -851,13 +851,24 @@ impl Page {
                 );
             }
             self.network_seq += 1;
-            let resource_type = if ev.request_headers.iter().any(|(k, v)| {
-                k.eq_ignore_ascii_case("sec-fetch-dest") && v.eq_ignore_ascii_case("font")
-            }) {
-                "Font".to_string()
-            } else {
-                "Fetch".to_string()
-            };
+            // Classify JS-originated subresources by `Sec-Fetch-Dest` (keeping
+            // `"Document"` strictly reserved for top-level navigation rows so
+            // BiDi/CDP/actor `.rev().find(|r| r.resource_type == "Document")`
+            // never mistakes a child `<iframe>` fetch for the top document).
+            let resource_type = ev
+                .request_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest"))
+                .map(|(_, v)| match v.trim().to_ascii_lowercase().as_str() {
+                    "image" => "Image",
+                    "font" => "Font",
+                    "style" => "Stylesheet",
+                    "script" => "Script",
+                    "audio" | "video" => "Media",
+                    _ => "Fetch",
+                })
+                .unwrap_or("Fetch")
+                .to_string();
             self.push_network_event(NetworkEvent {
                 seq: self.network_seq,
                 request_id: ev.request_id,

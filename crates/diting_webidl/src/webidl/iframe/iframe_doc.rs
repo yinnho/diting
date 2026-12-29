@@ -218,6 +218,8 @@ webidl_cb!(fn cb_iframe_doc_ctor(scope, global, args, mut rv) {
 
     set_prop(scope, this, "_iframeEl", iframe_el);
     set_prop(scope, this, "_url", url);
+    let url_s = url.to_rust_string_lossy(scope);
+    super::iframe_origin::inherit_creator_domain(scope, global, this, iframe_el, &url_s);
 
     let v9 = v8::Integer::new(scope, 9);
     let complete = v8_str(scope, "complete");
@@ -679,11 +681,7 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
             let host = if !host.is_empty() {
                 host
             } else if super::iframe_nav::url_inherits_parent_origin(&doc_url) {
-                prop_obj(scope, global, "document")
-                    .and_then(|d| get_prop(scope, d, "domain"))
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default()
+                super::iframe_origin::inherited_parent_domain(scope, global, this)
             } else {
                 String::new()
             };

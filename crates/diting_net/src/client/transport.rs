@@ -249,9 +249,9 @@ impl HttpClient {
     }
 
     /// Resolve the active auto-proxy URL (live `proxy_from_env()` when no
-    /// explicit proxy was configured).
-    fn effective_auto_proxy_url(&self) -> Option<String> {
-        if self.proxy_url.is_some() {
+    /// explicit proxy was configured and strict-direct was not requested).
+    pub(super) fn effective_auto_proxy_url(&self) -> Option<String> {
+        if self.proxy_url.is_some() || self.auto_proxy_disabled() {
             return None;
         }
         diting_env::env_knobs::proxy_from_env()

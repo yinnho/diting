@@ -66,6 +66,7 @@ pub(crate) struct SessionLaunch {
     pub(crate) session_id: String,
     pub(crate) start_url: Option<String>,
     pub(crate) use_proxy: bool,
+    pub(crate) strict_direct: bool,
     pub(crate) cookies: Vec<String>,
     pub(crate) cookies_v2: Vec<diting::diting_net::cookies::CookieInfo>,
     pub(crate) storage: Option<Value>,

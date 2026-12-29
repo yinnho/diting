@@ -898,6 +898,7 @@ webidl_cb!(pub(crate) fn cb_doc_set(scope, args) -> Option<()> {
                 def_own_hidden(scope, this, "_domainOverride", norm_v.into());
                 let tv = v8::Boolean::new(scope, true);
                 def_own_hidden(scope, this, "_domainSet", tv.into());
+                crate::webidl::iframe::iframe_context::mark_iframe_domain_set(scope);
             } else {
                 svg_throw_dom(
                     scope,

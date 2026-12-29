@@ -129,7 +129,7 @@ mod linux_export {
             self.entries.remove(&id);
         }
 
-        pub(crate) fn get(&self, id: VkDmaBufId) -> Option<&VkDmaBufSwapchain> {
+        fn get(&self, id: VkDmaBufId) -> Option<&VkDmaBufSwapchain> {
             self.entries.get(&id)
         }
     }

@@ -40,6 +40,7 @@ fn snapshot_age_valid(saved_at: i64) -> bool {
 fn build_login_state_value(
     data: &LoginSnapshotData,
     use_proxy: bool,
+    strict_direct: bool,
     keepalive: bool,
     ttl: u64,
     persistent: Option<bool>,
@@ -59,6 +60,7 @@ fn build_login_state_value(
             "prompt_text": data.dialog_prompt_text,
         },
         "use_proxy": use_proxy,
+        "strict_direct": strict_direct,
         "keepalive": keepalive,
         "ttl_secs": ttl,
     });
@@ -241,8 +243,13 @@ impl SessionManager {
     /// plus the session's proxy/keepalive/ttl flags — captured atomically in
     /// one native actor round-trip. None when the read failed.
     async fn read_login_state(&self, session_id: &str) -> Option<Value> {
-        let (use_proxy, keepalive, ttl) = match self.sessions.get(session_id) {
-            Some(s) => (s.use_proxy, s.keepalive, s.timeout.as_secs()),
+        let (use_proxy, strict_direct, keepalive, ttl) = match self.sessions.get(session_id) {
+            Some(s) => (
+                s.use_proxy,
+                s.strict_direct,
+                s.keepalive,
+                s.timeout.as_secs(),
+            ),
             None => return None,
         };
         let data = self
@@ -250,7 +257,12 @@ impl SessionManager {
             .await
             .and_then(Result::ok)?;
         Some(build_login_state_value(
-            &data, use_proxy, keepalive, ttl, None,
+            &data,
+            use_proxy,
+            strict_direct,
+            keepalive,
+            ttl,
+            None,
         ))
     }
 
@@ -331,6 +343,7 @@ impl SessionManager {
             session_id,
             snap["url"].as_str(),
             snap["use_proxy"].as_bool().unwrap_or(false),
+            snap["strict_direct"].as_bool().unwrap_or(false),
             cookies,
             cookies_v2,
             injected,
@@ -400,6 +413,7 @@ impl SessionManager {
                     s.cmd_tx.clone(),
                     s.thread,
                     s.use_proxy,
+                    s.strict_direct,
                     s.keepalive,
                     s.timeout.as_secs(),
                     Arc::clone(&s.nav_frame),
@@ -408,7 +422,18 @@ impl SessionManager {
             .collect();
         let total = tasks.len();
         let mut futs = FuturesUnordered::new();
-        for (id, account, persistent, cmd_tx, thread, use_proxy, keepalive, ttl, nav_frame) in tasks
+        for (
+            id,
+            account,
+            persistent,
+            cmd_tx,
+            thread,
+            use_proxy,
+            strict_direct,
+            keepalive,
+            ttl,
+            nav_frame,
+        ) in tasks
         {
             let snapshots = snapshots.clone();
             futs.push(async move {
@@ -433,6 +458,7 @@ impl SessionManager {
                 let state = build_login_state_value(
                     &data,
                     use_proxy,
+                    strict_direct,
                     keepalive,
                     ttl,
                     account.is_none().then_some(persistent),
@@ -601,7 +627,8 @@ impl SessionManager {
                 ),
                 last_active: std::time::Instant::now(),
                 account: None,
-                use_proxy: false,
+                use_proxy: snap["use_proxy"].as_bool().unwrap_or(false),
+                strict_direct: snap["strict_direct"].as_bool().unwrap_or(false),
                 zombie_revives: 0,
             },
         );
@@ -659,6 +686,7 @@ impl SessionManager {
             last_active: std::time::Instant::now(),
             account: Some((owner.clone(), name.clone())),
             use_proxy: s.use_proxy,
+            strict_direct: s.strict_direct,
             zombie_revives: if bump_zombie {
                 s.zombie_revives.saturating_add(1)
             } else {
@@ -764,6 +792,7 @@ impl SessionManager {
             session_id,
             start_url,
             d.use_proxy,
+            d.strict_direct,
             Vec::new(),
             Vec::new(),
             None,
@@ -814,6 +843,7 @@ pub(crate) static RESTORE_SESSIONS_ENV_LOCK: std::sync::Mutex<()> = std::sync::M
 
 struct CloneMeta {
     use_proxy: bool,
+    strict_direct: bool,
     keepalive: bool,
     persistent: bool,
     timeout: Duration,
@@ -859,6 +889,7 @@ impl SessionManager {
             })?;
             CloneMeta {
                 use_proxy: s.use_proxy,
+                strict_direct: s.strict_direct,
                 keepalive: s.keepalive,
                 persistent: s.persistent,
                 timeout: s.timeout,
@@ -877,6 +908,7 @@ impl SessionManager {
     ) -> Value {
         let CloneMeta {
             use_proxy,
+            strict_direct,
             keepalive,
             persistent,
             timeout,
@@ -912,6 +944,7 @@ impl SessionManager {
             &new_id,
             Some(&url),
             use_proxy,
+            strict_direct,
             data.cookies,
             data.cookies_v2,
             injected,
@@ -1024,6 +1057,7 @@ pub(crate) async fn clone_session_unlocked(session_id: &str) -> Result<Value, Se
             .ok_or_else(|| SessionError::NotFound(format!("session not found: {}", session_id)))?;
         let meta = CloneMeta {
             use_proxy: s.use_proxy,
+            strict_direct: s.strict_direct,
             keepalive: s.keepalive,
             persistent: s.persistent,
             timeout: s.timeout,
@@ -1081,6 +1115,7 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
                 s.cmd_tx.clone(),
                 s.thread,
                 s.use_proxy,
+                s.strict_direct,
                 s.keepalive,
                 s.timeout.as_secs(),
                 s.drop_snapshot_on_close.clone(),
@@ -1096,6 +1131,7 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
         cmd_tx,
         thread,
         use_proxy,
+        strict_direct,
         keepalive,
         ttl,
         drop_snapshot_on_close,
@@ -1129,6 +1165,7 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
     let state = build_login_state_value(
         &data,
         use_proxy,
+        strict_direct,
         keepalive,
         ttl,
         account.is_none().then_some(persistent),
@@ -1256,7 +1293,7 @@ mod restore_mode_tests {
             dialog_policy: "dismiss".to_string(),
             dialog_prompt_text: None,
         };
-        let state = build_login_state_value(&data, false, true, 480, Some(true));
+        let state = build_login_state_value(&data, false, false, true, 480, Some(true));
         let (bounded, serialized) = bound_login_state_value("s_big", state)
             .expect("oversized storage must still save cookies and small keys");
         assert!(serialized.len() <= MAX_SNAPSHOT_BYTES);
@@ -1300,7 +1337,7 @@ mod restore_mode_tests {
             dialog_policy: "dismiss".to_string(),
             dialog_prompt_text: None,
         };
-        let state = build_login_state_value(&data, false, true, 480, Some(true));
+        let state = build_login_state_value(&data, false, false, true, 480, Some(true));
         let (bounded, serialized) = bound_login_state_value("s_both", state)
             .expect("pruning oversized blobs from both stores must fit under cap");
         assert!(serialized.len() <= MAX_SNAPSHOT_BYTES);
@@ -1323,7 +1360,8 @@ mod restore_mode_tests {
             dialog_policy: "dismiss".to_string(),
             dialog_prompt_text: None,
         };
-        let huge_state = build_login_state_value(&huge_cookies, false, true, 480, Some(true));
+        let huge_state =
+            build_login_state_value(&huge_cookies, false, false, true, 480, Some(true));
         assert!(bound_login_state_value("s_huge_cookie", huge_state).is_none());
     }
 
@@ -1347,6 +1385,7 @@ mod restore_mode_tests {
                     last_active: std::time::Instant::now(),
                     account: Some(("owner1".to_string(), format!("acct_{i}"))),
                     use_proxy: false,
+                    strict_direct: false,
                     zombie_revives: 1,
                 },
             );

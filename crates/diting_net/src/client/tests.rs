@@ -2067,3 +2067,27 @@ async fn cross_origin_redirect_strips_credentials_and_caps_hops() {
     origin_srv.abort();
     target_srv.abort();
 }
+
+#[tokio::test]
+async fn disable_auto_proxy_blocks_env_proxy_and_survives_clone() {
+    let hc = HttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+    let url = Url::parse("https://sso.jd.com/setCookie").unwrap();
+    assert!(!hc.auto_proxy_disabled());
+    hc.set_disable_auto_proxy(true);
+    assert!(hc.auto_proxy_disabled());
+    assert!(
+        hc.effective_auto_proxy_url().is_none(),
+        "strict direct mode must suppress effective_auto_proxy_url"
+    );
+    assert!(
+        hc.get_auto_proxy_client(&url).await.is_none(),
+        "strict direct mode must suppress get_auto_proxy_client"
+    );
+    let cloned = hc.clone_for_other_runtime();
+    assert!(
+        cloned.auto_proxy_disabled(),
+        "bg-net-rt clone must preserve strict direct mode"
+    );
+    assert!(cloned.effective_auto_proxy_url().is_none());
+    assert!(cloned.get_auto_proxy_client(&url).await.is_none());
+}

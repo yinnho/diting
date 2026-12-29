@@ -7675,3 +7675,179 @@ async fn disable_css_skips_parser_and_dynamic_stylesheets_and_dcl_honors_explici
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn cross_origin_no_cors_img_omits_origin_persists_cookies_and_records_image_type() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Mutex;
+
+    // Minimal valid 1x1 transparent PNG.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    // Cross-origin image server (different port = different origin, same site).
+    let captured_reqs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_srv = captured_reqs.clone();
+    let img_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let img_port = img_listener.local_addr().unwrap().port();
+    let img_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = img_listener.accept().await {
+            let cap = cap_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = raw
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let lower = raw.to_ascii_lowercase();
+                let has_origin = lower.lines().any(|l| l.starts_with("origin:"));
+                cap.lock().await.push((path.clone(), lower));
+                let head = if path.starts_with("/show") {
+                    if has_origin {
+                        // Mimic JD qr.m.jd.com CORS branch: drops QRCodeKey & wlfstk_smdl.
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nAccess-Control-Allow-Origin: *\r\nSet-Cookie: guid=1; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            PNG_1X1.len()
+                        )
+                    } else {
+                        // Standard no-cors image response: sets QRCodeKey + wlfstk_smdl.
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nSet-Cookie: guid=1; Path=/\r\nSet-Cookie: QRCodeKey=AAEA_OK; HttpOnly; Path=/\r\nSet-Cookie: wlfstk_smdl=TOKEN_OK; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            PNG_1X1.len()
+                        )
+                    }
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        PNG_1X1.len()
+                    )
+                };
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(PNG_1X1).await;
+            });
+        }
+    });
+
+    // Main login page server.
+    let page_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let page_port = page_listener.local_addr().unwrap().port();
+    let page_html = format!(
+        r#"<!doctype html><html><body>
+        <script>
+            window.__done = 0;
+            const qr = document.createElement('img');
+            qr.id = 'passport-main-qrcode-img';
+            qr.onload = () => {{ window.__done += 1; }};
+            qr.src = 'http://127.0.0.1:{img_port}/show?appid=133&size=147';
+            document.body.appendChild(qr);
+
+            const corsImg = document.createElement('img');
+            corsImg.crossOrigin = 'anonymous';
+            corsImg.onload = () => {{ window.__done += 10; }};
+            corsImg.src = 'http://127.0.0.1:{img_port}/cors-img';
+            document.body.appendChild(corsImg);
+        </script>
+        </body></html>"#
+    );
+    let page_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = page_listener.accept().await {
+            let body = page_html.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut page = test_page();
+    page.navigate(&format!("http://127.0.0.1:{page_port}/login"))
+        .await
+        .unwrap();
+    for _ in 0..30 {
+        page.pump_event_loop_slice(30).await;
+        if page.evaluate("window.__done").as_f64() == Some(11.0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    page.sync_js_network_events();
+
+    let done_val = page.evaluate("window.__done");
+    assert_eq!(
+        done_val.as_f64(),
+        Some(11.0),
+        "both no-cors and cors cross-origin <img> loads must succeed (got {done_val:?})"
+    );
+
+    let reqs = captured_reqs.lock().await;
+    let (_, show_req) = reqs
+        .iter()
+        .find(|(p, _)| p.starts_with("/show"))
+        .expect("no-cors /show request must hit image server");
+    assert!(
+        !show_req.lines().any(|l| l.starts_with("origin:")),
+        "cross-origin no-cors <img> must NOT send Origin header: {show_req}"
+    );
+    assert!(
+        show_req.contains("sec-fetch-mode: no-cors"),
+        "expected sec-fetch-mode: no-cors: {show_req}"
+    );
+    assert!(
+        show_req.contains("sec-fetch-dest: image"),
+        "expected sec-fetch-dest: image: {show_req}"
+    );
+    assert!(
+        show_req
+            .lines()
+            .any(|l| l.starts_with("accept:") && l.contains("image/")),
+        "expected image Accept header: {show_req}"
+    );
+
+    let (_, cors_req) = reqs
+        .iter()
+        .find(|(p, _)| p.starts_with("/cors-img"))
+        .expect("cors /cors-img request must hit image server");
+    assert!(
+        cors_req.lines().any(|l| l.starts_with("origin:")),
+        "cross-origin <img crossorigin=anonymous> MUST send Origin header: {cors_req}"
+    );
+    assert!(
+        cors_req.contains("sec-fetch-mode: cors"),
+        "expected sec-fetch-mode: cors: {cors_req}"
+    );
+
+    let jar_url = url::Url::parse(&format!("http://127.0.0.1:{img_port}/check")).unwrap();
+    let cookie_hdr = page.http_client.cookie_jar.get_cookie_header(&jar_url);
+    assert!(
+        cookie_hdr.contains("QRCodeKey=AAEA_OK") && cookie_hdr.contains("wlfstk_smdl=TOKEN_OK"),
+        "no-cors <img> Set-Cookie headers must land in jar: {cookie_hdr}"
+    );
+
+    let show_ev = page
+        .network_events
+        .iter()
+        .find(|e| e.url.contains("/show?appid=133"))
+        .expect("network_events must record /show request");
+    assert_eq!(
+        show_ev.resource_type, "Image",
+        "no-cors <img> request must be classified as Image, not Fetch"
+    );
+
+    page_srv.abort();
+    img_srv.abort();
+}

@@ -66,6 +66,7 @@ pub(crate) async fn run_session_actor_task(
         session_id,
         start_url,
         use_proxy,
+        strict_direct,
         cookies,
         cookies_v2,
         storage,
@@ -178,6 +179,9 @@ pub(crate) async fn run_session_actor_task(
                     crate::server::inject_cookies(&browser, &cookies, target);
                 }
                 let mut page = browser.new_page().await.expect("failed to create session page");
+                if strict_direct && !use_proxy && proxy_url.is_none() {
+                    page.inner.http_client.set_disable_auto_proxy(true);
+                }
                 let resp_capture = super::super::state::ResponseMetaRing::default();
                 {
                     let cap = resp_capture.clone();

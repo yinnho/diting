@@ -26,8 +26,13 @@ pub struct SessionCreateRequest {
     /// caller guessing that name must not land on about:blank in silence.
     #[serde(default, alias = "start_url")]
     pub url: Option<String>,
+    /// Proxy preference:
+    /// - `Some(true)`: force every request through `DITING_PROXY`.
+    /// - `Some(false)`: strict direct — disable `diting_net::hedge` failover
+    ///   to proxy so single-session cookies never mix direct & proxy IPs.
+    /// - `None` (omitted): automatic per-host routing (`DITING_PROXY_MODE`).
     #[serde(default)]
-    pub use_proxy: bool,
+    pub use_proxy: Option<bool>,
     /// Cookies to inject before navigation. Entries are `"name=value"`
     /// strings or CDP-style objects `{"name","value","domain",...}` —
     /// browser-exported login state arrives in the object shape.
@@ -312,9 +317,12 @@ pub(crate) async fn session_create_handler(
         (None, None) => None,
         (w, h) => Some((w, h, req.mobile)),
     };
-    let id = mgr.create(
+    let use_proxy = req.use_proxy.unwrap_or(false);
+    let strict_direct = req.use_proxy == Some(false);
+    let id = mgr.create_with_strict_direct(
         req.url.as_deref(),
-        req.use_proxy,
+        use_proxy,
+        strict_direct,
         req.cookies,
         req.storage,
         req.ttl_secs,

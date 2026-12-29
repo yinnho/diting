@@ -845,10 +845,20 @@ pub(crate) fn ensure_raf_scheduled(
         let in_frame = rctx
             .get_index(scope, 6)
             .is_some_and(|v| v.boolean_value(scope));
+        let bg_level = crate::webidl::perf::timer_belt::timer_background_level(scope, global);
         let frame_ms = crate::document::raf_frame_ms(scope)
             .unwrap_or(RAF_FRAME_MS)
             .clamp(1, 1000);
-        let delay_ms = if last_ms >= 0.0 {
+        let delay_ms = if bg_level >= 2 {
+            // Deep-background idle tab (no command >= 2*background_after):
+            // throttle rAF + CSS animation + observer ticks to 0.2 Hz so
+            // long-lived idle keepalive sessions do not burn mobile CPU.
+            5_000
+        } else if bg_level >= 1 {
+            // Background idle tab: align rAF to 1 Hz and never bypass
+            // `setTimeout` via the immediate `_runAsMacrotask` fast path.
+            1_000
+        } else if last_ms >= 0.0 {
             let now_ms =
                 crate::webidl::dom::intersection_api::observer_cache::perf_now_ms(scope, global);
             if now_ms >= last_ms + f64::from(frame_ms) {

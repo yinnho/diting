@@ -3935,3 +3935,82 @@ async fn audit_round4_batch2_batch3_regressions() {
         ax.nodes
     );
 }
+
+#[tokio::test]
+async fn document_domain_relaxation_keeps_about_blank_and_srcdoc_iframes_accessible() {
+    let mut rt =
+        setup_runtime(r#"<!doctype html><html><body><iframe id="pre"></iframe></body></html>"#);
+    rt.set_url("https://detail.tmall.com/item.htm?id=770009334027");
+
+    let res = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const pre = document.getElementById('pre');
+                // Materialize the initial about:blank iframe before relaxing document.domain.
+                void pre.contentDocument;
+
+                document.domain = 'tmall.com';
+
+                // 1. Pre-existing initial about:blank iframe remains accessible (aliased origin).
+                const preDomain = pre.contentDocument && pre.contentDocument.domain;
+                const preEvalOk = pre.contentWindow.eval('2 + 3') === 5;
+
+                // 2. Newly created about:blank iframe after document.domain relaxation inherits it.
+                const post = document.createElement('iframe');
+                document.body.appendChild(post);
+                const postDomain = post.contentDocument && post.contentDocument.domain;
+                const postEvalOk = post.contentWindow.eval('6 * 7') === 42;
+
+                // 3. Newly created srcdoc iframe also inherits relaxed domain.
+                const sd = document.createElement('iframe');
+                sd.srcdoc = '<div id="ok">srcdoc-ok</div>';
+                document.body.appendChild(sd);
+                await new Promise(r => setTimeout(r, 25));
+                const sdDomain = sd.contentDocument && sd.contentDocument.domain;
+                const sdText = sd.contentWindow.document.getElementById('ok').textContent;
+
+                // 4. Opaque sandboxed iframe MUST remain blocked even after document.domain relaxation.
+                const sb = document.createElement('iframe');
+                sb.setAttribute('sandbox', 'allow-scripts');
+                sb.srcdoc = '<p>opaque</p>';
+                document.body.appendChild(sb);
+                await new Promise(r => setTimeout(r, 25));
+                let sbErr = '';
+                try {
+                    void sb.contentWindow.document;
+                } catch (e) {
+                    sbErr = e && e.name ? e.name : String(e);
+                }
+
+                return {
+                    docDomain: document.domain,
+                    preDomain,
+                    preEvalOk,
+                    postDomain,
+                    postEvalOk,
+                    sdDomain,
+                    sdText,
+                    sbDocNull: sb.contentDocument === null,
+                    sbErr,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = res
+        .value
+        .expect("document.domain iframe test returned value");
+    assert_eq!(v["docDomain"], "tmall.com", "{v}");
+    assert_eq!(v["preDomain"], "tmall.com", "{v}");
+    assert_eq!(v["preEvalOk"], true, "{v}");
+    assert_eq!(v["postDomain"], "tmall.com", "{v}");
+    assert_eq!(v["postEvalOk"], true, "{v}");
+    assert_eq!(v["sdDomain"], "tmall.com", "{v}");
+    assert_eq!(v["sdText"], "srcdoc-ok", "{v}");
+    assert_eq!(v["sbDocNull"], true, "{v}");
+    assert_eq!(v["sbErr"], "SecurityError", "{v}");
+}

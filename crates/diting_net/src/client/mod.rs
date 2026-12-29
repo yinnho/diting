@@ -334,6 +334,9 @@ pub struct HttpClient {
     /// responses carrying `Content-Disposition: attachment` drop the wire stream
     /// at header stage instead of buffering the body in RAM.
     pub(crate) deny_attachment_body: Arc<std::sync::atomic::AtomicBool>,
+    /// When true (explicit `use_proxy: false`), disable automatic proxy
+    /// routing and `diting_net::hedge` proxy failover for this client.
+    disable_auto_proxy: std::sync::atomic::AtomicBool,
     /// When true (set by `clone_fresh_pool`), bypass process-global shared
     /// connection pools so a request running on an auxiliary `current_thread`
     /// Tokio runtime (sync XHR / `importScripts`) never shares an HTTP/2
@@ -401,6 +404,7 @@ impl HttpClient {
             insecure_client: tokio::sync::OnceCell::new(),
             insecure_direct_client: tokio::sync::OnceCell::new(),
             deny_attachment_body: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            disable_auto_proxy: std::sync::atomic::AtomicBool::new(false),
             fresh_pool: false,
         }
     }
@@ -507,6 +511,7 @@ impl HttpClient {
             insecure_client: tokio::sync::OnceCell::new(),
             insecure_direct_client: tokio::sync::OnceCell::new(),
             deny_attachment_body: self.deny_attachment_body.clone(),
+            disable_auto_proxy: std::sync::atomic::AtomicBool::new(self.auto_proxy_disabled()),
             fresh_pool: true,
         }
     }
@@ -544,6 +549,18 @@ impl HttpClient {
 
     pub fn is_offline(&self) -> bool {
         self.offline.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Pin strict-direct posture (`use_proxy: false`): disables env auto-proxy
+    /// and `diting_net::hedge` failover to proxy on this client and its clones.
+    pub fn set_disable_auto_proxy(&self, disable: bool) {
+        self.disable_auto_proxy
+            .store(disable, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn auto_proxy_disabled(&self) -> bool {
+        self.disable_auto_proxy
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Pin a per-client canonical `file://` jail directory (never modifies
@@ -726,9 +743,10 @@ impl HttpClient {
             }
             return Ok((*self.get_client_for(&u).await.0).clone());
         }
-        if self.proxy_url.is_some() {
-            // Explicitly bypassed by `proxy_bypass_list`: go direct (never auto-proxy).
-            return Ok((*self.get_client_for(&u).await.0).clone());
+        if self.proxy_url.is_some() || self.auto_proxy_disabled() {
+            // Explicitly bypassed by `proxy_bypass_list` or strict direct (`use_proxy: false`):
+            // always go direct and never fall back to auto-proxy.
+            return Ok((*self.get_direct_client().await).clone());
         }
         let (client, via_proxy) = self.get_client_for(&u).await;
         if !via_proxy {

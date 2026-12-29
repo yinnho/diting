@@ -553,6 +553,10 @@ pub(super) struct BrowserSession {
     /// Remembered so session_clone can reproduce the egress path (a login
     /// behind a proxy breaks when the clone egresses directly).
     pub(super) use_proxy: bool,
+    /// True when caller explicitly passed `use_proxy: false`: disables
+    /// `diting_net::hedge` failover to env proxy so domestic single-session
+    /// cookies never mix direct CN and proxy egress IPs.
+    pub(super) strict_direct: bool,
     /// Login state (cookies + web storage + viewport + dialog policy) is
     /// snapshotted to the local store after every command, and the session
     /// revives under the same id from that snapshot after an idle eviction
@@ -619,6 +623,7 @@ pub(crate) struct DormantSession {
     /// on a fresh dedicated worker directly from the account store.
     pub(super) account: Option<(String, String)>,
     pub(super) use_proxy: bool,
+    pub(super) strict_direct: bool,
     pub(super) zombie_revives: u8,
 }
 

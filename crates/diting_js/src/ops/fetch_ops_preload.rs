@@ -624,15 +624,17 @@ pub(crate) async fn populate_browser_hop_headers(
     referrer_init: &str,
 ) {
     let is_navigate_mode = mode == "navigate";
+    let is_no_cors_mode = mode.eq_ignore_ascii_case("no-cors");
     let method_needs_origin = *current_method != diting_net::wire::Method::GET
         && *current_method != diting_net::wire::Method::HEAD;
-    // Fetch §4.5: GET/HEAD navigations (`<iframe src="...">` and their 3xx
-    // redirect hops) never carry an `Origin` header — neither the parent
-    // origin nor `Origin: null` after a cross-origin redirect. Sending
-    // `Origin: null` on GET `/rest/infra/sts` breaks same-site SSO redirect
-    // chains. Non-GET/HEAD iframe form POSTs still carry `Origin` until
-    // downgraded to GET.
-    let should_send_origin = if is_navigate_mode {
+    // Fetch §4.5 ("HTTP-network-or-cache fetch"): GET/HEAD navigations and
+    // `no-cors` subresources (e.g. `<img src="//qr.m.jd.com/show">` without
+    // `crossorigin`, CSS `url(...)`, `fetch(u, { mode: 'no-cors' })`) never
+    // carry an `Origin` header — neither the page origin nor `Origin: null`.
+    // Sending `Origin` on cross-origin `no-cors` GET breaks CORS-branching
+    // endpoints (such as JD QR login omitting `QRCodeKey`/`wlfstk_smdl`) and
+    // SSO redirect chains. Non-GET/HEAD requests still carry `Origin`.
+    let should_send_origin = if is_navigate_mode || is_no_cors_mode {
         method_needs_origin
     } else {
         (method_needs_origin && redirects_followed == 0)
@@ -664,8 +666,13 @@ pub(crate) async fn populate_browser_hop_headers(
         ever_crossed_origin,
     );
     let sec_fetch_mode = if mode.is_empty() { "cors" } else { mode };
+    let is_image_dest = hop_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("sec-fetch-dest") && v.trim().eq_ignore_ascii_case("image")
+    });
     let default_accept = if is_navigate_mode {
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+    } else if is_image_dest {
+        "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
     } else {
         "*/*"
     };
