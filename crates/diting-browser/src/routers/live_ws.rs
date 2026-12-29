@@ -27,9 +27,9 @@ use diting::diting_js::{
 use crate::ws_upgrade::{Message, WebSocket};
 #[cfg(feature = "screenshot")]
 use serde::Deserialize;
-#[cfg(feature = "screenshot")]
+#[cfg(any(feature = "screenshot", test))]
 use serde_json::json;
-#[cfg(feature = "screenshot")]
+#[cfg(any(feature = "screenshot", test))]
 use std::time::{Duration, Instant};
 
 /// Fast post-input visual feedback interval (~60 Hz ceiling when settling).
