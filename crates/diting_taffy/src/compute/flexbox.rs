@@ -2256,21 +2256,23 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
         //    The space used by the items and the sums of the unfrozen items' flex factors
         //    (both needed for step b) are computed in the same pass.
 
-        let mut all_frozen = true;
+        let mut unfrozen_count: usize = 0;
         let mut items_space: f32 = 0.0;
+        let mut sum_abs_basis: f32 = 0.0;
         let mut sum_flex_grow: f32 = 0.0;
         let mut sum_flex_shrink: f32 = 0.0;
         for child in line.items.iter() {
             if child.frozen {
                 items_space += child.outer_target_size.main(constants.dir);
             } else {
-                all_frozen = false;
+                unfrozen_count += 1;
                 items_space += child.flex_basis + child.margin.main_axis_sum(constants.dir);
+                sum_abs_basis += child.flex_basis.abs();
                 sum_flex_grow += child.flex_grow;
                 sum_flex_shrink += child.flex_shrink;
             }
         }
-        if all_frozen {
+        if unfrozen_count == 0 {
             break;
         }
 
@@ -2389,10 +2391,18 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
         //    - Negative
         //        Freeze all the items with max violations.
 
+        // Violations that cancel each other out rarely add up to exactly zero in f32
+        // (DioxusLabs/taffy#1544). Scale by max(|used_space|, sum(|flex_basis|)) + |free_space|
+        // so compensating negative margins cannot shrink the tolerance below target_size ULPs,
+        // and bound per-item tolerance to tolerance / (2 * n) so at least one item always freezes.
+        let tolerance =
+            2.0 * f32::EPSILON * (used_space.abs().max(sum_abs_basis) + free_space.abs());
+        let item_tolerance = tolerance / (2 * unfrozen_count) as f32;
+
         for child in line.items.iter_mut().filter(|child| !child.frozen) {
             match total_violation {
-                v if v > 0.0 => child.frozen = child.violation > 0.0,
-                v if v < 0.0 => child.frozen = child.violation < 0.0,
+                v if v > tolerance => child.frozen = child.violation > item_tolerance,
+                v if v < -tolerance => child.frozen = child.violation < -item_tolerance,
                 _ => child.frozen = true,
             }
         }
@@ -4003,5 +4013,95 @@ impl AlgoConstants {
             x: x ^ self.layout_direction.is_rtl(),
             y,
         }
+    }
+}
+
+#[cfg(all(test, feature = "taffy_tree"))]
+mod flex_violation_rounding_tests {
+    use crate::prelude::*;
+
+    fn row_widths(
+        container_width: f32,
+        items: &[(f32, f32, f32, Option<f32>, f32)],
+    ) -> crate::sys::Vec<f32> {
+        let mut taffy: TaffyTree<()> = TaffyTree::new();
+        taffy.disable_rounding();
+        let children: crate::sys::Vec<_> = items
+            .iter()
+            .map(|&(flex_basis, flex_shrink, min_width, max_width, margin_left)| {
+                taffy
+                    .new_leaf(Style {
+                        flex_basis: length(flex_basis),
+                        flex_shrink,
+                        min_size: Size {
+                            width: length(min_width),
+                            height: auto(),
+                        },
+                        max_size: Size {
+                            width: max_width.map_or(auto(), length),
+                            height: auto(),
+                        },
+                        margin: Rect {
+                            left: length(margin_left),
+                            right: length(0.0),
+                            top: length(0.0),
+                            bottom: length(0.0),
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let root = taffy
+            .new_with_children(
+                Style {
+                    size: Size {
+                        width: length(container_width),
+                        height: length(10.0),
+                    },
+                    ..Default::default()
+                },
+                &children,
+            )
+            .unwrap();
+        taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        children
+            .iter()
+            .map(|&child| taffy.layout(child).unwrap().size.width)
+            .collect()
+    }
+
+    #[test]
+    fn cancelling_flex_violations_freeze_cleanly_including_negative_margins() {
+        // DioxusLabs/taffy#1544 base repro
+        let w1 = row_widths(
+            72.0,
+            &[(168.0, 0.7, 72.0, None, 0.0), (16.0, 1.0, 0.0, Some(0.0), 0.0)],
+        );
+        assert!((w1[0] - 72.0).abs() < 0.01 && w1[1].abs() < 0.01, "{w1:?}");
+
+        // Item shrinking to exact zero without violation
+        let w2 = row_widths(
+            116.0,
+            &[
+                (9.2, 0.6, 0.0, None, 0.0),
+                (52.2, 0.2, 120.6, None, 0.0),
+                (279.1, 0.4, 0.0, None, 0.0),
+            ],
+        );
+        assert!(
+            w2[0].abs() < 0.01 && (w2[1] - 120.6).abs() < 0.01 && (w2[2] - 161.94).abs() < 0.01,
+            "{w2:?}"
+        );
+
+        // Large flex_basis paired with compensating negative margin
+        let w3 = row_widths(
+            72.0,
+            &[
+                (10_000.0, 0.7, 9_904.0, None, -9_832.0),
+                (16.0, 1.0, 0.0, Some(0.0), 0.0),
+            ],
+        );
+        assert!((w3[0] - 9_904.0).abs() < 0.01 && w3[1].abs() < 0.01, "{w3:?}");
     }
 }
