@@ -1,5 +1,8 @@
 use diting_dom::{DomReadView, NodeData, NodeId, parse_html};
-use diting_html2md::{Converter, Dom, NodeKind, Options, convert, parse_srcset};
+use diting_html2md::{
+    Converter, Dom, NodeKind, Options, chunk_cited_markdown, convert, fold_reference_links,
+    parse_srcset,
+};
 
 struct ViewDom<'a> {
     view: &'a DomReadView<'a>,
@@ -686,4 +689,51 @@ fn html_fallback_preserves_multiline_transcript_and_br_breaks_in_prose_cells() {
         compact.contains("<td rowspan=\"2\">Alice CEO</td>") && !compact.contains("<br>"),
         "compact data-table cell with 1 <br> should stay clean single-line:\n{compact}"
     );
+}
+
+#[test]
+fn aligned_table_chunks_keep_headers_and_cited_urls() {
+    let rows: String = (1..=80)
+        .map(|n| {
+            format!(
+                "<tr><td><a href='https://example.com/endpoint-{n}'>endpoint-{n}</a></td><td>region-{}</td><td>{} per minute</td></tr>",
+                n % 5,
+                100 + n
+            )
+        })
+        .collect();
+    let markdown = md(&format!(
+        "<h2>Limits</h2><table><thead><tr><th align='left'>Endpoint</th><th align='center'>Region</th><th align='right'>Rate limit</th></tr></thead><tbody>{rows}</tbody></table>"
+    ));
+    let head = "| Endpoint | Region | Rate limit |\n| :--- | :---: | ---: |\n";
+    assert!(markdown.contains(head), "{markdown}");
+
+    let chunks = chunk_cited_markdown(&fold_reference_links(&markdown), 2000);
+    assert!(chunks.len() > 1, "table must be split");
+    for chunk in &chunks {
+        assert!(
+            chunk.text.contains(head),
+            "chunk {} has no table header:\n{}",
+            chunk.index,
+            chunk.text
+        );
+    }
+    for n in 1..=80 {
+        let row = format!(
+            "| [endpoint-{n}][{n}] | region-{} | {} per minute |",
+            n % 5,
+            100 + n
+        );
+        let url = format!("[{n}]: https://example.com/endpoint-{n}");
+        let holders: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| chunk.text.lines().any(|line| line == row))
+            .collect();
+        assert_eq!(holders.len(), 1, "row {n} must be whole in one chunk");
+        assert!(
+            holders[0].text.lines().any(|line| line == url),
+            "chunk {} cites [{n}] without its URL",
+            holders[0].index
+        );
+    }
 }

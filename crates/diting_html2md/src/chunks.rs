@@ -331,19 +331,13 @@ fn is_gfm_table_separator(line: &str) -> bool {
     {
         return false;
     }
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
     let mut cells = 0usize;
     for cell in inner.split('|') {
         let c = cell.trim();
-        let dashes = c
-            .strip_prefix(':')
-            .unwrap_or(c)
-            .strip_suffix(':')
-            .unwrap_or(c);
+        let dashes = c.strip_prefix(':').unwrap_or(c);
+        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
         if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
             return false;
         }
