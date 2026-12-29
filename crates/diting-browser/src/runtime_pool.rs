@@ -60,6 +60,15 @@ impl Drop for V8WorkerThreadGuard {
     }
 }
 
+/// Per-session launch overrides applied to `Page` BEFORE the initial
+/// `start_url` navigation (user-agent, native geolocation, viewport/mobile).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionOverrides {
+    pub(crate) user_agent: Option<String>,
+    pub(crate) geolocation: Option<(f64, f64, f64)>,
+    pub(crate) viewport: Option<(Option<u32>, Option<u32>, bool)>,
+}
+
 /// Owned parameters required to start one [`crate::session::run_session_actor_task`]
 /// on an isolate worker thread.
 pub(crate) struct SessionLaunch {
@@ -71,6 +80,7 @@ pub(crate) struct SessionLaunch {
     pub(crate) cookies_v2: Vec<diting::diting_net::cookies::CookieInfo>,
     pub(crate) storage: Option<Value>,
     pub(crate) account: Option<(String, String)>,
+    pub(crate) overrides: SessionOverrides,
     pub(crate) cookie_jar: Option<Arc<diting::diting_net::CookieJar>>,
     pub(crate) http_cache: Option<Arc<diting::diting_net::HttpCache>>,
     pub(crate) origin_ctx: Option<diting::SharedOriginContext>,

@@ -656,6 +656,7 @@ pub(crate) async fn populate_browser_hop_headers(
     };
     let effective_ua = ua_override.clone().unwrap_or(client_ua);
     let (sec_ch_ua, sec_ch_ua_platform) = diting_net::client::derive_client_hints(&effective_ua);
+    let sec_ch_ua_mobile = diting_net::chrome_headers::derive_sec_ch_ua_mobile(&effective_ua);
     if ua_override.is_none() {
         hop_headers.insert("user-agent".into(), effective_ua);
     }
@@ -702,7 +703,7 @@ pub(crate) async fn populate_browser_hop_headers(
     };
     for (name, value) in [
         ("sec-ch-ua", sec_ch_ua),
-        ("sec-ch-ua-mobile", "?0".to_string()),
+        ("sec-ch-ua-mobile", sec_ch_ua_mobile.to_string()),
         ("sec-ch-ua-platform", sec_ch_ua_platform),
         ("accept", default_accept.to_string()),
         ("accept-language", default_accept_lang),

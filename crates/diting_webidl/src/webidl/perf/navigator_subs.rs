@@ -149,35 +149,94 @@ webidl_cb!(pub(crate) fn cb_sub_method(scope, args, mut rv) {
             rv_opt(&mut rv, promise_reject(scope, global, err));
         }
         11 => {
-            let lat = 50.1109 + (fp_rand(scope, global, 500) - 0.5) * 0.1;
-            let lon = 8.6821 + (fp_rand(scope, global, 501) - 0.5) * 0.1;
-            let acc = 10.0 + fp_rand(scope, global, 502) * 40.0;
-            let a0 = v8::Number::new(scope, lat).into();
-            let a1 = v8::Number::new(scope, lon).into();
-            let a2 = v8::Number::new(scope, acc).into();
-            let pos = priv_call(scope, global, b"diting#g:makeGeolocationPosition",
-                &[a0, a1, a2],
-            )
-            .unwrap_or_else(|| v8::undefined(scope).into());
-            if let Some(cb) = as_fn(args.get(0)) {
-                let _ = cb.call(scope, global.into(), &[pos]);
-            }
-        }
-        12 => {
-            if let Some(cb) = as_fn(args.get(0)) {
-                let lat = 50.1109 + (fp_rand(scope, global, 503) - 0.5) * 0.1;
-                let lon = 8.6821 + (fp_rand(scope, global, 504) - 0.5) * 0.1;
-                let acc = 10.0 + fp_rand(scope, global, 505) * 40.0;
+            if let Some(geo) =
+                crate::webidl::core::v8_util::priv_get_arr(scope, global, b"diting#g:geo_override")
+            {
+                let lat = geo
+                    .get_index(scope, 0)
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0);
+                let lon = geo
+                    .get_index(scope, 1)
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0);
+                let acc = geo
+                    .get_index(scope, 2)
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(20.0);
                 let a0 = v8::Number::new(scope, lat).into();
                 let a1 = v8::Number::new(scope, lon).into();
                 let a2 = v8::Number::new(scope, acc).into();
-                let pos = priv_call(scope, global, b"diting#g:makeGeolocationPosition",
+                let pos = priv_call(
+                    scope,
+                    global,
+                    b"diting#g:makeGeolocationPosition",
                     &[a0, a1, a2],
                 )
                 .unwrap_or_else(|| v8::undefined(scope).into());
-                let _ = cb.call(scope, global.into(), &[pos]);
+                if let Some(cb) = as_fn(args.get(0)) {
+                    let _ = cb.call(scope, global.into(), &[pos]);
+                }
+            } else if let Some(err_cb) = as_fn(args.get(1)) {
+                let err_obj = v8::Object::new(scope);
+                let c1 = v8::Integer::new(scope, 1).into();
+                let c2 = v8::Integer::new(scope, 2).into();
+                let c3 = v8::Integer::new(scope, 3).into();
+                let msg = v8_str(scope, "User denied Geolocation").into();
+                set_prop(scope, err_obj, "code", c1);
+                set_prop(scope, err_obj, "message", msg);
+                set_prop(scope, err_obj, "PERMISSION_DENIED", c1);
+                set_prop(scope, err_obj, "POSITION_UNAVAILABLE", c2);
+                set_prop(scope, err_obj, "TIMEOUT", c3);
+                let _ = err_cb.call(scope, global.into(), &[err_obj.into()]);
             }
-            rv.set_int32(0);
+        }
+        12 => {
+            if let Some(geo) =
+                crate::webidl::core::v8_util::priv_get_arr(scope, global, b"diting#g:geo_override")
+            {
+                if let Some(cb) = as_fn(args.get(0)) {
+                    let lat = geo
+                        .get_index(scope, 0)
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    let lon = geo
+                        .get_index(scope, 1)
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    let acc = geo
+                        .get_index(scope, 2)
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(20.0);
+                    let a0 = v8::Number::new(scope, lat).into();
+                    let a1 = v8::Number::new(scope, lon).into();
+                    let a2 = v8::Number::new(scope, acc).into();
+                    let pos = priv_call(
+                        scope,
+                        global,
+                        b"diting#g:makeGeolocationPosition",
+                        &[a0, a1, a2],
+                    )
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                    let _ = cb.call(scope, global.into(), &[pos]);
+                }
+                rv.set_int32(1);
+            } else {
+                if let Some(err_cb) = as_fn(args.get(1)) {
+                    let err_obj = v8::Object::new(scope);
+                    let c1 = v8::Integer::new(scope, 1).into();
+                    let c2 = v8::Integer::new(scope, 2).into();
+                    let c3 = v8::Integer::new(scope, 3).into();
+                    let msg = v8_str(scope, "User denied Geolocation").into();
+                    set_prop(scope, err_obj, "code", c1);
+                    set_prop(scope, err_obj, "message", msg);
+                    set_prop(scope, err_obj, "PERMISSION_DENIED", c1);
+                    set_prop(scope, err_obj, "POSITION_UNAVAILABLE", c2);
+                    set_prop(scope, err_obj, "TIMEOUT", c3);
+                    let _ = err_cb.call(scope, global.into(), &[err_obj.into()]);
+                }
+                rv.set_int32(0);
+            }
         }
         13 => {
             if let Some(cb) = as_fn(args.get(0)) {
@@ -261,6 +320,16 @@ webidl_cb!(pub(crate) fn cb_sub_method(scope, args, mut rv) {
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
             let state = match name.as_str() {
+                "geolocation"
+                    if crate::webidl::core::v8_util::priv_get_arr(
+                        scope,
+                        global,
+                        b"diting#g:geo_override",
+                    )
+                    .is_some() =>
+                {
+                    "granted"
+                }
                 "clipboard-write"
                 | "background-sync"
                 | "periodic-background-sync"

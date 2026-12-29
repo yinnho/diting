@@ -269,6 +269,9 @@ pub struct Page {
     /// navigation, which rebuilds the realm, replays it. Empty means the
     /// bootstrap's language-derived zone.
     timezone_override: Option<String>,
+    /// Native `navigator.geolocation` override `(latitude, longitude, accuracy)`
+    /// replayed across navigations (`None` = no default coordinates; deny).
+    geolocation_override: Option<(f64, f64, f64)>,
     /// CDP `Emulation.setLocaleOverride` (#153). Lives on the Page so a
     /// navigation, which rebuilds the realm, replays it. It pins Intl's
     /// default locale only — navigator.language stays with the language
@@ -576,6 +579,7 @@ impl Page {
             emulated_media: None,
             touch_override: None,
             timezone_override: None,
+            geolocation_override: None,
             locale_override: None,
             fp_seed: u64::from_be_bytes(uuid::Uuid::new_v4().into_bytes()[..8].try_into().unwrap()),
             callbacks: Arc::new(diting_net::CallbackRegistry::new()),

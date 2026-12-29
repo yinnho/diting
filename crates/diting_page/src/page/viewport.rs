@@ -189,6 +189,20 @@ impl Page {
         }
     }
 
+    /// Pin or clear the native `navigator.geolocation` override for this page.
+    /// Replay happens in `init_js` so the override persists across navigations.
+    pub fn set_geolocation_override(&mut self, geo: Option<(f64, f64, f64)>) {
+        self.geolocation_override = geo;
+        self.apply_geolocation_override();
+    }
+
+    pub(super) fn apply_geolocation_override(&mut self) {
+        let geo = self.geolocation_override;
+        if let Some(js) = &mut self.js {
+            js.set_geolocation(geo);
+        }
+    }
+
     /// Pin `Emulation.setLocaleOverride` (#153). `None` clears back to the
     /// persona language. The effect face is `globalThis.__diting_locale` —
     /// a pin the bootstrap's `__ditingLocaleArg` reads ahead of the persona

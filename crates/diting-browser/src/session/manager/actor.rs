@@ -71,6 +71,7 @@ pub(crate) async fn run_session_actor_task(
         cookies_v2,
         storage,
         account,
+        overrides,
         cookie_jar,
         http_cache,
         origin_ctx,
@@ -223,17 +224,14 @@ pub(crate) async fn run_session_actor_task(
                     page.inner.proxy_url = proxy_url;
                 }
 
-                // Replay log: every page-changing action this session took,
-                // in order. In-memory only, dies with the session; exported
-                // explicitly via the Export command. Declared before the
-                // initial navigation below (which moves start_url).
-                let recorder: Vec<RecordedAction> = vec![RecordedAction::Create {
+                let mut recorder: Vec<RecordedAction> = vec![RecordedAction::Create {
                     url: start_url.clone(),
                     use_proxy,
                     cookies: cookies.clone(),
                     storage: storage.clone(),
                     account: account.as_ref().map(|(_, name)| name.clone()),
                 }];
+                helpers::apply_launch_overrides(&mut page, overrides, &mut recorder).await;
 
                 // Ring buffer of recent page console output, fed by
                 // drain_console after every command (see Console command).

@@ -2965,6 +2965,72 @@ async fn empty_user_agent_override_puts_the_pages_own_back() {
     assert_eq!((spoken(&mut p), wire(&p)), (own.0, own.1));
 }
 
+/// Native `navigator.geolocation` must NOT fabricate hardcoded coordinates (old
+/// Frankfurt 50.1109, 8.6821 default) when no override is configured: default
+/// calls invoke the error callback with `PERMISSION_DENIED` (code 1), while an
+/// explicit `set_geolocation_override` returns those exact coordinates natively,
+/// moves `permissions.query({name:'geolocation'})` to `"granted"`, and survives
+/// navigations.
+#[tokio::test(flavor = "current_thread")]
+async fn geolocation_denies_by_default_and_native_override_survives_navigation() {
+    let _g = net_test_guard();
+    let port = local_http_server(vec![
+        ("/a", 200, "<html></html>".into()),
+        ("/b", 200, "<html></html>".into()),
+    ]);
+    let probe = r#"(() => {
+        window.__geoOut = null;
+        let errSeen = null;
+        let okSeen = null;
+        navigator.geolocation.getCurrentPosition(
+            (pos) => { okSeen = [pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy]; },
+            (err) => { errSeen = { code: err.code, msg: err.message, pd: err.PERMISSION_DENIED }; }
+        );
+        const fnStr = Function.prototype.toString.call(navigator.geolocation.getCurrentPosition);
+        navigator.permissions.query({ name: 'geolocation' }).then((st) => {
+            window.__geoOut = JSON.stringify({ okSeen, errSeen, perm: st.state, fnStr });
+        });
+    })()"#;
+
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/a"))
+        .await
+        .unwrap();
+    let _ = p.evaluate(probe);
+    p.pump_event_loop_slice(50).await;
+    let def: serde_json::Value =
+        serde_json::from_str(p.evaluate("window.__geoOut").as_str().unwrap()).unwrap();
+    assert!(
+        def["okSeen"].is_null(),
+        "default must not fabricate coords: {def}"
+    );
+    assert_eq!(def["errSeen"]["code"], 1);
+    assert_eq!(def["perm"], "prompt");
+    assert!(def["fnStr"].as_str().unwrap().contains("[native code]"));
+
+    p.set_geolocation_override(Some((32.0603, 118.7969, 15.0)));
+    p.navigate(&format!("http://127.0.0.1:{port}/b"))
+        .await
+        .unwrap();
+    let _ = p.evaluate(probe);
+    p.pump_event_loop_slice(50).await;
+    let ov: serde_json::Value =
+        serde_json::from_str(p.evaluate("window.__geoOut").as_str().unwrap()).unwrap();
+    assert_eq!(ov["okSeen"], serde_json::json!([32.0603, 118.7969, 15]));
+    assert!(ov["errSeen"].is_null());
+    assert_eq!(ov["perm"], "granted");
+    assert!(ov["fnStr"].as_str().unwrap().contains("[native code]"));
+
+    p.set_geolocation_override(None);
+    let _ = p.evaluate(probe);
+    p.pump_event_loop_slice(50).await;
+    let cleared: serde_json::Value =
+        serde_json::from_str(p.evaluate("window.__geoOut").as_str().unwrap()).unwrap();
+    assert!(cleared["okSeen"].is_null());
+    assert_eq!(cleared["errSeen"]["code"], 1);
+    assert_eq!(cleared["perm"], "prompt");
+}
+
 /// #151 (obscura#1101 absorption): touch emulation swaps the capability
 /// face only — pointer/hover answers + maxTouchPoints — never the
 /// viewport, and survives navigation + viewport re-pins.

@@ -1756,7 +1756,7 @@ mod tests {
                 vec![],
                 None,
                 None,
-                None,
+                crate::runtime_pool::SessionOverrides::default(),
                 false,
                 false,
                 None,
@@ -1807,5 +1807,23 @@ mod tests {
             serde_json::from_value(json!({ "url": "https://example.com", "use_proxy": true }))
                 .unwrap();
         assert_eq!(explicit_true.use_proxy, Some(true));
+    }
+
+    #[test]
+    fn session_create_request_accepts_geolocation_and_mobile_user_agent() {
+        let req: crate::routers::sessions::SessionCreateRequest = serde_json::from_value(json!({
+            "url": "https://h5.ele.me/",
+            "use_proxy": false,
+            "mobile": true,
+            "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+            "geolocation": { "latitude": 32.0603, "longitude": 118.7969, "accuracy": 25.0 }
+        }))
+        .unwrap();
+        assert!(req.mobile);
+        assert!(req.user_agent.as_deref().unwrap().contains("iPhone"));
+        let geo = req.geolocation.expect("geolocation parsed");
+        assert_eq!(geo.latitude, 32.0603);
+        assert_eq!(geo.longitude, 118.7969);
+        assert_eq!(geo.accuracy, Some(25.0));
     }
 }

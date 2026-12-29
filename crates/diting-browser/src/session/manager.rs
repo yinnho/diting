@@ -623,7 +623,10 @@ impl SessionManager {
             cookies,
             storage,
             ttl_secs,
-            pin_viewport,
+            pool::SessionOverrides {
+                viewport: pin_viewport,
+                ..Default::default()
+            },
             keepalive,
             persistent,
             account,
@@ -639,7 +642,7 @@ impl SessionManager {
         cookies: Vec<String>,
         storage: Option<Value>,
         ttl_secs: Option<u64>,
-        pin_viewport: Option<(Option<u32>, Option<u32>, bool)>,
+        overrides: pool::SessionOverrides,
         keepalive: bool,
         persistent: bool,
         account: Option<(String, String)>,
@@ -654,7 +657,7 @@ impl SessionManager {
             Vec::new(),
             storage,
             ttl_secs,
-            pin_viewport,
+            overrides,
             keepalive,
             persistent,
             account,
@@ -697,7 +700,7 @@ impl SessionManager {
             Vec::new(),
             None,
             None,
-            None,
+            pool::SessionOverrides::default(),
             true,
             false,
             None,
@@ -724,7 +727,7 @@ impl SessionManager {
         cookies_v2: Vec<diting::diting_net::cookies::CookieInfo>,
         storage: Option<Value>,
         ttl_secs: Option<u64>,
-        pin_viewport: Option<(Option<u32>, Option<u32>, bool)>,
+        overrides: pool::SessionOverrides,
         keepalive: bool,
         persistent: bool,
         account: Option<(String, String)>,
@@ -807,6 +810,7 @@ impl SessionManager {
             cookies_v2,
             storage,
             account: account.clone(),
+            overrides,
             cookie_jar,
             http_cache,
             origin_ctx,
@@ -867,19 +871,6 @@ impl SessionManager {
                 zombie_revives: 0,
             },
         );
-        // Fire-and-forget viewport pin: it queues ahead of anything the
-        // caller can send (the id is returned only after this enqueue), and
-        // the thread applies it right after its initial navigation. The
-        // override lives on the Page, so it survives every later navigation.
-        if let Some((w, h, mobile)) = pin_viewport {
-            let (tx, _rx) = oneshot::channel();
-            let _ = cmd_tx.try_send(SessionCommand::Viewport {
-                width: w,
-                height: h,
-                mobile,
-                reply: tx,
-            });
-        }
         true
     }
 

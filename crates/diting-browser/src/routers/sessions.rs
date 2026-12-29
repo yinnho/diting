@@ -19,6 +19,14 @@ pub(crate) use super::sessions_accounts_qr::{
 // Session API types
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct SessionGeolocation {
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(default)]
+    pub accuracy: Option<f64>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SessionCreateRequest {
     /// Initial URL: creation navigates here before the session id is usable
@@ -81,6 +89,17 @@ pub struct SessionCreateRequest {
     /// `DITING_PERSONA_OS=mac`), the engine pins the Mac fleet Chrome.
     #[serde(default)]
     pub persona_ua: Option<String>,
+    /// Explicit per-session User-Agent override applied BEFORE the initial
+    /// navigation (overrides both default and stored account persona for this
+    /// session, e.g. mobile iPhone/Android H5 pages).
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    /// Optional explicit geolocation `{ latitude, longitude, accuracy? }`
+    /// injected natively into `navigator.geolocation` before navigation.
+    /// When omitted, `navigator.geolocation` denies instead of fabricating
+    /// coordinates.
+    #[serde(default)]
+    pub geolocation: Option<SessionGeolocation>,
 }
 
 #[derive(Debug, Serialize)]
@@ -290,6 +309,42 @@ pub(crate) async fn session_create_handler(
             req.cookies.len()
         )));
     }
+    let user_agent = match req
+        .user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(ua) if ua.len() > 4096 || ua.contains(['\r', '\n', '\0']) => {
+            return Err(AppError::BadRequest(
+                "invalid user_agent header value".to_string(),
+            ));
+        }
+        Some(ua) => Some(ua.to_string()),
+    };
+    let geolocation = match req.geolocation {
+        None => None,
+        Some(g) => {
+            let acc = g.accuracy.unwrap_or(20.0);
+            if !g.latitude.is_finite() || !(-90.0..=90.0).contains(&g.latitude) {
+                return Err(AppError::BadRequest(
+                    "geolocation.latitude must be finite and in -90..=90".to_string(),
+                ));
+            }
+            if !g.longitude.is_finite() || !(-180.0..=180.0).contains(&g.longitude) {
+                return Err(AppError::BadRequest(
+                    "geolocation.longitude must be finite and in -180..=180".to_string(),
+                ));
+            }
+            if !acc.is_finite() || acc < 0.0 {
+                return Err(AppError::BadRequest(
+                    "geolocation.accuracy must be finite and >= 0".to_string(),
+                ));
+            }
+            Some((g.latitude, g.longitude, acc))
+        }
+    };
     let account = match req.account.as_deref() {
         None => None,
         Some(name) => {
@@ -314,8 +369,14 @@ pub(crate) async fn session_create_handler(
         req.width.map(|w| w.clamp(1, 16384)),
         req.height.map(|h| h.clamp(1, 16384)),
     ) {
-        (None, None) => None,
+        (None, None) if !req.mobile => None,
+        (None, None) => Some((Some(390), Some(844), true)),
         (w, h) => Some((w, h, req.mobile)),
+    };
+    let overrides = crate::runtime_pool::SessionOverrides {
+        user_agent,
+        geolocation,
+        viewport: pin,
     };
     let use_proxy = req.use_proxy.unwrap_or(false);
     let strict_direct = req.use_proxy == Some(false);
@@ -326,7 +387,7 @@ pub(crate) async fn session_create_handler(
         req.cookies,
         req.storage,
         req.ttl_secs,
-        pin,
+        overrides,
         req.keepalive,
         req.persistent,
         account,

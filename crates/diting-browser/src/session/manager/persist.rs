@@ -348,7 +348,10 @@ impl SessionManager {
             cookies_v2,
             injected,
             snap["ttl_secs"].as_u64(),
-            pin,
+            crate::runtime_pool::SessionOverrides {
+                viewport: pin,
+                ..Default::default()
+            },
             snap["keepalive"].as_bool().unwrap_or(false),
             // #88: a shutdown flush may snapshot a non-persistent session —
             // revive it as what it was, not immortal. Absent key = a
@@ -797,7 +800,7 @@ impl SessionManager {
             Vec::new(),
             None,
             Some(d.timeout.as_secs()),
-            None,
+            crate::runtime_pool::SessionOverrides::default(),
             d.keepalive,
             d.persistent,
             d.account.clone(),
@@ -949,7 +952,10 @@ impl SessionManager {
             data.cookies_v2,
             injected,
             Some(timeout.as_secs()),
-            pin,
+            crate::runtime_pool::SessionOverrides {
+                viewport: pin,
+                ..Default::default()
+            },
             keepalive,
             persistent,
             // The clone runs as the same identity: same account, same live

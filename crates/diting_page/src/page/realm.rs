@@ -451,6 +451,7 @@ impl Page {
         self.apply_emulated_media();
         self.apply_touch_override();
         self.apply_timezone_override();
+        self.apply_geolocation_override();
         self.apply_locale_override();
         self.apply_platform_override();
         if diting_env::env_knobs::realm_timing() {

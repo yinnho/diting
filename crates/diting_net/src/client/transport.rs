@@ -468,7 +468,7 @@ impl HttpClient {
         }
         headers.insert(
             HeaderName::from_static("sec-ch-ua-mobile"),
-            HeaderValue::from_static("?0"),
+            HeaderValue::from_static(crate::chrome_headers::derive_sec_ch_ua_mobile(ua)),
         );
         if let Ok(v) = HeaderValue::from_str(&platform) {
             headers.insert(HeaderName::from_static("sec-ch-ua-platform"), v);

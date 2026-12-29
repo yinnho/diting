@@ -7,6 +7,34 @@ use serde_json::Value;
 
 use super::super::super::record::RecordedAction;
 
+/// Apply session-creation overrides (`user_agent`, `geolocation`, `viewport` /
+/// `mobile`) to `page` BEFORE the initial `start_url` navigation so even the
+/// first HTTP request and inline scripts observe the requested persona/location.
+pub(super) async fn apply_launch_overrides(
+    page: &mut crate::page::Page,
+    overrides: crate::runtime_pool::SessionOverrides,
+    recorder: &mut Vec<RecordedAction>,
+) {
+    if let Some(ua) = overrides.user_agent.as_deref()
+        && !ua.is_empty()
+    {
+        page.inner.set_user_agent_override(ua, None, None).await;
+    }
+    if let Some(geo) = overrides.geolocation {
+        page.inner.set_geolocation_override(Some(geo));
+    }
+    if let Some((w, h, mobile)) = overrides.viewport {
+        let ew = w.unwrap_or(if mobile { 390 } else { 1440 }).clamp(1, 16384);
+        let eh = h.unwrap_or(if mobile { 844 } else { 900 }).clamp(1, 16384);
+        page.set_viewport_override(ew as f32, eh as f32, mobile, None);
+        recorder.push(RecordedAction::Viewport {
+            width: Some(ew),
+            height: Some(eh),
+            mobile,
+        });
+    }
+}
+
 /// Bounds on `SessionActor.recorder` so long-running sessions or repeated large
 /// `SetContent`/`Eval` payloads cannot pin unbounded heap memory.
 #[cfg(test)]

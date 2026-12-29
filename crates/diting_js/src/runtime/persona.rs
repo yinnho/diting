@@ -79,6 +79,32 @@ impl JsRuntime {
         });
     }
 
+    /// Pin or clear the native `navigator.geolocation` override (`[lat, lon, acc]`).
+    /// When `None`, `getCurrentPosition`/`watchPosition` report `PERMISSION_DENIED`
+    /// instead of fabricating coordinates; when `Some`, native getters return the
+    /// configured coordinates while keeping `Function.prototype.toString` native.
+    pub fn set_geolocation(&mut self, geo: Option<(f64, f64, f64)>) {
+        self.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            match geo {
+                Some((lat, lon, acc)) => {
+                    let arr = v8::Array::new(scope, 3);
+                    let v0 = v8::Number::new(scope, lat);
+                    let v1 = v8::Number::new(scope, lon);
+                    let v2 = v8::Number::new(scope, acc);
+                    let _ = arr.set_index(scope, 0, v0.into());
+                    let _ = arr.set_index(scope, 1, v1.into());
+                    let _ = arr.set_index(scope, 2, v2.into());
+                    diting_webidl::global_priv_set(scope, g, b"diting#g:geo_override", arr.into());
+                }
+                None => {
+                    let uv = v8::undefined(scope);
+                    diting_webidl::global_priv_set(scope, g, b"diting#g:geo_override", uv.into());
+                }
+            }
+        });
+    }
+
     pub fn set_language(&mut self, lang: &str) {
         self.set_navigator_language(lang);
         // Pin ICU's default locale to the SAME source (obscura#734 lineage):

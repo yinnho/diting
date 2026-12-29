@@ -42,17 +42,31 @@ pub fn derive_client_hints(ua: &str) -> (String, String) {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(diting_env::chrome_target::CHROME_MAJOR);
 
-    let platform = if ua.contains("Macintosh") || ua.contains("Mac OS X") {
+    let platform = if ua.contains("iPhone") || ua.contains("iPad") {
+        "\"iOS\""
+    } else if ua.contains("Android") {
+        "\"Android\""
+    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
         "\"macOS\""
     } else if ua.contains("Windows") {
         "\"Windows\""
-    } else if ua.contains("iPhone") || ua.contains("Android") {
-        "\"Android\""
     } else {
         "\"Linux\""
     };
 
     (grease_brand_list(version), platform.to_string())
+}
+
+/// Derive `sec-ch-ua-mobile` (`?1` for mobile UAs, `?0` for desktop UAs).
+pub fn derive_sec_ch_ua_mobile(ua: &str) -> &'static str {
+    if ua.contains("Mobile")
+        || ua.contains("iPhone")
+        || (ua.contains("Android") && !ua.contains("Tablet"))
+    {
+        "?1"
+    } else {
+        "?0"
+    }
 }
 
 /// Chromium's UA-CH GREASE generator (user_agent_utils.cc), ported: the
@@ -322,5 +336,18 @@ mod tests {
         assert_eq!(priority(ResourceType::Fetch), "u=1, i");
         assert_eq!(priority(ResourceType::Image), "u=2, i");
         assert_eq!(priority(ResourceType::Stylesheet), "u=0");
+    }
+
+    #[test]
+    fn mobile_client_hints_match_iphone_and_android_uas() {
+        let iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+        let android = "Mozilla/5.0 (Linux; Android 14; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36";
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
+        assert_eq!(derive_client_hints(iphone).1, "\"iOS\"");
+        assert_eq!(derive_client_hints(android).1, "\"Android\"");
+        assert_eq!(derive_client_hints(mac).1, "\"macOS\"");
+        assert_eq!(derive_sec_ch_ua_mobile(iphone), "?1");
+        assert_eq!(derive_sec_ch_ua_mobile(android), "?1");
+        assert_eq!(derive_sec_ch_ua_mobile(mac), "?0");
     }
 }
