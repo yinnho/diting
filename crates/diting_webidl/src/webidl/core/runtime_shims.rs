@@ -889,6 +889,34 @@ pub(crate) fn ensure_raf_scheduled(
     ensure_raf_scheduled_inner(scope, global, false);
 }
 
+/// Cancel a throttled background rAF timer (1 s / 5 s) and immediately re-arm
+/// under the new shallower/foreground budget so lifting a backgrounded tab
+/// resumes `requestAnimationFrame` on the next frame instead of stalling until
+/// the old 1–5 s timeout expires.
+pub(crate) fn reschedule_raf_on_background_lift(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let Some(rctx) = super::v8_util::priv_get_arr(scope, global, b"diting#s:raf_ctx") else {
+        return;
+    };
+    let timer = idx_i32(scope, rctx, 1).unwrap_or(0);
+    if timer <= 0 {
+        return;
+    }
+    let prev_css_only = rctx
+        .get_index(scope, 7)
+        .is_some_and(|v| v.boolean_value(scope));
+    let ctk = istr(scope, b"clearTimeout");
+    if let Some(ct) = global.get(scope, ctk.into()).and_then(as_fn) {
+        let tv: Local<v8::Value> = v8::Integer::new(scope, timer).into();
+        let _ = ct.call(scope, global.into(), &[tv]);
+    }
+    rctx.set_index(scope, 1, v8::Integer::new(scope, 0).into());
+    rctx.set_index(scope, 7, v8::Boolean::new(scope, false).into());
+    ensure_raf_scheduled_inner(scope, global, prev_css_only);
+}
+
 fn ensure_raf_scheduled_inner(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

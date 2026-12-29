@@ -76,33 +76,34 @@ fn set_timer_background_in(
         return;
     }
     sc_set_f64(scope, sc, "timerBackground", level as f64);
-    let Some(heap) = st_vec(scope, st, ST_HEAP) else {
-        return;
-    };
-    let hlen = heap.length();
-    if hlen == 0 {
-        return;
-    }
-    let mut entries = Vec::with_capacity(hlen as usize);
-    for i in 0..hlen {
-        if let Some(e) = idx_obj(scope, heap, i) {
-            if let Some(ov) = e.get_index(scope, 0).filter(|v| !v.is_undefined()) {
-                let o = ov.number_value(scope).unwrap_or(0.0);
-                let l = idx_i32(scope, e, 1).unwrap_or(0);
-                let aligned = timer_align(level, o, l);
-                set_prop_f64(scope, e, "d", aligned);
+    if let Some(heap) = st_vec(scope, st, ST_HEAP) {
+        let hlen = heap.length();
+        if hlen > 0 {
+            let mut entries = Vec::with_capacity(hlen as usize);
+            for i in 0..hlen {
+                if let Some(e) = idx_obj(scope, heap, i) {
+                    if let Some(ov) = e.get_index(scope, 0).filter(|v| !v.is_undefined()) {
+                        let o = ov.number_value(scope).unwrap_or(0.0);
+                        let l = idx_i32(scope, e, 1).unwrap_or(0);
+                        let aligned = timer_align(level, o, l);
+                        set_prop_f64(scope, e, "d", aligned);
+                    }
+                    let d = prop_f64(scope, e, "d").unwrap_or(0.0);
+                    let s = idx_f64(scope, e, 2).unwrap_or(0.0);
+                    entries.push((d, s, e));
+                }
             }
-            let d = prop_f64(scope, e, "d").unwrap_or(0.0);
-            let s = idx_f64(scope, e, 2).unwrap_or(0.0);
-            entries.push((d, s, e));
+            entries.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            for (i, (_, _, e)) in entries.into_iter().enumerate() {
+                heap.set_index(scope, i as u32, e.into());
+            }
+            sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
+            timer_arm_next(scope, global, slot_v, st);
         }
     }
-    entries.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-    for (i, (_, _, e)) in entries.into_iter().enumerate() {
-        heap.set_index(scope, i as u32, e.into());
+    if level < prev {
+        crate::webidl::core::runtime_shims::reschedule_raf_on_background_lift(scope, global);
     }
-    sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
-    timer_arm_next(scope, global, slot_v, st);
 }
 
 fn set_mt_host_wait_in(scope: &mut v8::PinScope<'_, '_>, sc: Local<'_, v8::Object>, on: bool) {
