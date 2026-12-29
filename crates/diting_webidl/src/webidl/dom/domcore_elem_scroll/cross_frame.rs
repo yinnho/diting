@@ -400,6 +400,7 @@ pub(super) fn propagate_scroll_into_view_to_parent<'s>(
 }
 
 const PRIV_SCROLLED_ELS: &[u8] = b"diting#s:scrolled_els";
+const PRIV_SCROLLED_STAMP: &[u8] = b"diting#s:scrolled_stamp";
 
 /// Track an element with a non-zero scroll offset so layout-shrink clamping
 /// can run at the next animation frame (HTML "Update the rendering" + CSSOM View).
@@ -419,6 +420,8 @@ pub(super) fn track_scrolled_el(
         }
     };
     let _ = set.add(scope, el.into());
+    let empty = v8::String::empty(scope);
+    crate::webidl::core::v8_util::priv_set(scope, global, PRIV_SCROLLED_STAMP, empty.into());
 }
 
 /// Re-clamps every tracked scrolled element against its current post-layout
@@ -433,11 +436,26 @@ pub(crate) fn clamp_tracked_scrollers_on_frame(
     else {
         return;
     };
+    if set.size() == 0 {
+        return;
+    }
+    let stamp =
+        crate::webidl::dom::intersection_api::observer_cache::current_io_stamp(scope, global);
+    if !stamp.is_empty()
+        && crate::webidl::core::v8_util::priv_get(scope, global, PRIV_SCROLLED_STAMP)
+            .filter(|v| v.is_string())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == stamp)
+    {
+        return;
+    }
     let arr = set.as_array(scope);
     let len = arr.length();
     if len == 0 {
         return;
     }
+    let neg_x_pk = super::neg_scroll_key(scope, true);
+    let neg_y_pk = super::neg_scroll_key(scope, false);
+    let mut any_clamped = false;
     for i in 0..len {
         let Some(el) = arr
             .get_index(scope, i)
@@ -450,9 +468,6 @@ pub(crate) fn clamp_tracked_scrollers_on_frame(
             continue;
         }
         let is_vp = is_viewport_root(scope, el);
-        if !is_vp && super::has_no_layout_box(scope, global, el) {
-            continue;
-        }
         let storage = if is_vp {
             super::viewport_storage_el(scope, global, el)
         } else {
@@ -464,56 +479,76 @@ pub(crate) fn clamp_tracked_scrollers_on_frame(
                 crate::layout_host::with_layout_host(scope, |h| h.scroll_pos(ni, is_main_vp))
             })
             .unwrap_or((0.0, 0.0));
-        let cur_l = if super::is_negative_scroll_axis(scope, global, el, true) {
-            let pk = super::neg_scroll_key(scope, true);
-            el.get_private(scope, pk)
-                .and_then(|v| v.number_value(scope))
-                .filter(|n| n.is_finite())
-                .unwrap_or(0.0)
+        let raw_neg_l = el
+            .get_private(scope, neg_x_pk)
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        let raw_neg_t = el
+            .get_private(scope, neg_y_pk)
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        // Drop unscrolled elements in O(1) BEFORE checking layout boxes or
+        // invoking getComputedStyle / scroll_max.
+        if raw_pos_l == 0.0 && raw_pos_t == 0.0 && raw_neg_l == 0.0 && raw_neg_t == 0.0 {
+            let _ = set.delete(scope, el.into());
+            continue;
+        }
+        if !is_vp && super::has_no_layout_box(scope, global, el) {
+            continue;
+        }
+        let cur_l = if raw_neg_l != 0.0 || raw_pos_l != 0.0 {
+            if super::is_negative_scroll_axis(scope, global, el, true) {
+                raw_neg_l
+            } else {
+                raw_pos_l
+            }
         } else {
-            raw_pos_l
+            0.0
         };
-        let cur_t = if super::is_negative_scroll_axis(scope, global, el, false) {
-            let pk = super::neg_scroll_key(scope, false);
-            el.get_private(scope, pk)
-                .and_then(|v| v.number_value(scope))
-                .filter(|n| n.is_finite())
-                .unwrap_or(0.0)
+        let cur_t = if raw_neg_t != 0.0 || raw_pos_t != 0.0 {
+            if super::is_negative_scroll_axis(scope, global, el, false) {
+                raw_neg_t
+            } else {
+                raw_pos_t
+            }
         } else {
-            raw_pos_t
+            0.0
         };
         if cur_l == 0.0 && cur_t == 0.0 {
             let _ = set.delete(scope, el.into());
             continue;
         }
-        let max_x = super::scroll_max(scope, global, el, is_vp, true);
-        let max_y = super::scroll_max(scope, global, el, is_vp, false);
-        let next_l = if let Some(mx) = max_x {
-            if cur_l > 0.0 {
-                cur_l.min(mx)
+        let next_l = if cur_l != 0.0 {
+            if let Some(mx) = super::scroll_max(scope, global, el, is_vp, true) {
+                if cur_l > 0.0 {
+                    cur_l.min(mx)
+                } else {
+                    cur_l.max(-mx)
+                }
             } else {
-                cur_l.max(-mx)
+                cur_l
             }
         } else {
-            cur_l
+            0.0
         };
-        let next_t = if let Some(my) = max_y {
-            if cur_t > 0.0 {
-                cur_t.min(my)
+        let next_t = if cur_t != 0.0 {
+            if let Some(my) = super::scroll_max(scope, global, el, is_vp, false) {
+                if cur_t > 0.0 {
+                    cur_t.min(my)
+                } else {
+                    cur_t.max(-my)
+                }
             } else {
-                cur_t.max(-my)
+                cur_t
             }
         } else {
-            cur_t
+            0.0
         };
         if (next_l - cur_l).abs() > 0.5 || (next_t - cur_t).abs() > 0.5 {
-            let storage = if is_vp {
-                super::viewport_storage_el(scope, global, el)
-            } else {
-                el
-            };
+            any_clamped = true;
             if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, storage) {
-                let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, el);
                 let mut changed = false;
                 if (next_l - cur_l).abs() > 0.5 && cur_l >= 0.0 {
                     changed |= crate::layout_host::with_layout_host_ref(scope, |h| {
@@ -535,6 +570,10 @@ pub(crate) fn clamp_tracked_scrollers_on_frame(
                 let _ = set.delete(scope, el.into());
             }
         }
+    }
+    if !any_clamped && !stamp.is_empty() && set.size() > 0 {
+        let sv = crate::webidl::fetch::blob_form::v8_str(scope, &stamp);
+        crate::webidl::core::v8_util::priv_set(scope, global, PRIV_SCROLLED_STAMP, sv.into());
     }
 }
 

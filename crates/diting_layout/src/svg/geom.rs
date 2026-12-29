@@ -11,6 +11,7 @@ use super::{
 #[cfg(test)]
 use super::{SvgAttrLen, parse_svg_attr_len};
 use crate::FontBook;
+use crate::solve_fixup::StyleLookup;
 
 /// Strip at most one trailing ASCII-case-insensitive `"px"` suffix.
 pub(super) fn strip_single_px_suffix(s: &str) -> &str {
@@ -261,9 +262,9 @@ pub(super) fn rect_box_mapped(
 /// Layout simple HTML children inside an SVG `<foreignObject>` box so CSSOM
 /// `getBoundingClientRect` and `elementsFromPoint` see the hosted HTML subtree.
 #[allow(clippy::too_many_arguments)] // SVG foreignObject layout forwards borrowed DOM, styles, fonts, and transforms
-pub(super) fn layout_foreign_object(
+pub(super) fn layout_foreign_object<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     id: NodeId,
     m: &[f32; 6],
     view_box_extent: Option<(f32, f32)>,
@@ -274,7 +275,7 @@ pub(super) fn layout_foreign_object(
 ) -> Option<[f32; 4]> {
     layout_foreign_object_with(
         tree,
-        &|nid| styles.get(&nid),
+        &|nid| styles.get_style(&nid),
         id,
         m,
         view_box_extent,
@@ -486,14 +487,14 @@ pub(super) fn elem_attr_color(tree: &DomTree, id: NodeId) -> Option<Color> {
 /// Walk `start` and its DOM ancestors to resolve the inherited CSS/SVG `color`
 /// for inline `<svg>` `currentColor` resolution (CSS `color` > SVG `color`
 /// attribute > opaque black default).
-pub(super) fn resolve_svg_ancestor_color(
+pub(super) fn resolve_svg_ancestor_color<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     start: NodeId,
 ) -> Color {
     let mut cur = Some(start);
     while let Some(nid) = cur {
-        if let Some(c) = styles.get(&nid).and_then(|s| s.color) {
+        if let Some(c) = styles.get_style(&nid).and_then(|s| s.color) {
             return c;
         }
         if let Some(c) = elem_attr_color(tree, nid) {
@@ -509,17 +510,17 @@ pub(super) fn resolve_svg_ancestor_color(
 /// inherited `Ctx.color` (handles ancestor HTML `style="color:..."`,
 /// `<g color="...">`, `<g style="color:...">`, `<use>` clones, and partial
 /// style maps).
-pub(super) fn resolve_elem_color(
+pub(super) fn resolve_elem_color<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     id: NodeId,
     inherited: Color,
 ) -> Color {
-    let own_css = styles.get(&id).and_then(|s| s.color);
+    let own_css = styles.get_style(&id).and_then(|s| s.color);
     let parent_css = tree
         .with_node(id, |n| n.parent)
         .flatten()
-        .and_then(|p| styles.get(&p))
+        .and_then(|p| styles.get_style(&p))
         .and_then(|s| s.color);
     if let Some(c) = own_css
         && Some(c) != parent_css
@@ -540,9 +541,9 @@ pub(super) fn resolve_elem_color(
 /// Layout and emit ops/boxes for an SVG `<text>` element including direct text
 /// runs, `<tspan>`, and `<textPath>` descendants.
 #[allow(clippy::too_many_arguments)] // SVG text layout takes DOM, styles, font book, transform, and paint sink
-pub(super) fn layout_svg_text(
+pub(super) fn layout_svg_text<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     id: NodeId,
     m: &[f32; 6],
@@ -568,7 +569,7 @@ pub(super) fn layout_svg_text(
         Some("end") => TextAnchor::End,
         _ => TextAnchor::Start,
     };
-    let text_fams = svg_font_family(tree, &|nid| styles.get(&nid), id);
+    let text_fams = svg_font_family(tree, &|nid| styles.get_style(&nid), id);
     let k = scale_of(m);
     let rotated = m[1] != 0.0 || m[2] != 0.0;
     let mut cur_x = x0;
@@ -617,7 +618,7 @@ pub(super) fn layout_svg_text(
             .flatten();
         match ctag.as_deref() {
             Some("tspan") => {
-                let c_cs = styles.get(&child);
+                let c_cs = styles.get_style(&child);
                 if c_cs.and_then(|s| s.display) == Some(diting_css::Display::None) {
                     continue;
                 }
@@ -629,7 +630,7 @@ pub(super) fn layout_svg_text(
                 }
                 cur_x += attr_f(tree, child, "dx").unwrap_or(0.0);
                 cur_y += attr_f(tree, child, "dy").unwrap_or(0.0);
-                let p_css_fs = styles.get(&id).and_then(|s| s.font_size);
+                let p_css_fs = styles.get_style(&id).and_then(|s| s.font_size);
                 let c_fs = tree
                     .with_node(child, |n| n.get_attribute("font-size").map(str::to_string))
                     .flatten()
@@ -639,7 +640,7 @@ pub(super) fn layout_svg_text(
                             .filter(|fs| Some(*fs) != p_css_fs)
                     })
                     .unwrap_or(user_fs);
-                let c_fams = svg_font_family(tree, &|nid| styles.get(&nid), child);
+                let c_fams = svg_font_family(tree, &|nid| styles.get_style(&nid), child);
                 let content = super::collect_text(tree, child, 0);
                 if content.trim().is_empty() {
                     continue;
@@ -709,7 +710,7 @@ pub(super) fn layout_svg_text(
                 cur_x += adv;
             }
             Some("textPath") => {
-                let c_cs = styles.get(&child);
+                let c_cs = styles.get_style(&child);
                 if c_cs.and_then(|s| s.display) == Some(diting_css::Display::None) {
                     continue;
                 }
@@ -729,7 +730,7 @@ pub(super) fn layout_svg_text(
                             .and_then(|sp| sp.pts.first().copied())
                     })
                     .unwrap_or((cur_x, cur_y));
-                let c_fams = svg_font_family(tree, &|nid| styles.get(&nid), child);
+                let c_fams = svg_font_family(tree, &|nid| styles.get_style(&nid), child);
                 let (mapped, local, adv) = measure_svg_run(
                     fonts,
                     c_fams.as_deref(),

@@ -32,10 +32,11 @@ pub(crate) use static_pos_fast::{
     render_children_fast, sort_reparents_fast,
 };
 
-pub(crate) trait StyleLookup {
+pub trait StyleLookup {
     fn get_style(&self, id: &NodeId) -> Option<&ComputedStyle>;
     fn style_len(&self) -> usize;
     fn any_style(&self, f: impl FnMut(&ComputedStyle) -> bool) -> bool;
+    fn for_each_style(&self, f: impl FnMut(NodeId, &ComputedStyle));
 }
 impl StyleLookup for HashMap<NodeId, ComputedStyle> {
     #[inline]
@@ -50,6 +51,12 @@ impl StyleLookup for HashMap<NodeId, ComputedStyle> {
     fn any_style(&self, mut f: impl FnMut(&ComputedStyle) -> bool) -> bool {
         self.values().any(&mut f)
     }
+    #[inline]
+    fn for_each_style(&self, mut f: impl FnMut(NodeId, &ComputedStyle)) {
+        for (&id, s) in self {
+            f(id, s);
+        }
+    }
 }
 impl StyleLookup for crate::style_tree::SharedStyleMap {
     #[inline]
@@ -63,6 +70,12 @@ impl StyleLookup for crate::style_tree::SharedStyleMap {
     #[inline]
     fn any_style(&self, mut f: impl FnMut(&ComputedStyle) -> bool) -> bool {
         self.values().any(|arc| f(arc.as_ref()))
+    }
+    #[inline]
+    fn for_each_style(&self, mut f: impl FnMut(NodeId, &ComputedStyle)) {
+        for (&id, arc) in self {
+            f(id, arc.as_ref());
+        }
     }
 }
 use crate::style_map::side_px;

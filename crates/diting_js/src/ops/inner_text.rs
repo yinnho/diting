@@ -5,8 +5,6 @@
 
 #![cfg(feature = "screenshot")]
 
-use std::collections::HashMap;
-
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use super::JsState;
@@ -137,7 +135,7 @@ fn norm_decl(v: &str) -> String {
 }
 
 fn css_prop(
-    styles: Option<&HashMap<NodeId, diting_css::ComputedStyle>>,
+    styles: Option<&diting_layout::SharedStyleMap>,
     nid: NodeId,
     tag: &str,
     prop: &str,
@@ -152,7 +150,7 @@ const MAX_INNER_TEXT_NODES: usize = 200_000;
 
 fn collect(
     dom: &DomTree,
-    styles: Option<&HashMap<NodeId, diting_css::ComputedStyle>>,
+    styles: Option<&diting_layout::SharedStyleMap>,
     nid: NodeId,
     out: &mut Vec<Piece>,
     st: &mut ItState,
@@ -386,7 +384,7 @@ pub(crate) fn inner_text_native(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opt
     let epoch = ensure_styles_needed(gs, dom, dom.layout_epoch(), Some(nid));
     let layout_guard = gs.layout_cache.borrow();
     let mock_guard = gs.style_cache.borrow();
-    let styles: Option<&HashMap<NodeId, diting_css::ComputedStyle>> = layout_guard
+    let styles: Option<&diting_layout::SharedStyleMap> = layout_guard
         .as_ref()
         .filter(|(e, _)| *e == epoch)
         .map(|(_, run)| &run.2)

@@ -113,10 +113,10 @@ fn with_node_style_fast<R>(
         if let Some(run) =
             super::super::layout_run::cached_iframe_layout_run(gs, dom, root, vw, vh, no_scroll)
         {
-            return run.2.get(&nid).map(f);
+            return run.2.get(&nid).map(|s| f(s));
         }
         let styles = super::super::layout_run::iframe_styles_only(gs, dom, root, vw, vh);
-        return styles.get(&nid).map(f);
+        return styles.get(&nid).map(|s| f(s));
     }
     if !dom.is_connected(nid) {
         return None;
@@ -339,7 +339,8 @@ pub(crate) fn fast_elem_box_size_val(
                     }
                     return Some(0.0);
                 };
-                let (cw, ch) = compute_client_wh_only(dom, nid, bw, bh, st);
+                let (cw, ch) =
+                    compute_client_wh_only(dom, nid, bw, bh, st.map(std::sync::Arc::as_ref));
                 return Some(f64::from(if axis_w { cw } else { ch }));
             }
             if st.is_some_and(|s| s.display == Some(diting_css::Display::None)) {

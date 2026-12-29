@@ -11,12 +11,10 @@
 //! It also owns `box-decoration-break: clone` for BOTH fill sources (inline
 //! spans and boxed ancestors): the gradient restarts at every wrapped line.
 
-use std::collections::HashMap;
-
-use diting_css::{
-    ComputedStyle, Display as CssDisplay, TextAlign, WhiteSpace, parse_linear_gradient,
-};
+use diting_css::{Display as CssDisplay, TextAlign, WhiteSpace, parse_linear_gradient};
 use diting_dom::tree::{DomTree, NodeId};
+
+use super::solve_fixup::StyleLookup;
 
 use super::text::{Token, greedy_wrap, last_line_offset};
 use super::{Rect, TextGradient};
@@ -29,15 +27,15 @@ type InlineGradientSpec = (Vec<(f32, [u8; 4])>, f32, bool);
 /// box-shaped (block, inline-block, flex item…) is the box-walk capture's
 /// business, and `run_fill` prefers this walk's result so a nested clipping
 /// span overrides an outer box fill (Chrome's innermost-element rule).
-fn inline_spec(
+fn inline_spec<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     text_node: NodeId,
 ) -> Option<InlineGradientSpec> {
     let mut cur = tree.with_node(text_node, |n| n.parent).flatten()?;
     loop {
         {
-            let s = styles.get(&cur)?;
+            let s = styles.get_style(&cur)?;
             if s.display != Some(CssDisplay::Inline) {
                 return None;
             }
@@ -78,11 +76,11 @@ fn inline_spec(
 /// geometry replays the raster's `greedy_wrap`, so the fill tracks exactly
 /// where each line will paint.
 #[allow(clippy::too_many_arguments)] // flat paint geometry + token/whitespace plumbing; a params struct here would be ceremony (drag_xy precedent)
-pub(crate) fn run_fill(
+pub(crate) fn run_fill<S: StyleLookup>(
     box_fill: Option<TextGradient>,
     clip_src: Option<NodeId>,
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     x: f32,
     y: f32,
     wrap_at: f32,

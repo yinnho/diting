@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use diting_css::{ComputedStyle, PositionMode, WhiteSpace};
+use diting_css::{PositionMode, WhiteSpace};
 use diting_dom::tree::{DomTree, NodeId};
 
 use crate::Rect;
@@ -15,6 +15,7 @@ use crate::layout_collect::{SharedGeomCtx, SharedGeomOut, SharedZEscape, Subtree
 use crate::layout_solve::map_rect_arr;
 use crate::paint_items::{PaintItem, TextGradient};
 use crate::pseudo::pseudo_leaf_style;
+use crate::solve_fixup::StyleLookup;
 use crate::sticky::{PseudoHit, StickySpan, establishes_stacking_context};
 use crate::text::FontBook;
 use crate::text_run::{TextLeaf, clamp_corner_radii};
@@ -122,13 +123,12 @@ pub(crate) fn with_alpha(c: [u8; 4], a: f32) -> [u8; 4] {
 }
 
 /// The walk's read-only inputs, shared by every frame of the recursion.
-#[derive(Clone, Copy)]
-pub(crate) struct Ctx<'a> {
+pub(crate) struct Ctx<'a, S: StyleLookup> {
     pub(crate) tree: &'a DomTree,
     pub(crate) dom_view: &'a diting_dom::DomReadView<'a>,
     pub(crate) taffy_tree: &'a TaffyTree<TextLeaf>,
     pub(crate) node_map: &'a HashMap<diting_taffy::tree::NodeId, NodeId>,
-    pub(crate) styles: &'a HashMap<NodeId, ComputedStyle>,
+    pub(crate) styles: &'a S,
     pub(crate) fonts: &'a FontBook,
     pub(crate) images: &'a HashMap<NodeId, DecodedImage>,
     pub(crate) static_pos: &'a HashMap<NodeId, (f32, f32)>,
@@ -140,6 +140,13 @@ pub(crate) struct Ctx<'a> {
     pub(crate) compute_ink: bool,
     pub(crate) record_abs_by_node: bool,
 }
+
+impl<S: StyleLookup> Clone for Ctx<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S: StyleLookup> Copy for Ctx<'_, S> {}
 
 /// What the walk accumulates (geometry maps, paint items, spans).
 pub(crate) struct Out<'a> {
@@ -159,8 +166,8 @@ pub(crate) struct Out<'a> {
 const MAX_COLLECT_DEPTH: usize = 128;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn collect(
-    cx: &Ctx,
+pub(crate) fn collect<S: StyleLookup>(
+    cx: &Ctx<'_, S>,
     out: &mut Out,
     escaped: &mut Vec<ZEscape>,
     node: diting_taffy::tree::NodeId,
@@ -185,8 +192,8 @@ pub(crate) fn collect(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_depth(
-    cx: &Ctx,
+fn collect_depth<S: StyleLookup>(
+    cx: &Ctx<'_, S>,
     out: &mut Out,
     escaped: &mut Vec<ZEscape>,
     node: diting_taffy::tree::NodeId,
@@ -237,7 +244,9 @@ fn collect_depth(
     let mut t_lin = (1.0f32, 0.0f32, 0.0f32, 1.0f32);
     let mut t_tr = (0.0f32, 0.0f32);
     if let Some(dom_id) = node_map.get(&node)
-        && let Some(t) = styles.get(dom_id).and_then(|s| s.effective_transform())
+        && let Some(t) = styles
+            .get_style(dom_id)
+            .and_then(|s| s.effective_transform())
     {
         let resolve = |l: diting_css::Length, basis: f32| match l {
             diting_css::Length::Px(v) => v,
@@ -261,7 +270,7 @@ fn collect_depth(
         alpha
             * node_map
                 .get(&node)
-                .and_then(|d| styles.get(d))
+                .and_then(|d| styles.get_style(d))
                 .and_then(|s| s.opacity)
                 .unwrap_or(1.0)
     } else {
@@ -291,7 +300,7 @@ fn collect_depth(
     if let Some(dom_id) = node_map.get(&node)
         && let Some((sx, sy)) = cx.static_pos.get(dom_id)
     {
-        let s = styles.get(dom_id);
+        let s = styles.get_style(dom_id);
         if s.is_none_or(|s| s.left.is_none() && s.right.is_none()) {
             abs.0 = offset.0 + *sx;
             raw_abs.0 = raw_offset.0 + *sx;
@@ -519,7 +528,7 @@ fn collect_depth(
             }
         }
         let run_text_shadow = shadow_dom
-            .and_then(|dom_id| styles.get(&dom_id))
+            .and_then(|dom_id| styles.get_style(&dom_id))
             .and_then(|s| s.text_shadow.as_deref())
             .map(|layers| {
                 layers
@@ -734,7 +743,7 @@ fn collect_depth(
                 })
         });
         let barrier = self_is_group
-            || match node_map.get(&node).and_then(|d| styles.get(d)) {
+            || match node_map.get(&node).and_then(|d| styles.get_style(d)) {
                 None => true,
                 Some(s) => {
                     establishes_stacking_context(s)
@@ -881,7 +890,7 @@ fn collect_depth(
         // captured at entry, before this node pushed anything.
         if let Some(dom_id) = node_map.get(&node)
             && styles
-                .get(dom_id)
+                .get_style(dom_id)
                 .is_some_and(|s| s.position == Some(PositionMode::Sticky))
         {
             out.sticky_spans.push((*dom_id, item0, out.items.len()));

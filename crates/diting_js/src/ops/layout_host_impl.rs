@@ -419,17 +419,17 @@ impl LayoutStyleHost for JsLayoutStyleHost {
                     overflow_clip_margin: get("overflow-clip-margin"),
                 }
             };
-            if let Some(res) =
-                gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
-                    (*e == epoch).then(|| run.2.get(&id).map(extract)).flatten()
-                })
-            {
+            if let Some(res) = gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
+                (*e == epoch)
+                    .then(|| run.2.get(&id).map(|s| extract(s)))
+                    .flatten()
+            }) {
                 return Some(res);
             }
 
             gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
                 (*e == epoch)
-                    .then(|| styles.get(&id).map(extract))
+                    .then(|| styles.get(&id).map(|s| extract(s)))
                     .flatten()
             })
         }

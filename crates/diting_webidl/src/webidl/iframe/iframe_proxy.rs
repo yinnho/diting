@@ -1126,16 +1126,25 @@ pub(crate) fn iframe_window_site_url(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> Option<String> {
-    if let Some(fe) = frame_el_of_win(scope, win)
+    let fe_opt = frame_el_of_win(scope, win);
+    if let Some(fe) = fe_opt
         && super::iframe_nav::is_sandboxed_opaque(scope, fe)
     {
         return Some("null".to_string());
     }
-    let raw = get_prop(scope, win, "_url")
+    let real_win = if win.is_proxy() {
+        fe_opt.and_then(|fe| {
+            priv_get_obj(scope, fe, b"diting#iframeWin")
+                .or_else(|| prop_obj(scope, fe, "_iframeWin"))
+        })?
+    } else {
+        Local::new(scope, win)
+    };
+    let raw = get_prop(scope, real_win, "_url")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .or_else(|| {
-            prop_obj(scope, win, "document")
+            prop_obj(scope, real_win, "document")
                 .and_then(|d| get_prop(scope, d, "_url"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))

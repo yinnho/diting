@@ -789,3 +789,95 @@ async fn track_b1_scroll_overflow_coalescing_clamping_and_fixed_cb() {
         "reading scrollTop after height shrink must re-clamp immediately: {sync_clamped}"
     );
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn track1_resize_observer_stamp_skip_scroll_clamp_and_css_anim_raf_preempt() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><head><style>
+            @keyframes pulse { from { opacity: 0.2; } to { opacity: 1; } }
+            #anim { width: 40px; height: 40px; animation: pulse 1s linear infinite; }
+            #ro-a { width: 100px; height: 50px; }
+            #ro-b { width: 80px; height: 40px; }
+            #sc { width: 100px; height: 100px; overflow: auto; }
+            #sc-in { width: 50px; height: 400px; }
+        </style></head><body>
+            <div id="anim"></div>
+            <div id="ro-a"></div>
+            <div id="ro-b"></div>
+            <div id="sc"><div id="sc-in"></div></div>
+        </body></html>"#,
+    );
+    let script = r#"async () => {
+        const roCalls = [];
+        const ro = new ResizeObserver((entries) => {
+            for (const e of entries) {
+                roCalls.push(e.target.id + ':' + Math.round(e.contentRect.width));
+            }
+        });
+        const a = document.getElementById('ro-a');
+        const b = document.getElementById('ro-b');
+        ro.observe(a);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const afterInitial = roCalls.slice();
+
+        // Observing a second target while geometry stamp is unchanged must still
+        // invalidate the ResizeObserver clean-stamp fast path and deliver it.
+        ro.observe(b);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const afterSecondObserve = roCalls.slice();
+
+        // Resizing target `a` must deliver the updated size.
+        a.style.width = '140px';
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const afterResize = roCalls.slice();
+
+        // Scroll to 0 drops tracking cleanly; scrolling non-zero then shrinking
+        // content still clamps on the next frame.
+        const sc = document.getElementById('sc');
+        const scIn = document.getElementById('sc-in');
+        sc.scrollTop = 50;
+        sc.scrollTop = 0;
+        await new Promise((r) => requestAnimationFrame(r));
+        sc.scrollTop = 200;
+        scIn.style.height = '130px';
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const clampedTop = sc.scrollTop;
+
+        // While a CSS animation is active with no pending user rAF, requesting
+        // a real rAF must cancel any 50ms slow CSS-anim timer and fire promptly.
+        await new Promise((r) => setTimeout(r, 30));
+        const t0 = performance.now();
+        await new Promise((r) => requestAnimationFrame(r));
+        const rafLatencyMs = performance.now() - t0;
+
+        ro.disconnect();
+        return { afterInitial, afterSecondObserve, afterResize, clampedTop, rafLatencyMs };
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        res["afterInitial"],
+        serde_json::json!(["ro-a:100"]),
+        "{res}"
+    );
+    assert_eq!(
+        res["afterSecondObserve"],
+        serde_json::json!(["ro-a:100", "ro-b:80"]),
+        "{res}"
+    );
+    assert_eq!(
+        res["afterResize"],
+        serde_json::json!(["ro-a:100", "ro-b:80", "ro-a:140"]),
+        "{res}"
+    );
+    assert_eq!(res["clampedTop"], serde_json::json!(30), "{res}");
+    assert!(
+        res["rafLatencyMs"].as_f64().unwrap_or(999.0) < 250.0,
+        "user rAF must preempt CSS-anim slow timer cleanly: {res}"
+    );
+}

@@ -96,7 +96,7 @@ pub(crate) fn element_scroll_extent<R: RectMapView + ?Sized, S: StyleMapView + ?
 pub(crate) fn splice(
     dom: &DomTree,
     rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     items: &[PaintItem],
     sticky_spans: &[StickySpan],
     scroller_spans: &[StickySpan],
@@ -443,7 +443,7 @@ pub(crate) fn iframe_client_offset_geom_vals(
     let Some(rect) = box_rect else {
         return Some([0.0; 6]);
     };
-    let inv_z = inv_zoom_of(run.2.get(&nid));
+    let inv_z = inv_zoom_of(run.2.get(&nid).map(std::sync::Arc::as_ref));
     let [ct, cl, cw, ch, ot, ol] = compute_client_offset_box(
         dom,
         nid,

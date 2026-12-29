@@ -259,11 +259,16 @@ fn collect_tab_windows<'s>(
     let cwk = istr(scope, b"contentWindow");
     for i in 0..len {
         if let Some(fr) = idx_obj(scope, frames, i) {
-            let child = prop_obj(scope, fr, "_iframeWin")
-                .map(Into::into)
-                .or_else(|| fr.get(scope, cwk.into()))
-                .and_then(as_obj);
-            if let Some(cw) = child {
+            let child = crate::webidl::core::v8_util::priv_get_obj(scope, fr, b"diting#iframeWin")
+                .or_else(|| prop_obj(scope, fr, "_iframeWin"))
+                .or_else(|| {
+                    fr.get(scope, cwk.into()).and_then(as_obj).map(|cw| {
+                        crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, cw)
+                    })
+                });
+            if let Some(cw) = child
+                && !cw.is_proxy()
+            {
                 collect_tab_windows(scope, cw, seen, out);
             }
         }
@@ -373,16 +378,13 @@ pub(crate) fn storage_notify(
         }
         let st_s: Local<v8::Value> = istr(itc, b"storage").into();
         if let Some(ev) = se_ctor.new_instance(itc, &[st_s, init.into()]) {
-            let et = if win.strict_equals(global.into()) {
-                win
-            } else {
-                crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(itc, global, win)
-            };
             // HTML §11.2.1: queue a task to dispatch the StorageEvent asynchronously.
-            let pack = v8::Array::new(itc, 3);
-            pack.set_index(itc, 0, et.into());
-            pack.set_index(itc, 1, ev.into());
-            pack.set_index(itc, 2, win.into());
+            // Store the backing window (`win`) rather than a pre-fetched `WindowProxy`
+            // so if the frame navigates cross-origin before the task runs we drop
+            // the stale event instead of invoking `dispatchEvent` on a cross-origin proxy.
+            let pack = v8::Array::new(itc, 2);
+            pack.set_index(itc, 0, ev.into());
+            pack.set_index(itc, 1, win.into());
             if let Some(cb) = v8::Function::builder(
                 |scope: &mut v8::PinScope<'_, '_>,
                  args: v8::FunctionCallbackArguments<'_>,
@@ -391,15 +393,26 @@ pub(crate) fn storage_notify(
                         let Some(arr) = as_arr(args.data()) else {
                             return;
                         };
-                        let (Some(et), Some(ev), Some(win)) = (
-                            idx_obj(scope, arr, 0),
-                            arr.get_index(scope, 1),
-                            idx_obj(scope, arr, 2),
-                        ) else {
+                        let (Some(ev), Some(win)) =
+                            (arr.get_index(scope, 0), idx_obj(scope, arr, 1))
+                        else {
                             return;
                         };
                         let global = scope.get_current_context().global(scope);
-                        let saved_inc = if !win.strict_equals(global.into()) {
+                        let is_subframe = !win.strict_equals(global.into());
+                        if is_subframe
+                            && !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, win)
+                        {
+                            return;
+                        }
+                        let et = if is_subframe {
+                            crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
+                                scope, global, win,
+                            )
+                        } else {
+                            win
+                        };
+                        let saved_inc = if is_subframe {
                             Some(crate::webidl::iframe::iframe_nav::swap_incumbent_window(
                                 scope,
                                 global,

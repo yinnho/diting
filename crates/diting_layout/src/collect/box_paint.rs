@@ -9,6 +9,7 @@ use super::{Ctx, Out, Xf, with_alpha};
 use crate::Rect;
 use crate::paint_items::{FormRun, FormWidget, PaintItem, TextGradient};
 use crate::replaced::object_paint_rect;
+use crate::solve_fixup::StyleLookup;
 use crate::style_map::side_px;
 use crate::svg;
 use crate::text_run::{clamp_corner_radii, color_context, font_context, form_control_run};
@@ -121,8 +122,8 @@ pub(super) fn paint_box_surface(
 
 /// Background pass of `element_box`: delegates to [`paint_box_surface`].
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_background(
-    cx: &Ctx,
+pub(super) fn paint_background<S: StyleLookup>(
+    cx: &Ctx<'_, S>,
     out: &mut Out,
     dom_id: &NodeId,
     alpha: f32,
@@ -135,7 +136,7 @@ pub(super) fn paint_background(
 ) {
     paint_box_surface(
         out,
-        cx.styles.get(dom_id),
+        cx.styles.get_style(dom_id),
         bg,
         alpha,
         bg_rect,
@@ -197,8 +198,8 @@ pub(super) fn paint_border_style(
 /// Border pass of `element_box`: per-side widths, styles and colors, rounded
 /// by the box radii.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_border(
-    cx: &Ctx,
+pub(super) fn paint_border<S: StyleLookup>(
+    cx: &Ctx<'_, S>,
     out: &mut Out,
     dom_id: &NodeId,
     alpha: f32,
@@ -226,8 +227,8 @@ pub(super) fn paint_border(
 /// images, canvas/video frames, svg and form-control faces inside the
 /// box's content rect.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_replaced(
-    cx: &Ctx,
+pub(super) fn paint_replaced<S: StyleLookup>(
+    cx: &Ctx<'_, S>,
     out: &mut Out,
     dom_id: &NodeId,
     alpha: f32,
@@ -254,7 +255,7 @@ pub(super) fn paint_replaced(
         .flatten()
         .unwrap_or(false);
     if is_svg {
-        let st = styles.get(dom_id);
+        let st = styles.get_style(dom_id);
         let root_zoom = st
             .map(|s| s.zoom_accum)
             .filter(|z| z.is_finite() && *z > 0.0)
@@ -391,7 +392,7 @@ pub(super) fn paint_replaced(
             alpha,
         });
     } else if let Some(img) = images.get(dom_id).filter(|i| i.has_pixels()) {
-        let st = styles.get(dom_id);
+        let st = styles.get_style(dom_id);
         let fit = st.and_then(|s| s.object_fit).unwrap_or(ObjectFit::Fill);
         let pos = st
             .and_then(|s| s.object_position.as_deref().copied())
@@ -655,7 +656,7 @@ pub(super) fn paint_replaced(
         // access); Select/Button stay physical.
         let form_rtl = matches!(form, Some(FormRun::Input) | Some(FormRun::Textarea))
             && styles
-                .get(dom_id)
+                .get_style(dom_id)
                 .is_some_and(|s| s.direction == Some(TextDirection::Rtl));
         // Form controls drop their UA white-box + gray-border shell whenever
         // the author explicitly styled `background` (including `transparent`/
@@ -665,7 +666,7 @@ pub(super) fn paint_replaced(
         let form = match form {
             Some(FormRun::Select)
                 if styles
-                    .get(dom_id)
+                    .get_style(dom_id)
                     .is_some_and(|s| (s.ua_chrome_flags & 4) != 0) =>
             {
                 Some(FormRun::SelectPlain)
@@ -673,14 +674,14 @@ pub(super) fn paint_replaced(
             other => other,
         };
         let fill_placeholder = if form.is_some() {
-            styles.get(dom_id).is_none_or(|s| {
+            styles.get_style(dom_id).is_none_or(|s| {
                 s.ua_chrome_flags == 0
                     && s.background_color.is_none_or(|c| c.3 == 0)
                     && s.background_image.is_none()
             })
         } else {
             styles
-                .get(dom_id)
+                .get_style(dom_id)
                 .and_then(|s| s.background_color)
                 .is_none_or(|c| c.3 == 0)
         };

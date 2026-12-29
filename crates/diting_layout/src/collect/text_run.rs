@@ -7,6 +7,7 @@ use super::{Ctx, Out, Xf, with_alpha};
 use crate::clip_text;
 use crate::float_lines;
 use crate::paint_items::{PaintItem, TextGradient};
+use crate::solve_fixup::StyleLookup;
 use crate::text::{self};
 use crate::text_run::{TextLeaf, run_tokens};
 use crate::text_src;
@@ -15,8 +16,8 @@ use crate::text_src;
 /// glyphs with decorations, ellipsis/line-clamp, shadows and the inherited
 /// clip-text gradient.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_text_run(
-    cx: &Ctx,
+pub(super) fn paint_text_run<S: StyleLookup>(
+    cx: &Ctx<'_, S>,
     out: &mut Out,
     node: diting_taffy::tree::NodeId,
     abs: (f32, f32),
@@ -64,7 +65,9 @@ pub(super) fn paint_text_run(
             let mut resolved = None;
             while let Some(a) = anc {
                 if let Some(dom) = node_map.get(&a) {
-                    resolved = styles.get(dom).and_then(|s| s.physical_text_align_last());
+                    resolved = styles
+                        .get_style(dom)
+                        .and_then(|s| s.physical_text_align_last());
                     break;
                 }
                 anc = taffy_tree.parent(a);

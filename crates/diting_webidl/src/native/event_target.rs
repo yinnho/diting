@@ -517,12 +517,24 @@ pub(super) fn handler_incumbent<'a>(
     if has_iframes && crate::dom_wrapper::dom_node_brand_fast(target).is_none() {
         let global = scope.get_current_context().global(scope);
         if !target.strict_equals(global.into()) {
+            // Unwrap WindowProxy safely without invoking cross-origin traps
+            // (a raw `target.has_own_property("frameElement")` on a cross-origin
+            // `WindowProxy` throws a SecurityError DOMException).
+            let real_target = if target.is_proxy() {
+                let fe = crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el(
+                    scope, global, target,
+                )?;
+                crate::webidl::core::v8_util::priv_get_obj(scope, fe, b"diting#iframeWin")
+                    .or_else(|| crate::webidl::core::v8_util::prop_obj(scope, fe, "_iframeWin"))?
+            } else {
+                target
+            };
             let fe_k = crate::webidl::core::v8_util::istr(scope, b"frameElement");
             let u_k = crate::webidl::core::v8_util::istr(scope, b"_url");
-            if target.has_own_property(scope, fe_k.into()) == Some(true)
-                && target.has_own_property(scope, u_k.into()) == Some(true)
+            if real_target.has_own_property(scope, fe_k.into()) == Some(true)
+                && real_target.has_own_property(scope, u_k.into()) == Some(true)
             {
-                return Some(target.into());
+                return Some(real_target.into());
             }
         }
     }

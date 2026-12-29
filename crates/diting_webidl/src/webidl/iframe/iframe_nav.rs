@@ -86,6 +86,20 @@ pub(crate) fn page_origin(
         .unwrap_or_else(|| fallback.to_string())
 }
 
+fn unwrap_incumbent_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    w: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if w.is_proxy() {
+        let fe = super::iframe_proxy::unwrap_window_proxy_el(scope, global, w)?;
+        let iw = crate::webidl::core::v8_util::priv_get_obj(scope, fe, b"diting#iframeWin")
+            .or_else(|| prop_obj(scope, fe, "_iframeWin"))?;
+        return (!iw.strict_equals(global.into())).then_some(iw);
+    }
+    (!w.strict_equals(global.into())).then_some(w)
+}
+
 pub(crate) fn active_incumbent_window<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -96,11 +110,12 @@ pub(crate) fn active_incumbent_window<'s>(
         && !cont.strict_equals(global.into())
         && let Some(w) = as_obj(cont)
     {
-        return Some(w);
+        return unwrap_incumbent_obj(scope, global, w);
     }
     priv_get(scope, global, b"diting#g:incumbentWindow")
         .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()))
         .and_then(as_obj)
+        .and_then(|w| unwrap_incumbent_obj(scope, global, w))
 }
 
 /// Resolve the calling script's window for navigation initiator CSP inheritance
@@ -180,16 +195,26 @@ pub(crate) fn window_base_url(
     win_opt: Option<Local<'_, v8::Object>>,
 ) -> String {
     if let Some(w) = win_opt {
-        if let Some(bu) = prop_obj(scope, w, "document")
-            .and_then(|d| get_prop(scope, d, "baseURI"))
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .filter(|s| s.contains("://"))
-        {
-            return bu;
-        }
-        if let Some(wu) = prop_str(scope, w, "_url").filter(|s| s.contains("://")) {
-            return wu;
+        let real_w = if w.is_proxy() {
+            super::iframe_proxy::unwrap_window_proxy_el(scope, global, w).and_then(|fe| {
+                crate::webidl::core::v8_util::priv_get_obj(scope, fe, b"diting#iframeWin")
+                    .or_else(|| prop_obj(scope, fe, "_iframeWin"))
+            })
+        } else {
+            Some(Local::new(scope, w))
+        };
+        if let Some(rw) = real_w {
+            if let Some(bu) = prop_obj(scope, rw, "document")
+                .and_then(|d| get_prop(scope, d, "baseURI"))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| s.contains("://"))
+            {
+                return bu;
+            }
+            if let Some(wu) = prop_str(scope, rw, "_url").filter(|s| s.contains("://")) {
+                return wu;
+            }
         }
     } else if get_prop(scope, global, "document").is_none_or(|v| v.is_null_or_undefined())
         && let Some(href) = prop_obj(scope, global, "location")

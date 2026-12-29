@@ -86,13 +86,10 @@ pub(crate) fn pack_fx_local_geom_rc(
 pub(crate) fn materialize_shared_styles(
     shared: &diting_layout::SharedStyleMap,
     solved: Option<&diting_layout::SolvedGeometry>,
-) -> HashMap<NodeId, diting_css::ComputedStyle> {
-    let mut out = HashMap::with_capacity(shared.len());
-    for (&id, arc) in shared {
-        out.insert(id, (**arc).clone());
-    }
+) -> diting_layout::SharedStyleMap {
+    let mut out = shared.clone();
     if let Some(s) = solved {
-        s.annotate_styles(&mut out);
+        s.annotate_styles_shared(&mut out);
     }
     out
 }

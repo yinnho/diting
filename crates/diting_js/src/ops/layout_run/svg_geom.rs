@@ -730,7 +730,7 @@ pub(crate) fn svg_main_layout_rect(
             hit.rects.get(&nid).copied()
         } else if let Some(leaf_res) = try_single_svg_leaf_rect(
             dom,
-            &|n| run.2.get(&n),
+            &|n| run.2.get(&n).map(std::sync::Arc::as_ref),
             svg_root,
             nid,
             svg_local_rect,
@@ -752,7 +752,7 @@ pub(crate) fn svg_main_layout_rect(
                         .borrow()
                         .doc0_hint_for(epoch, gs.layout_rev.get())
                 },
-                &|n| run.2.get(&n),
+                &|n| run.2.get(&n).map(std::sync::Arc::as_ref),
             );
             geoms.rects.get(&nid).copied()
         };
@@ -818,7 +818,7 @@ pub(crate) fn svg_main_local_geom(
                     .borrow()
                     .doc0_hint_for(epoch, gs.layout_rev.get())
             },
-            &|n| run.2.get(&n),
+            &|n| run.2.get(&n).map(std::sync::Arc::as_ref),
         );
         Some(geoms.local_geom.get(&nid).copied())
     };

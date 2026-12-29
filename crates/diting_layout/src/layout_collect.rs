@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use diting_css::{ComputedStyle, Overflow};
+use diting_css::Overflow;
 use diting_dom::tree::{DomTree, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -17,6 +17,7 @@ use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::DecodedImage;
 use crate::layout_solve::{SolvedGeometry, expand_wrapped_leaves};
 use crate::paint_items::PaintItem;
+use crate::solve_fixup::StyleLookup;
 use crate::sticky::{LayoutCollect, PseudoHit, StickySpan};
 use crate::style_map::side_px;
 use crate::style_tree::SharedStyleMap;
@@ -32,15 +33,15 @@ use crate::text_src;
 /// unscrollable — the scrolling area collapses to exactly the viewport.
 /// Every reader of the root scroll range (`scroll_extent`, `band_frame`)
 /// must consult this or they disagree on the scrollable range.
-pub fn effective_viewport_overflow(
+pub fn effective_viewport_overflow<S: StyleLookup>(
     dom: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     root: NodeId,
     has_box: impl Fn(NodeId) -> bool,
 ) -> Overflow {
     let ov = |id: NodeId| {
         styles
-            .get(&id)
+            .get_style(&id)
             .map(|s| s.effective_overflow())
             .unwrap_or(Overflow::Visible)
     };
@@ -74,9 +75,9 @@ pub fn effective_viewport_overflow(
 /// Whether `body`'s overflow propagated to the viewport (css-overflow-3
 /// §3.3, blitz#880): its used value then flips back to `visible`, so the
 /// body must not clip its own descendants in paint.
-pub fn body_overflow_propagates(
+pub fn body_overflow_propagates<S: StyleLookup>(
     dom: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     body: NodeId,
     has_box: impl Fn(NodeId) -> bool,
 ) -> bool {
@@ -126,9 +127,9 @@ pub(crate) fn body_overflow_propagates_with<S: crate::solve_fixup::StyleLookup>(
 /// `to_taffy_style` — so this is the half a paint-only style write must
 /// re-run, against the cached solve, instead of paying for a fresh taffy
 /// pass (43 solves × 114ms on the probe page).
-pub fn layout_collect(
+pub fn layout_collect<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     solved: &SolvedGeometry,
     viewport_width: f32,
@@ -137,9 +138,9 @@ pub fn layout_collect(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_collect_pass(
+fn run_collect_pass<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     solved: &SolvedGeometry,
     images: &HashMap<NodeId, DecodedImage>,
@@ -213,9 +214,9 @@ fn run_collect_pass(
 /// paint items lazily via [`layout_collect_with_images`] against the same
 /// cached solve.
 #[allow(clippy::type_complexity)]
-pub fn layout_collect_geometry(
+pub fn layout_collect_geometry<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     solved: &SolvedGeometry,
     viewport_width: f32,
@@ -232,9 +233,9 @@ pub fn layout_collect_geometry(
 /// callers that only need element rects/hit-test geometry (e.g.
 /// `getBoundingClientRect`) can skip bare-text ink extent estimation.
 #[allow(clippy::type_complexity)]
-pub fn layout_collect_geometry_opts(
+pub fn layout_collect_geometry_opts<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     solved: &SolvedGeometry,
     viewport_width: f32,
@@ -582,9 +583,9 @@ fn shared_font_line_height_view(
     val
 }
 
-fn union_flattened_rects(
+fn union_flattened_rects<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     flattened: &HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
     abs_by_node: &HashMap<diting_taffy::tree::NodeId, Rect>,
@@ -635,9 +636,9 @@ fn union_flattened_rects(
 /// realm owns canvas pixels, so the page host pushes them in per render
 /// instead of the solve resolving them from resource bytes. Entries here
 /// win over the same-nid img entry (a node is one or the other).
-pub fn layout_collect_with_images(
+pub fn layout_collect_with_images<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     solved: &SolvedGeometry,
     viewport_width: f32,
@@ -758,7 +759,7 @@ pub fn layout_collect_with_images(
             // background-image gradient, or a border. The old guard skipped
             // on missing bg-COLOR, silently dropping gradient-only and
             // border-only spans entirely.
-            let st = styles.get(dom);
+            let st = styles.get_style(dom);
             let bg = st.and_then(|s| s.background_color).filter(|c| c.3 != 0);
             // clip:text spans: the band gradient moves into the glyphs (#218).
             let grad = st

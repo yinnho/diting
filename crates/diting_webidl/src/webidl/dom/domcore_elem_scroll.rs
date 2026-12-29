@@ -47,8 +47,17 @@ fn scroll_max<'s>(
         return None;
     }
     let ext = el_scroll_extent(scope, global, el, axis_w)?;
-    let cli = query_client_offset_geom(scope, global, el, false)
-        .map(|g| if axis_w { g[2] } else { g[3] })
+    let cli = crate::dom_wrapper::dom_node_nid(scope, el)
+        .and_then(|nid| {
+            crate::layout_host::with_layout_host_ref(scope, |h| {
+                h.fast_elem_box_size(nid, if axis_w { 5 } else { 6 })
+            })
+            .flatten()
+        })
+        .or_else(|| {
+            query_client_offset_geom(scope, global, el, false)
+                .map(|g| if axis_w { g[2] } else { g[3] })
+        })
         .unwrap_or_else(|| el_extent(scope, global, el, axis_w, 0.0));
     Some((ext - cli).max(0.0))
 }
@@ -127,8 +136,20 @@ fn has_no_layout_box(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    !cross_frame::is_el_connected_any_frame(scope, global, el)
-        || has_display_none_in_chain(scope, global, el)
+    if !cross_frame::is_el_connected_any_frame(scope, global, el) {
+        return true;
+    }
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        let ivp = super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, el);
+        if let Some(hidden) = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.has_display_none_chain_in(nid, ivp)
+        })
+        .flatten()
+        {
+            return hidden;
+        }
+    }
+    has_display_none_in_chain(scope, global, el)
 }
 
 fn is_explicitly_unscrollable_box(

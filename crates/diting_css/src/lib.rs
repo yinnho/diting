@@ -23,8 +23,10 @@ mod animation;
 use animation::parse_animation_shorthand;
 pub use diting_dom::split_top_level_commas;
 mod calc;
-mod layers;
-pub use layers::clear_thread_layer_table;
+pub mod layers;
+pub use layers::{
+    LayerMerger, LayerPieceData, LayerSnapshot, clear_thread_layer_table, merge_layer_pieces,
+};
 mod nesting;
 pub mod props;
 mod props_compute;
@@ -116,8 +118,8 @@ pub use scrollbar::{
 pub use sheet::{
     ContainerAxis, ContainerCmp, ContainerCondition, ContainerFeature, ContainerRule,
     ContainerType, ParsedRule, collect_selector_attr_names, parse_stylesheet_for,
-    parse_stylesheet_full, parse_stylesheet_pieces, parse_stylesheet_timed,
-    parse_stylesheet_timed_with,
+    parse_stylesheet_full, parse_stylesheet_piece_with_layers, parse_stylesheet_pieces,
+    parse_stylesheet_timed, parse_stylesheet_timed_with,
 };
 pub use style_kw::{
     AlignContentMode, AlignMode, BackgroundClip, BorderCollapse, BorderSides, BorderStyle,

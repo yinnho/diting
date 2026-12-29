@@ -704,4 +704,78 @@ impl SolvedGeometry {
             }
         }
     }
+
+    /// Copy-on-write counterpart to [`Self::annotate_styles`] over a
+    /// [`crate::style_tree::SharedStyleMap`]: only calls [`std::sync::Arc::make_mut`]
+    /// on the sparse nodes that actually receive a `used_scrollbar` or
+    /// `pseudos.overflow_extent` update, leaving unannotated nodes as zero-copy
+    /// `Arc` clones sharing storage with [`crate::StyleTree::styles`].
+    pub fn annotate_styles_shared(&self, styles: &mut crate::style_tree::SharedStyleMap) {
+        for (id, u) in &self.used_scrollbars {
+            if let Some(arc) = styles.get_mut(id)
+                && arc.used_scrollbar != Some(*u)
+            {
+                std::sync::Arc::make_mut(arc).used_scrollbar = Some(*u);
+            }
+        }
+        for (&tnid, &dom_id) in &self.node_map {
+            let Some(cur) = styles.get(&dom_id) else {
+                continue;
+            };
+            if cur.pseudos.is_none() {
+                continue;
+            }
+            let children = self.taffy_tree.children_slice(tnid);
+            let mut max_r = 0.0f32;
+            let mut max_b = 0.0f32;
+            let mut found = false;
+            for &c in children {
+                if !matches!(
+                    self.taffy_tree.get_node_context(c),
+                    Some(crate::text_run::TextLeaf::Pseudo { .. })
+                ) {
+                    continue;
+                }
+                if let Ok(cl) = self.taffy_tree.layout(c) {
+                    max_r = max_r.max(cl.location.x + cl.size.width);
+                    max_b = max_b.max(cl.location.y + cl.size.height);
+                    found = true;
+                }
+            }
+            if !found {
+                continue;
+            }
+            let bline = cur.border_style.is_some();
+            let bl = if bline {
+                side_px(cur.border_width.left)
+            } else {
+                0.0
+            };
+            let bt = if bline {
+                side_px(cur.border_width.top)
+            } else {
+                0.0
+            };
+            let u = cur.used_scrollbar.unwrap_or_default();
+            let ext = [
+                (max_r - bl - u.left).max(0.0),
+                (max_b - bt - u.top).max(0.0),
+            ];
+            if cur.pseudos.as_ref().and_then(|pp| pp.overflow_extent) == Some(ext) {
+                continue;
+            }
+            if let Some(arc) = styles.get_mut(&dom_id) {
+                let s = std::sync::Arc::make_mut(arc);
+                if let Some(pp) = s.pseudos.as_mut() {
+                    pp.overflow_extent = Some(ext);
+                } else {
+                    s.pseudos = Some(Box::new(diting_css::PseudoPair {
+                        before: None,
+                        after: None,
+                        overflow_extent: Some(ext),
+                    }));
+                }
+            }
+        }
+    }
 }

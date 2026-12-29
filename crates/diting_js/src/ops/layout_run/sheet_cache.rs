@@ -751,6 +751,7 @@ struct CachedPiece {
     keyframes: diting_css::KeyframesMap,
     containers: Vec<diting_css::ContainerRule>,
     props_snap: diting_css::props::RegistrySnapshot,
+    layers: diting_css::LayerPieceData,
 }
 
 #[cfg(feature = "screenshot")]
@@ -845,6 +846,7 @@ fn parse_single_piece(
     diting_css::KeyframesMap,
     Vec<diting_css::ContainerRule>,
     diting_css::props::RegistrySnapshot,
+    diting_css::LayerPieceData,
 ) {
     if body.trim().is_empty() {
         return (
@@ -852,6 +854,7 @@ fn parse_single_piece(
             diting_css::KeyframesMap::new(),
             Vec::new(),
             diting_css::props::RegistrySnapshot::default(),
+            diting_css::LayerPieceData::default(),
         );
     }
     // Parse with empty JS registry so any `@property` rules inside the piece
@@ -859,22 +862,24 @@ fn parse_single_piece(
     // document JS overrides on top at assembly time.
     diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
     diting_css::props::sync_js_entries(&[]);
-    let (rules, kf, containers) = if let Some(mq) = media {
+    let (rules, kf, containers, layers) = if let Some(mq) = media {
         let mut wrapped = String::with_capacity(body.len() + mq.len() + 12);
         wrapped.push_str("@media ");
         wrapped.push_str(mq);
         wrapped.push_str(" {\n");
         wrapped.push_str(body);
         wrapped.push_str("\n}\n");
-        diting_css::parse_stylesheet_pieces(
-            &[(wrapped.as_str(), base_url)],
+        diting_css::parse_stylesheet_piece_with_layers(
+            wrapped.as_str(),
+            base_url,
             viewport,
             media_type,
             media_overrides,
         )
     } else {
-        diting_css::parse_stylesheet_pieces(
-            &[(body, base_url)],
+        diting_css::parse_stylesheet_piece_with_layers(
+            body,
+            base_url,
             viewport,
             media_type,
             media_overrides,
@@ -885,7 +890,7 @@ fn parse_single_piece(
     } else {
         diting_css::props::RegistrySnapshot::default()
     };
-    (rules, kf, containers, snap)
+    (rules, kf, containers, snap, layers)
 }
 
 #[cfg(feature = "screenshot")]
@@ -973,7 +978,6 @@ pub(in crate::ops) fn parse_css_pieces(
 
     let mut plans: Vec<PiecePlan> = Vec::with_capacity(pieces.len());
     let mut layer_pieces = 0usize;
-    let mut prop_pieces = 0usize;
     let mut cache_hits = 0usize;
     let mut cache_misses = 0usize;
 
@@ -997,9 +1001,6 @@ pub(in crate::ops) fn parse_css_pieces(
                 if hit.scan.has_layer {
                     layer_pieces += 1;
                 }
-                if hit.scan.has_property {
-                    prop_pieces += 1;
-                }
                 cache_hits += 1;
                 plans.push(PiecePlan::Cached(hit));
                 continue;
@@ -1018,9 +1019,6 @@ pub(in crate::ops) fn parse_css_pieces(
             }
             if scan.has_layer {
                 layer_pieces += 1;
-            }
-            if scan.has_property {
-                prop_pieces += 1;
             }
             plans.push(PiecePlan::Parse {
                 key: Some(key),
@@ -1041,20 +1039,7 @@ pub(in crate::ops) fn parse_css_pieces(
             if scan.has_layer {
                 layer_pieces += 1;
             }
-            if scan.has_property {
-                prop_pieces += 1;
-            }
             plans.push(PiecePlan::Parse { key: None, scan });
-        }
-        if layer_pieces > 1 || prop_pieces > 1 {
-            return parse_concatenated(
-                pieces,
-                css_bytes,
-                viewport,
-                media_type,
-                media_overrides,
-                reg_props_snap,
-            );
         }
     }
 
@@ -1066,6 +1051,7 @@ pub(in crate::ops) fn parse_css_pieces(
             keyframes: diting_css::KeyframesMap,
             containers: Vec<diting_css::ContainerRule>,
             props_snap: diting_css::props::RegistrySnapshot,
+            layers: diting_css::LayerPieceData,
         },
     }
 
@@ -1080,7 +1066,7 @@ pub(in crate::ops) fn parse_css_pieces(
                 resolved.push(ResolvedPiece::Cached(cached));
             }
             PiecePlan::Parse { key, scan } => {
-                let (rules, keyframes, containers, props_snap) = parse_single_piece(
+                let (rules, keyframes, containers, props_snap, layers) = parse_single_piece(
                     piece.body(),
                     piece.media(),
                     piece.base_url(),
@@ -1098,6 +1084,7 @@ pub(in crate::ops) fn parse_css_pieces(
                         keyframes,
                         containers,
                         props_snap,
+                        layers,
                     });
                     PIECE_CACHE.with(|c| c.borrow_mut().insert(cache_key, Arc::clone(&arc)));
                     resolved.push(ResolvedPiece::Cached(arc));
@@ -1108,19 +1095,35 @@ pub(in crate::ops) fn parse_css_pieces(
                         keyframes,
                         containers,
                         props_snap,
+                        layers,
                     });
                 }
             }
         }
     }
 
+    let layer_remaps: Vec<Vec<u32>> = if layer_pieces > 1 {
+        let mut merger = diting_css::LayerMerger::with_capacity(resolved.len());
+        for res in &resolved {
+            match res {
+                ResolvedPiece::Cached(c) => merger.push(&c.layers.table),
+                ResolvedPiece::Owned { layers, .. } => merger.push(&layers.table),
+            };
+        }
+        merger.finalize()
+    } else {
+        Vec::new()
+    };
+
     let mut all_rules = Vec::with_capacity(total_rules);
     let mut all_keyframes = diting_css::KeyframesMap::new();
     let mut all_containers = Vec::with_capacity(total_containers);
-    let mut prop_snap: Option<diting_css::props::RegistrySnapshot> = None;
+    let mut prop_snaps: Vec<diting_css::props::RegistrySnapshot> = Vec::new();
 
-    for (piece, res) in pieces.iter().zip(resolved) {
+    for (idx, (piece, res)) in pieces.iter().zip(resolved).enumerate() {
         let has_media_wrap = piece.media().is_some();
+        let r_start = all_rules.len();
+        let c_start = all_containers.len();
         match res {
             ResolvedPiece::Cached(c) => {
                 if !has_media_wrap
@@ -1138,6 +1141,13 @@ pub(in crate::ops) fn parse_css_pieces(
                 }
                 all_rules.extend(c.rules.iter().cloned());
                 all_containers.extend(c.containers.iter().cloned());
+                if layer_pieces > 1 && !c.layers.is_empty() {
+                    c.layers.apply_remap(
+                        &mut all_rules[r_start..],
+                        &mut all_containers[c_start..],
+                        &layer_remaps[idx],
+                    );
+                }
                 if has_media_wrap {
                     for (k, v) in &c.keyframes {
                         all_keyframes.entry(k.clone()).or_insert_with(|| v.clone());
@@ -1147,8 +1157,8 @@ pub(in crate::ops) fn parse_css_pieces(
                         all_keyframes.insert(k.clone(), v.clone());
                     }
                 }
-                if c.scan.has_property {
-                    prop_snap = Some(c.props_snap.clone());
+                if c.scan.has_property && !c.props_snap.is_empty() {
+                    prop_snaps.push(c.props_snap.clone());
                 }
             }
             ResolvedPiece::Owned {
@@ -1157,6 +1167,7 @@ pub(in crate::ops) fn parse_css_pieces(
                 keyframes,
                 containers,
                 props_snap,
+                layers,
             } => {
                 if !has_media_wrap
                     && scan.has_group_at_rule
@@ -1173,6 +1184,13 @@ pub(in crate::ops) fn parse_css_pieces(
                 }
                 all_rules.extend(rules);
                 all_containers.extend(containers);
+                if layer_pieces > 1 && !layers.is_empty() {
+                    layers.apply_remap(
+                        &mut all_rules[r_start..],
+                        &mut all_containers[c_start..],
+                        &layer_remaps[idx],
+                    );
+                }
                 if has_media_wrap {
                     for (k, v) in keyframes {
                         all_keyframes.entry(k).or_insert(v);
@@ -1180,14 +1198,22 @@ pub(in crate::ops) fn parse_css_pieces(
                 } else {
                     all_keyframes.extend(keyframes);
                 }
-                if scan.has_property {
-                    prop_snap = Some(props_snap);
+                if scan.has_property && !props_snap.is_empty() {
+                    prop_snaps.push(props_snap);
                 }
             }
         }
     }
 
-    diting_css::props::restore_snapshot(&prop_snap.unwrap_or_default());
+    let merged_props = match prop_snaps.len() {
+        0 => diting_css::props::RegistrySnapshot::default(),
+        1 => prop_snaps.pop().unwrap(),
+        _ => {
+            let refs: Vec<&diting_css::props::RegistrySnapshot> = prop_snaps[1..].iter().collect();
+            diting_css::props::merge_snapshots(&prop_snaps[0], &refs)
+        }
+    };
+    diting_css::props::restore_snapshot(&merged_props);
     diting_css::props::sync_js_entries(reg_props_snap);
     let final_snap = diting_css::props::registry_snapshot();
 

@@ -189,3 +189,80 @@ fn hidden_scrollbars_suppress_bars_while_preserving_stable_gutters() {
     assert_eq!((g.left, g.right, g.bottom, g.top), (15.0, 15.0, 0.0, 0.0));
     assert_eq!((r.rect("#gc").width, r.rect("#gc").height), (170.0, 100.0));
 }
+
+#[test]
+fn annotate_styles_shared_shares_arc_ptr_eq_for_unannotated_nodes() {
+    use std::sync::Arc;
+
+    let html = "<style>\
+        html,body{margin:0}\
+        #plain{width:120px;height:40px;color:blue}\
+        #scroller{width:200px;height:100px;overflow:scroll}\
+        #pseudo_host{width:80px;height:20px}\
+        #pseudo_host::before{content:'x';display:block;width:140px;height:50px}\
+    </style>\
+    <div id=plain>plain</div>\
+    <div id=scroller><div style='height:200px'></div></div>\
+    <div id=pseudo_host></div>";
+    let css = html
+        .split("<style>")
+        .skip(1)
+        .filter_map(|p| p.split("</style>").next())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tree = parse_html(html);
+    let rules = parse_stylesheet_for(&css, (800.0, 600.0), CssMediaType::Screen);
+    let kf = diting_css::KeyframesMap::new();
+    let mut style_tree = crate::StyleTree::new(None);
+    style_tree.recalc_incremental(&tree, &rules, &kf, None, &[], (800.0, 600.0), None);
+    let base = style_tree.styles();
+
+    let fonts = crate::diting_fonts::font_book();
+    let solved = layout_solve(&tree, base, &fonts, 800.0, 600.0, None, None);
+
+    let mut annotated = base.clone();
+    solved.annotate_styles_shared(&mut annotated);
+
+    let plain = tree.query_selector("#plain").unwrap().unwrap();
+    let scroller = tree.query_selector("#scroller").unwrap().unwrap();
+    let pseudo_host = tree.query_selector("#pseudo_host").unwrap().unwrap();
+
+    assert!(
+        Arc::ptr_eq(&base[&plain], &annotated[&plain]),
+        "unannotated node must share exact Arc with StyleTree::styles()"
+    );
+    assert!(
+        !Arc::ptr_eq(&base[&scroller], &annotated[&scroller]),
+        "scroll container must copy-on-write on used_scrollbar annotation"
+    );
+    assert!(base[&scroller].used_scrollbar.is_none());
+    assert!(annotated[&scroller].used_scrollbar.is_some());
+    assert!(
+        !Arc::ptr_eq(&base[&pseudo_host], &annotated[&pseudo_host]),
+        "pseudo host must copy-on-write on overflow_extent annotation"
+    );
+    assert!(
+        base[&pseudo_host]
+            .pseudos
+            .as_ref()
+            .and_then(|p| p.overflow_extent)
+            .is_none()
+    );
+    assert!(
+        annotated[&pseudo_host]
+            .pseudos
+            .as_ref()
+            .and_then(|p| p.overflow_extent)
+            .is_some()
+    );
+
+    // Re-annotating already-annotated styles must not allocate again.
+    let mut reannotated = annotated.clone();
+    solved.annotate_styles_shared(&mut reannotated);
+    assert!(Arc::ptr_eq(&annotated[&plain], &reannotated[&plain]));
+    assert!(Arc::ptr_eq(&annotated[&scroller], &reannotated[&scroller]));
+    assert!(Arc::ptr_eq(
+        &annotated[&pseudo_host],
+        &reannotated[&pseudo_host]
+    ));
+}

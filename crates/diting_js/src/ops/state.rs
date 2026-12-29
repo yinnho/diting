@@ -50,7 +50,7 @@ type IframeStyleCache = std::cell::RefCell<
         NodeId,
         u32,
         u32,
-        std::rc::Rc<HashMap<NodeId, diting_css::ComputedStyle>>,
+        std::rc::Rc<diting_layout::SharedStyleMap>,
     )>,
 >;
 /// (epoch, solved geometry, paint-stripped cascade digest) — see
@@ -433,12 +433,7 @@ pub struct JsState {
     /// `layout_cache`: a fresh layout cache with a missing rect means the
     /// element has no box, and `Mock` must answer "no layout" instead.
     #[cfg(feature = "screenshot")]
-    pub(super) style_cache: std::cell::RefCell<
-        Option<(
-            u64,
-            std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
-        )>,
-    >,
+    pub(super) style_cache: std::cell::RefCell<Option<(u64, diting_layout::SharedStyleMap)>>,
     /// Mock cascade already ran once in this realm. A grown tree must not
     /// rebuild it on every later scrollHeight (see `ensure_layout_run`).
     #[cfg(feature = "screenshot")]

@@ -64,7 +64,7 @@ fn is_non_block_container(dom: &DomTree, nid: NodeId, st: &diting_css::ComputedS
 #[cfg(feature = "screenshot")]
 fn block_container_parent(
     dom: &DomTree,
-    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
 ) -> Option<NodeId> {
     let mut cur = dom.with_node(nid, |n| n.parent).flatten();
@@ -89,7 +89,7 @@ fn block_container_parent(
 pub(crate) fn cb_inline_for(
     dom: &DomTree,
     rects: &std::collections::HashMap<NodeId, [f32; 4]>,
-    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     depth: u8,
 ) -> Option<f32> {
@@ -157,7 +157,7 @@ pub(crate) fn cb_inline_for(
 pub(super) fn content_inline_for(
     dom: &DomTree,
     rects: &std::collections::HashMap<NodeId, [f32; 4]>,
-    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     depth: u8,
 ) -> Option<f32> {
@@ -188,7 +188,7 @@ pub(super) fn content_inline_for(
 pub(crate) fn content_block_for(
     dom: &DomTree,
     rects: &std::collections::HashMap<NodeId, [f32; 4]>,
-    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     depth: u8,
 ) -> Option<f32> {
@@ -509,7 +509,7 @@ fn inset_sides(
 fn find_cb_node_and_box(
     dom: &DomTree,
     rects: &std::collections::HashMap<NodeId, [f32; 4]>,
-    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     viewport: (f32, f32),
 ) -> Option<(Option<NodeId>, [f32; 4], bool)> {
@@ -540,7 +540,7 @@ fn find_cb_node_and_box(
             let mut cur = dom.with_node(nid, |n| n.parent).flatten();
             let mut found = None;
             while let Some(p) = cur {
-                if styles.get(&p).is_some_and(is_fixed_cb_ancestor) {
+                if styles.get(&p).is_some_and(|s| is_fixed_cb_ancestor(s)) {
                     found = Some(p);
                     break;
                 }
@@ -596,7 +596,7 @@ fn find_cb_node_and_box(
 pub(crate) fn placed_box_for(
     dom: &DomTree,
     rects: &std::collections::HashMap<NodeId, [f32; 4]>,
-    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     local_geom: &LocalGeomMap,
     nid: NodeId,
     viewport: (f32, f32),
@@ -711,7 +711,7 @@ pub(crate) struct ResolvedExtras {
 fn is_unrendered_option(
     dom: &DomTree,
     nid: NodeId,
-    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
 ) -> bool {
     let is_opt = dom
         .with_node(nid, |n| {
@@ -749,7 +749,7 @@ fn is_unrendered_option(
 #[cfg(feature = "screenshot")]
 pub(crate) fn compute_style_only_extras(
     dom: &DomTree,
-    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     s: &diting_css::ComputedStyle,
     pseudo_kind: u8,
@@ -794,7 +794,7 @@ pub(crate) type LocalGeomMap = std::collections::HashMap<NodeId, ([f32; 4], [f32
 pub(crate) fn compute_resolved_extras(
     dom: &DomTree,
     rects: &std::collections::HashMap<NodeId, [f32; 4]>,
-    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     local_geom: &LocalGeomMap,
     nid: NodeId,
     s: &diting_css::ComputedStyle,
@@ -1017,7 +1017,7 @@ pub(crate) fn compute_resolved_extras(
 pub(crate) fn host_content_box_for_pseudo(
     dom: &DomTree,
     rects: &std::collections::HashMap<NodeId, [f32; 4]>,
-    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
 ) -> Option<(f32, f32)> {
     let mut cur = Some(nid);
@@ -1213,7 +1213,7 @@ pub(crate) fn spell_pseudo_dim_with_cb(
 pub(crate) fn resolve_single_extra_prop(
     dom: &DomTree,
     rects: Option<&std::collections::HashMap<NodeId, [f32; 4]>>,
-    styles: Option<&std::collections::HashMap<NodeId, diting_css::ComputedStyle>>,
+    styles: Option<&diting_layout::SharedStyleMap>,
     local_geom: Option<&LocalGeomMap>,
     nid: NodeId,
     s: &diting_css::ComputedStyle,
@@ -1312,7 +1312,7 @@ pub(crate) fn resolve_single_extra_prop(
 #[cfg(feature = "screenshot")]
 pub(crate) fn element_has_box(
     dom: &DomTree,
-    styles: Option<&std::collections::HashMap<NodeId, diting_css::ComputedStyle>>,
+    styles: Option<&diting_layout::SharedStyleMap>,
     nid: NodeId,
     s: &diting_css::ComputedStyle,
 ) -> bool {

@@ -22,10 +22,11 @@
 
 use std::collections::HashMap;
 
-use diting_css::{Color, ComputedStyle, Display, SvgPaint};
+use diting_css::{Color, Display, SvgPaint};
 use diting_dom::tree::{DomTree, NodeId};
 
 use super::paint::Canvas;
+use super::solve_fixup::StyleLookup;
 use super::{FontBook, Rect};
 
 // The path-measure family (批240: getTotalLength/getPointAtLength, split from
@@ -148,11 +149,7 @@ fn is_non_visual(tag: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Compile the subtree of an `<svg>` element into renderable ops.
-pub fn compile_svg(
-    tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
-    root: NodeId,
-) -> SvgRender {
+pub fn compile_svg<S: StyleLookup>(tree: &DomTree, styles: &S, root: NodeId) -> SvgRender {
     let fonts = crate::diting_fonts::font_book();
     compile_svg_with_fonts(
         tree,
@@ -170,9 +167,9 @@ pub fn compile_svg(
 /// `(vp_w, vp_h)` for `%` SVG lengths, and document viewport `(doc_vw, doc_vh)`
 /// for `vw`/`vh` CSS units. Also computes per-node bounding boxes in SVG user
 /// units for `getBoundingClientRect` / `Range.getClientRects`.
-pub fn compile_svg_with_fonts(
+pub fn compile_svg_with_fonts<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     root: NodeId,
     user_scale: f32,
@@ -198,7 +195,7 @@ pub fn compile_svg_with_fonts(
         stroke_paths: HashMap::new(),
         content_hash: 0,
     };
-    let root_cs = styles.get(&root);
+    let root_cs = styles.get_style(&root);
     let root_z = root_cs
         .map(|s| s.zoom_accum)
         .filter(|z| z.is_finite() && *z > 0.0)
@@ -348,9 +345,9 @@ impl WalkBudget {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk(
+fn walk<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     root: NodeId,
     id: NodeId,
@@ -367,7 +364,7 @@ fn walk(
         return None;
     }
     budget.remaining_visits -= 1;
-    let cs = styles.get(&id);
+    let cs = styles.get_style(&id);
     if cs.and_then(|s| s.display) == Some(Display::None) {
         return None;
     }
@@ -966,9 +963,9 @@ struct MarkerDef {
     own_color: Option<Color>,
 }
 
-fn collect_markers(
+fn collect_markers<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     id: NodeId,
     out: &mut HashMap<String, MarkerDef>,
     depth: usize,
@@ -1007,7 +1004,7 @@ fn collect_markers(
                 // Fill color: the shape's own CSS class (.m-* in archify)
                 // or attr, else wrong-but-visible black — archify always
                 // classes it.
-                let cs = styles.get(&child);
+                let cs = styles.get_style(&child);
                 let fill = cs
                     .and_then(|s| s.svg_fill)
                     .or_else(|| {
@@ -1019,7 +1016,7 @@ fn collect_markers(
                 let parent_css = tree
                     .with_node(child, |n| n.parent)
                     .flatten()
-                    .and_then(|p| styles.get(&p))
+                    .and_then(|p| styles.get_style(&p))
                     .and_then(|s| s.color);
                 let own_color = cs
                     .and_then(|s| s.color)

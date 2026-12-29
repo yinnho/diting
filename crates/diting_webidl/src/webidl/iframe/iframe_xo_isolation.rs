@@ -154,7 +154,7 @@ fn wrap_fn_for_xo_child<'s>(
     // cross-origin / sandboxed iframes without leaking parent `Object.prototype`
     // or parent `Function`.
     if let Some(orig_proto) = prop_obj(cscope, orig.into(), "prototype")
-        && let Some(proto_proxy) = build_xo_obj_proxy(cscope, orig_proto, &[])
+        && let Some(proto_proxy) = build_xo_proto_proxy(cscope, orig_proto)
     {
         let pk = v8_str(cscope, "prototype");
         // Fresh JS functions already have a non-configurable (`DONT_DELETE`)
@@ -402,6 +402,23 @@ fn cb_xo_bound_method_forward(
     });
 }
 
+fn wrap_xo_proto_method<'s>(
+    sc: &mut v8::PinScope<'s, '_>,
+    f: Local<'s, v8::Function>,
+) -> Option<Local<'s, v8::Function>> {
+    let len = prop_i32(sc, f.into(), "length").unwrap_or(0);
+    let wrapped = v8::Function::builder(cb_xo_fn_forward)
+        .data(f.into())
+        .length(len)
+        .build(sc)?;
+    if let Some(sn) = crate::webidl::fetch::blob_form::get_prop(sc, f.into(), "name")
+        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+    {
+        wrapped.set_name(sn);
+    }
+    Some(wrapped)
+}
+
 fn cb_xo_obj_proxy_get(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
@@ -417,6 +434,7 @@ fn cb_xo_obj_proxy_get(
         let Some(obj_proto) = cfg.get_index(sc, 1).and_then(as_obj) else {
             return;
         };
+        let bind_methods = cfg.get_index(sc, 3).is_none_or(|v| v.boolean_value(sc));
         let prop = args.get(1);
         let key_name = prop_to_name(sc, prop);
         if let Some(target) = as_obj(args.get(0))
@@ -436,20 +454,41 @@ fn cb_xo_obj_proxy_get(
                 return;
             }
         }
-        if let Some(val) = backing.get(sc, prop) {
+        let receiver = args.get(2);
+        let self_proxy = cfg.get_index(sc, 4);
+        let val_opt = if !bind_methods
+            && receiver.is_object()
+            && !self_proxy.is_some_and(|p| receiver.strict_equals(p))
+            && let Some(refl) = prop_obj(sc, sc.get_current_context().global(sc), "Reflect")
+        {
+            crate::webidl::core::value_families::call_method(
+                sc,
+                refl,
+                "get",
+                &[backing.into(), prop, receiver],
+            )
+        } else {
+            backing.get(sc, prop)
+        };
+        if let Some(val) = val_opt {
             if is_typeof_fn(sc, val)
                 && let Some(f) = as_fn(val)
             {
-                let pair = v8::Array::new(sc, 2);
-                pair.set_index(sc, 0, f.into());
-                pair.set_index(sc, 1, backing.into());
-                let len = prop_i32(sc, f.into(), "length").unwrap_or(0);
-                if let Some(bound) = v8::Function::builder(cb_xo_bound_method_forward)
-                    .data(pair.into())
-                    .length(len)
-                    .build(sc)
-                {
-                    rv.set(bound.into());
+                if bind_methods {
+                    let pair = v8::Array::new(sc, 2);
+                    pair.set_index(sc, 0, f.into());
+                    pair.set_index(sc, 1, backing.into());
+                    let len = prop_i32(sc, f.into(), "length").unwrap_or(0);
+                    if let Some(bound) = v8::Function::builder(cb_xo_bound_method_forward)
+                        .data(pair.into())
+                        .length(len)
+                        .build(sc)
+                    {
+                        rv.set(bound.into());
+                        return;
+                    }
+                } else if let Some(fwd) = wrap_xo_proto_method(sc, f) {
+                    rv.set(fwd.into());
                     return;
                 }
             }
@@ -517,6 +556,22 @@ fn build_xo_obj_proxy<'s>(
     backing: Local<'_, v8::Object>,
     forwarded_setters: &[&str],
 ) -> Option<Local<'s, v8::Proxy>> {
+    build_xo_obj_proxy_inner(cscope, backing, forwarded_setters, true)
+}
+
+fn build_xo_proto_proxy<'s>(
+    cscope: &mut v8::PinScope<'s, '_>,
+    backing: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Proxy>> {
+    build_xo_obj_proxy_inner(cscope, backing, &[], false)
+}
+
+fn build_xo_obj_proxy_inner<'s>(
+    cscope: &mut v8::PinScope<'s, '_>,
+    backing: Local<'_, v8::Object>,
+    forwarded_setters: &[&str],
+    bind_methods: bool,
+) -> Option<Local<'s, v8::Proxy>> {
     let target = v8::Object::new(cscope);
     let obj_proto = target.get_prototype(cscope)?;
     let obj_proto_o = as_obj(obj_proto)?;
@@ -525,10 +580,11 @@ fn build_xo_obj_proxy<'s>(
         let k = v8_str(cscope, name);
         let _ = fwd_set.add(cscope, k.into());
     }
-    let cfg = v8::Array::new(cscope, 3);
+    let cfg = v8::Array::new(cscope, 5);
     cfg.set_index(cscope, 0, backing.into());
     cfg.set_index(cscope, 1, obj_proto_o.into());
     cfg.set_index(cscope, 2, fwd_set.into());
+    cfg.set_index(cscope, 3, v8::Boolean::new(cscope, bind_methods).into());
 
     // Keep all writes isolated inside child-local `target` so a cross-origin or
     // sandboxed iframe can NEVER mutate shared parent prototypes or singletons
@@ -664,10 +720,15 @@ fn build_xo_obj_proxy<'s>(
                    args: v8::FunctionCallbackArguments<'_>,
                    rv: v8::ReturnValue<'_, v8::Value>| {
         diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
-            let Some(bk) = as_obj(args.data()) else {
+            let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
                 rv.set_undefined();
                 return;
             };
+            let Some(bk) = cfg.get_index(sc, 0).and_then(as_obj) else {
+                rv.set_undefined();
+                return;
+            };
+            let bind_methods = cfg.get_index(sc, 3).is_none_or(|v| v.boolean_value(sc));
             let prop = args.get(1);
             let key_name = prop_to_name(sc, prop);
             if let Some(target) = as_obj(args.get(0))
@@ -760,16 +821,20 @@ fn build_xo_obj_proxy<'s>(
             if let Some(val) = bk.get(sc, prop) {
                 let wrapped = if is_typeof_fn(sc, val) {
                     if let Some(f) = as_fn(val) {
-                        let pair = v8::Array::new(sc, 2);
-                        pair.set_index(sc, 0, f.into());
-                        pair.set_index(sc, 1, bk.into());
-                        let len = prop_i32(sc, f.into(), "length").unwrap_or(0);
-                        v8::Function::builder(cb_xo_bound_method_forward)
-                            .data(pair.into())
-                            .length(len)
-                            .build(sc)
-                            .map(Into::into)
-                            .unwrap_or(val)
+                        if bind_methods {
+                            let pair = v8::Array::new(sc, 2);
+                            pair.set_index(sc, 0, f.into());
+                            pair.set_index(sc, 1, bk.into());
+                            let len = prop_i32(sc, f.into(), "length").unwrap_or(0);
+                            v8::Function::builder(cb_xo_bound_method_forward)
+                                .data(pair.into())
+                                .length(len)
+                                .build(sc)
+                                .map(Into::into)
+                                .unwrap_or(val)
+                        } else {
+                            wrap_xo_proto_method(sc, f).map(Into::into).unwrap_or(val)
+                        }
                     } else {
                         val
                     }
@@ -825,7 +890,7 @@ fn build_xo_obj_proxy<'s>(
         let _ = handler.set(cscope, k.into(), f.into());
     }
     if let Some(f) = v8::Function::builder(gopd_cb)
-        .data(backing.into())
+        .data(cfg.into())
         .length(2)
         .build(cscope)
     {
@@ -848,7 +913,9 @@ fn build_xo_obj_proxy<'s>(
         let _ = handler.set(cscope, k.into(), f.into());
     }
     crate::webidl::core::dispatch::mark_membrane_proxy_handler(cscope, handler, backing);
-    v8::Proxy::new(cscope, target, handler)
+    let proxy = v8::Proxy::new(cscope, target, handler)?;
+    cfg.set_index(cscope, 4, proxy.into());
+    Some(proxy)
 }
 
 fn build_xo_child_num_mirror<'s>(

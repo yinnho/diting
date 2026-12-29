@@ -12,6 +12,7 @@ use crate::layout_collect::body_overflow_propagates;
 use crate::paint_items::{PaintItem, TextGradient};
 use crate::pseudo::pseudo_leaf_style;
 use crate::replaced::is_replaced_tag;
+use crate::solve_fixup::StyleLookup;
 use crate::style_map::side_px;
 use crate::text::FontBook;
 use crate::text_run::{TextLeaf, clamp_corner_radii};
@@ -183,8 +184,8 @@ pub(super) struct BoxState {
 /// verbatim): backgrounds, borders, replaced content, clip/transform/blend
 /// brackets and scroller spans for the boxed DOM element `dom_id`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn element_box(
-    cx: &Ctx,
+pub(super) fn element_box<S: StyleLookup>(
+    cx: &Ctx<'_, S>,
     out: &mut Out,
     dom_id: &NodeId,
     node: diting_taffy::tree::NodeId,
@@ -244,7 +245,7 @@ pub(super) fn element_box(
     // above), so z-band hoisting can never tear the pair.
     if cx.collect_paint
         && let Some(mode) = styles
-            .get(dom_id)
+            .get_style(dom_id)
             .and_then(|s| s.mix_blend_mode)
             .filter(|m| *m != diting_css::MixBlendMode::Normal)
     {
@@ -258,7 +259,7 @@ pub(super) fn element_box(
             diting_css::Length::Calc { percent, .. } => percent / 100.0 * basis,
             _ => 0.0,
         };
-        let (ox, oy) = match styles.get(dom_id).and_then(|s| s.transform_origin) {
+        let (ox, oy) = match styles.get_style(dom_id).and_then(|s| s.transform_origin) {
             // z only matters for a 3D transform. This pivot is 2D.
             Some((lx, ly, _)) => (origin(lx, rect.width), origin(ly, rect.height)),
             None => (rect.width / 2.0, rect.height / 2.0),
@@ -335,7 +336,7 @@ pub(super) fn element_box(
     let bg_rect = if prebake { mrect } else { rect };
     // Outside list marker (#206): laid out with the box, painted
     // hanging off the border box's outer edge.
-    if prebake && let Some(cs) = styles.get(dom_id) {
+    if prebake && let Some(cs) = styles.get_style(dom_id) {
         push_list_marker(
             tree, taffy_tree, node, *dom_id, cs, rect, fonts, alpha, child_xf, out.items,
         );
@@ -347,7 +348,7 @@ pub(super) fn element_box(
     // faked a group band onto the row is gone with the boxless
     // group. (If the group wrapper fails to build, the group's bg
     // is dropped — error fallback only.)
-    let bg = styles.get(dom_id).and_then(|s| s.background_color);
+    let bg = styles.get_style(dom_id).and_then(|s| s.background_color);
     // Radii resolve per-axis against the LOCAL box (rx width, ry
     // height — the elliptical form), then ride the affine. Hoisted
     // above the fills so the color and gradient layers share them.
@@ -361,7 +362,7 @@ pub(super) fn element_box(
         | diting_css::Length::FitContent => 0.0,
     };
     let radii: [(f32, f32); 4] = styles
-        .get(dom_id)
+        .get_style(dom_id)
         .and_then(|s| s.corner_radii.as_ref())
         .map(|corners| {
             let rs = std::array::from_fn(|i| {
@@ -398,7 +399,7 @@ pub(super) fn element_box(
     );
     // A border exists only with a line style; its color defaults to
     // currentColor = the element's own computed (inherited) color.
-    let st = styles.get(dom_id);
+    let st = styles.get_style(dom_id);
     paint_border(
         cx, out, dom_id, alpha, bg_rect, child_xf, prebake, radii, st,
     );
@@ -423,7 +424,7 @@ pub(super) fn element_box(
     // bg/border above are not clipped) to the padding box — the
     // border box inset by the border widths. Text runs are taffy
     // children here, so they land inside the clip pair too.
-    let style = styles.get(dom_id);
+    let style = styles.get_style(dom_id);
     clips = style.is_some_and(|s| s.clips_descendants());
     if clips {
         // blitz#880 (css-overflow-3 §3.3): html's overflow belongs to
@@ -565,8 +566,8 @@ pub(super) fn element_box(
 /// verbatim): each child lands in the negative / in-flow / positive z band,
 /// or is deferred as a cross-parent escape when this frame is no barrier.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn band_children(
-    cx: &Ctx,
+pub(super) fn band_children<S: StyleLookup>(
+    cx: &Ctx<'_, S>,
     children: &[diting_taffy::tree::NodeId],
     abs: (f32, f32),
     raw_abs: (f32, f32),
@@ -589,7 +590,7 @@ pub(super) fn band_children(
     for (i, &child) in children.iter().enumerate() {
         let child_style = node_map
             .get(&child)
-            .and_then(|d| styles.get(d))
+            .and_then(|d| styles.get_style(d))
             // A pseudo box leaf classifies by its own ComputedStyle
             // (#172): a positioned overlay ::before joins the
             // positioned band and out-paints in-flow content, like
@@ -633,7 +634,7 @@ pub(super) fn band_children(
                 let mut member_max_z: i32 = 0;
                 let mut member_min_z: i32 = 0;
                 for &m in taffy_tree.children_slice(child) {
-                    if let Some(s) = node_map.get(&m).and_then(|d| styles.get(d))
+                    if let Some(s) = node_map.get(&m).and_then(|d| styles.get_style(d))
                         && matches!(
                             s.position,
                             Some(PositionMode::Relative)

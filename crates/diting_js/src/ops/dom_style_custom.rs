@@ -36,11 +36,15 @@ impl<'a> SharedStylesRef<'a> {
     }
 
     #[inline]
-    pub(crate) fn get(&self, id: &NodeId) -> Option<&'a diting_css::ComputedStyle> {
+    pub(crate) fn get_arc(&self, id: &NodeId) -> Option<&'a Arc<diting_css::ComputedStyle>> {
         self.overrides
             .and_then(|o| o.get(id))
             .or_else(|| self.base.get(id))
-            .map(Arc::as_ref)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: &NodeId) -> Option<&'a diting_css::ComputedStyle> {
+        self.get_arc(id).map(Arc::as_ref)
     }
 
     #[inline]
@@ -62,6 +66,18 @@ impl StyleMapView for HashMap<NodeId, diting_css::ComputedStyle> {
     #[inline]
     fn get_style(&self, id: &NodeId) -> Option<&diting_css::ComputedStyle> {
         self.get(id)
+    }
+    #[inline]
+    fn contains_style(&self, id: &NodeId) -> bool {
+        self.contains_key(id)
+    }
+}
+
+#[cfg(feature = "screenshot")]
+impl StyleMapView for diting_layout::SharedStyleMap {
+    #[inline]
+    fn get_style(&self, id: &NodeId) -> Option<&diting_css::ComputedStyle> {
+        self.get(id).map(Arc::as_ref)
     }
     #[inline]
     fn contains_style(&self, id: &NodeId) -> bool {
@@ -301,8 +317,8 @@ pub(crate) fn has_display_none_direct<S: StyleMapView + ?Sized>(
 }
 
 /// Materialize only `nid`'s flat-tree ancestor chain (plus `html`/`body`) into
-/// tiny local `HashMap`s so `cssom_value` / `cssom_used` resolve without cloning
-/// the entire document's `ComputedStyle` map.
+/// tiny local maps so `cssom_value` / `cssom_used` resolve without cloning any
+/// `ComputedStyle` payloads (`Arc::clone` only).
 #[cfg(feature = "screenshot")]
 #[allow(clippy::type_complexity)]
 pub(crate) fn collect_ancestor_cssom_slice(
@@ -314,7 +330,7 @@ pub(crate) fn collect_ancestor_cssom_slice(
     local_opt: Option<&rustc_hash::FxHashMap<NodeId, (diting_layout::Rect, [f32; 6])>>,
 ) -> (
     HashMap<NodeId, [f32; 4]>,
-    HashMap<NodeId, diting_css::ComputedStyle>,
+    diting_layout::SharedStyleMap,
     HashMap<NodeId, ([f32; 4], [f32; 6])>,
 ) {
     let doc_root = if dom.shadow_host(doc_root).is_some() {
@@ -323,14 +339,14 @@ pub(crate) fn collect_ancestor_cssom_slice(
         doc_root
     };
     let mut r_map = HashMap::with_capacity(16);
-    let mut s_map = HashMap::with_capacity(16);
+    let mut s_map = rustc_hash::FxHashMap::with_capacity_and_hasher(16, Default::default());
     let mut l_map = HashMap::with_capacity(16);
     let mut push = |id: NodeId| {
         if s_map.contains_key(&id) {
             return;
         }
-        if let Some(st) = styles.get(&id) {
-            s_map.insert(id, st.clone());
+        if let Some(st) = styles.get_arc(&id) {
+            s_map.insert(id, Arc::clone(st));
         }
         if let Some(rm) = rects_opt
             && let Some(r) = rm.get(&id)

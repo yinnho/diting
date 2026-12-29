@@ -47,7 +47,7 @@ pub(super) type LayoutIdentity = (usize, u64, u64);
 pub(crate) type LayoutRun = (
     std::rc::Rc<HashMap<NodeId, [f32; 4]>>,
     Vec<NodeId>,
-    HashMap<NodeId, diting_css::ComputedStyle>,
+    diting_layout::SharedStyleMap,
     Vec<diting_layout::PaintItem>,
     std::rc::Rc<HashMap<NodeId, ([f32; 4], [f32; 6])>>,
     // Sticky subtree item spans (root-scroller v1): (node, start, end) into
@@ -156,7 +156,7 @@ pub(super) fn layout_run_all(
     gs: &JsState,
     dom: &DomTree,
     mode: LayoutMode,
-    precomputed_styles: Option<HashMap<NodeId, diting_css::ComputedStyle>>,
+    precomputed_styles: Option<diting_layout::SharedStyleMap>,
 ) -> (LayoutRun, (f32, f32)) {
     let solve = mode != LayoutMode::StyleOnly;
     let collect_paint = mode == LayoutMode::WithPaint;
@@ -435,7 +435,7 @@ pub(super) fn layout_run_all(
                     pre
                 } else {
                     let parsed_ref = lease.parsed.as_ref().expect("lease holds parsed sheets");
-                    diting_layout::compute_styles_timed(
+                    diting_layout::compute_styles_timed_shared(
                         dom,
                         &parsed_ref.0,
                         &parsed_ref.1,
@@ -514,7 +514,7 @@ pub(super) fn layout_run_all(
                     None
                 };
                 let _ = merged_snap;
-                diting_layout::compute_styles_shadow_scoped_cached(
+                diting_layout::compute_styles_shadow_scoped_cached_shared(
                     dom,
                     &inner.0,
                     &inner.1,
@@ -611,7 +611,7 @@ pub(super) fn layout_run_all(
             styles_map = diting_css::with_doc_base_url(doc_base_str.as_deref(), || {
                 diting_layout::with_anim_custom_overrides(anim_custom_ov, || {
                     if shadow_ranges.is_empty() {
-                        diting_layout::compute_styles_gated(
+                        diting_layout::compute_styles_gated_shared(
                             dom,
                             &inner.0,
                             &inner.1,
@@ -622,7 +622,7 @@ pub(super) fn layout_run_all(
                             (viewport_width, viewport_height),
                         )
                     } else {
-                        diting_layout::compute_styles_shadow_scoped(
+                        diting_layout::compute_styles_shadow_scoped_shared(
                             dom,
                             &inner.0,
                             &inner.1,
@@ -737,8 +737,7 @@ pub(super) fn layout_run_all(
     let ((rects, items, paint_order, local_geom, sticky_spans, scroller_spans), ink_extent) =
         super::fonts::with_doc_web_fonts_keyed(gs, dom, 0, font_hint_key, || {
             let collect_from =
-                |solved: &diting_layout::SolvedGeometry,
-                 styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
+                |solved: &diting_layout::SolvedGeometry, styles: &diting_layout::SharedStyleMap| {
                     if collect_paint {
                         let canvases = gs.canvas_images.borrow();
                         let run = diting_layout::layout_collect_with_images(
@@ -781,7 +780,7 @@ pub(super) fn layout_run_all(
                 }
                 let guard = gs.geometry_cache.borrow();
                 let (_, solved, _) = guard.as_ref().expect("freshness checked above");
-                solved.annotate_styles(&mut styles_map);
+                solved.annotate_styles_shared(&mut styles_map);
                 collect_from(solved, &styles_map)
             } else {
                 // Drop any stale geometry cache BEFORE running `layout_solve`
@@ -816,7 +815,7 @@ pub(super) fn layout_run_all(
                 }
                 drop(bytes_map);
                 gs.solves.set(gs.solves.get() + 1);
-                solved.annotate_styles(&mut styles_map);
+                solved.annotate_styles_shared(&mut styles_map);
                 let out = collect_from(&solved, &styles_map);
                 *gs.geometry_cache.borrow_mut() = Some((struct_epoch, solved, ident));
                 out
@@ -858,7 +857,7 @@ pub(super) fn layout_run_all(
 fn pack_layout_run(
     rects: HashMap<NodeId, diting_layout::Rect>,
     paint_order: Vec<NodeId>,
-    styles_map: HashMap<NodeId, diting_css::ComputedStyle>,
+    styles_map: diting_layout::SharedStyleMap,
     items: Vec<diting_layout::PaintItem>,
     local_geom: HashMap<NodeId, (diting_layout::Rect, [f32; 6])>,
     sticky_spans: Vec<diting_layout::StickySpan>,
@@ -918,9 +917,7 @@ fn clear_layout_cache_slot(gs: &JsState) {
 /// beside the solve (24 bytes total) so the next run decides without cloning
 /// every element's `ComputedStyle`.
 #[cfg(feature = "screenshot")]
-pub(super) fn layout_identity(
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
-) -> LayoutIdentity {
+pub(super) fn layout_identity(styles: &diting_layout::SharedStyleMap) -> LayoutIdentity {
     diting_layout::compute_layout_identity(styles)
 }
 
@@ -947,7 +944,7 @@ pub(crate) fn ensure_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) -> u64 
 #[cfg(feature = "screenshot")]
 pub(crate) fn with_computed_styles_map<R>(
     gs: &JsState,
-    f: impl FnOnce(&DomTree, &HashMap<NodeId, diting_css::ComputedStyle>, Option<Url>, (u64, u64)) -> R,
+    f: impl FnOnce(&DomTree, &diting_layout::SharedStyleMap, Option<Url>, (u64, u64)) -> R,
 ) -> Option<R> {
     let dom = gs.dom.as_ref()?;
     let epoch = dom.main_doc_layout_epoch();
@@ -1295,7 +1292,7 @@ pub(crate) fn export_computed_styles_map<R>(
     gs: &JsState,
     dom: &DomTree,
     frame_roots: &[(NodeId, String)],
-    f: impl FnOnce(&HashMap<NodeId, diting_css::ComputedStyle>, &HashSet<NodeId>) -> R,
+    f: impl FnOnce(&diting_layout::SharedStyleMap, &HashSet<NodeId>) -> R,
 ) -> Option<R> {
     // Markdown visibility projection only reads `ComputedStyle` (never Taffy
     // rects, Swash glyph shaping, or paint display lists), and MUST run a
@@ -1341,7 +1338,7 @@ pub(crate) fn export_computed_styles_map<R>(
             gs.media_type,
             &gs.media_overrides,
         );
-        let sub_styles = diting_layout::compute_styles_timed_within(
+        let sub_styles = diting_layout::compute_styles_timed_within_shared(
             dom,
             &rules,
             &keyframes,
@@ -1795,9 +1792,10 @@ mod tests {
             assert_eq!(parsed.2, expected_containers);
         }
 
-        // Run 3: adding `@layer` to the second sheet triggers conservative fallback
-        // to concatenated parse so cross-sheet layer order stays exact (`base`
-        // loses to `theme` declared earlier in ext_a).
+        // Run 3: adding `@layer` to the second sheet now merges per-piece
+        // layer snapshots via `LayerMerger` while hitting `PIECE_CACHE` for
+        // BOTH large `<link>` sheets, preserving exact cross-sheet cascade
+        // order (`@layer theme` declared earlier in ext_a beats `@layer base`).
         gs.ext_sheets.borrow_mut().insert(
             format!("\u{0}style:{}", dyn_style.raw()),
             "\u{2}@layer base { .card { color: rgb(200, 0, 0); } }".to_string(),
@@ -1805,13 +1803,31 @@ mod tests {
         let (run3, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly, None);
         assert_eq!(
             sheet_cache::LAST_PIECE_CACHE_STATS.with(|c| c.get()),
-            (0, 0),
-            "multi-sheet @layer must fall back to concatenated parsing"
+            (2, 0),
+            "multi-sheet @layer must hit per-sheet parse cache via LayerMerger"
         );
         assert_eq!(
             run3.2[&c_el].color,
             Some(diting_css::Color(11, 22, 33, 255)),
             "@layer theme from ext_a must still beat later @layer base rule"
+        );
+
+        // Run 4: multi-sheet `@property` also hits `PIECE_CACHE` via
+        // `diting_css::props::merge_snapshots`, with later `@property` winning.
+        gs.ext_sheets.borrow_mut().insert(
+            format!("\u{0}style:{}", dyn_style.raw()),
+            "\u{2}@property --multi-a { syntax: '<color>'; inherits: true; initial-value: rgb(1, 2, 3); }\n@layer base { .card { color: var(--multi-a); } }".to_string(),
+        );
+        let (run4, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly, None);
+        assert_eq!(
+            sheet_cache::LAST_PIECE_CACHE_STATS.with(|c| c.get()),
+            (2, 0),
+            "multi-sheet @layer + @property must stay on per-sheet parse cache"
+        );
+        assert_eq!(
+            run4.2[&c_el].color,
+            Some(diting_css::Color(11, 22, 33, 255)),
+            "@layer theme from ext_a must still beat @layer base after @property merge"
         );
     }
 

@@ -154,7 +154,7 @@ pub fn band_frame_cut_with_text(
 pub(super) fn compute_scrollable_extent(
     dom: &diting_dom::DomTree,
     rects: &std::collections::HashMap<diting_dom::NodeId, [f32; 4]>,
-    styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     items: &[diting_layout::PaintItem],
     root: Option<diting_dom::NodeId>,
     viewport: (f32, f32),
@@ -200,7 +200,7 @@ pub(super) fn compute_scrollable_extent(
 
 #[cfg(feature = "screenshot")]
 pub(super) fn clamp_scroll_offset(
-    styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     root: Option<diting_dom::NodeId>,
     viewport: (f32, f32),
     content_size: (f32, f32),
@@ -233,7 +233,7 @@ pub(super) fn clamp_scroll_offset(
 struct BandPaintPlan<'a> {
     dom: &'a diting_dom::DomTree,
     rects: &'a std::collections::HashMap<diting_dom::NodeId, [f32; 4]>,
-    styles: &'a std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
+    styles: &'a diting_layout::SharedStyleMap,
     items: &'a Vec<diting_layout::PaintItem>,
     sticky_spans: &'a Vec<diting_layout::StickySpan>,
     scroller_spans: &'a Vec<diting_layout::StickySpan>,
@@ -275,7 +275,7 @@ impl<'a> PreparedBandItems<'a> {
 pub(super) fn prepare_band_items<'a>(
     dom: &diting_dom::DomTree,
     rects: &std::collections::HashMap<diting_dom::NodeId, [f32; 4]>,
-    styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     items: &'a Vec<diting_layout::PaintItem>,
     sticky_spans: &Vec<diting_layout::StickySpan>,
     scroller_spans: &Vec<diting_layout::StickySpan>,
@@ -645,7 +645,7 @@ pub(super) fn collect_missing_band_images(
 pub(super) fn compute_canvas_bg(
     dom: &diting_dom::DomTree,
     root: Option<diting_dom::NodeId>,
-    styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
 ) -> [u8; 4] {
     let blend_over_white = |c: diting_css::Color| -> [u8; 4] {
         if c.3 == 255 {

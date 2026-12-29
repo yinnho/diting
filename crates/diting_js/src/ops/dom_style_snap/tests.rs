@@ -602,3 +602,96 @@ fn iframe_no_scroll_cache_shared_across_geom_and_style_and_style_only_skips_layo
         );
     });
 }
+
+#[test]
+fn materialize_shared_styles_shares_arc_ptr_eq_with_style_tree() {
+    use std::sync::Arc;
+
+    let html = "<!doctype html><html><head><style>\
+        html,body{margin:0}\
+        #plain1{width:120px;height:30px;color:rgb(10,20,30)}\
+        #plain2{width:90px;height:20px;color:rgb(40,50,60)}\
+        #scroller{width:200px;height:100px;overflow:scroll}\
+        #pseudo_host{width:80px;height:20px}\
+        #pseudo_host::before{content:'x';display:block;width:140px;height:50px}\
+    </style></head><body>\
+        <div id='plain1'>a</div>\
+        <div id='plain2'>b</div>\
+        <div id='scroller'><div style='height:240px'></div></div>\
+        <div id='pseudo_host'></div>\
+    </body></html>";
+    let dom = diting_dom::parse_html(html);
+    let plain1 = dom.get_element_by_id("plain1").unwrap();
+    let plain2 = dom.get_element_by_id("plain2").unwrap();
+    let scroller = dom.get_element_by_id("scroller").unwrap();
+    let pseudo_host = dom.get_element_by_id("pseudo_host").unwrap();
+    let gs = JsState {
+        layout_policy: crate::LayoutPolicy::OnDemand,
+        viewport: (800.0, 600.0),
+        ..Default::default()
+    };
+
+    // 1. StyleOnly path (`materialize_shared_styles(shared, None)`) must share
+    // every single Arc with `StyleTree::styles()`.
+    super::super::layout_run::ensure_styles_needed(&gs, &dom, dom.layout_epoch(), Some(plain1));
+    {
+        let sessions = gs.incremental_sessions.borrow();
+        let tree_styles = sessions
+            .main
+            .as_ref()
+            .expect("main incremental session populated")
+            .session
+            .styles();
+        let sc = gs.style_cache.borrow();
+        let (_, cached) = sc.as_ref().expect("style_cache populated");
+        assert_eq!(cached.len(), tree_styles.len());
+        for (&id, arc) in tree_styles {
+            assert!(
+                Arc::ptr_eq(arc, &cached[&id]),
+                "StyleOnly style_cache must share Arc::ptr_eq with StyleTree::styles() for {id:?}"
+            );
+        }
+    }
+
+    // 2. GeometryOnly layout path (`materialize_shared_styles(shared, Some(solved))`)
+    // must keep Arc::ptr_eq for all unannotated nodes and CoW only sparse
+    // scrollbar/pseudo-overflow annotated nodes.
+    super::super::layout_run::ensure_layout_run(&gs, &dom, dom.layout_epoch());
+    {
+        let sessions = gs.incremental_sessions.borrow();
+        let tree_styles = sessions
+            .main
+            .as_ref()
+            .expect("main incremental session alive")
+            .session
+            .styles();
+        let lc = gs.layout_cache.borrow();
+        let (_, run) = lc.as_ref().expect("layout_cache populated");
+        let cached = &run.2;
+        assert!(
+            Arc::ptr_eq(&tree_styles[&plain1], &cached[&plain1]),
+            "unannotated #plain1 must share Arc::ptr_eq with StyleTree::styles()"
+        );
+        assert!(
+            Arc::ptr_eq(&tree_styles[&plain2], &cached[&plain2]),
+            "unannotated #plain2 must share Arc::ptr_eq with StyleTree::styles()"
+        );
+        assert!(
+            !Arc::ptr_eq(&tree_styles[&scroller], &cached[&scroller]),
+            "annotated #scroller must copy-on-write without mutating StyleTree::styles()"
+        );
+        assert!(tree_styles[&scroller].used_scrollbar.is_none());
+        assert!(cached[&scroller].used_scrollbar.is_some());
+        assert!(
+            !Arc::ptr_eq(&tree_styles[&pseudo_host], &cached[&pseudo_host]),
+            "annotated #pseudo_host must copy-on-write without mutating StyleTree::styles()"
+        );
+        assert!(
+            cached[&pseudo_host]
+                .pseudos
+                .as_ref()
+                .and_then(|p| p.overflow_extent)
+                .is_some()
+        );
+    }
+}

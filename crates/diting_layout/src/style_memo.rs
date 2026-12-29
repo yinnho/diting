@@ -472,18 +472,18 @@ pub(crate) fn layout_identity_contrib(id_raw: u32, fields_hash: u64) -> (u64, u6
 
 /// Zero-sort O(N) deterministic 128-bit digest of the paint-stripped cascade,
 /// matching the incremental accumulator inside [`MemoRun`] bit-for-bit.
-pub fn compute_layout_identity(
-    styles: &std::collections::HashMap<NodeId, ComputedStyle>,
+pub fn compute_layout_identity<S: crate::solve_fixup::StyleLookup>(
+    styles: &S,
 ) -> (usize, u64, u64) {
     let mut acc1 = 0u64;
     let mut acc2 = 0u64;
-    for (&id, style) in styles {
+    styles.for_each_style(|id, style| {
         let fh = style_layout_fields_hash(style);
         let (k1, k2) = layout_identity_contrib(id.0, fh);
         acc1 = acc1.wrapping_add(k1);
         acc2 ^= k2;
-    }
-    (styles.len(), acc1, acc2)
+    });
+    (styles.style_len(), acc1, acc2)
 }
 
 #[derive(Default)]

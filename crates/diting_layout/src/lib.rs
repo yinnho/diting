@@ -95,9 +95,12 @@ mod text_ctx;
 mod text_run;
 pub use cascade::{
     AnimCustomOverrides, ContainerPlan, compute_styles, compute_styles_gated,
-    compute_styles_shadow_scoped, compute_styles_shadow_scoped_cached, compute_styles_timed,
-    compute_styles_timed_within, compute_styles_timed_within_cached, container_plan,
-    container_rules_have_candidates, with_anim_custom_overrides,
+    compute_styles_gated_shared, compute_styles_shadow_scoped, compute_styles_shadow_scoped_cached,
+    compute_styles_shadow_scoped_cached_shared, compute_styles_shadow_scoped_shared,
+    compute_styles_timed, compute_styles_timed_shared, compute_styles_timed_within,
+    compute_styles_timed_within_cached, compute_styles_timed_within_cached_shared,
+    compute_styles_timed_within_shared, container_plan, container_rules_have_candidates,
+    with_anim_custom_overrides,
 };
 pub use composed::{
     shadow_scoped_style_groups, shadow_scoped_style_roots, shadow_scoped_style_roots_with_edits,
@@ -118,6 +121,7 @@ pub use layout_solve::{
 pub use replaced::{media_matches_width, object_paint_rect, resolve_img_source};
 pub use scrollbar_paint::{ScrollbarGeom, scrollbar_items};
 pub use scrollbars::{with_scrollbars_hidden, without_classic_scrollbars};
+pub use solve_fixup::StyleLookup;
 pub use style_memo::{
     clear_style_memo, compute_layout_identity, last_cascade_has_animation,
     last_cascade_layout_identity, last_cascade_layout_identity_within,

@@ -948,3 +948,68 @@ async fn waapi_many_live_animations_keep_computed_style_fast_and_track_target_an
         "300 getComputedStyle reads with 160 live animations took too long: {elapsed_ms:.1}ms"
     );
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn track3b_cssom_and_adopted_stylesheets_drive_css_animations_via_host_selectors() {
+    let html = r#"<!doctype html><html><head><style id="dyn"></style></head><body>
+        <div id="cssom-box"></div>
+        <div id="adopted-box"></div>
+    </body></html>"#;
+    let mut rt = setup_runtime(html);
+    let script = r#"async () => {
+        const started = [];
+        const cssomBox = document.getElementById('cssom-box');
+        const adoptedBox = document.getElementById('adopted-box');
+        cssomBox.addEventListener('animationstart', (e) => started.push(e.animationName));
+        adoptedBox.addEventListener('animationstart', (e) => started.push(e.animationName));
+
+        const sheet = document.getElementById('dyn').sheet;
+        sheet.insertRule('@keyframes fadeCssom { from { opacity: 0.2; } to { opacity: 0.8; } }', 0);
+        sheet.insertRule('.run-cssom { animation: fadeCssom 10s -5s linear paused; }', 1);
+
+        const adopted = new CSSStyleSheet();
+        adopted.replaceSync(
+            '@keyframes fadeAdopted { from { opacity: 0.1; } to { opacity: 0.9; } } ' +
+            '.run-adopted { animation: fadeAdopted 10s -5s linear paused; }'
+        );
+        document.adoptedStyleSheets = [adopted];
+
+        // Trigger the animation sweep via class mutation AFTER CSSOM + adoptedStyleSheets edits
+        // so `cssom_gen > 0` and `adopted_sig > 0` both flow through `LayoutStyleHost::anim_candidate_selectors()`.
+        cssomBox.className = 'run-cssom';
+        adoptedBox.className = 'run-adopted';
+
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await new Promise((r) => setTimeout(r, 30));
+        const cssomOpacity = Number(getComputedStyle(cssomBox).opacity);
+        const adoptedOpacity = Number(getComputedStyle(adoptedBox).opacity);
+        return { cssomOpacity, adoptedOpacity, started };
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    let c_op = res["cssomOpacity"].as_f64().unwrap();
+    let a_op = res["adoptedOpacity"].as_f64().unwrap();
+    assert!(
+        c_op > 0.25 && c_op < 0.85,
+        "CSSOM insertRule animation should be active: {res}"
+    );
+    assert!(
+        a_op > 0.15 && a_op < 0.95,
+        "adoptedStyleSheets animation should be active: {res}"
+    );
+    let started: Vec<&str> = res["started"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        started.contains(&"fadeCssom") && started.contains(&"fadeAdopted"),
+        "both CSSOM and adoptedStyleSheets animations must fire animationstart via host selectors: {res}"
+    );
+}

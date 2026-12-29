@@ -51,7 +51,7 @@ pub(crate) const MAX_IFRAME_SESSIONS: usize = 4;
 pub(crate) type PackedIncrementalOutput = (
     Rc<HashMap<NodeId, [f32; 4]>>,
     Vec<NodeId>,
-    HashMap<NodeId, diting_css::ComputedStyle>,
+    diting_layout::SharedStyleMap,
     LocalGeomMapRc,
     (f32, f32),
 );
@@ -505,7 +505,7 @@ pub(crate) fn iframe_node_viewport_rect<R: RectMapView + ?Sized, S: StyleMapView
 pub(crate) fn main_node_viewport_rect(
     dom: &DomTree,
     rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     shifts: &HashMap<NodeId, [f32; 2]>,
     root_scroll: (f64, f64),
     nid: NodeId,

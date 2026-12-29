@@ -827,10 +827,10 @@ pub(crate) fn selected_option_label(tree: &DomTree, root: NodeId) -> Option<Stri
 /// label from their value like their sizing does. Checkable inputs draw
 /// no run — the widget itself carries the state (see [`FormWidget`]).
 /// None for everything else.
-pub(crate) fn form_control_run(
+pub(crate) fn form_control_run<S: StyleLookup>(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
 ) -> Option<(String, f32, bool, f32, [u8; 4])> {
     let tag = tree

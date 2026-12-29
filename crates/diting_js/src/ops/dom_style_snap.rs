@@ -335,7 +335,7 @@ struct LayoutInputs {
 fn compute_layout_inputs(
     dom: &DomTree,
     rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     local_geom: &HashMap<NodeId, ([f32; 4], [f32; 6])>,
     nid: NodeId,
     s: &diting_css::ComputedStyle,
@@ -992,7 +992,7 @@ fn parse_prop_arg2(arg2: &str) -> (&str, u8, &str, Option<&str>, bool) {
 #[cfg(feature = "screenshot")]
 struct LayoutRefs<'a> {
     rects: &'a HashMap<NodeId, [f32; 4]>,
-    styles: &'a HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &'a diting_layout::SharedStyleMap,
     local_geom: &'a HashMap<NodeId, ([f32; 4], [f32; 6])>,
 }
 
@@ -1009,7 +1009,7 @@ fn resolve_single_prop_from_style(
     _epoch: u64,
     vp: (f32, f32),
     layout_refs: Option<LayoutRefs<'_>>,
-    style_map: Option<&HashMap<NodeId, diting_css::ComputedStyle>>,
+    style_map: Option<&diting_layout::SharedStyleMap>,
 ) -> String {
     use diting_css::PositionMode;
     let (target, z, has_zoom, inv_z) =

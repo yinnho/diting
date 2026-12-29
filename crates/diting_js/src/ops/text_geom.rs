@@ -77,7 +77,8 @@ pub(crate) fn run_typed(
         let parent_style = dom
             .get_node(nid)
             .and_then(|n| n.parent)
-            .and_then(|p| styles.get(&p));
+            .and_then(|p| styles.get(&p))
+            .map(std::sync::Arc::as_ref);
         let mut out = Vec::new();
         super::fonts::with_doc_web_fonts(gs, dom, 0, || {
             diting_layout::web_fonts::with_style_web_font(parent_style, || {
@@ -205,7 +206,7 @@ pub(crate) fn run_typed(
         let own_fs = own_st.font_size.unwrap_or(16.0);
         let own_bold = own_st.font_weight.unwrap_or(400) >= 600;
         let (own_asc, own_content_h) = super::fonts::with_doc_web_fonts(gs, dom, 0, || {
-            diting_layout::web_fonts::with_style_web_font(Some(own_st), || {
+            diting_layout::web_fonts::with_style_web_font(Some(own_st.as_ref()), || {
                 fonts
                     .metrics(own_fs, own_bold)
                     .map(|m| (m.ascent, m.ascent + m.descent))
@@ -272,7 +273,8 @@ pub(crate) fn run_typed(
                 let p_st = dom
                     .get_node(d)
                     .and_then(|n| n.parent)
-                    .and_then(|p| styles.get(&p));
+                    .and_then(|p| styles.get(&p))
+                    .map(std::sync::Arc::as_ref);
                 diting_layout::web_fonts::with_style_web_font(p_st, || {
                     for f in diting_layout::text_geom::node_frags(items, fonts, d) {
                         let mut r = f.rect();

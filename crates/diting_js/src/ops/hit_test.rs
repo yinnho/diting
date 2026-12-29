@@ -37,7 +37,7 @@ pub(crate) fn flat_parent(dom: &DomTree, id: NodeId) -> Option<NodeId> {
 #[cfg(feature = "screenshot")]
 pub(crate) fn is_viewport_fixed(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     node: NodeId,
     root: NodeId,
 ) -> bool {
@@ -66,7 +66,7 @@ pub(crate) fn is_viewport_fixed(
 #[cfg(feature = "screenshot")]
 pub(crate) fn is_in_viewport_fixed_subtree_root(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     node: NodeId,
     root: NodeId,
 ) -> bool {
@@ -86,7 +86,7 @@ pub(crate) fn is_in_viewport_fixed_subtree_root(
 #[cfg(feature = "screenshot")]
 pub(crate) fn is_in_viewport_fixed_subtree(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     node: NodeId,
 ) -> bool {
     is_in_viewport_fixed_subtree_root(dom, styles, node, dom.document())
@@ -98,7 +98,7 @@ pub(crate) fn is_in_viewport_fixed_subtree(
 pub(crate) fn is_element_scroller(
     dom: &DomTree,
     rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     id: NodeId,
 ) -> bool {
     if !rects.contains_key(&id) {
@@ -141,7 +141,7 @@ fn px_len(l: &Option<diting_css::Length>) -> f32 {
 fn scrollport_content(
     dom: &DomTree,
     rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     id: NodeId,
 ) -> Option<[f32; 4]> {
     use diting_css::Length;
@@ -181,7 +181,7 @@ fn scrollport_content(
 pub(crate) fn sticky_scrollport(
     dom: &DomTree,
     rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     viewport: (f32, f32),
 ) -> (f32, f32) {
@@ -431,7 +431,7 @@ pub(crate) fn sticky_shifts(gs: &JsState, dom: &DomTree) -> std::rc::Rc<HashMap<
 fn hit_point_clipped_from(
     dom: &DomTree,
     rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     shifts: &HashMap<NodeId, [f32; 2]>,
     doc_el: Option<NodeId>,
     doc_body: Option<NodeId>,
@@ -509,7 +509,7 @@ fn hit_point_clipped_from(
 fn hit_point_clipped_by_ancestors(
     dom: &DomTree,
     rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     shifts: &HashMap<NodeId, [f32; 2]>,
     doc_el: Option<NodeId>,
     doc_body: Option<NodeId>,
@@ -1220,7 +1220,7 @@ pub(super) fn hit_test_point_mode_impl(
     // (step 4, e.g. negative-margin block overlapping its parent's text).
     if !plural {
         let top_is_static_block = ordered.first().is_some_and(|&top_id| {
-            let st = styles.get(&top_id);
+            let st = styles.get(&top_id).map(std::sync::Arc::as_ref);
             css_paint_phase(st, is_svg_element(dom, top_id), false) == (2, 0)
         });
         if top_is_static_block {

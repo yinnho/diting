@@ -336,6 +336,62 @@ pub fn parse_stylesheet_pieces(
     (all_rules, all_kf, all_containers)
 }
 
+/// Parse a single stylesheet piece like [`parse_stylesheet_pieces`] with one
+/// element, additionally returning its [`layers::LayerPieceData`] so multiple
+/// independently cached pieces can be merged with exact CSS Cascade 5 `@layer`
+/// ordering via [`layers::LayerMerger`] or [`layers::merge_layer_pieces`].
+///
+/// Returned [`ParsedRule::layer`] fields are already finalized for standalone
+/// use (valid without remapping when at most one piece in the document uses
+/// `@layer`). When combining two or more layered pieces, apply the merged
+/// remap via [`layers::LayerPieceData::apply_remap`].
+pub fn parse_stylesheet_piece_with_layers(
+    css: &str,
+    base_url: Option<&str>,
+    viewport: (f32, f32),
+    media_type: CssMediaType,
+    overrides: &MediaOverrides,
+) -> (
+    Vec<ParsedRule>,
+    KeyframesMap,
+    Vec<ContainerRule>,
+    layers::LayerPieceData,
+) {
+    let mut containers = Vec::new();
+    props::reset_for_parse();
+    layers::reset();
+    if css.trim().is_empty() {
+        return (
+            Vec::new(),
+            KeyframesMap::new(),
+            containers,
+            layers::LayerPieceData::default(),
+        );
+    }
+    let base_arc: Option<Arc<str>> = base_url.filter(|s| !s.is_empty()).map(Arc::from);
+    let (mut rules, keyframes) = parse_stylesheet_with_containers(
+        css,
+        viewport,
+        media_type,
+        overrides,
+        &mut containers,
+        true,
+        0,
+    );
+    if let Some(ref b) = base_arc {
+        for r in &mut rules {
+            r.base_url = Some(b.clone());
+        }
+        for c in &mut containers {
+            for r in &mut c.rules {
+                r.base_url = Some(b.clone());
+            }
+        }
+    }
+    let layer_data = layers::LayerPieceData::capture_and_finalize(&mut rules, &mut containers);
+    (rules, keyframes, containers, layer_data)
+}
+
 /// `@media`-style nesting consumes one native stack frame per level here; a
 /// hostile sheet with thousands of nested group rules would otherwise blow
 /// the v8-page thread stack (the globo.com 2026-11-23 crash was the sibling

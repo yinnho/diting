@@ -1,8 +1,6 @@
 //! CSS 2.1 Appendix E stacking-context ordering and DOM tree-order helpers
 //! for native hit-testing (`hit_test.rs`).
 
-use std::collections::HashMap;
-
 use diting_dom::{DomTree, NodeId};
 
 use super::hit_test::flat_parent;
@@ -103,7 +101,7 @@ pub(super) fn is_svg_element(dom: &DomTree, nid: NodeId) -> bool {
 
 pub(super) fn is_blockified_inline(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
 ) -> bool {
     if styles.get(&nid).and_then(|s| s.display) != Some(diting_css::Display::Inline) {
@@ -132,7 +130,7 @@ pub(super) fn is_blockified_inline(
 
 pub(super) fn build_stacking_chain(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     doc_el: Option<NodeId>,
     rank_key: &impl Fn(NodeId) -> usize,
     cand: HitCand,
@@ -148,7 +146,7 @@ pub(super) fn build_stacking_chain(
                     p.after.as_ref()
                 }
             }),
-        None => styles.get(&cand.dom_id),
+        None => styles.get(&cand.dom_id).map(std::sync::Arc::as_ref),
     };
     let mut chain = Vec::with_capacity(8);
     let mut escaping_to_true_sc;
@@ -201,7 +199,7 @@ pub(super) fn build_stacking_chain(
             break;
         }
         steps += 1;
-        let ast = styles.get(&anc);
+        let ast = styles.get(&anc).map(std::sync::Arc::as_ref);
         let is_true_sc = ast.is_some_and(creates_stacking_context);
         let is_pseudo = !is_true_sc && ast.is_some_and(is_pseudo_stacking_context);
         if is_true_sc || (!escaping_to_true_sc && is_pseudo) {
@@ -251,7 +249,7 @@ pub(super) fn compare_stacking_chains(
 
 pub(super) fn nearest_stacking_context(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     doc_el: Option<NodeId>,
     nid: NodeId,
 ) -> Option<NodeId> {
@@ -260,7 +258,11 @@ pub(super) fn nearest_stacking_context(
         if anc == dom.document() {
             return doc_el;
         }
-        if Some(anc) == doc_el || styles.get(&anc).is_some_and(creates_stacking_context) {
+        if Some(anc) == doc_el
+            || styles
+                .get(&anc)
+                .is_some_and(|s| creates_stacking_context(s))
+        {
             return Some(anc);
         }
         cur = flat_parent(dom, anc);

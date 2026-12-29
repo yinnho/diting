@@ -247,7 +247,21 @@ pub(crate) fn is_same_origin_frame(
     let either_domain_set = |sc: &mut v8::PinScope<'_, '_>, tw: Option<Local<'_, v8::Object>>| {
         let has_ds = |sc2: &mut v8::PinScope<'_, '_>, w: Option<Local<'_, v8::Object>>| {
             let wo = w.unwrap_or(global);
-            prop_obj(sc2, wo, "document").is_some_and(|d| prop_bool(sc2, d, "_domainSet"))
+            let rw = if wo.is_proxy() {
+                let Some(fe) = super::iframe_proxy::unwrap_window_proxy_el(sc2, global, wo) else {
+                    return false;
+                };
+                let Some(iw) =
+                    crate::webidl::core::v8_util::priv_get_obj(sc2, fe, b"diting#iframeWin")
+                        .or_else(|| prop_obj(sc2, fe, "_iframeWin"))
+                else {
+                    return false;
+                };
+                iw
+            } else {
+                wo
+            };
+            prop_obj(sc2, rw, "document").is_some_and(|d| prop_bool(sc2, d, "_domainSet"))
         };
         has_ds(sc, inc) || has_ds(sc, tw)
     };

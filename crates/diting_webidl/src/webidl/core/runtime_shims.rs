@@ -704,6 +704,7 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     let rctx = super::v8_util::priv_get_arr(scope, global, b"diting#s:raf_ctx")?;
     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     rctx.set_index(scope, 1, zv);
+    rctx.set_index(scope, 7, v8::Boolean::new(scope, false).into());
     if is_document_render_blocked(scope, global) {
         if let Some(pending) = idx_map(scope, rctx, 2)
             && pending.size() > 0 {
@@ -785,7 +786,8 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     crate::webidl::dom::resize_observer::deliver_resize_observations_on_frame(scope, global);
     crate::webidl::dom::intersection_api::deliver_intersection_observations_on_frame(scope, global);
     if keep_css_anim_ticking {
-        ensure_raf_scheduled(scope, global);
+        let has_user_raf = idx_map(scope, rctx, 2).is_some_and(|m| m.size() > 0);
+        ensure_raf_scheduled_inner(scope, global, !has_user_raf);
     }
     rctx.set_index(scope, 6, v8::Boolean::new(scope, false).into());
     if let Some(clear_fn) = idx_fn(scope, rctx, 4) {
@@ -823,16 +825,44 @@ webidl_cb!(fn cb_raf(scope, args, mut rv) -> Option<()> {
 /// single-frame observer updates settle ahead of 15 ms macrotask polling.
 const RAF_FRAME_MS: i32 = 8;
 
+/// Slower cadence (50 ms ≈ 20 Hz) for continuous CSS-animation-only observer
+/// polling when zero user `requestAnimationFrame` callbacks are queued, cutting
+/// 120 Hz spinner CPU burn by 6× without affecting user rAF or observer latency.
+const CSS_ANIM_OBSERVER_FRAME_MS: i32 = 50;
+
 /// Arm the next rendering frame timer aligned to a periodic vsync boundary
 /// (`last_frame_start + RAF_FRAME_MS`) if no frame tick is currently pending.
 pub(crate) fn ensure_raf_scheduled(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
+    ensure_raf_scheduled_inner(scope, global, false);
+}
+
+fn ensure_raf_scheduled_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    css_anim_only: bool,
+) {
     let Some(rctx) = super::v8_util::priv_get_arr(scope, global, b"diting#s:raf_ctx") else {
         return;
     };
-    let timer = idx_i32(scope, rctx, 1).unwrap_or(0);
+    let mut timer = idx_i32(scope, rctx, 1).unwrap_or(0);
+    if timer != 0 {
+        let prev_css_only = rctx
+            .get_index(scope, 7)
+            .is_some_and(|v| v.boolean_value(scope));
+        if !css_anim_only && prev_css_only && timer > 0 {
+            let ctk = istr(scope, b"clearTimeout");
+            if let Some(ct) = global.get(scope, ctk.into()).and_then(as_fn) {
+                let tv: Local<v8::Value> = v8::Integer::new(scope, timer).into();
+                let _ = ct.call(scope, global.into(), &[tv]);
+            }
+            rctx.set_index(scope, 1, v8::Integer::new(scope, 0).into());
+            rctx.set_index(scope, 7, v8::Boolean::new(scope, false).into());
+            timer = 0;
+        }
+    }
     if timer == 0 {
         let Some(frame_fn) = rctx.get_index(scope, 3) else {
             return;
@@ -846,9 +876,14 @@ pub(crate) fn ensure_raf_scheduled(
             .get_index(scope, 6)
             .is_some_and(|v| v.boolean_value(scope));
         let bg_level = crate::webidl::perf::timer_belt::timer_background_level(scope, global);
-        let frame_ms = crate::document::raf_frame_ms(scope)
+        let base_frame_ms = crate::document::raf_frame_ms(scope)
             .unwrap_or(RAF_FRAME_MS)
             .clamp(1, 1000);
+        let frame_ms = if css_anim_only {
+            base_frame_ms.max(CSS_ANIM_OBSERVER_FRAME_MS)
+        } else {
+            base_frame_ms
+        };
         let delay_ms = if bg_level >= 2 {
             // Deep-background idle tab (no command >= 2*background_after):
             // throttle rAF + CSS animation + observer ticks to 0.2 Hz so
@@ -862,12 +897,13 @@ pub(crate) fn ensure_raf_scheduled(
             let now_ms =
                 crate::webidl::dom::intersection_api::observer_cache::perf_now_ms(scope, global);
             if now_ms >= last_ms + f64::from(frame_ms) {
-                if !in_frame {
+                if !in_frame && !css_anim_only {
                     // Overdue vsync deadline outside an active frame: dispatch on
                     // the immediate macrotask turn ahead of later timers.
                     let mk = istr(scope, b"_runAsMacrotask");
                     if let Some(mt) = global.get(scope, mk.into()).and_then(as_fn) {
                         rctx.set_index(scope, 1, v8::Integer::new(scope, -1).into());
+                        rctx.set_index(scope, 7, v8::Boolean::new(scope, false).into());
                         let _ = mt.call(scope, global.into(), &[frame_fn]);
                         return;
                     }
@@ -889,6 +925,7 @@ pub(crate) fn ensure_raf_scheduled(
             let ms: Local<v8::Value> = v8::Integer::new(scope, delay_ms).into();
             if let Some(tid) = st.call(scope, global.into(), &[frame_fn, ms]) {
                 rctx.set_index(scope, 1, tid);
+                rctx.set_index(scope, 7, v8::Boolean::new(scope, css_anim_only).into());
             }
         }
     }
@@ -904,7 +941,7 @@ webidl_cb!(fn cb_caf(scope, args) -> Option<()> {
 });
 
 pub fn install_raf(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let rctx = v8::Array::new(scope, 7);
+    let rctx = v8::Array::new(scope, 8);
     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let pending = v8::Map::new(scope);
     rctx.set_index(scope, 0, zv);
@@ -912,6 +949,7 @@ pub fn install_raf(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) 
     rctx.set_index(scope, 2, pending.into());
     rctx.set_index(scope, 5, v8::Number::new(scope, -1.0).into());
     rctx.set_index(scope, 6, v8::Boolean::new(scope, false).into());
+    rctx.set_index(scope, 7, v8::Boolean::new(scope, false).into());
     priv_set(scope, global, b"diting#s:raf_ctx", rctx.into());
     if let Some(frame_fn) = make_native_fn(scope, cb_raf_frame, "", 0, None) {
         rctx.set_index(scope, 3, frame_fn.into());

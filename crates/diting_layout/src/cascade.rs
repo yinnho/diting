@@ -47,12 +47,14 @@ pub fn with_anim_custom_overrides<R>(
 }
 
 use crate::cascade_walk::{
-    BuiltCascadeBuckets, CascadeWalkCtx, build_cascade_buckets, read_styles_trace_counters,
-    reset_styles_trace_counters, visit,
+    BuiltCascadeBuckets, CascadeWalkCtx, StyleSink, build_cascade_buckets,
+    read_styles_trace_counters, reset_styles_trace_counters, visit,
 };
 use crate::container_units::bake_container_units;
 use crate::counters::CounterState;
+use crate::solve_fixup::StyleLookup;
 use crate::style_memo;
+use crate::style_tree::SharedStyleMap;
 
 /// Compute every element's cascade result for a parsed tree + stylesheet:
 /// the production style-resolution pass feeding [`layout_dom`]. Walks the
@@ -88,9 +90,9 @@ struct ContainerStackEntry {
 /// (framework CSS commonly does) otherwise pay that solve for every dirty
 /// layout epoch. A positive answer is not proof the query passes — the
 /// probe still decides container ancestry and size conditions.
-pub fn container_rules_have_candidates(
+pub fn container_rules_have_candidates<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &S,
     container_rules: &[diting_css::ContainerRule],
 ) -> bool {
     use diting_css::ContainerType;
@@ -103,9 +105,9 @@ pub fn container_rules_have_candidates(
     }
     let sets = tree.rule_match_sets(&selectors);
     const MAX_CONTAINER_WALK_DEPTH: usize = 512;
-    fn dfs(
+    fn dfs<S: StyleLookup>(
         tree: &DomTree,
-        styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+        styles: &S,
         sets: &diting_dom::selector::RuleMatchSets,
         nid: NodeId,
         inside_container: bool,
@@ -126,7 +128,7 @@ pub fn container_rules_have_candidates(
         }
         let is_container = is_element
             && styles
-                .get(&nid)
+                .get_style(&nid)
                 .is_some_and(|cs| cs.container_type != ContainerType::Normal);
         let inside = inside_container || is_container;
         tree.children(nid)
@@ -136,9 +138,9 @@ pub fn container_rules_have_candidates(
     dfs(tree, styles, &sets, tree.document(), false, 0)
 }
 
-pub fn container_plan(
+pub fn container_plan<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &S,
     boxes: &HashMap<NodeId, (f32, f32)>,
     container_rules: &[diting_css::ContainerRule],
     base_len: usize,
@@ -169,9 +171,9 @@ pub fn container_plan(
     let mut acc: Vec<Vec<(usize, f32, f32)>> = vec![Vec::new(); entries.len()];
     const MAX_CONTAINER_WALK_DEPTH: usize = 512;
     #[allow(clippy::too_many_arguments)]
-    fn dfs(
+    fn dfs<S: StyleLookup>(
         tree: &DomTree,
-        styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+        styles: &S,
         boxes: &HashMap<NodeId, (f32, f32)>,
         sets: &diting_dom::selector::RuleMatchSets,
         entries: &[(
@@ -211,7 +213,7 @@ pub fn container_plan(
                     }
                 }
             }
-            if let Some(cs) = styles.get(&nid)
+            if let Some(cs) = styles.get_style(&nid)
                 && cs.container_type != ContainerType::Normal
                 && let Some(&(w, h)) = boxes.get(&nid)
             {
@@ -236,7 +238,7 @@ pub fn container_plan(
             );
         }
         if is_element
-            && let Some(cs) = styles.get(&nid)
+            && let Some(cs) = styles.get_style(&nid)
             && cs.container_type != ContainerType::Normal
             && boxes.contains_key(&nid)
         {
@@ -325,7 +327,7 @@ pub fn compute_styles(
 /// collect-cache (#395) invalidation domain — `set_css_time` drops the
 /// paint-only caches and the next read re-cascades fresh.
 #[allow(clippy::too_many_arguments)]
-fn compute_styles_impl(
+fn compute_styles_impl<S: StyleSink>(
     tree: &DomTree,
     rules: &[diting_css::ParsedRule],
     keyframes: &diting_css::KeyframesMap,
@@ -336,7 +338,7 @@ fn compute_styles_impl(
     shadow_ranges: &[(usize, usize, Vec<NodeId>)],
     viewport: (f32, f32),
     css_key: Option<u64>,
-) -> HashMap<NodeId, diting_css::ComputedStyle> {
+) -> S {
     let styles_trace = std::env::var("DITING_LAYOUT_TRACE").is_ok();
     if styles_trace {
         reset_styles_trace_counters();
@@ -388,7 +390,7 @@ fn compute_styles_impl(
     let mut memo = use_memo
         .then(|| style_memo::MemoRun::begin(tree, rules, viewport, memo_css_key, within_root));
     let init_cap = memo.as_ref().map_or(64, |m| m.entry_count().max(64));
-    let mut out = HashMap::with_capacity(init_cap);
+    let mut out = S::with_capacity(init_cap);
     let mut counters = CounterState::default();
     let root_nodes: Vec<NodeId> = match within_root {
         Some(root) if tree.with_node(root, |n| n.is_element()).unwrap_or(false) => vec![root],
@@ -409,9 +411,7 @@ fn compute_styles_impl(
             Some(style_memo::ROOT_PARENT),
         );
     }
-    if !transitions.is_empty() {
-        diting_css::sample_css_transitions(transitions, css_time, &mut out);
-    }
+    out.apply_transitions(transitions, css_time);
     let (memo_hits, memo_misses) = memo.as_ref().map_or((0, 0), |m| (m.hits, m.misses));
     let record_layout_summary = transitions.is_empty()
         && anim_custom.is_none()
@@ -603,6 +603,155 @@ pub fn compute_styles_timed_within_cached(
     viewport: (f32, f32),
     css_key: Option<u64>,
 ) -> HashMap<NodeId, diting_css::ComputedStyle> {
+    compute_styles_impl(
+        tree,
+        rules,
+        keyframes,
+        css_time,
+        Some(root),
+        transitions,
+        None,
+        &[],
+        viewport,
+        css_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_timed_shared(
+    tree: &DomTree,
+    rules: &[diting_css::ParsedRule],
+    keyframes: &diting_css::KeyframesMap,
+    css_time: Option<f64>,
+    transitions: &[diting_css::CssTransition],
+    viewport: (f32, f32),
+    css_key: Option<u64>,
+) -> SharedStyleMap {
+    compute_styles_impl(
+        tree,
+        rules,
+        keyframes,
+        css_time,
+        None,
+        transitions,
+        None,
+        &[],
+        viewport,
+        css_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_shadow_scoped_shared(
+    tree: &DomTree,
+    rules: &[diting_css::ParsedRule],
+    keyframes: &diting_css::KeyframesMap,
+    css_time: Option<f64>,
+    transitions: &[diting_css::CssTransition],
+    shadow_ranges: &[(usize, usize, Vec<NodeId>)],
+    gated: Option<(usize, &HashMap<usize, Vec<usize>>)>,
+    viewport: (f32, f32),
+) -> SharedStyleMap {
+    compute_styles_impl(
+        tree,
+        rules,
+        keyframes,
+        css_time,
+        None,
+        transitions,
+        gated,
+        shadow_ranges,
+        viewport,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_shadow_scoped_cached_shared(
+    tree: &DomTree,
+    rules: &[diting_css::ParsedRule],
+    keyframes: &diting_css::KeyframesMap,
+    css_time: Option<f64>,
+    transitions: &[diting_css::CssTransition],
+    shadow_ranges: &[(usize, usize, Vec<NodeId>)],
+    gated: Option<(usize, &HashMap<usize, Vec<usize>>)>,
+    viewport: (f32, f32),
+    css_key: Option<u64>,
+) -> SharedStyleMap {
+    compute_styles_impl(
+        tree,
+        rules,
+        keyframes,
+        css_time,
+        None,
+        transitions,
+        gated,
+        shadow_ranges,
+        viewport,
+        css_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_gated_shared(
+    tree: &DomTree,
+    rules: &[diting_css::ParsedRule],
+    keyframes: &diting_css::KeyframesMap,
+    css_time: Option<f64>,
+    transitions: &[diting_css::CssTransition],
+    base_len: usize,
+    gates: &HashMap<usize, Vec<usize>>,
+    viewport: (f32, f32),
+) -> SharedStyleMap {
+    compute_styles_impl(
+        tree,
+        rules,
+        keyframes,
+        css_time,
+        None,
+        transitions,
+        Some((base_len, gates)),
+        &[],
+        viewport,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_timed_within_shared(
+    tree: &DomTree,
+    rules: &[diting_css::ParsedRule],
+    keyframes: &diting_css::KeyframesMap,
+    css_time: Option<f64>,
+    root: NodeId,
+    transitions: &[diting_css::CssTransition],
+    viewport: (f32, f32),
+) -> SharedStyleMap {
+    compute_styles_impl(
+        tree,
+        rules,
+        keyframes,
+        css_time,
+        Some(root),
+        transitions,
+        None,
+        &[],
+        viewport,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_timed_within_cached_shared(
+    tree: &DomTree,
+    rules: &[diting_css::ParsedRule],
+    keyframes: &diting_css::KeyframesMap,
+    css_time: Option<f64>,
+    root: NodeId,
+    transitions: &[diting_css::CssTransition],
+    viewport: (f32, f32),
+    css_key: Option<u64>,
+) -> SharedStyleMap {
     compute_styles_impl(
         tree,
         rules,

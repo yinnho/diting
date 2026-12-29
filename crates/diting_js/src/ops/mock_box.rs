@@ -17,8 +17,6 @@
 //!   `style="display: ..."` writes even while `style_cache` is burst-borrowed)
 //! - block containers -> `"block"`
 
-use std::collections::HashMap;
-
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use super::JsState;
@@ -124,7 +122,7 @@ fn is_inert_tag(dom: &DomTree, nid: NodeId) -> bool {
 
 fn is_effectively_display_none(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> bool {
@@ -139,7 +137,7 @@ fn is_effectively_display_none(
 
 fn is_effectively_display_contents(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> bool {
@@ -152,7 +150,7 @@ fn is_effectively_display_contents(
     }
 }
 
-fn is_out_of_flow(styles: &HashMap<NodeId, diting_css::ComputedStyle>, nid: NodeId) -> bool {
+fn is_out_of_flow(styles: &diting_layout::SharedStyleMap, nid: NodeId) -> bool {
     styles.get(&nid).is_some_and(|s| {
         matches!(
             s.position,
@@ -183,7 +181,7 @@ fn is_mock_landmark_tag(dom: &DomTree, nid: NodeId) -> bool {
 
 fn layout_parent_skipping_contents(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     mut cur: NodeId,
     live_inline: bool,
 ) -> Option<NodeId> {
@@ -208,10 +206,7 @@ fn count_non_inert_element_children(dom: &DomTree, parent: NodeId) -> usize {
         .count()
 }
 
-fn is_horizontal_flex_container(
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
-    nid: NodeId,
-) -> bool {
+fn is_horizontal_flex_container(styles: &diting_layout::SharedStyleMap, nid: NodeId) -> bool {
     use diting_css::{Display, FlexDirection};
     styles.get(&nid).is_some_and(|s| {
         s.display == Some(Display::Flex)
@@ -227,7 +222,7 @@ fn is_horizontal_flex_container(
 /// `display: none`, inert, and out-of-flow elements.
 fn count_visible_flow_children(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     parent: NodeId,
     live_inline: bool,
     depth: u8,
@@ -254,7 +249,7 @@ fn count_visible_flow_children(
 
 fn collect_visible_flow_children(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     parent: NodeId,
     live_inline: bool,
     depth: u8,
@@ -293,7 +288,7 @@ fn collect_visible_flow_children(
 ///    two side-by-side clusters cannot both span 100% of the parent width.
 fn should_size_flex_row_by_content(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     style: &diting_css::ComputedStyle,
     live_inline: bool,
@@ -343,7 +338,7 @@ fn should_size_flex_row_by_content(
 /// and out-of-flow (`position: absolute|fixed`) subtrees such as dropdown menus.
 fn estimate_flex_leaf_width(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     root: NodeId,
     live_inline: bool,
 ) -> f64 {
@@ -423,7 +418,7 @@ fn estimate_flex_leaf_width(
 /// (`display: none`) and out-of-flow descendants.
 fn intrinsic_horizontal_flex_width(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
     depth: u8,
@@ -470,7 +465,7 @@ fn intrinsic_horizontal_flex_width(
 
 fn is_horizontal_sub_bar(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> bool {
@@ -504,7 +499,7 @@ fn is_horizontal_sub_bar(
 
 fn is_horizontal_flex_bar_item(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> bool {
@@ -581,7 +576,7 @@ fn is_mock_nav_tag(dom: &DomTree, nid: NodeId) -> bool {
 
 fn classify_mock_box_width_inline(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> String {
@@ -633,7 +628,7 @@ fn classify_mock_box_width_inline(
 
 fn is_inline_level_child(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> bool {
@@ -666,7 +661,7 @@ fn is_inline_level_child(
 /// width is the sum of those children rather than a single 100px leaf cell.
 fn is_multi_item_inline_bar(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
     is_inline_flex: bool,
@@ -691,7 +686,7 @@ fn is_multi_item_inline_bar(
 
 fn classify_mock_box_width_base(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> String {
@@ -772,7 +767,7 @@ fn classify_mock_box_width_base(
 /// of overlapping at `x = 10`.
 fn preceding_same_side_float_offset(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     side: diting_css::FloatSide,
     live_inline: bool,
@@ -835,7 +830,7 @@ fn preceding_same_side_float_offset(
 
 fn classify_mock_box_width(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> String {
@@ -888,7 +883,7 @@ pub(super) fn mock_box_width_hint(gs: &JsState, dom: &DomTree, nid: NodeId) -> S
 
 fn effective_position(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> Option<diting_css::PositionMode> {
@@ -908,7 +903,7 @@ fn effective_position(
 
 fn is_offset_parent_node(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> bool {
@@ -948,7 +943,7 @@ fn style_px(len: Option<diting_css::Length>) -> Option<f64> {
 /// height (`20.0`).
 fn estimate_mock_block_height(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     root: NodeId,
     live_inline: bool,
     depth: u8,
@@ -1069,7 +1064,7 @@ fn estimate_mock_block_height(
 /// do not falsely collapse at `scrollY === 0`.
 fn classify_mock_offset_top(
     dom: &DomTree,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    styles: &diting_layout::SharedStyleMap,
     nid: NodeId,
     live_inline: bool,
 ) -> f64 {

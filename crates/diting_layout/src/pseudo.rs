@@ -5,8 +5,6 @@
 //! counter walk lives; this file turns the resolved pseudo styles into
 //! taffy leaves spliced into the host's child list.
 
-use std::collections::HashMap;
-
 use diting_taffy::{Display, FlexDirection, Style};
 
 use diting_dom::tree::{DomTree, NodeId};
@@ -23,14 +21,14 @@ use super::{FontBook, float_flow};
 /// The ComputedStyle of a [`TextLeaf::Pseudo`] leaf — resolved through its
 /// HOST's styles entry, the `before` flag picking which side of the pair.
 /// Any other node returns None.
-pub(crate) fn pseudo_leaf_style<'a>(
+pub(crate) fn pseudo_leaf_style<'a, S: StyleLookup>(
     taffy_tree: &TaffyTree<TextLeaf>,
-    styles: &'a HashMap<NodeId, ComputedStyle>,
+    styles: &'a S,
     node: diting_taffy::tree::NodeId,
 ) -> Option<&'a ComputedStyle> {
     match taffy_tree.get_node_context(node) {
         Some(TextLeaf::Pseudo { host, before }) => {
-            styles.get(host)?.pseudos.as_deref().and_then(|pair| {
+            styles.get_style(host)?.pseudos.as_deref().and_then(|pair| {
                 if *before {
                     pair.before.as_ref()
                 } else {

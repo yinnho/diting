@@ -1187,10 +1187,12 @@ pub(crate) fn anim_candidate_selector(
         st_set_f64(scope, state, ST_ANIM_SEL_SHEET_EPOCH, sheet_ep_f);
         st_set_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN, cssom_gen);
         st_set_f64(scope, state, ST_ANIM_SEL_ADOPTED_SIG, adopted_sig);
-        if cssom_gen == 0
-            && adopted_sig == 0.0
-            && let Some(Some((anim_joined, trans_joined))) =
-                with_layout_host(scope, |h| h.anim_candidate_selectors())
+        // `collect_light_sheets` already incorporates CSSOM edits (`\0style:`/`\0link:`)
+        // and `document.adoptedStyleSheets` (`\0adopted`), so keep the pure-Rust
+        // `LayoutStyleHost::anim_candidate_selectors()` path active even after CSSOM
+        // or adopted-sheet mutations instead of materializing V8 `CSSStyleSheet.cssRules`.
+        if let Some(Some((anim_joined, trans_joined))) =
+            with_layout_host(scope, |h| h.anim_candidate_selectors())
         {
             let av = v8_str(scope, &anim_joined);
             let tv = v8_str(scope, &trans_joined);

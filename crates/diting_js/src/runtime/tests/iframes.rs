@@ -3826,3 +3826,110 @@ async fn iframe_cross_origin_does_not_share_top_performance() {
         "cross-origin iframe must not own or share top.performance: {v}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn track4_xo_iframe_proto_methods_postmessage_xhr_and_storage_event_no_errors() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://creator.example.test/comment");
+
+    let script = r##"async () => {
+        const uncaught = [];
+        window.addEventListener('error', (e) => {
+            uncaught.push(String(e.error ? (e.error.name + ':' + e.error.message) : e.message));
+        });
+        window.addEventListener('unhandledrejection', (e) => {
+            uncaught.push('UR:' + String(e.reason));
+        });
+
+        // 1. Cross-origin iframe prototype methods must forward receiver `this`
+        //    instead of binding to `Ctor.prototype` (which threw Illegal invocation).
+        let childProbe = null;
+        let postMsgXhrOpenOk = false;
+        const gotMsg = new Promise((resolve) => {
+            window.addEventListener('message', (ev) => {
+                if (ev.data && ev.data.kind === 'xo-proto-probe') {
+                    childProbe = ev.data;
+                    // Inside a cross-origin postMessage handler, opening an XHR on the
+                    // parent window must NOT throw SecurityError via WindowProxy incumbent.
+                    const x = new XMLHttpRequest();
+                    x.open('GET', '/api/comment/test', true);
+                    postMsgXhrOpenOk = x.readyState === 1;
+                    resolve();
+                }
+            });
+        });
+
+        const xo = document.createElement('iframe');
+        xo.setAttribute('sandbox', 'allow-scripts');
+        xo.setAttribute(
+            'srcdoc',
+            `<script>
+                let err = null;
+                let openOk = false, hdrOk = false, descOpenOk = false, etOk = false, isolatedFn = false;
+                try {
+                    const x = new XMLHttpRequest();
+                    XMLHttpRequest.prototype.open.call(x, 'GET', 'https://creator.example.test/a', true);
+                    openOk = x.readyState === 1;
+                    XMLHttpRequest.prototype.setRequestHeader.call(x, 'X-Test', '1');
+                    hdrOk = true;
+                    const desc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'open');
+                    const x2 = new XMLHttpRequest();
+                    desc.value.call(x2, 'GET', 'https://creator.example.test/b', true);
+                    descOpenOk = x2.readyState === 1;
+                    EventTarget.prototype.addEventListener.call(x2, 'load', () => {});
+                    etOk = true;
+                    isolatedFn = XMLHttpRequest.prototype.open.constructor === Function;
+                } catch (e) {
+                    err = e.name + ':' + e.message;
+                }
+                parent.postMessage({ kind: 'xo-proto-probe', err, openOk, hdrOk, descOpenOk, etOk, isolatedFn }, '*');
+            </script>`
+        );
+        document.getElementById('slot').appendChild(xo);
+
+        // 2. StorageEvent queued while an iframe is still about:blank must drop
+        //    cleanly if the iframe navigates cross-origin before the task fires.
+        const nav = document.createElement('iframe');
+        document.getElementById('slot').appendChild(nav);
+        void nav.contentWindow;
+        localStorage.setItem('track4_key', 'track4_val');
+        nav.setAttribute('sandbox', 'allow-scripts');
+        nav.setAttribute(
+            'srcdoc',
+            '<script>window.addEventListener("storage", () => parent.postMessage("leaked-storage", "*"));</script>'
+        );
+
+        await Promise.race([gotMsg, new Promise((r) => setTimeout(r, 1000))]);
+        await new Promise((r) => setTimeout(r, 80));
+        return { childProbe, postMsgXhrOpenOk, uncaught };
+    }"##;
+    let v = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        v["childProbe"],
+        serde_json::json!({
+            "kind": "xo-proto-probe",
+            "err": null,
+            "openOk": true,
+            "hdrOk": true,
+            "descOpenOk": true,
+            "etOk": true,
+            "isolatedFn": true,
+        }),
+        "cross-origin iframe prototype method probe failed: {v}"
+    );
+    assert_eq!(
+        v["postMsgXhrOpenOk"],
+        serde_json::json!(true),
+        "XHR.open inside cross-origin postMessage handler must succeed: {v}"
+    );
+    assert_eq!(
+        v["uncaught"],
+        serde_json::json!([]),
+        "cross-origin StorageEvent + postMessage + XHR must produce 0 uncaught errors: {v}"
+    );
+}

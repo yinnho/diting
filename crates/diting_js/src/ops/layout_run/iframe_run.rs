@@ -104,7 +104,7 @@ pub(super) fn run_main_inc_styles(
     anim_custom_ov: Option<std::sync::Arc<diting_layout::AnimCustomOverrides>>,
     layout_env: Option<(bool, u64)>,
     materialize: bool,
-) -> Option<HashMap<NodeId, diting_css::ComputedStyle>> {
+) -> Option<diting_layout::SharedStyleMap> {
     let base_url_hash = {
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
@@ -405,7 +405,7 @@ struct IframeGeomCacheEntry {
 /// geometry-collect output (`rects`, `local_geom`, `paint_order`): transforms,
 /// stacking-context opacity, filters, and z-index.
 #[cfg(feature = "screenshot")]
-fn iframe_geom_collect_digest(styles: &HashMap<NodeId, diting_css::ComputedStyle>) -> u64 {
+fn iframe_geom_collect_digest(styles: &diting_layout::SharedStyleMap) -> u64 {
     use std::hash::{Hash, Hasher};
     let hash_len = |l: diting_css::Length, h: &mut rustc_hash::FxHasher| match l {
         diting_css::Length::Px(v) => (1u8, v.to_bits()).hash(h),
@@ -740,11 +740,11 @@ fn compute_iframe_styles_fresh(
     root: NodeId,
     vw: f32,
     vh: f32,
-) -> (HashMap<NodeId, diting_css::ComputedStyle>, u64, bool) {
+) -> (diting_layout::SharedStyleMap, u64, bool) {
     let (css_key, font_hint_key, parsed) = iframe_resolve_sheet_fast(gs, dom, root, vw, vh);
     let props_empty = parsed.2.is_empty();
     let styles_map = diting_css::props::with_session_props(Some(&parsed.2), &[], || {
-        let mut styles_map = diting_layout::compute_styles_timed_within_cached(
+        let mut styles_map = diting_layout::compute_styles_timed_within_cached_shared(
             dom,
             &parsed.0,
             &parsed.1,
@@ -768,7 +768,7 @@ fn compute_iframe_styles_fresh(
                 };
                 let miss = diting_css::props::missing_initials_with_fonts(&cs.custom, &fctx);
                 if !miss.is_empty() {
-                    cs.custom.extend(miss);
+                    std::sync::Arc::make_mut(cs).custom.extend(miss);
                 }
             }
         }
@@ -885,7 +885,7 @@ fn ensure_iframe_styles_inc(
         }
     }
     *gs.iframe_style_cache.borrow_mut() =
-        Some((epoch, root, raw_vwb, vhb, Rc::new(HashMap::new())));
+        Some((epoch, root, raw_vwb, vhb, Rc::new(Default::default())));
     true
 }
 
@@ -1032,7 +1032,7 @@ fn ensure_iframe_layout_inc(
     let marker: Rc<LayoutRun> = Rc::new((
         Rc::new(HashMap::new()),
         Vec::new(),
-        HashMap::new(),
+        Default::default(),
         Vec::new(),
         Rc::new(HashMap::new()),
         Vec::new(),
@@ -1096,7 +1096,7 @@ pub(crate) fn iframe_styles_only(
     root: NodeId,
     vw: f32,
     vh: f32,
-) -> std::rc::Rc<HashMap<NodeId, diting_css::ComputedStyle>> {
+) -> std::rc::Rc<diting_layout::SharedStyleMap> {
     let root = canonical_iframe_root(dom, root);
     let epoch = dom.within_epoch();
     let (vwb, vhb) = (vw.to_bits(), vh.to_bits());
@@ -1292,7 +1292,7 @@ fn iframe_layout_run_inner(
                 let web_fonts_key = diting_layout::web_fonts::active_web_fonts_key();
                 let collect_from =
                     |solved: &diting_layout::SolvedGeometry,
-                     styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
+                     styles: &diting_layout::SharedStyleMap| {
                         if need_paint {
                             let canvases = gs.canvas_images.borrow();
                             let (
@@ -1370,7 +1370,7 @@ fn iframe_layout_run_inner(
                         IFRAME_GEOM_CACHE.with(|cell| {
                             let guard = cell.borrow();
                             let entry = guard.as_ref().expect("freshness checked above");
-                            entry.solved.annotate_styles(&mut styles_map);
+                            entry.solved.annotate_styles_shared(&mut styles_map);
                             entry
                                 .cached_geom
                                 .as_ref()
@@ -1402,7 +1402,7 @@ fn iframe_layout_run_inner(
                             let guard = cell.borrow();
                             let entry = guard.as_ref().expect("freshness checked above");
                             if need_paint {
-                                entry.solved.annotate_styles(&mut styles_map);
+                                entry.solved.annotate_styles_shared(&mut styles_map);
                             }
                             collect_from(&entry.solved, &styles_map)
                         });
@@ -1445,7 +1445,7 @@ fn iframe_layout_run_inner(
                             decode_mode,
                         )
                     });
-                    solved.annotate_styles(&mut styles_map);
+                    solved.annotate_styles_shared(&mut styles_map);
                     let out = collect_from(&solved, &styles_map);
                     let cached_geom = (!need_paint).then(|| {
                         (

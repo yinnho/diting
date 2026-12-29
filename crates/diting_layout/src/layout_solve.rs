@@ -787,9 +787,9 @@ impl SolvedGeometry {
 /// float-continuation, calc-repair and table-span fixups that re-solve when
 /// they adjust geometry. See [`SolvedGeometry`] for why the result is worth
 /// caching separately from the collected items.
-pub fn layout_solve(
+pub fn layout_solve<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     viewport_width: f32,
     viewport_height: f32,
@@ -813,9 +813,9 @@ pub fn layout_solve(
 /// selectable [`ImageDecodeMode`] (`DimensionsOnly` for `GeometryOnly` layout
 /// solves, `FullRgba` for paint/screenshot runs).
 #[allow(clippy::too_many_arguments)] // Public cached layout solve API taking explicit borrowed inputs
-pub fn layout_solve_with_cache(
+pub fn layout_solve_with_cache<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     viewport_width: f32,
     viewport_height: f32,
@@ -849,9 +849,9 @@ pub fn layout_solve_with_cache(
 /// (build_element walk, layout_collect) runs from it, and the ICB is that
 /// subtree's own viewport.
 #[allow(clippy::too_many_arguments)] // Public subtree layout solve API taking explicit borrowed inputs
-pub fn layout_solve_rooted(
+pub fn layout_solve_rooted<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     viewport_width: f32,
     viewport_height: f32,
@@ -876,9 +876,9 @@ pub fn layout_solve_rooted(
 /// [`layout_solve_rooted`] with a persistent [`PersistentImageCache`] and
 /// [`ImageDecodeMode`].
 #[allow(clippy::too_many_arguments)]
-pub fn layout_solve_rooted_with_cache(
+pub fn layout_solve_rooted_with_cache<S: StyleLookup>(
     tree: &DomTree,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &S,
     fonts: &FontBook,
     viewport_width: f32,
     viewport_height: f32,

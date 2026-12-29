@@ -952,11 +952,28 @@ fn cascade_enter(
 }
 
 pub(crate) trait StyleSink {
+    fn with_capacity(cap: usize) -> Self;
+    fn len(&self) -> usize;
     fn get_style(&self, id: NodeId) -> Option<&diting_css::ComputedStyle>;
     fn insert_arc(&mut self, id: NodeId, style: Arc<diting_css::ComputedStyle>);
+    fn apply_transitions(
+        &mut self,
+        transitions: &[diting_css::CssTransition],
+        css_time: Option<f64>,
+    );
 }
 
 impl StyleSink for HashMap<NodeId, diting_css::ComputedStyle> {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        HashMap::with_capacity(cap)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        HashMap::len(self)
+    }
+
     #[inline]
     fn get_style(&self, id: NodeId) -> Option<&diting_css::ComputedStyle> {
         self.get(&id)
@@ -967,9 +984,29 @@ impl StyleSink for HashMap<NodeId, diting_css::ComputedStyle> {
         let owned = Arc::try_unwrap(style).unwrap_or_else(|a| (*a).clone());
         self.insert(id, owned);
     }
+
+    fn apply_transitions(
+        &mut self,
+        transitions: &[diting_css::CssTransition],
+        css_time: Option<f64>,
+    ) {
+        if !transitions.is_empty() {
+            diting_css::sample_css_transitions(transitions, css_time, self);
+        }
+    }
 }
 
 impl StyleSink for rustc_hash::FxHashMap<NodeId, Arc<diting_css::ComputedStyle>> {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        rustc_hash::FxHashMap::with_capacity_and_hasher(cap, Default::default())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        rustc_hash::FxHashMap::len(self)
+    }
+
     #[inline]
     fn get_style(&self, id: NodeId) -> Option<&diting_css::ComputedStyle> {
         self.get(&id).map(Arc::as_ref)
@@ -978,6 +1015,32 @@ impl StyleSink for rustc_hash::FxHashMap<NodeId, Arc<diting_css::ComputedStyle>>
     #[inline]
     fn insert_arc(&mut self, id: NodeId, style: Arc<diting_css::ComputedStyle>) {
         self.insert(id, style);
+    }
+
+    fn apply_transitions(
+        &mut self,
+        transitions: &[diting_css::CssTransition],
+        css_time: Option<f64>,
+    ) {
+        if transitions.is_empty() || css_time.is_none() {
+            return;
+        }
+        let mut tmp: HashMap<NodeId, diting_css::ComputedStyle> =
+            HashMap::with_capacity(transitions.len());
+        for tr in transitions {
+            let nid = NodeId(tr.nid as u32);
+            if !tmp.contains_key(&nid)
+                && let Some(cs) = self.get(&nid)
+            {
+                tmp.insert(nid, (**cs).clone());
+            }
+        }
+        diting_css::sample_css_transitions(transitions, css_time, &mut tmp);
+        for (k, v) in tmp {
+            if self.get(&k).is_none_or(|old| old.as_ref() != &v) {
+                self.insert(k, Arc::new(v));
+            }
+        }
     }
 }
 

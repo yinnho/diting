@@ -44,16 +44,36 @@ fn ro_ctx<'s>(
     global.get_private(scope, sym).and_then(as_arr)
 }
 
+fn ro_get_last_stamp(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>) -> String {
+    let pk = ro_priv_key(scope, "diting.ro.lastStamp");
+    ro.get_private(scope, pk)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
 fn ro_set_last_stamp(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>, stamp: &str) {
     let pk = ro_priv_key(scope, "diting.ro.lastStamp");
     let sv = v8_str(scope, stamp);
     let _ = ro.set_private(scope, pk, sv.into());
 }
 
+fn ro_has_iframe_target(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>) -> bool {
+    let pk = ro_priv_key(scope, "diting.ro.hasIframeTarget");
+    ro.get_private(scope, pk)
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
 fn ro_set_iframe_target(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>, val: bool) {
     let pk = ro_priv_key(scope, "diting.ro.hasIframeTarget");
     let bv = v8::Boolean::new(scope, val);
     let _ = ro.set_private(scope, pk, bv.into());
+}
+
+fn ro_clear_clean_stamp(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    if let Some(ctx) = ro_ctx(scope, global) {
+        ctx.set_index(scope, 7, v8::String::empty(scope).into());
+    }
 }
 
 /// W3C Resize Observer §4.2 "calculate depth for node" over the shadow-including
@@ -305,13 +325,32 @@ pub(crate) fn deliver_resize_observations_on_frame(
     if live.length() == 0 {
         return;
     }
+    let stamp_start =
+        crate::webidl::dom::intersection_api::observer_cache::current_io_stamp(scope, global);
+    let mut any_iframe_obs = false;
+    if !stamp_start.is_empty() {
+        for i in 0..live.length() {
+            if let Some(ro) = idx_obj(scope, live, i)
+                && ro_has_iframe_target(scope, ro)
+            {
+                any_iframe_obs = true;
+                break;
+            }
+        }
+        if !any_iframe_obs
+            && crate::webidl::core::v8_util::idx_str(scope, ctx, 7).as_deref()
+                == Some(stamp_start.as_str())
+        {
+            return;
+        }
+    }
     ctx.set_index(scope, 6, v8::Boolean::new(scope, true).into());
 
     let mut depth: usize = 0;
     let mut has_skipped = false;
     let mut pass_cache = RoPassCache::default();
 
-    for _iter in 0..64 {
+    for iter in 0..64 {
         if scope.is_execution_terminating() {
             break;
         }
@@ -326,6 +365,13 @@ pub(crate) fn deliver_resize_observations_on_frame(
         let mut pending_deliveries: Vec<(Local<v8::Object>, Vec<Local<v8::Object>>)> = Vec::new();
         for ro in obs_snap {
             if !prop_bool(scope, ro, "_connected") {
+                continue;
+            }
+            if iter == 0
+                && !stamp_start.is_empty()
+                && !ro_has_iframe_target(scope, ro)
+                && ro_get_last_stamp(scope, ro) == stamp_start
+            {
                 continue;
             }
             let Some(targets) = prop_set(scope, ro, "_targets") else {
@@ -446,8 +492,32 @@ pub(crate) fn deliver_resize_observations_on_frame(
     ctx.set_index(scope, 6, v8::Boolean::new(scope, false).into());
 
     if has_skipped && !scope.is_execution_terminating() {
+        ctx.set_index(scope, 7, v8::String::empty(scope).into());
         deliver_ro_loop_error(scope, global);
         crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
+    } else if !scope.is_execution_terminating() {
+        let stamp_end =
+            crate::webidl::dom::intersection_api::observer_cache::current_io_stamp(scope, global);
+        if !stamp_end.is_empty() {
+            let mut end_has_iframe = false;
+            for i in 0..live.length() {
+                if let Some(ro) = idx_obj(scope, live, i) {
+                    if ro_has_iframe_target(scope, ro) {
+                        end_has_iframe = true;
+                    } else {
+                        ro_set_last_stamp(scope, ro, &stamp_end);
+                    }
+                }
+            }
+            if !end_has_iframe {
+                let sv = v8_str(scope, &stamp_end);
+                ctx.set_index(scope, 7, sv.into());
+            } else {
+                ctx.set_index(scope, 7, v8::String::empty(scope).into());
+            }
+        } else {
+            ctx.set_index(scope, 7, v8::String::empty(scope).into());
+        }
     }
 }
 
@@ -632,6 +702,7 @@ webidl_cb!(pub(crate) fn cb_ro_observe(scope, args) {
         let _ = boxes.set(scope, el.into(), bsv.into());
     }
     ro_set_last_stamp(scope, this, "");
+    ro_clear_clean_stamp(scope, global);
     if is_node_in_other_doc(scope, global, el) {
         ro_set_iframe_target(scope, this, true);
     }
