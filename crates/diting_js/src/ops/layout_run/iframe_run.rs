@@ -401,47 +401,6 @@ struct IframeGeomCacheEntry {
     cached_geom: Option<CachedIframePackedGeom>,
 }
 
-/// Order-independent digest over paint-only properties that can still affect
-/// geometry-collect output (`rects`, `local_geom`, `paint_order`): transforms,
-/// stacking-context opacity, filters, and z-index.
-#[cfg(feature = "screenshot")]
-fn iframe_geom_collect_digest(styles: &diting_layout::SharedStyleMap) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let hash_len = |l: diting_css::Length, h: &mut rustc_hash::FxHasher| match l {
-        diting_css::Length::Px(v) => (1u8, v.to_bits()).hash(h),
-        diting_css::Length::Percent(v) => (2u8, v.to_bits()).hash(h),
-        diting_css::Length::Calc { percent, px } => (3u8, percent.to_bits(), px.to_bits()).hash(h),
-        _ => 0u8.hash(h),
-    };
-    let (mut sum, mut xor) = (0u64, 0u64);
-    for (&id, st) in styles {
-        let (tf, has_3d, low_op, has_filter) = (
-            st.effective_transform(),
-            st.transform_3d.is_some(),
-            st.opacity.is_some_and(|o| o < 1.0),
-            st.filter.is_some(),
-        );
-        if tf.is_none() && !has_3d && !low_op && !has_filter && st.z_index.is_none() {
-            continue;
-        }
-        let mut h = rustc_hash::FxHasher::default();
-        id.raw().hash(&mut h);
-        if let Some(m) = tf {
-            (m.a.to_bits(), m.b.to_bits(), m.c.to_bits(), m.d.to_bits()).hash(&mut h);
-            hash_len(m.tx, &mut h);
-            hash_len(m.ty, &mut h);
-        }
-        if let Some(ref m3) = st.transform_3d {
-            m3.iter().for_each(|v| v.to_bits().hash(&mut h));
-        }
-        (low_op, has_filter, st.z_index).hash(&mut h);
-        let v = h.finish();
-        sum = sum.wrapping_add(v);
-        xor ^= v.rotate_left(17);
-    }
-    sum ^ xor.rotate_left(31)
-}
-
 #[cfg(feature = "screenshot")]
 #[derive(PartialEq, Eq)]
 struct IframeSheetFastKey {
@@ -472,6 +431,11 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static IFRAME_CSS_PARSE_LRU: std::cell::RefCell<Vec<(u64, super::super::state::ParsedShadowSheet)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn clear_thread_iframe_geom_cache() {
+    IFRAME_GEOM_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
 #[cfg(feature = "screenshot")]
@@ -1134,8 +1098,9 @@ pub(crate) fn iframe_layout_run_paint(
     root: NodeId,
     vw: f32,
     vh: f32,
+    base_url: Option<&str>,
 ) -> std::rc::Rc<LayoutRun> {
-    iframe_layout_run_inner(gs, dom, root, vw, vh, false, true, false).0
+    iframe_layout_run_inner(gs, dom, root, vw, vh, false, true, false, base_url).0
 }
 
 /// Geometry-only style+layout run over an orphan iframe subtree.
@@ -1148,7 +1113,7 @@ pub(crate) fn iframe_layout_run_opts(
     vh: f32,
     no_scroll: bool,
 ) -> std::rc::Rc<LayoutRun> {
-    iframe_layout_run_inner(gs, dom, root, vw, vh, no_scroll, false, false).0
+    iframe_layout_run_inner(gs, dom, root, vw, vh, no_scroll, false, false, None).0
 }
 
 /// Geometry-only style+layout run over an orphan iframe subtree, lazily
@@ -1167,7 +1132,7 @@ pub(crate) fn iframe_layout_run_for_node(
 ) -> std::rc::Rc<LayoutRun> {
     let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
     if !run.0.contains_key(&nid) && super::super::dom_style::is_svg_descendant(dom, nid) {
-        return iframe_layout_run_inner(gs, dom, root, vw, vh, no_scroll, true, false).0;
+        return iframe_layout_run_inner(gs, dom, root, vw, vh, no_scroll, true, false, None).0;
     }
     run
 }
@@ -1187,7 +1152,7 @@ pub(crate) fn iframe_layout_run_opts_with_ink(
     no_scroll: bool,
     need_paint: bool,
 ) -> (std::rc::Rc<LayoutRun>, (f32, f32)) {
-    iframe_layout_run_inner(gs, dom, root, vw, vh, no_scroll, need_paint, true)
+    iframe_layout_run_inner(gs, dom, root, vw, vh, no_scroll, need_paint, true, None)
 }
 
 #[cfg(feature = "screenshot")]
@@ -1201,6 +1166,7 @@ fn iframe_layout_run_inner(
     no_scroll: bool,
     need_paint: bool,
     need_ink: bool,
+    base_url: Option<&str>,
 ) -> (std::rc::Rc<LayoutRun>, (f32, f32)) {
     let root = canonical_iframe_root(dom, root);
     let epoch = dom.within_epoch();
@@ -1278,7 +1244,7 @@ fn iframe_layout_run_inner(
         super::layout_identity(&styles_map)
     };
     let geom_digest = if !need_paint {
-        iframe_geom_collect_digest(&styles_map)
+        super::svg_geom::iframe_geom_collect_digest(&styles_map)
     } else {
         0
     };
@@ -1431,6 +1397,15 @@ fn iframe_layout_run_inner(
                     } else {
                         diting_layout::ImageDecodeMode::DimensionsOnly
                     };
+                    let bytes_map = gs.image_bytes.borrow();
+                    let net_bytes = (!bytes_map.is_empty()).then_some(&*bytes_map);
+                    let doc_fallback = base_url
+                        .filter(|u| !u.is_empty())
+                        .is_none()
+                        .then(|| gs.document.url());
+                    let eff_base = base_url
+                        .filter(|u| !u.is_empty())
+                        .or(doc_fallback.as_deref());
                     let solved = diting_layout::with_scrollbars_hidden(sb_hidden, || {
                         diting_layout::layout_solve_rooted_with_cache(
                             dom,
@@ -1438,13 +1413,14 @@ fn iframe_layout_run_inner(
                             &fonts,
                             vw,
                             vh,
-                            None,
-                            None,
+                            net_bytes,
+                            eff_base,
                             Some(root),
                             Some(&gs.image_decode_cache),
                             decode_mode,
                         )
                     });
+                    drop(bytes_map);
                     solved.annotate_styles_shared(&mut styles_map);
                     let out = collect_from(&solved, &styles_map);
                     let cached_geom = (!need_paint).then(|| {

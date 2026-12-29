@@ -208,6 +208,18 @@ pub fn reproto_host_obj_to_iframe(
     webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(scope, top_global, win, obj);
 }
 
+/// Align an iframe-dispatched `Event`'s `timeStamp` to the iframe's own
+/// `performance.timeOrigin` and re-prototype any nested `TouchList` objects.
+#[inline]
+pub fn sync_iframe_event_timestamp(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: v8::Local<'_, v8::Object>,
+    win: v8::Local<'_, v8::Object>,
+    ev: v8::Local<'_, v8::Object>,
+) {
+    webidl::iframe::iframe_xo_globals::sync_iframe_event_timestamp(scope, top_global, win, ev);
+}
+
 pub use webidl::dom::domsmall_api::parse_xml_stylesheet_pseudo_attrs;
 pub use webidl::html::script_prep::{
     flush_written_defer_scripts, has_pending_written_defer_scripts,

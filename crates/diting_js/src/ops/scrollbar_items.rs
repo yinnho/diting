@@ -1181,7 +1181,7 @@ pub(crate) fn hit_test_doc_point_impl(
         if let Some(hit) = res {
             return Some(hit);
         }
-        let run = super::layout_run::iframe_layout_run_paint(gs, dom, doc_root_nid, vw, vh);
+        let run = super::layout_run::iframe_layout_run_paint(gs, dom, doc_root_nid, vw, vh, None);
         let entries = run.0.iter().map(|(&id, &r)| (id, r));
         return iframe_hit_test_views(
             dom,
@@ -1217,7 +1217,7 @@ pub(crate) fn hit_test_doc_point_impl(
     ) {
         return Some(hit);
     }
-    run = super::layout_run::iframe_layout_run_paint(gs, dom, doc_root_nid, vw, vh);
+    run = super::layout_run::iframe_layout_run_paint(gs, dom, doc_root_nid, vw, vh, None);
     let entries = run.0.iter().map(|(&id, &r)| (id, r));
     iframe_hit_test_views(
         dom,

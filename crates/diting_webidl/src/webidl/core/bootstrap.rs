@@ -978,6 +978,65 @@ webidl_cb!(fn cb_report_error_or_reorder(scope, args) -> Option<()> {
     }
 });
 
+/// Lightweight child-iframe `Function.prototype.toString` masking and private
+/// `diting#g:markNative` hook so wrapped `Date` / `Intl.*` proxies and native
+/// getters in child realms render authentic `[native code]` strings without
+/// leaking any global helper properties or touching the parent realm.
+pub(crate) fn install_child_fn_tostring(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let Some(fn_proto) = get_prop(scope, global, "Function")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(orig_ts) = get_prop(scope, fn_proto, "toString") else {
+        return;
+    };
+    let Some(obj_ctor) =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(get_proto_fn) = get_prop(scope, obj_ctor, "getPrototypeOf") else {
+        return;
+    };
+    let Some(gopn_raw) = get_prop(scope, obj_ctor, "getOwnPropertyNames") else {
+        return;
+    };
+    let st = v8::Array::new(scope, 4);
+    st.set_index(scope, 0, orig_ts);
+    st.set_index(scope, 1, get_proto_fn);
+    st.set_index(scope, 3, gopn_raw);
+    let slot = alloc_patch_slot(scope, global, st.into());
+    if let Some(ts_fn) = v8::Function::builder_raw(cb_fn_to_string)
+        .data(slot)
+        .length(0)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        let ts_name = v8_str(scope, "toString");
+        ts_fn.set_name(ts_name);
+        st.set_index(scope, 2, ts_fn.into());
+        mark_native_direct(scope, ts_fn.into(), None);
+        let mut tsd = PropertyDescriptor::new_from_value_writable(ts_fn.into(), true);
+        tsd.set_enumerable(false);
+        tsd.set_configurable(true);
+        let tsk: Local<Name> = ts_name.into();
+        let _ = fn_proto.define_property(scope, tsk, &tsd);
+    }
+    if let Some(mn) = v8::Function::builder_raw(cb_mark_native)
+        .length(2)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        priv_set(scope, global, b"diting#g:markNative", mn.into());
+    }
+}
+
 pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let ops: Local<v8::Value> = v8::Object::new(scope).into();
 

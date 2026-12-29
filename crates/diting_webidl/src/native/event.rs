@@ -996,3 +996,28 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let pk = private(scope, "diting#g:event_state");
     global.set_private(scope, pk, sf.into());
 }
+
+/// Overwrite the `timeStamp` slot of a native `Event` instance (no-op returning
+/// `false` if `obj` is not a branded `Event`).
+pub(crate) fn set_event_timestamp<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    obj: Local<'_, v8::Object>,
+    ts_ms: f64,
+) -> bool {
+    let obj = Local::new(scope, obj);
+    let Some(st) = state_of(scope, obj) else {
+        return false;
+    };
+    let stamp: Local<v8::Value> = v8::Number::new(scope, ts_ms).into();
+    put(scope, st, S_STAMP, stamp);
+    true
+}
+
+/// True when `obj` carries native `Event` internal state.
+pub(crate) fn is_native_event<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    obj: Local<'_, v8::Object>,
+) -> bool {
+    let obj = Local::new(scope, obj);
+    state_of(scope, obj).is_some()
+}

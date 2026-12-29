@@ -4014,3 +4014,150 @@ async fn document_domain_relaxation_keeps_about_blank_and_srcdoc_iframes_accessi
     assert_eq!(v["sbDocNull"], true, "{v}");
     assert_eq!(v["sbErr"], "SecurityError", "{v}");
 }
+
+#[tokio::test]
+async fn cross_origin_iframe_chrome_stealth_webidl_and_intl_parity() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    rt.set_url("https://shop.example.com/");
+    rt.set_timezone(Some("Asia/Tokyo"));
+    rt.set_locale(Some("ja-JP"));
+    rt.set_language("ja-JP,ja;q=0.9");
+    rt.set_user_agent(
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
+    );
+
+    let res = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const msg = new Promise(resolve => {
+                    window.addEventListener('message', e => resolve(e.data), { once: true });
+                });
+                const ifr = document.createElement('iframe');
+                ifr.setAttribute('sandbox', 'allow-scripts');
+                ifr.srcdoc = `<!doctype html><html><body><script>
+                    (async () => {
+                        const bat = await navigator.getBattery();
+                        const lt = chrome.loadTimes();
+                        const csi = chrome.csi();
+                        const navWD = Object.getOwnPropertyDescriptor(navigator, 'webdriver');
+                        const protoWD = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
+                        const isoOk = (fn) => { try { return fn() === window; } catch { return true; } };
+                        parent.postMessage({
+                            navTag: Object.prototype.toString.call(navigator),
+                            navInst: navigator instanceof Navigator,
+                            navOwnKeys: Object.keys(navigator).length,
+                            navOwnWD: navWD === undefined,
+                            protoWDGetter: Boolean(protoWD && typeof protoWD.get === 'function'),
+                            webdriver: navigator.webdriver,
+                            langsFrozen: Object.isFrozen(navigator.languages),
+                            langsStable: navigator.languages === navigator.languages,
+                            pluginsTag: Object.prototype.toString.call(navigator.plugins),
+                            mimesTag: Object.prototype.toString.call(navigator.mimeTypes),
+                            connTag: Object.prototype.toString.call(navigator.connection),
+                            geoTag: Object.prototype.toString.call(navigator.geolocation),
+                            productSub: navigator.productSub,
+                            javaEnabled: navigator.javaEnabled(),
+                            batTag: Object.prototype.toString.call(bat),
+                            batLevel: bat.level,
+                            scrTag: Object.prototype.toString.call(screen),
+                            scrOwnKeys: Object.keys(screen).length,
+                            oriTag: Object.prototype.toString.call(screen.orientation),
+                            oriType: screen.orientation && screen.orientation.type,
+                            perfTag: Object.prototype.toString.call(performance),
+                            memTag: Object.prototype.toString.call(performance.memory),
+                            memLimit: performance.memory && performance.memory.jsHeapSizeLimit,
+                            cryTag: Object.prototype.toString.call(crypto),
+                            conTag: Object.prototype.toString.call(console),
+                            chromeLtOk: typeof lt.requestTime === 'number' && lt.requestTime > 1e9,
+                            chromeCsiTran: csi.tran,
+                            chromeAppInstalled: chrome.app.isInstalled,
+                            tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                            tzOff: new Date().getTimezoneOffset(),
+                            dateToStr: Function.prototype.toString.call(Date),
+                            isoNav: isoOk(() => navigator.constructor.constructor('return this')()),
+                            isoScr: isoOk(() => screen.constructor.constructor('return this')()),
+                            isoPerf: isoOk(() => performance.constructor.constructor('return this')()),
+                            isoChrome: isoOk(() => chrome.constructor.constructor('return this')()),
+                            isoDate: isoOk(() => Date.constructor('return this')()),
+                        }, '*');
+                    })();
+                <\/script></body></html>`;
+                document.body.appendChild(ifr);
+                const data = await msg;
+                return { sopNull: ifr.contentDocument === null, ...data };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = res.value.expect("cross-origin stealth report");
+    assert_eq!(v["sopNull"], true, "{v}");
+    assert_eq!(v["navTag"], "[object Navigator]", "{v}");
+    assert_eq!(v["navInst"], true, "{v}");
+    assert_eq!(v["navOwnKeys"], 0, "navigator must have zero own keys: {v}");
+    assert_eq!(
+        v["navOwnWD"], true,
+        "webdriver must live on Navigator.prototype: {v}"
+    );
+    assert_eq!(v["protoWDGetter"], true, "{v}");
+    assert_eq!(v["webdriver"], false, "{v}");
+    assert_eq!(v["langsFrozen"], true, "{v}");
+    assert_eq!(v["langsStable"], true, "{v}");
+    assert_eq!(v["pluginsTag"], "[object PluginArray]", "{v}");
+    assert_eq!(v["mimesTag"], "[object MimeTypeArray]", "{v}");
+    assert_eq!(v["connTag"], "[object NetworkInformation]", "{v}");
+    assert_eq!(v["geoTag"], "[object Geolocation]", "{v}");
+    assert_eq!(v["productSub"], "20030107", "{v}");
+    assert_eq!(v["javaEnabled"], false, "{v}");
+    assert_eq!(v["batTag"], "[object BatteryManager]", "{v}");
+    assert_eq!(v["batLevel"], 1, "{v}");
+    assert_eq!(v["scrTag"], "[object Screen]", "{v}");
+    assert_eq!(v["scrOwnKeys"], 0, "{v}");
+    assert_eq!(v["oriTag"], "[object ScreenOrientation]", "{v}");
+    assert!(v["oriType"].as_str().is_some_and(|s| !s.is_empty()), "{v}");
+    assert_eq!(v["perfTag"], "[object Performance]", "{v}");
+    assert_eq!(v["memTag"], "[object MemoryInfo]", "{v}");
+    assert!(v["memLimit"].as_f64().is_some_and(|n| n > 0.0), "{v}");
+    assert_eq!(v["cryTag"], "[object Crypto]", "{v}");
+    assert_eq!(v["conTag"], "[object console]", "{v}");
+    assert_eq!(v["chromeLtOk"], true, "{v}");
+    assert_eq!(v["chromeCsiTran"], 15, "{v}");
+    assert_eq!(v["chromeAppInstalled"], false, "{v}");
+    assert_eq!(
+        v["tz"], "Asia/Tokyo",
+        "iframe Intl must inherit top timezone: {v}"
+    );
+    assert_eq!(
+        v["tzOff"], -540,
+        "iframe Date must inherit top timezone offset: {v}"
+    );
+    assert!(
+        v["dateToStr"]
+            .as_str()
+            .is_some_and(|s| s.contains("function Date()") && s.contains("[native code]")),
+        "{v}"
+    );
+    assert_eq!(
+        v["isoNav"], true,
+        "navigator must stay isolated in child realm: {v}"
+    );
+    assert_eq!(
+        v["isoScr"], true,
+        "screen must stay isolated in child realm: {v}"
+    );
+    assert_eq!(
+        v["isoPerf"], true,
+        "performance must stay isolated in child realm: {v}"
+    );
+    assert_eq!(
+        v["isoChrome"], true,
+        "chrome must stay isolated in child realm: {v}"
+    );
+    assert_eq!(
+        v["isoDate"], true,
+        "Date must stay isolated in child realm: {v}"
+    );
+}

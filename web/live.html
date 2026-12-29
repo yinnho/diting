@@ -105,7 +105,7 @@
   @keyframes rip { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.6); opacity: 0; } }
   .gate-box {
     position: absolute; border: 2px dashed var(--warn); border-radius: 6px;
-    background: rgba(210, 153, 34, 0.08); pointer-events: none; z-index: 4;
+    background: rgba(210, 153, 34, 0.04); pointer-events: none; z-index: 4;
   }
   footer { padding: 4px 12px; color: var(--dim); font-size: 11px; }
   footer a { color: var(--link); text-decoration: none; }
@@ -119,6 +119,7 @@
   <button class="primary" id="go">Go</button>
   <button id="refresh" title="Refresh frame immediately">Refresh</button>
   <button class="toggle" id="touchMode" title="Map desktop mouse drags to mobile TouchEvents (auto-enabled on mobile sessions)">Touch: Off</button>
+  <button class="toggle on" id="fitMode" title="Fit tall/wide remote viewports inside the current window">Fit: On</button>
   <button class="warn" id="focusGate" title="Zoom onto the verification widget">Focus Challenge</button>
   <select id="ms" title="HTTP fallback frame poll interval">
     <option value="5000">0.2 fps</option>
@@ -209,6 +210,7 @@ const state = {
   // Real-time pointer tracking on #wsstage
   pendingMove: null, moveRaf: 0, activeTouchId: null,
   touchMode: false, touchModePinned: false, sessionMobile: false,
+  fitMode: true,
   clickAt: 0, clickX: 0, clickY: 0, clickCount: 1,
   lastFrameAt: 0, frameMs: null, frames: 0, errStreak: 0,
   natW: 0, natH: 0,
@@ -293,6 +295,12 @@ function syncTouchButton() {
   btn.textContent = state.touchMode ? "Touch: On" : "Touch: Off";
 }
 
+function syncFitButton() {
+  const btn = $("fitMode");
+  btn.classList.toggle("on", state.fitMode && !state.focusZoom);
+  btn.textContent = state.fitMode ? "Fit: On" : "Fit: 1:1";
+}
+
 function syncFocusButton() {
   const btn = $("focusGate");
   const box = effectiveChallengeBox();
@@ -312,11 +320,11 @@ function applyStageSize(scrollToTarget) {
   const el = activeStage();
   let scale = 1;
   let focusCenter = null;
+  const wrapW = Math.max(200, wrap.clientWidth - 24);
+  const wrapH = Math.max(200, wrap.clientHeight - 24);
 
   if (state.focusZoom) {
     const box = effectiveChallengeBox();
-    const wrapW = Math.max(200, wrap.clientWidth - 24);
-    const wrapH = Math.max(200, wrap.clientHeight - 24);
     if (box) {
       const [bx, by, bw, bh] = box;
       const pad = 24;
@@ -330,6 +338,8 @@ function applyStageSize(scrollToTarget) {
       scale = 1.6;
       focusCenter = { x: state.natW / 2, y: state.natH / 2 };
     }
+  } else if (state.fitMode && (state.natW > wrapW || state.natH > wrapH)) {
+    scale = Math.max(0.25, Math.min(1, wrapW / state.natW, wrapH / state.natH));
   }
 
   const cssW = Math.max(1, Math.round(state.natW * scale));
@@ -338,6 +348,7 @@ function applyStageSize(scrollToTarget) {
   state.wsCanvas.style.height = cssH + "px";
   state.img.style.width = cssW + "px";
   state.img.style.height = cssH + "px";
+  syncFitButton();
 
   if (scrollToTarget && focusCenter) {
     requestAnimationFrame(() => {
@@ -409,6 +420,7 @@ function showLive(id) {
   $("inputbar").style.display = "flex";
   banner("");
   syncTouchButton();
+  syncFitButton();
   syncFocusButton();
   startLoops();
   connectWs(id);
@@ -708,12 +720,30 @@ function clearGateOverlays() {
 function renderGateOverlays() {
   clearGateOverlays();
   if (!state.challengeActive || !state.natW || !state.natH) return;
-  const rects = [];
+  const raw = [];
   for (const g of state.challengeGates) {
-    if (Array.isArray(g.rect) && g.rect.length === 4) rects.push(g.rect);
+    if (Array.isArray(g.rect) && g.rect.length === 4) raw.push(g.rect);
   }
-  if (!rects.length && Array.isArray(state.challengeBox) && state.challengeBox.length === 4) {
-    rects.push(state.challengeBox);
+  if (!raw.length && Array.isArray(state.challengeBox) && state.challengeBox.length === 4) {
+    raw.push(state.challengeBox);
+  }
+  if (!raw.length) return;
+  // Deduplicate overlapping identical rects (e.g. 5 stacked [0,0,390,844]
+  // wrappers) and omit full-viewport shells whenever a tighter box exists.
+  const isFullViewport = (rc) => rc[2] >= state.natW * 0.92 && rc[3] >= state.natH * 0.92;
+  const hasTight = raw.some((rc) => rc[2] >= 12 && rc[3] >= 12 && !isFullViewport(rc));
+  const rects = [];
+  for (const rc of raw) {
+    if (rc[2] < 12 || rc[3] < 12) continue;
+    if (hasTight && isFullViewport(rc)) continue;
+    const dup = rects.some(
+      (ex) =>
+        Math.abs(ex[0] - rc[0]) <= 8 &&
+        Math.abs(ex[1] - rc[1]) <= 8 &&
+        Math.abs(ex[2] - rc[2]) <= 8 &&
+        Math.abs(ex[3] - rc[3]) <= 8
+    );
+    if (!dup) rects.push(rc);
   }
   if (!rects.length) return;
   const wrap = $("stagewrap");
@@ -721,7 +751,6 @@ function renderGateOverlays() {
   const wr = wrap.getBoundingClientRect();
   if (!r.width || !r.height) return;
   for (const [gx, gy, gw, gh] of rects) {
-    if (gw < 12 || gh < 12) continue;
     const box = document.createElement("div");
     box.className = "gate-box";
     box.style.left = (r.left - wr.left + wrap.scrollLeft + (gx / state.natW) * r.width) + "px";
@@ -1129,6 +1158,16 @@ $("touchMode").onclick = () => {
   state.activeTouchId = null;
   clearPendingMove();
   syncTouchButton();
+  updateStats();
+};
+$("fitMode").onclick = () => {
+  state.fitMode = !state.fitMode;
+  if (state.focusZoom) {
+    state.focusZoom = false;
+    syncFocusButton();
+  }
+  syncFitButton();
+  applyStageSize(false);
   updateStats();
 };
 $("focusGate").onclick = () => {

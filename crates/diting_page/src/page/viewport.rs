@@ -371,8 +371,21 @@ impl Page {
         viewport: (f32, f32),
         scale: f32,
     ) -> Option<diting_js::ops::BandFrame> {
+        self.subdoc_band_frame_dpr_with_base(root_nid, None, viewport, scale)
+    }
+
+    #[cfg(feature = "screenshot")]
+    pub fn subdoc_band_frame_dpr_with_base(
+        &self,
+        root_nid: u32,
+        doc_url: Option<&str>,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Option<diting_js::ops::BandFrame> {
         let js = self.js.as_ref()?;
-        js.with_state(|st| diting_js::ops::band_frame_subdoc(st, root_nid, viewport, scale))
+        js.with_state(|st| {
+            diting_js::ops::band_frame_subdoc_with_base(st, root_nid, doc_url, viewport, scale)
+        })
     }
 
     /// Collect all visible `<iframe>` subdocuments (both same-origin and
@@ -479,7 +492,10 @@ impl Page {
                 let factor = (MAX_IFRAME_COMPOSITE_PIXELS as f64 / est_px as f64).sqrt();
                 eff_scale = (eff_scale as f64 * factor).max(0.1) as f32;
             }
-            if let Some(sub) = self.subdoc_band_frame_dpr(ifr.root_nid, (cw, ch), eff_scale) {
+            let doc_url = (!ifr.doc_url.is_empty()).then_some(ifr.doc_url.as_str());
+            if let Some(sub) =
+                self.subdoc_band_frame_dpr_with_base(ifr.root_nid, doc_url, (cw, ch), eff_scale)
+            {
                 diting_js::ops::blit_rgba_clipped(
                     rgba,
                     bw,

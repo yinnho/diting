@@ -92,8 +92,24 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_loc_snoop_has,
 );
 
+fn persona_priv_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    key: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    if let Some(v) = priv_get(scope, global, key) {
+        return Some(v);
+    }
+    if let Some(top) =
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+    {
+        return priv_get(scope, top, key);
+    }
+    None
+}
+
 fn lang_list_vec(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> Vec<String> {
-    let raw = match priv_get(scope, global, b"diting#g:lang") {
+    let raw = match persona_priv_get(scope, global, b"diting#g:lang") {
         Some(v) if v.boolean_value(scope) => v.to_rust_string_lossy(scope),
         _ => "zh-CN".to_string(),
     };
@@ -126,7 +142,7 @@ fn tz_from_lang(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> 
 }
 
 fn resolve_tz(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> String {
-    if let Some(pin) = priv_get(scope, global, b"diting#g:tz")
+    if let Some(pin) = persona_priv_get(scope, global, b"diting#g:tz")
         && pin.is_string()
     {
         let s = pin.to_rust_string_lossy(scope);
@@ -138,7 +154,7 @@ fn resolve_tz(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> St
 }
 
 fn default_locale_tag(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> String {
-    if let Some(pin) = priv_get(scope, global, b"diting#g:locale")
+    if let Some(pin) = persona_priv_get(scope, global, b"diting#g:locale")
         && pin.is_string()
     {
         let s = pin.to_rust_string_lossy(scope);
@@ -1037,10 +1053,14 @@ fn wrap_method<'s>(
 }
 
 pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let ll_fn = mk_fn(scope, cb_lang_list, "__ditingLangList", 0, 0);
-    let la_fn = mk_fn(scope, cb_locale_arg, "__ditingLocaleArg", 1, 0);
-    def_hidden_prop(scope, global, "__ditingLangList", ll_fn.into());
-    def_hidden_prop(scope, global, "__ditingLocaleArg", la_fn.into());
+    let is_child_realm =
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global).is_some();
+    if !is_child_realm {
+        let ll_fn = mk_fn(scope, cb_lang_list, "__ditingLangList", 0, 0);
+        let la_fn = mk_fn(scope, cb_locale_arg, "__ditingLocaleArg", 1, 0);
+        def_hidden_prop(scope, global, "__ditingLangList", ll_fn.into());
+        def_hidden_prop(scope, global, "__ditingLocaleArg", la_fn.into());
+    }
 
     let Some(intl) = prop_obj(scope, global, "Intl") else {
         return;

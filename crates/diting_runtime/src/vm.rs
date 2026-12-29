@@ -996,6 +996,7 @@ impl Vm {
             if ran_fg > 0 && shared_guard.active_contexts() > 1 {
                 crate::foreground::wake_other_wakers(&fg_entry, context_group_id);
             }
+            let _active = ActiveJsGuard::new(active_js);
             shared_guard.enter_realm(ctx, realm_slots, |iso, ctx, _| {
                 let mut delivered =
                     queue.deliver(BATCH_CAP, |batch| deliver_batch(iso, ctx, sfn, batch));
@@ -1057,6 +1058,7 @@ impl Vm {
             if ran_fg > 0 && shared_guard.active_contexts() > 1 {
                 crate::foreground::wake_other_wakers(&fg_entry, context_group_id);
             }
+            let _active = ActiveJsGuard::new(active_js);
             shared_guard.enter_realm(ctx, realm_slots, |iso, ctx, _| {
                 let mut delivered =
                     queue.deliver(BATCH_CAP, |batch| deliver_batch(iso, ctx, sfn, batch));

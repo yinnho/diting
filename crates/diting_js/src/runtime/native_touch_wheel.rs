@@ -15,8 +15,8 @@ use super::native_mouse::{
     map_to_el_frame, press_active, retarget_if_inert,
 };
 use super::native_mouse_ev::{
-    MouseEventCoords, build_pointer_or_mouse_ev, compute_screen_xy, dispatch_thumb_scroll_ev,
-    reproto_if_iframe,
+    MouseEventCoords, build_pointer_or_mouse_ev, build_touch_obj, compute_screen_xy,
+    dispatch_thumb_scroll_ev, make_touch_state_obj, read_active_touches, reproto_if_iframe,
 };
 use super::native_mouse_forms::listbox_select_touch_tap;
 use super::subresource_boot::{
@@ -127,142 +127,9 @@ pub(super) fn num_prop(
         .unwrap_or(0.0)
 }
 
-#[allow(clippy::too_many_arguments)] // internal touch point geometry fields
-fn make_touch_state_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    id: i64,
-    target: Local<'_, v8::Object>,
-    rx: f64,
-    ry: f64,
-    cx: f64,
-    cy: f64,
-    pt: NativeTouchPoint,
-) -> Local<'s, v8::Object> {
-    let o = v8::Object::new(scope);
-    let id_v = v8::Number::new(scope, id as f64);
-    let rx_v = v8::Number::new(scope, rx);
-    let ry_v = v8::Number::new(scope, ry);
-    let cx_v = v8::Number::new(scope, cx);
-    let cy_v = v8::Number::new(scope, cy);
-    let rad_x = v8::Number::new(scope, if pt.radius_x != 0.0 { pt.radius_x } else { 1.0 });
-    let rad_y = v8::Number::new(scope, if pt.radius_y != 0.0 { pt.radius_y } else { 1.0 });
-    let rot_v = v8::Number::new(scope, pt.rotation_angle);
-    let f_v = v8::Number::new(scope, pt.force);
-    set_prop(scope, o, "id", id_v.into());
-    set_prop(scope, o, "target", target.into());
-    set_prop(scope, o, "rootX", rx_v.into());
-    set_prop(scope, o, "rootY", ry_v.into());
-    set_prop(scope, o, "startX", rx_v.into());
-    set_prop(scope, o, "startY", ry_v.into());
-    set_prop(scope, o, "lastX", rx_v.into());
-    set_prop(scope, o, "lastY", ry_v.into());
-    let zero_v = v8::Number::new(scope, 0.0);
-    let false_v = v8::Boolean::new(scope, false);
-    let null_v = v8::null(scope);
-    set_prop(scope, o, "maxDist", zero_v.into());
-    set_prop(scope, o, "moved", false_v.into());
-    set_prop(scope, o, "scrolled", false_v.into());
-    set_prop(scope, o, "startPrevented", false_v.into());
-    set_prop(scope, o, "scrollEl", null_v.into());
-    set_prop(scope, o, "scrollIsRoot", false_v.into());
-    set_prop(scope, o, "cx", cx_v.into());
-    set_prop(scope, o, "cy", cy_v.into());
-    set_prop(scope, o, "rx", rad_x.into());
-    set_prop(scope, o, "ry", rad_y.into());
-    set_prop(scope, o, "rot", rot_v.into());
-    set_prop(scope, o, "f", f_v.into());
-    o
-}
-
-fn read_active_touches<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    active: Local<'_, v8::Object>,
-) -> BTreeMap<i64, Local<'s, v8::Object>> {
-    let mut map = BTreeMap::new();
-    let Some(keys) = active.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-    else {
-        return map;
-    };
-    for i in 0..keys.length() {
-        let Some(k) = keys.get_index(scope, i) else {
-            continue;
-        };
-        let ks = k.to_rust_string_lossy(scope);
-        let Ok(id) = ks.parse::<i64>() else {
-            continue;
-        };
-        if let Some(v) = active
-            .get(scope, k)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            map.insert(id, v);
-        }
-    }
-    map
-}
-
 fn delete_prop_str(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, key: &str) {
     let k = s_val(scope, key);
     let _ = obj.delete(scope, k.into());
-}
-
-fn build_touch_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    win: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
-    fallback_target: Local<'_, v8::Object>,
-) -> Local<'s, v8::Object> {
-    let t = get_obj(scope, st, "target").unwrap_or_else(|| Local::new(scope, fallback_target));
-    let id = num_prop(scope, st, "id");
-    let cx = num_prop(scope, st, "cx");
-    let cy = num_prop(scope, st, "cy");
-    let root_x = num_prop(scope, st, "rootX");
-    let root_y = num_prop(scope, st, "rootY");
-    let scroll_x = num_prop(scope, win, "scrollX");
-    let scroll_y = num_prop(scope, win, "scrollY");
-    let screen = compute_screen_xy(scope, global, root_x, root_y);
-    let rx = num_prop(scope, st, "rx");
-    let ry = num_prop(scope, st, "ry");
-    let rot = num_prop(scope, st, "rot");
-    let force = num_prop(scope, st, "f");
-
-    let init = v8::Object::new(scope);
-    let id_v = v8::Number::new(scope, id);
-    let cx_v = v8::Number::new(scope, cx);
-    let cy_v = v8::Number::new(scope, cy);
-    let px_v = v8::Number::new(scope, cx + scroll_x);
-    let py_v = v8::Number::new(scope, cy + scroll_y);
-    let sx_v = v8::Number::new(scope, screen.0);
-    let sy_v = v8::Number::new(scope, screen.1);
-    let rx_v = v8::Number::new(scope, rx);
-    let ry_v = v8::Number::new(scope, ry);
-    let rot_v = v8::Number::new(scope, rot);
-    let f_v = v8::Number::new(scope, force);
-    set_prop(scope, init, "identifier", id_v.into());
-    set_prop(scope, init, "target", t.into());
-    set_prop(scope, init, "clientX", cx_v.into());
-    set_prop(scope, init, "clientY", cy_v.into());
-    set_prop(scope, init, "pageX", px_v.into());
-    set_prop(scope, init, "pageY", py_v.into());
-    set_prop(scope, init, "screenX", sx_v.into());
-    set_prop(scope, init, "screenY", sy_v.into());
-    set_prop(scope, init, "radiusX", rx_v.into());
-    set_prop(scope, init, "radiusY", ry_v.into());
-    set_prop(scope, init, "rotationAngle", rot_v.into());
-    set_prop(scope, init, "force", f_v.into());
-
-    if let Some(ctor) = get_native_ctor(scope, global, "Touch") {
-        v8::tc_scope!(let tc, scope);
-        if let Some(inst) = ctor.new_instance(tc, &[init.into()]) {
-            reproto_if_iframe(tc, global, win, inst);
-            return Local::new(tc, inst);
-        }
-        if tc.has_caught() {
-            diting_runtime::tc_reset_safe!(tc);
-        }
-    }
-    init
 }
 
 pub(super) fn wheel_computed_style_props(
@@ -1003,10 +870,24 @@ impl JsRuntime {
                         let (cx, cy) = get_obj(tc, st, "target")
                             .map(|t| map_to_el_frame(tc, global, t, pt.x, pt.y))
                             .unwrap_or((pt.x, pt.y));
-                        let cx_v = v8::Number::new(tc, cx);
-                        let cy_v = v8::Number::new(tc, cy);
+                        let (cx_v, cy_v, rot_v, f_v) = (
+                            v8::Number::new(tc, cx),
+                            v8::Number::new(tc, cy),
+                            v8::Number::new(tc, pt.rotation_angle),
+                            v8::Number::new(tc, pt.force),
+                        );
                         set_prop(tc, st, "cx", cx_v.into());
                         set_prop(tc, st, "cy", cy_v.into());
+                        if pt.radius_x != 0.0 {
+                            let v = v8::Number::new(tc, pt.radius_x);
+                            set_prop(tc, st, "rx", v.into());
+                        }
+                        if pt.radius_y != 0.0 {
+                            let v = v8::Number::new(tc, pt.radius_y);
+                            set_prop(tc, st, "ry", v.into());
+                        }
+                        set_prop(tc, st, "rot", rot_v.into());
+                        set_prop(tc, st, "f", f_v.into());
                         moved_ids.insert(mid);
                         changed.push(st);
                     }

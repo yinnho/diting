@@ -805,17 +805,25 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         super::iframe_win::install_window_name_accessor(cscope, top_global, child_proxy, win);
         super::iframe_win::install_window_location_accessor(cscope, top_global, child_proxy, win);
 
-        // For cross-origin or opaque-sandboxed iframes, install fresh child-realm
-        // `navigator`, `screen`, `console`, `crypto`, `performance`, `location`,
-        // and `history` wrappers directly on `child_proxy` so `*.constructor.constructor`
-        // stays strictly inside `child_ctx` and cannot reach parent `Function`.
+        // Install child-realm `Function.prototype.toString` masking and
+        // `Intl` / `Date` timezone+locale persona proxies so both same-origin
+        // and cross-origin iframes observe the configured locale/timezone with
+        // authentic `[native code]` strings and zero parent-realm leaks.
+        crate::webidl::core::bootstrap::install_child_fn_tostring(cscope, child_proxy);
+        crate::webidl::perf::intl_date::install_intl_date_persona(cscope, child_proxy);
+
+        // For cross-origin or opaque-sandboxed iframes, install fresh Chrome-
+        // shaped child-realm `navigator`, `screen`, `console`, `chrome`,
+        // `crypto`, `performance`, `location`, and `history` wrappers directly
+        // on `child_proxy` so `*.constructor.constructor` stays strictly inside
+        // `child_ctx` and cannot reach parent `Function`.
         if is_xo_or_sb {
             let is_sb_opaque = super::iframe_nav::frame_el_of_win(cscope, win).is_some_and(|fe| {
                 super::iframe_nav::is_sandboxed_opaque(cscope, fe)
                     || get_prop(cscope, win, "origin")
                         .is_some_and(|v| v.to_rust_string_lossy(cscope) == "null")
             });
-            super::iframe_xo_isolation::install_isolated_child_globals(
+            super::iframe_xo_globals::install_isolated_child_globals(
                 cscope,
                 top_global,
                 child_proxy,

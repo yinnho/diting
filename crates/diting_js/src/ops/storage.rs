@@ -111,6 +111,8 @@ fn store_image_bytes_with_limits(
         order.push_back(url);
     }
     gs.drop_layout();
+    super::layout_run::clear_thread_iframe_geom_cache();
+    gs.incremental_sessions.borrow_mut().clear();
 }
 
 /// Trim [`JsState::image_bytes`] on iframe teardown when fetched image bodies

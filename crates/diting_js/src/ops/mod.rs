@@ -67,8 +67,8 @@ mod webmcp;
 #[cfg(feature = "screenshot")]
 pub use band::{
     BandFrame, LiveCaptureFrame, LiveCaptureOptions, band_frame, band_frame_cut,
-    band_frame_cut_with_text, band_frame_scaled, band_frame_subdoc, blit_rgba_clipped,
-    capture_live_rgba, collect_missing_subdoc_images,
+    band_frame_cut_with_text, band_frame_scaled, band_frame_subdoc, band_frame_subdoc_with_base,
+    blit_rgba_clipped, capture_live_rgba, collect_missing_subdoc_images,
 };
 #[cfg(feature = "screenshot")]
 pub use band_dirty::{BandDiffState, BandDirtyFrame, BandDirtyKind, DirtyStrip, band_frame_diff};

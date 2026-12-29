@@ -7917,3 +7917,101 @@ async fn cross_origin_no_cors_img_omits_origin_persists_cookies_and_records_imag
     page_srv.abort();
     img_srv.abort();
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn cross_origin_iframe_renders_fetched_img_bitmap_not_grey_placeholder() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _g = net_test_guard();
+    // Valid 1x1 solid bright-red (#eb1919) PNG encoded inline.
+    const RED_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 120, 45, 41, 9, 0,
+        3, 16, 1, 30, 56, 130, 246, 148, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let red_png = Arc::new(RED_PNG.to_vec());
+
+    // Origin B (iframe host): serves `/frame.html` with relative `<img src="/red.png">`
+    // and serves `/red.png` as binary image/png.
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_b = listener_b.local_addr().unwrap().port();
+    let red_png_b = Arc::clone(&red_png);
+    let srv_b = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut s, _)) = listener_b.accept().await else {
+                break;
+            };
+            let png = Arc::clone(&red_png_b);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path.starts_with("/red.png") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&png).await;
+                } else {
+                    let body = r#"<!doctype html><html><body style="margin:0;background:#ffffff"><img src="/red.png" width="64" height="64" style="display:block"></body></html>"#;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(body.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    // Origin A (top host on a distinct port -> genuine cross-origin iframe).
+    let port_a = local_http_server_typed(vec![(
+        "/",
+        200,
+        "text/html",
+        format!(
+            r#"<!doctype html><html><body style="margin:0;width:240px;height:240px;background:#ffffff"><iframe id="xo" src="http://127.0.0.1:{port_b}/frame.html" style="position:absolute;left:20px;top:20px;width:120px;height:120px;border:0"></iframe></body></html>"#
+        ),
+    )]);
+
+    let mut page = test_page();
+    page.set_viewport_override(240.0, 240.0, false, Some(1.0));
+    page.navigate(&format!("http://127.0.0.1:{port_a}/"))
+        .await
+        .expect("navigate origin A");
+
+    // Verify genuine cross-origin isolation (`contentDocument === null`).
+    assert_eq!(
+        page.evaluate("document.getElementById('xo').contentDocument === null"),
+        serde_json::json!(true)
+    );
+
+    let frame = page
+        .capture_rgba(crate::page::CaptureRgbaRequest {
+            width: Some(240),
+            height: Some(240),
+            scale: 1.0,
+            full_page: false,
+            selector: None,
+            selector_all: false,
+            clip: None,
+        })
+        .await
+        .expect("capture_rgba");
+    // Sample center of `<img src="/red.png">` inside the iframe at (20+32, 20+32) = (52, 52).
+    let idx = (52usize * frame.width as usize + 52usize) * 4;
+    let px = &frame.rgba[idx..idx + 4];
+    assert!(
+        px[0] > 210 && px[1] < 50 && px[2] < 50,
+        "cross-origin iframe <img> must paint real red bitmap (not grey placeholder), got {px:?}"
+    );
+    srv_b.abort();
+}

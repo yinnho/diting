@@ -840,6 +840,47 @@ pub(crate) fn svg_main_local_geom(
     }))
 }
 
+/// Order-independent digest over paint-only properties that can still affect
+/// geometry-collect output (`rects`, `local_geom`, `paint_order`): transforms,
+/// stacking-context opacity, filters, and z-index.
+#[cfg(feature = "screenshot")]
+pub(super) fn iframe_geom_collect_digest(styles: &diting_layout::SharedStyleMap) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let hash_len = |l: diting_css::Length, h: &mut rustc_hash::FxHasher| match l {
+        diting_css::Length::Px(v) => (1u8, v.to_bits()).hash(h),
+        diting_css::Length::Percent(v) => (2u8, v.to_bits()).hash(h),
+        diting_css::Length::Calc { percent, px } => (3u8, percent.to_bits(), px.to_bits()).hash(h),
+        _ => 0u8.hash(h),
+    };
+    let (mut sum, mut xor) = (0u64, 0u64);
+    for (&id, st) in styles {
+        let (tf, has_3d, low_op, has_filter) = (
+            st.effective_transform(),
+            st.transform_3d.is_some(),
+            st.opacity.is_some_and(|o| o < 1.0),
+            st.filter.is_some(),
+        );
+        if tf.is_none() && !has_3d && !low_op && !has_filter && st.z_index.is_none() {
+            continue;
+        }
+        let mut h = rustc_hash::FxHasher::default();
+        id.raw().hash(&mut h);
+        if let Some(m) = tf {
+            (m.a.to_bits(), m.b.to_bits(), m.c.to_bits(), m.d.to_bits()).hash(&mut h);
+            hash_len(m.tx, &mut h);
+            hash_len(m.ty, &mut h);
+        }
+        if let Some(ref m3) = st.transform_3d {
+            m3.iter().for_each(|v| v.to_bits().hash(&mut h));
+        }
+        (low_op, has_filter, st.z_index).hash(&mut h);
+        let v = h.finish();
+        sum = sum.wrapping_add(v);
+        xor ^= v.rotate_left(17);
+    }
+    sum ^ xor.rotate_left(31)
+}
+
 /// Reuse a warm incremental iframe session's `SolvedGeometry` when upgrading to
 /// paint collection (`need_paint == true`), avoiding redundant style cascade
 /// and Taffy solve (mirrors `lazy_upgrade_main_paint`).

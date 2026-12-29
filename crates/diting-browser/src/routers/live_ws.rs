@@ -601,10 +601,17 @@ fn build_touch_op(phase: &str, x: f64, y: f64) -> Option<NativeInputOp> {
         "cancel" => NativeTouchKind::Cancel,
         _ => return None,
     };
-    let force = if matches!(kind, NativeTouchKind::End | NativeTouchKind::Cancel) {
-        0.0
-    } else {
-        1.0
+    // Synthesize natural Android capacitive touch contact metrics (mild smooth
+    // variation along finger movement rather than constant 12.0/1.0 values).
+    let phase_wave = (x * 0.043 + y * 0.029).sin();
+    let cross_wave = (x * 0.021 - y * 0.037).cos();
+    let radius_x = (11.8 + 1.1 * phase_wave).clamp(9.5, 14.5);
+    let radius_y = (12.4 + 1.2 * cross_wave).clamp(10.0, 15.0);
+    let rotation_angle = ((phase_wave * 4.5).abs() * 10.0).round() / 10.0;
+    let force = match kind {
+        NativeTouchKind::End | NativeTouchKind::Cancel => 0.0,
+        NativeTouchKind::Start => ((0.72 + 0.08 * phase_wave) * 100.0).round() / 100.0,
+        NativeTouchKind::Move => ((0.81 + 0.09 * cross_wave) * 100.0).round() / 100.0,
     };
     Some(NativeInputOp::Touch {
         kind,
@@ -612,9 +619,9 @@ fn build_touch_op(phase: &str, x: f64, y: f64) -> Option<NativeInputOp> {
             id: 0,
             x,
             y,
-            radius_x: 12.0,
-            radius_y: 12.0,
-            rotation_angle: 0.0,
+            radius_x,
+            radius_y,
+            rotation_angle,
             force,
         }],
     })
@@ -1101,9 +1108,11 @@ mod tests {
             )
         };
 
-        // `sandbox="allow-scripts"` (without `allow-same-origin`) creates a genuine
-        // opaque cross-origin iframe where `iframe.contentDocument === null`.
-        let html = r##"<!doctype html>
+        // Load top page first and delay 90 ms before dynamically inserting the
+        // cross-origin iframe so the iframe's `performance.timeOrigin` lags the
+        // parent's by >= 90 ms — proving `TouchEvent.timeStamp` is synced to the
+        // iframe's clock rather than the top document's.
+        let top_html = r##"<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
@@ -1112,45 +1121,70 @@ mod tests {
   iframe { position: absolute; left: 20px; top: 20px; width: 200px; height: 200px; border: 0; }
 </style>
 </head>
-<body>
-  <iframe id="xo" sandbox="allow-scripts" srcdoc="&lt;!doctype html&gt;&lt;html&gt;&lt;body style=&quot;margin:0;width:200px;height:200px;background:#e02020&quot;&gt;&lt;div id=&quot;pad&quot; style=&quot;width:200px;height:200px;background:#e02020&quot;&gt;&lt;/div&gt;&lt;script&gt;
-    var okStart=false, okMove=false;
-    var pad=document.getElementById('pad');
-    pad.addEventListener('touchstart', function(e){
-      if (e instanceof TouchEvent &amp;&amp; e.isTrusted &amp;&amp; e.touches.length===1 &amp;&amp; e.touches[0] instanceof Touch) okStart=true;
-    });
-    pad.addEventListener('touchmove', function(e){
-      if (okStart &amp;&amp; e instanceof TouchEvent &amp;&amp; e.isTrusted &amp;&amp; e.touches.length===1 &amp;&amp; e.touches[0] instanceof Touch) okMove=true;
-    });
-    pad.addEventListener('touchend', function(e){
-      if (okStart &amp;&amp; okMove &amp;&amp; e instanceof TouchEvent &amp;&amp; e.isTrusted &amp;&amp; e.changedTouches.length===1 &amp;&amp; e.changedTouches[0] instanceof Touch) {
-        pad.style.background='#20d040';
-        document.body.style.background='#20d040';
-      }
-    });
-  &lt;/script&gt;&lt;/body&gt;&lt;/html&gt;"></iframe>
-</body>
+<body></body>
 </html>"##;
 
         crate::session::send_command(&sid, |reply| SessionCommand::SetContent {
-            html: html.to_string(),
+            html: top_html.to_string(),
             reply,
         })
         .await
         .expect("set_content");
 
+        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        let mount_script = r##"(() => {
+            const ifr = document.createElement('iframe');
+            ifr.id = 'xo';
+            ifr.setAttribute('sandbox', 'allow-scripts');
+            ifr.srcdoc = `<!doctype html><html><body style="margin:0;width:200px;height:200px;background:#e02020"><div id="pad" style="width:200px;height:200px;background:#e02020"></div><script>
+              var okStart=false, okMove=false, rxs=[];
+              var pad=document.getElementById('pad');
+              function tsOk(e){ return Math.abs(e.timeStamp - performance.now()) < 60; }
+              pad.addEventListener('touchstart', function(e){
+                if (e instanceof TouchEvent && e.isTrusted && e.touches instanceof TouchList && e.touches.length===1 && e.touches[0] instanceof Touch && tsOk(e)) {
+                  okStart=true; rxs.push(e.touches[0].radiusX);
+                }
+              });
+              pad.addEventListener('touchmove', function(e){
+                if (okStart && e instanceof TouchEvent && e.isTrusted && e.touches instanceof TouchList && e.touches.length===1 && e.touches[0] instanceof Touch && tsOk(e)) {
+                  okMove=true; rxs.push(e.touches[0].radiusX);
+                }
+              });
+              pad.addEventListener('touchend', function(e){
+                var varied = rxs.length >= 2 && rxs.some(function(v){ return Math.abs(v - rxs[0]) > 0.01; });
+                if (okStart && okMove && varied && e instanceof TouchEvent && e.isTrusted && e.changedTouches instanceof TouchList && e.changedTouches.length===1 && e.changedTouches[0] instanceof Touch && tsOk(e)) {
+                  pad.style.background='#20d040';
+                  document.body.style.background='#20d040';
+                }
+              });
+            <\/script></body></html>`;
+            document.body.appendChild(ifr);
+            return ifr.contentDocument === null;
+        })()"##;
+
         // Confirm SOP blocks `contentDocument` on the sandboxed cross-origin iframe.
         let sop_null = crate::session::send_command(&sid, |reply| SessionCommand::Eval {
-            script: "document.getElementById('xo').contentDocument === null".to_string(),
+            script: mount_script.to_string(),
             timeout_ms: Some(5000),
             reply,
         })
         .await
-        .expect("eval sop");
+        .expect("mount xo iframe");
+        tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(
             sop_null,
             json!(true),
             "test iframe must be genuinely cross-origin (contentDocument === null)"
+        );
+
+        // Verify `/live` HTML exposes Fit mode toggle and gate-overlay dedup.
+        let live_html = include_str!("../../../../web/live.html");
+        assert!(
+            live_html.contains("id=\"fitMode\"")
+                && live_html.contains("syncFitButton")
+                && live_html.contains("isFullViewport"),
+            "/live page must include Fit viewport scaling and overlay deduplication"
         );
 
         // 1. Verify REST `/session/:id/screenshot` composites the cross-origin iframe (red pixels).
@@ -1378,6 +1412,53 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "DELETE /session must interrupt busy loop quickly, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_session_interrupts_timer_spin_loop_promptly() {
+        let sid = {
+            let mut mgr = crate::session::SESSIONS.lock().await;
+            mgr.create(
+                None,
+                false,
+                Vec::new(),
+                None,
+                Some(120),
+                None,
+                false,
+                false,
+                None,
+            )
+        };
+        crate::session::send_command(&sid, |reply| SessionCommand::SetContent {
+            html: "<html><body>timer-spin</body></html>".to_string(),
+            reply,
+        })
+        .await
+        .expect("set_content");
+
+        // Schedule an infinite loop inside a `setTimeout` callback (executes
+        // in `Vm::poll` -> `pump_native_turn`, outside direct `eval`).
+        let _ = crate::session::send_command(&sid, |reply| SessionCommand::Eval {
+            script: "setTimeout(() => { for (;;) {} }, 40); true".to_string(),
+            timeout_ms: Some(5_000),
+            reply,
+        })
+        .await;
+
+        // Wait until the timer fires and spins inside `pump_native_turn`.
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        let t0 = Instant::now();
+        let closed = crate::session::close_session_and_wait(&sid).await;
+        let elapsed = t0.elapsed();
+        assert!(
+            closed,
+            "close_session_and_wait must succeed on timer spin-loop session"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "DELETE /session must interrupt timer spin loop promptly, took {elapsed:?}"
         );
     }
 }

@@ -522,6 +522,20 @@ pub fn band_frame_subdoc(
     viewport: (f32, f32),
     scale: f32,
 ) -> Option<BandFrame> {
+    band_frame_subdoc_with_base(gs, root_nid, None, viewport, scale)
+}
+
+/// Like [`band_frame_subdoc`], resolving relative `<img>` URLs inside the
+/// iframe against `doc_url` so fetched subdocument images render instead of
+/// grey placeholders.
+#[cfg(feature = "screenshot")]
+pub fn band_frame_subdoc_with_base(
+    gs: &JsState,
+    root_nid: u32,
+    doc_url: Option<&str>,
+    viewport: (f32, f32),
+    scale: f32,
+) -> Option<BandFrame> {
     let dom = gs.dom.as_ref()?;
     let root = diting_dom::NodeId::new(root_nid);
     if root == dom.document() {
@@ -537,7 +551,7 @@ pub fn band_frame_subdoc(
     } else {
         1.0
     };
-    let run = super::layout_run::iframe_layout_run_paint(gs, dom, root, vw, vh);
+    let run = super::layout_run::iframe_layout_run_paint(gs, dom, root, vw, vh, doc_url);
     let (rects, _, styles, items, _, sticky_spans, scroller_spans) = &*run;
     let html = if rects.contains_key(&root) {
         Some(root)

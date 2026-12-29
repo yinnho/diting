@@ -151,6 +151,7 @@ pub(super) fn reproto_if_iframe(
 ) {
     if !win.same_value(global.into()) {
         diting_webidl::reproto_host_obj_to_iframe(scope, global, win, ev);
+        diting_webidl::sync_iframe_event_timestamp(scope, global, win, ev);
     }
 }
 
@@ -270,4 +271,138 @@ pub(super) fn build_pointer_or_mouse_ev<'s>(
     let ev = mark_trusted(scope, global, ev);
     reproto_if_iframe(scope, global, win, ev);
     Some(ev)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_touch_state_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    id: i64,
+    target: Local<'_, v8::Object>,
+    rx: f64,
+    ry: f64,
+    cx: f64,
+    cy: f64,
+    pt: super::native_touch_wheel::NativeTouchPoint,
+) -> Local<'s, v8::Object> {
+    let o = v8::Object::new(scope);
+    let id_v = v8::Number::new(scope, id as f64);
+    let rx_v = v8::Number::new(scope, rx);
+    let ry_v = v8::Number::new(scope, ry);
+    let cx_v = v8::Number::new(scope, cx);
+    let cy_v = v8::Number::new(scope, cy);
+    let rad_x = v8::Number::new(scope, if pt.radius_x != 0.0 { pt.radius_x } else { 1.0 });
+    let rad_y = v8::Number::new(scope, if pt.radius_y != 0.0 { pt.radius_y } else { 1.0 });
+    let rot_v = v8::Number::new(scope, pt.rotation_angle);
+    let f_v = v8::Number::new(scope, pt.force);
+    set_prop(scope, o, "id", id_v.into());
+    set_prop(scope, o, "target", target.into());
+    set_prop(scope, o, "rootX", rx_v.into());
+    set_prop(scope, o, "rootY", ry_v.into());
+    set_prop(scope, o, "startX", rx_v.into());
+    set_prop(scope, o, "startY", ry_v.into());
+    set_prop(scope, o, "lastX", rx_v.into());
+    set_prop(scope, o, "lastY", ry_v.into());
+    let zero_v = v8::Number::new(scope, 0.0);
+    let false_v = v8::Boolean::new(scope, false);
+    let null_v = v8::null(scope);
+    set_prop(scope, o, "maxDist", zero_v.into());
+    set_prop(scope, o, "moved", false_v.into());
+    set_prop(scope, o, "scrolled", false_v.into());
+    set_prop(scope, o, "startPrevented", false_v.into());
+    set_prop(scope, o, "scrollEl", null_v.into());
+    set_prop(scope, o, "scrollIsRoot", false_v.into());
+    set_prop(scope, o, "cx", cx_v.into());
+    set_prop(scope, o, "cy", cy_v.into());
+    set_prop(scope, o, "rx", rad_x.into());
+    set_prop(scope, o, "ry", rad_y.into());
+    set_prop(scope, o, "rot", rot_v.into());
+    set_prop(scope, o, "f", f_v.into());
+    o
+}
+
+pub(super) fn read_active_touches<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    active: Local<'_, v8::Object>,
+) -> std::collections::BTreeMap<i64, Local<'s, v8::Object>> {
+    let mut map = std::collections::BTreeMap::new();
+    let Some(keys) = active.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+    else {
+        return map;
+    };
+    for i in 0..keys.length() {
+        let Some(k) = keys.get_index(scope, i) else {
+            continue;
+        };
+        let ks = k.to_rust_string_lossy(scope);
+        let Ok(id) = ks.parse::<i64>() else {
+            continue;
+        };
+        if let Some(v) = active
+            .get(scope, k)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            map.insert(id, v);
+        }
+    }
+    map
+}
+
+pub(super) fn build_touch_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+    fallback_target: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    use super::native_touch_wheel::num_prop;
+    let t = get_obj(scope, st, "target").unwrap_or_else(|| Local::new(scope, fallback_target));
+    let id = num_prop(scope, st, "id");
+    let cx = num_prop(scope, st, "cx");
+    let cy = num_prop(scope, st, "cy");
+    let root_x = num_prop(scope, st, "rootX");
+    let root_y = num_prop(scope, st, "rootY");
+    let scroll_x = num_prop(scope, win, "scrollX");
+    let scroll_y = num_prop(scope, win, "scrollY");
+    let screen = compute_screen_xy(scope, global, root_x, root_y);
+    let rx = num_prop(scope, st, "rx");
+    let ry = num_prop(scope, st, "ry");
+    let rot = num_prop(scope, st, "rot");
+    let force = num_prop(scope, st, "f");
+
+    let init = v8::Object::new(scope);
+    let id_v = v8::Number::new(scope, id);
+    let cx_v = v8::Number::new(scope, cx);
+    let cy_v = v8::Number::new(scope, cy);
+    let px_v = v8::Number::new(scope, cx + scroll_x);
+    let py_v = v8::Number::new(scope, cy + scroll_y);
+    let sx_v = v8::Number::new(scope, screen.0);
+    let sy_v = v8::Number::new(scope, screen.1);
+    let rx_v = v8::Number::new(scope, rx);
+    let ry_v = v8::Number::new(scope, ry);
+    let rot_v = v8::Number::new(scope, rot);
+    let f_v = v8::Number::new(scope, force);
+    set_prop(scope, init, "identifier", id_v.into());
+    set_prop(scope, init, "target", t.into());
+    set_prop(scope, init, "clientX", cx_v.into());
+    set_prop(scope, init, "clientY", cy_v.into());
+    set_prop(scope, init, "pageX", px_v.into());
+    set_prop(scope, init, "pageY", py_v.into());
+    set_prop(scope, init, "screenX", sx_v.into());
+    set_prop(scope, init, "screenY", sy_v.into());
+    set_prop(scope, init, "radiusX", rx_v.into());
+    set_prop(scope, init, "radiusY", ry_v.into());
+    set_prop(scope, init, "rotationAngle", rot_v.into());
+    set_prop(scope, init, "force", f_v.into());
+
+    if let Some(ctor) = get_native_ctor(scope, global, "Touch") {
+        v8::tc_scope!(let tc, scope);
+        if let Some(inst) = ctor.new_instance(tc, &[init.into()]) {
+            reproto_if_iframe(tc, global, win, inst);
+            return Local::new(tc, inst);
+        }
+        if tc.has_caught() {
+            diting_runtime::tc_reset_safe!(tc);
+        }
+    }
+    init
 }

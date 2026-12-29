@@ -18,10 +18,10 @@ pub(super) mod svg_geom;
 
 #[cfg(feature = "screenshot")]
 pub(crate) use iframe_run::{
-    cached_iframe_layout_run, has_warm_iframe_layout_shared, iframe_layout_run_for_node,
-    iframe_layout_run_opts, iframe_layout_run_opts_with_ink, iframe_layout_run_paint,
-    iframe_styles_only, parse_iframe_viewport_opts, with_iframe_layout_shared,
-    with_iframe_styles_shared,
+    cached_iframe_layout_run, clear_thread_iframe_geom_cache, has_warm_iframe_layout_shared,
+    iframe_layout_run_for_node, iframe_layout_run_opts, iframe_layout_run_opts_with_ink,
+    iframe_layout_run_paint, iframe_styles_only, parse_iframe_viewport_opts,
+    with_iframe_layout_shared, with_iframe_styles_shared,
 };
 #[cfg(feature = "screenshot")]
 pub(crate) fn clear_thread_sheet_piece_cache() {
