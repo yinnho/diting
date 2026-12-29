@@ -649,7 +649,8 @@ pub(crate) fn op_fetch_url_body(
     let custom_rt = take_header_ci(&mut custom_headers, "__diting_resource_type");
     let require_b64_hdr =
         take_header_ci(&mut custom_headers, "__diting_require_b64").as_deref() == Some("1");
-    let fetch_rt = custom_rt.clone().unwrap_or_else(|| "Fetch".to_string());
+    let fetch_rt =
+        super::fetch_stream::resolve_fetch_resource_type(custom_rt, preload_dest.as_deref());
     let is_image_dest = custom_headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("sec-fetch-dest") && v.trim().eq_ignore_ascii_case("image")
     }) || fetch_rt.eq_ignore_ascii_case("Image");
@@ -663,7 +664,8 @@ pub(crate) fn op_fetch_url_body(
         });
     let require_b64 = require_b64_hdr || sec_fetch_dest_b64;
     let rt_sec_fetch_dest = super::fetch_stream::resource_type_sec_fetch_dest(&fetch_rt);
-    if let Some(dest) = rt_sec_fetch_dest
+    if preload_dest.is_none()
+        && let Some(dest) = rt_sec_fetch_dest
         && !custom_headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("sec-fetch-dest"))

@@ -18,7 +18,90 @@ use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_fp_seed_get, cb_fp_seed_set, cb_fp_cache_get, cb_fp_cache_set, cb_fp_rand,
     cb_fp_platform, cb_get_fp, cb_fp, cb_gopn_wrap, cb_keys_wrap, cb_gopds_wrap,
+    cb_mem_info_get,
 );
+
+const PRIV_MEM_INFO_PROTO: &[u8] = b"diting#g:mem_info_proto";
+const PRIV_MEM_LIMIT: &[u8] = b"diting#m:limit";
+const PRIV_MEM_TOTAL: &[u8] = b"diting#m:total";
+const PRIV_MEM_USED: &[u8] = b"diting#m:used";
+
+webidl_cb!(fn cb_mem_info_get(scope, args, mut rv) {
+    let this = args.this();
+    let key: &[u8] = match args.data().int32_value(scope).unwrap_or(-1) {
+        0 => PRIV_MEM_TOTAL,
+        1 => PRIV_MEM_USED,
+        2 => PRIV_MEM_LIMIT,
+        _ => return,
+    };
+    if let Some(val) = priv_get(scope, this, key).filter(|v| v.is_number()) {
+        rv.set(val);
+    } else {
+        crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
+    }
+});
+
+fn ensure_memory_info_proto<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(proto) =
+        crate::webidl::core::v8_util::priv_get_obj(scope, global, PRIV_MEM_INFO_PROTO)
+    {
+        return proto;
+    }
+    let proto = v8::Object::new(scope);
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    for (idx, prop, getter_name) in [
+        (0, "totalJSHeapSize", "get totalJSHeapSize"),
+        (1, "usedJSHeapSize", "get usedJSHeapSize"),
+        (2, "jsHeapSizeLimit", "get jsHeapSizeLimit"),
+    ] {
+        let tag = v8::Integer::new(scope, idx);
+        let gf = mk_fn(scope, cb_mem_info_get, getter_name, 0, tag.into());
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef);
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let pk = v8_str(scope, prop);
+        let _ = proto.define_property(scope, pk.into(), &desc);
+    }
+    let tag_sym = v8::Symbol::get_to_string_tag(scope);
+    let tag_val = v8_str(scope, "MemoryInfo");
+    let mut tag_desc = v8::PropertyDescriptor::new_from_value_writable(tag_val.into(), false);
+    tag_desc.set_enumerable(false);
+    tag_desc.set_configurable(true);
+    let _ = proto.define_property(scope, tag_sym.into(), &tag_desc);
+    priv_set(scope, global, PRIV_MEM_INFO_PROTO, proto.into());
+    proto
+}
+
+pub(crate) fn set_memory_info_values(
+    scope: &mut v8::PinScope<'_, '_>,
+    mem: Local<'_, v8::Object>,
+    limit: f64,
+    total: f64,
+    used: f64,
+) {
+    let lim = v8::Number::new(scope, limit);
+    let tot = v8::Number::new(scope, total);
+    let usd = v8::Number::new(scope, used);
+    priv_set(scope, mem, PRIV_MEM_LIMIT, lim.into());
+    priv_set(scope, mem, PRIV_MEM_TOTAL, tot.into());
+    priv_set(scope, mem, PRIV_MEM_USED, usd.into());
+}
+
+pub(crate) fn create_memory_info_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    limit: f64,
+    total: f64,
+    used: f64,
+) -> Local<'s, v8::Object> {
+    let proto = ensure_memory_info_proto(scope, global);
+    let mem = v8::Object::with_prototype_and_properties(scope, proto.into(), &[], &[]);
+    set_memory_info_values(scope, mem, limit, total, used);
+    mem
+}
 
 // =========================================================================
 // Static persona pools in .rodata (zero snapshot heap bloat)
@@ -1250,19 +1333,16 @@ pub fn run_diting_init(
             let _ = call_method(scope, perf, "_resetDerived", &[]);
         }
 
-        let lim = v8::Number::new(scope, 2172649472.0);
         let tot_n = 15000000.0 + (call_fp_rand(scope, global, 620) * 85000000.0).floor();
-        let tot = v8::Number::new(scope, tot_n);
         let used_n = 8000000.0 + (call_fp_rand(scope, global, 621) * 42000000.0).floor();
-        let used = v8::Number::new(scope, used_n);
-        let mem = prop_obj(scope, target, "_memory").unwrap_or_else(|| {
-            let m = v8::Object::new(scope);
-            set_prop(scope, target, "_memory", m.into());
-            m
-        });
-        set_prop(scope, mem, "jsHeapSizeLimit", lim.into());
-        set_prop(scope, mem, "totalJSHeapSize", tot.into());
-        set_prop(scope, mem, "usedJSHeapSize", used.into());
+        let mem = prop_obj(scope, target, "_memory")
+            .filter(|m| priv_get(scope, *m, PRIV_MEM_LIMIT).is_some_and(|v| v.is_number()))
+            .unwrap_or_else(|| {
+                let m = create_memory_info_obj(scope, global, 2172649472.0, tot_n, used_n);
+                set_prop(scope, target, "_memory", m.into());
+                m
+            });
+        set_memory_info_values(scope, mem, 2172649472.0, tot_n, used_n);
     }
 
     // 4. V8 re-exposes SharedArrayBuffer on snapshot restore; stash its original

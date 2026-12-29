@@ -260,10 +260,19 @@ webidl_cb!(pub(crate) fn cb_sub_method(scope, args, mut rv) {
                 .filter(|v| !v.is_null_or_undefined())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let state = if name == "notifications" {
-                "prompt"
-            } else {
-                "granted"
+            let state = match name.as_str() {
+                "clipboard-write"
+                | "background-sync"
+                | "periodic-background-sync"
+                | "accelerometer"
+                | "gyroscope"
+                | "magnetometer"
+                | "ambient-light-sensor"
+                | "payment-handler"
+                | "accessibility-events"
+                | "screen-wake-lock"
+                | "background-fetch" => "granted",
+                _ => "prompt",
             };
             let proto = prop_obj(scope, global, "PermissionStatus")
                 .and_then(|c| get_prop(scope, c, "prototype"))

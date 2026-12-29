@@ -160,12 +160,6 @@ pub(super) fn fetch_subres_for_rt(
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
     let abs_v = v8_str(scope, &abs);
     let get_v = v8_str(scope, "GET");
-    let hdr_v = v8_str(scope, "{}");
-    let emp_v = v8_str(scope, "");
-    let po_v = v8_str(scope, &page_origin);
-    let m_v = v8_str(scope, mode_str);
-    let c_v = v8_str(scope, "same-origin");
-    let rf_v = v8_str(scope, "\u{0000}about:client");
     let subres_dest = match initiator {
         "css" | "img" | "image" | "use" => "image",
         "font" => "font",
@@ -173,6 +167,21 @@ pub(super) fn fetch_subres_for_rt(
         "script" => "script",
         _ => "",
     };
+    let hdr_v = v8_str(
+        scope,
+        match subres_dest {
+            "image" => r#"{"__diting_resource_type":"Image"}"#,
+            "font" => r#"{"__diting_resource_type":"Font"}"#,
+            "style" => r#"{"__diting_resource_type":"Stylesheet"}"#,
+            "script" => r#"{"__diting_resource_type":"Script"}"#,
+            _ => "{}",
+        },
+    );
+    let emp_v = v8_str(scope, "");
+    let po_v = v8_str(scope, &page_origin);
+    let m_v = v8_str(scope, mode_str);
+    let c_v = v8_str(scope, "same-origin");
+    let rf_v = v8_str(scope, "\u{0000}about:client");
     let sw_po = crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
         scope, global, el_opt,
     )
@@ -527,7 +536,7 @@ fn queue_one_style_import(
         return;
     }
     let get_v = v8_str(scope, "GET");
-    let hdr_v = v8_str(scope, "{}");
+    let hdr_v = v8_str(scope, r#"{"__diting_resource_type":"Stylesheet"}"#);
     let emp_v = v8_str(scope, "");
     let po_v = v8_str(scope, &page_origin);
     let m_v = v8_str(scope, "no-cors");
@@ -916,7 +925,7 @@ fn queue_iframe_sheet_fetch(
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
     let abs_v = v8_str(scope, abs);
     let get_v = v8_str(scope, "GET");
-    let hdr_v = v8_str(scope, "{}");
+    let hdr_v = v8_str(scope, r#"{"__diting_resource_type":"Stylesheet"}"#);
     let emp_v = v8_str(scope, "");
     let po_v = v8_str(scope, &po);
     let m_v = v8_str(scope, mode_str);
@@ -1227,7 +1236,7 @@ pub(crate) fn boot_doc_css_resources(
             .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
         let av = v8_str(scope, &abs);
         let gv = v8_str(scope, "GET");
-        let hv = v8_str(scope, "{}");
+        let hv = v8_str(scope, r#"{"__diting_resource_type":"Image"}"#);
         let ev = v8_str(scope, "");
         let pv = v8_str(scope, &po);
         let mv = v8_str(scope, if is_cors { "cors" } else { "no-cors" });

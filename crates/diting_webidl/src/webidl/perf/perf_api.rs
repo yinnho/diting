@@ -709,10 +709,9 @@ webidl_cb!(fn cb_perf_ctor(scope, global, args) -> Option<()> {
     set_prop(scope, nav, "type", z);
     set_prop(scope, nav, "redirectCount", z);
     set_prop(scope, ps, "_navigation", nav.into());
-    let mem = v8::Object::new(scope);
-    for (k, v) in [("jsHeapSizeLimit", 2172649472.0), ("totalJSHeapSize", 19321856.0), ("usedJSHeapSize", 16781520.0)] {
-        set_prop_f64(scope, mem, k, v);
-    }
+    let mem = crate::webidl::security::fingerprint_init::create_memory_info_obj(
+        scope, global, 2172649472.0, 19321856.0, 16781520.0,
+    );
     set_prop(scope, ps, "_memory", mem.into());
 });
 

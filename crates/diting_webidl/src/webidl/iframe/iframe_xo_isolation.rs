@@ -1049,6 +1049,8 @@ pub(super) fn install_isolated_child_globals(
             "cookieEnabled",
             "onLine",
             "hardwareConcurrency",
+            "deviceMemory",
+            "pdfViewerEnabled",
             "maxTouchPoints",
             "webdriver",
         ] {

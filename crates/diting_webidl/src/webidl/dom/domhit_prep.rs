@@ -707,6 +707,14 @@ fn prepare_stylesheet_link(
             scope,
             if cache_as_script {
                 r#"{"__diting_preload_dest":"script"}"#
+            } else if link_dest == "style" {
+                r#"{"__diting_resource_type":"Stylesheet"}"#
+            } else if link_dest == "script" {
+                r#"{"__diting_resource_type":"Script"}"#
+            } else if link_dest == "image" {
+                r#"{"__diting_resource_type":"Image"}"#
+            } else if link_dest == "font" {
+                r#"{"__diting_resource_type":"Font"}"#
             } else {
                 "{}"
             },

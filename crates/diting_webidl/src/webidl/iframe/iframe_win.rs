@@ -136,6 +136,20 @@ webidl_cb!(fn cb_iframe_win_vp(scope, global, args, mut rv) -> Option<()> {
         .get_index(scope, 1)
         .map(|v| v.boolean_value(scope))
         .unwrap_or(true);
+    let is_outer = cfg
+        .get_index(scope, 2)
+        .map(|v| v.boolean_value(scope))
+        .unwrap_or(false);
+    if is_outer {
+        // CSSOM View §4.1: `outerWidth`/`outerHeight` are the client window's
+        // outer dimensions (matching `top.outerWidth`/`top.outerHeight`), not
+        // the iframe's 300x150 CSS viewport box.
+        if let Some(val) = get_prop(scope, global, if is_w { "outerWidth" } else { "outerHeight" })
+        {
+            rv.set(val);
+            return Some(());
+        }
+    }
     if let Some(de) = get_prop(scope, doc, "documentElement")
         && let Some(ivp) =
             call_global(scope, global, "_ditingIframeViewport", &[de]).and_then(as_obj)
@@ -858,16 +872,18 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     }
 
     let undef_v: Local<v8::Value> = v8::undefined(scope).into();
-    for (prop, is_w) in [
-        (b"innerWidth" as &[u8], true),
-        (b"innerHeight", false),
-        (b"outerWidth", true),
-        (b"outerHeight", false),
+    for (prop, is_w, is_outer) in [
+        (b"innerWidth" as &[u8], true, false),
+        (b"innerHeight", false, false),
+        (b"outerWidth", true, true),
+        (b"outerHeight", false, true),
     ] {
-        let cfg = v8::Array::new(scope, 2);
+        let cfg = v8::Array::new(scope, 3);
         cfg.set_index(scope, 0, doc);
         let bw = v8::Boolean::new(scope, is_w);
         cfg.set_index(scope, 1, bw.into());
+        let bo = v8::Boolean::new(scope, is_outer);
+        cfg.set_index(scope, 2, bo.into());
         if let Some(gf) = make_native_fn(scope, cb_iframe_win_vp, "", 0, Some(cfg.into())) {
             let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef_v);
             desc.set_enumerable(false);

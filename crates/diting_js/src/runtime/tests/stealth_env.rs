@@ -1821,3 +1821,84 @@ fn shared_isolate_foreground_drain_does_not_poison_sibling_realm() {
         "context A must receive its own MessagePort delivery, Wasm resolve, and DOM mutations cleanly"
     );
 }
+
+/// Real-Chrome parity guards for strict anti-bot / WAF probes (e.g. Alibaba
+/// baxia / fireyejs / securitySDK):
+/// 1. `navigator.permissions.query` defaults sensitive permissions to `"prompt"`.
+/// 2. `performance.memory` / `console.memory` expose `[object MemoryInfo]` with
+///    prototype getters (`Object.keys(...) === []`), not plain own properties.
+/// 3. `iframe.contentWindow.outerWidth/outerHeight` match `top` (CSSOM View
+///    §4.1), while `innerWidth/innerHeight` reflect the iframe's own viewport.
+#[tokio::test(flavor = "current_thread")]
+async fn chrome_parity_permissions_memory_info_and_iframe_outer_dimensions() {
+    let mut rt = super::super::JsRuntime::with_base_url("https://detail.tmall.com/item.htm");
+    rt.set_dom(diting_dom::parse_html(
+        "<!doctype html><html><body></body></html>",
+    ));
+    let out = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const pNames = ['notifications', 'geolocation', 'camera', 'microphone', 'clipboard-read', 'clipboard-write', 'background-sync'];
+                const perms = {};
+                for (const name of pNames) {
+                    perms[name] = (await navigator.permissions.query({ name })).state;
+                }
+                const m = performance.memory;
+                const proto = Object.getPrototypeOf(m);
+                let badRecvThrew = false;
+                try {
+                    Object.getOwnPropertyDescriptor(proto, 'jsHeapSizeLimit').get.call({});
+                } catch (e) {
+                    badRecvThrew = e instanceof TypeError;
+                }
+                const ifr = document.createElement('iframe');
+                document.body.appendChild(ifr);
+                const w = ifr.contentWindow;
+                const ifrInfo = {
+                    outerMatch: w.outerWidth === window.outerWidth && w.outerHeight === window.outerHeight,
+                    innerBox: [w.innerWidth, w.innerHeight],
+                };
+                ifr.remove();
+                return {
+                    perms,
+                    memTag: Object.prototype.toString.call(m),
+                    memOwnKeys: Object.getOwnPropertyNames(m),
+                    memProtoKeys: Object.getOwnPropertyNames(proto).sort(),
+                    memSameConsole: console.memory === m,
+                    memValuesPositive: m.jsHeapSizeLimit > 0 && m.totalJSHeapSize > 0 && m.usedJSHeapSize > 0,
+                    badRecvThrew,
+                    ifrInfo,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = out.value.unwrap();
+    assert_eq!(
+        v["perms"],
+        serde_json::json!({
+            "notifications": "prompt",
+            "geolocation": "prompt",
+            "camera": "prompt",
+            "microphone": "prompt",
+            "clipboard-read": "prompt",
+            "clipboard-write": "granted",
+            "background-sync": "granted",
+        })
+    );
+    assert_eq!(v["memTag"], "[object MemoryInfo]");
+    assert_eq!(v["memOwnKeys"], serde_json::json!([]));
+    assert_eq!(
+        v["memProtoKeys"],
+        serde_json::json!(["jsHeapSizeLimit", "totalJSHeapSize", "usedJSHeapSize"])
+    );
+    assert_eq!(v["memSameConsole"], true);
+    assert_eq!(v["memValuesPositive"], true);
+    assert_eq!(v["badRecvThrew"], true);
+    assert_eq!(v["ifrInfo"]["outerMatch"], true);
+    assert_eq!(v["ifrInfo"]["innerBox"], serde_json::json!([300, 150]));
+}

@@ -917,6 +917,9 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_start(scope, args, mut rv) -> Option<()
         };
         crate::webidl::core::v8_util::set_prop_str(scope, hdr_obj, "__diting_csp_kind", kind);
     }
+    if get_prop(scope, hdr_obj, "__diting_resource_type").is_none_or(|v| !v.is_string()) {
+        crate::webidl::core::v8_util::set_prop_str(scope, hdr_obj, "__diting_resource_type", "Document");
+    }
     let body_v = ctx
         .get_index(scope, 6)
         .unwrap_or_else(|| v8_str(scope, "").into());

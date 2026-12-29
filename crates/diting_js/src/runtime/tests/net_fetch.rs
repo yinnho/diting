@@ -2809,3 +2809,88 @@ async fn fetch_stream_high_concurrency_no_truncation() {
         "all 100 live fetch streams must clean up after draining"
     );
 }
+
+/// Dynamic `<script src>` (such as cross-origin JSONP / anti-bot SDK loaders)
+/// must send `Sec-Fetch-Dest: script`, `Sec-Fetch-Mode: no-cors`, `Priority: u=1, i`,
+/// omit `Origin:` on `no-cors` GET, and preserve Chrome's wire header order
+/// (never putting `Cookie` ahead of `User-Agent`/`Sec-Fetch-*`).
+#[tokio::test(flavor = "current_thread")]
+async fn dynamic_script_sends_script_fetch_dest_and_chrome_header_order() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (hdr_tx, hdr_rx) = std::sync::mpsc::channel::<Vec<(String, String)>>();
+
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let mut pairs = Vec::new();
+        for line in req.lines().skip(1) {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                pairs.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            }
+        }
+        let body = b"window.__dynJsonpRan = true;";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/javascript\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+        hdr_tx.send(pairs).unwrap();
+    });
+
+    let mut rt = setup_runtime("<html><head></head><body></body></html>");
+    rt.set_url(&format!("http://localhost:{port}/item"));
+    rt.evaluate(&format!(
+        r#"(() => {{
+            const s = document.createElement('script');
+            s.src = 'http://127.0.0.1:{port}/jsonp.js?cb=ok';
+            document.head.appendChild(s);
+        }})()"#
+    ))
+    .unwrap();
+    let _ = rt.run_event_loop_bounded(500).await;
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
+
+    let pairs = hdr_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("dynamic script request must reach server");
+    let get = |name: &str| {
+        pairs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(get("sec-fetch-dest"), Some("script"), "headers: {pairs:?}");
+    assert_eq!(get("sec-fetch-mode"), Some("no-cors"), "headers: {pairs:?}");
+    assert_eq!(get("priority"), Some("u=1, i"), "headers: {pairs:?}");
+    assert_eq!(
+        get("origin"),
+        None,
+        "no-cors GET <script> must omit Origin: {pairs:?}"
+    );
+    let pos = |name: &str| pairs.iter().position(|(k, _)| k == name);
+    assert!(
+        pos("user-agent").unwrap() < pos("sec-fetch-dest").unwrap()
+            && pos("sec-fetch-dest").unwrap() < pos("priority").unwrap(),
+        "dynamic script wire header order must follow Chrome's layout: {pairs:?}"
+    );
+    assert_eq!(
+        rt.evaluate("window.__dynJsonpRan === true").unwrap(),
+        serde_json::json!(true)
+    );
+}

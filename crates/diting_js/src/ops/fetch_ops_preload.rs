@@ -619,6 +619,7 @@ pub(crate) async fn populate_browser_hop_headers(
     tainted_origin: bool,
     effective_origin: &str,
     mode: &str,
+    resource_type: &str,
     document_url: &str,
     referrer_policy: &str,
     referrer_init: &str,
@@ -666,17 +667,35 @@ pub(crate) async fn populate_browser_hop_headers(
         ever_crossed_origin,
     );
     let sec_fetch_mode = if mode.is_empty() { "cors" } else { mode };
-    let is_image_dest = hop_headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("sec-fetch-dest") && v.trim().eq_ignore_ascii_case("image")
-    });
+    let default_dest = if is_navigate_mode {
+        "iframe"
+    } else {
+        crate::ops::fetch_stream::resource_type_sec_fetch_dest(resource_type).unwrap_or("empty")
+    };
+    let effective_dest = hop_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| default_dest.to_string());
     let default_accept = if is_navigate_mode {
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
-    } else if is_image_dest {
+    } else if effective_dest == "image" {
         "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+    } else if effective_dest == "style" {
+        "text/css,*/*;q=0.1"
     } else {
         "*/*"
     };
-    let default_dest = if is_navigate_mode { "iframe" } else { "empty" };
+    let default_priority =
+        if is_navigate_mode || matches!(effective_dest.as_str(), "iframe" | "document") {
+            "u=0, i"
+        } else if effective_dest == "style" {
+            "u=0"
+        } else if effective_dest == "image" {
+            "u=2, i"
+        } else {
+            "u=1, i"
+        };
     let default_accept_lang = match http_client {
         Some(hc) => hc.accept_language.read().await.clone(),
         None => diting_env::locale::default_accept_language(),
@@ -690,6 +709,7 @@ pub(crate) async fn populate_browser_hop_headers(
         ("sec-fetch-site", sec_fetch_site.to_string()),
         ("sec-fetch-mode", sec_fetch_mode.to_string()),
         ("sec-fetch-dest", default_dest.to_string()),
+        ("priority", default_priority.to_string()),
     ] {
         if !header_present(hop_headers, name) {
             hop_headers.insert(name.to_string(), value);
@@ -732,24 +752,68 @@ pub(crate) fn attach_hop_headers_to_req(
     hop_headers: &HashMap<String, String>,
     has_cookie: bool,
 ) -> diting_net::wire::RequestBuilder {
+    let is_navigation = hop_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("sec-fetch-mode") && v.eq_ignore_ascii_case("navigate")
+    });
+    let authored =
+        diting_net::chrome_headers::has_author_headers(hop_headers.keys().map(String::as_str));
+    let authored_accept = hop_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
+        .map(|(_, v)| v.trim() != "*/*")
+        .unwrap_or(false);
+    let canonical =
+        diting_net::chrome_headers::header_order(is_navigation, authored, authored_accept);
+
+    let wire_case = |k: &str| -> String {
+        match k {
+            "accept" => "Accept".to_string(),
+            "accept-language" => "Accept-Language".to_string(),
+            "accept-encoding" => "Accept-Encoding".to_string(),
+            "user-agent" => "User-Agent".to_string(),
+            "referer" => "Referer".to_string(),
+            "origin" => "Origin".to_string(),
+            "content-length" => "Content-Length".to_string(),
+            other => other.to_string(),
+        }
+    };
+
+    // Preserve Chrome's measured wire header order (JA4H) instead of emitting
+    // `Cookie` first followed by randomized HashMap order.
     let mut orig_map =
         diting_net::wire::header::OrigHeaderMap::with_capacity(hop_headers.len() + 1);
-    if has_cookie {
-        orig_map.insert("Cookie");
+    let mut present: HashMap<String, String> = HashMap::with_capacity(hop_headers.len());
+    for k in hop_headers.keys() {
+        present.insert(k.to_ascii_lowercase(), wire_case(k));
     }
+    let mut extra_names: Vec<String> = Vec::new();
+    for (lk, wk) in &present {
+        if !canonical.iter().any(|(cn, _)| cn.as_str() == lk.as_str()) {
+            extra_names.push(wk.clone());
+        }
+    }
+    extra_names.sort();
+    for (cname, _) in canonical.iter() {
+        let low = cname.as_str();
+        if low == "cookie" {
+            if has_cookie {
+                orig_map.insert("Cookie");
+            }
+            for ex in &extra_names {
+                orig_map.insert(ex.clone());
+            }
+            extra_names.clear();
+        } else if let Some(wk) = present.get(low) {
+            orig_map.insert(wk.clone());
+        }
+    }
+    for ex in extra_names {
+        orig_map.insert(ex);
+    }
+
     let mut raw_extra = Vec::new();
     for (k, v) in hop_headers {
-        let wire_k = match k.as_str() {
-            "accept" => "Accept",
-            "accept-language" => "Accept-Language",
-            "accept-encoding" => "Accept-Encoding",
-            "user-agent" => "User-Agent",
-            "referer" => "Referer",
-            "origin" => "Origin",
-            "content-length" => "Content-Length",
-            other => other,
-        };
-        orig_map.insert(wire_k.to_string());
+        let wire_k = wire_case(k);
         if let Ok(hname) = diting_net::wire::header::HeaderName::from_bytes(k.as_bytes()) {
             if let Some(hval) = diting_net::client::header_value_from_latin1(v) {
                 req = req.header(hname, hval);

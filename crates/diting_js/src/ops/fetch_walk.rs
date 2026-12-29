@@ -536,6 +536,7 @@ pub(crate) async fn fetch_url_walk(
                 tainted_origin,
                 effective_origin,
                 &mode,
+                &deps.intercept_resource_type,
                 &document_url,
                 &referrer_policy,
                 &referrer_init,

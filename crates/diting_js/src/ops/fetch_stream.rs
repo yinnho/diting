@@ -41,8 +41,30 @@ pub(crate) fn announce_worker_request(
     );
 }
 
+pub(crate) fn resolve_fetch_resource_type(
+    custom_rt: Option<String>,
+    preload_dest: Option<&str>,
+) -> String {
+    if let Some(rt) = custom_rt {
+        return rt;
+    }
+    match preload_dest {
+        Some("script") => "Script".to_string(),
+        Some("style") => "Stylesheet".to_string(),
+        Some("image") => "Image".to_string(),
+        Some("font") => "Font".to_string(),
+        _ => "Fetch".to_string(),
+    }
+}
+
 pub(crate) fn resource_type_sec_fetch_dest(rt: &str) -> Option<&'static str> {
-    if rt.eq_ignore_ascii_case("Font") {
+    if rt.eq_ignore_ascii_case("Script") {
+        Some("script")
+    } else if rt.eq_ignore_ascii_case("Stylesheet") {
+        Some("style")
+    } else if rt.eq_ignore_ascii_case("Document") {
+        Some("iframe")
+    } else if rt.eq_ignore_ascii_case("Font") {
         Some("font")
     } else if rt.eq_ignore_ascii_case("Image") {
         Some("image")
