@@ -268,25 +268,45 @@ jobs:
           # compile and link natively on ARM64 against the NDK Bionic sysroot.
           # Ubuntu's stock clang-18 defaults to `--rtlib=libgcc` (removed in NDK
           # r23+), so force `--rtlib=compiler-rt --unwindlib=libunwind` matching
-          # the NDK's own clang build configuration.
+          # the NDK's own clang build configuration. Leading `-O2` ensures C/C++
+          # TUs never silently fall back to `-O0` when CMake omits `-O*` (later
+          # explicit `-O*` flags from callers still take precedence).
           cat > "${SYSROOT}/usr/lib/aarch64-linux-android/libc++.a" <<EOF
           INPUT(libc++_static.a libc++abi.a)
           EOF
           cat > "${TOOLCHAIN}/bin/clang" <<EOF
           #!/usr/bin/env bash
-          exec /usr/bin/clang-18 -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind -L"${CLANG_RES}/lib/linux/aarch64" -Qunused-arguments "\$@"
+          exec /usr/bin/clang-18 -O2 -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind -L"${CLANG_RES}/lib/linux/aarch64" -Qunused-arguments "\$@"
           EOF
           cat > "${TOOLCHAIN}/bin/clang++" <<EOF
           #!/usr/bin/env bash
-          exec /usr/bin/clang++-18 -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind -stdlib=libc++ -L"${CLANG_RES}/lib/linux/aarch64" -Qunused-arguments "\$@"
+          exec /usr/bin/clang++-18 -O2 -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind -stdlib=libc++ -L"${CLANG_RES}/lib/linux/aarch64" -Qunused-arguments "\$@"
           EOF
           cat > "${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang" <<EOF
           #!/usr/bin/env bash
-          exec /usr/bin/clang-18 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind -L"${CLANG_RES}/lib/linux/aarch64" -fuse-ld=/usr/bin/ld.lld-18 -Qunused-arguments "\$@"
+          exec /usr/bin/clang-18 -O2 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind -L"${CLANG_RES}/lib/linux/aarch64" -fuse-ld=/usr/bin/ld.lld-18 -Qunused-arguments "\$@"
           EOF
           cat > "${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang++" <<EOF
           #!/usr/bin/env bash
-          exec /usr/bin/clang++-18 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind -stdlib=libc++ -L"${CLANG_RES}/lib/linux/aarch64" -fuse-ld=/usr/bin/ld.lld-18 -Qunused-arguments "\$@"
+          exec /usr/bin/clang++-18 -O2 --target=aarch64-linux-android${API_LEVEL} --sysroot="${SYSROOT}" -resource-dir="${CLANG_RES}" --rtlib=compiler-rt --unwindlib=libunwind -stdlib=libc++ -L"${CLANG_RES}/lib/linux/aarch64" -fuse-ld=/usr/bin/ld.lld-18 -Qunused-arguments "\$@"
+          EOF
+          # Release toolchain shim for BoringSSL (`btls-sys`): aligns platform
+          # API level & static C++ STL with our rustc linker, strips bare
+          # unversioned `--target=aarch64-linux-android` from cmake-rs/cc-rs so
+          # the NDK's versioned target wins, and guarantees `-O2 -DNDEBUG`.
+          cat > "${NDK_ROOT}/diting-android-release.cmake" <<EOF
+          set(ANDROID_ABI "arm64-v8a" CACHE STRING "" FORCE)
+          set(ANDROID_PLATFORM "android-${API_LEVEL}" CACHE STRING "" FORCE)
+          set(ANDROID_STL "c++_static" CACHE STRING "" FORCE)
+          foreach(_var CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_ASM_FLAGS)
+            string(REGEX REPLACE "(^| )--target=aarch64-linux-android( |$)" " " _clean "\${\${_var}}")
+            set(\${_var} "\${_clean}" CACHE STRING "" FORCE)
+          endforeach()
+          include("${NDK_ROOT}/build/cmake/android.toolchain.cmake")
+          set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG" CACHE STRING "" FORCE)
+          set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG" CACHE STRING "" FORCE)
+          set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
+          set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
           EOF
           # Dedicated rustc linker wrapper: links BoringSSL's static NDK C++
           # runtime (`libc++_static.a` + `libc++abi.a`) and compiler-rt builtins
@@ -338,6 +358,7 @@ jobs:
             echo "RANLIB_aarch64_linux_android=${TOOLCHAIN}/bin/llvm-ranlib"
             echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--sysroot=${SYSROOT} -resource-dir=${CLANG_RES} -isystem${CLANG_RES}/include -isystem${SYSROOT}/usr/include -isystem${SYSROOT}/usr/include/aarch64-linux-android -D__ANDROID_API__=${API_LEVEL}"
             echo "BORING_BSSL_RUST_CPPLIB=c++_static"
+            echo "CMAKE_TOOLCHAIN_FILE_aarch64_linux_android=${NDK_ROOT}/diting-android-release.cmake"
             echo "RUSTY_V8_ARCHIVE=/tmp/rusty-v8-dir"
             echo "HOST_CC=/usr/bin/clang-18"
             echo "HOST_CXX=/usr/bin/clang++-18"
@@ -345,15 +366,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: android-arm64-gpu-api${{ inputs.api_level || '29' }}-v1
+          key: android-arm64-gpu-api${{ inputs.api_level || '29' }}-v2
 
-      - name: Build diting-browser for aarch64-linux-android (Vulkan + GLES + DMA-BUF)
+      - name: Build diting-browser for aarch64-linux-android (Vulkan + DMA-BUF)
         run: |
           cargo build --release --locked -p diting-browser \
             --features stealth,screenshot,gpu \
             --target aarch64-linux-android
 
-      - name: Verify ELF interpreter, Bionic-only NEEDED libs, and Vulkan symbols
+      - name: Verify ELF interpreter, pure-Bionic NEEDED libs, and BoringSSL optimization
         run: |
           BIN="target/aarch64-linux-android/release/diting"
           ls -lh "$BIN"
@@ -361,7 +382,8 @@ jobs:
           readelf -l "$BIN" | grep -E 'INTERP|Requesting program interpreter'
           readelf -d "$BIN" | grep NEEDED
           # Must use Android Bionic dynamic linker, dynamically link Bionic core libs
-          # (guards against accidental static `libc.a` preemption), and have zero NDK/glibc `.so` deps.
+          # (guards against accidental static `libc.a` preemption), and have zero
+          # libandroid.so / libEGL.so / NDK / glibc `.so` deps.
           readelf -l "$BIN" | grep -q '/system/bin/linker64'
           for req in libc.so libm.so libdl.so; do
             if ! readelf -d "$BIN" | grep NEEDED | grep -q "\[${req}\]"; then
@@ -369,9 +391,24 @@ jobs:
               exit 1
             fi
           done
-          if readelf -d "$BIN" | grep NEEDED | grep -Eq 'libc\+\+_shared|libstdc\+\+|glibc|ld-linux'; then
-            echo "ERROR: unexpected non-Bionic shared library dependency" >&2
+          if readelf -d "$BIN" | grep NEEDED | grep -Eq 'libandroid\.so|libEGL\.so|libGLES|libc\+\+_shared|libstdc\+\+|glibc|ld-linux'; then
+            echo "ERROR: unexpected non-Bionic or Android-framework shared library dependency" >&2
             exit 1
+          fi
+          # Verify BoringSSL compiled with Release optimization (not -O0).
+          BSSL_BUILD=$(find target/aarch64-linux-android/release/build -maxdepth 4 -path '*/btls-sys-*/out/build' -type d | head -n 1)
+          if [ -n "$BSSL_BUILD" ] && [ -f "$BSSL_BUILD/CMakeCache.txt" ]; then
+            grep -E '^CMAKE_(BUILD_TYPE|C_FLAGS_RELEASE|CXX_FLAGS_RELEASE):' "$BSSL_BUILD/CMakeCache.txt"
+            grep -q '^CMAKE_BUILD_TYPE:.*=Release$' "$BSSL_BUILD/CMakeCache.txt"
+            grep -Eq '^CMAKE_CXX_FLAGS_RELEASE:.*-O[23]' "$BSSL_BUILD/CMakeCache.txt"
+            FLAGS_MAKE=$(find "$BSSL_BUILD" -name flags.make | head -n 1 || true)
+            if [ -n "$FLAGS_MAKE" ]; then
+              grep -E '^(C|CXX)_FLAGS' "$FLAGS_MAKE" || true
+              if grep -E '^(C|CXX)_FLAGS' "$FLAGS_MAKE" | grep -q -- '-O0'; then
+                echo "ERROR: BoringSSL compiled with -O0 in $FLAGS_MAKE" >&2
+                exit 1
+              fi
+            fi
           fi
 
       - name: Package Android ARM64 GPU binary

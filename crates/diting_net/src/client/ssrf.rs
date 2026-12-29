@@ -262,18 +262,31 @@ static DNS_RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::La
         .expect("failed to build dedicated DNS runtime")
 });
 
-/// Run OS DNS resolution on [`DNS_RUNTIME`] with a caller-side timeout so
+/// True when DNS resolution is using the pure-Rust RFC 1035 UDP/TCP fallback
+/// (automatic on zero-Android Linux when `/dev/socket/dnsproxyd` is absent, or
+/// forced via `DITING_DNS_UDP=1`).
+pub fn udp_dns_fallback_active() -> bool {
+    super::dns_udp::should_use_udp_fallback()
+}
+
+/// Run DNS resolution on [`DNS_RUNTIME`] with a caller-side timeout so
 /// dropping a timed-out lookup never strands a blocking thread on the caller's
-/// Tokio runtime.
-pub(crate) async fn isolated_lookup_host(
+/// Tokio runtime. Automatically uses pure-Rust RFC 1035 UDP/TCP resolution on
+/// zero-Android Linux environments without `/dev/socket/dnsproxyd`.
+pub async fn isolated_lookup_host(
     host: String,
     timeout: Duration,
 ) -> std::io::Result<Vec<SocketAddr>> {
+    let use_udp = super::dns_udp::should_use_udp_fallback();
     let (tx, rx) = tokio::sync::oneshot::channel();
     DNS_RUNTIME.spawn(async move {
-        let res = tokio::net::lookup_host((host.as_str(), 0))
-            .await
-            .map(|iter| iter.collect::<Vec<SocketAddr>>());
+        let res = if use_udp {
+            super::dns_udp::resolve_host(&host, timeout).await
+        } else {
+            tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map(|iter| iter.collect::<Vec<SocketAddr>>())
+        };
         let _ = tx.send(res);
     });
     match tokio::time::timeout(timeout, rx).await {

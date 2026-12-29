@@ -116,3 +116,27 @@ pub struct BrowserConfig {
     /// SharedWorkers) shared across pages and popups in the same BrowserContext.
     pub shared_origin_ctx: Option<diting::SharedOriginContext>,
 }
+
+/// Default `tracing_subscriber::EnvFilter` specification when `RUST_LOG` is
+/// unset. On Android builds, silences `wgpu_hal::vulkan::instance` so the
+/// harmless `Couldn't read Android's ro.build.version.sdk` error on
+/// zero-Android Linux phones does not pollute startup logs (`RUST_LOG` still
+/// overrides this).
+pub fn default_log_filter(is_oneshot: bool) -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        if is_oneshot {
+            "diting=warn,diting_page::page=error,diting_net::wreq_client=error,diting::console=error,wgpu_hal::vulkan::instance=off"
+        } else {
+            "diting=info,diting_page::page=warn,diting_net::wreq_client=warn,diting::console=error,wgpu_hal::vulkan::instance=off"
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if is_oneshot {
+            "diting=warn,diting_page::page=error,diting_net::wreq_client=error,diting::console=error"
+        } else {
+            "diting=info,diting_page::page=warn,diting_net::wreq_client=warn,diting::console=error"
+        }
+    }
+}

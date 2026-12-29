@@ -15,6 +15,7 @@ mod surface;
 mod target;
 mod tex_cache;
 mod types;
+mod vk_dmabuf;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ pub use canvas2d::Canvas2dCmd;
 pub use context::GpuInfo;
 pub use encoder::batch::DirtyRegionJob;
 pub use surface::GpuSurfaceId;
+pub use vk_dmabuf::VulkanDmaBufCaps;
 
 /// Minimum pixel area worth dispatching to the GPU (smaller tiny dirty rects
 /// like a 23×34 score badge finish in ~20 µs on CPU without GPU readback cost).

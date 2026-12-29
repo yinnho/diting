@@ -422,15 +422,7 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
         .is_some_and(|cmd| oneshot_cli::is_subcommand(cmd));
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        if is_oneshot {
-            tracing_subscriber::EnvFilter::new(
-                "diting=warn,diting_page::page=error,diting_net::wreq_client=error,diting::console=error",
-            )
-        } else {
-            tracing_subscriber::EnvFilter::new(
-                "diting=info,diting_page::page=warn,diting_net::wreq_client=warn,diting::console=error",
-            )
-        }
+        tracing_subscriber::EnvFilter::new(config::default_log_filter(is_oneshot))
     });
     if is_mcp || is_ui_check || is_preview || is_oneshot {
         // MCP stdio transport, `diting ui-check`, and one-shot CLI commands

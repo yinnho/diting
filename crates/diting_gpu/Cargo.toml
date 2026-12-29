@@ -24,8 +24,19 @@ tracing = "0.1"
 [target.'cfg(target_vendor = "apple")'.dependencies]
 wgpu = { version = "31", default-features = false, features = ["metal"] }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "31", default-features = false, features = ["vulkan", "gles"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android headless/offscreen builds compile Vulkan-only: omitting `gles` both
+# prevents `DITING_GPU=auto` from dlopening `libEGL.so` (which aborts on
+# zero-Android Linux phones without SurfaceFlinger) and drops the sole
+# `libandroid.so` symbol (`ANativeWindow_setBuffersGeometry` in wgpu-hal GLES),
+# keeping NEEDED strictly to Bionic (`libc`/`libm`/`libdl`/`liblog`).
+wgpu = { version = "31", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+ash = { version = "0.38", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "31", default-features = false, features = ["dx12", "vulkan"] }

@@ -708,6 +708,7 @@ dependencies = [
 name = "diting_gpu"
 version = "0.22.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "diting_css",
  "diting_layout",

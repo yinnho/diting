@@ -1056,20 +1056,65 @@ impl Drop for ShmSurface {
 }
 
 /// Resolve the backing directory for SHM surface files:
-/// `DITING_UI_SHM_DIR` > `/dev/shm` (if a directory) > `std::env::temp_dir()`.
+/// `DITING_UI_SHM_DIR` > writable `/dev/shm` > writable `/tmp` (on Linux/Android,
+/// avoiding Android's `/data/local/tmp` flash storage) > `std::env::temp_dir()`.
 #[cfg(unix)]
 pub fn resolve_shm_dir() -> PathBuf {
-    if let Ok(val) = std::env::var(SHM_DIR_ENV) {
+    let env_override = std::env::var(SHM_DIR_ENV).ok();
+    let prefer_tmp = cfg!(any(target_os = "linux", target_os = "android"));
+    resolve_shm_dir_from(
+        env_override.as_deref(),
+        Path::new("/dev/shm"),
+        prefer_tmp.then_some(Path::new("/tmp")),
+        std::env::temp_dir(),
+    )
+}
+
+#[cfg(unix)]
+fn is_writable_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".diting-shm-probe-{}-{}",
+        std::process::id(),
+        NEXT_SHM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
+fn resolve_shm_dir_from(
+    env_override: Option<&str>,
+    dev_shm: &Path,
+    tmp_dir: Option<&Path>,
+    fallback: PathBuf,
+) -> PathBuf {
+    if let Some(val) = env_override {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
-    let dev_shm = Path::new("/dev/shm");
-    if dev_shm.is_dir() {
+    if is_writable_dir(dev_shm) {
         return dev_shm.to_path_buf();
     }
-    std::env::temp_dir()
+    if let Some(tmp) = tmp_dir
+        && is_writable_dir(tmp)
+    {
+        return tmp.to_path_buf();
+    }
+    fallback
 }
 
 /// Sanitize a session identifier into a safe filename token (`[A-Za-z0-9_-]`).
@@ -1086,5 +1131,55 @@ pub fn sanitize_session_name(session: &str) -> String {
         "surface".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shm_dir_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_shm_dir_prefers_env_then_dev_shm_then_tmp_then_fallback() {
+        let root = std::env::temp_dir().join(format!("diting-shm-dir-test-{}", std::process::id()));
+        let dev_shm = root.join("dev_shm");
+        let tmp_dir = root.join("tmp");
+        let fallback = root.join("fallback");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&dev_shm).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+
+        // 1. Explicit env override wins.
+        assert_eq!(
+            resolve_shm_dir_from(
+                Some(" /custom/shm "),
+                &dev_shm,
+                Some(&tmp_dir),
+                fallback.clone()
+            ),
+            PathBuf::from("/custom/shm")
+        );
+        // 2. Writable /dev/shm wins over /tmp and fallback.
+        assert_eq!(
+            resolve_shm_dir_from(None, &dev_shm, Some(&tmp_dir), fallback.clone()),
+            dev_shm
+        );
+        // 3. When /dev/shm is absent, writable /tmp wins over fallback (e.g. Android /data/local/tmp).
+        let missing = root.join("missing");
+        assert_eq!(
+            resolve_shm_dir_from(None, &missing, Some(&tmp_dir), fallback.clone()),
+            tmp_dir
+        );
+        // 4. When both /dev/shm and /tmp are absent (or disabled), fallback is used.
+        assert_eq!(
+            resolve_shm_dir_from(None, &missing, None, fallback.clone()),
+            fallback
+        );
+        assert_eq!(
+            resolve_shm_dir_from(None, &missing, Some(&missing), fallback.clone()),
+            fallback
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

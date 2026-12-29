@@ -13,6 +13,7 @@ use crate::cookies::CookieJar;
 mod cache;
 pub mod cache_fetch;
 pub mod cache_policy;
+pub(crate) mod dns_udp;
 mod doc_intercept;
 pub(crate) mod metadata;
 mod observer;
@@ -52,7 +53,7 @@ pub use policy::{
 pub use crate::chrome_headers::derive_client_hints;
 pub use ssrf::{
     SsrfBlockedError, SsrfGuardResolver, forbidden_after_dns, is_forbidden_base, is_forbidden_ip,
-    is_private_host_str, is_ssrf_error,
+    is_private_host_str, is_ssrf_error, isolated_lookup_host, udp_dns_fallback_active,
 };
 
 /// The international Accept-Language a leg advertises when the route or the

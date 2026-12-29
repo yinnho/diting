@@ -58,19 +58,32 @@ impl GpuMode {
         }
     }
 
-    fn backends(self) -> wgpu::Backends {
+    fn probe_order(self) -> &'static [wgpu::Backends] {
         match self {
+            Self::Disabled => &[],
+            Self::Metal => &[wgpu::Backends::METAL],
+            Self::Vulkan => &[wgpu::Backends::VULKAN],
+            Self::Dx12 => &[wgpu::Backends::DX12],
+            #[cfg(target_os = "android")]
+            Self::Gles => &[],
+            #[cfg(not(target_os = "android"))]
+            Self::Gles => &[wgpu::Backends::GL],
+            #[cfg(target_os = "android")]
+            Self::Auto | Self::Force | Self::Software => &[wgpu::Backends::VULKAN],
+            #[cfg(target_os = "linux")]
             Self::Auto | Self::Force | Self::Software => {
-                wgpu::Backends::METAL
-                    | wgpu::Backends::VULKAN
-                    | wgpu::Backends::DX12
-                    | wgpu::Backends::GL
+                // Probe Vulkan in its own Instance first so `libEGL.so` is never
+                // touched when a hardware Vulkan driver (Adreno/Turnip/RADV/ANV)
+                // is available, while still falling back to GLES (Panfrost/Mali).
+                &[wgpu::Backends::VULKAN, wgpu::Backends::GL]
             }
-            Self::Disabled => wgpu::Backends::empty(),
-            Self::Metal => wgpu::Backends::METAL,
-            Self::Vulkan => wgpu::Backends::VULKAN,
-            Self::Gles => wgpu::Backends::GL,
-            Self::Dx12 => wgpu::Backends::DX12,
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            Self::Auto | Self::Force | Self::Software => &[const {
+                wgpu::Backends::METAL
+                    .union(wgpu::Backends::VULKAN)
+                    .union(wgpu::Backends::DX12)
+                    .union(wgpu::Backends::GL)
+            }],
         }
     }
 }
@@ -84,6 +97,7 @@ pub struct GpuInfo {
     pub adapter_name: String,
     pub device_type: String,
     pub reason: Option<String>,
+    pub dmabuf: Option<crate::vk_dmabuf::VulkanDmaBufCaps>,
 }
 
 pub(crate) struct GpuRenderer {
@@ -137,26 +151,45 @@ impl GpuRenderer {
         if mode == GpuMode::Disabled {
             return Err("disabled by DITING_GPU".to_string());
         }
-        let backends = mode.backends();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: mode == GpuMode::Software,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
-
-        let ainfo = adapter.get_info();
-        if mode != GpuMode::Software && ainfo.device_type == wgpu::DeviceType::Cpu {
+        let probe_order = mode.probe_order();
+        if probe_order.is_empty() {
             return Err(format!(
-                "rejecting software adapter '{}' ({:?}); using multi-core CPU rasterizer",
-                ainfo.name, ainfo.backend
+                "backend '{}' is not compiled into this target",
+                mode.as_str()
             ));
         }
+
+        let mut selected: Option<(wgpu::Adapter, wgpu::AdapterInfo)> = None;
+        let mut last_err = String::from("no GPU adapter");
+        for &backends in probe_order {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: mode == GpuMode::Software,
+                apply_limit_buckets: false,
+            })) {
+                Ok(adapter) => {
+                    let ainfo = adapter.get_info();
+                    if mode != GpuMode::Software && ainfo.device_type == wgpu::DeviceType::Cpu {
+                        last_err = format!(
+                            "rejecting software adapter '{}' ({:?}); using multi-core CPU rasterizer",
+                            ainfo.name, ainfo.backend
+                        );
+                        continue;
+                    }
+                    selected = Some((adapter, ainfo));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("no GPU adapter: {e}");
+                }
+            }
+        }
+        let (adapter, ainfo) = selected.ok_or(last_err)?;
 
         let adapter_limits = adapter.limits();
         if adapter_limits.max_storage_buffers_per_shader_stage < 2 {
@@ -183,6 +216,7 @@ impl GpuRenderer {
         }))
         .map_err(|e| format!("request_device failed: {e}"))?;
 
+        let dmabuf = crate::vk_dmabuf::probe_vulkan_dmabuf_caps(&device);
         let info = GpuInfo {
             available: true,
             mode: mode.as_str().to_string(),
@@ -190,13 +224,24 @@ impl GpuRenderer {
             adapter_name: ainfo.name.clone(),
             device_type: format!("{:?}", ainfo.device_type),
             reason: None,
+            dmabuf,
         };
-        tracing::info!(
-            backend = %info.backend,
-            adapter = %info.adapter_name,
-            device_type = %info.device_type,
-            "diting_gpu: hardware 2D renderer ready"
-        );
+        if let Some(ref caps) = info.dmabuf {
+            tracing::info!(
+                backend = %info.backend,
+                adapter = %info.adapter_name,
+                device_type = %info.device_type,
+                dmabuf = %caps.summary(),
+                "diting_gpu: hardware 2D renderer ready"
+            );
+        } else {
+            tracing::info!(
+                backend = %info.backend,
+                adapter = %info.adapter_name,
+                device_type = %info.device_type,
+                "diting_gpu: hardware 2D renderer ready"
+            );
+        }
 
         let quad_shader = compile_wgsl(&device, "diting_gpu.quad_wgsl", QUAD_WGSL)?;
         let tex_shader = compile_wgsl(&device, "diting_gpu.textured_wgsl", TEXTURED_WGSL)?;
@@ -773,6 +818,7 @@ fn global_slot() -> &'static Mutex<GlobalGpu> {
                         adapter_name: String::new(),
                         device_type: "Cpu".to_string(),
                         reason: Some(reason),
+                        dmabuf: None,
                     },
                 })
             }
@@ -818,6 +864,7 @@ pub(crate) fn current_gpu_info() -> GpuInfo {
             adapter_name: String::new(),
             device_type: "Cpu".to_string(),
             reason: Some("disabled by DITING_GPU".to_string()),
+            dmabuf: None,
         };
     }
     match global_slot().lock() {
@@ -832,6 +879,7 @@ pub(crate) fn current_gpu_info() -> GpuInfo {
             adapter_name: String::new(),
             device_type: "Cpu".to_string(),
             reason: Some("GPU mutex poisoned".to_string()),
+            dmabuf: None,
         },
     }
 }
@@ -882,6 +930,21 @@ mod uninit_guard_tests {
                 !crate::gpu_is_initialized(),
                 "canvas2d_destroy / destroy_gpu_surface / readback must not cold-initialize GPU"
             );
+        }
+    }
+
+    #[test]
+    fn probe_order_never_mixes_gl_into_vulkan_first_probe() {
+        let auto = GpuMode::Auto.probe_order();
+        assert!(!auto.is_empty());
+        #[cfg(target_os = "android")]
+        {
+            assert_eq!(auto, &[wgpu::Backends::VULKAN]);
+            assert!(GpuMode::Gles.probe_order().is_empty());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(auto, &[wgpu::Backends::VULKAN, wgpu::Backends::GL]);
         }
     }
 }

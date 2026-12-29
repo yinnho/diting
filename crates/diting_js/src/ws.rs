@@ -477,20 +477,23 @@ impl WsConnectJob {
         }
 
         let allow = self.allow_private || diting_net::client::env_allows_private_network();
-        let addrs: Vec<std::net::SocketAddr> = if allow {
-            if let Some(ip) = diting_net::client::ssrf::resolve_host_map_override(dial_host) {
-                vec![std::net::SocketAddr::new(ip, self.port)]
-            } else {
-                tokio::net::lookup_host((dial_host, self.port))
-                    .await
-                    .map_err(|e| format!("DNS resolution failed for '{}': {e}", self.host))?
-                    .collect()
-            }
+        let addrs: Vec<std::net::SocketAddr> = if allow
+            && let Some(ip) = diting_net::client::ssrf::resolve_host_map_override(dial_host)
+        {
+            vec![std::net::SocketAddr::new(ip, self.port)]
         } else {
-            tokio::net::lookup_host((dial_host, self.port))
-                .await
-                .map_err(|e| format!("DNS resolution failed for '{}': {e}", self.host))?
-                .collect()
+            diting_net::client::isolated_lookup_host(
+                dial_host.to_string(),
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| format!("DNS resolution failed for '{}': {e}", self.host))?
+            .into_iter()
+            .map(|mut sa| {
+                sa.set_port(self.port);
+                sa
+            })
+            .collect()
         };
         if addrs.is_empty() {
             return Err(format!(

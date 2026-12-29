@@ -290,6 +290,13 @@ fn env_checks() -> Vec<Check> {
             }
         },
     ));
+    if diting::diting_net::client::udp_dns_fallback_active() {
+        out.push(check(
+            Status::Info,
+            "dns",
+            "pure-Rust RFC 1035 UDP/TCP resolver (/etc/resolv.conf + /etc/hosts; bypassed Bionic netd)",
+        ));
+    }
     if diting::diting_net::client::env_allows_private_network() {
         out.push(check(
             Status::Warn,
@@ -598,11 +605,16 @@ fn gpu_check() -> Check {
     {
         let info = diting::diting_gpu::gpu_info();
         if info.available {
+            let dmabuf_suffix = info
+                .dmabuf
+                .as_ref()
+                .map(|c| format!("; vk-dmabuf: {}", c.summary()))
+                .unwrap_or_default();
             check(
                 Status::Ok,
                 "gpu",
                 format!(
-                    "{} ({}, {}, mode={})",
+                    "{} ({}, {}, mode={}){dmabuf_suffix}",
                     info.adapter_name, info.backend, info.device_type, info.mode
                 ),
             )
