@@ -34,13 +34,12 @@ use super::remote_value::{
     js_string_literal, local_value_to_js_expr_for_realm,
 };
 use script_helpers::{
-    BidiCodegenGuard, ENSURE_ISO_PROTO_JS, EvalSerOpts, SERIALIZE_TIMEOUT_MS,
-    build_exception_details, build_frame_eval_decl, build_non_main_call_decl,
-    build_sandbox_eval_decl, call_on_cmd, child_realm_info_json, eval_remote, inv,
-    opt_array_capped, opt_str, parse_eval_ser_opts, parse_opt_non_empty_list,
-    primitive_exception_text, primitive_info_to_remote_value, realm_info_with_uc,
-    release_object_id, req_bool, req_str, resolve_script_target, sandbox_world_id,
-    serialize_outcome_info, sync_child_frames_for_session, target_handle_bucket,
+    ENSURE_ISO_PROTO_JS, EvalSerOpts, SERIALIZE_TIMEOUT_MS, build_exception_details,
+    build_frame_eval_decl, build_non_main_call_decl, build_sandbox_eval_decl, call_on_cmd,
+    child_realm_info_json, eval_remote, inv, opt_array_capped, opt_str, parse_eval_ser_opts,
+    parse_opt_non_empty_list, primitive_exception_text, primitive_info_to_remote_value,
+    realm_info_with_uc, release_object_id, req_bool, req_str, resolve_script_target,
+    sandbox_world_id, serialize_outcome_info, sync_child_frames_for_session, target_handle_bucket,
     user_activation_js,
 };
 
@@ -174,21 +173,12 @@ pub(crate) async fn handle_evaluate(
             .await?;
             super::log::emit_script_console_calls(hub, sid, &target, ua_calls).await;
         }
-        let codegen_guard = if await_promise {
-            Some(BidiCodegenGuard::enter(&target.engine_session).await)
-        } else {
-            None
-        };
-        let eval_res = eval_remote(
+        eval_remote(
             &target.engine_session,
             expression,
             (await_promise, false, None, false),
         )
-        .await;
-        if let Some(guard) = codegen_guard {
-            guard.release().await;
-        }
-        eval_res?
+        .await?
     };
     finish_eval_outcome(hub, sid, &target, outcome, calls, &opts).await
 }
@@ -270,11 +260,6 @@ pub(crate) async fn handle_call_function(
         let decl = format!(
             "function(){{var __diting_bidi_fn=(\n{function_decl}\n);if(typeof __diting_bidi_fn!=='function')throw new TypeError('Given expression does not evaluate to a function');return __diting_bidi_fn.apply({recv_args});}}"
         );
-        let codegen_guard = if await_promise {
-            Some(BidiCodegenGuard::enter(&target.engine_session).await)
-        } else {
-            None
-        };
         let run_res = call_on_cmd(
             &target.engine_session,
             decl,
@@ -282,9 +267,6 @@ pub(crate) async fn handle_call_function(
             (await_promise, false, None, false),
         )
         .await;
-        if let Some(guard) = codegen_guard {
-            guard.release().await;
-        }
         if let Some(ref soid) = setup_oid {
             release_object_id(&target.engine_session, soid).await;
         }

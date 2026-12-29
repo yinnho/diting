@@ -903,18 +903,24 @@ fn pump_one_macrotask(
             }
         }
         let cc = tc.can_continue();
-        let ex = if tc.has_caught() {
+        let terminating = tc.has_terminated() || tc.is_execution_terminating() || !cc;
+        let ex = if terminating {
+            if tc.has_caught() {
+                let _ = tc.rethrow();
+            }
+            None
+        } else if tc.has_caught() {
             let ex = tc.exception();
             let msg = tc.message();
             if let Some(e) = ex {
                 crate::webidl::worker::worker_isolate::stamp_direct_script_err_loc(tc, e, msg, "");
             }
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             ex
         } else {
             None
         };
-        (ex, cc)
+        (ex, !terminating)
     };
     if let Some(err) = caught {
         let handler_obj = fn_val.and_then(|fv| {

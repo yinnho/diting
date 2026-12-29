@@ -504,6 +504,11 @@ fn cb_child_proto_ctor_lazy(
     let tr = v8::Boolean::new(cscope, true);
     let fl = v8::Boolean::new(cscope, false);
     priv_set(cscope, holder, PRIV_CTOR_LAZY_BUSY, tr.into());
+    if let Some(v) = super::iframe_xo_wrap::resolve_xo_lazy_ctor(cscope, win, cname) {
+        priv_set(cscope, holder, PRIV_CTOR_LAZY_BUSY, fl.into());
+        rv.set(v);
+        return;
+    }
     let resolved = win.get(cscope, cname);
     priv_set(cscope, holder, PRIV_CTOR_LAZY_BUSY, fl.into());
     if let Some(v) = resolved
@@ -730,6 +735,7 @@ fn win_child_proto_inner<'s>(
         }
     }
 
+    super::iframe_xo_wrap::wrap_single_xo_child_proto(scope, win, cp);
     cp
 }
 
@@ -743,6 +749,12 @@ pub(crate) fn set_child_proto_ctor_if_not_busy(
     if priv_get(scope, child_proto, PRIV_CTOR_LAZY_BUSY).is_some_and(|v| v.boolean_value(scope)) {
         return;
     }
+    priv_set(
+        scope,
+        child_proto,
+        super::iframe_xo_wrap::PRIV_PROTO_CTOR_EAGER,
+        v8::Boolean::new(scope, true).into(),
+    );
     let ck = v8_str(scope, "constructor");
     // Delete any pending lazy `"constructor"` data property first so
     // `define_own_property` does not invoke `cb_child_proto_ctor_lazy`

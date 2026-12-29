@@ -537,6 +537,7 @@ pub struct SharedIsolate {
     pub(crate) wedged: bool,
     pub(crate) fg_entry: Arc<ForegroundEntry>,
     pub(crate) fg_key: usize,
+    pub(crate) active_js_depth: Arc<AtomicUsize>,
     pub(crate) active_js: Arc<AtomicBool>,
     /// Live `v8::Weak<v8::Context>` finalizers retaining detached `OpSet`s
     /// until V8 collects each retired context (self-removed on finalizer run
@@ -742,6 +743,7 @@ impl SharedIsolate {
             wedged: false,
             fg_entry,
             fg_key,
+            active_js_depth: Arc::new(AtomicUsize::new(0)),
             active_js: Arc::new(AtomicBool::new(false)),
             retired_op_sets: Rc::new(RefCell::new(std::collections::HashMap::new())),
             next_retired_op_id: 1,
@@ -805,6 +807,7 @@ impl SharedIsolate {
     pub(super) fn drain_foreground_guarded(
         &mut self,
         fg_entry: &Arc<crate::foreground::ForegroundEntry>,
+        active_js_depth: &std::sync::atomic::AtomicUsize,
         active_js: &std::sync::atomic::AtomicBool,
     ) -> usize {
         let SharedIsolate {
@@ -814,7 +817,7 @@ impl SharedIsolate {
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let _active = super::ActiveJsGuard::new(active_js);
+        let _active = super::ActiveJsGuard::new(active_js_depth, active_js);
         let _fg_gate = ForegroundDrainRealmGuard::enter(active_realm_gate);
         let ran = crate::foreground::drain(fg_entry);
         if iso.is_execution_terminating() {
@@ -927,6 +930,7 @@ impl SharedIsolate {
         let SharedIsolate {
             isolate,
             inspector,
+            active_js_depth,
             active_js,
             active_realm_gate,
             ..
@@ -934,7 +938,12 @@ impl SharedIsolate {
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
         let bridge = inspector.get_or_insert_with(|| {
-            InspectorBridge::create(iso, active_js.clone(), active_realm_gate.clone())
+            InspectorBridge::create(
+                iso,
+                active_js_depth.clone(),
+                active_js.clone(),
+                active_realm_gate.clone(),
+            )
         });
         bridge.register_context(iso, context, context_group_id);
         bridge
@@ -956,6 +965,7 @@ impl SharedIsolate {
             active_realm,
             active_realm_gate,
             active_contexts,
+            active_js_depth,
             active_js,
             ..
         } = self;
@@ -970,7 +980,12 @@ impl SharedIsolate {
         );
         let _cped = TurnExitCpedGuard::new(iso, context, !_realm.was_nested());
         let bridge = inspector.get_or_insert_with(|| {
-            InspectorBridge::create(iso, active_js.clone(), active_realm_gate.clone())
+            InspectorBridge::create(
+                iso,
+                active_js_depth.clone(),
+                active_js.clone(),
+                active_realm_gate.clone(),
+            )
         });
         bridge.register_context(iso, context, context_group_id);
         let res = bridge.dispatch_for_group(context_group_id, call_id, message);

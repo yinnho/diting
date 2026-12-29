@@ -236,60 +236,6 @@ pub(super) async fn call_on_cmd(
     .map_err(BidiError::from_session_err)
 }
 
-/// Scoped RAII guard enabling V8 `set_allow_generation_from_strings(true)` on
-/// the target engine session while an async BiDi `script.evaluate` /
-/// `script.callFunction` (`awaitPromise: true`) waits for promise settlement,
-/// restoring CSP enforcement immediately upon completion or cancellation.
-pub(super) struct BidiCodegenGuard {
-    engine: Option<String>,
-}
-
-impl BidiCodegenGuard {
-    pub(super) async fn enter(engine: &str) -> Self {
-        let ok = call_on_cmd(
-            engine,
-            "__DITING_BIDI_CODEGEN_ENTER__".to_string(),
-            None,
-            (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
-        )
-        .await
-        .is_ok();
-        Self {
-            engine: ok.then(|| engine.to_string()),
-        }
-    }
-
-    pub(super) async fn release(mut self) {
-        if let Some(eng) = self.engine.take() {
-            let _ = call_on_cmd(
-                &eng,
-                "__DITING_BIDI_CODEGEN_EXIT__".to_string(),
-                None,
-                (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
-            )
-            .await;
-        }
-    }
-}
-
-impl Drop for BidiCodegenGuard {
-    fn drop(&mut self) {
-        if let Some(eng) = self.engine.take()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(async move {
-                let _ = call_on_cmd(
-                    &eng,
-                    "__DITING_BIDI_CODEGEN_EXIT__".to_string(),
-                    None,
-                    (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
-                )
-                .await;
-            });
-        }
-    }
-}
-
 pub(super) async fn release_object_id(engine: &str, oid: &str) {
     let mut it = oid.split('.');
     let realm = it.next().and_then(|s| s.parse::<i64>().ok());

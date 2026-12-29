@@ -76,13 +76,16 @@ fn cb_xo_fn_forward(
         for i in 0..argc {
             fwd.push(args.get(i as i32));
         }
-        if args.is_construct_call() {
-            if let Some(inst) = orig.new_instance(sc, &fwd) {
-                rv.set(inst.into());
-            }
-        } else {
-            rv_opt(&mut rv, orig.call(sc, args.this().into(), &fwd));
-        }
+        rv_opt(
+            &mut rv,
+            super::iframe_xo_wrap::call_xo_forwarded(
+                sc,
+                orig,
+                args.this().into(),
+                &fwd,
+                args.is_construct_call(),
+            ),
+        );
     });
 }
 
@@ -101,7 +104,7 @@ fn cb_xo_fn_has_instance(
     });
 }
 
-fn wrap_fn_for_xo_child<'s>(
+pub(super) fn wrap_fn_for_xo_child<'s>(
     cscope: &mut v8::PinScope<'s, '_>,
     cache_holder: Local<'_, v8::Object>,
     orig: Local<'_, v8::Function>,
@@ -151,19 +154,27 @@ fn wrap_fn_for_xo_child<'s>(
     // `Tool.prototype`, `XMLHttpRequest.DONE`, etc.) stay usable inside
     // cross-origin / sandboxed iframes without leaking parent `Object.prototype`
     // or parent `Function`.
-    if let Some(orig_proto) = prop_obj(cscope, orig.into(), "prototype")
-        && let Some(proto_proxy) = build_xo_proto_proxy(cscope, orig_proto)
-    {
-        let pk = v8_str(cscope, "prototype");
-        // Fresh JS functions already have a non-configurable (`DONT_DELETE`)
-        // writable `.prototype` slot; assign first and then freeze
-        // writability while preserving `configurable: false` so V8 accepts
-        // the descriptor update.
-        let _ = wrapper.set(cscope, pk.into(), proto_proxy.into());
-        let mut pdesc = v8::PropertyDescriptor::new_from_value_writable(proto_proxy.into(), false);
-        pdesc.set_enumerable(false);
-        pdesc.set_configurable(false);
-        let _ = wrapper.define_property(cscope, pk.into(), &pdesc);
+    if let Some(orig_proto) = prop_obj(cscope, orig.into(), "prototype") {
+        if super::iframe_proto::host_proto_of(cscope, orig_proto.into()).is_some() {
+            super::iframe_proto::set_child_proto_ctor_if_not_busy(
+                cscope,
+                orig_proto,
+                wrapper.into(),
+            );
+        }
+        if let Some(proto_proxy) = build_xo_proto_proxy(cscope, orig_proto) {
+            let pk = v8_str(cscope, "prototype");
+            // Fresh JS functions already have a non-configurable (`DONT_DELETE`)
+            // writable `.prototype` slot; assign first and then freeze
+            // writability while preserving `configurable: false` so V8 accepts
+            // the descriptor update.
+            let _ = wrapper.set(cscope, pk.into(), proto_proxy.into());
+            let mut pdesc =
+                v8::PropertyDescriptor::new_from_value_writable(proto_proxy.into(), false);
+            pdesc.set_enumerable(false);
+            pdesc.set_configurable(false);
+            let _ = wrapper.define_property(cscope, pk.into(), &pdesc);
+        }
     }
     if let Some(names) = orig.get_own_property_names(cscope, Default::default()) {
         let n = names.length().min(256);
@@ -222,7 +233,7 @@ fn wrap_fn_for_xo_child<'s>(
 }
 
 #[inline]
-fn is_typeof_fn(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
+pub(super) fn is_typeof_fn(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
     if !val.is_function() {
         return false;
     }
@@ -264,15 +275,47 @@ fn cb_xo_bridge_get(
                 rv.set_undefined();
                 return;
             }
+            if name == "clientInformation" {
+                let g = sc.get_current_context().global(sc);
+                let nk = v8_str(sc, "navigator");
+                rv_opt(&mut rv, g.get(sc, nk.into()));
+                return;
+            }
         }
-        if let Some(val) = win.get(sc, prop) {
+        let (val_opt, caught_opt, terminating) = {
+            v8::tc_scope!(let tc, sc);
+            let v = win.get(tc, prop);
+            if tc.has_terminated() || tc.is_execution_terminating() {
+                if tc.has_caught() {
+                    let _ = tc.rethrow();
+                }
+                (None, None, true)
+            } else if tc.has_caught() {
+                let ex = tc.exception();
+                diting_runtime::tc_reset_safe!(tc);
+                (None, ex, false)
+            } else {
+                (v, None, false)
+            }
+        };
+        if terminating {
+            return;
+        }
+        if let Some(ex) = caught_opt {
+            let safe_ex = super::iframe_xo_wrap::re_realm_xo_error_val(sc, ex);
+            sc.throw_exception(safe_ex);
+            return;
+        }
+        if let Some(val) = val_opt {
             if is_typeof_fn(sc, val)
                 && let Some(f) = as_fn(val)
             {
                 rv.set(wrap_fn_for_xo_child(sc, target, f));
                 return;
             }
-            rv.set(val);
+            rv.set(super::iframe_xo_wrap::re_realm_xo_bridge_obj(
+                sc, target, val,
+            ));
         }
     });
 }
@@ -396,7 +439,10 @@ pub(super) fn cb_xo_bound_method_forward(
         for i in 0..argc {
             fwd.push(args.get(i as i32));
         }
-        rv_opt(&mut rv, orig.call(sc, recv, &fwd));
+        rv_opt(
+            &mut rv,
+            super::iframe_xo_wrap::call_xo_forwarded(sc, orig, recv, &fwd, false),
+        );
     });
 }
 
@@ -454,20 +500,45 @@ fn cb_xo_obj_proxy_get(
         }
         let receiver = args.get(2);
         let self_proxy = cfg.get_index(sc, 4);
-        let val_opt = if !bind_methods
-            && receiver.is_object()
-            && !self_proxy.is_some_and(|p| receiver.strict_equals(p))
-            && let Some(refl) = prop_obj(sc, sc.get_current_context().global(sc), "Reflect")
-        {
-            crate::webidl::core::value_families::call_method(
-                sc,
-                refl,
-                "get",
-                &[backing.into(), prop, receiver],
-            )
-        } else {
-            backing.get(sc, prop)
+        let (val_opt, caught_opt, terminating) = {
+            v8::tc_scope!(let tc, sc);
+            let v = if !bind_methods
+                && receiver.is_object()
+                && !self_proxy.is_some_and(|p| receiver.strict_equals(p))
+                && let Some(refl) = {
+                    let cg = tc.get_current_context().global(tc);
+                    prop_obj(tc, cg, "Reflect")
+                } {
+                crate::webidl::core::value_families::call_method(
+                    tc,
+                    refl,
+                    "get",
+                    &[backing.into(), prop, receiver],
+                )
+            } else {
+                backing.get(tc, prop)
+            };
+            if tc.has_terminated() || tc.is_execution_terminating() {
+                if tc.has_caught() {
+                    let _ = tc.rethrow();
+                }
+                (None, None, true)
+            } else if tc.has_caught() {
+                let ex = tc.exception();
+                diting_runtime::tc_reset_safe!(tc);
+                (None, ex, false)
+            } else {
+                (v, None, false)
+            }
         };
+        if terminating {
+            return;
+        }
+        if let Some(ex) = caught_opt {
+            let safe_ex = super::iframe_xo_wrap::re_realm_xo_error_val(sc, ex);
+            sc.throw_exception(safe_ex);
+            return;
+        }
         if let Some(val) = val_opt {
             if is_typeof_fn(sc, val)
                 && let Some(f) = as_fn(val)
@@ -490,7 +561,7 @@ fn cb_xo_obj_proxy_get(
                     return;
                 }
             }
-            rv.set(val);
+            rv.set(super::iframe_xo_wrap::re_realm_xo_val(sc, val, 0));
         }
     });
 }

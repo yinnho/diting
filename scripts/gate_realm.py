@@ -162,6 +162,154 @@ def scan_source(rel: str, src: str) -> list[tuple[str, int, str]]:
     return hits
 
 
+def _header_before_brace(src: str, open_brace: int) -> str:
+    """Return the statement/control header immediately preceding `{` at `open_brace`."""
+    i = open_brace - 1
+    paren = 0
+    while i >= 0:
+        ch = src[i]
+        if ch == ")":
+            paren += 1
+        elif ch == "(":
+            if paren == 0:
+                break
+            paren -= 1
+        elif paren == 0 and ch in ";{}":
+            break
+        i -= 1
+    return src[i + 1 : open_brace].strip()
+
+
+def _preceding_if_header(src: str, else_pos: int) -> str:
+    """Given the start of `else` (or `else if`), return the matching `if` header before it."""
+    j = else_pos - 1
+    while j >= 0 and src[j].isspace():
+        j -= 1
+    if j < 0 or src[j] != "}":
+        return ""
+    depth = 1
+    k = j - 1
+    while k >= 0 and depth > 0:
+        if src[k] == "}":
+            depth += 1
+        elif src[k] == "{":
+            depth -= 1
+            if depth == 0:
+                return _header_before_brace(src, k)
+        k -= 1
+    return ""
+
+
+def _tc_reset_is_guarded(clean: str, pos: int, var: str, back: str) -> bool:
+    """True only when `<var>.reset()` at `pos` is genuinely guarded against V8 termination.
+
+    Rejects:
+      - Unconditional `tc.reset()` after a mere `let cc = tc.can_continue();`
+      - `tc.reset()` placed AFTER a closed `if !tc.has_terminated() { ... }`
+      - `tc.reset()` placed INSIDE a positive `if tc.has_terminated() { ... }`
+    """
+    ev = re.escape(var)
+    term_pos = re.compile(
+        rf"(?<![!.])\b{ev}\.(?:has_terminated|is_execution_terminating)\s*\(\s*\)"
+        rf"|!\s*{ev}\.can_continue\s*\(\s*\)"
+    )
+    term_neg = re.compile(
+        rf"!\s*{ev}\.(?:has_terminated|is_execution_terminating)\s*\(\s*\)"
+        rf"|(?<![!.])\b{ev}\.can_continue\s*\(\s*\)"
+    )
+    term_vars = re.findall(
+        rf"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;]*\b{ev}\.(?:has_terminated|is_execution_terminating)\s*\(\s*\)",
+        back,
+    )
+    neg_var_res = [re.compile(rf"!\s*\b{re.escape(tv)}\b") for tv in term_vars]
+    pos_var_res = [re.compile(rf"(?<![!.])\b{re.escape(tv)}\b") for tv in term_vars]
+
+    def has_pos(text: str) -> bool:
+        return bool(term_pos.search(text)) or any(r.search(text) for r in pos_var_res)
+
+    def has_neg(text: str) -> bool:
+        return bool(term_neg.search(text)) or any(r.search(text) for r in neg_var_res)
+
+    # Walk outward across enclosing `{ ... }` blocks up to the enclosing `tc_scope!`.
+    enclosing_opens: list[int] = []
+    i = pos - 1
+    depth = 0
+    while i >= 0 and len(enclosing_opens) < 6:
+        ch = clean[i]
+        if ch == "}":
+            depth += 1
+        elif ch == "{":
+            if depth == 0:
+                enclosing_opens.append(i)
+            else:
+                depth -= 1
+        i -= 1
+
+    # 1. Check immediately enclosing headers and outer `if` / `else` / `.then` guards.
+    for idx, open_b in enumerate(enclosing_opens):
+        hdr = _header_before_brace(clean, open_b)
+        is_else = bool(re.match(r"^else\b", hdr))
+        # Reject resetting directly inside a positive `if tc.has_terminated() { ... }`.
+        if idx == 0 and not is_else and re.search(r"\bif\b", hdr):
+            if has_pos(hdr) and not has_neg(hdr):
+                return False
+        if has_neg(hdr):
+            return True
+        if is_else:
+            # Find the `else` token position directly before `open_b`.
+            else_idx = clean.rfind("else", max(0, open_b - len(hdr) - 8), open_b)
+            if else_idx >= 0:
+                prev_hdr = _preceding_if_header(clean, else_idx)
+                if prev_hdr and has_pos(prev_hdr) and not has_neg(prev_hdr):
+                    return True
+        # Stop climbing past the function signature or macro definition boundary.
+        if re.search(r"\bfn\s+[A-Za-z0-9_]+", hdr):
+            break
+
+    # 2. Check sibling early-exit guards (`if <term_pos> { ... return/break/continue ... }`)
+    #    earlier in any enclosing block up to `tc_scope!`.
+    for open_b in enclosing_opens:
+        prefix = clean[open_b + 1 : pos]
+        scan_i = 0
+        while scan_i < len(prefix):
+            m_if = re.search(r"\bif\b", prefix[scan_i:])
+            if not m_if:
+                break
+            if_start = scan_i + m_if.start()
+            # Find the `{` opening this `if`'s body (skipping nested parens).
+            j = if_start + 2
+            paren = 0
+            while j < len(prefix):
+                c = prefix[j]
+                if c == "(":
+                    paren += 1
+                elif c == ")":
+                    paren = max(0, paren - 1)
+                elif c == "{" and paren == 0:
+                    break
+                elif c in ";}" and paren == 0:
+                    j = len(prefix)
+                    break
+                j += 1
+            if j >= len(prefix) or prefix[j] != "{":
+                scan_i = if_start + 2
+                continue
+            cond = prefix[if_start + 2 : j]
+            close_b = gb.match_brace(prefix, j)
+            if close_b < 0:
+                break
+            body = prefix[j + 1 : close_b]
+            # Only an `if` that has already closed before `pos` AND exits control flow guards subsequent lines.
+            if has_pos(cond) and not has_neg(cond):
+                if re.search(r"\b(?:return|break|continue)\b", body):
+                    return True
+            scan_i = close_b + 1
+        if re.search(rf"tc_scope!\s*\(\s*let\s+(?:mut\s+)?{ev}\b", prefix):
+            break
+
+    return False
+
+
 def scan_tc_reset(rel: str, src: str) -> list[tuple[str, int, str]]:
     """R-TC-RESET: reject raw TryCatch `.reset()` calls that can swallow V8 termination."""
     if rel == "crates/diting_runtime/src/lib.rs":
@@ -181,12 +329,7 @@ def scan_tc_reset(rel: str, src: str) -> list[tuple[str, int, str]]:
         )
         if not is_tc:
             continue
-        near = "\n".join(lines[max(0, ln - 8) : ln])
-        if (
-            "has_terminated" in near
-            or "is_execution_terminating" in near
-            or "can_continue" in near
-        ):
+        if _tc_reset_is_guarded(clean, m.start(), var, back):
             continue
         hits.append(
             (
@@ -240,11 +383,35 @@ def run_self_test() -> int:
     assert any(r == "R-FAST-FALLBACK" for r, _, _ in scan_source("crates/diting_webidl/src/webidl/foo.rs", bad_fast))
     assert not scan_source("crates/diting_webidl/src/webidl/foo.rs", ok_fast)
 
-    # 4. R-TC-RESET catches raw TryCatch.reset(), allows tc_reset_safe! and guarded reset.
+    # 4. R-TC-RESET catches raw TryCatch.reset() (including unguarded `let cc = tc.can_continue()`,
+    #    reset after a closed `!has_terminated()` block, and reset inside positive `if has_terminated()`),
+    #    while allowing genuinely guarded resets.
     bad_tc = (
         "fn f(scope: &mut S) {\n"
         "  v8::tc_scope!(let tc, scope);\n"
         "  if tc.has_caught() { tc.reset(); }\n"
+        "}\n"
+    )
+    bad_tc_cc = (
+        "fn f(scope: &mut S) {\n"
+        "  v8::tc_scope!(let tc, scope);\n"
+        "  let cc = tc.can_continue();\n"
+        "  if tc.has_caught() { tc.reset(); }\n"
+        "}\n"
+    )
+    bad_tc_after_if = (
+        "fn f(scope: &mut S) {\n"
+        "  v8::tc_scope!(let tc, scope);\n"
+        "  if tc.has_caught() {\n"
+        "    if !tc.has_terminated() { log(); }\n"
+        "    tc.reset();\n"
+        "  }\n"
+        "}\n"
+    )
+    bad_tc_pos = (
+        "fn f(scope: &mut S) {\n"
+        "  v8::tc_scope!(let tc, scope);\n"
+        "  if tc.has_terminated() { tc.reset(); return; }\n"
         "}\n"
     )
     ok_tc = (
@@ -253,10 +420,32 @@ def run_self_test() -> int:
         "  if tc.has_caught() && !tc.has_terminated() { tc.reset(); }\n"
         "}\n"
     )
+    ok_tc_early = (
+        "fn f(scope: &mut S) {\n"
+        "  v8::tc_scope!(let tc, scope);\n"
+        "  if tc.has_terminated() { return; }\n"
+        "  if tc.has_caught() { tc.reset(); }\n"
+        "}\n"
+    )
+    ok_tc_else = (
+        "fn f(scope: &mut S) {\n"
+        "  v8::tc_scope!(let tc, scope);\n"
+        "  if tc.has_terminated() || tc.is_execution_terminating() {\n"
+        "    return;\n"
+        "  } else {\n"
+        "    tc.reset();\n"
+        "  }\n"
+        "}\n"
+    )
     assert any(r == "R-TC-RESET" for r, _, _ in scan_tc_reset("crates/diting_js/src/foo.rs", bad_tc))
+    assert any(r == "R-TC-RESET" for r, _, _ in scan_tc_reset("crates/diting_js/src/foo.rs", bad_tc_cc))
+    assert any(r == "R-TC-RESET" for r, _, _ in scan_tc_reset("crates/diting_js/src/foo.rs", bad_tc_after_if))
+    assert any(r == "R-TC-RESET" for r, _, _ in scan_tc_reset("crates/diting_js/src/foo.rs", bad_tc_pos))
     assert not scan_tc_reset("crates/diting_js/src/foo.rs", ok_tc)
+    assert not scan_tc_reset("crates/diting_js/src/foo.rs", ok_tc_early)
+    assert not scan_tc_reset("crates/diting_js/src/foo.rs", ok_tc_else)
 
-    print("ok   realm gate self-test: 8/8 cases")
+    print("ok   realm gate self-test: 13/13 cases")
     return 0
 
 

@@ -1245,12 +1245,16 @@ pub fn eval_dedicated_classic_top_level(
             Some(&origin),
         );
         if s.is_none() || tc.has_caught() {
-            if !tc.has_terminated()
-                && let Some(ex) = tc.exception()
-            {
+            if tc.has_terminated() || tc.is_execution_terminating() {
+                if tc.has_caught() {
+                    let _ = tc.rethrow();
+                }
+                return false;
+            }
+            if let Some(ex) = tc.exception() {
                 log_console_error(tc, global, ex);
             }
-            tc.reset();
+            diting_runtime::tc_reset_safe!(tc);
             None
         } else {
             s

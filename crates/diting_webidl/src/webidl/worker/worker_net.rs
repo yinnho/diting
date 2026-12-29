@@ -680,9 +680,8 @@ pub fn start_dedicated_worker_cdp_eval(
             .and_then(|sc| sc.run(tc))
     };
 
-    if tc.has_terminated() {
-        tc.reset();
-        cdp_restore_console(tc, state);
+    if tc.has_terminated() || tc.is_execution_terminating() {
+        let _ = tc.rethrow();
         return Err("Execution was terminated".to_string());
     }
     if tc.has_caught() {

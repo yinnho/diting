@@ -694,6 +694,14 @@ impl HttpClient {
         Some(proxy)
     }
 
+    async fn direct_client_respecting_tls(&self) -> Arc<Client> {
+        if self.ignore_cert_errors() {
+            self.get_insecure_direct_client_arc().await
+        } else {
+            self.get_direct_client().await
+        }
+    }
+
     /// The plain client this request should use (context-scoped, tied to
     /// this browser context). Cloning a `Client` is cheap — it shares
     /// the underlying connection pool — so callers that need an owned handle
@@ -702,13 +710,13 @@ impl HttpClient {
     pub async fn request_client(&self, url: &str) -> Client {
         match url::Url::parse(url) {
             Ok(u) => (*self.get_client_for(&u).await.0).clone(),
-            Err(_) => (*self.get_direct_client().await).clone(),
+            Err(_) => (*self.direct_client_respecting_tls().await).clone(),
         }
     }
 
     /// Return the direct (non-proxy, `SsrfGuardResolver`-protected) client.
     pub async fn direct_request_client(&self) -> Client {
-        (*self.get_direct_client().await).clone()
+        (*self.direct_client_respecting_tls().await).clone()
     }
 
     /// Per-hop SSRF-vetted request client: explicit operator proxies pass
@@ -726,7 +734,7 @@ impl HttpClient {
                     message: "net::ERR_INTERNET_DISCONNECTED".to_string(),
                 });
             }
-            return Ok((*self.get_direct_client().await).clone());
+            return Ok((*self.direct_client_respecting_tls().await).clone());
         };
         self.check_offline(&u)?;
         let allow_priv = self.effective_allow_private_network();
@@ -745,8 +753,8 @@ impl HttpClient {
         }
         if self.proxy_url.is_some() || self.auto_proxy_disabled() {
             // Explicitly bypassed by `proxy_bypass_list` or strict direct (`use_proxy: false`):
-            // always go direct and never fall back to auto-proxy.
-            return Ok((*self.get_direct_client().await).clone());
+            // always go direct, honor `ignore_cert_errors`, and never fall back to auto-proxy.
+            return Ok((*self.direct_client_respecting_tls().await).clone());
         }
         let (client, via_proxy) = self.get_client_for(&u).await;
         if !via_proxy {
@@ -755,7 +763,9 @@ impl HttpClient {
         match ssrf::pre_vet_auto_proxy_host(&u, allow_priv).await {
             ssrf::AutoProxyVet::Allowed => Ok((*client).clone()),
             ssrf::AutoProxyVet::Blocked(msg) => Err(NetError::Network(msg)),
-            ssrf::AutoProxyVet::DeferredDns => Ok((*self.get_direct_client().await).clone()),
+            ssrf::AutoProxyVet::DeferredDns => {
+                Ok((*self.direct_client_respecting_tls().await).clone())
+            }
         }
     }
 
@@ -1491,5 +1501,69 @@ mod memory_cache_tests {
         let vs = client.take_sandbox_violations();
         assert_eq!(vs.len(), 1);
         assert!(vs[0].contains("https://example.com/api"));
+    }
+
+    #[tokio::test]
+    async fn request_client_vetted_honors_ignore_cert_errors_under_strict_direct_and_bypass() {
+        // 1. Strict direct (`use_proxy: false` -> `auto_proxy_disabled`) + `ignore_cert_errors = true`
+        let mut strict_direct = HttpClient::new();
+        strict_direct.fresh_pool = true;
+        strict_direct.set_disable_auto_proxy(true);
+        strict_direct.set_ignore_cert_errors(true);
+        let _ = strict_direct
+            .request_client_vetted("https://self-signed.example/api")
+            .await
+            .expect("strict direct vetted client must succeed");
+        assert!(
+            strict_direct.insecure_direct_client.initialized(),
+            "strict direct with ignore_cert_errors must use insecure_direct_client"
+        );
+        assert!(
+            !strict_direct.direct_client.initialized(),
+            "strict direct with ignore_cert_errors must not build verifying direct_client"
+        );
+        assert!(
+            !strict_direct.auto_proxy_client.initialized(),
+            "strict direct must never fall back to auto-proxy"
+        );
+
+        // 2. Explicit proxy + matching `proxy_bypass_list` + `ignore_cert_errors = true`
+        let mut bypassed = HttpClient::new();
+        bypassed.fresh_pool = true;
+        bypassed.proxy_url = Some("http://127.0.0.1:8888".to_string());
+        bypassed.set_proxy_bypass_list(Some("*.internal.test,direct.example".to_string()));
+        bypassed.set_ignore_cert_errors(true);
+        let _ = bypassed
+            .request_client_vetted("https://api.internal.test/health")
+            .await
+            .expect("bypassed host vetted client must succeed");
+        assert!(
+            bypassed.insecure_direct_client.initialized(),
+            "proxy_bypass_list match with ignore_cert_errors must use insecure_direct_client"
+        );
+        assert!(
+            !bypassed.direct_client.initialized(),
+            "proxy_bypass_list match with ignore_cert_errors must not build verifying direct_client"
+        );
+        assert!(
+            !bypassed.insecure_client.initialized(),
+            "proxy_bypass_list match must not use proxied insecure_client"
+        );
+        assert!(
+            !bypassed.auto_proxy_client.initialized(),
+            "proxy_bypass_list match must never fall back to auto-proxy"
+        );
+
+        // 3. Control: verifying direct client used when `ignore_cert_errors = false`
+        let mut verifying = HttpClient::new();
+        verifying.fresh_pool = true;
+        verifying.set_disable_auto_proxy(true);
+        let _ = verifying
+            .request_client_vetted("https://verified.example/api")
+            .await
+            .expect("verifying direct client must succeed");
+        assert!(verifying.direct_client.initialized());
+        assert!(!verifying.insecure_direct_client.initialized());
+        assert!(!verifying.auto_proxy_client.initialized());
     }
 }

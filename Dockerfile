@@ -14,7 +14,7 @@ COPY rust-toolchain.toml Cargo.toml Cargo.lock README.md ./
 COPY crates ./crates
 COPY config ./config
 COPY templates ./templates
-COPY web/live.html web/qr-live.html ./web/
+COPY web/live.html web/qr-live.html web/ui-preview.html ./web/
 COPY workflow/README.md ./workflow/
 
 RUN CARGO_BUILD_JOBS=2 cargo build --release --locked -p diting-browser --features stealth,screenshot

@@ -8015,3 +8015,75 @@ async fn cross_origin_iframe_renders_fetched_img_bitmap_not_grey_placeholder() {
     );
     srv_b.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn accept_language_nul_does_not_panic_and_two_pages_keep_independent_intl_locales() {
+    let _g = net_test_guard();
+    let port = local_http_server(vec![
+        ("/a", 200, "<html><body>page-a</body></html>".into()),
+        ("/b", 200, "<html><body>page-b</body></html>".into()),
+    ]);
+    let url_a = format!("http://127.0.0.1:{port}/a");
+    let url_b = format!("http://127.0.0.1:{port}/b");
+
+    let mut page_fr = test_page();
+    let mut page_ja = test_page();
+
+    // Embedded NUL in `acceptLanguage` must be sanitized and never panic on navigation.
+    page_fr
+        .set_user_agent_override("", Some("fr-FR\0,fr;q=0.9"), None)
+        .await;
+    page_fr
+        .navigate(&url_a)
+        .await
+        .expect("navigation with NUL-sanitized acceptLanguage must succeed");
+
+    // Second page navigates with a distinct locale; `init_js` must bind per-realm
+    // without clobbering `page_fr`'s Intl default locale via process-global ICU mutation.
+    page_ja
+        .set_user_agent_override("", Some("ja-JP,ja;q=0.9"), None)
+        .await;
+    page_ja
+        .navigate(&url_b)
+        .await
+        .expect("second page navigation must succeed");
+
+    assert_eq!(
+        page_fr.evaluate("navigator.language"),
+        serde_json::json!("fr-FR")
+    );
+    assert_eq!(
+        page_fr.evaluate("Intl.DateTimeFormat().resolvedOptions().locale"),
+        serde_json::json!("fr-FR")
+    );
+    assert_eq!(
+        page_ja.evaluate("navigator.language"),
+        serde_json::json!("ja-JP")
+    );
+    assert_eq!(
+        page_ja.evaluate("Intl.DateTimeFormat().resolvedOptions().locale"),
+        serde_json::json!("ja-JP")
+    );
+
+    // Rebuilding `page_ja`'s realm (top of this thread's V8 isolate stack)
+    // must keep both pages' per-realm Intl locales intact and independent.
+    page_ja.navigate(&url_a).await.unwrap();
+    assert_eq!(
+        page_fr.evaluate("Intl.DateTimeFormat().resolvedOptions().locale"),
+        serde_json::json!("fr-FR")
+    );
+    assert_eq!(
+        page_ja.evaluate("Intl.DateTimeFormat().resolvedOptions().locale"),
+        serde_json::json!("ja-JP")
+    );
+
+    // Drop `page_ja` before rebuilding `page_fr` to preserve V8's per-thread
+    // LIFO `OwnedIsolate` drop order, then verify pure-NUL `acceptLanguage`
+    // falls back safely without panicking.
+    drop(page_ja);
+    page_fr.set_user_agent_override("", Some("\0"), None).await;
+    page_fr
+        .navigate(&url_a)
+        .await
+        .expect("pure-NUL acceptLanguage must not panic");
+}

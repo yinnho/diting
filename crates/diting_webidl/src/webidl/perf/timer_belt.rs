@@ -162,14 +162,20 @@ fn recover_mt_termination_in(
                     }
                 }
                 let cc = tc.can_continue();
-                let ex = if tc.has_caught() {
+                let terminating = tc.has_terminated() || tc.is_execution_terminating() || !cc;
+                let ex = if terminating {
+                    if tc.has_caught() {
+                        let _ = tc.rethrow();
+                    }
+                    None
+                } else if tc.has_caught() {
                     let ex = tc.exception();
-                    tc.reset();
+                    diting_runtime::tc_reset_safe!(tc);
                     ex
                 } else {
                     None
                 };
-                (ex, cc)
+                (ex, !terminating)
             };
             if !can_cont || scope.is_execution_terminating() {
                 return;

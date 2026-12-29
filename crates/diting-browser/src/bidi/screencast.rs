@@ -28,7 +28,11 @@ type ScreencastFrameBuffer = Arc<std::sync::Mutex<Vec<(u32, u32, Vec<u8>)>>>;
 pub(crate) struct BidiScreencast {
     pub context_id: String,
     pub engine_session: String,
+    /// User-facing path returned by `startScreencast` / `stopScreencast`.
     pub path: PathBuf,
+    /// Canonicalized target path inside the validated destination root used for
+    /// all filesystem I/O.
+    pub canon_path: PathBuf,
     pub mime_type: String,
     pub target_width: Option<u32>,
     pub target_height: Option<u32>,
@@ -162,6 +166,46 @@ async fn capture_one_frame(_engine_session: &str) -> Option<(u32, u32, Vec<u8>)>
     None
 }
 
+/// Atomically write fallback WebM bytes to a brand-new sibling file via
+/// `O_CREAT | O_EXCL | O_NOFOLLOW` and rename over `target` so a replaced
+/// symlink at `target` is never followed.
+fn write_file_nofollow_atomic(
+    canon_parent: &Path,
+    target: &Path,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let tmp = canon_parent.join(format!(".diting-sc-tmp-{}.{ext}", uuid::Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing non-regular screencast target",
+            ));
+        }
+        file.write_all(bytes)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to write screencast: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to finalize screencast: {e}"));
+    }
+    Ok(())
+}
+
 /// Encode captured RGBA frames to WebM or MP4 via `ffmpeg` when present,
 /// falling back to a valid minimal EBML/WebM container carrying exact video dimensions.
 fn write_screencast_file(
@@ -172,12 +216,34 @@ fn write_screencast_file(
     req_w: Option<u32>,
     req_h: Option<u32>,
 ) -> Result<(), String> {
+    // Re-validate parent directory containment before writing to close TOCTOU.
+    let parent = path
+        .parent()
+        .ok_or_else(|| "screencast path has no parent directory".to_string())?;
+    let canon_parent =
+        std::fs::canonicalize(parent).map_err(|e| format!("invalid screencast directory: {e}"))?;
+    let canon_parent_str = canon_parent
+        .to_str()
+        .ok_or_else(|| "invalid screencast directory".to_string())?;
+    crate::server::validate_download_dir(canon_parent_str)?;
+    let fname = path
+        .file_name()
+        .ok_or_else(|| "screencast path has no filename".to_string())?;
+    let canon_target = canon_parent.join(fname);
+    // Refuse if the placeholder file was replaced with a symlink after creation.
+    if let Ok(meta) = std::fs::symlink_metadata(&canon_target)
+        && meta.file_type().is_symlink()
+    {
+        return Err("refusing to overwrite symlink screencast target".to_string());
+    }
+
     let (src_w, src_h) = frames
         .first()
         .map(|(w, h, _)| (*w, *h))
         .unwrap_or((640, 360));
     let (mut tw, mut th) = resolve_target_dims(src_w, src_h, req_w, req_h);
     let is_mp4 = mime_type.starts_with("video/mp4");
+    let ext = if is_mp4 { "mp4" } else { "webm" };
     if is_mp4 {
         if tw % 2 != 0 {
             tw = tw.saturating_add(1).min(4096);
@@ -199,13 +265,27 @@ fn write_screencast_file(
         out
     };
 
-    if try_ffmpeg_encode(path, is_mp4, fps.clamp(1, 60), tw, th, &scaled).is_ok() {
-        return Ok(());
+    // Encode into a brand-new sibling path with `-n` (never follow/overwrite an
+    // existing target) and atomically rename over `canon_target`.
+    let tmp_enc = canon_parent.join(format!(".diting-sc-enc-{}.{ext}", uuid::Uuid::new_v4()));
+    if try_ffmpeg_encode(&tmp_enc, is_mp4, fps.clamp(1, 60), tw, th, &scaled).is_ok() {
+        if let Ok(meta) = std::fs::symlink_metadata(&canon_target)
+            && meta.file_type().is_symlink()
+        {
+            let _ = std::fs::remove_file(&tmp_enc);
+            return Err("refusing to overwrite symlink screencast target".to_string());
+        }
+        if std::fs::rename(&tmp_enc, &canon_target).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp_enc);
+    } else {
+        let _ = std::fs::remove_file(&tmp_enc);
     }
 
     // Fallback: write a minimal valid EBML/WebM header declaring exact PixelWidth/PixelHeight.
     let bytes = build_minimal_webm(tw, th);
-    std::fs::write(path, bytes).map_err(|e| format!("failed to write screencast: {e}"))
+    write_file_nofollow_atomic(&canon_parent, &canon_target, ext, &bytes)
 }
 
 fn try_ffmpeg_encode(
@@ -219,11 +299,14 @@ fn try_ffmpeg_encode(
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    if !path.is_absolute() {
+        return Err("ffmpeg output path must be absolute".to_string());
+    }
     let size_arg = format!("{width}x{height}");
     let fps_arg = fps.to_string();
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
-        "-y",
+        "-n",
         "-loglevel",
         "error",
         "-f",
@@ -264,8 +347,17 @@ fn try_ffmpeg_encode(
             "webm",
         ]);
     }
-    cmd.arg(path)
-        .stdin(Stdio::piped())
+    #[cfg(unix)]
+    {
+        let mut out_arg = std::ffi::OsString::from("file:");
+        out_arg.push(path.as_os_str());
+        cmd.arg(out_arg);
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.arg(path);
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
@@ -289,9 +381,9 @@ fn try_ffmpeg_encode(
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    let meta = std::fs::metadata(path).map_err(|e| format!("stat failed: {e}"))?;
-    if meta.len() == 0 {
-        return Err("ffmpeg produced empty output".to_string());
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("stat failed: {e}"))?;
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Err("ffmpeg produced empty or non-regular output".to_string());
     }
     Ok(())
 }
@@ -388,18 +480,29 @@ pub(crate) async fn handle_start_screencast(
     }
     let (mime_type, ext) = normalize_mime_type(mime_raw)?;
 
-    let folder: PathBuf = if let Some(dir_str) = dest_folder_opt {
-        let pb = PathBuf::from(dir_str);
-        let meta = std::fs::metadata(&pb)
-            .map_err(|_| bad_arg(format!("destinationFolder does not exist: {dir_str}")))?;
-        if !meta.is_dir() {
-            return Err(bad_arg(format!(
-                "destinationFolder is not a directory: {dir_str}"
-            )));
-        }
-        pb
+    let (display_folder, canon_folder): (PathBuf, PathBuf) = if let Some(dir_str) = dest_folder_opt
+    {
+        let dir_owned = dir_str.to_string();
+        let validated = tokio::task::spawn_blocking(move || {
+            // Validate root containment FIRST (before any `fs::metadata` probe)
+            // so out-of-sandbox paths never leak host existence and always
+            // return a uniform `invalid argument` error.
+            let canon = crate::server::validate_download_dir(&dir_owned)?;
+            let meta = std::fs::metadata(&canon)
+                .map_err(|_| format!("destinationFolder does not exist: {dir_owned}"))?;
+            if !meta.is_dir() {
+                return Err(format!("destinationFolder is not a directory: {dir_owned}"));
+            }
+            Ok(canon)
+        })
+        .await
+        .map_err(|_| BidiError::unknown_error("destinationFolder validation failed"))?
+        .map_err(bad_arg)?;
+        (PathBuf::from(dir_str), validated)
     } else {
-        std::env::temp_dir()
+        let tmp = std::env::temp_dir();
+        let canon = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+        (tmp, canon)
     };
 
     let ctx = resolve_context(hub, sid, cid).await?;
@@ -410,14 +513,30 @@ pub(crate) async fn handle_start_screencast(
     }
 
     let screencast_id = uuid::Uuid::new_v4().to_string();
-    let file_path = folder.join(format!("diting-screencast-{screencast_id}.{ext}"));
-    // Create the target file immediately so callers inspecting `os.path.exists(result["path"])`
-    // before `stopScreencast` observe a real path.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&file_path)
-        .map_err(|e| BidiError::unknown_error(format!("failed to create screencast file: {e}")))?;
+    let filename = format!("diting-screencast-{screencast_id}.{ext}");
+    let file_path = display_folder.join(&filename);
+    let canon_path = canon_folder.join(&filename);
+    // Create the target file immediately with O_CREAT|O_EXCL|O_NOFOLLOW inside
+    // the validated canonical folder so callers inspecting `os.path.exists(result["path"])`
+    // before `stopScreencast` observe a real path without following symlinks.
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(&canon_path).map_err(|e| {
+            BidiError::unknown_error(format!("failed to create screencast file: {e}"))
+        })?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(&canon_path);
+            return Err(BidiError::unknown_error(
+                "refusing non-regular screencast file target",
+            ));
+        }
+    }
 
     let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
     if let Some(first) = capture_one_frame(&ctx.engine_session).await
@@ -449,10 +568,12 @@ pub(crate) async fn handle_start_screencast(
     });
 
     let path_str = file_path.to_string_lossy().into_owned();
+    let cleanup_path = canon_path.clone();
     let entry = BidiScreencast {
         context_id: ctx.context_id,
         engine_session: ctx.engine_session,
         path: file_path,
+        canon_path,
         mime_type,
         target_width: req_w,
         target_height: req_h,
@@ -481,7 +602,7 @@ pub(crate) async fn handle_start_screencast(
         }
     };
     if let Err(e) = inserted {
-        let _ = std::fs::remove_file(&path_str);
+        let _ = std::fs::remove_file(&cleanup_path);
         return Err(e);
     }
 
@@ -534,17 +655,19 @@ pub(crate) async fn handle_stop_screencast(
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
-    let path = entry.path.clone();
-    let path_str = path.to_string_lossy().into_owned();
+    let path_str = entry.path.to_string_lossy().into_owned();
+    let canon_path = entry.canon_path.clone();
     let mime = entry.mime_type.clone();
     let fps = entry.fps;
     let rw = entry.target_width;
     let rh = entry.target_height;
 
-    tokio::task::spawn_blocking(move || write_screencast_file(&path, &mime, fps, &frames, rw, rh))
-        .await
-        .map_err(|e| BidiError::unknown_error(format!("screencast encode task failed: {e}")))?
-        .map_err(BidiError::unknown_error)?;
+    tokio::task::spawn_blocking(move || {
+        write_screencast_file(&canon_path, &mime, fps, &frames, rw, rh)
+    })
+    .await
+    .map_err(|e| BidiError::unknown_error(format!("screencast encode task failed: {e}")))?
+    .map_err(BidiError::unknown_error)?;
 
     Ok(json!({ "path": path_str }))
 }
@@ -582,5 +705,45 @@ mod tests {
         let bytes = build_minimal_webm(320, 240);
         assert!(bytes.len() > 30);
         assert_eq!(&bytes[0..4], &[0x1a, 0x45, 0xdf, 0xa3]);
+    }
+
+    #[test]
+    fn write_screencast_file_refuses_symlinks_and_outside_paths() {
+        if !diting::diting_net::client::allow_file_access() {
+            assert!(
+                write_screencast_file(
+                    Path::new("/etc/diting-should-not-write.webm"),
+                    "video/webm",
+                    10,
+                    &[],
+                    Some(64),
+                    Some(64),
+                )
+                .is_err()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let victim = dir.path().join("victim.txt");
+            std::fs::write(&victim, b"untouched").unwrap();
+            let link = dir.path().join("screencast.webm");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(
+                write_screencast_file(&link, "video/webm", 10, &[], Some(64), Some(64)).is_err()
+            );
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+
+            // Normal regular target inside temp_dir succeeds.
+            let ok_target = dir.path().join("good.webm");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&ok_target)
+                .unwrap();
+            write_screencast_file(&ok_target, "video/webm", 10, &[], Some(64), Some(64)).unwrap();
+            assert!(std::fs::metadata(&ok_target).unwrap().len() > 30);
+        }
     }
 }

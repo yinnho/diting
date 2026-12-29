@@ -34,8 +34,10 @@ pub(crate) fn throw_xo_sec_err(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     let inc = active_incumbent_window(scope, global);
     let po = window_origin(scope, global, inc, "null");
     let msg = format!("Blocked a frame with origin \"{po}\" from accessing a cross-origin frame.");
-    let exc = new_dom_exception(scope, &msg, "SecurityError");
-    scope.throw_exception(exc);
+    let caller_ctx = super::iframe_xo_wrap::xo_caller_context(scope, global);
+    let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+    let exc = new_dom_exception(cscope, &msg, "SecurityError");
+    cscope.throw_exception(exc);
 }
 
 pub(crate) fn is_same_origin_with_host(

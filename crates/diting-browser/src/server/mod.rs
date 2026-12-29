@@ -75,7 +75,7 @@ pub use search::{SearchError, do_search};
 pub(crate) use search::{do_search_with_registry, do_search_with_registry_and_plugins};
 pub(crate) use validation::{
     CookieValidationError, is_http_or_https, validate_cookie_fields, validate_cookie_syntax,
-    validate_nav_url, validate_url_framing,
+    validate_download_dir, validate_nav_url, validate_url_framing,
 };
 
 /// Bounded TTL cache shared by `/fetch` and `/search`.

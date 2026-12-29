@@ -53,7 +53,12 @@ macro_rules! webidl_cb {
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident) { $($body:tt)* }) => {
         $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
             // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
-            ::v8::callback_scope!(unsafe $scope, info);
+            ::v8::callback_scope!(unsafe __cb_scope, info);
+            // Coerce `PinnedRef<CallbackScope>` -> `&mut v8::PinScope` (`HandleScope`)
+            // so nested `v8::ContextScope::new($scope, ctx)` clears cached context
+            // (working around `rusty_v8 158.1.0` `CallbackScope::clear_cached_context` no-op).
+            #[allow(unused_variables)]
+            let $scope: &mut ::v8::PinScope<'_, '_> = &mut *__cb_scope;
             $($body)*
         });
     };
@@ -61,7 +66,9 @@ macro_rules! webidl_cb {
         $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
             let mut $rv = ::v8::ReturnValue::<::v8::Value>::from_function_callback_info(info);
             // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
-            ::v8::callback_scope!(unsafe $scope, info);
+            ::v8::callback_scope!(unsafe __cb_scope, info);
+            #[allow(unused_variables)]
+            let $scope: &mut ::v8::PinScope<'_, '_> = &mut *__cb_scope;
             $($body)*
         });
     };
@@ -71,7 +78,9 @@ macro_rules! webidl_cb {
             let $args =
                 ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
             // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
-            ::v8::callback_scope!(unsafe $scope, info);
+            ::v8::callback_scope!(unsafe __cb_scope, info);
+            #[allow(unused_variables)]
+            let $scope: &mut ::v8::PinScope<'_, '_> = &mut *__cb_scope;
             $($body)*
         });
     };
@@ -82,14 +91,17 @@ macro_rules! webidl_cb {
                 ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
             let mut $rv = ::v8::ReturnValue::<::v8::Value>::from_function_callback_info(info);
             // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
-            ::v8::callback_scope!(unsafe $scope, info);
+            ::v8::callback_scope!(unsafe __cb_scope, info);
+            #[allow(unused_variables)]
+            let $scope: &mut ::v8::PinScope<'_, '_> = &mut *__cb_scope;
             $($body)*
         });
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident, $global:ident, _) { $($body:tt)* }) => {
         $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
             // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
-            ::v8::callback_scope!(unsafe $scope, info);
+            ::v8::callback_scope!(unsafe __cb_scope, info);
+            let $scope: &mut ::v8::PinScope<'_, '_> = &mut *__cb_scope;
             let $global = $scope.get_current_context().global($scope);
             $($body)*
         });
@@ -98,7 +110,8 @@ macro_rules! webidl_cb {
         $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
             let mut $rv = ::v8::ReturnValue::<::v8::Value>::from_function_callback_info(info);
             // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
-            ::v8::callback_scope!(unsafe $scope, info);
+            ::v8::callback_scope!(unsafe __cb_scope, info);
+            let $scope: &mut ::v8::PinScope<'_, '_> = &mut *__cb_scope;
             let $global = $scope.get_current_context().global($scope);
             $($body)*
         });
@@ -109,7 +122,8 @@ macro_rules! webidl_cb {
             let $args =
                 ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
             // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
-            ::v8::callback_scope!(unsafe $scope, info);
+            ::v8::callback_scope!(unsafe __cb_scope, info);
+            let $scope: &mut ::v8::PinScope<'_, '_> = &mut *__cb_scope;
             let $global = $scope.get_current_context().global($scope);
             $($body)*
         });
@@ -121,7 +135,8 @@ macro_rules! webidl_cb {
                 ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
             let mut $rv = ::v8::ReturnValue::<::v8::Value>::from_function_callback_info(info);
             // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
-            ::v8::callback_scope!(unsafe $scope, info);
+            ::v8::callback_scope!(unsafe __cb_scope, info);
+            let $scope: &mut ::v8::PinScope<'_, '_> = &mut *__cb_scope;
             let $global = $scope.get_current_context().global($scope);
             $($body)*
         });

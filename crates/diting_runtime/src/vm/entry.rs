@@ -475,16 +475,18 @@ impl Vm {
     /// Run a closure inside this VM's V8 scope while holding `ActiveJsGuard`
     /// so the watchdog recognizes JS execution is active.
     pub fn with_active_js_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R) -> R {
+        let active_js_depth = self.active_js_depth.clone();
         let active_js = self.active_js.clone();
-        let _active = ActiveJsGuard::new(&active_js);
+        let _active = ActiveJsGuard::new(&active_js_depth, &active_js);
         self.with_scope(f)
     }
 
     /// Assign `globalThis.__documentReadyState__ = state` natively (fires the
     /// lifecycle setter without compiling JS).
     pub fn set_ready_state(&mut self, state: &str) {
+        let active_js_depth = self.active_js_depth.clone();
         let active_js = self.active_js.clone();
-        let _active = ActiveJsGuard::new(&active_js);
+        let _active = ActiveJsGuard::new(&active_js_depth, &active_js);
         self.with_scope(|scope| set_ready_state_in(scope, state));
     }
 
@@ -497,8 +499,9 @@ impl Vm {
         bubbles: bool,
         cancelable: bool,
     ) {
+        let active_js_depth = self.active_js_depth.clone();
         let active_js = self.active_js.clone();
-        let _active = ActiveJsGuard::new(&active_js);
+        let _active = ActiveJsGuard::new(&active_js_depth, &active_js);
         self.with_scope(|scope| {
             dispatch_lifecycle_event_in(scope, target, event_type, bubbles, cancelable)
         });
@@ -506,8 +509,9 @@ impl Vm {
 
     /// Invoke a zero-arg helper on `globalThis` if present and callable.
     pub fn call_global_void(&mut self, fn_name: &str) {
+        let active_js_depth = self.active_js_depth.clone();
         let active_js = self.active_js.clone();
-        let _active = ActiveJsGuard::new(&active_js);
+        let _active = ActiveJsGuard::new(&active_js_depth, &active_js);
         self.with_scope(|scope| call_global_void_in(scope, fn_name));
     }
 

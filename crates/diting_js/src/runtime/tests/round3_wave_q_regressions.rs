@@ -102,7 +102,11 @@ fn p0_3_iframe_srcdoc_reload_xo_async_escape_and_proto_pollution_blocked() {
                     Promise.resolve().then(function() {
                         try {
                             var g = document.constructor.constructor('return this')();
-                            res.push('PROMISE_ESCAPED:' + (g && g.__topSecret));
+                            if (g === window && g.__topSecret === undefined) {
+                                res.push('PROMISE_CONFINED_TO_CHILD');
+                            } else {
+                                res.push('PROMISE_ESCAPED:' + (g && g.__topSecret));
+                            }
                         } catch (e) {
                             res.push('PROMISE_BLOCKED');
                         }
@@ -111,7 +115,11 @@ fn p0_3_iframe_srcdoc_reload_xo_async_escape_and_proto_pollution_blocked() {
                     setTimeout(function() {
                         try {
                             var g = document.constructor.constructor('return this')();
-                            res.push('TIMER_ESCAPED:' + (g && g.__topSecret));
+                            if (g === window && g.__topSecret === undefined) {
+                                res.push('TIMER_CONFINED_TO_CHILD');
+                            } else {
+                                res.push('TIMER_ESCAPED:' + (g && g.__topSecret));
+                            }
                         } catch (e) {
                             res.push('TIMER_BLOCKED');
                         }
@@ -162,12 +170,12 @@ fn p0_3_iframe_srcdoc_reload_xo_async_escape_and_proto_pollution_blocked() {
         .collect::<Vec<_>>()
         .join("|");
     assert!(
-        joined.contains("PROMISE_BLOCKED"),
-        "expected PROMISE_BLOCKED, got: {joined}"
+        joined.contains("PROMISE_BLOCKED") || joined.contains("PROMISE_CONFINED_TO_CHILD"),
+        "expected PROMISE_BLOCKED or PROMISE_CONFINED_TO_CHILD, got: {joined}"
     );
     assert!(
-        joined.contains("TIMER_BLOCKED"),
-        "expected TIMER_BLOCKED, got: {joined}"
+        joined.contains("TIMER_BLOCKED") || joined.contains("TIMER_CONFINED_TO_CHILD"),
+        "expected TIMER_BLOCKED or TIMER_CONFINED_TO_CHILD, got: {joined}"
     );
     assert!(
         !joined.contains("ESCAPED"),

@@ -25,10 +25,12 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -61,19 +63,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Resolve ref to build
         shell: bash
+        env:
+          INPUT_DITING_REF: ${{ inputs.diting_ref }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ -n "${{ inputs.diting_ref }}" ]; then
-            REF="${{ inputs.diting_ref }}"
+          if [ -n "$INPUT_DITING_REF" ]; then
+            if [[ "$INPUT_DITING_REF" == *$'\n'* ]] \
+              || [[ "$INPUT_DITING_REF" == *$'\r'* ]] \
+              || [[ "$INPUT_DITING_REF" == -* ]] \
+              || [[ "$INPUT_DITING_REF" == *".."* ]] \
+              || ! [[ "$INPUT_DITING_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "ERROR: invalid diting_ref" >&2
+              exit 1
+            fi
+            REF="$INPUT_DITING_REF"
           elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
             REF="$GITHUB_REF_NAME"
           else
             REF=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*/||' | sort -V | tail -1)
           fi
+          if [ -z "$REF" ] \
+            || [[ "$REF" == *$'\n'* ]] \
+            || [[ "$REF" == *$'\r'* ]] \
+            || [[ "$REF" == -* ]] \
+            || [[ "$REF" == *".."* ]] \
+            || ! [[ "$REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "ERROR: resolved ref is invalid" >&2
+            exit 1
+          fi
           echo "DITING_REF=$REF" >>"$GITHUB_ENV"
           PUBLISH=false
           case "$REF" in
             v*)
-              if [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.publish }}" = "true" ]; then
+              if [ "$EVENT_NAME" = "push" ] || [ "$INPUT_PUBLISH" = "true" ]; then
                 PUBLISH=true
               fi
               ;;
@@ -248,9 +271,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Resolve ref to build
         shell: bash
+        env:
+          INPUT_DITING_REF: ${{ inputs.diting_ref }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          REF="${{ inputs.diting_ref }}"
-          if [ -z "$REF" ]; then REF="main"; fi
+          if [ -n "$INPUT_DITING_REF" ]; then
+            if [[ "$INPUT_DITING_REF" == *$'\n'* ]] \
+              || [[ "$INPUT_DITING_REF" == *$'\r'* ]] \
+              || [[ "$INPUT_DITING_REF" == -* ]] \
+              || [[ "$INPUT_DITING_REF" == *".."* ]] \
+              || ! [[ "$INPUT_DITING_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "ERROR: invalid diting_ref" >&2
+              exit 1
+            fi
+            REF="$INPUT_DITING_REF"
+          else
+            REF="main"
+          fi
           echo "DITING_REF=$REF" >>"$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

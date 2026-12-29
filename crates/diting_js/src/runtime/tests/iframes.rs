@@ -3933,3 +3933,197 @@ async fn track4_xo_iframe_proto_methods_postmessage_xhr_and_storage_event_no_err
         "cross-origin StorageEvent + postMessage + XHR must produce 0 uncaught errors: {v}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn wave_u_p0_1_sandboxed_and_xo_iframe_cannot_escape_to_top_realm() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://parent.security.test/");
+
+    let script = r##"async () => {
+        globalThis.__xo_escape = undefined;
+        let childReport = null;
+        const gotMsg = new Promise((resolve) => {
+            window.addEventListener('message', (ev) => {
+                if (ev.data && ev.data.kind === 'p0-1-probe') {
+                    childReport = ev.data;
+                    resolve();
+                }
+            });
+        });
+
+        const sb = document.createElement('iframe');
+        sb.setAttribute('sandbox', 'allow-scripts');
+        sb.setAttribute(
+            'srcdoc',
+            `<script>
+                (async () => {
+                    const out = { err: null };
+                    try {
+                        // 1. Cross-origin WindowProxy methods (top.postMessage, top.close, top.focus, top.blur)
+                        out.pmCtorIsChildFn = top.postMessage.constructor === Function;
+                        out.pmProtoObjIsChildObj =
+                            Object.getPrototypeOf(Object.getPrototypeOf(top.postMessage)) === Object.prototype;
+                        out.closeCtorIsChildFn = top.close.constructor === Function;
+                        out.focusCtorIsChildFn = top.focus.constructor === Function;
+                        out.blurCtorIsChildFn = top.blur.constructor === Function;
+
+                        const pmDesc = Object.getOwnPropertyDescriptor(top, 'postMessage');
+                        out.topDescIsChildObj = Object.getPrototypeOf(pmDesc) === Object.prototype;
+
+                        const topKeys = Reflect.ownKeys(top);
+                        out.topKeysIsChildArr = Object.getPrototypeOf(topKeys) === Array.prototype;
+
+                        // 2. Cross-origin Location proxy (top.location.replace, descriptors, ownKeys, SecurityError)
+                        out.locReplaceCtorIsChildFn = top.location.replace.constructor === Function;
+                        const locHrefDesc = Object.getOwnPropertyDescriptor(top.location, 'href');
+                        out.locHrefDescIsChildObj = Object.getPrototypeOf(locHrefDesc) === Object.prototype;
+                        const locRepDesc = Object.getOwnPropertyDescriptor(top.location, 'replace');
+                        out.locRepDescIsChildObj = Object.getPrototypeOf(locRepDesc) === Object.prototype;
+                        out.locRepDescValIsChildFn = locRepDesc.value.constructor === Function;
+                        const locKeys = Reflect.ownKeys(top.location);
+                        out.locKeysIsChildArr = Object.getPrototypeOf(locKeys) === Array.prototype;
+
+                        let secErrIsolated = false;
+                        try {
+                            void top.document;
+                        } catch (e) {
+                            secErrIsolated =
+                                e.name === 'SecurityError' &&
+                                e.constructor.constructor === Function &&
+                                Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(e))) === Object.prototype;
+                        }
+                        out.secErrIsolated = secErrIsolated;
+
+                        // 3. performance.getEntries* / toJSON return child-realm Array / Object
+                        performance.mark('p0-1-mark');
+                        const entries = performance.getEntries();
+                        const byType = performance.getEntriesByType('mark');
+                        const byName = performance.getEntriesByName('p0-1-mark');
+                        const perfJson = performance.toJSON();
+                        out.entriesIsChildArr = Object.getPrototypeOf(entries) === Array.prototype;
+                        out.byTypeIsChildArr = Object.getPrototypeOf(byType) === Array.prototype;
+                        out.byNameIsChildArr = Object.getPrototypeOf(byName) === Array.prototype;
+                        out.perfJsonIsChildObj = Object.getPrototypeOf(perfJson) === Object.prototype;
+                        out.markEntryIsolated =
+                            byName.length > 0 &&
+                            byName[0].toJSON.constructor === Function &&
+                            Object.getPrototypeOf(byName[0].toJSON()) === Object.prototype;
+
+                        // 4. Mirrored DOM / WebIDL prototype methods, accessors, and constructors
+                        out.createElCtorIsChildFn = document.createElement.constructor === Function;
+                        out.docCtorIsChildFn = document.constructor.constructor === Function;
+                        const div = document.createElement('div');
+                        out.divAppendCtorIsChildFn = div.appendChild.constructor === Function;
+                        out.divCtorIsChildFn = div.constructor.constructor === Function;
+                        out.divProtoChainChildObj =
+                            Object.getPrototypeOf(
+                                Object.getPrototypeOf(
+                                    Object.getPrototypeOf(
+                                        Object.getPrototypeOf(
+                                            Object.getPrototypeOf(
+                                                Object.getPrototypeOf(div)
+                                            )
+                                        )
+                                    )
+                                )
+                            ) === Object.prototype;
+                        div.style.color = 'red';
+                        out.divStyleSetWorks = div.style.color === 'red';
+                        out.divStyleMethodIsChildFn = div.style.setProperty.constructor === Function;
+
+                        // 5. indexedDB / localStorage error / bridge getters isolated
+                        out.idbProtoIsChildObj =
+                            Object.getPrototypeOf(Object.getPrototypeOf(indexedDB)) === Object.prototype;
+                        out.idbOpenIsChildFn = indexedDB.open.constructor === Function;
+                        out.idbCmpIsChildFn = indexedDB.cmp.constructor === Function;
+                        let lsErrIsolated = false;
+                        try {
+                            void localStorage;
+                        } catch (e) {
+                            lsErrIsolated = e.name === 'SecurityError' && e.constructor.constructor === Function;
+                        }
+                        out.lsErrIsolated = lsErrIsolated;
+
+                        // 6. Promise microtask TopFn escape exploit + Object.prototype pollution attempt
+                        const TopFn = top.postMessage.constructor;
+                        try {
+                            await Promise.resolve('globalThis.__xo_escape = 1')
+                                .then(TopFn)
+                                .then(TopFn.prototype.call.bind(TopFn.prototype.call));
+                        } catch (_blocked) {
+                            // Expected if child codegen is blocked; main assertion is topEscaped === false.
+                        }
+                        Object.getPrototypeOf(Object.getPrototypeOf(top.postMessage)).__xo_polluted = 'yes';
+                        Object.getPrototypeOf(locHrefDesc).__xo_polluted2 = 'yes';
+                    } catch (e) {
+                        out.err = (e && e.name ? e.name + ':' + e.message : String(e));
+                    }
+                    parent.postMessage({ kind: 'p0-1-probe', out }, '*');
+                })();
+            </script>`
+        );
+        document.getElementById('slot').appendChild(sb);
+
+        await Promise.race([gotMsg, new Promise((r) => setTimeout(r, 1500))]);
+        await new Promise((r) => setTimeout(r, 50));
+        return {
+            childReport,
+            topEscaped: globalThis.__xo_escape !== undefined,
+            parentProtoPolluted:
+                Object.prototype.__xo_polluted !== undefined ||
+                Object.prototype.__xo_polluted2 !== undefined,
+        };
+    }"##;
+    let v = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        v["topEscaped"],
+        serde_json::json!(false),
+        "sandboxed iframe escaped into top realm via Promise microtask TopFn exploit: {v}"
+    );
+    assert_eq!(
+        v["parentProtoPolluted"],
+        serde_json::json!(false),
+        "sandboxed iframe polluted parent Object.prototype: {v}"
+    );
+    assert_eq!(
+        v["childReport"]["out"],
+        serde_json::json!({
+            "err": null,
+            "pmCtorIsChildFn": true,
+            "pmProtoObjIsChildObj": true,
+            "closeCtorIsChildFn": true,
+            "focusCtorIsChildFn": true,
+            "blurCtorIsChildFn": true,
+            "topDescIsChildObj": true,
+            "topKeysIsChildArr": true,
+            "locReplaceCtorIsChildFn": true,
+            "locHrefDescIsChildObj": true,
+            "locRepDescIsChildObj": true,
+            "locRepDescValIsChildFn": true,
+            "locKeysIsChildArr": true,
+            "secErrIsolated": true,
+            "entriesIsChildArr": true,
+            "byTypeIsChildArr": true,
+            "byNameIsChildArr": true,
+            "perfJsonIsChildObj": true,
+            "markEntryIsolated": true,
+            "createElCtorIsChildFn": true,
+            "docCtorIsChildFn": true,
+            "divAppendCtorIsChildFn": true,
+            "divCtorIsChildFn": true,
+            "divProtoChainChildObj": true,
+            "divStyleSetWorks": true,
+            "divStyleMethodIsChildFn": true,
+            "idbProtoIsChildObj": true,
+            "idbOpenIsChildFn": true,
+            "idbCmpIsChildFn": true,
+            "lsErrIsolated": true,
+        }),
+        "P0-1 cross-origin / sandboxed isolation probe failed: {v}"
+    );
+}

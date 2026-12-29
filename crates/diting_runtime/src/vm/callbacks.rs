@@ -291,6 +291,12 @@ pub(super) fn modify_code_generation_callback<'s>(
                     modified_source: None,
                 };
             }
+            if crate::hooks::is_bidi_codegen_caller(scope) {
+                return v8::ModifyCodeGenerationFromStringsResult {
+                    codegen_allowed: true,
+                    modified_source: None,
+                };
+            }
             if ALLOW_NEXT_CODEGEN_ONCE.with(|c| c.get()) && source.is_string() {
                 let no_js_caller = v8::StackTrace::current_stack_trace(scope, 1)
                     .is_none_or(|t| t.get_frame_count() == 0);

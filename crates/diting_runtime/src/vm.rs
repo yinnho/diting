@@ -185,20 +185,36 @@ impl Drop for IsolateEnterGuard {
     }
 }
 
-struct ActiveJsGuard<'a>(&'a std::sync::atomic::AtomicBool);
+pub(super) struct ActiveJsGuard<'a> {
+    depth: &'a std::sync::atomic::AtomicUsize,
+    flag: &'a std::sync::atomic::AtomicBool,
+    prev_flag_was_true: bool,
+}
 
 impl<'a> ActiveJsGuard<'a> {
     #[inline]
-    fn new(flag: &'a std::sync::atomic::AtomicBool) -> Self {
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        Self(flag)
+    pub(super) fn new(
+        depth: &'a std::sync::atomic::AtomicUsize,
+        flag: &'a std::sync::atomic::AtomicBool,
+    ) -> Self {
+        let prev_depth = depth.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let prev_flag = flag.swap(true, std::sync::atomic::Ordering::SeqCst);
+        Self {
+            depth,
+            flag,
+            prev_flag_was_true: prev_depth == 0 && prev_flag,
+        }
     }
 }
 
 impl Drop for ActiveJsGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        if self.depth.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1
+            && !self.prev_flag_was_true
+        {
+            self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -217,8 +233,13 @@ pub struct Vm {
     queue: SettleQueue<Triplet>,
     /// Per-Context slot bundle attached via `Context::set_slot::<RealmSlots>`.
     realm_slots: Rc<RealmSlots>,
-    /// True while this isolate is synchronously executing JS (via
-    /// `execute_script` or `inspector_dispatch`).
+    /// Re-entrant nesting depth of active synchronous JS execution scopes on
+    /// this isolate (`> 0` while executing JS via `execute_script`, `eval_string`,
+    /// `mod_evaluate`, `poll_modules`, `poll`, `poll_event_loop`, or
+    /// `inspector_dispatch`).
+    active_js_depth: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Mirror boolean for external interrupt callers (`isolate_interrupt_state`);
+    /// maintained re-entrantly by `ActiveJsGuard` using `active_js_depth`.
     active_js: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set by CDP `Runtime.terminateExecution` so execution callers distinguish
     /// intentional CDP interruption from watchdog timeouts and cleanly revive
@@ -300,6 +321,7 @@ impl Vm {
             microtask_queue,
             realm_slots,
             context_group_id,
+            active_js_depth,
             active_js,
             cdp_terminated,
         ) = {
@@ -311,6 +333,7 @@ impl Vm {
             let context_group_id = guard.alloc_context_group_id();
             let realm_slots = Rc::new(RealmSlots::new(context_group_id));
             let is_snapshot = guard.is_snapshot;
+            let active_js_depth = guard.active_js_depth.clone();
             let active_js = guard.active_js.clone();
             // Each Vm owns its own per-context `cdp_terminated` flag so a
             // targeted `pause_eval::terminate_execution(s_a)` on a shared
@@ -381,6 +404,7 @@ impl Vm {
                 microtask_queue,
                 realm_slots,
                 context_group_id,
+                active_js_depth,
                 active_js,
                 cdp_terminated,
             )
@@ -392,6 +416,7 @@ impl Vm {
             microtask_queue: Some(microtask_queue),
             queue: SettleQueue::new(),
             realm_slots,
+            active_js_depth,
             active_js,
             cdp_terminated,
             context_group_id,
@@ -429,6 +454,11 @@ impl Vm {
     #[cfg(test)]
     pub(crate) fn realm_slots(&self) -> &Rc<RealmSlots> {
         &self.realm_slots
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_js_depth(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.active_js_depth.clone()
     }
 
     #[inline]
@@ -505,7 +535,7 @@ impl Vm {
     /// session (`Debugger.*`, `Profiler.*`, `Runtime.*`).
     pub fn inspector_dispatch(&mut self, call_id: i32, message: &str) -> Result<String, String> {
         let res = {
-            let _active = ActiveJsGuard::new(&self.active_js);
+            let _active = ActiveJsGuard::new(&self.active_js_depth, &self.active_js);
             let ctx = self.context.as_ref().expect("Vm context is alive");
             let mut shared = self.shared.borrow_mut();
             shared.inspector_dispatch_for_context(
@@ -775,6 +805,7 @@ impl Vm {
     /// host pumps the event loop while awaiting it, exactly deno_core's
     /// `mod_evaluate` shape.
     pub fn mod_evaluate(&mut self, id: ModuleId) -> crate::modules::eval::ModEvaluateFuture {
+        let _active = ActiveJsGuard::new(&self.active_js_depth, &self.active_js);
         let map = self
             .realm_slots
             .modules
@@ -850,6 +881,7 @@ impl Vm {
             map.register_waker(cx.waker());
             return Ok(());
         }
+        let _active = ActiveJsGuard::new(&self.active_js_depth, &self.active_js);
         let r = {
             let ctx = self.context.as_ref().expect("Vm context is alive");
             let mut shared = self.shared.borrow_mut();
@@ -918,7 +950,7 @@ impl Vm {
         name: &str,
         source: &str,
     ) -> Result<v8::Global<v8::Value>, LoopError> {
-        let _active = ActiveJsGuard::new(&self.active_js);
+        let _active = ActiveJsGuard::new(&self.active_js_depth, &self.active_js);
         let ctx = self.context.as_ref().expect("Vm context is alive");
         let mut shared = self.shared.borrow_mut();
         shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, inspector| {
@@ -945,7 +977,7 @@ impl Vm {
     /// and drains any inspector interrupt queue on exit — matching
     /// [`Self::execute_script`] for native-Rust script compilation/evaluation.
     pub fn with_active_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R) -> R {
-        let _active = ActiveJsGuard::new(&self.active_js);
+        let _active = ActiveJsGuard::new(&self.active_js_depth, &self.active_js);
         let ctx = self.context.as_ref().expect("Vm context is alive");
         let mut shared = self.shared.borrow_mut();
         shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, inspector| {
@@ -984,6 +1016,7 @@ impl Vm {
                 queue,
                 realm_slots,
                 shared,
+                active_js_depth,
                 active_js,
                 context_group_id,
                 ..
@@ -992,11 +1025,12 @@ impl Vm {
             let sfn = settle_fn.as_ref().expect("Vm settle_fn is alive");
             let context_group_id = *context_group_id;
             let mut shared_guard = shared.borrow_mut();
-            let ran_fg = shared_guard.drain_foreground_guarded(&fg_entry, active_js);
+            let ran_fg =
+                shared_guard.drain_foreground_guarded(&fg_entry, active_js_depth, active_js);
             if ran_fg > 0 && shared_guard.active_contexts() > 1 {
                 crate::foreground::wake_other_wakers(&fg_entry, context_group_id);
             }
-            let _active = ActiveJsGuard::new(active_js);
+            let _active = ActiveJsGuard::new(active_js_depth, active_js);
             shared_guard.enter_realm(ctx, realm_slots, |iso, ctx, _| {
                 let mut delivered =
                     queue.deliver(BATCH_CAP, |batch| deliver_batch(iso, ctx, sfn, batch));
@@ -1046,6 +1080,7 @@ impl Vm {
                 queue,
                 realm_slots,
                 shared,
+                active_js_depth,
                 active_js,
                 context_group_id,
                 ..
@@ -1054,11 +1089,12 @@ impl Vm {
             let sfn = settle_fn.as_ref().expect("Vm settle_fn is alive");
             let context_group_id = *context_group_id;
             let mut shared_guard = shared.borrow_mut();
-            let ran_fg = shared_guard.drain_foreground_guarded(&fg_entry, active_js);
+            let ran_fg =
+                shared_guard.drain_foreground_guarded(&fg_entry, active_js_depth, active_js);
             if ran_fg > 0 && shared_guard.active_contexts() > 1 {
                 crate::foreground::wake_other_wakers(&fg_entry, context_group_id);
             }
-            let _active = ActiveJsGuard::new(active_js);
+            let _active = ActiveJsGuard::new(active_js_depth, active_js);
             shared_guard.enter_realm(ctx, realm_slots, |iso, ctx, _| {
                 let mut delivered =
                     queue.deliver(BATCH_CAP, |batch| deliver_batch(iso, ctx, sfn, batch));
@@ -1115,10 +1151,15 @@ impl Vm {
     /// Run a script in the context and return its value as a string
     /// (`String(v)` semantics; null and undefined stay distinct).
     pub fn eval_string(&mut self, source: &str) -> Result<String, LoopError> {
+        let _active = ActiveJsGuard::new(&self.active_js_depth, &self.active_js);
         let ctx = self.context.as_ref().expect("Vm context is alive");
         let mut shared = self.shared.borrow_mut();
-        shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, _| {
-            eval_string_impl(iso, ctx, source)
+        shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, inspector| {
+            let res = eval_string_impl(iso, ctx, source);
+            if let Some(bridge) = inspector {
+                bridge.drain_interrupt_queue();
+            }
+            res
         })
     }
 }
@@ -1796,6 +1837,169 @@ mod shrink_tests {
         assert_eq!(
             eval_string_impl(&mut isolate, &ctx_b, "globalThis.ran").unwrap(),
             "1"
+        );
+    }
+
+    #[test]
+    fn active_js_guard_reentrancy_and_entry_coverage() {
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        use crate::modules::{ModuleLoadResponse, ModuleLoader, ModuleLoaderError, ModuleSource};
+        use crate::op_reg::{OpCtx, OpDecl};
+        use crate::vm::ActiveJsGuard;
+
+        // 1. Nested ActiveJsGuard scopes must preserve active state until outermost drop.
+        let depth = AtomicUsize::new(0);
+        let flag = AtomicBool::new(false);
+        {
+            let _outer = ActiveJsGuard::new(&depth, &flag);
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+            assert!(flag.load(Ordering::Acquire));
+            {
+                let _inner = ActiveJsGuard::new(&depth, &flag);
+                assert_eq!(depth.load(Ordering::Acquire), 2);
+                assert!(flag.load(Ordering::Acquire));
+            }
+            // Inner drop must NOT clear outer active state.
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+            assert!(flag.load(Ordering::Acquire));
+        }
+        assert_eq!(depth.load(Ordering::Acquire), 0);
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 2. External flag=true before ActiveJsGuard must remain true on outermost drop.
+        flag.store(true, Ordering::SeqCst);
+        {
+            let _outer = ActiveJsGuard::new(&depth, &flag);
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+            assert!(flag.load(Ordering::Acquire));
+        }
+        assert_eq!(depth.load(Ordering::Acquire), 0);
+        assert!(flag.load(Ordering::Acquire));
+        flag.store(false, Ordering::SeqCst);
+
+        // 3. eval_string, mod_evaluate, and poll_modules must all keep active_js_depth > 0.
+        struct ProbeState {
+            depth: Arc<AtomicUsize>,
+            flag: Arc<AtomicBool>,
+        }
+
+        unsafe extern "C" fn op_probe_active_slow(info: *const v8::FunctionCallbackInfo) {
+            let info = unsafe { &*info };
+            let parts = info.get_parts();
+            let args =
+                v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+            let mut rv = v8::ReturnValue::from_function_callback_info(info);
+            v8::callback_scope!(unsafe scope, info);
+            let ext = v8::Local::<v8::External>::try_from(args.data()).expect("OpCtx external");
+            let opctx = unsafe { &*(ext.value() as *const OpCtx) };
+            let res = opctx
+                .state
+                .borrow()
+                .try_borrow::<ProbeState>()
+                .map(|p| {
+                    format!(
+                        "{}:{}",
+                        p.depth.load(Ordering::Acquire),
+                        p.flag.load(Ordering::Acquire)
+                    )
+                })
+                .unwrap_or_default();
+            rv.set(v8::String::new(scope, &res).unwrap().into());
+        }
+
+        fn op_probe_active_impl(_info: *const v8::FunctionCallbackInfo) -> usize {
+            0
+        }
+
+        struct StaticLoader(HashMap<String, String>);
+        impl ModuleLoader for StaticLoader {
+            fn resolve(
+                &self,
+                specifier: &str,
+                referrer: &str,
+            ) -> Result<url::Url, ModuleLoaderError> {
+                url::Url::parse(specifier)
+                    .or_else(|_| url::Url::parse(referrer).and_then(|b| b.join(specifier)))
+                    .map_err(|_| ModuleLoaderError::generic("bad url"))
+            }
+            fn load(&self, url: &url::Url, _referrer: Option<&str>) -> ModuleLoadResponse {
+                match self.0.get(url.as_str()) {
+                    Some(code) => ModuleLoadResponse::Sync(Ok(ModuleSource {
+                        code: code.clone(),
+                        module_url_found: Some(url.clone()),
+                    })),
+                    None => ModuleLoadResponse::Sync(Err(ModuleLoaderError::generic("missing"))),
+                }
+            }
+        }
+
+        let mut vm = Vm::new();
+        let vm_depth = vm.active_js_depth();
+        let (_, vm_flag, _) = vm.isolate_interrupt_state();
+        let op_state = vm.install_ops(vec![OpDecl::new(
+            "op_probe_active",
+            0,
+            op_probe_active_slow,
+            op_probe_active_impl,
+        )]);
+        op_state.borrow_mut().put(ProbeState {
+            depth: vm_depth.clone(),
+            flag: vm_flag.clone(),
+        });
+
+        // 3a. eval_string sets active depth > 0 during execution and resets to 0 after.
+        assert_eq!(vm_depth.load(Ordering::Acquire), 0);
+        let eval_obs = vm.eval_string("globalThis.op_probe_active()").unwrap();
+        assert_eq!(
+            eval_obs, "1:true",
+            "eval_string must activate ActiveJsGuard"
+        );
+        assert_eq!(vm_depth.load(Ordering::Acquire), 0);
+        assert!(!vm_flag.load(Ordering::Acquire));
+
+        // 3b. mod_evaluate sets active depth > 0 while evaluating module top-level code.
+        let mut files = HashMap::new();
+        files.insert(
+            "https://active-guard.test/dyn.js".to_string(),
+            "globalThis.dynObs = globalThis.op_probe_active(); export const ok = 1;".to_string(),
+        );
+        vm.install_modules(Rc::new(StaticLoader(files)));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mod_id = {
+            let mut load_fut = std::pin::pin!(vm.load_side_es_module_from_code(
+                "https://active-guard.test/main.js",
+                "globalThis.modObs = globalThis.op_probe_active(); import('https://active-guard.test/dyn.js');".to_string(),
+            ));
+            loop {
+                match std::future::Future::poll(load_fut.as_mut(), &mut cx) {
+                    Poll::Ready(r) => break r.unwrap(),
+                    Poll::Pending => std::hint::spin_loop(),
+                }
+            }
+        };
+        let _eval_fut = vm.mod_evaluate(mod_id);
+        assert_eq!(vm_depth.load(Ordering::Acquire), 0);
+        assert!(!vm_flag.load(Ordering::Acquire));
+        assert_eq!(
+            vm.eval_string("globalThis.modObs").unwrap(),
+            "1:true",
+            "mod_evaluate must activate ActiveJsGuard"
+        );
+
+        // 3c. poll_modules sets active depth > 0 while evaluating dynamic import().
+        vm.poll_modules(&mut cx).unwrap();
+        assert_eq!(vm_depth.load(Ordering::Acquire), 0);
+        assert!(!vm_flag.load(Ordering::Acquire));
+        assert_eq!(
+            vm.eval_string("globalThis.dynObs").unwrap(),
+            "1:true",
+            "poll_modules must activate ActiveJsGuard"
         );
     }
 }

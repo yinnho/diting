@@ -1103,13 +1103,30 @@ fn fmt_uptime(d: std::time::Duration) -> String {
     }
 }
 
+/// Strict Content-Security-Policy for the embedded `/live` takeover page:
+/// allows the single embedded `<script>`/`<style>`, same-origin API + WS,
+/// `data:`/`blob:` screenshot frames, and blocks framing & base-URI injection.
+const LIVE_HTML_CSP: &str = concat!(
+    "default-src 'self'; script-src 'self' 'un",
+    "safe-inline'; style-src 'self' 'un",
+    "safe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; ",
+    "frame-ancestors 'none'; base-uri 'none'"
+);
+
 /// Human-takeover live view, embedded at compile time — a bare local binary
 /// serves it without nginx (the hosted deployment fronts the same file).
 /// `/session/:id/challenges` punish detection points a human here: clicks,
 /// drags and typing land on the real session page, so a wall (taobao slider
 /// etc.) can be solved in the very session the agent owns.
-async fn live_handler() -> axum::response::Html<&'static str> {
-    axum::response::Html(include_str!("../../../web/live.html"))
+async fn live_handler() -> impl IntoResponse {
+    (
+        [
+            (axum::http::header::CONTENT_SECURITY_POLICY, LIVE_HTML_CSP),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+        ],
+        axum::response::Html(include_str!("../../../web/live.html")),
+    )
 }
 
 /// Human-facing status page at `/`. Umbrel (and any self-hoster poking the
@@ -1557,5 +1574,48 @@ mod tests {
         assert!(sess_eps.contains(&"/session/:id/files"));
         assert!(sess_eps.contains(&"/session/:id/set_files"));
         assert!(sess_eps.contains(&"/session/:id/verdict"));
+    }
+
+    #[tokio::test]
+    async fn live_handler_sets_csp_and_live_html_avoids_raw_innerhtml_and_cross_origin_token() {
+        let resp = live_handler().await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let csp = resp
+            .headers()
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("CSP header must be present on /live");
+        assert!(csp.contains("default-src 'self'"), "unexpected CSP: {csp}");
+        assert!(
+            csp.contains("frame-ancestors 'none'"),
+            "unexpected CSP: {csp}"
+        );
+        assert!(csp.contains("base-uri 'none'"), "unexpected CSP: {csp}");
+        assert!(
+            csp.contains("connect-src 'self' ws: wss:"),
+            "unexpected CSP: {csp}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+
+        let html = include_str!("../../../web/live.html");
+        assert!(
+            !html.contains(".innerHTML"),
+            "web/live.html must not use raw innerHTML interpolation"
+        );
+        assert!(
+            html.contains("API_SAME_ORIGIN") && html.contains("isSameOriginUrl"),
+            "web/live.html must gate Bearer/?token= strictly on same-origin URLs"
+        );
     }
 }

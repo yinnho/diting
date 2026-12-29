@@ -575,11 +575,25 @@ webidl_cb!(fn cb_storage_proxy_has(scope, args, mut rv) {
     rv.set_bool(false);
 });
 
-webidl_cb!(fn cb_storage_proxy_gopd(scope, args, mut rv) -> Option<()> {
+webidl_cb!(fn cb_storage_proxy_gopd(scope, global, args, mut rv) -> Option<()> {
     let target = as_obj(args.get(0))?;
     let prop = args.get(1);
+    let caller_ctx = crate::webidl::iframe::iframe_xo_wrap::xo_caller_context(scope, global);
+    let is_xo_caller = caller_ctx != scope.get_current_context() && {
+        let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+        let cg = caller_ctx.global(cscope);
+        crate::webidl::iframe::iframe_context::is_global_xo_or_sb(cscope, cg)
+    };
     if let Some(own) = reflect_call(scope, "getOwnPropertyDescriptor", &[target.into(), prop])
         && !own.is_undefined() {
+            if is_xo_caller && let Some(dobj) = as_obj(own) {
+                let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                rv.set(
+                    crate::webidl::iframe::iframe_xo_wrap::clone_desc_in_cscope(cscope, dobj)
+                        .into(),
+                );
+                return None;
+            }
             rv.set(own);
             return None;
         }
@@ -590,16 +604,17 @@ webidl_cb!(fn cb_storage_proxy_gopd(scope, args, mut rv) -> Option<()> {
         ) {
             let v = storage_get_item_inner(scope, backing, ks);
             if !v.is_null() {
-                let d = v8::Object::new(scope);
-                let t: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+                let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                let d = v8::Object::new(cscope);
+                let t: Local<v8::Value> = v8::Boolean::new(cscope, true).into();
                 for (name, val) in [
                     ("value", v),
                     ("writable", t),
                     ("enumerable", t),
                     ("configurable", t),
                 ] {
-                    let nk = v8::String::new(scope, name).unwrap();
-                    let _ = d.set(scope, nk.into(), val);
+                    let nk = v8::String::new(cscope, name).unwrap();
+                    let _ = d.set(cscope, nk.into(), val);
                 }
                 rv.set(d.into());
                 return None;
@@ -608,7 +623,7 @@ webidl_cb!(fn cb_storage_proxy_gopd(scope, args, mut rv) -> Option<()> {
     rv.set_undefined();
 });
 
-webidl_cb!(fn cb_storage_proxy_ownkeys(scope, args, mut rv) -> Option<()> {
+webidl_cb!(fn cb_storage_proxy_ownkeys(scope, global, args, mut rv) -> Option<()> {
     let target = as_obj(args.get(0))?;
     let set = v8::Set::new(scope);
     if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
@@ -632,7 +647,21 @@ webidl_cb!(fn cb_storage_proxy_ownkeys(scope, args, mut rv) -> Option<()> {
             }
         }
     }
-    rv.set(set.as_array(scope).into());
+    let arr = set.as_array(scope);
+    let caller_ctx = crate::webidl::iframe::iframe_xo_wrap::xo_caller_context(scope, global);
+    if caller_ctx != scope.get_current_context() {
+        let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+        let len = arr.length();
+        let out = v8::Array::new(cscope, len as i32);
+        for i in 0..len {
+            if let Some(k) = arr.get_index(cscope, i) {
+                let _ = out.set_index(cscope, i, k);
+            }
+        }
+        rv.set(out.into());
+        return None;
+    }
+    rv.set(arr.into());
 });
 
 // --- StorageEvent ---
@@ -888,7 +917,12 @@ webidl_cb!(fn cb_win_storage_get(scope, global, args, mut rv) -> Option<()> {
             return None;
         }
 
-    if let Some(proxy) = create_storage_proxy(scope, global, sp, persistent, target_win) {
+    let eff_sp = if target_win.strict_equals(global.into()) {
+        sp
+    } else {
+        crate::webidl::iframe::iframe_proto::win_child_proto(scope, global, target_win, sp)
+    };
+    if let Some(proxy) = create_storage_proxy(scope, global, eff_sp, persistent, target_win) {
         let tag_v = v8::String::new(scope, &cache_tag).unwrap();
         cache_entry.set_index(scope, tag_idx, tag_v.into());
         cache_entry.set_index(scope, proxy_idx, proxy.into());

@@ -87,9 +87,10 @@ pub(crate) fn sanitize_download_filename(raw: &str) -> String {
 
 /// Atomically write downloaded bytes into `dir/<sanitized>` using
 /// `O_CREAT | O_EXCL | O_NOFOLLOW` (deduplicating with ` (1)`, ` (2)`, ... on
-/// collision). Preserves `dir`'s user-supplied prefix when it has no `..`
-/// components so callers checking `filepath.startswith(destinationFolder)` match
-/// even on macOS where `/var` -> `/private/var`.
+/// collision), enforcing download-directory sandbox containment both before
+/// and after `create_dir_all` against symlink-swap TOCTOU. Preserves `dir`'s
+/// user-supplied prefix so callers checking `filepath.startswith(destinationFolder)`
+/// match even on macOS where `/var` -> `/private/var`.
 pub(crate) fn write_download_file(
     dir: &Path,
     suggested_filename: &str,
@@ -103,7 +104,25 @@ pub(crate) fn write_download_file(
             "invalid download destination folder",
         ));
     }
+    let dir_str = dir.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid download destination folder",
+        )
+    })?;
+    crate::server::validate_download_dir(dir_str)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))?;
     std::fs::create_dir_all(dir)?;
+    // Re-canonicalize AFTER `create_dir_all` to close symlink-swap TOCTOU.
+    let canon_dir = std::fs::canonicalize(dir)?;
+    let canon_str = canon_dir.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "invalid canonical download destination folder",
+        )
+    })?;
+    crate::server::validate_download_dir(canon_str)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))?;
     let fname = sanitize_download_filename(suggested_filename);
     let stem = Path::new(&fname)
         .file_stem()
@@ -111,15 +130,15 @@ pub(crate) fn write_download_file(
         .unwrap_or("download");
     let ext = Path::new(&fname).extension().and_then(|s| s.to_str());
     for n in 0..=1_000u32 {
-        let candidate = if n == 0 {
-            dir.join(&fname)
+        let chosen_name = if n == 0 {
+            fname.clone()
         } else {
-            let next_name = match ext {
+            match ext {
                 Some(e) => format!("{stem} ({n}).{e}"),
                 None => format!("{stem} ({n})"),
-            };
-            dir.join(next_name)
+            }
         };
+        let canon_candidate = canon_dir.join(&chosen_name);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -127,17 +146,17 @@ pub(crate) fn write_download_file(
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.custom_flags(libc::O_NOFOLLOW);
         }
-        match opts.open(&candidate) {
+        match opts.open(&canon_candidate) {
             Ok(mut file) => {
                 if !file.metadata()?.is_file() {
-                    let _ = std::fs::remove_file(&candidate);
+                    let _ = std::fs::remove_file(&canon_candidate);
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "refusing non-regular download target",
                     ));
                 }
                 file.write_all(bytes)?;
-                return Ok(candidate);
+                return Ok(dir.join(&chosen_name));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -470,6 +489,16 @@ mod tests {
         assert_eq!(std::fs::read(&p1).unwrap(), b"first");
         assert_eq!(std::fs::read(&p2).unwrap(), b"second");
         assert!(write_download_file(Path::new("/tmp/../etc"), "x.txt", b"x").is_err());
+        assert!(write_download_file(Path::new("~/.ssh"), "x.txt", b"x").is_err());
+        if !diting::diting_net::client::allow_file_access() {
+            assert!(write_download_file(Path::new("/etc"), "x.txt", b"x").is_err());
+            #[cfg(unix)]
+            {
+                let esc_link = dir.join("esc-etc");
+                std::os::unix::fs::symlink("/etc", &esc_link).unwrap();
+                assert!(write_download_file(&esc_link, "x.txt", b"x").is_err());
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

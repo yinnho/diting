@@ -1165,7 +1165,18 @@ webidl_cb!(pub(super) fn cb_post_msg_microtask(scope, global, args, mut rv) -> O
             _ => {}
         }
         let t = tc.has_terminated() || tc.is_execution_terminating();
-        let ex = (!t && tc.has_caught()).then(|| { let e = tc.exception(); tc.reset(); e }).flatten();
+        let ex = if t {
+            if tc.has_caught() {
+                let _ = tc.rethrow();
+            }
+            None
+        } else if tc.has_caught() {
+            let e = tc.exception();
+            diting_runtime::tc_reset_safe!(tc);
+            e
+        } else {
+            None
+        };
         (ex, t)
     };
     if !term {

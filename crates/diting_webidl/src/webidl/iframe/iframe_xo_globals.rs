@@ -313,8 +313,22 @@ fn install_child_performance(
     let perf_proto = make_child_iface(cscope, child_proxy, "Performance");
     let perf = v8::Object::with_prototype_and_properties(cscope, perf_proto.into(), &[], &[]);
 
-    let raw_perf = crate::webidl::iframe::iframe_runner::iframe_backing_perf(cscope, win)
-        .or_else(|| prop_obj(cscope, top_global, "performance"));
+    let raw_perf =
+        crate::webidl::iframe::iframe_runner::iframe_backing_perf(cscope, win).or_else(|| {
+            let p = if let Some(top_ctx) = top_global.get_creation_context(cscope) {
+                let top_scope = &mut v8::ContextScope::new(cscope, top_ctx);
+                crate::webidl::perf::perf_api::create_iframe_performance(top_scope, top_global)
+            } else {
+                crate::webidl::perf::perf_api::create_iframe_performance(cscope, top_global)
+            }?;
+            priv_set(
+                cscope,
+                win,
+                crate::webidl::iframe::iframe_runner::PRIV_IFRAME_BACKING_PERF,
+                p.into(),
+            );
+            Some(p)
+        });
     let perf_to = raw_perf
         .and_then(|rp| {
             get_prop(cscope, rp, "timeOrigin")
@@ -885,8 +899,65 @@ pub(super) fn install_isolated_child_globals(
     }
 
     if is_sb_opaque {
+        let idb_proto = make_child_iface(cscope, child_proxy, "IDBFactory");
+        let deny_cb = |scope: &mut v8::PinScope<'_, '_>,
+                       args: v8::FunctionCallbackArguments<'_>,
+                       rv: v8::ReturnValue<'_, v8::Value>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, _| {
+                let method = args.data().to_rust_string_lossy(sc);
+                crate::webidl::core::convert::throw_dom_exception(
+                    sc,
+                    &format!(
+                        "Failed to execute '{method}' on 'IDBFactory': Access to the Indexed Database API is denied in this context."
+                    ),
+                    "SecurityError",
+                );
+            });
+        };
+        let dbs_cb = |scope: &mut v8::PinScope<'_, '_>,
+                      args: v8::FunctionCallbackArguments<'_>,
+                      rv: v8::ReturnValue<'_, v8::Value>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, _, mut rv| {
+                let err = crate::webidl::core::convert::new_dom_exception(
+                    sc,
+                    "Failed to execute 'databases' on 'IDBFactory': Access to the Indexed Database API is denied in this context.",
+                    "SecurityError",
+                );
+                if let Some(res) = v8::PromiseResolver::new(sc) {
+                    let _ = res.reject(sc, err);
+                    rv.set(res.get_promise(sc).into());
+                }
+            });
+        };
+        let open_k = v8_str(cscope, "open");
+        let del_k = v8_str(cscope, "deleteDatabase");
+        def_proto_method(cscope, idb_proto, "open", 1, deny_cb, Some(open_k.into()));
+        def_proto_method(
+            cscope,
+            idb_proto,
+            "deleteDatabase",
+            1,
+            deny_cb,
+            Some(del_k.into()),
+        );
+        def_proto_method(cscope, idb_proto, "databases", 0, dbs_cb, None);
+        if let Some(top_idb) = prop_obj(cscope, top_global, "indexedDB")
+            && let Some(cmp_fn) = get_prop(cscope, top_idb, "cmp").and_then(as_fn)
+        {
+            let pair = v8::Array::new(cscope, 2);
+            pair.set_index(cscope, 0, cmp_fn.into());
+            pair.set_index(cscope, 1, top_idb.into());
+            def_proto_method(
+                cscope,
+                idb_proto,
+                "cmp",
+                2,
+                cb_xo_bound_method_forward,
+                Some(pair.into()),
+            );
+        }
         let opaque_idb =
-            crate::webidl::worker::worker_net::make_opaque_indexed_db(cscope, top_global, None);
+            v8::Object::with_prototype_and_properties(cscope, idb_proto.into(), &[], &[]);
         let ik = v8_str(cscope, "indexedDB");
         let _ = child_proxy.define_own_property(
             cscope,

@@ -984,9 +984,13 @@ impl Page {
         self.apply_touch_override();
 
         // A language left out or empty is the page's own again, pin
-        // included.
-        let language = match lang.filter(|lang| !lang.is_empty()) {
-            Some(lang) => (lang.to_string(), true),
+        // included. Strip embedded NUL bytes so downstream C-string / HTTP
+        // header layers can never panic or truncate on attacker-controlled input.
+        let clean_lang = lang
+            .map(|lang| lang.replace('\0', ""))
+            .filter(|lang| !lang.is_empty());
+        let language = match clean_lang {
+            Some(lang) => (lang, true),
             None => defaults.language.clone(),
         };
         self.http_client

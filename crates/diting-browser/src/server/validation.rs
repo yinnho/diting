@@ -1,5 +1,7 @@
-//! Shared URL and cookie validation rules enforced uniformly across all
-//! product faces (REST, CDP, WebDriver, MCP, Firecrawl).
+//! Shared URL, cookie, and filesystem-path validation rules enforced uniformly
+//! across all product faces (REST, CDP, WebDriver, BiDi, MCP, Firecrawl).
+
+use std::path::{Path, PathBuf};
 
 use url::Url;
 
@@ -191,6 +193,107 @@ pub(crate) fn validate_cookie_fields(
     Ok(domain)
 }
 
+const DOWNLOAD_DIR_REJECTED: &str = "invalid destination directory: must be an absolute path inside the allowed download root (set DITING_ALLOW_FILE_ACCESS=1 or DITING_DOWNLOAD_DIR)";
+
+/// Collect allowed download/screencast roots:
+/// - `lexical`: raw and canonicalized roots for pre-stat lexical containment
+/// - `canonical`: canonicalized roots for symlink-safe post-resolution checks
+fn allowed_download_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut raw_roots = vec![std::env::temp_dir()];
+    #[cfg(unix)]
+    raw_roots.push(PathBuf::from("/tmp"));
+    if let Some(d) = diting::env_knobs::download_dir_override() {
+        raw_roots.push(d);
+    }
+    let mut lexical = Vec::with_capacity(raw_roots.len() * 2);
+    let mut canonical = Vec::with_capacity(raw_roots.len());
+    for root in raw_roots {
+        if !root.as_os_str().is_empty() {
+            if !lexical.contains(&root) {
+                lexical.push(root.clone());
+            }
+            if let Ok(c) = std::fs::canonicalize(&root) {
+                if !lexical.contains(&c) {
+                    lexical.push(c.clone());
+                }
+                if !canonical.contains(&c) {
+                    canonical.push(c);
+                }
+            }
+        }
+    }
+    (lexical, canonical)
+}
+
+/// Validate that `raw` is a safe download or screencast destination directory:
+/// - Non-empty, no NUL bytes, absolute path, and no `..` (`ParentDir`) segments.
+/// - Unless `--allow-file-access` / `DITING_ALLOW_FILE_ACCESS` is enabled:
+///   1. Rejects lexically BEFORE any filesystem stat/metadata probe on `raw`,
+///      preventing host path existence/permission leaks outside allowed roots.
+///   2. Resolves symlinks along the longest existing ancestor (rejecting
+///      dangling symlinks) and enforces containment within canonical
+///      `std::env::temp_dir()`, `/tmp` (Unix), or `DITING_DOWNLOAD_DIR`.
+///   3. Returns a uniform error string for all rejected paths.
+pub(crate) fn validate_download_dir(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(DOWNLOAD_DIR_REJECTED.to_string());
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(DOWNLOAD_DIR_REJECTED.to_string());
+    }
+    let allow_all = diting::diting_net::client::allow_file_access();
+    let canonical_roots = if allow_all {
+        Vec::new()
+    } else {
+        let (lexical_roots, canonical_roots) = allowed_download_roots();
+        // Check lexical root containment BEFORE any filesystem syscall on `path`
+        // so rejected paths outside allowed roots never leak existence/permissions.
+        if !lexical_roots.iter().any(|r| path.starts_with(r)) {
+            return Err(DOWNLOAD_DIR_REJECTED.to_string());
+        }
+        canonical_roots
+    };
+
+    // Resolve symlinks via the longest existing ancestor without creating dirs.
+    let mut cur = path;
+    let mut suffix = Vec::new();
+    let base = loop {
+        match std::fs::canonicalize(cur) {
+            Ok(c) => break c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Reject dangling symlinks (symlink exists, target does not).
+                if let Ok(meta) = std::fs::symlink_metadata(cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(DOWNLOAD_DIR_REJECTED.to_string());
+                }
+                let Some(name) = cur.file_name() else {
+                    return Err(DOWNLOAD_DIR_REJECTED.to_string());
+                };
+                suffix.push(name.to_os_string());
+                cur = cur
+                    .parent()
+                    .ok_or_else(|| DOWNLOAD_DIR_REJECTED.to_string())?;
+            }
+            Err(_) => return Err(DOWNLOAD_DIR_REJECTED.to_string()),
+        }
+    };
+    let mut resolved = base;
+    for seg in suffix.into_iter().rev() {
+        resolved.push(seg);
+    }
+
+    if !allow_all && !canonical_roots.iter().any(|r| resolved.starts_with(r)) {
+        return Err(DOWNLOAD_DIR_REJECTED.to_string());
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +417,47 @@ mod tests {
             Err(CookieValidationError::InvalidArgument(_))
         ));
         assert!(!cookie_host_matches("127.0.0.1", "0.0.1"));
+    }
+
+    #[test]
+    fn validate_download_dir_sandboxes_paths_uniformly_without_existence_leak() {
+        let tmp_sub = std::env::temp_dir().join("diting-validation-dl-test");
+        assert!(validate_download_dir(tmp_sub.to_str().unwrap()).is_ok());
+
+        let traversal = format!("{}/../etc", std::env::temp_dir().display());
+        let err_traversal = validate_download_dir(&traversal).unwrap_err();
+        let err_nul = validate_download_dir("/tmp/bad\0dir").unwrap_err();
+        let err_rel = validate_download_dir("relative/path").unwrap_err();
+        let err_tilde = validate_download_dir("~/.ssh").unwrap_err();
+        assert_eq!(err_traversal, err_nul);
+        assert_eq!(err_nul, err_rel);
+        assert_eq!(err_rel, err_tilde);
+
+        if !diting::diting_net::client::allow_file_access() {
+            let err_etc = validate_download_dir("/etc").unwrap_err();
+            let err_nonexistent =
+                validate_download_dir("/definitely-nonexistent-host-dir-12345").unwrap_err();
+            assert_eq!(
+                err_etc, err_nonexistent,
+                "existing and nonexistent out-of-sandbox paths must return identical errors"
+            );
+
+            #[cfg(unix)]
+            {
+                let td = tempfile::tempdir().unwrap();
+                let esc = td.path().join("esc-etc");
+                std::os::unix::fs::symlink("/etc", &esc).unwrap();
+                assert_eq!(
+                    validate_download_dir(esc.to_str().unwrap()).unwrap_err(),
+                    err_etc
+                );
+                let dangling = td.path().join("dangling");
+                std::os::unix::fs::symlink("/etc/definitely-missing-sub-999", &dangling).unwrap();
+                assert_eq!(
+                    validate_download_dir(dangling.to_str().unwrap()).unwrap_err(),
+                    err_etc
+                );
+            }
+        }
     }
 }

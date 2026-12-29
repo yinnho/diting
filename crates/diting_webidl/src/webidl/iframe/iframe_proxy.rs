@@ -187,8 +187,16 @@ pub(crate) fn event_target_for_iframe_win<'s>(
 webidl_cb!(pub(crate) fn cb_xo_loc_replace(scope, args) -> Option<()> {
     let holder = read_patch_slot(scope, args.data()).and_then(as_arr)?;
     let target = live_win_from_holder(scope, holder)?;
-    if let Some(loc) = prop_obj(scope, target, "location") {
-        let _ = call_method(scope, loc, "replace", &[args.get(0)]);
+    if let Some(loc) = prop_obj(scope, target, "location")
+        && let Some(rep_fn) = crate::webidl::core::v8_util::prop_fn(scope, loc, "replace")
+    {
+        let _ = super::iframe_xo_wrap::call_xo_forwarded(
+            scope,
+            rep_fn,
+            loc.into(),
+            &[args.get(0)],
+            false,
+        );
     }
 });
 
@@ -238,15 +246,27 @@ webidl_cb!(pub(crate) fn cb_xo_loc_trap(scope, global, args, mut rv) -> Option<(
                         return None;
                     }
                     3 => {
-                        rv_opt(
-                            &mut rv,
-                            call_method(
-                                scope,
-                                refl,
-                                "getOwnPropertyDescriptor",
-                                &[loc.into(), prop],
-                            ),
+                        let res = call_method(
+                            scope,
+                            refl,
+                            "getOwnPropertyDescriptor",
+                            &[loc.into(), prop],
                         );
+                        let caller_ctx = super::iframe_xo_wrap::xo_caller_context(scope, global);
+                        if caller_ctx != scope.get_current_context()
+                            && let Some(dobj) = res.and_then(as_obj)
+                        {
+                            let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                            let cg = caller_ctx.global(cscope);
+                            if super::iframe_context::is_global_xo_or_sb(cscope, cg) {
+                                rv.set(
+                                    super::iframe_xo_wrap::clone_desc_in_cscope(cscope, dobj)
+                                        .into(),
+                                );
+                                return None;
+                            }
+                        }
+                        rv_opt(&mut rv, res);
                         return None;
                     }
                     4 => {
@@ -273,7 +293,19 @@ webidl_cb!(pub(crate) fn cb_xo_loc_trap(scope, global, args, mut rv) -> Option<(
                         return None;
                     }
                     7 => {
-                        rv_opt(&mut rv, call_method(scope, refl, "ownKeys", &[loc.into()]));
+                        let res = call_method(scope, refl, "ownKeys", &[loc.into()]);
+                        let caller_ctx = super::iframe_xo_wrap::xo_caller_context(scope, global);
+                        if caller_ctx != scope.get_current_context()
+                            && let Some(v) = res
+                        {
+                            let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                            let cg = caller_ctx.global(cscope);
+                            if super::iframe_context::is_global_xo_or_sb(cscope, cg) {
+                                rv.set(super::iframe_xo_wrap::re_realm_xo_val(cscope, v, 0));
+                                return None;
+                            }
+                        }
+                        rv_opt(&mut rv, res);
                         return None;
                     }
                     _ => {}
@@ -292,9 +324,18 @@ webidl_cb!(pub(crate) fn cb_xo_loc_trap(scope, global, args, mut rv) -> Option<(
             }
             if let Some(ps) = prop_str {
                 if ps == "replace" {
+                    let caller_ctx = super::iframe_xo_wrap::xo_caller_context(scope, global);
+                    let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                    let holder_l = Local::new(cscope, holder);
                     rv_opt(
                         &mut rv,
-                        make_native_fn(scope, cb_xo_loc_replace, "replace", 1, Some(holder.into())),
+                        make_native_fn(
+                            cscope,
+                            cb_xo_loc_replace,
+                            "replace",
+                            1,
+                            Some(holder_l.into()),
+                        ),
                     );
                     return None;
                 }
@@ -326,25 +367,28 @@ webidl_cb!(pub(crate) fn cb_xo_loc_trap(scope, global, args, mut rv) -> Option<(
             }
             if let Some(ps) = prop_str.as_deref()
                 && (ps == "replace" || ps == "href") {
-                    let desc = v8::Object::new(scope);
-                    let tr = v8::Boolean::new(scope, true);
-                    let fl = v8::Boolean::new(scope, false);
-                    set_prop(scope, desc, "configurable", tr.into());
-                    set_prop(scope, desc, "enumerable", fl.into());
-                    set_prop(scope, desc, "writable", fl.into());
+                    let caller_ctx = super::iframe_xo_wrap::xo_caller_context(scope, global);
+                    let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                    let desc = v8::Object::new(cscope);
+                    let tr = v8::Boolean::new(cscope, true);
+                    let fl = v8::Boolean::new(cscope, false);
+                    set_prop(cscope, desc, "configurable", tr.into());
+                    set_prop(cscope, desc, "enumerable", fl.into());
+                    set_prop(cscope, desc, "writable", fl.into());
                     if ps == "replace" {
+                        let holder_l = Local::new(cscope, holder);
                         if let Some(rf) = make_native_fn(
-                            scope,
+                            cscope,
                             cb_xo_loc_replace,
                             "replace",
                             1,
-                            Some(holder.into()),
+                            Some(holder_l.into()),
                         ) {
-                            set_prop(scope, desc, "value", rf.into());
+                            set_prop(cscope, desc, "value", rf.into());
                         }
                     } else {
-                        let und = v8::undefined(scope);
-                        set_prop(scope, desc, "value", und.into());
+                        let und = v8::undefined(cscope);
+                        set_prop(cscope, desc, "value", und.into());
                     }
                     rv.set(desc.into());
                     return None;
@@ -354,11 +398,13 @@ webidl_cb!(pub(crate) fn cb_xo_loc_trap(scope, global, args, mut rv) -> Option<(
         4 | 5 => throw_xo_sec_err(scope, global),
         6 => rv.set_null(),
         7 => {
-            let keys = v8::Array::new(scope, 2);
-            let hk = crate::webidl::fetch::blob_form::v8_str(scope, "href");
-            let rk = crate::webidl::fetch::blob_form::v8_str(scope, "replace");
-            keys.set_index(scope, 0, hk.into());
-            keys.set_index(scope, 1, rk.into());
+            let caller_ctx = super::iframe_xo_wrap::xo_caller_context(scope, global);
+            let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+            let keys = v8::Array::new(cscope, 2);
+            let hk = crate::webidl::fetch::blob_form::v8_str(cscope, "href");
+            let rk = crate::webidl::fetch::blob_form::v8_str(cscope, "replace");
+            keys.set_index(cscope, 0, hk.into());
+            keys.set_index(cscope, 1, rk.into());
             rv.set(keys.into());
         }
         _ => {}
@@ -366,6 +412,7 @@ webidl_cb!(pub(crate) fn cb_xo_loc_trap(scope, global, args, mut rv) -> Option<(
 });
 
 webidl_cb!(pub(crate) fn cb_xo_empty_keys(scope, global, args, mut rv) {
+    let caller_ctx = super::iframe_xo_wrap::xo_caller_context(scope, global);
     if let Some(holder) = read_patch_slot(scope, args.data()).and_then(as_arr)
         && holder_is_same_origin(scope, global, holder)
             && let Some(cur_win) = live_win_from_holder(scope, holder)
@@ -378,19 +425,20 @@ webidl_cb!(pub(crate) fn cb_xo_empty_keys(scope, global, args, mut rv) {
                         let win_keys = call_method(scope, refl, "ownKeys", &[cur_win.into()])
                             .and_then(as_arr);
                         if let (Some(ck), Some(wk)) = (child_keys, win_keys) {
-                            let seen = v8::Set::new(scope);
-                            let merged = v8::Array::new(scope, 0);
+                            let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                            let seen = v8::Set::new(cscope);
+                            let merged = v8::Array::new(cscope, 0);
                             let mut out_idx = 0u32;
                             for arr in [ck, wk] {
                                 for i in 0..arr.length() {
-                                    let Some(k) = arr.get_index(scope, i) else {
+                                    let Some(k) = arr.get_index(cscope, i) else {
                                         continue;
                                     };
-                                    if seen.has(scope, k).unwrap_or(false) {
+                                    if seen.has(cscope, k).unwrap_or(false) {
                                         continue;
                                     }
-                                    let _ = seen.add(scope, k);
-                                    merged.set_index(scope, out_idx, k);
+                                    let _ = seen.add(cscope, k);
+                                    merged.set_index(cscope, out_idx, k);
                                     out_idx += 1;
                                 }
                             }
@@ -399,11 +447,20 @@ webidl_cb!(pub(crate) fn cb_xo_empty_keys(scope, global, args, mut rv) {
                         }
                     }
                     if let Some(keys) = call_method(scope, refl, "ownKeys", &[cur_win.into()]) {
+                        if caller_ctx != scope.get_current_context() {
+                            let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                            let cg = caller_ctx.global(cscope);
+                            if super::iframe_context::is_global_xo_or_sb(cscope, cg) {
+                                rv.set(super::iframe_xo_wrap::re_realm_xo_val(cscope, keys, 0));
+                                return;
+                            }
+                        }
                         rv.set(keys);
                         return;
                     }
                 }
-    rv.set(v8::Array::new(scope, 0).into());
+    let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+    rv.set(v8::Array::new(cscope, 0).into());
 });
 
 // data: [xo_loc, holder([proxy, el, fallback_win]), op]
@@ -551,6 +608,18 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                                 set_prop(scope, dobj, "value", p);
                             }
                         set_prop_bool(scope, dobj, "configurable", true);
+                        let caller_ctx = super::iframe_xo_wrap::xo_caller_context(scope, global);
+                        if caller_ctx != scope.get_current_context() {
+                            let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                            let cg = caller_ctx.global(cscope);
+                            if super::iframe_context::is_global_xo_or_sb(cscope, cg) {
+                                rv.set(
+                                    super::iframe_xo_wrap::clone_desc_in_cscope(cscope, dobj)
+                                        .into(),
+                                );
+                                return None;
+                            }
+                        }
                         rv.set(dobj.into());
                         return None;
                     }
@@ -773,9 +842,17 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                                 // `focus`, `blur`) in a caller-realm native forwarder instead
                                 // of parent `f.bind(t)` so `top.postMessage.constructor(...)`
                                 // stays inside the caller's realm and cannot reach parent `Function`.
-                                let pair = v8::Array::new(scope, 2);
-                                pair.set_index(scope, 0, v);
-                                pair.set_index(scope, 1, t.into());
+                                let caller_ctx =
+                                    super::iframe_xo_wrap::xo_caller_context(scope, global);
+                                let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                                let pair = v8::Array::new(cscope, 2);
+                                pair.set_index(cscope, 0, v);
+                                pair.set_index(cscope, 1, t.into());
+                                let fn_len = as_obj(v)
+                                    .and_then(|vo| {
+                                        crate::webidl::core::v8_util::prop_i32(cscope, vo, "length")
+                                    })
+                                    .unwrap_or(0);
                                 let fwd_cb = |sc: &mut v8::PinScope<'_, '_>,
                                               args: v8::FunctionCallbackArguments<'_>,
                                               rv: v8::ReturnValue<'_, v8::Value>| {
@@ -794,13 +871,22 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                                         for i in 0..argc {
                                             fwd.push(args.get(i as i32));
                                         }
-                                        rv_opt(&mut rv, orig.call(s, recv, &fwd));
+                                        rv_opt(
+                                            &mut rv,
+                                            super::iframe_xo_wrap::call_xo_forwarded(
+                                                s, orig, recv, &fwd, false,
+                                            ),
+                                        );
                                     });
                                 };
                                 if let Some(bound) = v8::Function::builder(fwd_cb)
                                     .data(pair.into())
-                                    .build(scope)
+                                    .length(fn_len)
+                                    .constructor_behavior(v8::ConstructorBehavior::Throw)
+                                    .build(cscope)
                                 {
+                                    let ns = crate::webidl::fetch::blob_form::v8_str(cscope, ps);
+                                    bound.set_name(ns);
                                     rv.set(bound.into());
                                     return None;
                                 }
@@ -847,14 +933,16 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
             }
             if let Some(ps) = prop_str
                 && is_xo_allowed(ps) {
-                    let desc = v8::Object::new(scope);
-                    let tr = v8::Boolean::new(scope, true);
-                    let fl = v8::Boolean::new(scope, false);
-                    let und = v8::undefined(scope);
-                    set_prop(scope, desc, "configurable", tr.into());
-                    set_prop(scope, desc, "enumerable", fl.into());
-                    set_prop(scope, desc, "writable", fl.into());
-                    set_prop(scope, desc, "value", und.into());
+                    let caller_ctx = super::iframe_xo_wrap::xo_caller_context(scope, global);
+                    let cscope = &mut v8::ContextScope::new(scope, caller_ctx);
+                    let desc = v8::Object::new(cscope);
+                    let tr = v8::Boolean::new(cscope, true);
+                    let fl = v8::Boolean::new(cscope, false);
+                    let und = v8::undefined(cscope);
+                    set_prop(cscope, desc, "configurable", tr.into());
+                    set_prop(cscope, desc, "enumerable", fl.into());
+                    set_prop(cscope, desc, "writable", fl.into());
+                    set_prop(cscope, desc, "value", und.into());
                     rv.set(desc.into());
                     return None;
                 }
@@ -1217,11 +1305,19 @@ webidl_cb!(pub(super) fn cb_child_named_get(scope, args, mut rv) -> Option<()> {
     let target = as_obj(args.get(0))?;
     let prop = args.get(1);
     let receiver = as_obj(args.get(2)).unwrap_or(target);
-    if let Some(v) = target.get_with_receiver(scope, prop, receiver)
-        && !v.is_undefined()
     {
-        rv.set(v);
-        return None;
+        v8::tc_scope!(let tc, scope);
+        let res = target.get_with_receiver(tc, prop, receiver);
+        if tc.has_caught() {
+            let _ = tc.rethrow();
+            return None;
+        }
+        if let Some(v) = res
+            && !v.is_undefined()
+        {
+            rv.set(v);
+            return None;
+        }
     }
     if prop.is_string()
         && let Some(win) = as_obj(args.data())

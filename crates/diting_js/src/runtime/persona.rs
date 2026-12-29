@@ -54,6 +54,13 @@ impl JsRuntime {
     /// sibling isolates (obscura #778 hazard). Intl locale-argument
     /// binding follows via the bootstrap wrapper reading this same global.
     pub fn set_navigator_language(&mut self, lang: &str) {
+        let clean;
+        let lang = if lang.contains('\0') {
+            clean = lang.replace('\0', "");
+            clean.as_str()
+        } else {
+            lang
+        };
         let lang_opt = (!lang.is_empty()).then(|| lang.to_string());
         self.worker_supervisor
             .update_env(|e| e.navigator_lang = lang_opt);
@@ -106,7 +113,14 @@ impl JsRuntime {
     }
 
     pub fn set_language(&mut self, lang: &str) {
-        self.set_navigator_language(lang);
+        let clean;
+        let sanitized = if lang.contains('\0') {
+            clean = lang.replace('\0', "");
+            clean.as_str()
+        } else {
+            lang
+        };
+        self.set_navigator_language(sanitized);
         // Pin ICU's default locale to the SAME source (obscura#734 lineage):
         // V8's Intl follows the process locale otherwise, so a non-matching
         // LANG leaves Intl.DateTimeFormat().resolvedOptions().locale (and
@@ -114,13 +128,14 @@ impl JsRuntime {
         // Accept-Language header the net layer sends - a three-way locale
         // mismatch that's a hard headless tell. Take the first q-weights-
         // stripped BCP-47 tag (the same fold __ditingLangList does for
-        // navigator.language).
-        let first_tag = lang
+        // navigator.language), rejecting embedded NUL so `CString::new`
+        // inside `v8::icu::set_default_locale` can never panic.
+        let first_tag = sanitized
             .split(',')
             .next()
             .and_then(|t| t.split(';').next())
             .map(|t| t.trim())
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && !t.contains('\0'))
             .unwrap_or("zh-CN");
         v8::icu::set_default_locale(first_tag);
     }

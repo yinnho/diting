@@ -160,7 +160,7 @@
   <input type="text" id="typebox" placeholder="type text, Enter to send (input/change events)" spellcheck="false">
   <button class="primary" id="typesend">Send</button>
 </div>
-<footer>diting — single-binary agent browser · <a href="https://github.com/yinnho/diting">GitHub</a></footer>
+<footer>diting — single-binary agent browser · <a href="https://github.com/yinnho/diting" target="_blank" rel="noopener noreferrer">GitHub</a></footer>
 
 <script>
 "use strict";
@@ -182,10 +182,40 @@
 //   POST /session/:id/input      {index,text,events}
 // ---------------------------------------------------------------------------
 const qs = new URLSearchParams(location.search);
-const API = (qs.get("api") || "").replace(/\/+$/, "");
-// #162: when the instance sets DITING_TOKEN, the human opens
-// /live?token=<t> and every API/WS call carries it.
-const TOKEN = qs.get("token") || "";
+const RAW_API = (qs.get("api") || "").trim().replace(/\/+$/, "");
+// Validate `?api=` against `location.origin`: allow only http:/https: targets
+// and NEVER attach bearer credentials to a cross-origin API endpoint.
+let API = "";
+let API_SAME_ORIGIN = true;
+if (RAW_API) {
+  try {
+    const parsedApi = new URL(RAW_API, location.origin);
+    if (parsedApi.protocol === "http:" || parsedApi.protocol === "https:") {
+      API_SAME_ORIGIN = parsedApi.origin === location.origin;
+      API = API_SAME_ORIGIN
+        ? parsedApi.pathname.replace(/\/+$/, "")
+        : parsedApi.origin + parsedApi.pathname.replace(/\/+$/, "");
+    }
+  } catch {
+    API = "";
+    API_SAME_ORIGIN = true;
+  }
+}
+// #162: when the instance sets DITING_TOKEN, the human opens /live?token=<t>
+// and every same-origin API/WS call carries it. Strip `?token=` from the URL
+// bar (keeping it only in memory / same-tab sessionStorage) and refuse to send
+// it to any cross-origin `?api=` target.
+const RAW_TOKEN = qs.get("token") || "";
+const TOKEN_BLOCKED_CROSS_ORIGIN = Boolean(RAW_TOKEN && !API_SAME_ORIGIN);
+let TOKEN = "";
+if (API_SAME_ORIGIN) {
+  if (RAW_TOKEN) {
+    TOKEN = RAW_TOKEN;
+    try { sessionStorage.setItem("diting_live_token", RAW_TOKEN); } catch {}
+  } else {
+    try { TOKEN = sessionStorage.getItem("diting_live_token") || ""; } catch {}
+  }
+}
 const $ = (id) => document.getElementById(id);
 
 const wsCanvas = $("wsstage");
@@ -234,12 +264,22 @@ window.addEventListener("resize", () => {
   if (state.session) applyStageSize(false);
 });
 
+function isSameOriginUrl(urlStr) {
+  try {
+    return new URL(urlStr, location.origin).origin === location.origin;
+  } catch {
+    return false;
+  }
+}
+
 function api(path, opts) {
+  const targetUrl = API + path;
+  const sendToken = Boolean(TOKEN && API_SAME_ORIGIN && isSameOriginUrl(targetUrl));
   const headers = Object.assign(
     { "Content-Type": "application/json" },
-    TOKEN ? { "Authorization": "Bearer " + TOKEN } : {}
+    sendToken ? { "Authorization": "Bearer " + TOKEN } : {}
   );
-  return fetch(API + path, Object.assign({}, opts, { headers }))
+  return fetch(targetUrl, Object.assign({}, opts, { headers }))
     .then(async (r) => {
       if (!r.ok) throw new Error((await r.text().catch(() => "")) || r.status + " " + r.statusText);
       return r;
@@ -261,7 +301,8 @@ function liveWsUrl(id) {
   } else {
     base = (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + API;
   }
-  const tokenQuery = TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "";
+  const sendToken = Boolean(TOKEN && API_SAME_ORIGIN && isSameOriginUrl(API || "/"));
+  const tokenQuery = sendToken ? "?token=" + encodeURIComponent(TOKEN) : "";
   return `${base}/session/${encodeURIComponent(id)}/live/ws${tokenQuery}`;
 }
 
@@ -396,7 +437,6 @@ function buildLocationQuery(sessionId) {
   const parts = [];
   if (sessionId) parts.push("session=" + encodeURIComponent(sessionId));
   if (API) parts.push("api=" + encodeURIComponent(API));
-  if (TOKEN) parts.push("token=" + encodeURIComponent(TOKEN));
   return parts.length ? "?" + parts.join("&") : location.pathname;
 }
 function showLive(id) {
@@ -442,30 +482,61 @@ function showPicker() {
 }
 
 // --- session picker --------------------------------------------------------
+function makeCodeEl(text) {
+  const c = document.createElement("code");
+  c.textContent = text;
+  return c;
+}
+function makeBadge(cls, text) {
+  const span = document.createElement("span");
+  span.className = "badge " + cls;
+  span.textContent = text;
+  return span;
+}
 async function refreshList() {
   const box = $("sesslist");
   try {
     const r = await (await api("/session/list")).json();
+    box.textContent = "";
     if (!r.sessions.length) {
-      box.innerHTML = '<p class="sub">No live sessions. Create one above, or point your agent at the <code>/session/create</code> API and reload this page.</p>';
+      const p = document.createElement("p");
+      p.className = "sub";
+      p.appendChild(document.createTextNode("No live sessions. Create one above, or point your agent at the "));
+      p.appendChild(makeCodeEl("/session/create"));
+      p.appendChild(document.createTextNode(" API and reload this page."));
+      box.appendChild(p);
       return;
     }
-    box.innerHTML = "";
     for (const s of r.sessions) {
       const card = document.createElement("div");
       card.className = "sess-card";
+      const idSpan = document.createElement("span");
+      idSpan.className = "id";
+      idSpan.textContent = String(s.session_id || "").slice(0, 10) + "…";
+      card.appendChild(idSpan);
+      if (s.keepalive) card.appendChild(makeBadge("keep", "keepalive"));
+      if (s.persistent) card.appendChild(makeBadge("persist", "persistent"));
+      if (s.dormant) card.appendChild(makeBadge("dorm", "dormant"));
       const ttl = s.expires_in_secs == null ? "" : `expires in ${s.expires_in_secs}s`;
-      card.innerHTML =
-        `<span class="id">${s.session_id.slice(0, 10)}…</span>` +
-        (s.keepalive ? '<span class="badge keep">keepalive</span>' : "") +
-        (s.persistent ? '<span class="badge persist">persistent</span>' : "") +
-        (s.dormant ? '<span class="badge dorm">dormant</span>' : "") +
-        `<span class="meta">idle ${s.idle_secs}s · ${ttl}</span>`;
+      const meta = document.createElement("span");
+      meta.className = "meta";
+      meta.textContent = `idle ${s.idle_secs}s · ${ttl}`;
+      card.appendChild(meta);
       card.onclick = () => showLive(s.session_id);
       box.appendChild(card);
     }
   } catch (e) {
-    box.innerHTML = `<p class="sub" style="color:var(--danger)">API unreachable (${e.message}). The live view needs the REST API on the same origin — self-host with <code>diting serve</code> behind a reverse proxy, or use <code>?api=</code> when the engine sends CORS headers.</p>`;
+    box.textContent = "";
+    const p = document.createElement("p");
+    p.className = "sub";
+    p.style.color = "var(--danger)";
+    const errMsg = e && typeof e.message === "string" ? e.message : String(e);
+    p.appendChild(document.createTextNode("API unreachable (" + errMsg + "). The live view needs the REST API on the same origin — self-host with "));
+    p.appendChild(makeCodeEl("diting serve"));
+    p.appendChild(document.createTextNode(" behind a reverse proxy, or use "));
+    p.appendChild(makeCodeEl("?api="));
+    p.appendChild(document.createTextNode(" when the engine sends CORS headers."));
+    box.appendChild(p);
   }
 }
 $("newform").onsubmit = async (ev) => {
@@ -782,7 +853,8 @@ async function grabFrame() {
   try {
     const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
     const r = await (await j(`/session/${encodeURIComponent(state.session)}/screenshot`, { dpr })).json();
-    state.img.src = "data:image/" + (r.format || "png") + ";base64," + r.image_base64;
+    const fmt = /^(png|jpeg|jpg|webp)$/i.test(r.format || "") ? r.format.toLowerCase() : "png";
+    state.img.src = "data:image/" + fmt + ";base64," + r.image_base64;
     state.natW = r.width / dpr; state.natH = r.height / dpr;
     showFallbackImg();
     applyStageSize(false);
@@ -1197,12 +1269,12 @@ $("openPng").onclick = () => {
     state.wsCanvas.toBlob((blob) => {
       if (!blob) return;
       const url = URL.createObjectURL(blob);
-      window.open(url, "_blank");
+      window.open(url, "_blank", "noopener,noreferrer");
       setTimeout(() => URL.revokeObjectURL(url), 60000);
     }, "image/png");
     return;
   }
-  if (state.img.src) window.open(state.img.src, "_blank");
+  if (state.img.src) window.open(state.img.src, "_blank", "noopener,noreferrer");
 };
 $("back").onclick = showPicker;
 
@@ -1227,6 +1299,12 @@ $("typebox").addEventListener("keydown", (ev) => { if (ev.key === "Enter") sendT
 
 // --- boot ------------------------------------------------------------------
 $("ms").value = String(state.ms);
+if (qs.has("token")) {
+  history.replaceState(null, "", buildLocationQuery(state.session));
+}
+if (TOKEN_BLOCKED_CROSS_ORIGIN) {
+  banner("Refused to send ?token= to a cross-origin ?api= target.", true);
+}
 if (state.session) showLive(state.session); else showPicker();
 </script>
 </body>

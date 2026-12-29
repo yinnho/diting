@@ -394,7 +394,13 @@ impl Page {
         if !ua_to_set.is_empty() {
             rt.set_user_agent(&ua_to_set);
         }
-        rt.set_language(&self.navigator_language());
+        // Bind language strictly per-realm (`diting#g:lang`): never call
+        // `rt.set_language`, which mutates the process-global ICU default via
+        // `v8::icu::set_default_locale` (racy across concurrent pages/isolates
+        // and panics on embedded NUL). Per-realm `Intl` default locale resolution
+        // reads `diting#g:locale` (replayed below via `apply_locale_override`)
+        // and otherwise derives from `diting#g:lang`.
+        rt.set_navigator_language(&self.navigator_language());
 
         rt.set_cookie_jar(self.context.cookie_jar.clone());
         rt.set_http_client(self.http_client.clone());

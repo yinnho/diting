@@ -10,6 +10,8 @@ use diting::diting_browser::page::PageDownload;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+use crate::server::validate_download_dir;
+
 use super::params::{invalid, optional_boolean, optional_string, string};
 use super::{CONTEXT_ID, Failure, Hub, Out, SharedHub, deliver, ok, to_sessions};
 
@@ -214,64 +216,6 @@ fn write_download_nofollow_unique(
 #[cfg(test)]
 fn write_download_nofollow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_download_nofollow_unique(path, bytes, false).map(|_| ())
-}
-
-/// Validate that `downloadPath` is inside `std::env::temp_dir()` (or optional
-/// `DITING_DOWNLOAD_DIR`) unless `--allow-file-access` / `DITING_ALLOW_FILE_ACCESS`
-/// is enabled, and contains no parent-traversal (`..`) components.
-pub(super) fn validate_download_dir(raw: &str) -> Result<PathBuf, String> {
-    if raw.contains('\0') {
-        return Err("downloadPath contains NUL byte".to_string());
-    }
-    let path = Path::new(raw);
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err("downloadPath must not contain '..' components".to_string());
-    }
-    let resolved = if path.exists() {
-        std::fs::canonicalize(path).map_err(|e| format!("invalid downloadPath: {e}"))?
-    } else {
-        let mut cur = path;
-        let mut suffix = Vec::new();
-        while !cur.exists() {
-            let Some(name) = cur.file_name() else {
-                return Err("downloadPath has no existing ancestor directory".to_string());
-            };
-            suffix.push(name.to_os_string());
-            cur = cur
-                .parent()
-                .ok_or_else(|| "downloadPath has no existing ancestor directory".to_string())?;
-        }
-        let mut base =
-            std::fs::canonicalize(cur).map_err(|e| format!("invalid downloadPath: {e}"))?;
-        for seg in suffix.into_iter().rev() {
-            base.push(seg);
-        }
-        base
-    };
-    if !diting::diting_net::client::allow_file_access() {
-        let in_temp = std::fs::canonicalize(std::env::temp_dir())
-            .ok()
-            .is_some_and(|tmp| resolved.starts_with(&tmp));
-        #[cfg(unix)]
-        let in_unix_tmp = std::fs::canonicalize("/tmp")
-            .ok()
-            .is_some_and(|tmp| resolved.starts_with(&tmp));
-        #[cfg(not(unix))]
-        let in_unix_tmp = false;
-        let in_dl_dir = diting::env_knobs::download_dir_override()
-            .and_then(|d| std::fs::canonicalize(d).ok())
-            .is_some_and(|dir| resolved.starts_with(&dir));
-        if !in_temp && !in_unix_tmp && !in_dl_dir {
-            return Err(
-                "Refusing downloadPath outside temp dir (set DITING_ALLOW_FILE_ACCESS=1 or DITING_DOWNLOAD_DIR)"
-                    .to_string(),
-            );
-        }
-    }
-    Ok(resolved)
 }
 
 /// `Browser.setDownloadBehavior`: validate parameters, record the client's

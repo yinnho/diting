@@ -441,7 +441,20 @@ webidl_cb!(fn cb_child_method_forward(scope, args, mut rv) -> Option<()> {
             }
         fwd.push(a);
     }
-    rv_opt(&mut rv, orig.call(scope, args.this().into(), &fwd));
+    if from_xo {
+        rv_opt(
+            &mut rv,
+            super::iframe_xo_wrap::call_xo_forwarded(
+                scope,
+                orig,
+                args.this().into(),
+                &fwd,
+                false,
+            ),
+        );
+    } else {
+        rv_opt(&mut rv, orig.call(scope, args.this().into(), &fwd));
+    }
 });
 
 fn ensure_proxy_realm_map<'s>(
@@ -907,6 +920,9 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             child_obj_proto,
             child_err_proto,
         );
+        if is_xo_or_sb {
+            super::iframe_xo_wrap::wrap_existing_xo_child_protos(cscope, win);
+        }
     }
 
     {
@@ -1048,13 +1064,18 @@ fn run_in_child_ctx<'s>(
         let child_proxy = child_ctx.global(tc);
         let r = f(tc, child_proxy, win, is_xo);
         let term = tc.has_terminated() || tc.is_execution_terminating();
-        let ex = (!term && tc.has_caught())
-            .then(|| {
-                let e = tc.exception();
-                tc.reset();
-                e
-            })
-            .flatten();
+        let ex = if term {
+            if tc.has_caught() {
+                let _ = tc.rethrow();
+            }
+            None
+        } else if tc.has_caught() {
+            let e = tc.exception();
+            diting_runtime::tc_reset_safe!(tc);
+            e
+        } else {
+            None
+        };
         (r, ex, term)
     };
     if !terminated {

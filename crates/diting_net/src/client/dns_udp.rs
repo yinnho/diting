@@ -167,7 +167,8 @@ async fn resolve_qtype(
                 ));
             }
             let servers_left = (servers.len() - idx) as u32;
-            let per_try = (remaining / servers_left).clamp(Duration::from_millis(300), remaining);
+            let floor = Duration::from_millis(300).min(remaining);
+            let per_try = (remaining / servers_left).clamp(floor, remaining);
 
             match query_server(&current, qtype, server, per_try).await {
                 Ok(resp) => {
@@ -217,6 +218,7 @@ async fn query_server(
     server: SocketAddr,
     timeout: Duration,
 ) -> io::Result<ParsedResponse> {
+    let server_deadline = tokio::time::Instant::now() + timeout;
     let txid = next_txid();
     let packet = encode_query(txid, host, qtype)?;
     let bind_addr: SocketAddr = match server {
@@ -228,19 +230,54 @@ async fn query_server(
     sock.send(&packet).await?;
 
     let mut buf = [0u8; UDP_RECV_BUF];
-    let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS UDP recv timed out"))??;
-    let resp = parse_response(&buf[..n], txid, qtype)?;
-    if resp.truncated {
-        return query_server_tcp(txid, &packet, qtype, server, timeout).await;
+    loop {
+        let remaining = server_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS UDP recv timed out",
+            ));
+        }
+        let n = tokio::time::timeout(remaining, sock.recv(&mut buf))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS UDP recv timed out"))??;
+
+        // Ignore stray, malformed, or mismatched datagrams until the deadline
+        // rather than aborting this server attempt on a single stray packet.
+        if n < 12 {
+            continue;
+        }
+        let resp_txid = u16::from_be_bytes([buf[0], buf[1]]);
+        let flags = u16::from_be_bytes([buf[2], buf[3]]);
+        let is_response = (flags & 0x8000) != 0;
+        let opcode = (flags >> 11) & 0x0f;
+        if resp_txid != txid || !is_response || opcode != 0 {
+            continue;
+        }
+
+        // TC=1 (truncated): upgrade to TCP immediately before parsing the
+        // potentially mid-RR-truncated UDP body, sharing `server_deadline`
+        // so a single server attempt never exceeds `timeout`.
+        if (flags & 0x0200) != 0 {
+            let tcp_remaining =
+                server_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if tcp_remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "DNS TCP upgrade timed out",
+                ));
+            }
+            return query_server_tcp(txid, &packet, host, qtype, server, tcp_remaining).await;
+        }
+
+        return parse_response(&buf[..n], txid, host, qtype);
     }
-    Ok(resp)
 }
 
 async fn query_server_tcp(
     txid: u16,
     packet: &[u8],
+    expected_qname: &str,
     qtype: u16,
     server: SocketAddr,
     timeout: Duration,
@@ -263,7 +300,14 @@ async fn query_server_tcp(
         }
         let mut resp_buf = vec![0u8; resp_len];
         stream.read_exact(&mut resp_buf).await?;
-        parse_response(&resp_buf, txid, qtype)
+        let resp = parse_response(&resp_buf, txid, expected_qname, qtype)?;
+        if resp.truncated {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS TCP response marked truncated",
+            ));
+        }
+        Ok(resp)
     };
     tokio::time::timeout(timeout, fut)
         .await
@@ -271,12 +315,31 @@ async fn query_server_tcp(
 }
 
 fn next_txid() -> u16 {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut bytes = [0u8; 2];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut bytes).is_ok()
+        {
+            return u16::from_be_bytes(bytes);
+        }
+    }
+    // Fallback (Windows or restricted environments without `/dev/urandom`):
+    // `RandomState::new()` seeds SipHash from OS CSPRNG (`BCryptGenRandom` on
+    // Windows, `getrandom`/`getentropy` on Unix).
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
     let seq = NEXT_TXID.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.subsec_nanos() & 0xffff) as u16)
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    seq.wrapping_add(nanos).wrapping_mul(251) ^ 0x5a3c
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u16(seq);
+    hasher.write_u128(nanos);
+    hasher.write_u32(std::process::id());
+    (hasher.finish() & 0xffff) as u16
 }
 
 fn load_nameservers() -> Vec<SocketAddr> {
@@ -386,7 +449,12 @@ struct ParsedResponse {
     cname: Option<String>,
 }
 
-fn parse_response(buf: &[u8], expected_txid: u16, want_qtype: u16) -> io::Result<ParsedResponse> {
+fn parse_response(
+    buf: &[u8],
+    expected_txid: u16,
+    expected_qname: &str,
+    want_qtype: u16,
+) -> io::Result<ParsedResponse> {
     if buf.len() < 12 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -407,27 +475,63 @@ fn parse_response(buf: &[u8], expected_txid: u16, want_qtype: u16) -> io::Result
             "DNS packet is not a response",
         ));
     }
+    if ((flags >> 11) & 0x0f) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response unexpected OPCODE",
+        ));
+    }
     let truncated = (flags & 0x0200) != 0;
     let rcode = (flags & 0x000f) as u8;
     let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
-
-    let mut pos = 12usize;
-    for _ in 0..qdcount {
-        pos = skip_name(buf, pos)?;
-        if pos + 4 > buf.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated DNS question",
-            ));
-        }
-        pos += 4;
+    if qdcount != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response must have QDCOUNT == 1",
+        ));
     }
 
-    let mut addrs = Vec::new();
-    let mut cname = None;
+    let expected_norm = expected_qname.trim_end_matches('.');
+    let mut pos = 12usize;
+    let qname = decode_name(buf, pos)?;
+    pos = skip_name(buf, pos)?;
+    if pos + 4 > buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated DNS question",
+        ));
+    }
+    let resp_qtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+    let resp_qclass = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]);
+    pos += 4;
+    if !qname
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(expected_norm)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response QNAME mismatch",
+        ));
+    }
+    if resp_qtype != want_qtype {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response QTYPE mismatch",
+        ));
+    }
+    if resp_qclass != QCLASS_IN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response QCLASS mismatch",
+        ));
+    }
+
+    let mut cnames: Vec<(String, String)> = Vec::new();
+    let mut addr_rrs: Vec<(String, IpAddr)> = Vec::new();
 
     for _ in 0..ancount {
+        let owner = decode_name(buf, pos)?;
         pos = skip_name(buf, pos)?;
         if pos + 10 > buf.len() {
             return Err(io::Error::new(
@@ -446,6 +550,7 @@ fn parse_response(buf: &[u8], expected_txid: u16, want_qtype: u16) -> io::Result
             ));
         }
         if rclass == QCLASS_IN {
+            let owner_norm = owner.trim_end_matches('.').to_string();
             if rtype == QTYPE_A && want_qtype == QTYPE_A && rdlen == 4 {
                 let ip = IpAddr::V4(Ipv4Addr::new(
                     buf[pos],
@@ -453,21 +558,54 @@ fn parse_response(buf: &[u8], expected_txid: u16, want_qtype: u16) -> io::Result
                     buf[pos + 2],
                     buf[pos + 3],
                 ));
-                if !addrs.contains(&ip) {
-                    addrs.push(ip);
-                }
+                addr_rrs.push((owner_norm, ip));
             } else if rtype == QTYPE_AAAA && want_qtype == QTYPE_AAAA && rdlen == 16 {
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(&buf[pos..pos + 16]);
                 let ip = IpAddr::V6(Ipv6Addr::from(octets));
-                if !addrs.contains(&ip) {
-                    addrs.push(ip);
+                addr_rrs.push((owner_norm, ip));
+            } else if rtype == QTYPE_CNAME
+                && let Ok(end) = skip_name(buf, pos)
+                && end <= pos + rdlen
+                && let Ok(target) = decode_name(buf, pos)
+            {
+                let target_norm = target.trim_end_matches('.').to_string();
+                if !target_norm.is_empty() {
+                    cnames.push((owner_norm, target_norm));
                 }
-            } else if rtype == QTYPE_CNAME && cname.is_none() {
-                cname = decode_name(buf, pos).ok();
             }
         }
         pos += rdlen;
+    }
+
+    // Walk only the CNAME chain anchored at `expected_qname` so unrelated
+    // cross-name Answer RRs cannot poison resolution.
+    let mut active_name = expected_norm.to_string();
+    let mut visited = vec![active_name.to_ascii_lowercase()];
+    let mut cname: Option<String> = None;
+    for _ in 0..MAX_CNAME_HOPS {
+        let next = cnames.iter().find_map(|(owner, target)| {
+            owner
+                .eq_ignore_ascii_case(&active_name)
+                .then(|| target.clone())
+        });
+        let Some(target) = next else {
+            break;
+        };
+        let target_lower = target.to_ascii_lowercase();
+        if visited.contains(&target_lower) {
+            break;
+        }
+        visited.push(target_lower);
+        active_name = target.clone();
+        cname = Some(target);
+    }
+
+    let mut addrs = Vec::new();
+    for (owner, ip) in addr_rrs {
+        if owner.eq_ignore_ascii_case(&active_name) && !addrs.contains(&ip) {
+            addrs.push(ip);
+        }
     }
 
     Ok(ParsedResponse {
@@ -646,14 +784,29 @@ nameserver not-an-ip
         resp[3] = 0x80; // RA=1, RCODE=0
         resp[6] = 0x00;
         resp[7] = 0x02; // ANCOUNT=2
-        // Answer 1: pointer to 0x0c, CNAME, rdata = \x06target\xc0\x14 (points to \x03com\x00)
+        // Answer 1: pointer to 0x0c (`example.com`), CNAME, rdata = \x06target\xc0\x14 (`target.com`)
         resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x09]);
+        let target_offset = resp.len() as u16;
         resp.extend_from_slice(b"\x06target\xc0\x14");
-        // Answer 2: pointer to CNAME target, A = 93.184.216.34
-        resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04]);
+        // Answer 2: pointer to CNAME target (`target.com`), A = 93.184.216.34
+        let target_ptr = (0xc000u16 | target_offset).to_be_bytes();
+        resp.extend_from_slice(&[
+            target_ptr[0],
+            target_ptr[1],
+            0x00,
+            0x01,
+            0x00,
+            0x01,
+            0,
+            0,
+            0,
+            60,
+            0x00,
+            0x04,
+        ]);
         resp.extend_from_slice(&[93, 184, 216, 34]);
 
-        let parsed = parse_response(&resp, 0x1234, QTYPE_A).unwrap();
+        let parsed = parse_response(&resp, 0x1234, "EXAMPLE.COM.", QTYPE_A).unwrap();
         assert_eq!(parsed.rcode, 0);
         assert!(!parsed.truncated);
         assert_eq!(parsed.cname.as_deref(), Some("target.com"));
@@ -665,6 +818,229 @@ nameserver not-an-ip
         // Pointer self-loop must fail cleanly without hanging.
         let loop_buf = [0xc0u8, 0x00];
         assert!(decode_name(&loop_buf, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_cross_name_injection_and_wrong_question_fields() {
+        let q = encode_query(0x55aa, "example.com", QTYPE_A).unwrap();
+
+        // 1. Cross-name injection: Answer RR owner is `evil.com`, not `example.com`.
+        let mut cross = q.clone();
+        cross[2] = 0x81;
+        cross[3] = 0x80;
+        cross[7] = 1;
+        cross.extend_from_slice(b"\x04evil\x03com\x00");
+        cross.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, 6, 6, 6, 6]);
+        let parsed = parse_response(&cross, 0x55aa, "example.com", QTYPE_A).unwrap();
+        assert!(
+            parsed.addrs.is_empty(),
+            "unrelated owner RR must be rejected"
+        );
+
+        // 2. Valid CNAME -> A chain (even out of order) succeeds while rejecting sibling injection.
+        let mut mixed = q.clone();
+        mixed[2] = 0x81;
+        mixed[3] = 0x80;
+        mixed[7] = 3;
+        // Answer 1 (out of order): target.com A 93.184.216.34
+        mixed.extend_from_slice(b"\x06target\x03com\x00");
+        mixed.extend_from_slice(&[
+            0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, 93, 184, 216, 34,
+        ]);
+        // Answer 2 (injected): evil.com A 6.6.6.6
+        mixed.extend_from_slice(b"\x04evil\x03com\x00");
+        mixed.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, 6, 6, 6, 6]);
+        // Answer 3: example.com CNAME target.com
+        mixed.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x0c]);
+        mixed.extend_from_slice(b"\x06target\x03com\x00");
+        let parsed = parse_response(&mixed, 0x55aa, "example.com", QTYPE_A).unwrap();
+        assert_eq!(parsed.cname.as_deref(), Some("target.com"));
+        assert_eq!(
+            parsed.addrs,
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+        );
+
+        // 3. Wrong Question QNAME rejected.
+        let mut wrong_qname = encode_query(0x55aa, "other.com", QTYPE_A).unwrap();
+        wrong_qname[2] = 0x81;
+        wrong_qname[3] = 0x80;
+        assert!(parse_response(&wrong_qname, 0x55aa, "example.com", QTYPE_A).is_err());
+
+        // 4. Wrong Question QTYPE rejected.
+        let mut wrong_qtype = encode_query(0x55aa, "example.com", QTYPE_AAAA).unwrap();
+        wrong_qtype[2] = 0x81;
+        wrong_qtype[3] = 0x80;
+        assert!(parse_response(&wrong_qtype, 0x55aa, "example.com", QTYPE_A).is_err());
+
+        // 5. Wrong Question QCLASS rejected.
+        let mut wrong_qclass = q.clone();
+        wrong_qclass[2] = 0x81;
+        wrong_qclass[3] = 0x80;
+        let len = wrong_qclass.len();
+        wrong_qclass[len - 1] = 3; // CH instead of IN
+        assert!(parse_response(&wrong_qclass, 0x55aa, "example.com", QTYPE_A).is_err());
+
+        // 6. Non-zero OPCODE rejected.
+        let mut bad_opcode = q.clone();
+        bad_opcode[2] = 0x89; // QR=1, OPCODE=1
+        bad_opcode[3] = 0x80;
+        assert!(parse_response(&bad_opcode, 0x55aa, "example.com", QTYPE_A).is_err());
+
+        // 7. QDCOUNT != 1 rejected.
+        let mut bad_qd = q.clone();
+        bad_qd[2] = 0x81;
+        bad_qd[3] = 0x80;
+        bad_qd[5] = 0;
+        assert!(parse_response(&bad_qd, 0x55aa, "example.com", QTYPE_A).is_err());
+    }
+
+    #[tokio::test]
+    async fn short_timeout_with_multiple_servers_does_not_panic() {
+        // Bind 3 unresponsive loopback UDP sockets; remaining < 300ms with 3
+        // servers used to panic inside `Duration::clamp(300ms, remaining)`.
+        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let s3 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let servers = [
+            s1.local_addr().unwrap(),
+            s2.local_addr().unwrap(),
+            s3.local_addr().unwrap(),
+        ];
+        let res = resolve_with_servers("short.invalid", &servers, Duration::from_millis(100)).await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn truncated_udp_with_cut_answer_bytes_upgrades_to_tcp_cleanly() {
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+        let udp_sock = UdpSocket::bind(addr).await.unwrap();
+
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = udp_sock.recv_from(&mut buf).await.unwrap();
+            let mut resp = buf[..n].to_vec();
+            resp[2] = 0x83; // QR=1, TC=1, RD=1
+            resp[3] = 0x80;
+            resp[7] = 5; // ANCOUNT=5, but only 3 partial trailing bytes follow!
+            resp.extend_from_slice(&[0xc0, 0x0c, 0x00]);
+            udp_sock.send_to(&resp, peer).await.unwrap();
+        });
+
+        let tcp_task = tokio::spawn(async move {
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            let mut len_buf = [0u8; 2];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let len = u16::from_be_bytes(len_buf) as usize;
+            let mut req = vec![0u8; len];
+            stream.read_exact(&mut req).await.unwrap();
+            let mut resp = req;
+            resp[2] = 0x81;
+            resp[3] = 0x80;
+            resp[7] = 1;
+            resp.extend_from_slice(&[
+                0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, 203, 0, 113, 42,
+            ]);
+            let out_len = (resp.len() as u16).to_be_bytes();
+            stream.write_all(&out_len).await.unwrap();
+            stream.write_all(&resp).await.unwrap();
+        });
+
+        let resp = query_server("trunc.invalid", QTYPE_A, addr, Duration::from_secs(2))
+            .await
+            .expect("TC=1 with truncated answer bytes must upgrade to TCP cleanly");
+        udp_task.await.unwrap();
+        tcp_task.await.unwrap();
+        assert_eq!(resp.addrs, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))]);
+    }
+
+    #[tokio::test]
+    async fn tcp_upgrade_shares_single_server_deadline() {
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+        let udp_sock = UdpSocket::bind(addr).await.unwrap();
+
+        // UDP responds with TC=1 after 120ms; TCP accepts and hangs forever.
+        // Total budget is 200ms — a 2x-overrun bug would stall for ~320ms+.
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = udp_sock.recv_from(&mut buf).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let mut resp = buf[..n].to_vec();
+            resp[2] = 0x83; // QR=1, TC=1
+            resp[3] = 0x80;
+            udp_sock.send_to(&resp, peer).await.unwrap();
+        });
+        let tcp_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = tcp_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let start = tokio::time::Instant::now();
+        let err = query_server(
+            "deadline.invalid",
+            QTYPE_A,
+            addr,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("hanging TCP upgrade must time out");
+        let elapsed = start.elapsed();
+        udp_task.await.unwrap();
+        tcp_task.abort();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_millis(280),
+            "TC=1 TCP upgrade exceeded single server timeout budget: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignores_stray_udp_datagrams_and_accepts_following_valid_response() {
+        let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp_sock.local_addr().unwrap();
+
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = udp_sock.recv_from(&mut buf).await.unwrap();
+            let req = &buf[..n];
+
+            // 1. Runt packet (< 12 bytes)
+            udp_sock.send_to(&[1, 2, 3], peer).await.unwrap();
+
+            // 2. Wrong TXID response
+            let mut wrong_txid = req.to_vec();
+            wrong_txid[0] ^= 0xff;
+            wrong_txid[2] = 0x81;
+            wrong_txid[3] = 0x80;
+            udp_sock.send_to(&wrong_txid, peer).await.unwrap();
+
+            // 3. Matching TXID but QR=0 (query, not response)
+            udp_sock.send_to(req, peer).await.unwrap();
+
+            // 4. Matching TXID, QR=1, but OPCODE != 0
+            let mut bad_op = req.to_vec();
+            bad_op[2] = 0x89;
+            bad_op[3] = 0x80;
+            udp_sock.send_to(&bad_op, peer).await.unwrap();
+
+            // 5. Real valid response
+            let mut good = req.to_vec();
+            good[2] = 0x81;
+            good[3] = 0x80;
+            good[7] = 1;
+            good.extend_from_slice(&[
+                0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, 192, 0, 2, 99,
+            ]);
+            udp_sock.send_to(&good, peer).await.unwrap();
+        });
+
+        let resp = query_server("stray.invalid", QTYPE_A, addr, Duration::from_secs(2))
+            .await
+            .expect("stray datagrams must be skipped until valid response arrives");
+        udp_task.await.unwrap();
+        assert_eq!(resp.addrs, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))]);
     }
 
     #[tokio::test]

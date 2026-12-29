@@ -1460,6 +1460,11 @@ pub(super) fn is_caller_in_xo_child(
     {
         return true;
     }
+    if let Some(rw) = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, cur_global)
+        && crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, rw)
+    {
+        return true;
+    }
     if crate::realm_state::has_xo_child_script_ids(scope)
         && let Some(trace) = v8::StackTrace::current_stack_trace(scope, 32)
     {

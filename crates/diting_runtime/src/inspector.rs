@@ -61,7 +61,9 @@ impl InspectorInterruptHandle {
     }
 
     pub fn is_active_js(&self) -> bool {
-        if !self.shared.active_js.load(Ordering::SeqCst) {
+        if self.shared.active_js_depth.load(Ordering::Acquire) == 0
+            && !self.shared.active_js.load(Ordering::Acquire)
+        {
             return false;
         }
         let cur = *self
@@ -127,7 +129,8 @@ impl InspectorInterruptHandle {
             .active_realm_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let is_my_active = self.shared.active_js.load(Ordering::SeqCst)
+        let is_my_active = (self.shared.active_js_depth.load(Ordering::Acquire) > 0
+            || self.shared.active_js.load(Ordering::Acquire))
             && (*active_gate == self.realm_id
                 || *active_gate == crate::vm::FOREGROUND_DRAIN_REALM_ID);
         if !is_my_active && !is_my_pause {
@@ -205,6 +208,7 @@ pub(crate) struct InspectorShared {
     deferred_disconnects: Mutex<Vec<(i32, String)>>,
     isolate_handle: Mutex<Option<v8::IsolateHandle>>,
     interrupt_queue: Mutex<VecDeque<(i32, InspectorCommand)>>,
+    active_js_depth: Arc<AtomicUsize>,
     active_js: Arc<AtomicBool>,
     active_realm_gate: Arc<Mutex<u64>>,
     cdp_terminated_groups: Mutex<HashSet<i32>>,
@@ -243,6 +247,7 @@ impl InspectorShared {
     fn new(
         raw_isolate: v8::UnsafeRawIsolatePtr,
         isolate_handle: v8::IsolateHandle,
+        active_js_depth: Arc<AtomicUsize>,
         active_js: Arc<AtomicBool>,
         active_realm_gate: Arc<Mutex<u64>>,
     ) -> Self {
@@ -262,6 +267,7 @@ impl InspectorShared {
             deferred_disconnects: Mutex::new(Vec::new()),
             isolate_handle: Mutex::new(Some(isolate_handle)),
             interrupt_queue: Mutex::new(VecDeque::new()),
+            active_js_depth,
             active_js,
             active_realm_gate,
             cdp_terminated_groups: Mutex::new(HashSet::new()),
@@ -777,6 +783,7 @@ impl InspectorBridge {
     /// [`Self::register_context`] under their unique `context_group_id`.
     pub(crate) fn create(
         isolate: &mut v8::OwnedIsolate,
+        active_js_depth: Arc<AtomicUsize>,
         active_js: Arc<AtomicBool>,
         active_realm_gate: Arc<Mutex<u64>>,
     ) -> Self {
@@ -785,6 +792,7 @@ impl InspectorBridge {
         let shared = Arc::new(InspectorShared::new(
             raw_isolate,
             isolate_handle,
+            active_js_depth,
             active_js,
             active_realm_gate,
         ));
@@ -957,10 +965,12 @@ mod tests {
         let iso = v8::Isolate::new(Default::default());
         let raw_iso = unsafe { iso.as_raw_isolate_ptr() };
         let gate = Arc::new(Mutex::new(22u64));
+        let active_js_depth = Arc::new(AtomicUsize::new(1));
         let active_js = Arc::new(AtomicBool::new(true));
         let shared = Arc::new(InspectorShared::new(
             raw_iso,
             iso.thread_safe_handle(),
+            active_js_depth,
             active_js,
             gate,
         ));

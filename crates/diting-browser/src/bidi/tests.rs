@@ -2762,3 +2762,408 @@ async fn bidi_wave3b_cache_behavior_file_cancel_doc_open_and_iframe_network() {
     fserver.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn bidi_round4_p0_2_download_and_screencast_sandbox() {
+    let (_app, addr, server) = spawn_bidi_server().await;
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    client
+        .call_ok("session.new", json!({"capabilities": {}}))
+        .await;
+    let tree = client.call_ok("browsingContext.getTree", json!({})).await;
+    let cid = tree["contexts"][0]["context"].as_str().unwrap().to_string();
+
+    let traversal = format!("{}/../etc", std::env::temp_dir().display());
+    let nonexistent = "/definitely-nonexistent-diting-host-path-99999";
+
+    if !diting::diting_net::client::allow_file_access() {
+        // 1. browser.setDownloadBehavior rejects out-of-sandbox paths uniformly
+        //    without creating directories or leaking host path existence.
+        let mut dl_messages = Vec::new();
+        for bad in ["/etc", traversal.as_str(), "~/.ssh", nonexistent] {
+            let resp = client
+                .call(
+                    "browser.setDownloadBehavior",
+                    json!({
+                        "downloadBehavior": {
+                            "type": "allowed",
+                            "destinationFolder": bad
+                        }
+                    }),
+                )
+                .await;
+            assert_eq!(resp["type"], "error", "path `{bad}` must fail: {resp}");
+            assert_eq!(
+                resp["error"], "invalid argument",
+                "path `{bad}` must return invalid argument: {resp}"
+            );
+            dl_messages.push(resp["message"].as_str().unwrap_or("").to_string());
+        }
+        assert!(
+            dl_messages.windows(2).all(|w| w[0] == w[1]),
+            "rejected download paths must return uniform error messages: {dl_messages:?}"
+        );
+        assert!(
+            !std::path::Path::new(nonexistent).exists(),
+            "rejected path must not be created"
+        );
+
+        // 2. browsingContext.startScreencast rejects out-of-sandbox paths uniformly
+        //    BEFORE any metadata probe (zero existence leak).
+        let mut sc_messages = Vec::new();
+        for bad in ["/etc", traversal.as_str(), "~/.ssh", nonexistent] {
+            let resp = client
+                .call(
+                    "browsingContext.startScreencast",
+                    json!({
+                        "context": cid,
+                        "destinationFolder": bad
+                    }),
+                )
+                .await;
+            assert_eq!(resp["type"], "error", "path `{bad}` must fail: {resp}");
+            assert_eq!(
+                resp["error"], "invalid argument",
+                "path `{bad}` must return invalid argument: {resp}"
+            );
+            sc_messages.push(resp["message"].as_str().unwrap_or("").to_string());
+        }
+        assert!(
+            sc_messages.windows(2).all(|w| w[0] == w[1]),
+            "rejected screencast paths must return uniform error messages: {sc_messages:?}"
+        );
+    }
+
+    // 3. Valid directory inside `std::env::temp_dir()` succeeds for both commands.
+    let allowed_dir = std::env::temp_dir().join(format!(
+        "diting-bidi-p02-ok-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    let allowed_str = allowed_dir.to_string_lossy().into_owned();
+
+    client
+        .call_ok(
+            "browser.setDownloadBehavior",
+            json!({
+                "downloadBehavior": {
+                    "type": "allowed",
+                    "destinationFolder": allowed_str
+                }
+            }),
+        )
+        .await;
+
+    let started = client
+        .call_ok(
+            "browsingContext.startScreencast",
+            json!({
+                "context": cid,
+                "destinationFolder": allowed_str,
+                "mimeType": "video/webm"
+            }),
+        )
+        .await;
+    let sc_id = started["screencast"].as_str().unwrap().to_string();
+    let sc_path = started["path"].as_str().unwrap().to_string();
+    assert!(
+        sc_path.starts_with(&allowed_str),
+        "screencast path `{sc_path}` should reside under `{allowed_str}`"
+    );
+    assert!(std::path::Path::new(&sc_path).is_file());
+
+    let stopped = client
+        .call_ok(
+            "browsingContext.stopScreencast",
+            json!({ "screencast": sc_id }),
+        )
+        .await;
+    assert_eq!(stopped["path"], sc_path);
+    assert!(std::fs::metadata(&sc_path).unwrap().len() > 30);
+
+    let _ = std::fs::remove_dir_all(&allowed_dir);
+    client.call_ok("session.end", json!({})).await;
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn bidi_round4_p0_3_async_eval_csp_isolated_from_untrusted_page_timers() {
+    diting::diting_net::client::set_allow_private_network(true);
+    let fixture_app = Router::new()
+        .route(
+            "/strict-none",
+            get(|| async {
+                (
+                    [
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("content-security-policy", "script-src 'none'"),
+                    ],
+                    "<!doctype html><html><body>strict-none</body></html>",
+                )
+            }),
+        )
+        .route(
+            "/nonce-timer",
+            get(|| async {
+                (
+                    [
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("content-security-policy", "script-src 'nonce-p03'"),
+                    ],
+                    concat!(
+                        "<!doctype html><html><body><script nonce=\"p03\">",
+                        "window.armAttack = function() {",
+                        "  window.pwned = undefined; window.pwnedErr = '';",
+                        "  window.spoofPwned = undefined; window.spoofErr = '';",
+                        "  setTimeout(function() {",
+                        "    try { window.pwned = eval('1 + 1'); } catch (e) { window.pwnedErr = String(e); }",
+                        "  }, 10);",
+                        "  setTimeout(function() {",
+                        "    try { window.spoofPwned = eval('2 + 2'); } catch (e) { window.spoofErr = String(e); }",
+                        "  }, 15);",
+                        "};",
+                        "//# sourceURL=<preload>\n",
+                        "</script></body></html>"
+                    ),
+                )
+            }),
+        )
+        .route(
+            "/trusted-types",
+            get(|| async {
+                (
+                    [
+                        ("content-type", "text/html; charset=utf-8"),
+                        (
+                            "content-security-policy",
+                            "require-trusted-types-for 'script'; script-src 'nonce-tt' 'unsafe-eval'",
+                        ),
+                    ],
+                    concat!(
+                        "<!doctype html><html><body><script nonce=\"tt\">",
+                        "window.armTtAttack = function() {",
+                        "  window.ttPwned = undefined; window.ttErr = '';",
+                        "  setTimeout(function() {",
+                        "    try { window.ttPwned = eval('3 + 3'); } catch (e) { window.ttErr = String(e); }",
+                        "  }, 10);",
+                        "};",
+                        "</script></body></html>"
+                    ),
+                )
+            }),
+        );
+    let flistener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let faddr = flistener.local_addr().unwrap();
+    let fserver = tokio::spawn(async move {
+        let _ = axum::serve(flistener, fixture_app).await;
+    });
+    let base = format!("http://{faddr}");
+
+    let (_app, addr, server) = spawn_bidi_server().await;
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    client
+        .call_ok("session.new", json!({"capabilities": {}}))
+        .await;
+    let tree = client.call_ok("browsingContext.getTree", json!({})).await;
+    let cid = tree["contexts"][0]["context"].as_str().unwrap().to_string();
+
+    // 1. On `Content-Security-Policy: script-src 'none'`, async BiDi
+    //    `script.evaluate` and `script.callFunction` (`awaitPromise: true`)
+    //    running `eval()` / `new Function()` inside promises and timers succeed.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/strict-none"), "wait": "complete"}),
+        )
+        .await;
+    for expr in [
+        "Promise.resolve().then(() => eval('1 + 1'))",
+        "new Promise(r => setTimeout(() => r(eval('1 + 1')), 10))",
+        "new Promise(r => setTimeout(() => r(new Function('return eval(\"1 + 1\")')()), 10))",
+    ] {
+        let ev = client
+            .call_ok(
+                "script.evaluate",
+                json!({
+                    "expression": expr,
+                    "target": {"context": cid},
+                    "awaitPromise": true
+                }),
+            )
+            .await;
+        assert_eq!(
+            ev["result"],
+            json!({"type": "number", "value": 2}),
+            "async BiDi script.evaluate failed on script-src 'none' for `{expr}`: {ev}"
+        );
+    }
+    let cf = client
+        .call_ok(
+            "script.callFunction",
+            json!({
+                "functionDeclaration": "async () => { await new Promise(r => setTimeout(r, 10)); return eval('1 + 1'); }",
+                "target": {"context": cid},
+                "awaitPromise": true
+            }),
+        )
+        .await;
+    assert_eq!(cf["result"], json!({"type": "number", "value": 2}), "{cf}");
+
+    // 2. On a page with `script-src 'nonce-p03'`, arm an untrusted page timer
+    //    (even with spoofed `//# sourceURL=<preload>`) that fires DURING an
+    //    in-flight BiDi `awaitPromise: true` evaluation: BiDi's own async eval
+    //    succeeds, while the concurrent page timer MUST be blocked by CSP.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/nonce-timer"), "wait": "complete"}),
+        )
+        .await;
+    let res = client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "window.armAttack(); new Promise(r => setTimeout(() => r(eval('40 + 2')), 80))",
+                "target": {"context": cid},
+                "awaitPromise": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        res["result"],
+        json!({"type": "number", "value": 42}),
+        "BiDi own async eval must succeed: {res}"
+    );
+
+    let check = client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "JSON.stringify({pwned: window.pwned, pwnedErr: window.pwnedErr, spoofPwned: window.spoofPwned, spoofErr: window.spoofErr})",
+                "target": {"context": cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    let snap: Value = serde_json::from_str(check["result"]["value"].as_str().unwrap()).unwrap();
+    assert!(
+        snap.get("pwned").is_none() || snap["pwned"].is_null(),
+        "untrusted page timer MUST NOT bypass CSP during BiDi await: {snap}"
+    );
+    assert!(
+        snap["pwnedErr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("EvalError"),
+        "expected EvalError on blocked page timer: {snap}"
+    );
+    assert!(
+        snap.get("spoofPwned").is_none() || snap["spoofPwned"].is_null(),
+        "spoofed //# sourceURL=<preload> page timer MUST NOT bypass CSP: {snap}"
+    );
+    assert!(
+        snap["spoofErr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("EvalError"),
+        "expected EvalError on spoofed sourceURL page timer: {snap}"
+    );
+
+    // 3. Trusted Types (`require-trusted-types-for 'script'`): BiDi async eval
+    //    succeeds while a concurrent untrusted page timer's `eval()` is blocked.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/trusted-types"), "wait": "complete"}),
+        )
+        .await;
+    let tt_res = client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "window.armTtAttack(); new Promise(r => setTimeout(() => r(eval('10 + 5')), 80))",
+                "target": {"context": cid},
+                "awaitPromise": true
+            }),
+        )
+        .await;
+    assert_eq!(tt_res["result"], json!({"type": "number", "value": 15}));
+    let tt_check = client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "JSON.stringify({ttPwned: window.ttPwned, ttErr: window.ttErr})",
+                "target": {"context": cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    let tt_snap: Value =
+        serde_json::from_str(tt_check["result"]["value"].as_str().unwrap()).unwrap();
+    assert!(
+        tt_snap.get("ttPwned").is_none() || tt_snap["ttPwned"].is_null(),
+        "untrusted page timer MUST NOT bypass Trusted Types during BiDi await: {tt_snap}"
+    );
+    assert!(
+        !tt_snap["ttErr"].as_str().unwrap_or("").is_empty(),
+        "expected Trusted Types EvalError on blocked page timer: {tt_snap}"
+    );
+
+    // 4. Rejecting/canceling an awaiting BiDi evaluation leaves CSP 100% intact.
+    client
+        .call_ok(
+            "browsingContext.navigate",
+            json!({"context": cid, "url": format!("{base}/nonce-timer"), "wait": "complete"}),
+        )
+        .await;
+    let rej = client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "new Promise((_, reject) => setTimeout(() => reject(new Error('abort')), 10))",
+                "target": {"context": cid},
+                "awaitPromise": true
+            }),
+        )
+        .await;
+    assert_eq!(rej["type"], "exception", "{rej}");
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "window.armAttack(); new Promise(r => setTimeout(r, 60))",
+                "target": {"context": cid},
+                "awaitPromise": true
+            }),
+        )
+        .await;
+    let after = client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "JSON.stringify({pwned: window.pwned, pwnedErr: window.pwnedErr})",
+                "target": {"context": cid},
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    let after_snap: Value =
+        serde_json::from_str(after["result"]["value"].as_str().unwrap()).unwrap();
+    assert!(
+        after_snap.get("pwned").is_none() || after_snap["pwned"].is_null(),
+        "CSP must remain intact after rejected/canceled BiDi await: {after_snap}"
+    );
+    assert!(
+        after_snap["pwnedErr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("EvalError"),
+        "expected EvalError after rejected BiDi await: {after_snap}"
+    );
+
+    client.call_ok("session.end", json!({})).await;
+    client.close().await;
+    fserver.abort();
+    server.abort();
+}

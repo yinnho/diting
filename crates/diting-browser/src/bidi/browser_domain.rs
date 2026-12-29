@@ -350,6 +350,13 @@ pub(crate) async fn handle_set_download_behavior(
                                 "allowed downloadBehavior requires string 'destinationFolder'",
                             )
                         })?;
+                    let folder_owned = folder.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        crate::server::validate_download_dir(&folder_owned)
+                    })
+                    .await
+                    .map_err(|_| BidiError::unknown_error("destinationFolder validation failed"))?
+                    .map_err(BidiError::invalid_argument)?;
                     Some(json!({
                         "type": "allowed",
                         "destinationFolder": folder,

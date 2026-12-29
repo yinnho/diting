@@ -23,3 +23,4 @@ pub(crate) mod iframe_write;
 pub(crate) mod iframe_xo_globals;
 pub(crate) mod iframe_xo_isolation;
 mod iframe_xo_navigator;
+pub(crate) mod iframe_xo_wrap;
