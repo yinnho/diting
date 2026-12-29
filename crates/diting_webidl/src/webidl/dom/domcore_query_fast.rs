@@ -22,57 +22,21 @@ use v8::Local;
 const LRU_CAPACITY: usize = 64;
 
 /// HTML Living Standard §4.16.3: sorted ASCII-case-insensitive HTML attribute names.
+#[rustfmt::skip]
 const HTML_CI_ATTRS: &[&str] = &[
-    "accept",
-    "accept-charset",
-    "align",
-    "alink",
-    "axis",
-    "bgcolor",
-    "charset",
-    "checked",
-    "clear",
-    "codetype",
-    "color",
-    "compact",
-    "declare",
-    "defer",
-    "dir",
-    "direction",
-    "disabled",
-    "enctype",
-    "face",
-    "frame",
-    "hreflang",
-    "http-equiv",
-    "lang",
-    "language",
-    "link",
-    "media",
-    "method",
-    "multiple",
-    "nohref",
-    "noresize",
-    "noshade",
-    "nowrap",
-    "readonly",
-    "rel",
-    "rev",
-    "rules",
-    "scope",
-    "scrolling",
-    "selected",
-    "shape",
-    "target",
-    "text",
-    "type",
-    "valign",
-    "valuetype",
-    "vlink",
+    "accept", "accept-charset", "align", "alink", "axis", "bgcolor", "charset", "checked",
+    "clear", "codetype", "color", "compact", "declare", "defer", "dir", "direction",
+    "disabled", "enctype", "face", "frame", "hreflang", "http-equiv", "lang", "language",
+    "link", "media", "method", "multiple", "nohref", "noresize", "noshade", "nowrap",
+    "readonly", "rel", "rev", "rules", "scope", "scrolling", "selected", "shape",
+    "target", "text", "type", "valign", "valuetype", "vlink",
 ];
 
 #[inline]
 fn is_ascii_case_insensitive_html_attr(lower_name: &str) -> bool {
+    if lower_name.starts_with("data-") || lower_name.starts_with("aria-") {
+        return false;
+    }
     HTML_CI_ATTRS.binary_search(&lower_name).is_ok()
 }
 
@@ -180,42 +144,45 @@ thread_local! {
 /// Static atom table for hot HTML/SVG tag and attribute names (zero TLS, zero
 /// global `string_cache` lock). Unknown names compare via `&str` directly.
 #[inline]
+#[rustfmt::skip]
 fn static_local_name(s: &str) -> Option<LocalName> {
     Some(match s {
-        "a" => local_name!("a"),
-        "article" => local_name!("article"),
-        "button" => local_name!("button"),
-        "div" => local_name!("div"),
-        "footer" => local_name!("footer"),
-        "form" => local_name!("form"),
-        "g" => local_name!("g"),
-        "h1" => local_name!("h1"),
-        "h2" => local_name!("h2"),
-        "h3" => local_name!("h3"),
-        "header" => local_name!("header"),
-        "img" => local_name!("img"),
-        "input" => local_name!("input"),
-        "label" => local_name!("label"),
-        "li" => local_name!("li"),
-        "main" => local_name!("main"),
-        "nav" => local_name!("nav"),
-        "p" => local_name!("p"),
-        "path" => local_name!("path"),
-        "rect" => local_name!("rect"),
-        "section" => local_name!("section"),
-        "span" => local_name!("span"),
-        "svg" => local_name!("svg"),
-        "td" => local_name!("td"),
-        "tr" => local_name!("tr"),
-        "ul" => local_name!("ul"),
-        "checked" => local_name!("checked"),
-        "class" => local_name!("class"),
-        "href" => local_name!("href"),
-        "id" => local_name!("id"),
-        "name" => local_name!("name"),
-        "role" => local_name!("role"),
-        "type" => local_name!("type"),
-        "value" => local_name!("value"),
+        "a" => local_name!("a"), "article" => local_name!("article"), "aside" => local_name!("aside"),
+        "audio" => local_name!("audio"), "b" => local_name!("b"), "blockquote" => local_name!("blockquote"),
+        "body" => local_name!("body"), "br" => local_name!("br"), "button" => local_name!("button"),
+        "canvas" => local_name!("canvas"), "circle" => local_name!("circle"), "code" => local_name!("code"),
+        "dd" => local_name!("dd"), "defs" => local_name!("defs"), "details" => local_name!("details"),
+        "dialog" => local_name!("dialog"), "div" => local_name!("div"), "dl" => local_name!("dl"),
+        "dt" => local_name!("dt"), "em" => local_name!("em"), "fieldset" => local_name!("fieldset"),
+        "figcaption" => local_name!("figcaption"), "figure" => local_name!("figure"), "footer" => local_name!("footer"),
+        "form" => local_name!("form"), "g" => local_name!("g"), "h1" => local_name!("h1"),
+        "h2" => local_name!("h2"), "h3" => local_name!("h3"), "h4" => local_name!("h4"),
+        "h5" => local_name!("h5"), "h6" => local_name!("h6"), "head" => local_name!("head"),
+        "header" => local_name!("header"), "hr" => local_name!("hr"), "html" => local_name!("html"),
+        "i" => local_name!("i"), "iframe" => local_name!("iframe"), "img" => local_name!("img"),
+        "input" => local_name!("input"), "label" => local_name!("label"), "legend" => local_name!("legend"),
+        "li" => local_name!("li"), "line" => local_name!("line"), "link" => local_name!("link"),
+        "main" => local_name!("main"), "meta" => local_name!("meta"), "nav" => local_name!("nav"),
+        "ol" => local_name!("ol"), "optgroup" => local_name!("optgroup"), "option" => local_name!("option"),
+        "p" => local_name!("p"), "path" => local_name!("path"), "picture" => local_name!("picture"),
+        "polygon" => local_name!("polygon"), "polyline" => local_name!("polyline"), "pre" => local_name!("pre"),
+        "rect" => local_name!("rect"), "script" => local_name!("script"), "section" => local_name!("section"),
+        "select" => local_name!("select"), "slot" => local_name!("slot"), "small" => local_name!("small"),
+        "source" => local_name!("source"), "span" => local_name!("span"), "strong" => local_name!("strong"),
+        "style" => local_name!("style"), "summary" => local_name!("summary"), "svg" => local_name!("svg"),
+        "table" => local_name!("table"), "tbody" => local_name!("tbody"), "td" => local_name!("td"),
+        "template" => local_name!("template"), "text" => local_name!("text"), "textarea" => local_name!("textarea"),
+        "tfoot" => local_name!("tfoot"), "th" => local_name!("th"), "thead" => local_name!("thead"),
+        "time" => local_name!("time"), "title" => local_name!("title"), "tr" => local_name!("tr"),
+        "ul" => local_name!("ul"), "use" => local_name!("use"), "video" => local_name!("video"),
+        "action" => local_name!("action"), "alt" => local_name!("alt"), "checked" => local_name!("checked"),
+        "class" => local_name!("class"), "data" => local_name!("data"), "disabled" => local_name!("disabled"),
+        "for" => local_name!("for"), "height" => local_name!("height"), "hidden" => local_name!("hidden"),
+        "href" => local_name!("href"), "id" => local_name!("id"), "method" => local_name!("method"),
+        "name" => local_name!("name"), "placeholder" => local_name!("placeholder"), "rel" => local_name!("rel"),
+        "role" => local_name!("role"), "selected" => local_name!("selected"), "src" => local_name!("src"),
+        "tabindex" => local_name!("tabindex"), "target" => local_name!("target"), "type" => local_name!("type"),
+        "value" => local_name!("value"), "width" => local_name!("width"),
         _ => return None,
     })
 }
@@ -669,23 +636,30 @@ fn compile_selector(sel: &str) -> QueryPlan {
 fn has_class_token(class_val: &str, want: &str) -> bool {
     let wb = want.as_bytes();
     let cb = class_val.as_bytes();
-    if cb.len() < wb.len() {
+    let (wlen, clen) = (wb.len(), cb.len());
+    if clen < wlen || wlen == 0 {
         return false;
     }
-    if cb.len() == wb.len() {
+    if clen == wlen {
         return cb == wb;
     }
+    let first = wb[0];
     let mut i = 0;
-    while i < cb.len() {
-        while i < cb.len() && is_css_ws(cb[i]) {
+    while i < clen {
+        while i < clen && cb[i] <= b' ' && is_css_ws(cb[i]) {
             i += 1;
         }
-        let start = i;
-        while i < cb.len() && !is_css_ws(cb[i]) {
-            i += 1;
+        if i + wlen > clen {
+            return false;
         }
-        if i - start == wb.len() && &cb[start..i] == wb {
+        if cb[i] == first
+            && (i + wlen == clen || (cb[i + wlen] <= b' ' && is_css_ws(cb[i + wlen])))
+            && &cb[i..i + wlen] == wb
+        {
             return true;
+        }
+        while i < clen && !(cb[i] <= b' ' && is_css_ws(cb[i])) {
+            i += 1;
         }
     }
     false
@@ -789,12 +763,6 @@ fn matches_compound_node(node: &diting_dom::tree::Node, c: &CompoundSel) -> bool
     true
 }
 
-#[inline]
-fn matches_compound(rv: &DomReadView<'_>, id: NodeId, c: &CompoundSel) -> bool {
-    rv.get(id)
-        .is_some_and(|node| matches_compound_node(node, c))
-}
-
 fn matches_chain_from_node(
     rv: &DomReadView<'_>,
     node: &diting_dom::tree::Node,
@@ -842,6 +810,39 @@ fn matches_any_chain_node(
     false
 }
 
+/// Shared stackless sibling/parent unwind step used by preorder DOM walkers.
+#[inline(always)]
+fn step_sibling_or_up(
+    rv: &DomReadView<'_>,
+    root: NodeId,
+    node: &diting_dom::tree::Node,
+    cur: NodeId,
+    depth: &mut usize,
+    mut on_pop: impl FnMut(usize),
+) -> Option<NodeId> {
+    if let Some(next) = node.next_sibling
+        && next != cur
+    {
+        return Some(next);
+    }
+    let mut parent = node.parent;
+    loop {
+        let p = parent?;
+        *depth = depth.saturating_sub(1);
+        if p == root {
+            return None;
+        }
+        on_pop(*depth);
+        let pn = rv.get(p)?;
+        if let Some(next) = pn.next_sibling
+            && next != p
+        {
+            return Some(next);
+        }
+        parent = pn.parent.filter(|&gp| gp != p);
+    }
+}
+
 /// Zero-allocation stackless preorder traversal over strict element descendants
 /// of `root`. Invokes `visit(id, node)` for each element; stops immediately when
 /// `visit` returns `true`.
@@ -854,10 +855,9 @@ fn walk_elements_stackless(
     let Some(mut cur) = rv.get(root).and_then(|n| n.first_child) else {
         return;
     };
+    let mut dummy_depth = 0usize;
     loop {
-        let Some(node) = rv.get(cur) else {
-            return;
-        };
+        let Some(node) = rv.get(cur) else { return };
         if matches!(node.data, NodeData::Element { .. }) && visit(cur, node) {
             return;
         }
@@ -867,31 +867,63 @@ fn walk_elements_stackless(
             cur = child;
             continue;
         }
-        if let Some(next) = node.next_sibling
-            && next != cur
-        {
-            cur = next;
-            continue;
-        }
-        let mut parent = node.parent;
-        loop {
-            let Some(p) = parent else {
-                return;
+        let Some(next) = step_sibling_or_up(rv, root, node, cur, &mut dummy_depth, |_| {}) else {
+            return;
+        };
+        cur = next;
+    }
+}
+
+/// Top-down stackless preorder scan for a direct-child pair `anc > child`:
+/// tracks parent match state in a 64-bit depth bitmask so `match_child` is
+/// skipped on non-matching parents and leaf elements skip `match_anc`.
+fn walk_child_pair_generic(
+    rv: &DomReadView<'_>,
+    root: NodeId,
+    mut match_anc: impl FnMut(&diting_dom::tree::Node) -> bool,
+    mut match_child: impl FnMut(&diting_dom::tree::Node) -> bool,
+    mut on_match: impl FnMut(NodeId) -> bool,
+) {
+    let Some(root_node) = rv.get(root) else {
+        return;
+    };
+    let Some(mut cur) = root_node.first_child else {
+        return;
+    };
+    let mut anc_mask: u64 = u64::from(match_anc(root_node));
+    let mut depth = 1usize;
+    loop {
+        let Some(node) = rv.get(cur) else { return };
+        if matches!(node.data, NodeData::Element { .. }) {
+            let par_ok = if depth <= 64 {
+                (anc_mask & (1u64 << (depth - 1))) != 0
+            } else {
+                node.parent
+                    .and_then(|p| rv.get(p))
+                    .is_some_and(&mut match_anc)
             };
-            if p == root {
+            if par_ok && match_child(node) && on_match(cur) {
                 return;
             }
-            let Some(pn) = rv.get(p) else {
-                return;
-            };
-            if let Some(next) = pn.next_sibling
-                && next != p
+            if let Some(child) = node.first_child
+                && child != cur
             {
-                cur = next;
-                break;
+                if depth < 64 {
+                    if match_anc(node) {
+                        anc_mask |= 1u64 << depth;
+                    } else {
+                        anc_mask &= !(1u64 << depth);
+                    }
+                }
+                cur = child;
+                depth += 1;
+                continue;
             }
-            parent = pn.parent.filter(|&gp| gp != p);
         }
+        let Some(next) = step_sibling_or_up(rv, root, node, cur, &mut depth, |_| {}) else {
+            return;
+        };
+        cur = next;
     }
 }
 
@@ -907,13 +939,8 @@ fn walk_descendant_pair_generic(
 ) {
     let mut anc_above_root = false;
     let mut up = Some(root);
-    let mut hops = 0usize;
-    while let Some(aid) = up {
-        hops += 1;
-        if hops > 65_536 {
-            break;
-        }
-        let Some(anode) = rv.get(aid) else {
+    for _ in 0..65_536 {
+        let Some(anode) = up.and_then(|aid| rv.get(aid)) else {
             break;
         };
         if match_anc(anode) {
@@ -932,9 +959,7 @@ fn walk_descendant_pair_generic(
     let mut depth = 1usize;
     let mut matched_depth = 0usize;
     loop {
-        let Some(node) = rv.get(cur) else {
-            return;
-        };
+        let Some(node) = rv.get(cur) else { return };
         if matches!(node.data, NodeData::Element { .. }) {
             if matched_depth > 0 {
                 if match_desc(node) && on_match(cur) {
@@ -954,35 +979,14 @@ fn walk_descendant_pair_generic(
         if matched_depth == depth {
             matched_depth = 0;
         }
-        if let Some(next) = node.next_sibling
-            && next != cur
-        {
-            cur = next;
-            continue;
-        }
-        let mut parent = node.parent;
-        loop {
-            let Some(p) = parent else {
-                return;
-            };
-            depth = depth.saturating_sub(1);
-            if p == root {
-                return;
-            }
-            if matched_depth == depth {
+        let Some(next) = step_sibling_or_up(rv, root, node, cur, &mut depth, |d| {
+            if matched_depth == d {
                 matched_depth = 0;
             }
-            let Some(pn) = rv.get(p) else {
-                return;
-            };
-            if let Some(next) = pn.next_sibling
-                && next != p
-            {
-                cur = next;
-                break;
-            }
-            parent = pn.parent.filter(|&gp| gp != p);
-        }
+        }) else {
+            return;
+        };
+        cur = next;
     }
 }
 
@@ -1076,33 +1080,26 @@ fn exec_direct_walk(
         DirectSel::Pair {
             anc,
             child,
-            is_child: true,
+            is_child,
         } => {
-            let ap = anc.prepare();
-            let cp = child.prepare();
-            walk_elements_stackless(rv, root, |id, node| {
-                matches_prepared_atom(node, &cp)
-                    && node
-                        .parent
-                        .and_then(|p| rv.get(p))
-                        .is_some_and(|pn| matches_prepared_atom(pn, &ap))
-                    && on_match(id)
-            });
-        }
-        DirectSel::Pair {
-            anc,
-            child,
-            is_child: false,
-        } => {
-            let ap = anc.prepare();
-            let cp = child.prepare();
-            walk_descendant_pair_generic(
-                rv,
-                root,
-                |n| matches_prepared_atom(n, &ap),
-                |n| matches_prepared_atom(n, &cp),
-                on_match,
-            );
+            let (ap, cp) = (anc.prepare(), child.prepare());
+            if is_child {
+                walk_child_pair_generic(
+                    rv,
+                    root,
+                    |n| matches_prepared_atom(n, &ap),
+                    |n| matches_prepared_atom(n, &cp),
+                    on_match,
+                );
+            } else {
+                walk_descendant_pair_generic(
+                    rv,
+                    root,
+                    |n| matches_prepared_atom(n, &ap),
+                    |n| matches_prepared_atom(n, &cp),
+                    on_match,
+                );
+            }
         }
         DirectSel::BareId(_) => {}
     }
@@ -1120,13 +1117,13 @@ fn exec_kind_walk(
         FastKind::ChildPair => {
             let anc_sel = &chains[0].parts[0];
             let child_sel = &chains[0].parts[1];
-            walk_elements_stackless(rv, root, |id, node| {
-                matches_compound_node(node, child_sel)
-                    && node
-                        .parent
-                        .is_some_and(|p| matches_compound(rv, p, anc_sel))
-                    && on_match(id)
-            });
+            walk_child_pair_generic(
+                rv,
+                root,
+                |n| matches_compound_node(n, anc_sel),
+                |n| matches_compound_node(n, child_sel),
+                on_match,
+            );
         }
         FastKind::General
             if chains.len() == 1
@@ -1172,7 +1169,13 @@ fn exec_query_fast(
         if is_quirks && direct.uses_class_or_id() {
             return None;
         }
-        if matches!(direct, DirectSel::BareId(_)) {
+        if let DirectSel::BareId(id) = direct {
+            if first_only {
+                if let Some(hit) = dom.get_descendant_by_id_within(root, id) {
+                    on_match(hit);
+                }
+                return Some(false);
+            }
             return Some(true);
         }
         if let DirectSel::ExactAttr { tag, attr, val } = direct

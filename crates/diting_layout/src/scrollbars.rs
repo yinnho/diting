@@ -273,6 +273,10 @@ pub(crate) fn apply<S: StyleLookup>(
     style: &ComputedStyle,
     s: &mut Style,
 ) {
+    if style.overflow_x.is_none() && style.overflow_y.is_none() && style.scrollbar_gutter.is_none()
+    {
+        return;
+    }
     let Some(u) = plan_for(tree, styles, id, style) else {
         return;
     };

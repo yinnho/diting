@@ -858,7 +858,7 @@ fn cleanup_animations_and_transitions(
     }
 }
 
-fn cleanup_nested_frame_regs(
+pub(super) fn cleanup_nested_frame_regs(
     scope: &mut v8::PinScope<'_, '_>,
     top_global: Local<'_, v8::Object>,
     win_opt: Option<Local<'_, v8::Object>>,
@@ -869,28 +869,41 @@ fn cleanup_nested_frame_regs(
     let Some(child_frames) = prop_arr(scope, win, "__ditingFrames") else {
         return;
     };
-    let Some(ir_st) = crate::webidl::dom::domcore_node::sr_slot_arr(scope, top_global)
-        .and_then(|a| idx_arr(scope, a, 5))
-    else {
-        return;
-    };
-    if idx_arr(scope, ir_st, 0).is_some_and(|top_reg| child_frames.strict_equals(top_reg.into())) {
+    let ir_st = crate::webidl::dom::domcore_node::sr_slot_arr(scope, top_global)
+        .and_then(|a| idx_arr(scope, a, 5));
+    if ir_st
+        .and_then(|st| idx_arr(scope, st, 0))
+        .is_some_and(|top_reg| child_frames.strict_equals(top_reg.into()))
+    {
         return;
     }
-    if let Some(by_id) = idx_map(scope, ir_st, 2) {
-        for i in 0..child_frames.length() {
-            if let Some(f) = idx_obj(scope, child_frames, i)
-                && let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, f)
+    let len = child_frames.length().min(256);
+    let by_id = ir_st.and_then(|st| idx_map(scope, st, 2));
+    let mut sub_wins: Vec<Local<v8::Object>> = Vec::new();
+    for i in 0..len {
+        if let Some(f) = idx_obj(scope, child_frames, i) {
+            let fnid = crate::dom_wrapper::dom_node_nid(scope, f);
+            super::iframe_context::set_registered_frame_nid(scope, fnid.filter(|&n| n >= 0), false);
+            if let Some(by_id) = by_id
+                && let Some(nid) = fnid
                 && nid >= 0
             {
                 let fk = v8_str(scope, &format!("iframe-{nid}"));
                 let _ = by_id.delete(scope, fk.into());
             }
+            if let Some(cw) = prop_obj(scope, f, "_iframeWin")
+                && !cw.strict_equals(win.into())
+            {
+                sub_wins.push(cw);
+            }
         }
     }
     set_prop_i32(scope, child_frames.into(), "length", 0);
-    if let Some(fregs) = idx_set(scope, ir_st, 1) {
+    if let Some(fregs) = ir_st.and_then(|st| idx_set(scope, st, 1)) {
         let _ = fregs.delete(scope, child_frames.into());
+    }
+    for cw in sub_wins {
+        cleanup_nested_frame_regs(scope, top_global, Some(cw));
     }
 }
 

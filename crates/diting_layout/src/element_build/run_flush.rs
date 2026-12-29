@@ -2,13 +2,15 @@
 //! (split out of `element_build.rs`).
 
 use diting_css::{
-    ComputedStyle, Display as CssDisplay, TextAlign, TextDecorations, TextOverflow, WhiteSpace,
+    ComputedStyle, Display as CssDisplay, PositionMode, TextAlign, TextDecorations, TextOverflow,
+    WhiteSpace,
 };
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::JustifyContent;
 
 use crate::float_flow;
 use crate::flow_tree::FlowTree as TaffyTree;
+use crate::replaced::is_replaced_tag;
 use crate::solve_fixup::StyleLookup;
 use crate::text::{self, FontBook};
 use crate::text_ctx::ResolvedTextCtx;
@@ -57,6 +59,148 @@ pub(crate) enum RunOwner<'a> {
         lh_elem: f32,
         container_ws: WhiteSpace,
     },
+}
+
+pub(crate) struct ChildKind<'a> {
+    pub(crate) is_text: bool,
+    pub(crate) is_br: bool,
+    pub(crate) is_replaced: bool,
+    pub(crate) is_q: bool,
+    pub(crate) is_button: bool,
+    pub(crate) parent: Option<NodeId>,
+    pub(crate) text: Option<String>,
+    pub(crate) style: Option<&'a ComputedStyle>,
+    pub(crate) display: Option<CssDisplay>,
+    pub(crate) inline_level: bool,
+    pub(crate) out_of_flow: bool,
+}
+
+impl ChildKind<'_> {
+    #[inline]
+    fn skipped(parent: Option<NodeId>) -> Self {
+        Self {
+            is_text: false,
+            is_br: false,
+            is_replaced: false,
+            is_q: false,
+            is_button: false,
+            parent,
+            text: None,
+            style: None,
+            display: Some(CssDisplay::None),
+            inline_level: false,
+            out_of_flow: false,
+        }
+    }
+}
+
+pub(crate) fn classify_child<'a, S: StyleLookup>(
+    tree: &DomTree,
+    child: NodeId,
+    styles: &'a S,
+    skip_empty_ws: bool,
+    atomic_container: bool,
+    next_child: Option<NodeId>,
+) -> ChildKind<'a> {
+    let view = tree.read_view();
+    let Some(n) = view.get(child) else {
+        return ChildKind::skipped(None);
+    };
+    let parent = n.parent;
+    if n.is_text() {
+        let raw = n.text_content_of_text_node().unwrap_or("");
+        let style = styles.get_style(&child);
+        if skip_empty_ws && style.is_none() && raw.trim().is_empty() {
+            let next_flushes = match next_child {
+                None => true,
+                Some(nc) => view.get(nc).is_some_and(|nn| {
+                    if let Some(el) = nn.as_element() {
+                        if atomic_container {
+                            return true;
+                        }
+                        let t = el.local.as_str();
+                        t != "br"
+                            && !is_replaced_tag(t)
+                            && styles.get_style(&nc).is_some_and(|s| {
+                                !matches!(
+                                    s.display,
+                                    Some(
+                                        CssDisplay::None
+                                            | CssDisplay::Inline
+                                            | CssDisplay::InlineBlock
+                                    )
+                                )
+                            })
+                    } else {
+                        false
+                    }
+                }),
+            };
+            if next_flushes {
+                return ChildKind::skipped(parent);
+            }
+        }
+        return ChildKind {
+            is_text: true,
+            is_br: false,
+            is_replaced: false,
+            is_q: false,
+            is_button: false,
+            parent,
+            text: Some(raw.to_string()),
+            style,
+            display: style.and_then(|s| s.display).or(Some(CssDisplay::Inline)),
+            inline_level: style.is_none_or(|s| {
+                matches!(s.display, None | Some(CssDisplay::Inline)) && s.float_side.is_none()
+            }),
+            out_of_flow: style.is_some_and(|s| {
+                matches!(
+                    s.position,
+                    Some(PositionMode::Absolute | PositionMode::Fixed)
+                )
+            }),
+        };
+    }
+    let Some(e) = n.as_element() else {
+        // Comments, PIs, doctypes never generate boxes and must not split runs.
+        return ChildKind::skipped(parent);
+    };
+    let s = e.local.as_str();
+    let is_noscript = s == "noscript" && &*e.ns == "http://www.w3.org/1999/xhtml";
+    let (is_br, is_replaced, is_q, is_button) =
+        (s == "br", is_replaced_tag(s), s == "q", s == "button");
+    drop(view);
+    let style = if is_noscript {
+        None
+    } else {
+        styles.get_style(&child)
+    };
+    let display = if is_noscript || style.is_none() {
+        Some(CssDisplay::None)
+    } else {
+        style.and_then(|st| st.display).or(Some(CssDisplay::Block))
+    };
+    let inline_level =
+        matches!(display, Some(CssDisplay::Inline)) && style.is_none_or(|s| s.float_side.is_none());
+    let out_of_flow = style.is_some_and(|s| {
+        matches!(
+            s.position,
+            Some(PositionMode::Absolute | PositionMode::Fixed)
+        )
+    });
+    ChildKind {
+        is_text: false,
+        is_br,
+        is_replaced,
+        is_q,
+        is_button,
+        parent,
+        text: None,
+        style,
+        display,
+        inline_level,
+        out_of_flow,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -172,18 +316,14 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
             (&fs, &bold, &color, &lh, &deco, &vs, &mono, &wsp, &sc, &han);
         let (run_ellipsis, run_clamp, run_align, atomic) = match owner {
             RunOwner::Element {
-                id, eff_display, ..
+                style, eff_display, ..
             } => {
                 // text-overflow / line-clamp act on the OWNING block (#271/#275);
                 // text-align is inherited and bakes band-relative alignment (#313).
-                let st = styles.get_style(&id);
-                let ellipsis = st.is_some_and(|s| {
-                    s.clips_descendants() && s.text_overflow == Some(TextOverflow::Ellipsis)
-                });
-                let clamp = st.and_then(|s| s.clamp_lines());
-                let align = st
-                    .and_then(|s| s.physical_text_align())
-                    .unwrap_or(TextAlign::Left);
+                let ellipsis = style.clips_descendants()
+                    && style.text_overflow == Some(TextOverflow::Ellipsis);
+                let clamp = style.clamp_lines();
+                let align = style.physical_text_align().unwrap_or(TextAlign::Left);
                 // An inline ELEMENT's run is the element's box (#313).
                 (ellipsis, clamp, align, eff_display == CssDisplay::Inline)
             }
@@ -264,10 +404,7 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
     // #158: the container's own white-space seeds the fold; segment values
     // only pin further (the ranked "any nowrap pins the run" precedent).
     let container_ws = match owner {
-        RunOwner::Element { id, .. } => styles
-            .get_style(&id)
-            .and_then(|s| s.white_space)
-            .unwrap_or(WhiteSpace::Normal),
+        RunOwner::Element { style, .. } => style.white_space.unwrap_or(WhiteSpace::Normal),
         RunOwner::AnonymousColumn { container_ws, .. } => container_ws,
     };
     let ws = segs.iter().fold(container_ws, |acc, s| match s {
@@ -301,21 +438,25 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
                         &text, fs, bold, color, lh, deco, vs, mono, wsp, sc, han, fonts, taffy_tree,
                     ));
                 };
-                match owner {
-                    RunOwner::Element { style, .. } => {
-                        let cs = node_opt.and_then(|n| styles.get_style(&n)).or(Some(style));
-                        crate::web_fonts::with_style_web_font(cs, emit_words);
-                    }
-                    RunOwner::AnonymousColumn { .. } => {
-                        if let Some(target_node) = node_opt {
-                            crate::web_fonts::with_node_web_font(
-                                tree,
-                                target_node,
-                                styles,
-                                emit_words,
-                            );
-                        } else {
-                            emit_words();
+                if !crate::web_fonts::has_active_web_fonts() {
+                    emit_words();
+                } else {
+                    match owner {
+                        RunOwner::Element { style, .. } => {
+                            let cs = node_opt.and_then(|n| styles.get_style(&n)).or(Some(style));
+                            crate::web_fonts::with_style_web_font(cs, emit_words);
+                        }
+                        RunOwner::AnonymousColumn { .. } => {
+                            if let Some(target_node) = node_opt {
+                                crate::web_fonts::with_node_web_font(
+                                    tree,
+                                    target_node,
+                                    styles,
+                                    emit_words,
+                                );
+                            } else {
+                                emit_words();
+                            }
                         }
                     }
                 }
@@ -339,8 +480,8 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
         );
         let mut wstyle = run_wrapper_style_dir(ws, is_vert_owner);
         // #313: the host's center/right text-align rides the wrapper's justify.
-        if let RunOwner::Element { id, .. } = owner {
-            match styles.get_style(&id).and_then(|s| s.physical_text_align()) {
+        if let RunOwner::Element { style, .. } = owner {
+            match style.physical_text_align() {
                 Some(TextAlign::Center) => wstyle.justify_content = JustifyContent::CENTER,
                 Some(TextAlign::Right) => wstyle.justify_content = JustifyContent::FLEX_END,
                 _ => {}

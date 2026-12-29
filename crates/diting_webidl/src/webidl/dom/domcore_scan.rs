@@ -201,31 +201,25 @@ pub(crate) fn post_remove_scan_reactions_ex(
             });
         if !is_text_or_comment {
             let ce_active = (bits & 0x080) == 0 && ce_ever_fast(scope, global);
-            let has_frames = sr_arr
-                .and_then(|a| a.get_index(scope, 5))
-                .and_then(as_arr)
-                .map(|ir| {
-                    crate::webidl::iframe::iframe_registry::has_registered_frames_in_state(
-                        scope, ir,
+            let root_nid = as_obj(node_w)
+                .and_then(|no| {
+                    crate::dom_wrapper::dom_node_nid_and_brand_fast(no)
+                        .map(|(n, _)| n)
+                        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, no))
+                })
+                .filter(|&n| n >= 0);
+            let need_prune =
+                if crate::webidl::iframe::iframe_context::has_registered_frames_fast(scope) {
+                    crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
+                        scope, root_nid, None,
                     )
-                })
-                .unwrap_or_else(|| {
-                    let lk = istr(scope, b"length");
-                    global
-                        .get(scope, lk.into())
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0)
-                        > 0
-                })
-                || has_iframe_docs_fast(scope, global);
-            let check_frames = (bits & 0x040) == 0 && has_frames;
-            let sub_flags = if check_frames || ce_active {
-                subtree_frame_and_ce_flags(scope, node_w)
-            } else {
-                None
-            };
-            if has_frames && ((bits & 0x040) != 0 || sub_flags.is_none_or(|(hf, _)| hf)) {
-                let _ = priv_call(scope, global, b"diting#g:pruneRemovedFrames", &[sc.into()]);
+                } else {
+                    false
+                };
+            if need_prune {
+                crate::webidl::iframe::iframe_registry::prune_removed_frames_direct(
+                    scope, global, sr_arr, sc,
+                );
             }
             if (bits & 0x080) != 0 {
                 let _ = call_global(
@@ -234,7 +228,9 @@ pub(crate) fn post_remove_scan_reactions_ex(
                     "__disconnectCustomElementsIn",
                     &[node_w, sc.into()],
                 );
-            } else if ce_active && sub_flags.is_none_or(|(_, hc)| hc) {
+            } else if ce_active
+                && subtree_frame_and_ce_flags(scope, node_w).is_none_or(|(_, hc)| hc)
+            {
                 let nv: Local<v8::Value> = v8::null(scope).into();
                 let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[node_w, nv]);
             }
@@ -984,15 +980,22 @@ pub(crate) fn finish_text_content_remove_native(
     if (bits & !0x400) == 0 {
         let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
         let need_anim = has_active_anims_or_transitions(scope, anim_st);
-        let need_ce = ce_ever_fast(scope, global);
-        let (has_frame, has_ce) =
-            if !payload.e.is_empty() && (need_ce || has_iframe_docs_fast(scope, global)) {
-                subtree_has_frame_or_ce_by_nid(scope, cid)
+        let has_frame = !payload.e.is_empty()
+            && crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
+                scope,
+                Some(cid),
+                Some(&payload.e),
+            );
+        if !need_anim && !has_frame {
+            let need_ce = ce_ever_fast(scope, global);
+            let has_ce = if need_ce && !payload.e.is_empty() {
+                subtree_has_frame_or_ce_by_nid(scope, cid).1
             } else {
-                (false, false)
+                false
             };
-        if !need_anim && !(need_ce && has_ce) && !has_frame {
-            return;
+            if !has_ce {
+                return;
+            }
         }
     }
     let scan_v = super::dom_tokens_life::encode_dom_scan_payload(scope, payload, 2);
@@ -1023,24 +1026,20 @@ pub(crate) fn finish_remove_child_native(
     let bits = payload.bits();
     let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
     if (bits & !(0x400 | 0x080)) == 0 && !has_active_anims_or_transitions(scope, anim_st) {
-        let has_ce_bits = (bits & 0x080) != 0;
-        let check_ce = !has_ce_bits && ce_ever_fast(scope, global);
-        let check_frames = !payload.e.is_empty()
-            && (has_iframe_docs_fast(scope, global)
-                || sr_arr
-                    .and_then(|a| a.get_index(scope, 5))
-                    .and_then(as_arr)
-                    .is_some_and(|ir| {
-                        crate::webidl::iframe::iframe_registry::has_registered_frames_in_state(
-                            scope, ir,
-                        )
-                    }));
-        let (has_frame, has_ce) = if check_frames || check_ce {
-            subtree_has_frame_or_ce_by_nid(scope, c_nid)
-        } else {
-            (false, false)
-        };
+        let has_frame = !payload.e.is_empty()
+            && crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
+                scope,
+                Some(c_nid),
+                Some(&payload.e),
+            );
         if !has_frame {
+            let has_ce_bits = (bits & 0x080) != 0;
+            let check_ce = !has_ce_bits && ce_ever_fast(scope, global);
+            let has_ce = if check_ce {
+                subtree_has_frame_or_ce_by_nid(scope, c_nid).1
+            } else {
+                false
+            };
             if has_ce_bits {
                 let ce_arr = v8::Array::new(scope, payload.ce.len() as i32);
                 for (i, &(nid, _)) in payload.ce.iter().enumerate() {
@@ -1104,7 +1103,10 @@ pub(crate) fn finish_remove_child_native(
                     scope, this, false,
                 );
             }
-            if c_is_elem && subtree_has_radio_form_input(scope, c_nid) {
+            let skip_radio_walk = payload.e.len() <= 1
+                && c_tag_id != 0
+                && c_tag_id != crate::dom_wrapper::HTML_TAG_INPUT;
+            if c_is_elem && !skip_radio_walk && subtree_has_radio_form_input(scope, c_nid) {
                 crate::webidl::html::forms_act::enforce_radio_group_on_subtree_remove(scope, c);
             }
             if !matches!(

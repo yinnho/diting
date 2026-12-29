@@ -325,7 +325,9 @@ impl DomTree {
     }
 
     pub(crate) fn set_within_match_cache(&self, cache: Box<WithinMatchCache>) {
-        self.inner.borrow_mut().within_match_cache = Some(cache);
+        let mut inner = self.inner.borrow_mut();
+        inner.within_match_cache = Some(cache);
+        inner.fast_aux.within_cache_gen = inner.fast_aux.within_cache_gen.wrapping_add(1);
     }
 
     #[cfg(test)]

@@ -43,11 +43,49 @@ fn check_iframe_iface<'s>(
 }
 
 #[inline]
+fn bump_inflight_iframes(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    delta: f64,
+) {
+    let cur = priv_get(scope, global, b"diting#g:inflightIframes")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.0);
+    let nv: Local<v8::Value> = v8::Number::new(scope, (cur + delta).max(0.0)).into();
+    priv_set(scope, global, b"diting#g:inflightIframes", nv);
+}
+
+#[inline]
+fn set_iframe_doc_charset(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    idoc: Local<'_, v8::Object>,
+    csv: Local<'_, v8::Value>,
+) {
+    for k in ["characterSet", "inputEncoding", "charset"] {
+        crate::webidl::iframe::iframe_doc::def_own_val(scope, global, idoc, k, csv);
+    }
+}
+
+#[inline]
+fn own_bool(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, key: &[u8]) -> bool {
+    let k = istr(scope, key);
+    obj.has_own_property(scope, k.into()) == Some(true)
+        && obj
+            .get(scope, k.into())
+            .is_some_and(|v| v.boolean_value(scope))
+}
+
+#[inline]
 fn iframe_ready(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> bool {
-    (iget_bool(scope, this, b"isConnected") || in_iframe_doc(scope, this))
-        && iframe_owner_doc_has_browsing_context(scope, this)
-        && !iget_bool(scope, this, b"_ditingIframePending")
-        && !priv_get(scope, this, b"diting#iframeBlocked").is_some_and(|v| v.boolean_value(scope))
+    // fast-path: non-packed / proxy iframe wrappers fall back to `isConnected` + `in_iframe_doc`.
+    let conn = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        .and_then(|(nid, _)| crate::dom_wrapper::iframe_fast_node_is_connected(scope, nid))
+        .unwrap_or_else(|| iget_bool(scope, this, b"isConnected") || in_iframe_doc(scope, this));
+    conn && iframe_owner_doc_has_browsing_context(scope, this)
+        && !own_bool(scope, this, b"_ditingIframePending")
+        && !crate::webidl::core::v8_util::priv_get_bool(scope, this, b"diting#iframeBlocked")
 }
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
@@ -108,29 +146,24 @@ pub(crate) fn build_iframe_doc_win_ct(
             preserve_init_handlers,
         );
     crate::webidl::core::v8_util::priv_set_bool(scope, el, b"diting#iframeBuilding", true);
-    let idoc = if ct_essence.is_empty() {
-        doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into()])
-    } else {
-        let ctv = v8_str(scope, ct_essence);
-        doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into(), ctv.into()])
-    };
-    let Some(idoc) = idoc else {
-        crate::webidl::core::v8_util::priv_set_bool(scope, el, b"diting#iframeBuilding", false);
-        let nl = v8::null(scope);
-        def_own_hidden(scope, el, "_iframeDoc", nl.into());
-        def_own_hidden(scope, el, "_iframeWin", nl.into());
-        crate::webidl::iframe::iframe_cleanup_extra::post_replace_dispose_old_win(scope, old_win_g);
-        return;
-    };
-    let Some(iwin) = win_ctor.new_instance(scope, &[idoc.into(), uv.into(), el.into()]) else {
-        crate::webidl::core::v8_util::priv_set_bool(scope, el, b"diting#iframeBuilding", false);
-        let nl = v8::null(scope);
-        def_own_hidden(scope, el, "_iframeDoc", nl.into());
-        def_own_hidden(scope, el, "_iframeWin", nl.into());
-        crate::webidl::iframe::iframe_cleanup_extra::post_replace_dispose_old_win(scope, old_win_g);
-        return;
-    };
+    let pair = (|| {
+        let idoc = if ct_essence.is_empty() {
+            doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into()])
+        } else {
+            let ctv = v8_str(scope, ct_essence);
+            doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into(), ctv.into()])
+        }?;
+        let iwin = win_ctor.new_instance(scope, &[idoc.into(), uv.into(), el.into()])?;
+        Some((idoc, iwin))
+    })();
     crate::webidl::core::v8_util::priv_set_bool(scope, el, b"diting#iframeBuilding", false);
+    let Some((idoc, iwin)) = pair else {
+        let nl = v8::null(scope);
+        def_own_hidden(scope, el, "_iframeDoc", nl.into());
+        def_own_hidden(scope, el, "_iframeWin", nl.into());
+        crate::webidl::iframe::iframe_cleanup_extra::post_replace_dispose_old_win(scope, old_win_g);
+        return;
+    };
     def_own_hidden(scope, el, "_iframeDoc", idoc.into());
     def_own_hidden(scope, el, "_iframeWin", iwin.into());
     crate::webidl::iframe::iframe_runner::init_iframe_nav_url(scope, global, iwin, url);
@@ -273,21 +306,37 @@ fn iframe_owner_doc_has_browsing_context(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    let Some(doc) = iget(scope, el, b"ownerDocument")
-        .filter(|v| v.is_object() && !v.is_null())
-        .and_then(as_obj)
-    else {
-        return false;
-    };
-    if iget_bool(scope, doc, b"_detachedDoc") || iget_bool(scope, doc, b"_isInertTemplateDoc") {
-        return false;
-    }
-    if priv_get(scope, doc, b"diting#iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
-        || iget(scope, doc, b"_win").is_some_and(|v| v.is_object() && !v.is_null())
+    let explicit_doc =
+        crate::webidl::core::v8_util::owner_doc_get(scope, el.into()).and_then(as_obj);
+    if explicit_doc.is_none()
+        && let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        && nid >= 0
+        && crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.is_connected(nid)) == Some(true)
     {
         return true;
     }
-    iget(scope, doc, b"defaultView").is_some_and(|v| v.is_object() && !v.is_null())
+    let Some(doc) = explicit_doc.or_else(|| {
+        iget(scope, el, b"ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(as_obj)
+    }) else {
+        return false;
+    };
+    if crate::dom_wrapper::cached_main_doc_fast(scope)
+        .is_some_and(|md| md.strict_equals(doc.into()))
+        || priv_get(scope, doc, b"diting#iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
+    {
+        return true;
+    }
+    if own_bool(scope, doc, b"_detachedDoc") || own_bool(scope, doc, b"_isInertTemplateDoc") {
+        return false;
+    }
+    let wk = istr(scope, b"_win");
+    (doc.has_own_property(scope, wk.into()) == Some(true)
+        && doc
+            .get(scope, wk.into())
+            .is_some_and(|v| v.is_object() && !v.is_null()))
+        || iget(scope, doc, b"defaultView").is_some_and(|v| v.is_object() && !v.is_null())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -517,13 +566,7 @@ pub(crate) fn load_iframe_request_impl(
              rv: ReturnValue<'_>| {
                 diting_runtime::op_reg::guard_v8_fn(sc, args, rv, |sc, args, _rv| {
                     let global = sc.get_current_context().global(sc);
-                    let inflight = priv_get(sc, global, b"diting#g:inflightIframes")
-                        .and_then(|v| v.number_value(sc))
-                        .filter(|n| n.is_finite() && *n > 0.0)
-                        .unwrap_or(0.0);
-                    let nv: Local<v8::Value> =
-                        v8::Number::new(sc, (inflight - 1.0).max(0.0)).into();
-                    priv_set(sc, global, b"diting#g:inflightIframes", nv);
+                    bump_inflight_iframes(sc, global, -1.0);
                     let Some(arr) = as_arr(args.data()) else {
                         return;
                     };
@@ -545,23 +588,7 @@ pub(crate) fn load_iframe_request_impl(
                         if let Some(csv) = cs_v
                             && let Some(idoc) = prop_obj(tc, el, "_iframeDoc")
                         {
-                            crate::webidl::iframe::iframe_doc::def_own_val(
-                                tc,
-                                global,
-                                idoc,
-                                "characterSet",
-                                csv,
-                            );
-                            crate::webidl::iframe::iframe_doc::def_own_val(
-                                tc,
-                                global,
-                                idoc,
-                                "inputEncoding",
-                                csv,
-                            );
-                            crate::webidl::iframe::iframe_doc::def_own_val(
-                                tc, global, idoc, "charset", csv,
-                            );
+                            set_iframe_doc_charset(tc, global, idoc, csv);
                         }
                         let seq_v = v8::Number::new(tc, seq);
                         let _ = call_global(
@@ -589,12 +616,7 @@ pub(crate) fn load_iframe_request_impl(
         .build(scope)
             && let Some(st) = prop_fn(scope, global, "setTimeout")
         {
-            let cnt = priv_get(scope, global, b"diting#g:inflightIframes")
-                .and_then(|v| v.number_value(scope))
-                .filter(|n| n.is_finite() && *n >= 0.0)
-                .unwrap_or(0.0);
-            let nv: Local<v8::Value> = v8::Number::new(scope, cnt + 1.0).into();
-            priv_set(scope, global, b"diting#g:inflightIframes", nv);
+            bump_inflight_iframes(scope, global, 1.0);
             let z = v8::Integer::new(scope, 0);
             let _ = st.call(scope, global.into(), &[cb.into(), z.into()]);
         }
@@ -665,13 +687,7 @@ pub(crate) fn load_iframe_request_impl(
              rv: ReturnValue<'_>| {
                 diting_runtime::op_reg::guard_v8_fn(sc, args, rv, |sc, args, _rv| {
                     let global = sc.get_current_context().global(sc);
-                    let inflight = priv_get(sc, global, b"diting#g:inflightIframes")
-                        .and_then(|v| v.number_value(sc))
-                        .filter(|n| n.is_finite() && *n > 0.0)
-                        .unwrap_or(0.0);
-                    let nv: Local<v8::Value> =
-                        v8::Number::new(sc, (inflight - 1.0).max(0.0)).into();
-                    priv_set(sc, global, b"diting#g:inflightIframes", nv);
+                    bump_inflight_iframes(sc, global, -1.0);
                     let Some(arr) = as_arr(args.data()) else {
                         return;
                     };
@@ -722,12 +738,7 @@ pub(crate) fn load_iframe_request_impl(
         .build(scope)
             && let Some(st) = prop_fn(scope, global, "setTimeout")
         {
-            let cnt = priv_get(scope, global, b"diting#g:inflightIframes")
-                .and_then(|v| v.number_value(scope))
-                .filter(|n| n.is_finite() && *n >= 0.0)
-                .unwrap_or(0.0);
-            let nv: Local<v8::Value> = v8::Number::new(scope, cnt + 1.0).into();
-            priv_set(scope, global, b"diting#g:inflightIframes", nv);
+            bump_inflight_iframes(scope, global, 1.0);
             let z = v8::Integer::new(scope, 0);
             let _ = st.call(scope, global.into(), &[cb.into(), z.into()]);
         }
@@ -932,12 +943,7 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_start(scope, args, mut rv) -> Option<()
 });
 
 webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
-    let inflight = priv_get(scope, global, b"diting#g:inflightIframes")
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(0.0);
-    let nv: Local<v8::Value> = v8::Number::new(scope, (inflight - 1.0).max(0.0)).into();
-    priv_set(scope, global, b"diting#g:inflightIframes", nv);
+    bump_inflight_iframes(scope, global, -1.0);
     let ctx = as_arr(args.data())?;
     let el = idx_obj(scope, ctx, 0)?;
     let seq = idx_f64(scope, ctx, 1).unwrap_or(-1.0);
@@ -1139,9 +1145,7 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
         }
         if let Some(idoc) = prop_obj(scope, el, "_iframeDoc") {
             let csv = v8_str(scope, &doc_charset);
-            crate::webidl::iframe::iframe_doc::def_own_val(scope, global, idoc, "characterSet", csv.into());
-            crate::webidl::iframe::iframe_doc::def_own_val(scope, global, idoc, "inputEncoding", csv.into());
-            crate::webidl::iframe::iframe_doc::def_own_val(scope, global, idoc, "charset", csv.into());
+            set_iframe_doc_charset(scope, global, idoc, csv.into());
             if !ct_essence.is_empty() {
                 let ctv = v8_str(scope, ct_essence);
                 crate::webidl::iframe::iframe_doc::def_own_val(scope, global, idoc, "contentType", ctv.into());
@@ -1205,12 +1209,7 @@ fn finish_non_ok_navigable_load(
 }
 
 webidl_cb!(pub(crate) fn cb_iframe_fetch_err(scope, global, args) -> Option<()> {
-    let inflight = priv_get(scope, global, b"diting#g:inflightIframes")
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(0.0);
-    let nv: Local<v8::Value> = v8::Number::new(scope, (inflight - 1.0).max(0.0)).into();
-    priv_set(scope, global, b"diting#g:inflightIframes", nv);
+    bump_inflight_iframes(scope, global, -1.0);
     let ctx = as_arr(args.data())?;
     let el = idx_obj(scope, ctx, 0)?;
     let seq = idx_f64(scope, ctx, 1).unwrap_or(-1.0);
@@ -1423,7 +1422,7 @@ webidl_cb!(pub(crate) fn cb_iframe_content_win_get(scope, global, args, mut rv) 
         }
         ensure_lazy_iframe_pair(scope, global, this);
     }
-    if let Some(face) = priv_call(scope, global, b"diting#g:frameWindowFace", &[this.into()]) {
+    if let Some(face) = crate::webidl::iframe::iframe_proxy::frame_window_face_for(scope, global, this) {
         rv.set(face);
         return None;
     }
@@ -1443,54 +1442,48 @@ pub(crate) fn install_iframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         cb_load_iframe_src_fn,
     );
 
-    if let Some((ic, ip)) =
-        html_interface_impl(scope, global, "HTMLIFrameElement", &["iframe"], None, None)
-    {
-        set_prop(scope, global, "HTMLIFrameElement", ic.into());
-        for (prop, get, set) in [
-            (
-                "src",
-                cb_resolved_src_get as RawCb,
-                Some(cb_iframe_src_set as RawCb),
-            ),
-            (
+    for (ctor_name, tag, data_tag) in [
+        ("HTMLIFrameElement", "iframe", None),
+        ("HTMLFrameElement", "frame", Some("HTMLFrameElement")),
+    ] {
+        let Some((c, p)) = html_interface_impl(scope, global, ctor_name, &[tag], None, None) else {
+            continue;
+        };
+        set_prop(scope, global, ctor_name, c.into());
+        let dt: Option<Local<v8::Value>> = data_tag.map(|t| v8_str(scope, t).into());
+        svg_dacc(
+            scope,
+            p,
+            "src",
+            cb_resolved_src_get as RawCb,
+            Some(cb_iframe_src_set as RawCb),
+            None,
+        );
+        if data_tag.is_none() {
+            svg_dacc(
+                scope,
+                p,
                 "srcdoc",
                 cb_iframe_srcdoc_get as RawCb,
                 Some(cb_iframe_srcdoc_set as RawCb),
-            ),
-            ("contentDocument", cb_iframe_content_doc_get as RawCb, None),
-            ("contentWindow", cb_iframe_content_win_get as RawCb, None),
-        ] {
-            svg_dacc(scope, ip, prop, get, set, None);
+                None,
+            );
         }
-    }
-
-    if let Some((fc, fp)) =
-        html_interface_impl(scope, global, "HTMLFrameElement", &["frame"], None, None)
-    {
-        set_prop(scope, global, "HTMLFrameElement", fc.into());
-        let frame_tag: Local<v8::Value> = v8_str(scope, "HTMLFrameElement").into();
-        for (prop, get, set, data) in [
-            (
-                "src",
-                cb_resolved_src_get as RawCb,
-                Some(cb_iframe_src_set as RawCb),
-                None,
-            ),
-            (
-                "contentDocument",
-                cb_iframe_content_doc_get as RawCb,
-                None,
-                Some(frame_tag),
-            ),
-            (
-                "contentWindow",
-                cb_iframe_content_win_get as RawCb,
-                None,
-                Some(frame_tag),
-            ),
-        ] {
-            svg_dacc(scope, fp, prop, get, set, data);
-        }
+        svg_dacc(
+            scope,
+            p,
+            "contentDocument",
+            cb_iframe_content_doc_get as RawCb,
+            None,
+            dt,
+        );
+        svg_dacc(
+            scope,
+            p,
+            "contentWindow",
+            cb_iframe_content_win_get as RawCb,
+            None,
+            dt,
+        );
     }
 }

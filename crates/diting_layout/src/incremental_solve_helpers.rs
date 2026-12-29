@@ -22,8 +22,9 @@ use crate::text_run::TextLeaf;
 #[path = "incremental_solve_oof.rs"]
 mod oof;
 pub(crate) use oof::{
-    IncrementalStyleOverrides, OofToggleOp, compute_style_overrides, detect_oof_child_toggles,
-    find_icb_oof_insert_idx, partition_raw_dirty_nodes, purge_taffy_subtree_side_maps,
+    ImgHydrateCtx, IncrementalStyleOverrides, OofToggleOp, compute_style_overrides,
+    detect_oof_child_toggles, exceeds_mass_active_dirty_budget, find_icb_oof_insert_idx,
+    hydrate_subtree_imgs, partition_raw_dirty_nodes, purge_taffy_subtree_side_maps,
     run_incremental_taffy_solve,
 };
 
@@ -696,7 +697,7 @@ fn node_is_incremental_safe_ext(
                 return Some(0u8);
             }
             if is_replaced_tag(tag) {
-                let simple = matches!(tag, "textarea" | "select" | "svg" | "canvas")
+                let simple = matches!(tag, "textarea" | "select" | "svg" | "canvas" | "img")
                     || (tag == "input"
                         && !n
                             .get_attribute("type")

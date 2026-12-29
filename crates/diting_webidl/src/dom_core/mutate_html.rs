@@ -26,6 +26,11 @@ fn collect_detached_subtree_nids_and_stats_view(
         return (Vec::new(), Some((0, 0, false)));
     }
     let has_shadow = view.has_shadow_roots();
+    let shadow_single = if has_shadow {
+        view.shadow_host_single()
+    } else {
+        None
+    };
     let has_tpl = view.has_template_hosts();
     let cap = view.node_slot_count().min(200_000);
     let mut out = Vec::with_capacity(roots.len().saturating_mul(8).min(cap));
@@ -66,9 +71,11 @@ fn collect_detached_subtree_nids_and_stats_view(
                 {
                     old_ss += 1;
                 } else {
-                    let s = name.local.as_str();
-                    if (s.len() == 5 && s.eq_ignore_ascii_case("style"))
-                        || (s.len() == 4 && s.eq_ignore_ascii_case("link"))
+                    let b = name.local.as_bytes();
+                    if (b.len() == 5 && (b[0] | 0x20) == b's' && b.eq_ignore_ascii_case(b"style"))
+                        || (b.len() == 4
+                            && (b[0] | 0x20) == b'l'
+                            && b.eq_ignore_ascii_case(b"link"))
                     {
                         old_ss += 1;
                     }
@@ -113,7 +120,12 @@ fn collect_detached_subtree_nids_and_stats_view(
                 if has_tpl && let Some(tc) = *template_contents {
                     extra_roots.push(tc);
                 }
-                if has_shadow && let Some(sr) = view.shadow_root(cur) {
+                if has_shadow
+                    && let Some(sr) = match shadow_single {
+                        Some(sh) => (cur == sh).then(|| view.shadow_root(cur)).flatten(),
+                        None => view.shadow_root(cur),
+                    }
+                {
                     touched_shadow = true;
                     extra_roots.push(sr);
                 }
@@ -273,24 +285,27 @@ pub(crate) fn set_inner_html_impl(
                 _ => false,
             });
         let mut children = Vec::new();
+        let mut det_roots = Vec::new();
         if let Some(tn) = target_node
             && tn.first_child.is_some()
         {
             let cap = view.node_slot_count();
-            children.reserve((tn.child_count as usize).min(cap));
+            let est = (tn.child_count as usize).min(cap);
+            children.reserve(est);
+            det_roots.reserve(est);
             let mut cur = tn.first_child;
             while let Some(cid) = cur {
                 if children.len() >= cap {
                     break;
                 }
                 children.push(cid);
+                det_roots.push(cid.raw() as i32);
                 cur = view.get(cid).and_then(|cn| cn.next_sibling);
             }
         }
         if !children.is_empty() {
             let (det, summary) =
                 collect_detached_subtree_nids_and_stats_view(&view, &children, target_connected);
-            let det_roots: Vec<i32> = children.iter().map(|c| c.raw() as i32).collect();
             (
                 target_connected,
                 is_html_elem,
@@ -305,7 +320,7 @@ pub(crate) fn set_inner_html_impl(
                 is_html_elem,
                 children,
                 Vec::new(),
-                Vec::new(),
+                det_roots,
                 Some((0, 0, false)),
             )
         }
@@ -391,6 +406,7 @@ pub(crate) fn set_inner_html_impl(
             };
             let import_root = fragment.fragment_root();
             dom.import_children_from(target, &fragment, import_root);
+            dom.note_orphan_attach_if_needed(target);
             for child in dom.children(target) {
                 if !is_contextual {
                     mark_script_subtree_started(core, dom, child);
@@ -496,6 +512,7 @@ pub(crate) fn set_xml_fragment_impl(
         invalidate_style_elem_cssom(core, dom, host, target);
     }
     dom.import_children_from(target, &fragment, fragment.document());
+    dom.note_orphan_attach_if_needed(target);
     if !is_contextual {
         for child in dom.children(target) {
             mark_script_subtree_started(core, dom, child);
@@ -580,6 +597,7 @@ pub(crate) fn parse_detached_html(
             }
         });
         dom.import_children_from(target, &parsed, src_html);
+        dom.note_orphan_attach_if_needed(target);
         mark_script_subtree_started(core, dom, target);
     }
     DomDetachedHtmlResult {

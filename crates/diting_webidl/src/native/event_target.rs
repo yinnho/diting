@@ -92,12 +92,8 @@ pub(super) fn s<'a>(scope: &mut v8::PinScope<'a, '_, ()>, text: &str) -> Local<'
     v8::String::new(scope, text).unwrap()
 }
 
-pub(super) fn private<'a>(
-    scope: &mut v8::PinScope<'a, '_, ()>,
-    name: &str,
-) -> Local<'a, v8::Private> {
-    let n = s(scope, name);
-    v8::Private::for_api(scope, Some(n))
+pub(super) fn private<'a>(scope: &mut v8::PinScope<'a, '_>, name: &str) -> Local<'a, v8::Private> {
+    crate::webidl::core::v8_util::priv_key_bytes(scope, name.as_bytes())
 }
 
 pub(super) fn throw_type(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
@@ -137,7 +133,7 @@ pub(super) fn hook_fn<'a>(
     h: Local<'a, v8::Object>,
     name: &str,
 ) -> Option<Local<'a, v8::Function>> {
-    let k = s(scope, name);
+    let k = crate::webidl::core::v8_util::istr(scope, name.as_bytes());
     h.get(scope, k.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
 }
@@ -208,13 +204,259 @@ pub(super) const E_REMOVED: u32 = 4;
 pub(super) const E_INCUMBENT: u32 = 5;
 pub(super) const E_WORLD: u32 = 6;
 pub(super) const E_ON_PROP: u32 = 7;
+pub(super) const E_FLAGS: u32 = 8;
+
+pub(super) const F_CAPTURE: i32 = 1 << 0;
+pub(super) const F_PASSIVE: i32 = 1 << 1;
+pub(super) const F_ONCE: i32 = 1 << 2;
+pub(super) const F_REMOVED: i32 = 1 << 3;
+pub(super) const F_HAS_INC: i32 = 1 << 4;
+
+pub(super) type SnapEntry<'a> = (Local<'a, v8::Array>, i32);
+
+pub(super) enum ListenerSnap<'a> {
+    Empty,
+    Inline([SnapEntry<'a>; 4], usize),
+    Heap(Vec<SnapEntry<'a>>),
+}
+
+impl<'a> ListenerSnap<'a> {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[SnapEntry<'a>] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline(arr, len) => &arr[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn collect(
+        scope: &mut v8::PinScope<'a, '_>,
+        l: Local<'a, v8::Array>,
+        n: u32,
+        skip_fb: bool,
+        cap: bool,
+    ) -> Option<(Self, bool)> {
+        let get_ent = |sc: &mut v8::PinScope<'a, '_>, i: u32| -> Option<SnapEntry<'a>> {
+            let arr = l
+                .get_index(sc, i)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+            let f = read_entry_flags(sc, arr);
+            Some((arr, f))
+        };
+        if n == 1 {
+            let Some(ent @ (arr, f)) = get_ent(scope, 0) else {
+                return (!skip_fb).then_some((Self::Empty, false));
+            };
+            if skip_fb {
+                let matches = if f >= 0 {
+                    (f & F_REMOVED) == 0 && ((f & F_CAPTURE) != 0) == cap
+                } else {
+                    !flag(scope, arr, E_REMOVED) && flag(scope, arr, E_CAPTURE) == cap
+                };
+                if !matches {
+                    return None;
+                }
+            }
+            return Some((Self::Inline([ent, ent, ent, ent], 1), skip_fb));
+        }
+        if n <= 4 {
+            let (mut count, mut arrs) = (0usize, None);
+            for i in 0..n {
+                if let Some(ent) = get_ent(scope, i) {
+                    arrs.get_or_insert([ent, ent, ent, ent])[count] = ent;
+                    count += 1;
+                }
+            }
+            return Some((arrs.map_or(Self::Empty, |a| Self::Inline(a, count)), false));
+        }
+        let mut v = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            if let Some(ent) = get_ent(scope, i) {
+                v.push(ent);
+            }
+        }
+        Some((Self::Heap(v), false))
+    }
+}
+
+/// Read the packed `E_FLAGS` Smi when present (`>= 0`); returns `-1` for legacy
+/// 8-slot entries (e.g., `E_ON_PROP` entries created by `sync_on_handler_listener`).
+#[inline]
+pub(super) fn read_entry_flags(
+    scope: &mut v8::PinScope<'_, '_>,
+    entry: Local<'_, v8::Array>,
+) -> i32 {
+    if entry.length() > E_FLAGS {
+        entry
+            .get_index(scope, E_FLAGS)
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(-1)
+    } else {
+        -1
+    }
+}
+
+/// Internalize short ASCII event-type strings so V8 dictionary lookups on `st`
+/// and `om` avoid repeated `StringTable` probing.
+#[inline]
+pub(super) fn intern_ascii_ty<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    ty: Local<'a, v8::String>,
+    ty_s: &str,
+) -> Local<'a, v8::String> {
+    if ty_s.is_ascii() && ty_s.len() <= 48 {
+        v8::String::new_from_one_byte(scope, ty_s.as_bytes(), v8::NewStringType::Internalized)
+            .unwrap_or(ty)
+    } else {
+        ty
+    }
+}
+
+/// Pure-Rust check whether the main document's `<body>`/`<frameset>` has inline
+/// HTML attribute `key`. Returns `None` if `document` is overridden or the fast
+/// DOM tree is unavailable (caller should fall back to JS).
+#[inline]
+pub(crate) fn main_body_has_inline_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    key: &str,
+) -> Option<bool> {
+    let _doc = crate::dom_wrapper::cached_main_doc_fast(scope)?;
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let doc_node = rv.get(rv.document())?;
+        let mut cur = doc_node.first_child;
+        let mut doc_el = None;
+        while let Some(cid) = cur {
+            let n = rv.get(cid)?;
+            if matches!(&n.data, diting_dom::NodeData::Element { .. }) {
+                doc_el = Some(n);
+                break;
+            }
+            cur = n.next_sibling;
+        }
+        let doc_el = doc_el?;
+        if !matches!(
+            &doc_el.data,
+            diting_dom::NodeData::Element { name, .. }
+                if name.ns.as_str() == "http://www.w3.org/1999/xhtml"
+                    && name.local.as_str() == "html"
+        ) {
+            return Some(false);
+        }
+        let mut c = doc_el.first_child;
+        while let Some(cid) = c {
+            let n = rv.get(cid)?;
+            if let diting_dom::NodeData::Element { name, .. } = &n.data
+                && name.ns.as_str() == "http://www.w3.org/1999/xhtml"
+                && matches!(name.local.as_str(), "body" | "frameset")
+            {
+                return Some(n.get_attribute(key).is_some());
+            }
+            c = n.next_sibling;
+        }
+        Some(false)
+    })
+    .flatten()
+}
+
+/// Zero-V8 fallback-handler elision for native hooks: all `__onHandlers` and
+/// `__windowOnHandlers` setters sync into `st[ty]` via `sync_on_handler_listener`,
+/// so only un-synced inline HTML attributes (and the 4 legacy `webkit*` names)
+/// can ever need fallback lookup.
+#[inline]
+pub(super) fn skip_fallback_handler_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ty_str: &str,
+    on_key: Option<&str>,
+    kind: crate::webidl::dom::event_hooks::PathTargetKind<'_>,
+    any_listener_ran: bool,
+) -> bool {
+    use crate::webidl::dom::event_hooks::{self, PathTargetKind};
+    if matches!(
+        ty_str,
+        "webkitAnimationEnd"
+            | "webkitAnimationIteration"
+            | "webkitAnimationStart"
+            | "webkitTransitionEnd"
+    ) {
+        return event_hooks::eh_definitely_no_handler_fast(
+            scope,
+            global,
+            target,
+            ty_str,
+            on_key,
+            kind,
+            any_listener_ran,
+        );
+    }
+    match kind {
+        PathTargetKind::DomNode {
+            nid,
+            has_inline_attr,
+        } => {
+            let Some(key) = on_key else { return true };
+            if !any_listener_ran {
+                return !has_inline_attr;
+            }
+            crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                let rv = h.0.read_view();
+                rv.get(diting_dom::NodeId::new(nid as u32))
+                    .is_none_or(|n| n.get_attribute(key).is_none())
+            })
+            .unwrap_or(false)
+        }
+        PathTargetKind::MainDoc | PathTargetKind::IframeDoc => true,
+        PathTargetKind::MainWin => {
+            let Some(key) = on_key else { return true };
+            if !event_hooks::is_body_window_event(ty_str) {
+                return true;
+            }
+            main_body_has_inline_attr(scope, key).is_some_and(|has| !has)
+        }
+        PathTargetKind::IframeWin(_) | PathTargetKind::Generic => {
+            event_hooks::eh_definitely_no_handler_fast(
+                scope,
+                global,
+                target,
+                ty_str,
+                on_key,
+                kind,
+                any_listener_ran,
+            )
+        }
+    }
+}
 
 pub(super) fn current_iso_world(scope: &mut v8::PinScope<'_, '_>) -> i32 {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope)
+        && !fp.has_membrane()
+    {
+        let rp = fp.realm_state.get();
+        if !rp.is_null() {
+            // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live on this isolate.
+            let st = unsafe { &*rp };
+            let no_iso = st
+                .iframe_contexts
+                .borrow()
+                .as_ref()
+                .is_none_or(|r| r.borrow().iso_contexts.is_empty());
+            if no_iso {
+                return 0;
+            }
+        }
+    }
     let cur_global = scope.get_current_context().global(scope);
     let global =
         crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur_global)
             .unwrap_or(cur_global);
-    let k = s(scope, "__diting_current_iso_world");
+    let k = crate::webidl::core::v8_util::istr(scope, b"__diting_current_iso_world");
+    if global.has_own_property(scope, k.into()) != Some(true) {
+        return 0;
+    }
     global
         .get(scope, k.into())
         .filter(|v| v.is_number())
@@ -229,10 +471,7 @@ pub(super) fn current_incumbent<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'
     if cont.is_object() && !cont.is_null() && !cont.strict_equals(global.into()) {
         return cont;
     }
-    let ik = s(scope, "diting#g:incumbentWindow");
-    let ipk = v8::Private::for_api(scope, Some(ik));
-    global
-        .get_private(scope, ipk)
+    crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:incumbentWindow")
         .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()))
         .unwrap_or_else(|| v8::undefined(scope).into())
 }
@@ -384,18 +623,18 @@ fn parse_options<'a>(
         return Some(o);
     }
     if let Ok(d) = Local::<v8::Object>::try_from(v) {
-        let get = |scope: &mut v8::PinScope<'a, '_>, n: &str| {
-            let k = s(scope, n);
+        let get = |scope: &mut v8::PinScope<'a, '_>, n: &[u8]| {
+            let k = crate::webidl::core::v8_util::istr(scope, n);
             d.get(scope, k.into())
         };
-        o.capture = get(scope, "capture")?.boolean_value(scope);
+        o.capture = get(scope, b"capture")?.boolean_value(scope);
         if want_signal {
-            o.once = get(scope, "once")?.boolean_value(scope);
-            let pv = get(scope, "passive")?;
+            o.once = get(scope, b"once")?.boolean_value(scope);
+            let pv = get(scope, b"passive")?;
             if !pv.is_undefined() {
                 o.passive = Some(pv.boolean_value(scope));
             }
-            let sig = get(scope, "signal")?;
+            let sig = get(scope, b"signal")?;
             if !sig.is_undefined() {
                 if Local::<v8::Object>::try_from(sig).is_err() {
                     throw_type(
@@ -455,15 +694,22 @@ fn add_entry<'a>(
     };
     let iso_world = current_iso_world(scope);
     let world: Local<'a, v8::Value> = v8::Integer::new(scope, iso_world).into();
+    let pas_b = o.passive.unwrap_or(false);
     let (cap, pas, onc, rem, inc, on_p) = (
         b(scope, o.capture),
-        b(scope, o.passive.unwrap_or(false)),
+        b(scope, pas_b),
         b(scope, o.once),
         b(scope, false),
         current_incumbent(scope),
         b(scope, false),
     );
-    let entry = v8::Array::new_with_elements(scope, &[cb, cap, pas, onc, rem, inc, world, on_p]);
+    let flags_i = i32::from(o.capture)
+        | (i32::from(pas_b) << 1)
+        | (i32::from(o.once) << 2)
+        | (i32::from(!inc.is_undefined()) << 4);
+    let flags_v: Local<'a, v8::Value> = v8::Integer::new(scope, flags_i).into();
+    let entry =
+        v8::Array::new_with_elements(scope, &[cb, cap, pas, onc, rem, inc, world, on_p, flags_v]);
     let n = l.length();
     l.set_index(scope, n, entry.into());
     Some(entry)
@@ -492,6 +738,11 @@ pub(super) fn remove_entry<'a>(
         if !flag(scope, e, E_ON_PROP) && same_cb(scope, e, cb, capture) {
             let t = v8::Boolean::new(scope, true);
             e.set_index(scope, E_REMOVED, t.into());
+            let prev_f = read_entry_flags(scope, e);
+            if prev_f >= 0 {
+                let nf: Local<v8::Value> = v8::Integer::new(scope, prev_f | F_REMOVED).into();
+                e.set_index(scope, E_FLAGS, nf);
+            }
             // rebuild without the removed entry (in-flight dispatch iterates a snapshot)
             let keep = v8::Array::new(scope, 0);
             let mut n = 0;
@@ -517,8 +768,12 @@ pub(super) fn remove_entry<'a>(
             // dispatch, abort-signal cleanup — so JS-side listener liveness
             // bookkeeping (MessagePort orphan-drop, MediaQueryList registry
             // pruning) stays exact without the registry itself being visible.
+            // DOM nodes never read PRIV_ET_LIVE_TYPES, so skip native hook for them.
             let h = hooks(scope);
             if let Some(h) = h
+                && !(crate::webidl::dom::event_hooks::is_native_event_hooks(scope, h)
+                    && !target.is_proxy()
+                    && crate::dom_wrapper::dom_node_brand_fast(target).is_some())
                 && let Some(f) = hook_fn(scope, h, "unregistered")
             {
                 let u = v8::undefined(scope);
@@ -577,24 +832,39 @@ crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
     if cb.is_null() || cb.is_undefined() {
         return;
     } // EventListener? - inert registration
+    let mut ty_ascii_buf = [0u8; 48];
+    let ty_ascii = crate::dom_wrapper::v8_str_ascii_fast(scope, ty, &mut ty_ascii_buf);
+    let ty = if let Some(a) = ty_ascii {
+        v8::String::new_from_one_byte(scope, a.as_bytes(), v8::NewStringType::Internalized)
+            .unwrap_or(ty)
+    } else {
+        ty
+    };
     if o.passive.is_none() {
-        let ty_s = ty.to_rust_string_lossy(scope);
-        if crate::webidl::dom::event_hooks::is_default_passive_target(scope, target, &ty_s) {
+        let maybe_passive = match ty_ascii {
+            Some(a) => matches!(a, "touchstart" | "touchmove" | "wheel" | "mousewheel"),
+            None => false,
+        };
+        if maybe_passive
+            && let Some(a) = ty_ascii
+            && crate::webidl::dom::event_hooks::is_default_passive_target(scope, target, a)
+        {
             o.passive = Some(true);
         }
     }
     // already-aborted signal: do not register
     if let Some(sig) = o.signal
-        && let Ok(so) = Local::<v8::Object>::try_from(sig) {
-            let k = s(scope, "aborted");
-            if so
-                .get(scope, k.into())
-                .map(|v| v.is_true())
-                .unwrap_or(false)
-            {
-                return;
-            }
+        && let Ok(so) = Local::<v8::Object>::try_from(sig)
+    {
+        let k = crate::webidl::core::v8_util::istr(scope, b"aborted");
+        if so
+            .get(scope, k.into())
+            .map(|v| v.is_true())
+            .unwrap_or(false)
+        {
+            return;
         }
+    }
     if add_entry(scope, target, ty, cb, &o).is_none() {
         return;
     }
@@ -604,12 +874,24 @@ crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
     // Host observation of registrations (the animation check: a listener for
     // an animation* type is the practical signal a page cares about
     // markup-declared animations no mutation hook can see).
+    // DOM nodes never read PRIV_ET_LIVE_TYPES, so skip native hook unless animation*.
     let h = hooks(scope);
-    if let Some(h) = h
-        && let Some(f) = hook_fn(scope, h, "registered") {
+    if let Some(h) = h {
+        let skip_native_reg = crate::webidl::dom::event_hooks::is_native_event_hooks(scope, h)
+            && !target.is_proxy()
+            && crate::dom_wrapper::dom_node_brand_fast(target).is_some()
+            && ty_ascii.is_some_and(|a| {
+                !a.starts_with("animation")
+                    && !matches!(
+                        a,
+                        "webkitAnimationStart" | "webkitAnimationIteration" | "webkitAnimationEnd"
+                    )
+            });
+        if !skip_native_reg && let Some(f) = hook_fn(scope, h, "registered") {
             let u = v8::undefined(scope);
             f.call(scope, u.into(), &[target.into(), ty.into()]);
         }
+    }
     if let Some(sig) = o.signal {
         // remove on abort: a per-listener native function, registered through
         // the signal's own addEventListener (once).

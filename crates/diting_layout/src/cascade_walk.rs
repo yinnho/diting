@@ -878,8 +878,10 @@ fn cascade_enter(
         if slot_consumed {
             FrameChildren::Direct(None)
         } else {
-            let container = view.shadow_root(nid).unwrap_or(nid);
-            let first = view.get(container).and_then(|n| n.first_child);
+            let first = match view.shadow_root(nid) {
+                Some(sr) => view.get(sr).and_then(|n| n.first_child),
+                None => node.first_child,
+            };
             let mut has_assigned_slot = false;
             let mut cur = first;
             while let Some(c) = cur {

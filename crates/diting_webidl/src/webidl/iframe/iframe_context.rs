@@ -142,6 +142,9 @@ pub(crate) struct IframeContextRegistry {
     pending_gc_shadow_cleanup: bool,
     shadow_cleanup_sticky_at: Option<std::time::Instant>,
     pending_gc_cur_nodes: usize,
+    registered_frame_nids: Vec<i32>,
+    registered_non_nid_frames: u32,
+    any_iframe_domain_set: bool,
 }
 
 #[inline]
@@ -161,7 +164,10 @@ fn dom_has_detached_shadow_or_tmpl(scope: &v8::PinScope<'_, '_>) -> bool {
 }
 
 impl IframeContextRegistry {
-    fn reset_gc_state(&mut self) {
+    fn clear_maps(&mut self) {
+        self.modules.clear();
+        self.script_ids.clear();
+        self.iso_owners.clear();
         self.disposed_since_gc = 0;
         self.disposed_dom_nodes = 0;
         self.last_disposed_nodes = 0;
@@ -172,31 +178,30 @@ impl IframeContextRegistry {
         self.pending_gc_shadow_cleanup = false;
         self.shadow_cleanup_sticky_at = None;
         self.pending_gc_cur_nodes = 0;
+        self.registered_frame_nids.clear();
+        self.registered_non_nid_frames = 0;
+        self.any_iframe_domain_set = false;
     }
 
     pub(crate) fn clear_with_scope(&mut self, scope: &mut v8::PinScope<'_, '_, ()>) {
-        self.modules.clear();
-        self.script_ids.clear();
-        self.reset_gc_state();
-        let drained: Vec<v8::Global<v8::Context>> = self.contexts.drain().map(|(_, c)| c).collect();
-        for ctx_g in drained {
+        self.clear_maps();
+        for ctx_g in self.contexts.drain().map(|(_, c)| c).collect::<Vec<_>>() {
             Local::new(scope, &ctx_g).clear_all_slots();
         }
-        let iso_drained: Vec<v8::Global<v8::Context>> =
-            self.iso_contexts.drain().map(|(_, c)| c).collect();
-        self.iso_owners.clear();
-        for ctx_g in iso_drained {
+        for ctx_g in self
+            .iso_contexts
+            .drain()
+            .map(|(_, c)| c)
+            .collect::<Vec<_>>()
+        {
             Local::new(scope, &ctx_g).clear_all_slots();
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.modules.clear();
-        self.script_ids.clear();
+        self.clear_maps();
         self.contexts.clear();
         self.iso_contexts.clear();
-        self.iso_owners.clear();
-        self.reset_gc_state();
     }
 
     fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) -> bool {
@@ -303,10 +308,84 @@ pub(super) fn ensure_iframe_ctx_reg(scope: &mut v8::PinScope<'_, '_>) -> IframeC
 }
 
 pub(super) fn iframe_ctx_reg(scope: &v8::PinScope<'_, '_>) -> Option<IframeContextSlot> {
-    if let Some(realm) = crate::realm_state::realm_from_scope(scope) {
-        return realm.iframe_contexts.borrow().clone();
+    if let Some(slot) =
+        crate::dom_wrapper::with_fast_realm(scope, |st| st.iframe_contexts.borrow().clone())
+    {
+        return slot;
     }
     scope.get_slot::<IframeContextSlot>().cloned()
+}
+
+#[inline]
+fn with_iframe_ctx_reg_ref<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&IframeContextRegistry) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    if let Some(out) = crate::dom_wrapper::with_fast_realm(scope, |st| {
+        let g = st.iframe_contexts.borrow();
+        g.as_ref().map(|r| (f.take().unwrap())(&r.borrow()))
+    }) {
+        return out;
+    }
+    let slot = scope.get_slot::<IframeContextSlot>()?;
+    let b = slot.borrow();
+    Some((f.take().unwrap())(&b))
+}
+
+#[inline]
+pub(crate) fn set_registered_frame_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: Option<i32>,
+    add: bool,
+) {
+    let reg = if add {
+        Some(ensure_iframe_ctx_reg(scope))
+    } else {
+        iframe_ctx_reg(scope)
+    };
+    let Some(reg) = reg else { return };
+    let mut b = reg.borrow_mut();
+    match (add, nid.filter(|&n| n >= 0)) {
+        (true, Some(n)) if !b.registered_frame_nids.contains(&n) => b.registered_frame_nids.push(n),
+        (true, Some(_)) => {}
+        (true, None) => b.registered_non_nid_frames = b.registered_non_nid_frames.saturating_add(1),
+        (false, Some(n)) => {
+            if let Some(p) = b.registered_frame_nids.iter().position(|&x| x == n) {
+                b.registered_frame_nids.swap_remove(p);
+            }
+        }
+        (false, None) => {
+            b.registered_non_nid_frames = b.registered_non_nid_frames.saturating_sub(1)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn with_registered_frames_fast<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&[i32], u32) -> R,
+) -> Option<R> {
+    with_iframe_ctx_reg_ref(scope, |b| {
+        f(&b.registered_frame_nids, b.registered_non_nid_frames)
+    })
+}
+
+#[inline]
+pub(crate) fn has_registered_frames_fast(scope: &v8::PinScope<'_, '_>) -> bool {
+    with_registered_frames_fast(scope, |n, non| !n.is_empty() || non > 0).unwrap_or(false)
+}
+
+#[inline]
+pub(crate) fn mark_iframe_domain_set(scope: &mut v8::PinScope<'_, '_>) {
+    ensure_iframe_ctx_reg(scope)
+        .borrow_mut()
+        .any_iframe_domain_set = true;
+}
+
+#[inline]
+pub(crate) fn any_iframe_domain_set(scope: &v8::PinScope<'_, '_>) -> bool {
+    with_iframe_ctx_reg_ref(scope, |b| b.any_iframe_domain_set).unwrap_or(false)
 }
 
 pub(super) fn ctx_id_for_context(
@@ -504,10 +583,10 @@ pub(crate) fn existing_child_context_for_win<'s>(
     win: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Context>> {
     let id = ctx_id_of_win(scope, win)?;
-    let reg = iframe_ctx_reg(scope)?;
-    let borrow = reg.borrow();
-    let ctx_g = borrow.contexts.get(&id)?;
-    Some(Local::new(scope, ctx_g))
+    with_iframe_ctx_reg_ref(scope, |b| {
+        b.contexts.get(&id).map(|ctx_g| Local::new(scope, ctx_g))
+    })
+    .flatten()
 }
 
 /// Return the existing child `v8::Context`'s global proxy (`JSGlobalProxy`)
@@ -582,62 +661,50 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         // -> parent Object.prototype` and escape to parent `Function`). Instead,
         // terminate the prototype chain in a child-realm proxy bridge backed by
         // child `Object.prototype`.
-        let child_proto = v8::Object::new(cscope);
-        let child_et_proto = if is_xo_or_sb {
-            let et = v8::Object::new(cscope);
-            for &mname in &[
-                "addEventListener",
-                "removeEventListener",
-                "dispatchEvent",
-                "when",
-            ] {
-                if let Some(orig_fn) = prop_fn(cscope, win, mname) {
-                    let len = prop_i32(cscope, orig_fn.into(), "length").unwrap_or(0);
-                    let name_v = v8_str(cscope, mname);
+        let install_fwd =
+            |sc: &mut v8::PinScope<'_, '_>, dst: Local<'_, v8::Object>, names: &[&str]| {
+                for &mname in names {
+                    let Some(orig_fn) = prop_fn(sc, win, mname) else {
+                        continue;
+                    };
+                    let len = prop_i32(sc, orig_fn.into(), "length").unwrap_or(0);
+                    let name_v = v8_str(sc, mname);
                     let tmpl = v8::FunctionTemplate::builder_raw(cb_child_method_forward)
                         .data(orig_fn.into())
                         .length(len)
                         .constructor_behavior(v8::ConstructorBehavior::Throw)
-                        .build(cscope);
+                        .build(sc);
                     tmpl.remove_prototype();
-                    if let Some(f) = tmpl.get_function(cscope) {
+                    if let Some(f) = tmpl.get_function(sc) {
                         f.set_name(name_v);
-                        let _ = et.define_own_property(
-                            cscope,
+                        let _ = dst.define_own_property(
+                            sc,
                             name_v.into(),
                             f.into(),
                             PropertyAttribute::NONE,
                         );
                     }
                 }
-            }
+            };
+        let child_proto = v8::Object::new(cscope);
+        let child_et_proto = if is_xo_or_sb {
+            let et = v8::Object::new(cscope);
+            install_fwd(
+                cscope,
+                et,
+                &[
+                    "addEventListener",
+                    "removeEventListener",
+                    "dispatchEvent",
+                    "when",
+                ],
+            );
             Some(et)
         } else {
             let _ = child_proto.set_prototype(cscope, win.into());
             None
         };
-        for &mname in CHILD_BOUND_METHODS {
-            let Some(orig_fn) = prop_fn(cscope, win, mname) else {
-                continue;
-            };
-            let len = prop_i32(cscope, orig_fn.into(), "length").unwrap_or(0);
-            let name_v = v8_str(cscope, mname);
-            let tmpl = v8::FunctionTemplate::builder_raw(cb_child_method_forward)
-                .data(orig_fn.into())
-                .length(len)
-                .constructor_behavior(v8::ConstructorBehavior::Throw)
-                .build(cscope);
-            tmpl.remove_prototype();
-            if let Some(f) = tmpl.get_function(cscope) {
-                f.set_name(name_v);
-                let _ = child_proto.define_own_property(
-                    cscope,
-                    name_v.into(),
-                    f.into(),
-                    PropertyAttribute::NONE,
-                );
-            }
-        }
+        install_fwd(cscope, child_proto, CHILD_BOUND_METHODS);
         if let Some(et_proto) = child_et_proto {
             let tag_sym = v8::Symbol::get_to_string_tag(cscope);
             let win_tag = v8_str(cscope, "Window");
@@ -887,6 +954,53 @@ pub(crate) fn exec_script_in_child_with_options<'s>(
                 credentials: "same-origin".to_string(),
                 ..Default::default()
             });
+    run_in_child_ctx(scope, parent_global, win, |tc, _child_proxy, win, is_xo| {
+        let src = v8::String::new(tc, code_str)?;
+        let name = v8_str(tc, &origin_str);
+        let opts_v8 = eff_opts.to_v8(tc);
+        let origin = v8::ScriptOrigin::new(
+            tc,
+            name.into(),
+            0,
+            0,
+            !eff_opts.opaque_base,
+            -1,
+            None,
+            false,
+            false,
+            false,
+            Some(opts_v8),
+        );
+        let script = v8::Script::compile(tc, src, Some(&origin))?;
+        let sid = script.script_id();
+        crate::document::register_script_id_options(tc, sid, eff_opts.clone());
+        if let Some(cid) = ctx_id_of_win(tc, win)
+            && let Some(reg) = iframe_ctx_reg(tc)
+        {
+            reg.borrow_mut()
+                .script_ids
+                .entry(cid)
+                .or_default()
+                .push(sid);
+        }
+        if is_xo {
+            crate::realm_state::record_xo_child_script_id(tc, sid);
+        }
+        script.run(tc)
+    })
+}
+
+fn run_in_child_ctx<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    parent_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    f: impl FnOnce(
+        &mut v8::PinScope<'s, '_>,
+        Local<'s, v8::Object>,
+        Local<'s, v8::Object>,
+        bool,
+    ) -> Option<Local<'s, v8::Value>>,
+) -> Option<Local<'s, v8::Value>> {
     let win = unwrap_iframe_win(scope, Local::new(scope, win));
     let top_global = top_global_for_child_global(scope, parent_global)
         .unwrap_or_else(|| Local::new(scope, parent_global));
@@ -897,48 +1011,16 @@ pub(crate) fn exec_script_in_child_with_options<'s>(
         let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
         let cscope = &mut v8::ContextScope::new(scope, child_ctx);
         v8::tc_scope!(let tc, cscope);
-        let r = (|| {
-            let src = v8::String::new(tc, code_str)?;
-            let name = v8_str(tc, &origin_str);
-            let opts_v8 = eff_opts.to_v8(tc);
-            let origin = v8::ScriptOrigin::new(
-                tc,
-                name.into(),
-                0,
-                0,
-                !eff_opts.opaque_base,
-                -1,
-                None,
-                false,
-                false,
-                false,
-                Some(opts_v8),
-            );
-            let script = v8::Script::compile(tc, src, Some(&origin))?;
-            let sid = script.script_id();
-            crate::document::register_script_id_options(tc, sid, eff_opts.clone());
-            if let Some(cid) = ctx_id_of_win(tc, win)
-                && let Some(reg) = iframe_ctx_reg(tc)
-            {
-                let mut b = reg.borrow_mut();
-                let list = b.script_ids.entry(cid).or_default();
-                if list.len() < 512 {
-                    list.push(sid);
-                }
-            }
-            if is_xo {
-                crate::realm_state::record_xo_child_script_id(tc, sid);
-            }
-            script.run(tc)
-        })();
+        let child_proxy = child_ctx.global(tc);
+        let r = f(tc, child_proxy, win, is_xo);
         let term = tc.has_terminated() || tc.is_execution_terminating();
-        let ex = if !term && tc.has_caught() {
-            let e = tc.exception();
-            tc.reset();
-            e
-        } else {
-            None
-        };
+        let ex = (!term && tc.has_caught())
+            .then(|| {
+                let e = tc.exception();
+                tc.reset();
+                e
+            })
+            .flatten();
         (r, ex, term)
     };
     if !terminated {
@@ -958,36 +1040,9 @@ pub(crate) fn eval_in_child<'s>(
     win: Local<'_, v8::Object>,
     code: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let win = unwrap_iframe_win(scope, Local::new(scope, win));
-    let top_global = top_global_for_child_global(scope, parent_global)
-        .unwrap_or_else(|| Local::new(scope, parent_global));
-    let child_ctx = ensure_child_context_for_win(scope, top_global, win)?;
-    let is_xo = is_win_xo_or_sb(scope, win);
-    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, top_global, win.into());
-    let (res, caught_exc, terminated) = {
-        let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
-        let cscope = &mut v8::ContextScope::new(scope, child_ctx);
-        v8::tc_scope!(let tc, cscope);
-        let child_proxy = child_ctx.global(tc);
-        let r = prop_fn(tc, child_proxy, "eval")
-            .and_then(|ef| ef.call(tc, child_proxy.into(), &[code]));
-        let term = tc.has_terminated() || tc.is_execution_terminating();
-        let ex = if !term && tc.has_caught() {
-            let e = tc.exception();
-            tc.reset();
-            e
-        } else {
-            None
-        };
-        (r, ex, term)
-    };
-    if !terminated {
-        super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
-        if let Some(ex) = caught_exc {
-            scope.throw_exception(ex);
-        }
-    }
-    res
+    run_in_child_ctx(scope, parent_global, win, |tc, child_proxy, _, _| {
+        prop_fn(tc, child_proxy, "eval").and_then(|ef| ef.call(tc, child_proxy.into(), &[code]))
+    })
 }
 
 /// Construct a function via the iframe child `v8::Context`'s `Function`
@@ -998,37 +1053,32 @@ pub(crate) fn construct_function_in_child<'s>(
     win: Local<'_, v8::Object>,
     fn_args: &[Local<'_, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
-    let win = unwrap_iframe_win(scope, Local::new(scope, win));
-    let top_global = top_global_for_child_global(scope, parent_global)
-        .unwrap_or_else(|| Local::new(scope, parent_global));
-    let child_ctx = ensure_child_context_for_win(scope, top_global, win)?;
-    let is_xo = is_win_xo_or_sb(scope, win);
-    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, top_global, win.into());
-    let (res, caught_exc, terminated) = {
-        let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
-        let cscope = &mut v8::ContextScope::new(scope, child_ctx);
-        v8::tc_scope!(let tc, cscope);
-        let child_proxy = child_ctx.global(tc);
-        let r = prop_fn(tc, child_proxy, "Function")
+    run_in_child_ctx(scope, parent_global, win, |tc, child_proxy, _, _| {
+        prop_fn(tc, child_proxy, "Function")
             .and_then(|fc| fc.new_instance(tc, fn_args))
-            .map(Local::<v8::Value>::from);
-        let term = tc.has_terminated() || tc.is_execution_terminating();
-        let ex = if !term && tc.has_caught() {
-            let e = tc.exception();
-            tc.reset();
-            e
-        } else {
-            None
-        };
-        (r, ex, term)
-    };
-    if !terminated {
-        super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
-        if let Some(ex) = caught_exc {
-            scope.throw_exception(ex);
-        }
-    }
-    res
+            .map(Local::<v8::Value>::from)
+    })
+}
+
+#[rustfmt::skip]
+fn is_mirror_skip(name: &str) -> bool {
+    name.starts_with('_')
+        || matches!(
+            name,
+            "window" | "self" | "globalThis" | "document" | "location" | "top" | "parent"
+            | "frames" | "frameElement" | "opener" | "closed" | "length" | "name" | "navigator"
+            | "history" | "performance" | "screen" | "console" | "addEventListener"
+            | "removeEventListener" | "dispatchEvent" | "when" | "Object" | "Array" | "Function"
+            | "String" | "Number" | "Boolean" | "Symbol" | "BigInt" | "Math" | "Date" | "RegExp"
+            | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "URIError"
+            | "EvalError" | "Promise" | "Proxy" | "Reflect" | "Map" | "Set" | "WeakMap" | "WeakSet"
+            | "JSON" | "Intl" | "ArrayBuffer" | "SharedArrayBuffer" | "DataView" | "Uint8Array"
+            | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array"
+            | "Float32Array" | "Float64Array" | "Uint8ClampedArray" | "BigInt64Array"
+            | "BigUint64Array" | "eval" | "isFinite" | "isNaN" | "parseFloat" | "parseInt"
+            | "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent" | "escape"
+            | "unescape" | "undefined" | "NaN" | "Infinity" | "global"
+        )
 }
 
 /// Copy user-defined own properties from `win`'s child `v8::Context` global
@@ -1048,33 +1098,26 @@ pub(crate) fn snapshot_user_props_before_dispose(
         return;
     };
     let n = names.length().min(256);
+    let mut name_buf = [0u8; 64];
     for i in 0..n {
-        let Some(k) = names.get_index(scope, i) else {
+        let Some(ks) = names
+            .get_index(scope, i)
+            .and_then(|k| Local::<v8::String>::try_from(k).ok())
+        else {
             continue;
         };
-        let Ok(ks) = Local::<v8::String>::try_from(k) else {
-            continue;
-        };
-        let name = ks.to_rust_string_lossy(scope);
-        #[rustfmt::skip]
-        const MIRROR_SKIP: &[&str] = &[
-            "window", "self", "globalThis", "document", "location", "top", "parent", "frames",
-            "frameElement", "opener", "closed", "length", "name", "navigator", "history",
-            "performance", "screen", "console", "addEventListener", "removeEventListener",
-            "dispatchEvent", "when", "Object", "Array", "Function", "String", "Number", "Boolean",
-            "Symbol", "BigInt", "Math", "Date", "RegExp", "Error", "TypeError", "RangeError",
-            "SyntaxError", "ReferenceError", "URIError", "EvalError", "Promise", "Proxy",
-            "Reflect", "Map", "Set", "WeakMap", "WeakSet", "JSON", "Intl", "ArrayBuffer",
-            "SharedArrayBuffer", "DataView", "Uint8Array", "Int8Array", "Uint16Array",
-            "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array",
-            "Uint8ClampedArray", "BigInt64Array", "BigUint64Array", "eval", "isFinite", "isNaN",
-            "parseFloat", "parseInt", "decodeURI", "decodeURIComponent", "encodeURI",
-            "encodeURIComponent", "escape", "unescape", "undefined", "NaN", "Infinity", "global",
-        ];
-        if name.starts_with('_') || MIRROR_SKIP.contains(&name.as_str()) {
+        if win.has_own_property(scope, ks.into()) == Some(true) {
             continue;
         }
-        if win.has_own_property(scope, ks.into()) == Some(true) {
+        let owned;
+        let name: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, ks, &mut name_buf) {
+            Some(s) => s,
+            None => {
+                owned = ks.to_rust_string_lossy(scope);
+                &owned
+            }
+        };
+        if is_mirror_skip(name) {
             continue;
         }
         v8::tc_scope!(let tc, scope);
@@ -1167,11 +1210,11 @@ pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
 /// owned by `_IframeWindow` `win` and any nested child iframes (called on
 /// navigation replacement and iframe detachment).
 pub(crate) fn dispose_for_win(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) {
-    let should_pressure = {
+    let sp = {
         v8::scope!(let inner, scope);
-        dispose_for_win_depth(inner, win, 0)
+        dispose_for_win_depth(inner, win, 0, None)
     };
-    if should_pressure {
+    if sp {
         run_iframe_gc_pressure(scope);
     }
 }
@@ -1180,31 +1223,33 @@ fn dispose_for_win_depth(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
     depth: u8,
+    already_cleaned_doc: Option<Local<'_, v8::Object>>,
 ) -> bool {
     if depth >= 16 {
         return false;
     }
     let mut should_pressure = false;
     let win = unwrap_iframe_win(scope, Local::new(scope, win));
-    // Recursively dispose any nested child frames hosted inside `win` (their
-    // `<iframe>` elements live in `win`'s orphan `_IframeDocument` subtree).
     let child_len = prop_u32(scope, win, "length").unwrap_or(0).min(256);
     for i in 0..child_len {
         if let Some(child_face) = win.get_index(scope, i).and_then(as_obj) {
             let child_win = unwrap_iframe_win(scope, child_face);
             if !child_win.strict_equals(win.into()) {
-                should_pressure |= dispose_for_win_depth(scope, child_win, depth + 1);
+                should_pressure |= dispose_for_win_depth(scope, child_win, depth + 1, None);
             }
         }
     }
     let cur_g = scope.get_current_context().global(scope);
     let top_global = top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
-    let doc_opt = prop_obj(scope, win, "document");
-    if let Some(doc) = doc_opt {
-        super::iframe_proto::cleanup_unloaded_iframe_doc(scope, doc);
+    if let Some(doc) = prop_obj(scope, win, "document") {
+        if !already_cleaned_doc.is_some_and(|cd| cd.strict_equals(doc.into())) {
+            super::iframe_proto::cleanup_unloaded_iframe_doc(scope, doc);
+        }
     } else {
         super::iframe_cleanup::cleanup_iframe_runtime(scope, top_global, Some(win), None, None);
     }
+    // Fallback unregistration if any nested frames remained on `__ditingFrames`.
+    super::iframe_cleanup::cleanup_nested_frame_regs(scope, top_global, Some(win));
     let tv = v8::Boolean::new(scope, true);
     priv_set(scope, win, PRIV_IFRAME_DISPOSED, tv.into());
     super::iframe_proto::clear_child_proto_map(scope, win);
@@ -1228,18 +1273,24 @@ webidl_cb!(fn cb_deferred_dispose_win(scope, args) -> Option<()> {
     dispose_for_win(scope, win);
 });
 
-/// Dispose the child `v8::Context` for `win` without triggering GC directly
-/// (returning `true` if the caller should invoke [`run_iframe_gc_pressure`]
-/// once its inner `HandleScope` drops). Defers to a microtask if `win`'s own
-/// child context is currently entered on the V8 stack.
+/// Dispose `win`'s child context without triggering GC directly; returns `true`
+/// if the caller should invoke [`run_iframe_gc_pressure`] after its scope drops.
 pub(crate) fn dispose_for_win_safe_no_gc(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> bool {
+    dispose_for_win_safe_no_gc_ex(scope, win, None)
+}
+
+pub(crate) fn dispose_for_win_safe_no_gc_ex(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+    already_cleaned_doc: Option<Local<'_, v8::Object>>,
+) -> bool {
     let win = unwrap_iframe_win(scope, Local::new(scope, win));
-    let cur_ctx = scope.get_current_context();
+    let cur_g = scope.get_current_context().global(scope);
     let is_active = existing_child_context_for_win(scope, win)
-        .is_some_and(|c| c.global(scope).strict_equals(cur_ctx.global(scope).into()));
+        .is_some_and(|c| c.global(scope).strict_equals(cur_g.into()));
     if is_active
         && let Some(cb) = crate::webidl::finalize::finalize_window::make_native_fn(
             scope,
@@ -1252,18 +1303,16 @@ pub(crate) fn dispose_for_win_safe_no_gc(
         diting_runtime::vm::enqueue_current_microtask(scope, cb);
         return false;
     }
-    dispose_for_win_depth(scope, win, 0)
+    dispose_for_win_depth(scope, win, 0, already_cleaned_doc)
 }
 
-/// Dispose the child `v8::Context` for `win`, deferring to a microtask if
-/// `win`'s own child context is currently entered on the V8 stack (e.g.
-/// `window.close()` called from inside the iframe itself).
+/// Dispose `win`'s child context, deferring if currently entered on the stack.
 pub(crate) fn dispose_for_win_safe(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) {
-    let should_pressure = {
+    let sp = {
         v8::scope!(let inner, scope);
         dispose_for_win_safe_no_gc(inner, win)
     };
-    if should_pressure {
+    if sp {
         run_iframe_gc_pressure(scope);
     }
 }
@@ -1318,6 +1367,7 @@ pub(crate) fn with_iframe_child_context<R>(
     if !super::iframe_proxy::is_iframe_win_live(scope, win) {
         return None;
     }
+    // Run inside child context with incumbent window set to `win`.
     let child_ctx = ensure_child_context_for_win(scope, global, win)?;
     let is_xo = is_win_xo_or_sb(scope, win);
     let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
@@ -1332,9 +1382,7 @@ pub(crate) fn with_iframe_child_context<R>(
 
 /// Count of live child iframe `v8::Context` instances in the current realm.
 pub(crate) fn live_context_count(scope: &v8::PinScope<'_, '_>) -> usize {
-    iframe_ctx_reg(scope)
-        .map(|reg| reg.borrow().contexts.len())
-        .unwrap_or(0)
+    with_iframe_ctx_reg_ref(scope, |b| b.contexts.len()).unwrap_or(0)
 }
 
 macro_rules! take_tc_err {
@@ -1349,38 +1397,44 @@ macro_rules! take_tc_err {
     }};
 }
 
+fn compile_and_run_in_ctx<'s>(
+    cscope: &mut v8::PinScope<'s, '_>,
+    code: &str,
+    undef: Local<'s, v8::Value>,
+) -> Result<Option<Local<'s, v8::Value>>, Option<v8::Global<v8::Value>>> {
+    v8::tc_scope!(let tc, cscope);
+    let src_s = v8_str(tc, code);
+    let compiled = v8::Script::compile(tc, src_s, None);
+    if tc.has_caught() {
+        Err(take_tc_err!(tc, undef))
+    } else if let Some(script) = compiled {
+        let res = script.run(tc);
+        if tc.has_caught() {
+            Err(take_tc_err!(tc, undef))
+        } else {
+            Ok(res)
+        }
+    } else if tc.has_terminated() || tc.is_execution_terminating() {
+        Err(None)
+    } else {
+        Err(Some(v8::Global::new(tc, undef)))
+    }
+}
+
 pub(super) fn run_script_in_target_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     target_ctx: Local<'_, v8::Context>,
     code: &str,
 ) -> Result<Option<Local<'s, v8::Value>>, Option<Local<'s, v8::Value>>> {
-    let outcome: Result<Option<v8::Global<v8::Value>>, Option<v8::Global<v8::Value>>> =
-        diting_runtime::vm::without_cdp_bridge_privileged(|| {
-            v8::scope!(let hs, scope);
-            let cscope = &mut v8::ContextScope::new(hs, target_ctx);
-            let undef: Local<v8::Value> = v8::undefined(cscope).into();
-            v8::tc_scope!(let tc, cscope);
-            let src_s = v8_str(tc, code);
-            let compiled = v8::Script::compile(tc, src_s, None);
-            if tc.has_caught() {
-                Err(take_tc_err!(tc, undef))
-            } else if let Some(script) = compiled {
-                let res = script.run(tc);
-                if tc.has_caught() {
-                    Err(take_tc_err!(tc, undef))
-                } else {
-                    Ok(res.map(|v| v8::Global::new(tc, v)))
-                }
-            } else if tc.has_terminated() || tc.is_execution_terminating() {
-                Err(None)
-            } else {
-                Err(Some(v8::Global::new(tc, undef)))
-            }
-        });
-    match outcome {
-        Ok(opt_g) => Ok(opt_g.map(|g| Local::new(scope, g))),
-        Err(ex_opt) => Err(ex_opt.map(|g| Local::new(scope, g))),
-    }
+    let outcome = diting_runtime::vm::without_cdp_bridge_privileged(|| {
+        v8::scope!(let hs, scope);
+        let cscope = &mut v8::ContextScope::new(hs, target_ctx);
+        let undef: Local<v8::Value> = v8::undefined(cscope).into();
+        compile_and_run_in_ctx(cscope, code, undef).map(|r| r.map(|v| v8::Global::new(cscope, v)))
+    });
+    outcome
+        .map(|opt_g| opt_g.map(|g| Local::new(scope, g)))
+        .map_err(|ex_opt| ex_opt.map(|g| Local::new(scope, g)))
 }
 
 pub(super) fn call_decl_in_target_context<'s>(
@@ -1405,50 +1459,34 @@ pub(super) fn call_decl_in_target_context<'s>(
     let use_ctx_global =
         this_arg.is_null_or_undefined() || this_arg.strict_equals(main_global.into());
     let this_g = (!use_ctx_global).then(|| v8::Global::new(scope, this_arg));
-
-    let outcome: Result<Option<v8::Global<v8::Value>>, Option<v8::Global<v8::Value>>> =
-        diting_runtime::vm::without_cdp_bridge_privileged(|| {
-            v8::scope!(let hs, scope);
-            let cscope = &mut v8::ContextScope::new(hs, target_ctx);
-            let undef: Local<v8::Value> = v8::undefined(cscope).into();
-            let wrapped = format!("({decl}\n)");
-            v8::tc_scope!(let tc, cscope);
-            let src_s = v8_str(tc, &wrapped);
-            let compiled = v8::Script::compile(tc, src_s, None);
-            if tc.has_caught() {
-                Err(take_tc_err!(tc, undef))
-            } else if let Some(script) = compiled {
-                let fn_val = script.run(tc);
-                if tc.has_caught() {
-                    Err(take_tc_err!(tc, undef))
-                } else if let Some(func) = fn_val.and_then(as_fn) {
-                    let recv: Local<v8::Value> = match this_g.as_ref() {
-                        Some(g) => Local::new(tc, g),
-                        None => target_ctx.global(tc).into(),
-                    };
-                    let call_args: Vec<Local<v8::Value>> =
-                        fwd_globals.iter().map(|g| Local::new(tc, g)).collect();
-                    let res = func.call(tc, recv, &call_args);
-                    if tc.has_caught() {
-                        Err(take_tc_err!(tc, undef))
-                    } else {
-                        Ok(res.map(|v| v8::Global::new(tc, v)))
-                    }
-                } else {
-                    let msg = v8_str(tc, "Given expression does not evaluate to a function");
-                    let err = v8::Exception::type_error(tc, msg);
-                    Err(Some(v8::Global::new(tc, err)))
-                }
-            } else if tc.has_terminated() || tc.is_execution_terminating() {
-                Err(None)
-            } else {
-                Err(Some(v8::Global::new(tc, undef)))
-            }
-        });
-    match outcome {
-        Ok(opt_g) => Ok(opt_g.map(|g| Local::new(scope, g))),
-        Err(ex_opt) => Err(ex_opt.map(|g| Local::new(scope, g))),
-    }
+    let outcome = diting_runtime::vm::without_cdp_bridge_privileged(|| {
+        v8::scope!(let hs, scope);
+        let cscope = &mut v8::ContextScope::new(hs, target_ctx);
+        let undef: Local<v8::Value> = v8::undefined(cscope).into();
+        let wrapped = format!("({decl}\n)");
+        let fn_val = compile_and_run_in_ctx(cscope, &wrapped, undef)?;
+        let Some(func) = fn_val.and_then(as_fn) else {
+            let msg = v8_str(cscope, "Given expression does not evaluate to a function");
+            let err = v8::Exception::type_error(cscope, msg);
+            return Err(Some(v8::Global::new(cscope, err)));
+        };
+        let recv: Local<v8::Value> = this_g.as_ref().map_or_else(
+            || target_ctx.global(cscope).into(),
+            |g| Local::new(cscope, g),
+        );
+        let call_args: Vec<Local<v8::Value>> =
+            fwd_globals.iter().map(|g| Local::new(cscope, g)).collect();
+        v8::tc_scope!(let tc, cscope);
+        let res = func.call(tc, recv, &call_args);
+        if tc.has_caught() {
+            Err(take_tc_err!(tc, undef))
+        } else {
+            Ok(res.map(|v| v8::Global::new(tc, v)))
+        }
+    });
+    outcome
+        .map(|opt_g| opt_g.map(|g| Local::new(scope, g)))
+        .map_err(|ex_opt| ex_opt.map(|g| Local::new(scope, g)))
 }
 
 pub(crate) use super::iframe_isolated::{cb_cdp_call_in_frame, cb_cdp_eval_in_frame};

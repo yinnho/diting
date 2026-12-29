@@ -98,20 +98,19 @@ pub(crate) fn option_text_content(
 }
 
 fn is_option_disabled(scope: &mut v8::PinScope<'_, '_>, opt: Local<'_, v8::Object>) -> bool {
+    if let Some(dis) = super::html_controls::is_option_disabled_dom(scope, opt) {
+        return dis;
+    }
     let dk = v8_str(scope, "disabled");
     if call_method(scope, opt, "hasAttribute", &[dk.into()]).is_some_and(|v| v.boolean_value(scope))
     {
         return true;
     }
-    // HTML §4.10.10: walk ancestors up to `<select>` checking for a disabled `<optgroup>`
-    // (supports customizable-select wrapper elements between `<optgroup>` and `<option>`).
     let mut cur = prop_obj(scope, opt, "parentNode");
     for _ in 0..256 {
-        let Some(p) = cur else {
-            break;
-        };
+        let Some(p) = cur else { break };
         let ln = prop_str_lossy(scope, p, "localName").unwrap_or_default();
-        if ln == "select" || ln == "option" || ln == "hr" {
+        if matches!(ln.as_str(), "select" | "option" | "hr") {
             break;
         }
         if ln == "optgroup" {
@@ -133,6 +132,37 @@ pub(crate) fn collect_select_options_walk<'s>(
     if depth >= 128 {
         return;
     }
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, parent).filter(|&n| n >= 0)
+        && let Some(nids) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            let mut v = Vec::new();
+            super::html_controls::collect_option_nids_rv(
+                &rv,
+                diting_dom::NodeId::new(nid as u32),
+                in_optgroup,
+                depth,
+                &mut v,
+            );
+            v
+        })
+    {
+        out.reserve(nids.len());
+        let mut global_opt = None;
+        for onid in nids {
+            if let Some(w) = crate::dom_wrapper::wrapper_get_fast(scope, onid) {
+                out.push(w);
+            } else {
+                let g =
+                    *global_opt.get_or_insert_with(|| scope.get_current_context().global(scope));
+                if let Some(o) = as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                    scope, g, onid,
+                )) {
+                    out.push(o);
+                }
+            }
+        }
+        return;
+    }
     let Some(cn) = prop_obj(scope, parent, "childNodes") else {
         return;
     };
@@ -144,22 +174,18 @@ pub(crate) fn collect_select_options_walk<'s>(
         if prop_i32(scope, ch, "nodeType").unwrap_or(0) != 1 {
             continue;
         }
-        let ln = prop_str_lossy(scope, ch, "localName").unwrap_or_default();
-        if ln == "option" {
-            out.push(ch);
-            // Do not descend into `<option>`.
-            continue;
-        }
-        if ln == "select" || ln == "hr" || ln == "datalist" {
-            continue;
-        }
-        if ln == "optgroup" {
-            if !in_optgroup {
-                collect_select_options_walk(scope, ch, true, depth + 1, out);
+        match prop_str_lossy(scope, ch, "localName")
+            .unwrap_or_default()
+            .as_str()
+        {
+            "option" => out.push(ch),
+            "select" | "hr" | "datalist" => {}
+            "optgroup" if !in_optgroup => {
+                collect_select_options_walk(scope, ch, true, depth + 1, out)
             }
-            continue;
+            "optgroup" => {}
+            _ => collect_select_options_walk(scope, ch, in_optgroup, depth + 1, out),
         }
-        collect_select_options_walk(scope, ch, in_optgroup, depth + 1, out);
     }
 }
 
@@ -176,40 +202,34 @@ pub(crate) fn option_raw_selected(
     scope: &mut v8::PinScope<'_, '_>,
     opt: Local<'_, v8::Object>,
 ) -> bool {
-    if let Some(s) = get_prop(scope, opt, "_selected")
-        && !s.is_undefined()
-    {
+    if let Some(s) = super::html_controls::own_prop_if_present(scope, opt, b"_selected") {
         return s.boolean_value(scope);
     }
-    if let Some(s) = get_prop(scope, opt, "_initSelected")
-        && !s.is_undefined()
-    {
+    if let Some(s) = super::html_controls::own_prop_if_present(scope, opt, b"_initSelected") {
         return s.boolean_value(scope);
     }
-    let sk = v8_str(scope, "selected");
-    call_method(scope, opt, "hasAttribute", &[sk.into()]).is_some_and(|v| v.boolean_value(scope))
+    super::html_controls::dom_has_attr_fast(scope, opt, "selected")
 }
 
-pub(crate) fn eval_select_selected_options<'s>(
+fn eval_select_selected_from_opts<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     select_el: Local<'_, v8::Object>,
+    opts: &[Local<'s, v8::Object>],
 ) -> Vec<Local<'s, v8::Object>> {
-    let opts = eval_select_options(scope, select_el);
     let mut sel: Vec<Local<v8::Object>> = opts
         .iter()
         .copied()
         .filter(|&o| option_raw_selected(scope, o))
         .collect();
-    let mk = v8_str(scope, "multiple");
-    let mult = call_method(scope, select_el, "hasAttribute", &[mk.into()])
-        .is_some_and(|v| v.boolean_value(scope));
-    if !mult {
+    if !super::html_controls::dom_has_attr_fast(scope, select_el, "multiple") {
         if sel.len() > 1 {
             let last = *sel.last().unwrap();
             sel.clear();
             sel.push(last);
         } else if sel.is_empty() && !opts.is_empty() {
-            let sel_empty = get_prop(scope, select_el, "_selEmpty").is_some_and(|v| v.is_true());
+            let sel_empty =
+                super::html_controls::own_prop_if_present(scope, select_el, b"_selEmpty")
+                    .is_some_and(|v| v.is_true());
             let sz = prop_i32(scope, select_el, "size").unwrap_or(0);
             if !sel_empty
                 && sz <= 1
@@ -220,6 +240,14 @@ pub(crate) fn eval_select_selected_options<'s>(
         }
     }
     sel
+}
+
+pub(crate) fn eval_select_selected_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    select_el: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let opts = eval_select_options(scope, select_el);
+    eval_select_selected_from_opts(scope, select_el, &opts)
 }
 
 pub(crate) fn bump_select_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
@@ -673,7 +701,7 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
         }
         2 => {
             let opts = eval_select_options(scope, this);
-            let sel = eval_select_selected_options(scope, this);
+            let sel = eval_select_selected_from_opts(scope, this, &opts);
             if let Some(&first_sel) = sel.first() {
                 for (i, &opt) in opts.iter().enumerate() {
                     if opt.strict_equals(first_sel.into()) {
@@ -964,6 +992,9 @@ fn is_text_entry(
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(res) = super::html_controls::is_text_entry_dom(scope, this) {
+        return res;
+    }
     call_global(scope, global, "_ns_isTextEntry", &[this.into()])
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)

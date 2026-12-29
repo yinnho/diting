@@ -100,15 +100,31 @@ struct FastPtrsOwner(#[allow(dead_code)] Rc<IsolateFastPtrs>);
 const ISO_FAST_PTRS_SLOT: u32 = 0;
 const MULTI_REALM_SENTINEL: usize = 1;
 
+/// Detached plain-subtree root whose exact live-wrapper NIDs were recorded
+/// during `wrapper_demote_subtrees_inner`, letting `drain_pending_gc_for_state`
+/// check O(wrapped) slots directly without re-walking the DOM subtree.
+pub(super) struct UnarmedRootWatch {
+    pub(super) root: i32,
+    pub(super) start: u32,
+    pub(super) len: u32,
+    pub(super) wrap_epoch: u64,
+    pub(super) attach_epoch: u64,
+}
+
 pub(super) struct PendingGcQueue {
     pub(super) flag: Cell<bool>,
     pub(super) auto_drain_ready: Cell<bool>,
     pub(super) needs_arm: Cell<bool>,
+    pub(super) has_watches: Cell<bool>,
     pub(super) queue: RefCell<Vec<i32>>,
     /// Detached `nid`s demoted or inserted as unarmed `WrapperSlot::Weak` since
     /// the current GC sentinel was armed; moved in bulk to `queue` when the
     /// single sentinel finalizer fires on V8 GC.
     pub(super) unarmed_roots: RefCell<Vec<i32>>,
+    pub(super) unarmed_watches: RefCell<Vec<UnarmedRootWatch>>,
+    pub(super) unarmed_watch_nids: RefCell<Vec<i32>>,
+    pub(super) watch_queue: RefCell<Vec<UnarmedRootWatch>>,
+    pub(super) watch_nids_queue: RefCell<Vec<i32>>,
     pub(super) sentinel_armed: Cell<bool>,
 }
 
@@ -118,8 +134,13 @@ impl PendingGcQueue {
             flag: Cell::new(false),
             auto_drain_ready: Cell::new(false),
             needs_arm: Cell::new(false),
+            has_watches: Cell::new(false),
             queue: RefCell::new(Vec::new()),
             unarmed_roots: RefCell::new(Vec::new()),
+            unarmed_watches: RefCell::new(Vec::new()),
+            unarmed_watch_nids: RefCell::new(Vec::new()),
+            watch_queue: RefCell::new(Vec::new()),
+            watch_nids_queue: RefCell::new(Vec::new()),
             sentinel_armed: Cell::new(false),
         }
     }
@@ -137,15 +158,59 @@ impl PendingGcQueue {
     #[inline]
     pub(super) fn flush_unarmed_on_gc(&self) {
         self.sentinel_armed.set(false);
+        let mut flushed = false;
         if let (Ok(mut u), Ok(mut q)) = (
             self.unarmed_roots.try_borrow_mut(),
             self.queue.try_borrow_mut(),
         ) && !u.is_empty()
         {
             q.extend(u.drain(..));
+            flushed = true;
+        }
+        if let (Ok(mut uw), Ok(mut uwn), Ok(mut wq), Ok(mut wnq)) = (
+            self.unarmed_watches.try_borrow_mut(),
+            self.unarmed_watch_nids.try_borrow_mut(),
+            self.watch_queue.try_borrow_mut(),
+            self.watch_nids_queue.try_borrow_mut(),
+        ) && !uw.is_empty()
+        {
+            let base = wnq.len() as u32;
+            wnq.extend(uwn.drain(..));
+            if uwn.capacity() > 16_384 {
+                uwn.shrink_to(2048);
+            }
+            for mut w in uw.drain(..) {
+                w.start = w.start.saturating_add(base);
+                wq.push(w);
+            }
+            flushed = true;
+        }
+        if flushed {
             self.flag.set(true);
             self.auto_drain_ready.set(true);
             self.needs_arm.set(true);
+        }
+    }
+    fn clear(&self) {
+        self.sentinel_armed.set(false);
+        self.has_watches.set(false);
+        self.flag.set(false);
+        self.auto_drain_ready.set(false);
+        self.needs_arm.set(false);
+        for q in [
+            &self.unarmed_roots,
+            &self.unarmed_watch_nids,
+            &self.watch_nids_queue,
+            &self.queue,
+        ] {
+            if let Ok(mut v) = q.try_borrow_mut() {
+                v.clear();
+            }
+        }
+        for q in [&self.unarmed_watches, &self.watch_queue] {
+            if let Ok(mut v) = q.try_borrow_mut() {
+                v.clear();
+            }
         }
     }
 }
@@ -155,44 +220,28 @@ pub(crate) struct DomWrapperTable {
     pub(super) live_bits: Vec<u64>,
     pub(super) overflow: HashMap<i32, WrapperSlot>,
     pub(super) pending_gc: Rc<PendingGcQueue>,
-    /// Single shared per-GC-cycle sentinel whose guaranteed finalizer flushes
-    /// `pending_gc.unarmed_roots` on V8 GC, replacing hundreds of per-wrapper
-    /// `Box<dyn FnOnce()>` finalizers with 1 callback per GC cycle.
     pub(super) gc_sentinel: Option<v8::Weak<v8::Object>>,
-    /// Detached subtree roots kept alive solely because a queued `MutationRecord`
-    /// still references them; parked out of `pending_gc` so normal allocations
-    /// do not re-scan them quadratically, then re-queued once MO records drain.
     pub(super) deferred_mo_gc: RefCell<Vec<i32>>,
-    /// Nesting depth during which `drain_pending_gc_for_state` is deferred
-    /// (e.g. while `MutationObserver` is materializing drained `DomMoRecord`s
-    /// into V8 objects so detached targets are not freed mid-flush).
     pub(super) gc_defer_depth: Rc<Cell<u32>>,
+    pub(super) detached_child_wrap_gen: u64,
+    /// 1-slot cache `(dom_ep, owner_nid, root_nid, root_realm_id)` for live `HTMLCollection` scans.
+    pub(crate) last_hc_owner: Cell<(u64, i32, i32, u32)>,
     pub(super) upper_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     pub(super) lower_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     pub(super) node_name_strings: [Option<v8::Global<v8::String>>; 5],
-    /// Per-realm cached C++ `ObjectTemplate` + paired ctor `Function` (keeps
-    /// `.prototype` rooted) for plain HTML tags, indexed by `tag_id - 1`.
     pub(super) html_tag_templates:
         Vec<Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>>,
-    /// Per-realm cached C++ `ObjectTemplate` for leaf DOM nodes
-    /// (0=Comment, 1=Text, 2=DocumentFragment, 3=HTMLDocument, 4=Document, 5=Node).
+    /// 0=Comment, 1=Text, 2=DocumentFragment, 3=HTMLDocument, 4=Document, 5=Node.
     pub(super) leaf_dom_templates:
         [Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>; 6],
-    /// Per-realm cached native `NodeList` C++ `ObjectTemplate` (+ paired ctor).
     live_nl_template: Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>,
-    /// Per-realm cached native `HTMLCollection` C++ `ObjectTemplate` (+ paired ctor).
     live_hc_template: Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>,
-    /// Cached `v8::Private::for_api("diting#child-nodes")` for zero-alloc `.childNodes`.
     child_nodes_priv: Option<v8::Global<v8::Private>>,
-    /// Cached internalized `"__parserScriptCeiling"` key for live collections.
     pub(super) parser_ceil_key: Option<v8::Global<v8::String>>,
-    /// Per-realm cached C++ `ObjectTemplate` (+ paired ctor `Function`) for
-    /// `DOMParser.parseFromString` documents (0 = HTML, 1 = XML).
+    /// `DOMParser.parseFromString` document templates (0 = HTML, 1 = XML).
     pub(super) dp_doc_templates:
         [Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>; 2],
-    /// Lazily populated O(1) cache mirroring `globalThis.__diting_patch_slots`.
     patch_slots: Vec<Option<v8::Global<v8::Value>>>,
-    /// Cached main `document` wrapper and override flag for O(1) `cb_win_doc_get`.
     main_doc: Option<v8::Global<v8::Object>>,
     doc_override_set: bool,
     pub(super) foreign_doc_state: i8,
@@ -201,45 +250,18 @@ pub(crate) struct DomWrapperTable {
     main_doc_nid: i32,
     main_doc_ct_kind: i8,
     pub(super) ce_binds_ever: bool,
-    /// True once any non-Proxy isolated-world membrane wrapper has been created
-    /// in this realm (`mark_membrane_object_backing`). When `false`,
-    /// `unwrap_platform_proxy` skips the `get_private` V8 FFI check for all
-    /// ordinary non-Proxy objects.
     has_membrane_objects: bool,
-    /// True once any child iframe or isolated-world context has been attached
-    /// to this realm. When `false`, `read_patch_slot` skips checking
-    /// `top_global_for_child_global` before consulting `patch_slots`.
     has_child_iframes: bool,
-    /// True once any unpaired UTF-16 surrogate attribute value has been written
-    /// in this realm. When `false`, `getAttribute`/`setAttribute`/`removeAttribute`
-    /// skip `PRIV_RAW_SURROGATE_ATTRS` V8 FFI lookups completely.
     pub(super) has_surrogate_attrs: bool,
-    /// True once `window`/`self`/`top` has been overwritten via `__ditingWinSlot`.
     has_win_self_override: bool,
-    /// True once any `addEventListener(..., { capture: true })` has registered
-    /// in this realm. When `false`, `dispatchEvent` skips empty capture walks.
     pub(super) has_capture_listeners: bool,
-    /// Root `NodeId`s of active `_IframeDocument` trees (`_isIframeDocRoot = true`)
-    /// so wrappers inside live iframes stay `Strong` across GC cycles just like
-    /// main-document connected nodes.
     pub(super) iframe_roots: HashSet<i32>,
     pub(super) single_iframe_root: i32,
-    /// Cached `iframe_root_nid -> creation_realm_id` map so hot `innerHTML`
-    /// inside live iframes resolves the creation realm in O(1) without JS lookups.
     pub(super) iframe_root_realms: HashMap<i32, u32>,
-    /// Every `NodeId` that currently carries own `_isIframeDocRoot` (live
-    /// iframes AND detached `DOMParser` roots). Lets `parentNode` / `parentElement`
-    /// / `previousSibling` skip V8 `has_own_property("_isIframeDocRoot")` in O(1)
-    /// pure Rust for all other 99.9% of nodes inside iframes.
     pub(super) doc_root_nids: HashSet<i32>,
     pub(super) single_doc_root: i32,
-    /// Refcounted per-iframe/frameless creation-realm prototype maps and node/attr
-    /// creation-realm stamps (cleared automatically when subtrees are freed).
     pub(super) creation_realms: super::creation_realm::CreationRealmRegistry,
-    /// Weak handles tying `CanvasRenderingContext2D` native backing stores to
-    /// V8 GC (cleared on `DomWrapperTable::clear()` before isolate disposal).
     pub(super) c2d_weaks: HashMap<u64, v8::Weak<v8::Object>>,
-    /// Per-realm zero-TLS fast-pointer bundle mirrored in V8 `Isolate::set_data(0)`.
     pub(crate) fast_ptrs: Rc<IsolateFastPtrs>,
     pub(crate) iframe_fast: iframe_fast::IframeFastCache,
 }
@@ -258,14 +280,28 @@ impl Default for DomWrapperTable {
 
 impl DomWrapperTable {
     pub(crate) fn new() -> Self {
+        Self::new_with_shared(
+            Rc::new(IsolateFastPtrs::new()),
+            Rc::new(PendingGcQueue::new()),
+            Rc::new(Cell::new(0)),
+        )
+    }
+
+    fn new_with_shared(
+        fast_ptrs: Rc<IsolateFastPtrs>,
+        pending_gc: Rc<PendingGcQueue>,
+        gc_defer_depth: Rc<Cell<u32>>,
+    ) -> Self {
         Self {
             dense: Vec::new(),
             live_bits: Vec::new(),
             overflow: HashMap::new(),
-            pending_gc: Rc::new(PendingGcQueue::new()),
+            pending_gc,
             gc_sentinel: None,
             deferred_mo_gc: RefCell::new(Vec::new()),
-            gc_defer_depth: Rc::new(Cell::new(0)),
+            gc_defer_depth,
+            detached_child_wrap_gen: 0,
+            last_hc_owner: Cell::new((u64::MAX, -1, -1, 0)),
             upper_tag_strings: Vec::new(),
             lower_tag_strings: Vec::new(),
             node_name_strings: [const { None }; 5],
@@ -297,7 +333,7 @@ impl DomWrapperTable {
             single_doc_root: -1,
             creation_realms: super::creation_realm::CreationRealmRegistry::new(),
             c2d_weaks: HashMap::new(),
-            fast_ptrs: Rc::new(IsolateFastPtrs::new()),
+            fast_ptrs,
             iframe_fast: iframe_fast::IframeFastCache::new(),
         }
     }
@@ -509,8 +545,21 @@ impl DomWrapperTable {
         nid: i32,
         obj: Local<'_, v8::Object>,
     ) {
+        self.insert_weak_raw(scope, nid, obj, true);
+    }
+
+    pub(super) fn insert_weak_raw(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        nid: i32,
+        obj: Local<'_, v8::Object>,
+        bump_detached_child_gen: bool,
+    ) {
         let weak = v8::Weak::new(scope, obj);
         self.store_slot(nid, WrapperSlot::Weak(weak));
+        if bump_detached_child_gen {
+            self.detached_child_wrap_gen = self.detached_child_wrap_gen.wrapping_add(1);
+        }
         if nid >= 0
             && let Ok(mut u) = self.pending_gc.unarmed_roots.try_borrow_mut()
         {
@@ -539,6 +588,7 @@ impl DomWrapperTable {
         hint: Option<(i32, Local<'_, v8::Object>)>,
     ) {
         for &nid in nids {
+            let hint_obj = hint.and_then(|(hnid, hobj)| (hnid == nid).then_some(hobj));
             if let Some(idx) = Self::dense_index(nid) {
                 if !self.has_live_bit(idx) {
                     continue;
@@ -546,52 +596,30 @@ impl DomWrapperTable {
                 let Some(slot_opt) = self.dense.get_mut(idx) else {
                     continue;
                 };
-                let needs_promote = matches!(
-                    slot_opt.as_ref(),
-                    Some((stored_nid, WrapperSlot::Weak(_) | WrapperSlot::WeakArmed(_)))
-                        if *stored_nid == nid
-                );
-                if !needs_promote {
-                    continue;
-                }
-                let local_opt = match hint {
-                    Some((hnid, hobj)) if hnid == nid => Some(hobj),
-                    _ => match slot_opt.as_ref() {
-                        Some((_, WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w))) => {
-                            w.to_local(scope)
-                        }
-                        _ => None,
-                    },
+                let local_opt = match slot_opt.as_ref() {
+                    Some((sn, WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w))) if *sn == nid => {
+                        hint_obj.or_else(|| w.to_local(scope))
+                    }
+                    _ => continue,
                 };
-                match local_opt {
-                    Some(local) => {
-                        let g = v8::Global::new(scope, local);
-                        *slot_opt = Some((nid, WrapperSlot::Strong(g)));
-                    }
-                    None => {
-                        *slot_opt = None;
-                        self.clear_live_bit(idx);
-                    }
+                if let Some(local) = local_opt {
+                    *slot_opt = Some((nid, WrapperSlot::Strong(v8::Global::new(scope, local))));
+                } else {
+                    *slot_opt = None;
+                    self.clear_live_bit(idx);
                 }
-            } else if matches!(
-                self.overflow.get(&nid),
-                Some(WrapperSlot::Weak(_) | WrapperSlot::WeakArmed(_))
-            ) {
-                let local_opt = match hint {
-                    Some((hnid, hobj)) if hnid == nid => Some(hobj),
-                    _ => match self.overflow.get(&nid) {
-                        Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) => w.to_local(scope),
-                        _ => None,
-                    },
+            } else {
+                let local_opt = match self.overflow.get(&nid) {
+                    Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) => {
+                        hint_obj.or_else(|| w.to_local(scope))
+                    }
+                    _ => continue,
                 };
-                match local_opt {
-                    Some(local) => {
-                        let g = v8::Global::new(scope, local);
-                        self.overflow.insert(nid, WrapperSlot::Strong(g));
-                    }
-                    None => {
-                        self.overflow.remove(&nid);
-                    }
+                if let Some(local) = local_opt {
+                    self.overflow
+                        .insert(nid, WrapperSlot::Strong(v8::Global::new(scope, local)));
+                } else {
+                    self.overflow.remove(&nid);
                 }
             }
         }
@@ -655,14 +683,34 @@ impl DomWrapperTable {
     }
 
     #[inline]
-    pub(crate) fn take_pending_gc(&self) -> Vec<i32> {
+    pub(super) fn take_pending_gc_all(&self) -> (Vec<i32>, Vec<UnarmedRootWatch>, Vec<i32>) {
         self.pending_gc.flag.set(false);
         self.pending_gc.auto_drain_ready.set(false);
-        self.pending_gc
+        let q = self
+            .pending_gc
             .queue
             .try_borrow_mut()
             .map(|mut q| std::mem::take(&mut *q))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let w = self
+            .pending_gc
+            .watch_queue
+            .try_borrow_mut()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        let wn = self
+            .pending_gc
+            .watch_nids_queue
+            .try_borrow_mut()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        let still = self
+            .pending_gc
+            .unarmed_watches
+            .try_borrow()
+            .is_ok_and(|u| !u.is_empty());
+        self.pending_gc.has_watches.set(still);
+        (q, w, wn)
     }
 
     #[inline(always)]
@@ -700,54 +748,16 @@ impl DomWrapperTable {
     pub(crate) fn clear(&mut self) {
         self.fast_ptrs.invalidate();
         self.iframe_fast.clear();
-        self.dense.clear();
-        self.live_bits.clear();
-        self.overflow.clear();
-        self.upper_tag_strings.clear();
-        self.lower_tag_strings.clear();
-        self.node_name_strings = [const { None }; 5];
-        self.html_tag_templates.clear();
-        self.leaf_dom_templates = [const { None }; 6];
-        self.live_nl_template = None;
-        self.live_hc_template = None;
-        self.child_nodes_priv = None;
-        self.parser_ceil_key = None;
-        self.dp_doc_templates = [const { None }; 2];
-        self.patch_slots.clear();
-        self.main_doc = None;
-        self.doc_override_set = false;
-        self.foreign_doc_state = -1;
-        self.main_doc_is_html = -1;
-        self.has_non_html_doc = false;
-        self.main_doc_nid = -1;
-        self.main_doc_ct_kind = -1;
-        self.ce_binds_ever = false;
-        self.has_membrane_objects = false;
-        self.has_child_iframes = false;
-        self.has_surrogate_attrs = false;
-        self.has_win_self_override = false;
-        self.has_capture_listeners = false;
-        self.iframe_roots.clear();
-        self.single_iframe_root = -1;
-        self.iframe_root_realms.clear();
-        self.doc_root_nids.clear();
-        self.single_doc_root = -1;
         self.creation_realms.clear();
         for (id, _) in self.c2d_weaks.drain() {
             crate::webidl::canvas::canvas2d_raster::remove_c2d_native(id);
         }
-        self.gc_sentinel = None;
-        self.pending_gc.sentinel_armed.set(false);
-        if let Ok(mut u) = self.pending_gc.unarmed_roots.try_borrow_mut() {
-            u.clear();
-        }
-        self.pending_gc.flag.set(false);
-        self.pending_gc.auto_drain_ready.set(false);
-        self.pending_gc.needs_arm.set(false);
+        self.pending_gc.clear();
         self.gc_defer_depth.set(0);
-        if let Ok(mut q) = self.pending_gc.queue.try_borrow_mut() {
-            q.clear();
-        }
+        let fp = Rc::clone(&self.fast_ptrs);
+        let pg = Rc::clone(&self.pending_gc);
+        let gd = Rc::clone(&self.gc_defer_depth);
+        *self = Self::new_with_shared(fp, pg, gd);
     }
 }
 
@@ -1314,15 +1324,29 @@ pub(crate) fn iframe_root_realm_fast(scope: &v8::PinScope<'_, '_>, root_nid: i32
     if root_nid < 0 {
         return None;
     }
-    with_wrappers_ref(scope, |tbl| {
+    let (is_iframe, hit) = with_wrappers_ref(scope, |tbl| {
         let t = tbl.borrow();
         if !t.is_iframe_root(root_nid) {
-            return None;
+            return (false, None);
         }
-        t.iframe_root_realms.get(&root_nid).copied().or_else(|| {
-            let r = t.creation_realms.node_realm(root_nid);
-            (r != 0).then_some(r)
-        })
+        let r = t.iframe_root_realms.get(&root_nid).copied().or_else(|| {
+            let nr = t.creation_realms.node_realm(root_nid);
+            (nr != 0).then_some(nr)
+        });
+        (true, r)
+    })?;
+    if !is_iframe {
+        return None;
+    }
+    if hit.is_some() {
+        return hit;
+    }
+    with_fast_dom_tree(scope, |dom| {
+        let r = dom
+            .0
+            .read_view()
+            .root_default_realm(diting_dom::NodeId::new(root_nid as u32));
+        (r != 0).then_some(r)
     })
     .flatten()
 }
@@ -1342,11 +1366,12 @@ pub(crate) fn wrapper_birth(
     obj: Local<'_, v8::Object>,
 ) {
     ensure_isolate_fast_ptrs_synced(scope);
-    let Some((should_drain, has_iframes, creation_rid)) = with_wrappers_ref(scope, |tbl| {
+    let Some((should_drain, has_iframes, has_cr, tbl_rid)) = with_wrappers_ref(scope, |tbl| {
         let t = tbl.borrow();
         (
             t.has_pending_gc_auto(),
             t.has_iframe_roots(),
+            t.creation_realms.is_active(),
             t.creation_realms.node_realm(nid),
         )
     }) else {
@@ -1355,21 +1380,34 @@ pub(crate) fn wrapper_birth(
     if should_drain {
         drain_pending_gc(scope);
     }
-    let (weak_cand, root_nid) = with_fast_dom_tree(scope, |dom| {
+    let (weak_cand, root_nid, is_child, dom_rid) = with_fast_dom_tree(scope, |dom| {
         let cand = dom.is_detached_weak_candidate(nid);
         let root = if has_iframes && (cand || !dom.is_connected(nid)) {
             super::table_gc::dom_subtree_root(dom, nid)
         } else {
             -1
         };
-        (cand, root)
+        let rv = dom.0.read_view();
+        let id = diting_dom::NodeId::new(nid as u32);
+        let child = cand && rv.has_parent_or_host(id);
+        let drid = if tbl_rid == 0 && has_cr {
+            if root >= 0 {
+                rv.effective_node_realm_with_root(id, diting_dom::NodeId::new(root as u32))
+            } else {
+                rv.effective_node_realm(id)
+            }
+        } else {
+            0
+        };
+        (cand, root, child, drid)
     })
-    .unwrap_or((false, -1));
+    .unwrap_or((false, -1, true, 0));
+    let creation_rid = if tbl_rid != 0 { tbl_rid } else { dom_rid };
     let in_iframe_root = with_wrappers_ref_mut(scope, |scope, tbl| {
         let mut t = tbl.borrow_mut();
         let in_iframe = has_iframes && root_nid >= 0 && t.is_iframe_root(root_nid);
         if weak_cand && !in_iframe {
-            t.insert_weak(scope, nid, obj);
+            t.insert_weak_raw(scope, nid, obj, is_child);
         } else {
             t.insert_strong(scope, nid, obj);
         }
@@ -1394,6 +1432,20 @@ fn wrapper_insert_impl(
     strong: bool,
 ) {
     ensure_isolate_fast_ptrs_synced(scope);
+    let bump_child = if strong {
+        false
+    } else {
+        let has_w = with_wrappers_ref(scope, |tbl| tbl.borrow().pending_gc.has_watches.get())
+            .unwrap_or(false);
+        has_w
+            && (nid < 0
+                || with_fast_dom_tree(scope, |dom| {
+                    dom.0
+                        .read_view()
+                        .has_parent_or_host(diting_dom::NodeId::new(nid as u32))
+                })
+                .unwrap_or(true))
+    };
     let need_drain = with_wrappers_ref_mut(scope, |scope, tbl| {
         let mut t = tbl.borrow_mut();
         if t.has_pending_gc_auto() {
@@ -1402,7 +1454,7 @@ fn wrapper_insert_impl(
             if strong {
                 t.insert_strong(scope, nid, obj);
             } else {
-                t.insert_weak(scope, nid, obj);
+                t.insert_weak_raw(scope, nid, obj, bump_child);
             }
             false
         }
@@ -1414,7 +1466,7 @@ fn wrapper_insert_impl(
             if strong {
                 t.insert_strong(scope, nid, obj);
             } else {
-                t.insert_weak(scope, nid, obj);
+                t.insert_weak_raw(scope, nid, obj, bump_child);
             }
         });
     }

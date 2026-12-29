@@ -747,15 +747,7 @@ pub(crate) fn run_incremental_taffy_solve(
         None
     } else {
         crate::float_lines::reset();
-        solved_mut
-            .taffy_tree
-            .compute_layout_with_block_measure(
-                icb_node,
-                available,
-                |inputs, id, ctx, style, block| {
-                    crate::float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-                },
-            )
+        crate::solve_fixup::re_solve_taffy(&mut solved_mut.taffy_tree, fonts, icb_node, available)
             .ok()?;
         Some(crate::float_lines::take_slots())
     };
@@ -812,6 +804,7 @@ pub(crate) fn purge_taffy_subtree_side_maps(
             }
             solved.static_pos.remove(&old_dom);
             solved.collapsed_edges.remove(&old_dom);
+            solved.images.remove(&old_dom);
         }
         solved.baseline_shifts.remove(&old_t);
         solved.run_wrappers.remove(&old_t);
@@ -1059,5 +1052,154 @@ impl IncrementalStyleOverrides {
             }
         }
         self.last_sync_revs = Some(revs);
+    }
+}
+
+/// Fast pre-check for mass subtree replacements (e.g. SPA route switches):
+/// returns `true` if `raw_dirty_nodes` alone already contains >25% active
+/// non-SVG, non-`display: none` nodes so `try_incremental_solve` bails early.
+pub(crate) fn exceeds_mass_active_dirty_budget(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    solved: &SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    raw_dirty_nodes: &mut Vec<NodeId>,
+    dirty_limit: usize,
+    root_id: NodeId,
+) -> bool {
+    if raw_dirty_nodes.len().saturating_mul(4) <= dirty_limit
+        || tree.subtree_has_shadow_roots(root_id)
+    {
+        return false;
+    }
+    raw_dirty_nodes.retain(|n| styles.contains_key(n));
+    raw_dirty_nodes.sort_unstable_by_key(|n| n.raw());
+    raw_dirty_nodes.dedup();
+    let view = tree.read_view();
+    let cap = view.node_slot_count().saturating_add(16);
+    let mut guaranteed = 0usize;
+    for &d in raw_dirty_nodes.iter() {
+        let mut active = dom_to_taffy.contains_key(&d) || solved.flattened.contains_key(&d);
+        if !active
+            && !styles
+                .get(&d)
+                .is_some_and(|s| s.display == Some(CssDisplay::None))
+        {
+            let mut cur = view.get(d).and_then(|n| n.parent);
+            active = true;
+            for _ in 0..cap {
+                let Some(c) = cur else { break };
+                if dom_to_taffy.contains_key(&c) {
+                    if view
+                        .get(c)
+                        .and_then(|n| n.as_element())
+                        .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
+                    {
+                        active = false;
+                    }
+                    break;
+                }
+                if solved.flattened.contains_key(&c) {
+                    break;
+                }
+                if styles
+                    .get(&c)
+                    .is_some_and(|s| s.display == Some(CssDisplay::None))
+                {
+                    active = false;
+                    break;
+                }
+                if c == root_id {
+                    break;
+                }
+                cur = view.get(c).and_then(|n| n.parent);
+            }
+        }
+        if active {
+            guaranteed += 1;
+            if guaranteed.saturating_mul(4) > dirty_limit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Bundled image-hydration inputs forwarded from `sync_layout_incremental_with_network`.
+#[derive(Clone, Copy)]
+pub(crate) struct ImgHydrateCtx<'a> {
+    pub(crate) image_cache: &'a crate::image::PersistentImageCache,
+    pub(crate) decode_mode: crate::layout_solve::ImageDecodeMode,
+    pub(crate) network_bytes: Option<&'a HashMap<String, Arc<Vec<u8>>>>,
+    pub(crate) base_url: Option<&'a str>,
+}
+
+/// Hydrate `solved.images` (and `solved.img_srcs` for lazy RGBA upgrade) for
+/// any `<img>` nodes inside `subtree_doms` before incremental subtree rebuild,
+/// matching `solve_pass`'s image pre-pass bit-for-bit.
+pub(crate) fn hydrate_subtree_imgs(
+    tree: &DomTree,
+    subtree_doms: &[NodeId],
+    viewport_width: f32,
+    img_ctx: ImgHydrateCtx<'_>,
+    solved: &mut SolvedGeometry,
+) {
+    let mut img_nodes: Vec<NodeId> = Vec::new();
+    {
+        let view = tree.read_view();
+        for &dom_id in subtree_doms {
+            if view
+                .get(dom_id)
+                .and_then(|n| n.as_element())
+                .is_some_and(|e| e.local.as_str() == "img")
+            {
+                img_nodes.push(dom_id);
+            }
+        }
+    }
+    if img_nodes.is_empty() {
+        return;
+    }
+    let dims_only = img_ctx.decode_mode == crate::layout_solve::ImageDecodeMode::DimensionsOnly;
+    for id in img_nodes {
+        let Some(src) =
+            crate::replaced::resolve_img_source(tree, id, viewport_width, img_ctx.base_url)
+        else {
+            solved.images.remove(&id);
+            continue;
+        };
+        if dims_only {
+            if let Some((w, h)) = img_ctx
+                .image_cache
+                .resolve_dimensions(&src, img_ctx.network_bytes)
+            {
+                solved
+                    .images
+                    .insert(id, crate::image::DecodedImage::dimensions_only(w, h));
+            } else {
+                solved.images.remove(&id);
+            }
+            if solved.images_dims_only {
+                if let Some(slot) = solved.img_srcs.iter_mut().find(|(k, _)| *k == id) {
+                    slot.1 = src;
+                } else {
+                    solved.img_srcs.push((id, src));
+                }
+            }
+        } else if let Some(img) = img_ctx
+            .image_cache
+            .resolve_rgba(&src, img_ctx.network_bytes)
+        {
+            solved.images.insert(id, (*img).clone());
+        } else if let Some((w, h)) = img_ctx
+            .image_cache
+            .resolve_dimensions(&src, img_ctx.network_bytes)
+        {
+            solved
+                .images
+                .insert(id, crate::image::DecodedImage::dimensions_only(w, h));
+        } else {
+            solved.images.remove(&id);
+        }
     }
 }

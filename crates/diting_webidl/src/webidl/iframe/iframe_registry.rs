@@ -31,7 +31,9 @@ crate::webidl::core::v8_util::ext_refs!(=>
 pub(crate) use crate::webidl::core::v8_util::read_slot_arr as ir_state;
 
 fn frame_id_of(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
+    if let Some(n) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        format!("iframe-{n}")
+    } else if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
         format!("iframe-{}", nid.to_rust_string_lossy(scope))
     } else {
         String::new()
@@ -261,12 +263,12 @@ webidl_cb!(fn cb_frame_idx_get(scope, args, mut rv) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    if get_prop(scope, el, "_iframeWin").is_none_or(|v| !v.boolean_value(scope)) {
+    if crate::webidl::core::v8_util::priv_get_obj(scope, el, b"diting#iframeWin").is_none()
+        && get_prop(scope, el, "_iframeWin").is_none_or(|v| !v.boolean_value(scope))
+    {
         let _ = get_prop(scope, el, "contentWindow");
     }
-    if let Some(w) =
-        priv_call(scope, global, b"diting#g:frameWindowFace", &[el.into()])
-    {
+    if let Some(w) = super::iframe_proxy::frame_window_face_for(scope, global, el) {
         rv.set(w);
         return;
     }
@@ -279,28 +281,17 @@ webidl_cb!(fn cb_frame_idx_get(scope, args, mut rv) {
 
 fn define_frame_index<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     host: Local<'_, v8::Object>,
     idx: u32,
     el: Local<'s, v8::Object>,
 ) {
-    let Some(oc) = prop_obj(scope, global, "Object") else {
-        return;
-    };
     let gf = mk_fn(scope, cb_frame_idx_get, "get", 0, el.into());
-    let desc = v8::Object::new(scope);
-    let tv = v8::Boolean::new(scope, true);
-    let fl = v8::Boolean::new(scope, false);
-    set_prop(scope, desc, "get", gf.into());
-    set_prop(scope, desc, "configurable", tv.into());
-    set_prop(scope, desc, "enumerable", fl.into());
-    let iv = v8::Integer::new_from_unsigned(scope, idx);
-    let _ = call_method(
-        scope,
-        oc,
-        "defineProperty",
-        &[host.into(), iv.into(), desc.into()],
-    );
+    let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), v8::undefined(scope).into());
+    desc.set_configurable(true);
+    desc.set_enumerable(false);
+    let k = v8_str(scope, &idx.to_string());
+    let _ = host.define_property(scope, k.into(), &desc);
 }
 
 fn aux_popup_face_of<'s>(
@@ -409,6 +400,8 @@ fn register_iframe_impl<'s>(
     );
     let idx = reg.length();
     reg.set_index(scope, idx, el.into());
+    let el_nid = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0);
+    super::iframe_context::set_registered_frame_nid(scope, el_nid, true);
     let fid = frame_id_of(scope, el);
     if !fid.is_empty()
         && let Some(map) = idx_map(scope, st, 2)
@@ -612,14 +605,222 @@ webidl_cb!(fn cb_register_iframes_in(scope, args) -> Option<()> {
     }
 });
 
-webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
-    let scan = as_obj(args.get(0))?;
-    let e_arr = prop_arr(scope, scan, "e")?;
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
-    let st = ir_state(scope, global, slot)?;
+/// Pure-Rust O(1) / O(k * depth) check whether any registered `<iframe>`/`<frame>`
+/// lives inside the removed subtree `root_nid` (or in `removed_eids`).
+/// Returns `false` in O(1) without touching V8 or `DomTree` when no frames are
+/// registered, or in ~1 integer compare when `removed_eids` is small (`<= 32`),
+/// or by walking UP from each registered frame's `NodeId` (~3 hops to root).
+pub(crate) fn any_registered_frame_in_removed_subtree(
+    scope: &v8::PinScope<'_, '_>,
+    root_nid: Option<i32>,
+    removed_eids: Option<&[i32]>,
+) -> bool {
+    let mut stack_nids = [0i32; 8];
+    let mut overflow_nids: Vec<i32> = Vec::new();
+    let (count, non_nid, fast_hit) =
+        match super::iframe_context::with_registered_frames_fast(scope, |nids, non_nid| {
+            if nids.is_empty() && non_nid == 0 {
+                return (0usize, 0u32, Some(false));
+            }
+            if non_nid > 0 {
+                return (0usize, non_nid, Some(true));
+            }
+            if let Some(eids) = removed_eids {
+                if eids.is_empty() {
+                    return (0usize, 0u32, Some(false));
+                }
+                if eids.len() <= 32 {
+                    return (
+                        0usize,
+                        0u32,
+                        Some(nids.iter().any(|fnid| eids.contains(fnid))),
+                    );
+                }
+            }
+            let len = nids.len();
+            if len <= stack_nids.len() {
+                stack_nids[..len].copy_from_slice(nids);
+            } else {
+                overflow_nids.extend_from_slice(nids);
+            }
+            (len, 0u32, None)
+        }) {
+            Some(v) => v,
+            None => return false,
+        };
+    if let Some(hit) = fast_hit {
+        return hit;
+    }
+    let _ = non_nid;
+    let fnids: &[i32] = if count <= stack_nids.len() {
+        &stack_nids[..count]
+    } else {
+        &overflow_nids
+    };
+    let Some(rnid) = root_nid.filter(|&n| n >= 0) else {
+        return match removed_eids {
+            Some(eids) => fnids.iter().any(|fnid| eids.contains(fnid)),
+            None => true,
+        };
+    };
+    if fnids.contains(&rnid) {
+        return true;
+    }
+    let target = diting_dom::NodeId::new(rnid as u32);
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let view = h.0.read_view();
+        let doc_id = view.document();
+        let has_shadow = view.has_shadow_roots();
+        for &fnid in fnids {
+            let mut cur = diting_dom::NodeId::new(fnid as u32);
+            let mut exceeded = true;
+            for _ in 0..256 {
+                if cur == target {
+                    return true;
+                }
+                if cur == doc_id {
+                    exceeded = false;
+                    break;
+                }
+                let Some(node) = view.get(cur) else {
+                    exceeded = false;
+                    break;
+                };
+                if let Some(p) = node.parent {
+                    cur = p;
+                    continue;
+                }
+                if has_shadow && let Some(host) = view.shadow_host(cur) {
+                    cur = host;
+                    continue;
+                }
+                exceeded = false;
+                break;
+            }
+            if exceeded && removed_eids.is_none_or(|eids| eids.contains(&fnid)) {
+                return true;
+            }
+        }
+        false
+    })
+    .unwrap_or(true)
+}
+
+/// Direct Rust entry point for pruning removed frames (avoids `priv_call` FFI).
+pub(crate) fn prune_removed_frames_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    scan: Local<'_, v8::Object>,
+) {
+    let Some(st) = sr_arr.and_then(|a| idx_arr(scope, a, 5)).or_else(|| {
+        crate::webidl::dom::domcore_node::sr_slot_arr(scope, global)
+            .and_then(|a| idx_arr(scope, a, 5))
+    }) else {
+        return;
+    };
+    let Some(e_arr) = prop_arr(scope, scan, "e") else {
+        return;
+    };
+    prune_removed_frames_impl(scope, global, st, e_arr);
+}
+
+fn prune_removed_frames_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+    e_arr: Local<'_, v8::Array>,
+) {
+    let e_len = e_arr.length();
+    if e_len == 0 {
+        return;
+    }
+    // Fast Rust pre-filter: skip `fregs.as_array()` and `gone` set allocation
+    // whenever no registered frame's NodeId appears in `e_arr`.
+    let mut stack_fnids = [0i32; 8];
+    let mut over_fnids: Vec<i32> = Vec::new();
+    let precheck = super::iframe_context::with_registered_frames_fast(scope, |nids, non_nid| {
+        if nids.is_empty() && non_nid == 0 {
+            return (0usize, true, false);
+        }
+        if non_nid > 0 {
+            return (0usize, false, true);
+        }
+        let len = nids.len();
+        if len <= stack_fnids.len() {
+            stack_fnids[..len].copy_from_slice(nids);
+        } else {
+            over_fnids.extend_from_slice(nids);
+        }
+        (len, false, false)
+    });
+    let mut gone_nids: Vec<i32> = Vec::new();
+    let mut gone_set_opt: Option<std::collections::HashSet<i32>> = None;
+    let mut has_non_int_e = false;
+    let mut collect_e = |sc: &mut v8::PinScope<'_, '_>, filter_fnids: Option<&[i32]>| -> bool {
+        let mut matched = filter_fnids.is_none();
+        if e_len <= 32 {
+            gone_nids.reserve(e_len as usize);
+            for i in 0..e_len {
+                if let Some(v) = e_arr.get_index(sc, i) {
+                    if let Some(n) = v.int32_value(sc) {
+                        if filter_fnids.is_some_and(|f| f.contains(&n)) {
+                            matched = true;
+                        }
+                        gone_nids.push(n);
+                    } else {
+                        has_non_int_e = true;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let mut hs = std::collections::HashSet::with_capacity(e_len as usize);
+            for i in 0..e_len {
+                if let Some(v) = e_arr.get_index(sc, i) {
+                    if let Some(n) = v.int32_value(sc) {
+                        if filter_fnids.is_some_and(|f| f.contains(&n)) {
+                            matched = true;
+                        }
+                        hs.insert(n);
+                    } else {
+                        has_non_int_e = true;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !has_non_int_e {
+                gone_set_opt = Some(hs);
+            }
+        }
+        matched
+    };
+    match precheck {
+        Some((_, true, _)) => {
+            if !has_registered_frames_in_state(scope, st) {
+                return;
+            }
+            let _ = collect_e(scope, None);
+        }
+        Some((count, false, false)) if count > 0 => {
+            let fnids: &[i32] = if count <= stack_fnids.len() {
+                &stack_fnids[..count]
+            } else {
+                &over_fnids
+            };
+            if !collect_e(scope, Some(fnids)) {
+                return;
+            }
+        }
+        _ => {
+            let _ = collect_e(scope, None);
+        }
+    }
+
     let (Some(fregs), Some(by_id)) = (idx_set(scope, st, 1), idx_map(scope, st, 2)) else {
-        return None;
+        return;
     };
     let regs_arr = fregs.as_array(scope);
     let mut any = false;
@@ -630,14 +831,20 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
         }
     }
     if !any {
-        return None;
+        return;
     }
-    let gone = v8::Set::new(scope);
-    for i in 0..e_arr.length() {
-        if let Some(v) = e_arr.get_index(scope, i) {
-            let _ = gone.add(scope, v);
+    let gone_js_opt = if has_non_int_e {
+        let gone = v8::Set::new(scope);
+        for i in 0..e_len {
+            if let Some(v) = e_arr.get_index(scope, i) {
+                let _ = gone.add(scope, v);
+            }
         }
-    }
+        Some(gone)
+    } else {
+        None
+    };
+
     let mut need_gc = false;
     for ri in 0..regs_arr.length() {
         let Some(reg) = idx_arr(scope, regs_arr, ri) else {
@@ -652,15 +859,29 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
             let Some(f) = idx_obj(scope, reg, i) else {
                 continue;
             };
-            let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, f) else {
-                continue;
+            let fnid_i32 = crate::dom_wrapper::dom_node_nid(scope, f);
+            let is_gone = if let Some(gone) = gone_js_opt {
+                crate::dom_wrapper::dom_node_nid_opt(scope, f)
+                    .is_some_and(|nid| gone.has(scope, nid).unwrap_or(false))
+            } else if let Some(n) = fnid_i32 {
+                match &gone_set_opt {
+                    Some(hs) => hs.contains(&n),
+                    None => gone_nids.contains(&n),
+                }
+            } else {
+                false
             };
-            if !gone.has(scope, nid).unwrap_or(false) {
+            if !is_gone {
                 continue;
             }
             host = Some(prop_obj(scope, f, "_parentWin").unwrap_or(global));
             {
                 v8::scope!(let fscope, scope);
+                super::iframe_context::set_registered_frame_nid(
+                    fscope,
+                    fnid_i32.filter(|&n| n >= 0),
+                    false,
+                );
                 if let Some(old_win) = prop_obj(fscope, f, "_iframeWin") {
                     super::iframe_win::dispatch_win_unload_events(fscope, global, old_win);
                     super::iframe_nav_api::abort_frame_navigation(fscope, global, old_win);
@@ -745,13 +966,16 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
                     nv.into(),
                 );
                 if let Some(old_win) = old_win_opt
-                    && super::iframe_context::dispose_for_win_safe_no_gc(fscope, old_win)
+                    && super::iframe_context::dispose_for_win_safe_no_gc_ex(
+                        fscope,
+                        old_win,
+                        old_doc_opt,
+                    )
                 {
                     need_gc = true;
                 }
                 changed = true;
-                if priv_get(fscope, global, b"diting#g:frameEvent")
-                    .is_some_and(|v| v.is_function())
+                if priv_get(fscope, global, b"diting#g:frameEvent").is_some_and(|v| v.is_function())
                 {
                     let dk = v8_str(fscope, "detached");
                     v8::tc_scope!(let tc, fscope);
@@ -759,14 +983,22 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
                 }
             }
         }
-        if changed
-            && let Some(h) = host {
-                reindex_frames(scope, global, h, reg);
-            }
+        if changed && let Some(h) = host {
+            reindex_frames(scope, global, h, reg);
+        }
     }
     if need_gc {
         super::iframe_context::run_iframe_gc_pressure(scope);
     }
+}
+
+webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
+    let scan = as_obj(args.get(0))?;
+    let e_arr = prop_arr(scope, scan, "e")?;
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let global = scope.get_current_context().global(scope);
+    let st = ir_state(scope, global, slot)?;
+    prune_removed_frames_impl(scope, global, st, e_arr);
 });
 
 pub(crate) fn top_frames_array<'s>(

@@ -41,20 +41,24 @@ impl<'a> DirectDom<'a> {
         if nid < 0 {
             return -1;
         }
-        let mut cur = self
-            .0
-            .with_node(NodeId::new(nid as u32), |n| n.parent)
-            .flatten();
+        let view = self.0.read_view();
+        let mut cur = view.get(NodeId::new(nid as u32)).and_then(|n| n.parent);
+        let cap = view.node_slot_count();
+        let mut steps = 0usize;
         while let Some(id) = cur {
-            let step = self.0.with_node(id, |n| match &n.data {
-                NodeData::Element { name, .. } if name.local.as_str() == local => (true, None),
-                _ => (false, n.parent),
-            });
-            match step {
-                Some((true, _)) => return id.raw() as i32,
-                Some((false, parent)) => cur = parent,
-                None => return -1,
+            steps += 1;
+            if steps > cap {
+                break;
             }
+            let Some(n) = view.get(id) else {
+                return -1;
+            };
+            if let NodeData::Element { name, .. } = &n.data
+                && name.local.as_str() == local
+            {
+                return id.raw() as i32;
+            }
+            cur = n.parent;
         }
         -1
     }
@@ -441,42 +445,68 @@ impl<'a> DirectDom<'a> {
     }
 
     pub(crate) fn shadow_including_elements(self, root_nid: i32, filter: &str) -> Vec<i32> {
-        const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+        enum FilterKind<'f> {
+            All,
+            Custom,
+            Exact(&'f str),
+        }
+        let kind = if filter.is_empty() {
+            FilterKind::All
+        } else if filter == "*" {
+            FilterKind::Custom
+        } else {
+            FilterKind::Exact(filter)
+        };
+        let view = self.0.read_view();
         let root = if root_nid < 0 {
-            self.0.document()
+            view.document()
         } else {
             NodeId::new(root_nid as u32)
         };
+        let has_shadow = view.has_shadow_roots();
+        let cap = view.node_slot_count().saturating_add(1);
         let mut out = Vec::new();
-        let mut stack = vec![root];
-        let mut seen = std::collections::HashSet::new();
+        let mut stack = Vec::with_capacity(32);
+        stack.push(root);
+        let mut steps = 0usize;
         while let Some(nid) = stack.pop() {
-            if !seen.insert(nid) {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let Some(node) = view.get(nid) else {
                 continue;
-            }
-            let matches = self
-                .0
-                .with_node(nid, |node| match &node.data {
-                    NodeData::Element { name, .. } => {
-                        if filter.is_empty() {
-                            true
-                        } else if filter == "*" {
-                            name.ns.as_str() == HTML_NS && name.local.contains('-')
-                        } else {
-                            name.ns.as_str() == HTML_NS && name.local.as_str() == filter
-                        }
+            };
+            if let NodeData::Element { name, .. } = &node.data {
+                let matched = match kind {
+                    FilterKind::All => true,
+                    FilterKind::Custom => {
+                        name.local.as_str().contains('-')
+                            && name.ns == diting_dom::diting_html5ever::ns!(html)
                     }
-                    _ => false,
-                })
-                .unwrap_or(false);
-            if matches {
-                out.push(nid.raw() as i32);
+                    FilterKind::Exact(target) => {
+                        name.local.as_str() == target
+                            && name.ns == diting_dom::diting_html5ever::ns!(html)
+                    }
+                };
+                if matched {
+                    out.push(nid.raw() as i32);
+                }
             }
-            let children = self.0.children(nid);
-            for &child in children.iter().rev() {
-                stack.push(child);
+            // Push light children from last_child backwards via prev_sibling so
+            // they pop in document order, then push shadow_root last so it pops
+            // before light children (matching shadow-including tree order).
+            let mut ch = node.last_child;
+            let mut csteps = 0usize;
+            while let Some(cid) = ch {
+                csteps += 1;
+                if csteps > cap || cid == nid {
+                    break;
+                }
+                stack.push(cid);
+                ch = view.get(cid).and_then(|c| c.prev_sibling);
             }
-            if let Some(shadow_root) = self.0.shadow_root(nid) {
+            if has_shadow && let Some(shadow_root) = view.shadow_root(nid) {
                 stack.push(shadow_root);
             }
         }
@@ -511,5 +541,81 @@ impl<'a> DirectDom<'a> {
         if nid >= 0 {
             self.0.set_custom_invalid(NodeId::new(nid as u32), invalid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diting_dom::DomTree;
+    use diting_dom::diting_html5ever::{LocalName, QualName, ns};
+
+    fn mk_el(dom: &DomTree, html_ns: bool, tag: &str) -> NodeId {
+        let ns_atom = if html_ns { ns!(html) } else { ns!(svg) };
+        dom.new_node(NodeData::Element {
+            name: QualName::new(None, ns_atom, LocalName::from(tag)),
+            attrs: Vec::new(),
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        })
+    }
+
+    #[test]
+    fn shadow_including_elements_preserves_order_and_namespace_filters() {
+        let dom = DomTree::new();
+        let doc = dom.document();
+        let host = mk_el(&dom, true, "my-host");
+        let light_a = mk_el(&dom, true, "div");
+        let light_b = mk_el(&dom, true, "my-leaf");
+        let svg_custom = mk_el(&dom, false, "svg-custom");
+        dom.append_child(doc, host);
+        dom.append_child(host, light_a);
+        dom.append_child(host, light_b);
+        dom.append_child(host, svg_custom);
+
+        let sr = dom
+            .attach_shadow_root(host, ShadowRootMode::Open)
+            .expect("attach_shadow_root");
+        let shadow_div = mk_el(&dom, true, "div");
+        let shadow_ce = mk_el(&dom, true, "x-inner");
+        dom.append_child(sr, shadow_div);
+        dom.append_child(sr, shadow_ce);
+
+        let dd = DirectDom(&dom);
+        // Shadow-including tree order: host -> shadow tree -> light children.
+        assert_eq!(
+            dd.shadow_including_elements(host.raw() as i32, ""),
+            vec![
+                host.raw() as i32,
+                shadow_div.raw() as i32,
+                shadow_ce.raw() as i32,
+                light_a.raw() as i32,
+                light_b.raw() as i32,
+                svg_custom.raw() as i32,
+            ]
+        );
+        // Custom-element filter `*`: HTML namespace + hyphenated tag only.
+        assert_eq!(
+            dd.shadow_including_elements(host.raw() as i32, "*"),
+            vec![
+                host.raw() as i32,
+                shadow_ce.raw() as i32,
+                light_b.raw() as i32
+            ]
+        );
+        // Exact tag filter: HTML namespace `div` in shadow-including order.
+        assert_eq!(
+            dd.shadow_including_elements(host.raw() as i32, "div"),
+            vec![shadow_div.raw() as i32, light_a.raw() as i32]
+        );
+        // Ancestor lookup via single DomReadView.
+        assert_eq!(
+            dd.ancestor_local_name(light_a.raw() as i32, "my-host"),
+            host.raw() as i32
+        );
+        assert_eq!(dd.ancestor_local_name(light_a.raw() as i32, "section"), -1);
     }
 }

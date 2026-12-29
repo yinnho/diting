@@ -52,18 +52,47 @@ impl Hasher for FxByteHasher {
     }
 }
 
-const PRIV_KEY_CACHE_CAP: usize = 512;
-const PRIV_CACHE_SETS: usize = 256;
+const PRIV_KEY_CACHE_CAP: usize = 2048;
+const PRIV_CACHE_SETS: usize = 512;
+const PRIV_INLINE_CAP: usize = 32;
 const PRIV_EMPTY: u16 = u16::MAX;
 
+enum PrivKeyBytes {
+    Inline([u8; PRIV_INLINE_CAP], u8),
+    Heap(Box<[u8]>),
+}
+
+impl PrivKeyBytes {
+    #[inline(always)]
+    fn from_slice(s: &[u8]) -> Self {
+        if s.len() <= PRIV_INLINE_CAP {
+            let mut buf = [0u8; PRIV_INLINE_CAP];
+            buf[..s.len()].copy_from_slice(s);
+            Self::Inline(buf, s.len() as u8)
+        } else {
+            Self::Heap(Box::<[u8]>::from(s))
+        }
+    }
+
+    #[inline(always)]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len as usize],
+            Self::Heap(b) => b.as_ref(),
+        }
+    }
+}
+
 struct PrivKeyEntry {
-    key: Box<[u8]>,
+    hash: u64,
+    key: PrivKeyBytes,
     global: v8::Global<v8::Private>,
 }
 
-/// Fast 256-set × 2-way L1-hot direct cache (1 KB) backed by `entries` +
-/// overflow `HashMap`, avoiding per-call byte-loop hashing and HashMap probing
-/// for hot `priv_key_bytes` lookups.
+/// Fast 512-set × 2-way L1-hot direct cache (2 KB) with inline ≤32-byte keys
+/// backed by `entries` + lazy overflow `HashMap` (only populated on 3-way set
+/// collision), avoiding heap pointer chases, per-call byte-loop hashing, and
+/// HashMap probing for hot `priv_key_bytes` lookups.
 pub(crate) struct PrivKeyMap {
     sets: [(u16, u16); PRIV_CACHE_SETS],
     entries: Vec<PrivKeyEntry>,
@@ -81,7 +110,7 @@ impl Default for PrivKeyMap {
 }
 
 #[inline(always)]
-fn priv_key_bucket(name: &[u8]) -> usize {
+fn priv_key_hash(name: &[u8]) -> u64 {
     let len = name.len();
     let tail = if len >= 8 {
         let off = len - 8;
@@ -110,11 +139,18 @@ fn priv_key_bucket(name: &[u8]) -> usize {
     };
     let head = if len >= 12 {
         u64::from(u32::from_ne_bytes([name[7], name[8], name[9], name[10]]))
+    } else if len >= 4 {
+        u64::from(u32::from_ne_bytes([name[0], name[1], name[2], name[3]]))
     } else {
         0
     };
-    ((tail ^ head.rotate_left(17) ^ (len as u64)).wrapping_mul(0x517c_c1b7_2722_0a95) >> 56)
-        as usize
+    let mid = if len >= 20 {
+        u64::from(u32::from_ne_bytes([name[11], name[12], name[13], name[14]]))
+    } else {
+        0
+    };
+    (tail ^ head.rotate_left(17) ^ mid.rotate_left(33) ^ (len as u64))
+        .wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
 impl PrivKeyMap {
@@ -130,18 +166,21 @@ impl PrivKeyMap {
 
     #[inline(always)]
     fn get(&self, name: &[u8]) -> Option<&v8::Global<v8::Private>> {
-        let (i0, i1) = self.sets[priv_key_bucket(name)];
+        let h = priv_key_hash(name);
+        let (i0, i1) = self.sets[(h >> 55) as usize];
         if i0 != PRIV_EMPTY {
             let e0 = &self.entries[i0 as usize];
-            if e0.key.as_ref() == name {
+            if e0.hash == h && e0.key.as_bytes() == name {
                 return Some(&e0.global);
             }
             if i1 != PRIV_EMPTY {
                 let e1 = &self.entries[i1 as usize];
-                if e1.key.as_ref() == name {
+                if e1.hash == h && e1.key.as_bytes() == name {
                     return Some(&e1.global);
                 }
-                if let Some(&idx) = self.overflow.get(name) {
+                if !self.overflow.is_empty()
+                    && let Some(&idx) = self.overflow.get(name)
+                {
                     return Some(&self.entries[idx as usize].global);
                 }
             }
@@ -149,15 +188,23 @@ impl PrivKeyMap {
         None
     }
 
-    fn insert(&mut self, key: Box<[u8]>, global: v8::Global<v8::Private>) {
-        if self.entries.len() >= PRIV_KEY_CACHE_CAP || self.overflow.contains_key(key.as_ref()) {
+    fn insert(&mut self, name: &[u8], global: v8::Global<v8::Private>) {
+        if self.entries.len() >= PRIV_KEY_CACHE_CAP || self.get(name).is_some() {
             return;
         }
-        let b = priv_key_bucket(&key);
+        let h = priv_key_hash(name);
+        let b = (h >> 55) as usize;
         let idx = self.entries.len() as u16;
-        self.overflow.insert(key.clone(), idx);
-        self.entries.push(PrivKeyEntry { key, global });
-        let (i0, _) = self.sets[b];
+        self.entries.push(PrivKeyEntry {
+            hash: h,
+            key: PrivKeyBytes::from_slice(name),
+            global,
+        });
+        let (i0, i1) = self.sets[b];
+        if i1 != PRIV_EMPTY {
+            let evicted = Box::<[u8]>::from(self.entries[i1 as usize].key.as_bytes());
+            self.overflow.insert(evicted, i1);
+        }
         self.sets[b] = (idx, i0);
     }
 }
@@ -258,7 +305,7 @@ fn priv_key_bytes_cold<'s>(
         if let Ok(mut m) = map_cell.try_borrow_mut()
             && m.len() < PRIV_KEY_CACHE_CAP
         {
-            m.insert(Box::<[u8]>::from(name), g);
+            m.insert(name, g);
         }
     }
     pk

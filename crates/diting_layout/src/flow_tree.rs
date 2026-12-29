@@ -1087,7 +1087,9 @@ where
             // Absolute / fixed boxes whose containing block is this node. Only
             // the full pass runs it: size-only passes must not write hoisted
             // layouts (a later cache hit would not rewrite them).
-            if inputs.run_mode == RunMode::PerformLayout {
+            if inputs.run_mode == RunMode::PerformLayout
+                && (!out.oof_candidates.is_empty() || !view.n(id).hoisted.is_empty())
+            {
                 compute_oof_layout(view, id, &mut out);
             }
             out

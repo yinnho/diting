@@ -710,10 +710,79 @@ fn hc_reject(
 // IndexedPropertyHandler callbacks
 // ---------------------------------------------------------------------------
 
-/// Single-hop zero-TLS fast path for `hc_idx_getter` (`elems[i]`): checks
-/// `IsolateFastPtrs` ONCE, checks `ceil == -1` before borrowing `DomTree`, and
-/// delegates wrapper lookup + lazy instantiation to `hc_idx_lookup_or_wrap_fast`
-/// in a single `DomTree::read_view()` pass.
+/// Single-hop zero-TLS fast path for `HTMLCollection` indexed reads (`elems[i]`):
+/// caches `(dom_ep, owner_nid) -> (root_nid, root_rid)` across sequential loops
+/// so `elems[1..N]` skip ancestor walks and `DomTree::read_view()` on wrapper hits.
+#[inline]
+fn hc_idx_lookup_or_wrap_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    owner_nid: i32,
+    nid_opt: Option<i32>,
+    s_dom: usize,
+    s_js: usize,
+) -> Option<Option<Local<'s, v8::Value>>> {
+    let (st_ptr, w_ptr) = {
+        let fp = crate::dom_wrapper::fast_ptrs_from_iso(scope)?;
+        if fp.has_membrane() {
+            return None;
+        }
+        (fp.realm_state.get(), fp.wrappers.get())
+    };
+    if st_ptr.is_null() || w_ptr.is_null() {
+        return None;
+    }
+    let st = unsafe { &*st_ptr };
+    let tbl = unsafe { &*w_ptr };
+    let dom_g = st.dom_tree.borrow();
+    let dom = dom_g.as_ref()?;
+    let dom_ep = crate::dom_direct::DirectDom(dom).dom_mutation_epoch();
+    if pack_cache_ep(dom_ep) != s_dom
+        || pack_cache_ep(st.dom_core.borrow().mutation_epoch()) != s_js
+    {
+        return None;
+    }
+    let cached = tbl.borrow().last_hc_owner.get();
+    let (root_nid, root_rid) = if cached.0 == dom_ep && cached.1 == owner_nid {
+        (cached.2, cached.3)
+    } else {
+        let rv = dom.read_view();
+        let doc_nid = rv.document().raw() as i32;
+        let root_nid = crate::dom_wrapper::dom_subtree_root_in_view(
+            &rv,
+            owner_nid,
+            rv.has_shadow_roots(),
+            rv.has_template_hosts(),
+        );
+        if root_nid == doc_nid {
+            return None;
+        }
+        let root_rid = rv.root_default_realm(diting_dom::NodeId::new(root_nid as u32));
+        tbl.borrow()
+            .last_hc_owner
+            .set((dom_ep, owner_nid, root_nid, root_rid));
+        (root_nid, root_rid)
+    };
+    let Some(nid) = nid_opt else {
+        return Some(None);
+    };
+    if let Some(hit) = crate::dom_wrapper::wrapper_get_from_tbl(scope, tbl, nid) {
+        return Some(Some(hit.into()));
+    }
+    let rv = dom.read_view();
+    let id = diting_dom::NodeId::new(nid as u32);
+    let tag_id = crate::dom_wrapper::inspect_hc_tag_id(rv.get(id)?)?;
+    let dom_rid = if !rv.has_node_realm_overrides() {
+        root_rid
+    } else {
+        rv.effective_node_realm_with_root(id, diting_dom::NodeId::new(root_nid as u32))
+    };
+    drop(rv);
+    drop(dom_g);
+    crate::dom_wrapper::alloc_and_store_hc_elem(scope, tbl, nid, tag_id, false, root_nid, dom_rid)
+        .map(|el| Some(el.into()))
+}
+
+/// Single-hop zero-TLS fast path for `hc_idx_getter` (`elems[i]`).
 #[inline]
 fn hc_idx_fast_single_hop<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -732,15 +801,7 @@ fn hc_idx_fast_single_hop<'s>(
     let s_js = unsafe { holder.get_aligned_pointer_from_internal_field(6, DOM_PTR_TAG) } as usize;
     let slot4 = hc_slot_val(scope, holder, 4)?;
     if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(slot4) {
-        let nid_opt = lazy_ab_nid_at(ab, index);
-        return crate::dom_wrapper::hc_idx_lookup_or_wrap_fast(
-            scope,
-            fast_nid,
-            nid_opt,
-            s_dom,
-            s_js,
-            pack_cache_ep,
-        );
+        return hc_idx_lookup_or_wrap_fast(scope, fast_nid, lazy_ab_nid_at(ab, index), s_dom, s_js);
     }
     try_hc_idx_fast(scope, holder, packed, index)
 }
@@ -772,37 +833,56 @@ fn hc_idx_fast_populate<'s>(
     if crate::dom_wrapper::has_membrane_objects(scope) {
         return None;
     }
-    let (dom_ep, js_ep, ids) = crate::dom_wrapper::with_fast_realm(scope, |st| {
-        let dom_g = st.dom_tree.borrow();
-        let dom = dom_g.as_ref()?;
-        let dd = crate::dom_direct::DirectDom(dom);
-        let dom_ep = dd.dom_mutation_epoch();
-        let js_ep = st.dom_core.borrow().mutation_epoch();
-        let rv = dom.read_view();
-        let root_id = diting_dom::NodeId::new(fast_nid as u32);
-        if rv.is_connected(root_id) {
-            return None;
-        }
-        let ids = if is_star_tag {
-            collect_descendant_nids_in_view(&rv, fast_nid, |_, _| true)?
-        } else {
-            let root_node = rv.get(root_id)?;
-            let mut kids = Vec::new();
-            let mut cur = root_node.first_child;
-            while let Some(cid) = cur {
-                let Some(cn) = rv.get(cid) else {
-                    break;
-                };
-                if matches!(cn.data, diting_dom::NodeData::Element { .. }) {
-                    kids.push(cid.raw() as i32);
-                }
-                cur = cn.next_sibling;
+    let (dom_ep, js_ep, root_nid, root_rid, ids, target_info) =
+        crate::dom_wrapper::with_fast_realm(scope, |st| {
+            let dom_g = st.dom_tree.borrow();
+            let dom = dom_g.as_ref()?;
+            let dd = crate::dom_direct::DirectDom(dom);
+            let dom_ep = dd.dom_mutation_epoch();
+            let js_ep = st.dom_core.borrow().mutation_epoch();
+            let rv = dom.read_view();
+            let doc_nid = rv.document().raw() as i32;
+            let root_nid = crate::dom_wrapper::dom_subtree_root_in_view(
+                &rv,
+                fast_nid,
+                rv.has_shadow_roots(),
+                rv.has_template_hosts(),
+            );
+            if root_nid == doc_nid {
+                return None;
             }
-            kids
-        };
-        Some((dom_ep, js_ep, ids))
-    })
-    .flatten()?;
+            let root_id = diting_dom::NodeId::new(fast_nid as u32);
+            let ids = if is_star_tag {
+                collect_descendant_nids_in_view(&rv, fast_nid, |_, _| true)?
+            } else {
+                let root_node = rv.get(root_id)?;
+                let mut kids = Vec::new();
+                let mut cur = root_node.first_child;
+                while let Some(cid) = cur {
+                    let Some(cn) = rv.get(cid) else {
+                        break;
+                    };
+                    if matches!(cn.data, diting_dom::NodeData::Element { .. }) {
+                        kids.push(cid.raw() as i32);
+                    }
+                    cur = cn.next_sibling;
+                }
+                kids
+            };
+            let root_rid = rv.root_default_realm(diting_dom::NodeId::new(root_nid as u32));
+            let target_info = ids.get(index as usize).copied().and_then(|nid| {
+                let id = diting_dom::NodeId::new(nid as u32);
+                let tid = crate::dom_wrapper::inspect_hc_tag_id(rv.get(id)?)?;
+                let dom_rid = if !rv.has_node_realm_overrides() {
+                    root_rid
+                } else {
+                    rv.effective_node_realm_with_root(id, diting_dom::NodeId::new(root_nid as u32))
+                };
+                Some((nid, tid, dom_rid))
+            });
+            Some((dom_ep, js_ep, root_nid, root_rid, ids, target_info))
+        })
+        .flatten()?;
     let stamp = (dom_ep, js_ep, -1i32);
     if ids.is_empty() {
         let empty = HcCached::Array(v8::Array::new(scope, 0));
@@ -814,10 +894,23 @@ fn hc_idx_fast_populate<'s>(
     let Some(&nid) = ids.get(index as usize) else {
         return Some(None);
     };
-    if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, nid) {
-        return Some(Some(hit.into()));
+    if let Some((tid_nid, tid, dom_rid)) = target_info {
+        return crate::dom_wrapper::with_fast_realm_mut(scope, |scope, st| {
+            let tbl = &st.dom_wrappers;
+            tbl.borrow()
+                .last_hc_owner
+                .set((dom_ep, fast_nid, root_nid, root_rid));
+            if let Some(hit) = crate::dom_wrapper::wrapper_get_from_tbl(scope, tbl, tid_nid) {
+                return Some(hit);
+            }
+            crate::dom_wrapper::alloc_and_store_hc_elem(
+                scope, tbl, tid_nid, tid, false, root_nid, dom_rid,
+            )
+        })
+        .flatten()
+        .map(|el| Some(el.into()));
     }
-    crate::dom_wrapper::try_wrap_hc_elem_fast(scope, nid, fast_nid).map(|el| Some(el.into()))
+    crate::dom_wrapper::wrapper_get_fast(scope, nid).map(|hit| Some(hit.into()))
 }
 
 fn hc_idx_getter(

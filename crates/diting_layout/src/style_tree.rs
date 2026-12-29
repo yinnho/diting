@@ -637,6 +637,7 @@ impl StyleTree {
         let mut staged_structural = false;
         let mut staged_inline_inherit = false;
         let mut staged_saw_slot = false;
+        let mut arc_hashes: FxHashMap<usize, (u64, u64)> = FxHashMap::default();
 
         while let Some(frame) = stack.pop() {
             if frame.depth > MAX_DEPTH {
@@ -934,8 +935,20 @@ impl StyleTree {
                 } else {
                     frame.root_fs
                 };
-                let new_layout_hash = style_memo::style_layout_fields_hash(&cs);
-                let new_inherited_hash = style_inherited_hash(&cs);
+                let (new_layout_hash, new_inherited_hash) = match (&existing_cs, &existing_meta) {
+                    (Some(old_cs), Some(old_meta)) if Arc::ptr_eq(old_cs, &cs) => {
+                        (old_meta.layout_hash, old_meta.inherited_hash)
+                    }
+                    _ => {
+                        let ptr = Arc::as_ptr(&cs) as usize;
+                        *arc_hashes.entry(ptr).or_insert_with(|| {
+                            (
+                                style_memo::style_layout_fields_hash(&cs),
+                                style_inherited_hash(&cs),
+                            )
+                        })
+                    }
+                };
 
                 let (inherited_changed, non_inh_changed) = match (&existing_cs, &existing_meta) {
                     (Some(old_cs), Some(old_meta)) => {

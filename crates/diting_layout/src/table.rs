@@ -1172,13 +1172,7 @@ pub(crate) fn build_table<S: StyleLookup>(
                 height: diting_taffy::prelude::AvailableSpace::MaxContent,
             };
             taffy_tree.disable_rounding();
-            let _ = taffy_tree.compute_layout_with_block_measure(
-                cap_node,
-                space,
-                |inputs, nid, ctx, st, block| {
-                    crate::float_lines::measure_node(fonts, inputs, nid, ctx, st, block)
-                },
-            );
+            let _ = crate::solve_fixup::re_solve_taffy(taffy_tree, fonts, cap_node, space);
             let w = taffy_tree
                 .layout(cap_node)
                 .ok()

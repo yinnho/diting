@@ -20,7 +20,6 @@ use super::table::{
     with_wrappers_ref_mut, wrapper_get_fast,
 };
 use super::{HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS};
-use crate::dom_direct::DirectDom;
 
 const SLOT_INDEX_MASK: usize = 0x00FF_FFFF;
 const REALM_DENSE_CAP: usize = 512;
@@ -47,6 +46,7 @@ pub(crate) struct RealmProtoEntry {
     pub(crate) live_nodes: u32,
     pub(crate) live_attrs: u32,
     pub(crate) disposed: bool,
+    pub(crate) dom_backed: bool,
     /// Lazily populated on the first reap pass after disposal with the exact
     /// surviving `nid`s belonging to this realm, turning all subsequent reaps
     /// from O(`node_dense.len()`) into O(bounded cursor probe).
@@ -221,8 +221,13 @@ impl CreationRealmRegistry {
                 && entry.disposed
             {
                 let rid = idx as u32;
-                if entry.live_nodes == 0 && entry.live_attrs == 0 {
+                if entry.live_nodes == 0
+                    && entry.live_attrs == 0
+                    && (!entry.dom_backed || view.realm_ref_count(rid) == 0)
+                {
                     zero_ref_rids.push(rid);
+                } else if entry.live_nodes == 0 {
+                    // Only `dom_backed` or `live_attrs` refs remain; no `node_dense` scan needed.
                 } else if entry.disposed_nids.is_some() {
                     indexed_rids.push(rid);
                 } else {
@@ -233,8 +238,12 @@ impl CreationRealmRegistry {
         }
         for (&rid, entry) in &self.realm_overflow {
             if entry.disposed {
-                if entry.live_nodes == 0 && entry.live_attrs == 0 {
+                if entry.live_nodes == 0
+                    && entry.live_attrs == 0
+                    && (!entry.dom_backed || view.realm_ref_count(rid) == 0)
+                {
                     zero_ref_rids.push(rid);
+                } else if entry.live_nodes == 0 {
                 } else if entry.disposed_nids.is_some() {
                     indexed_rids.push(rid);
                 } else {
@@ -358,12 +367,59 @@ impl CreationRealmRegistry {
             self.purge_nids_slice(&dead_nids);
         }
         for rid in indexed_rids.into_iter().chain(unindexed_rids) {
-            let drop_now = self
-                .proto_get(rid)
-                .is_some_and(|e| e.disposed && e.live_nodes == 0 && e.live_attrs == 0);
+            let drop_now = self.proto_get(rid).is_some_and(|e| {
+                e.disposed
+                    && e.live_nodes == 0
+                    && e.live_attrs == 0
+                    && (!e.dom_backed || view.realm_ref_count(rid) == 0)
+            });
             if drop_now {
                 self.proto_remove(rid);
             }
+        }
+    }
+
+    /// O(disposed_realms) fast drop for disposed `dom_backed` realms whose last
+    /// `DomTree` root/override refcount just hit zero during bulk free.
+    pub(crate) fn drop_dead_disposed_realms_with_view(
+        &mut self,
+        view: &diting_dom::DomReadView<'_>,
+    ) {
+        if self.disposed_realm_count == 0 {
+            return;
+        }
+        let mut to_drop = Vec::new();
+        for (idx, slot) in self.realm_dense.iter().enumerate() {
+            if let Some(e) = slot
+                && e.disposed
+                && e.live_nodes == 0
+                && e.live_attrs == 0
+                && (!e.dom_backed || view.realm_ref_count(idx as u32) == 0)
+            {
+                to_drop.push(idx as u32);
+            }
+        }
+        for (&rid, e) in &self.realm_overflow {
+            if e.disposed
+                && e.live_nodes == 0
+                && e.live_attrs == 0
+                && (!e.dom_backed || view.realm_ref_count(rid) == 0)
+            {
+                to_drop.push(rid);
+            }
+        }
+        for rid in to_drop {
+            self.proto_remove(rid);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_dom_backed(&mut self, rid: u32) -> bool {
+        if let Some(entry) = self.proto_get_mut(rid) {
+            entry.dom_backed = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -391,6 +447,7 @@ impl CreationRealmRegistry {
             live_nodes: 0,
             live_attrs: 0,
             disposed: false,
+            dom_backed: false,
             disposed_nids: None,
             reap_cursor: 0,
         };
@@ -398,7 +455,11 @@ impl CreationRealmRegistry {
         rid
     }
 
-    pub(crate) fn mark_disposed(&mut self, rid: u32) {
+    pub(crate) fn mark_disposed_with_view(
+        &mut self,
+        rid: u32,
+        view: Option<&diting_dom::DomReadView<'_>>,
+    ) {
         if rid == 0 {
             return;
         }
@@ -407,7 +468,11 @@ impl CreationRealmRegistry {
             entry.disposed = true;
             entry.live_win = None;
             entry.ctx_templates.clear();
-            (newly, entry.live_nodes == 0 && entry.live_attrs == 0)
+            let dom_zero = !entry.dom_backed || view.is_some_and(|v| v.realm_ref_count(rid) == 0);
+            (
+                newly,
+                entry.live_nodes == 0 && entry.live_attrs == 0 && dom_zero,
+            )
         } else {
             (false, false)
         };
@@ -417,6 +482,11 @@ impl CreationRealmRegistry {
         if should_drop {
             self.proto_remove(rid);
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn mark_disposed(&mut self, rid: u32) {
+        self.mark_disposed_with_view(rid, None);
     }
 
     #[inline]
@@ -576,7 +646,7 @@ impl CreationRealmRegistry {
     fn dec_node_ref_by(&mut self, rid: u32, count: u32) {
         let should_drop = if let Some(entry) = self.proto_get_mut(rid) {
             entry.live_nodes = entry.live_nodes.saturating_sub(count);
-            entry.disposed && entry.live_nodes == 0 && entry.live_attrs == 0
+            entry.disposed && !entry.dom_backed && entry.live_nodes == 0 && entry.live_attrs == 0
         } else {
             false
         };
@@ -596,7 +666,7 @@ impl CreationRealmRegistry {
         }
         let should_drop = if let Some(entry) = self.proto_get_mut(rid) {
             entry.live_attrs = entry.live_attrs.saturating_sub(1);
-            entry.disposed && entry.live_nodes == 0 && entry.live_attrs == 0
+            entry.disposed && !entry.dom_backed && entry.live_nodes == 0 && entry.live_attrs == 0
         } else {
             false
         };
@@ -676,108 +746,6 @@ impl CreationRealmRegistry {
         }
     }
 
-    /// Zero-allocation stackless preorder stamping directly from `DomReadView`
-    /// (zero heap allocation on plain subtrees even when unrelated shadow roots
-    /// or `<template>` hosts exist elsewhere in `DomTree`).
-    pub(crate) fn stamp_subtree_in_view(
-        &mut self,
-        view: &diting_dom::DomReadView<'_>,
-        root_nid: i32,
-        rid: u32,
-        include_root: bool,
-    ) {
-        if root_nid < 0 || rid == 0 || !self.proto_contains(rid) {
-            return;
-        }
-        let root_id = diting_dom::NodeId::new(root_nid as u32);
-        let has_shadow = view.has_shadow_roots();
-        let has_tmpl = view.has_template_hosts();
-        let cap = view.node_slot_count().min(200_000);
-        let mut steps = 0usize;
-        let mut added: u32 = 0;
-        let mut extra_roots: Vec<diting_dom::NodeId> = Vec::new();
-        let mut next_sub_root = Some(root_id);
-        while let Some(sub_root) = next_sub_root {
-            let mut cur = sub_root;
-            loop {
-                steps += 1;
-                if steps > cap {
-                    break;
-                }
-                let n = cur.raw() as i32;
-                if (include_root || n != root_nid) && self.stamp_one_unchecked(n, rid) {
-                    added = added.saturating_add(1);
-                }
-                let Some(cur_node) = view.get(cur) else {
-                    break;
-                };
-                if has_shadow && let Some(sr) = view.shadow_root(cur) {
-                    extra_roots.push(sr);
-                }
-                if has_tmpl
-                    && let diting_dom::NodeData::Element {
-                        template_contents: Some(tc),
-                        ..
-                    } = &cur_node.data
-                {
-                    extra_roots.push(*tc);
-                }
-                if let Some(child) = cur_node.first_child
-                    && child != cur
-                {
-                    cur = child;
-                    continue;
-                }
-                if cur == sub_root {
-                    break;
-                }
-                if let Some(next) = cur_node.next_sibling
-                    && next != cur
-                {
-                    cur = next;
-                    continue;
-                }
-                let mut parent = cur_node.parent;
-                loop {
-                    let Some(p) = parent else {
-                        cur = sub_root;
-                        break;
-                    };
-                    if p == sub_root {
-                        cur = sub_root;
-                        break;
-                    }
-                    let Some(pnode) = view.get(p) else {
-                        cur = sub_root;
-                        break;
-                    };
-                    if let Some(next) = pnode.next_sibling
-                        && next != p
-                    {
-                        cur = next;
-                        break;
-                    }
-                    parent = pnode.parent.filter(|&gp| gp != p);
-                }
-                if cur == sub_root {
-                    break;
-                }
-            }
-            if steps > cap {
-                break;
-            }
-            next_sub_root = extra_roots.pop();
-        }
-        if added > 0
-            && let Some(entry) = self.proto_get_mut(rid)
-        {
-            entry.live_nodes = entry.live_nodes.saturating_add(added);
-            if entry.disposed {
-                entry.disposed_nids = None;
-            }
-        }
-    }
-
     #[inline(always)]
     pub(crate) fn node_realm(&self, nid: i32) -> u32 {
         if self.node_count == 0 || nid < 0 {
@@ -821,11 +789,18 @@ impl CreationRealmRegistry {
     /// differs from the owning element's `node_realm(nid)`. Same-realm writes
     /// (99.9% of iframe `innerHTML`/`setAttribute`/`className`/`classList`)
     /// inherit `node_realm(nid)` with zero HashMap or String allocations.
-    pub(crate) fn record_attr_realm(&mut self, nid: i32, ns: &str, local: &str, rid: u32) {
+    pub(crate) fn record_attr_realm_with_node_rid(
+        &mut self,
+        nid: i32,
+        ns: &str,
+        local: &str,
+        rid: u32,
+        node_rid: u32,
+    ) {
         if nid < 0 {
             return;
         }
-        if rid == self.node_realm(nid) {
+        if rid == node_rid {
             return;
         }
         if rid != 0 && !self.proto_contains(rid) {
@@ -847,7 +822,19 @@ impl CreationRealmRegistry {
         }
     }
 
-    pub(crate) fn attr_realm(&self, nid: i32, ns: &str, local: &str) -> u32 {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_attr_realm(&mut self, nid: i32, ns: &str, local: &str, rid: u32) {
+        let node_rid = self.node_realm(nid);
+        self.record_attr_realm_with_node_rid(nid, ns, local, rid, node_rid);
+    }
+
+    pub(crate) fn attr_realm_with_node_rid(
+        &self,
+        nid: i32,
+        ns: &str,
+        local: &str,
+        node_rid: u32,
+    ) -> u32 {
         if nid < 0 {
             return 0;
         }
@@ -857,7 +844,12 @@ impl CreationRealmRegistry {
                 return rid;
             }
         }
-        self.node_realm(nid)
+        node_rid
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn attr_realm(&self, nid: i32, ns: &str, local: &str) -> u32 {
+        self.attr_realm_with_node_rid(nid, ns, local, self.node_realm(nid))
     }
 
     pub(crate) fn remove_attr_realm(&mut self, nid: i32, ns: &str, local: &str) {
@@ -987,8 +979,13 @@ pub(crate) fn mark_creation_realm_disposed(scope: &v8::PinScope<'_, '_>, rid: u3
     if rid == 0 {
         return;
     }
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().creation_realms.mark_disposed(rid);
+    let _ = with_fast_realm(scope, |st| {
+        let dom_g = st.dom_tree.borrow();
+        let view = dom_g.as_ref().map(|d| d.read_view());
+        st.dom_wrappers
+            .borrow_mut()
+            .creation_realms
+            .mark_disposed_with_view(rid, view.as_ref());
     });
 }
 
@@ -1009,8 +1006,23 @@ pub(crate) fn record_node_creation_realm(scope: &v8::PinScope<'_, '_>, nid: i32,
     if nid < 0 || rid == 0 {
         return;
     }
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().creation_realms.set_node_realm(nid, rid);
+    let _ = with_fast_realm(scope, |st| {
+        let dom_opt = st.dom_tree.borrow().clone();
+        if let Some(dom) = dom_opt {
+            if st
+                .dom_wrappers
+                .borrow_mut()
+                .creation_realms
+                .mark_dom_backed(rid)
+            {
+                dom.set_node_realm(diting_dom::NodeId::new(nid as u32), rid);
+            }
+        } else {
+            st.dom_wrappers
+                .borrow_mut()
+                .creation_realms
+                .set_node_realm(nid, rid);
+        }
     });
 }
 
@@ -1019,7 +1031,24 @@ pub(crate) fn node_creation_realm(scope: &v8::PinScope<'_, '_>, nid: i32) -> u32
     if nid < 0 {
         return 0;
     }
-    with_wrappers_ref(scope, |tbl| tbl.borrow().creation_realms.node_realm(nid)).unwrap_or(0)
+    with_fast_realm(scope, |st| {
+        let tbl = st.dom_wrappers.borrow();
+        let cr = &tbl.creation_realms;
+        if !cr.is_active() {
+            return 0;
+        }
+        let r = cr.node_realm(nid);
+        if r != 0 {
+            return r;
+        }
+        drop(tbl);
+        let dom_g = st.dom_tree.borrow();
+        dom_g.as_ref().map_or(0, |d| {
+            d.read_view()
+                .effective_node_realm(diting_dom::NodeId::new(nid as u32))
+        })
+    })
+    .unwrap_or(0)
 }
 
 pub(crate) fn record_attr_creation_realm(
@@ -1032,10 +1061,20 @@ pub(crate) fn record_attr_creation_realm(
     if nid < 0 {
         return;
     }
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut()
+    let _ = with_fast_realm(scope, |st| {
+        let tbl_rid = st.dom_wrappers.borrow().creation_realms.node_realm(nid);
+        let node_rid = if tbl_rid != 0 {
+            tbl_rid
+        } else {
+            st.dom_tree.borrow().as_ref().map_or(0, |d| {
+                d.read_view()
+                    .effective_node_realm(diting_dom::NodeId::new(nid as u32))
+            })
+        };
+        st.dom_wrappers
+            .borrow_mut()
             .creation_realms
-            .record_attr_realm(nid, ns, local, rid);
+            .record_attr_realm_with_node_rid(nid, ns, local, rid, node_rid);
     });
 }
 
@@ -1049,8 +1088,27 @@ pub(crate) fn attr_creation_realm(
     if nid < 0 {
         return 0;
     }
-    with_wrappers_ref(scope, |tbl| {
-        tbl.borrow().creation_realms.attr_realm(nid, ns, local)
+    with_fast_realm(scope, |st| {
+        let tbl = st.dom_wrappers.borrow();
+        let cr = &tbl.creation_realms;
+        if !cr.is_active() {
+            return 0;
+        }
+        if !cr.attr_creation_realm.is_empty() && cr.node_attr_keys.contains_key(&nid) {
+            let key = (nid, ns.to_string(), local.to_string());
+            if let Some(&rid) = cr.attr_creation_realm.get(&key) {
+                return rid;
+            }
+        }
+        let r = cr.node_realm(nid);
+        if r != 0 {
+            return r;
+        }
+        drop(tbl);
+        st.dom_tree.borrow().as_ref().map_or(0, |d| {
+            d.read_view()
+                .effective_node_realm(diting_dom::NodeId::new(nid as u32))
+        })
     })
     .unwrap_or(0)
 }
@@ -1064,10 +1122,19 @@ pub(crate) fn remove_attr_creation_realm(
     if nid < 0 {
         return;
     }
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut()
-            .creation_realms
-            .remove_attr_realm(nid, ns, local);
+    let _ = with_fast_realm(scope, |st| {
+        let check_disposed = {
+            let mut tbl = st.dom_wrappers.borrow_mut();
+            tbl.creation_realms.remove_attr_realm(nid, ns, local);
+            tbl.creation_realms.has_disposed_realms()
+        };
+        if check_disposed && let Some(dom) = st.dom_tree.borrow().as_ref() {
+            let view = dom.read_view();
+            st.dom_wrappers
+                .borrow_mut()
+                .creation_realms
+                .drop_dead_disposed_realms_with_view(&view);
+        }
     });
 }
 
@@ -1085,15 +1152,18 @@ pub(crate) fn stamp_subtree_creation_realm(
         return;
     }
     let _ = with_fast_realm(scope, |st| {
-        let dom_g = st.dom_tree.borrow();
-        let Some(dom) = dom_g.as_ref() else {
-            return;
-        };
-        let view = dom.read_view();
-        st.dom_wrappers
+        if !st
+            .dom_wrappers
             .borrow_mut()
             .creation_realms
-            .stamp_subtree_in_view(&view, root_nid, rid, include_root);
+            .mark_dom_backed(rid)
+        {
+            return;
+        }
+        let dom_g = st.dom_tree.borrow();
+        if let Some(dom) = dom_g.as_ref() {
+            dom.stamp_subtree_realm(diting_dom::NodeId::new(root_nid as u32), rid, include_root);
+        }
     });
 }
 
@@ -1244,21 +1314,29 @@ pub(crate) fn maybe_cache_realm_template_from_obj(
 #[inline]
 pub(crate) fn needs_attr_realm_slow_path_by_addr(addr: usize, nid: i32) -> bool {
     crate::realm_state::with_active_realm_addr(addr, |st| {
-        let cr = &st.dom_wrappers.borrow().creation_realms;
+        let tbl = st.dom_wrappers.borrow();
+        let cr = &tbl.creation_realms;
         if !cr.is_active() {
             return false;
         }
         if cr.node_realm(nid) != 0 {
             return true;
         }
-        let dom_opt = st.dom_tree.borrow().clone();
-        dom_opt.is_none_or(|d| !DirectDom(&d).is_connected(nid))
+        drop(tbl);
+        let dom_g = st.dom_tree.borrow();
+        let Some(d) = dom_g.as_ref() else {
+            return true;
+        };
+        let rv = d.read_view();
+        let id = diting_dom::NodeId::new(nid as u32);
+        rv.effective_node_realm(id) != 0 || !rv.is_connected(id)
     })
     .unwrap_or(false)
 }
 
 impl DomWrapperTable {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_wrap_template_inner<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
@@ -1267,8 +1345,10 @@ impl DomWrapperTable {
         leaf_slot: Option<usize>,
         in_main_doc: bool,
         root_nid: i32,
+        dom_rid: u32,
     ) -> Option<(Local<'s, v8::ObjectTemplate>, bool)> {
-        let creation_rid = self.creation_realms.node_realm(nid);
+        let tbl_rid = self.creation_realms.node_realm(nid);
+        let creation_rid = if tbl_rid != 0 { tbl_rid } else { dom_rid };
         let in_iframe_root = !in_main_doc && root_nid >= 0 && self.is_iframe_root(root_nid);
         let is_strong = in_main_doc || in_iframe_root;
         let tmpl = if creation_rid != 0 {
@@ -1309,14 +1389,29 @@ pub(crate) fn resolve_fast_wrap_template<'s>(
     in_main_doc: bool,
     root_nid: i32,
 ) -> Option<(Local<'s, v8::ObjectTemplate>, bool)> {
-    with_wrappers_ref_mut(scope, |scope, tbl| {
-        tbl.borrow().resolve_wrap_template_inner(
+    super::table::iframe_fast::with_fast_realm_mut(scope, |scope, st| {
+        let cr_active = st.dom_wrappers.borrow().creation_realms.is_active();
+        let dom_rid = if cr_active {
+            st.dom_tree.borrow().as_ref().map_or(0, |d| {
+                let rv = d.read_view();
+                let id = diting_dom::NodeId::new(nid as u32);
+                if root_nid >= 0 {
+                    rv.effective_node_realm_with_root(id, diting_dom::NodeId::new(root_nid as u32))
+                } else {
+                    rv.effective_node_realm(id)
+                }
+            })
+        } else {
+            0
+        };
+        st.dom_wrappers.borrow().resolve_wrap_template_inner(
             scope,
             nid,
             tag_id,
             leaf_slot,
             in_main_doc,
             root_nid,
+            dom_rid,
         )
     })
     .flatten()

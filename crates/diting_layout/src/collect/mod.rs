@@ -4,7 +4,6 @@
 //! helpers the walk reads. Its child passes name what they take from here.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use diting_css::{ComputedStyle, PositionMode, WhiteSpace};
 use diting_dom::tree::{DomTree, NodeId};
@@ -17,7 +16,6 @@ use crate::layout_solve::map_rect_arr;
 use crate::paint_items::{PaintItem, TextGradient};
 use crate::pseudo::pseudo_leaf_style;
 use crate::sticky::{PseudoHit, StickySpan, establishes_stacking_context};
-use crate::style_tree::SharedStyleMap;
 use crate::text::FontBook;
 use crate::text_run::{TextLeaf, clamp_corner_radii};
 use crate::text_src;
@@ -25,7 +23,10 @@ use crate::text_src;
 mod box_paint;
 mod element_box;
 mod text_run;
-use element_box::{BoxState, band_children, element_box};
+use element_box::{
+    BoxState, band_children, element_box, f32_pair_eq, is_positioned_style, is_table_row_group,
+    opt_f32_pair_eq, pseudo_leaf_style_shared, resolve_t_len, shared_style, xf_arr_eq,
+};
 use text_run::paint_text_run;
 
 // Accumulate locations down the taffy tree: child location already
@@ -888,83 +889,6 @@ fn collect_depth(
     }
 }
 
-#[inline]
-fn shared_style<'a>(styles: &'a SharedStyleMap, id: &NodeId) -> Option<&'a ComputedStyle> {
-    styles.get(id).map(Arc::as_ref)
-}
-
-#[inline]
-fn pseudo_leaf_style_shared<'a>(
-    taffy_tree: &TaffyTree<TextLeaf>,
-    styles: &'a SharedStyleMap,
-    node: diting_taffy::tree::NodeId,
-) -> Option<&'a ComputedStyle> {
-    let TextLeaf::Pseudo { host, before } = taffy_tree.get_node_context(node)? else {
-        return None;
-    };
-    let pp = styles.get(host)?.pseudos.as_deref()?;
-    if *before {
-        pp.before.as_ref()
-    } else {
-        pp.after.as_ref()
-    }
-}
-
-#[inline]
-fn f32_pair_eq(a: (f32, f32), b: (f32, f32)) -> bool {
-    a.0.to_bits() == b.0.to_bits() && a.1.to_bits() == b.1.to_bits()
-}
-
-#[inline]
-fn opt_f32_pair_eq(a: Option<(f32, f32)>, b: Option<(f32, f32)>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => f32_pair_eq(x, y),
-        _ => false,
-    }
-}
-
-#[inline]
-fn xf_arr_eq(a: [f32; 6], b: [f32; 6]) -> bool {
-    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-}
-
-#[inline]
-fn resolve_t_len(l: diting_css::Length, basis: f32) -> f32 {
-    match l {
-        diting_css::Length::Px(v) => v,
-        diting_css::Length::Percent(p) => p / 100.0 * basis,
-        diting_css::Length::Calc { percent, px } => percent / 100.0 * basis + px,
-        _ => 0.0,
-    }
-}
-
-#[inline]
-fn is_table_row_group(dom_view: &diting_dom::DomReadView<'_>, d: NodeId) -> bool {
-    dom_view
-        .get(d)
-        .and_then(|n| n.as_element())
-        .is_some_and(|e| {
-            let l = e.local.as_str();
-            l.eq_ignore_ascii_case("thead")
-                || l.eq_ignore_ascii_case("tbody")
-                || l.eq_ignore_ascii_case("tfoot")
-        })
-}
-
-#[inline]
-fn is_positioned_style(s: &ComputedStyle) -> bool {
-    matches!(
-        s.position,
-        Some(
-            PositionMode::Relative
-                | PositionMode::Absolute
-                | PositionMode::Fixed
-                | PositionMode::Sticky
-        )
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_geometry_shared(
     cx: &SharedGeomCtx<'_>,
@@ -995,9 +919,19 @@ pub(crate) fn collect_geometry_shared(
         (ul.size.width, ul.size.height),
     );
 
-    let dom_opt = cx.node_map.get(&node).copied();
-    let dy = cx.baseline_shifts.get(&node).copied().unwrap_or(0.0);
-    let spos = dom_opt.and_then(|d| cx.static_pos.get(&d).copied());
+    let dy = if cx.baseline_shifts.is_empty() {
+        0.0
+    } else {
+        cx.baseline_shifts.get(&node).copied().unwrap_or(0.0)
+    };
+    let mut dom_opt_cache: Option<Option<NodeId>> = None;
+    let spos = if cx.static_pos.is_empty() {
+        None
+    } else {
+        let d = cx.node_map.get(&node).copied();
+        dom_opt_cache = Some(d);
+        d.and_then(|id| cx.static_pos.get(&id).copied())
+    };
 
     if let Some(dirty_set) = cx.dirty_taffy
         && !dirty_set.contains(&node)
@@ -1046,6 +980,7 @@ pub(crate) fn collect_geometry_shared(
         return;
     }
 
+    let dom_opt = dom_opt_cache.unwrap_or_else(|| cx.node_map.get(&node).copied());
     let (child_order_delta, child_pseudo_delta) = match out.cache.entries.get(&node) {
         Some(prev_e) => (
             in_order_delta + prev_e.pending_order_delta,
@@ -1096,7 +1031,7 @@ pub(crate) fn collect_geometry_shared(
     if cx.record_abs_by_node {
         let h_raw = match node_ctx {
             Some(TextLeaf::EmptyInline { content_h, .. })
-                if cx.baseline_shifts.contains_key(&node) =>
+                if !cx.baseline_shifts.is_empty() && cx.baseline_shifts.contains_key(&node) =>
             {
                 *content_h
             }
@@ -1153,7 +1088,9 @@ pub(crate) fn collect_geometry_shared(
         };
         let mapped = child_xf.map_rect(raw_rect);
         let prev = out.rects.insert(dom_id, mapped);
-        if prev != Some(mapped) || cx.dirty_paint_dom.contains(&dom_id) {
+        if prev != Some(mapped)
+            || (!cx.dirty_paint_dom.is_empty() && cx.dirty_paint_dom.contains(&dom_id))
+        {
             if let Some(old_r) = prev
                 && old_r != mapped
                 && (old_r.width > 0.0 || old_r.height > 0.0)
@@ -1280,29 +1217,47 @@ pub(crate) fn collect_geometry_shared(
 
     let children = cx.taffy_tree.children_slice(node);
     if !children.is_empty() {
-        let barrier = dom_opt.is_some_and(|d| is_table_row_group(cx.dom_view, d))
-            || match dom_style {
-                None => true,
-                Some(s) => {
-                    establishes_stacking_context(s)
-                        || s.clips_descendants()
-                        || s.position == Some(PositionMode::Sticky)
+        let barrier = match dom_style {
+            None => true,
+            Some(s) => {
+                establishes_stacking_context(s)
+                    || s.clips_descendants()
+                    || s.position == Some(PositionMode::Sticky)
+            }
+        } || dom_opt.is_some_and(|d| is_table_row_group(cx.dom_view, d));
+        // Fast path: scan for non-zero z-index, table-row-group, or out-of-order
+        // paint levels (plain=0, floated=1, z=0 positioned=2). Monotonic z=0
+        // lists (e.g. `li { position: relative }`) and single-child barriers
+        // visit in document order with zero Vec allocations.
+        let mut first_special: Option<(usize, u8)> = None;
+        if !(children.len() == 1 && barrier) {
+            let mut max_lvl = 0u8;
+            for (i, &child) in children.iter().enumerate() {
+                let child_dom = cx.node_map.get(&child).copied();
+                let child_style = child_dom
+                    .and_then(|d| shared_style(cx.styles, &d))
+                    .or_else(|| pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child));
+                if child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d)) {
+                    first_special = Some((i, max_lvl));
+                    break;
                 }
-            };
-        // Fast path: scan for the first positioned, floated, or table-row-group
-        // child. Plain prefix `0..first_special` needs no re-lookup if we fall
-        // back to the z-order path.
-        let mut first_special: Option<usize> = None;
-        for (i, &child) in children.iter().enumerate() {
-            let child_dom = cx.node_map.get(&child).copied();
-            let child_style = child_dom
-                .and_then(|d| shared_style(cx.styles, &d))
-                .or_else(|| pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child));
-            if child_style.is_some_and(|s| is_positioned_style(s) || s.float_side.is_some())
-                || child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d))
-            {
-                first_special = Some(i);
-                break;
+                let positioned = child_style.is_some_and(is_positioned_style);
+                if positioned && child_style.and_then(|s| s.z_index).unwrap_or(0) != 0 {
+                    first_special = Some((i, max_lvl));
+                    break;
+                }
+                let lvl = if positioned {
+                    2
+                } else if child_style.is_some_and(|s| s.float_side.is_some()) {
+                    1
+                } else {
+                    0
+                };
+                if lvl < max_lvl {
+                    first_special = Some((i, max_lvl));
+                    break;
+                }
+                max_lvl = lvl;
             }
         }
         let visit_child = |out: &mut SharedGeomOut<'_>, esc: &mut Vec<SharedZEscape>, ch| {
@@ -1334,12 +1289,17 @@ pub(crate) fn collect_geometry_shared(
                     depth + 1,
                 );
             };
-        if let Some(split_at) = first_special {
+        if let Some((split_at, prev_max)) = first_special {
             let (mut pos, mut neg) = (Vec::new(), Vec::new());
             let (mut pending, mut below) = (Vec::new(), Vec::new());
             let mut mid: Vec<(i32, usize)> = Vec::with_capacity(children.len());
-            mid.extend((0..split_at).map(|i| (0, i)));
-            for (i, &child) in children.iter().enumerate().skip(split_at) {
+            let scan_from = if prev_max == 0 {
+                mid.extend((0..split_at).map(|i| (0, i)));
+                split_at
+            } else {
+                0
+            };
+            for (i, &child) in children.iter().enumerate().skip(scan_from) {
                 let child_dom = cx.node_map.get(&child).copied();
                 let child_style = child_dom
                     .and_then(|d| shared_style(cx.styles, &d))

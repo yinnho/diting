@@ -15,7 +15,6 @@ use diting_taffy::prelude::{
     Position, Size, TaffyAuto,
 };
 
-use crate::float_lines;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::solve_fixup::{SolveAborted, StyleLookup};
 use crate::style_map::side_px;
@@ -78,13 +77,7 @@ pub(super) fn size_table<S: StyleLookup>(
         // (fresh), otherwise it reads final_layout, which the skipped
         // round_layout never wrote — i.e. stale values.
         taffy_tree.disable_rounding();
-        let _ = taffy_tree.compute_layout_with_block_measure(
-            node,
-            space,
-            |inputs, id, ctx, style, block| {
-                float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-            },
-        );
+        let _ = crate::solve_fixup::re_solve_taffy(taffy_tree, fonts, node, space);
         let out = taffy_tree
             .layout(node)
             .ok()
@@ -464,16 +457,7 @@ pub(crate) fn place_table_spans(
                 }
             }
             if dirty {
-                let re = taffy_tree.compute_layout_with_block_measure(
-                    icb_node,
-                    available,
-                    |inputs, id, ctx, style, block| {
-                        float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-                    },
-                );
-                if re.is_err() {
-                    return Err(SolveAborted);
-                }
+                crate::solve_fixup::re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
             }
         }
     }

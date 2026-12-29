@@ -10,11 +10,16 @@ use diting_css::{
 };
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::CollapsibleMarginSet;
+use diting_taffy::geometry::Line;
 use diting_taffy::prelude::{
-    AlignContent, AlignItems, Display, FlexDirection, FlexWrap, JustifyContent,
+    AlignContent, AlignItems, Display, FlexDirection, FlexWrap, GridPlacement,
     LengthPercentageAuto, Position,
 };
-use diting_taffy::style::{Clear, Direction, ExpandedLengthPercentageAuto, Float, Overflow};
+use diting_taffy::style::{
+    AlignContentKeyword, AlignItemsKeyword, AlignmentSafety, Clear, Direction,
+    ExpandedLengthPercentageAuto, Float,
+};
+use diting_taffy::tree::{AxisStaticAlign, AxisStaticEdge, AxisStaticPosition};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::composed::render_children;
@@ -31,19 +36,24 @@ const MAX_WALK_DEPTH: usize = 512;
 /// main Taffy solve.
 pub(crate) enum PostSolveKind {
     /// Reparented OOF (`flow_parent != cb_tnid`): derive static position from
-    /// `flow_parent` (+ optional preceding block in-flow sibling) using exact
-    /// unrounded layout + cached final margin-collapse metadata.
+    /// `flow_parent` (+ optional preceding block in-flow sibling and optional
+    /// Flex/Grid DOM parent alignment override) using exact unrounded layout +
+    /// cached final margin-collapse metadata.
     Reparented {
+        tnid: diting_taffy::tree::NodeId,
         prev_block_inflow: Option<diting_taffy::tree::NodeId>,
+        align_parent: Option<(NodeId, diting_taffy::tree::NodeId)>,
         x_auto: bool,
         y_auto: bool,
-        margin_left: f32,
-        margin_top: f32,
+        treat_as_flex: bool,
     },
-    /// Unreparented Grid/Flex direct OOF child (`flow_parent == cb_tnid`):
+    /// Unreparented Grid/Flex OOF child (`flow_parent == cb_tnid`):
     /// apply the `#188-2` self-alignment formula directly after the single main
     /// solve (eliminating the pre-reparent Taffy solve).
-    SameCbAlign { tnid: diting_taffy::tree::NodeId },
+    SameCbAlign {
+        tnid: diting_taffy::tree::NodeId,
+        align_parent: Option<(NodeId, diting_taffy::tree::NodeId)>,
+    },
 }
 
 /// One auto-inset OOF whose static position can be derived bit-for-bit after
@@ -76,27 +86,43 @@ fn taffy_round(value: f32) -> f32 {
 }
 
 #[inline]
-fn definite_px_margin(m: LengthPercentageAuto) -> Option<f32> {
+fn margin_is_simple(m: LengthPercentageAuto, allow_percent: bool) -> bool {
     match m.expand() {
-        ExpandedLengthPercentageAuto::Length(v) => Some(v),
-        _ => None,
+        ExpandedLengthPercentageAuto::Length(_) | ExpandedLengthPercentageAuto::Auto => true,
+        ExpandedLengthPercentageAuto::Percent(_) => allow_percent,
+        ExpandedLengthPercentageAuto::Calc(_) => false,
     }
 }
 
-fn ancestor_chain_all_inflow(
+#[inline]
+fn resolve_oof_auto_margin(m: LengthPercentageAuto, area_width: f32) -> f32 {
+    match m.expand() {
+        ExpandedLengthPercentageAuto::Length(v) => v,
+        ExpandedLengthPercentageAuto::Percent(p) => p * area_width,
+        ExpandedLengthPercentageAuto::Auto | ExpandedLengthPercentageAuto::Calc(_) => 0.0,
+    }
+}
+
+/// True when walking from `fp` up to `cb_tnid` reaches `cb_tnid` without
+/// crossing any intermediate node that itself has a pending `static_pos`
+/// override (which would leave that ancestor's post-reparent Taffy location
+/// un-shifted relative to its true static position).
+fn fp_to_cb_no_pending_static_oof(
     taffy_tree: &TaffyTree<TextLeaf>,
     icb_node: diting_taffy::tree::NodeId,
-    start: diting_taffy::tree::NodeId,
+    fp: diting_taffy::tree::NodeId,
+    cb_tnid: diting_taffy::tree::NodeId,
+    needs_static_tnids: &FxHashSet<diting_taffy::tree::NodeId>,
 ) -> bool {
-    let mut cur = start;
+    let mut cur = fp;
     for _ in 0..256 {
-        if cur == icb_node {
+        if cur == cb_tnid {
             return true;
         }
-        if taffy_tree
-            .style(cur)
-            .is_ok_and(|s| s.position == Position::Absolute)
-        {
+        if cur == icb_node {
+            return false;
+        }
+        if needs_static_tnids.contains(&cur) {
             return false;
         }
         let Some(p) = taffy_tree.parent(cur) else {
@@ -242,10 +268,23 @@ pub(crate) fn plan_static_positions<S: StyleLookup>(
         return StaticHarvestPlan::NoneNeeded;
     }
 
+    let needs_static_tnids: FxHashSet<diting_taffy::tree::NodeId> =
+        needs_static.iter().map(|&(t, _, _)| t).collect();
     let mut post_entries = Vec::with_capacity(needs_static.len());
+    let mut page_has_floats: Option<bool> = None;
     for &(tnid, dom_id, cb_tnid) in &needs_static {
         let Some(entry) = try_plan_single_post_solve(
-            tree, &view, styles, taffy_tree, node_map, icb_node, tnid, dom_id, cb_tnid,
+            &view,
+            styles,
+            taffy_tree,
+            node_map,
+            dom_of,
+            icb_node,
+            tnid,
+            dom_id,
+            cb_tnid,
+            &needs_static_tnids,
+            &mut page_has_floats,
         ) else {
             return StaticHarvestPlan::NeedsPreSolve(needs_static);
         };
@@ -254,9 +293,19 @@ pub(crate) fn plan_static_positions<S: StyleLookup>(
     StaticHarvestPlan::PostSolve(post_entries)
 }
 
+#[inline]
+fn inset_is_auto_or_zero(v: LengthPercentageAuto) -> bool {
+    match v.expand() {
+        ExpandedLengthPercentageAuto::Auto => true,
+        ExpandedLengthPercentageAuto::Length(x) => x == 0.0,
+        _ => false,
+    }
+}
+
 /// True when `sib` inside a `Display::Block` container has no clearance or
-/// relative vertical inset, so its exact post-solve `y_offset_for_absolute`
-/// matches `block.rs` via `unrounded_layout(sib)` + `cached_final_margins(sib)`.
+/// non-zero relative vertical inset, so its exact post-solve
+/// `y_offset_for_absolute` matches `block.rs` via `unrounded_layout(sib)` +
+/// `cached_final_margins(sib)`.
 fn block_prev_sibling_post_solve_ok(
     taffy_tree: &TaffyTree<TextLeaf>,
     sib: diting_taffy::tree::NodeId,
@@ -265,178 +314,162 @@ fn block_prev_sibling_post_solve_ok(
         // Word node: fixed non-collapsing inline leaf with zero margin/inset.
         return true;
     };
-    st.clear == Clear::None && st.inset.top.is_auto() && st.inset.bottom.is_auto()
+    st.clear == Clear::None
+        && inset_is_auto_or_zero(st.inset.top)
+        && inset_is_auto_or_zero(st.inset.bottom)
+}
+
+#[inline]
+fn resolve_align_parent<S: StyleLookup>(
+    dom_parent: Option<NodeId>,
+    styles: &S,
+    dom_of: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+) -> Option<(NodeId, diting_taffy::tree::NodeId)> {
+    let dp = dom_parent?;
+    let p = styles.get_style(&dp)?;
+    if matches!(p.display, Some(CssDisplay::Flex | CssDisplay::Grid)) {
+        dom_of.get(&dp).copied().map(|t| (dp, t))
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn try_plan_single_post_solve<S: StyleLookup>(
-    tree: &DomTree,
     view: &diting_dom::DomReadView<'_>,
     styles: &S,
     taffy_tree: &TaffyTree<TextLeaf>,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    dom_of: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     tnid: diting_taffy::tree::NodeId,
     dom_id: NodeId,
     cb_tnid: diting_taffy::tree::NodeId,
+    needs_static_tnids: &FxHashSet<diting_taffy::tree::NodeId>,
+    page_has_floats: &mut Option<bool>,
 ) -> Option<PostSolveStaticEntry> {
     let fp = taffy_tree.parent(tnid)?;
-    let &fp_dom = node_map.get(&fp)?;
     let dom_parent = view.get(dom_id).and_then(|n| n.parent);
+    let align_parent = resolve_align_parent(dom_parent, styles, dom_of);
     if fp == cb_tnid {
-        if dom_parent == Some(fp_dom) && ancestor_chain_all_inflow(taffy_tree, icb_node, fp) {
-            return Some(PostSolveStaticEntry {
-                dom_id,
-                flow_parent: fp,
-                cb_tnid,
-                kind: PostSolveKind::SameCbAlign { tnid },
-            });
-        }
-        return None;
+        return Some(PostSolveStaticEntry {
+            dom_id,
+            flow_parent: fp,
+            cb_tnid,
+            kind: PostSolveKind::SameCbAlign { tnid, align_parent },
+        });
     }
-    let is_direct_or_shadow_child = dom_parent == Some(fp_dom)
-        || dom_parent.is_some_and(|p| tree.shadow_host(p) == Some(fp_dom));
-    if !is_direct_or_shadow_child {
-        return None;
-    }
-    if !ancestor_chain_all_inflow(taffy_tree, icb_node, fp) {
+    if !fp_to_cb_no_pending_static_oof(taffy_tree, icb_node, fp, cb_tnid, needs_static_tnids) {
         return None;
     }
     let st = styles.get_style(&dom_id)?;
-    let p_css = styles.get_style(&fp_dom)?;
-    if is_vertical_writing_mode(p_css) {
-        return None;
-    }
     let p_ts = taffy_tree.style(fp).ok()?;
     let ts = taffy_tree.style(tnid).ok()?;
-    if p_ts.direction != Direction::Ltr
-        || p_ts.overflow.x == Overflow::Scroll
-        || p_ts.overflow.y == Overflow::Scroll
+    let x_auto = st.left.is_none() && st.right.is_none();
+    let y_auto = st.top.is_none() && st.bottom.is_none();
+
+    let (allow_percent_margin, treat_as_flex) = if let Some(&fp_dom) = node_map.get(&fp) {
+        let p_css = styles.get_style(&fp_dom)?;
+        if is_vertical_writing_mode(p_css) {
+            return None;
+        }
+        if !p_ts.position.is_positioned() {
+            return None;
+        }
+        let flow_wrap_flex = p_ts.display == Display::Block && p_ts.flex_wrap == FlexWrap::Wrap;
+        if flow_wrap_flex {
+            let has_fl = *page_has_floats
+                .get_or_insert_with(|| styles.any_style(|s| s.float_side.is_some()));
+            if has_fl {
+                return None;
+            }
+        }
+        (true, p_ts.display == Display::Flex || flow_wrap_flex)
+    } else {
+        // Anonymous inline run wrapper (`run_wrapper_style_dir`): laid out as a
+        // wrapping flex row when no page floats trigger `inline_flow::layout`.
+        let is_run_flex = p_ts.position == Position::Static
+            && (p_ts.display == Display::Flex
+                || (p_ts.display == Display::Block && p_ts.flex_wrap == FlexWrap::Wrap));
+        if !is_run_flex {
+            return None;
+        }
+        let gp = taffy_tree.parent(fp)?;
+        let &gp_dom = node_map.get(&gp)?;
+        let gp_css = styles.get_style(&gp_dom)?;
+        if is_vertical_writing_mode(gp_css)
+            || !taffy_tree
+                .style(gp)
+                .is_ok_and(|s| s.position.is_positioned())
+        {
+            return None;
+        }
+        let has_fl =
+            *page_has_floats.get_or_insert_with(|| styles.any_style(|s| s.float_side.is_some()));
+        if has_fl {
+            return None;
+        }
+        (false, true)
+    };
+
+    if x_auto
+        && (!margin_is_simple(ts.margin.left, allow_percent_margin)
+            || !margin_is_simple(ts.margin.right, allow_percent_margin))
     {
         return None;
     }
-    let x_auto = st.left.is_none() && st.right.is_none();
-    let y_auto = st.top.is_none() && st.bottom.is_none();
-    let mut margin_left = 0.0f32;
-    let mut margin_top = 0.0f32;
-    let mut prev_block_inflow = None;
+    if y_auto
+        && (!margin_is_simple(ts.margin.top, allow_percent_margin)
+            || !margin_is_simple(ts.margin.bottom, allow_percent_margin))
+    {
+        return None;
+    }
 
-    match p_ts.display {
-        Display::Block => {
-            if p_ts.align_content != AlignContent::NORMAL {
-                return None;
-            }
-            if x_auto {
-                let js_start = matches!(
-                    ts.justify_self,
-                    None | Some(
-                        AlignItems::NORMAL
-                            | AlignItems::START
-                            | AlignItems::FLEX_START
-                            | AlignItems::STRETCH
-                    )
-                );
-                let ji_start = matches!(
-                    p_ts.justify_items,
-                    AlignItems::NORMAL
-                        | AlignItems::START
-                        | AlignItems::FLEX_START
-                        | AlignItems::STRETCH
-                );
-                if !js_start || !ji_start {
+    let mut prev_block_inflow = None;
+    if !treat_as_flex {
+        match p_ts.display {
+            Display::Block => {
+                if p_ts.align_content != AlignContent::NORMAL {
                     return None;
                 }
-                margin_left = definite_px_margin(ts.margin.left)?;
+                if y_auto {
+                    let mut last_inflow = None;
+                    for &sib in taffy_tree.children_slice(fp) {
+                        if sib == tnid {
+                            break;
+                        }
+                        let sib_inflow = taffy_tree
+                            .style(sib)
+                            .map(|s| {
+                                s.position != Position::Absolute
+                                    && s.display != Display::None
+                                    && s.float == Float::None
+                            })
+                            .unwrap_or(true);
+                        if sib_inflow {
+                            last_inflow = Some(sib);
+                        }
+                    }
+                    if let Some(prev) = last_inflow {
+                        if !block_prev_sibling_post_solve_ok(taffy_tree, prev) {
+                            return None;
+                        }
+                        prev_block_inflow = Some(prev);
+                    }
+                }
             }
-            if y_auto {
-                let as_start = matches!(
-                    ts.align_self,
-                    None | Some(
-                        AlignItems::NORMAL
-                            | AlignItems::START
-                            | AlignItems::FLEX_START
-                            | AlignItems::STRETCH
-                    )
-                );
-                if !as_start {
+            Display::Grid => {
+                let grid_override_covers = align_parent.is_some_and(|(_, t)| t == fp);
+                let grid_lines_auto = matches!(ts.grid_row.start, GridPlacement::Auto)
+                    && matches!(ts.grid_row.end, GridPlacement::Auto)
+                    && matches!(ts.grid_column.start, GridPlacement::Auto)
+                    && matches!(ts.grid_column.end, GridPlacement::Auto);
+                if !grid_override_covers && !grid_lines_auto {
                     return None;
                 }
-                margin_top = definite_px_margin(ts.margin.top)?;
-                let mut last_inflow = None;
-                for &sib in taffy_tree.children_slice(fp) {
-                    if sib == tnid {
-                        break;
-                    }
-                    let sib_inflow = taffy_tree
-                        .style(sib)
-                        .map(|s| {
-                            s.position != Position::Absolute
-                                && s.display != Display::None
-                                && s.float == Float::None
-                        })
-                        .unwrap_or(true);
-                    if sib_inflow {
-                        last_inflow = Some(sib);
-                    }
-                }
-                if let Some(prev) = last_inflow {
-                    if !block_prev_sibling_post_solve_ok(taffy_tree, prev) {
-                        return None;
-                    }
-                    prev_block_inflow = Some(prev);
-                }
             }
+            _ => return None,
         }
-        Display::Flex => {
-            if !matches!(
-                p_ts.flex_direction,
-                FlexDirection::Row | FlexDirection::Column
-            ) || !matches!(p_ts.flex_wrap, FlexWrap::NoWrap | FlexWrap::Wrap)
-            {
-                return None;
-            }
-            let is_row = p_ts.flex_direction == FlexDirection::Row;
-            let main_start = matches!(
-                p_ts.justify_content,
-                JustifyContent::NORMAL
-                    | JustifyContent::START
-                    | JustifyContent::FLEX_START
-                    | JustifyContent::STRETCH
-                    | JustifyContent::SPACE_BETWEEN
-            );
-            let eff_cross = ts.align_self.unwrap_or(p_ts.align_items);
-            let cross_start = matches!(
-                eff_cross,
-                AlignItems::NORMAL
-                    | AlignItems::START
-                    | AlignItems::FLEX_START
-                    | AlignItems::STRETCH
-                    | AlignItems::BASELINE
-            );
-            if x_auto {
-                let ok = if is_row {
-                    main_start
-                } else {
-                    cross_start && st.align_self.is_none()
-                };
-                if !ok {
-                    return None;
-                }
-                margin_left = definite_px_margin(ts.margin.left)?;
-            }
-            if y_auto {
-                let ok = if is_row {
-                    cross_start && st.align_self.is_none()
-                } else {
-                    main_start
-                };
-                if !ok {
-                    return None;
-                }
-                margin_top = definite_px_margin(ts.margin.top)?;
-            }
-        }
-        _ => return None,
     }
 
     Some(PostSolveStaticEntry {
@@ -444,13 +477,272 @@ fn try_plan_single_post_solve<S: StyleLookup>(
         flow_parent: fp,
         cb_tnid,
         kind: PostSolveKind::Reparented {
+            tnid,
             prev_block_inflow,
+            align_parent,
             x_auto,
             y_auto,
-            margin_left,
-            margin_top,
+            treat_as_flex,
         },
     })
+}
+
+/// Resolve one auto-inset axis offset from `sp`, matching `diting_taffy::compute::oof::OofAxis::position`
+/// bit-for-bit (including `Safe` IMCB overflow fallback).
+#[inline]
+fn post_solve_oof_axis_offset(
+    sp: AxisStaticPosition,
+    area_offset: f32,
+    area_size: f32,
+    box_size: f32,
+    margin_start: f32,
+    margin_end: f32,
+    reversed: bool,
+) -> f32 {
+    let rel_area = Line {
+        start: sp.area.start - area_offset,
+        end: sp.area.end - area_offset,
+    };
+    let align_in = |line: Line<f32>, sz: f32, edge: AxisStaticEdge| match edge {
+        AxisStaticEdge::Start => line.start,
+        AxisStaticEdge::End => line.end - sz,
+        AxisStaticEdge::Center => (line.start + line.end - sz) / 2.0,
+    };
+    let margin_box_size = box_size + margin_start + margin_end;
+    let rel_pos = if sp.align.safety == AlignmentSafety::Safe {
+        let mut imcb = match sp.align.keyword {
+            AxisStaticEdge::Start => Line {
+                start: rel_area.start,
+                end: area_size,
+            },
+            AxisStaticEdge::End => Line {
+                start: 0.0,
+                end: rel_area.end,
+            },
+            AxisStaticEdge::Center => {
+                let center = (rel_area.start + rel_area.end) / 2.0;
+                let sd = center;
+                let ed = area_size - center;
+                if sd.abs() <= ed.abs() {
+                    Line {
+                        start: 0.0,
+                        end: 2.0 * sd,
+                    }
+                } else {
+                    Line {
+                        start: area_size - 2.0 * ed,
+                        end: area_size,
+                    }
+                }
+            }
+        };
+        if imcb.end < imcb.start {
+            if reversed {
+                imcb.start = imcb.end;
+            } else {
+                imcb.end = imcb.start;
+            }
+        }
+        if margin_box_size > imcb.end - imcb.start {
+            let start_edge = if reversed {
+                AxisStaticEdge::End
+            } else {
+                AxisStaticEdge::Start
+            };
+            align_in(imcb, margin_box_size, start_edge)
+        } else {
+            align_in(rel_area, margin_box_size, sp.align.keyword)
+        }
+    } else {
+        align_in(rel_area, margin_box_size, sp.align.keyword)
+    };
+    area_offset + rel_pos + margin_start
+}
+
+/// Compute `(sp_x, sp_y)` for an OOF child of a Flexbox container matching
+/// `diting_taffy::compute::flexbox::collect_out_of_flow_candidates` bit-for-bit.
+fn flex_static_positions(
+    p_ts: &diting_taffy::prelude::Style,
+    ts: &diting_taffy::prelude::Style,
+    x_area: Line<f32>,
+    y_area: Line<f32>,
+) -> (AxisStaticPosition, AxisStaticPosition) {
+    let dir = p_ts.flex_direction;
+    let is_row = matches!(dir, FlexDirection::Row | FlexDirection::RowReverse);
+    let is_reverse = matches!(
+        dir,
+        FlexDirection::RowReverse | FlexDirection::ColumnReverse
+    );
+    let is_wrap_reverse = p_ts.flex_wrap == FlexWrap::WrapReverse;
+    let p_rtl = p_ts.direction == Direction::Rtl;
+    let main_is_rtl = is_row && p_rtl;
+    let cross_is_rtl = !is_row && p_rtl;
+    let main_rev = is_reverse ^ main_is_rtl;
+    let cross_rev = is_wrap_reverse ^ cross_is_rtl;
+
+    let main_kw = p_ts.justify_content.keyword();
+    let main_start_pos = match main_kw {
+        AlignContentKeyword::Start => !main_is_rtl,
+        AlignContentKeyword::End => main_is_rtl,
+        _ => true,
+    };
+    let main_edge = match (main_kw, main_rev) {
+        (AlignContentKeyword::SpaceBetween, false)
+        | (AlignContentKeyword::Normal | AlignContentKeyword::Stretch, false)
+        | (AlignContentKeyword::FlexStart, false)
+        | (AlignContentKeyword::FlexEnd, true) => AxisStaticEdge::Start,
+        (AlignContentKeyword::Start | AlignContentKeyword::End, _) => {
+            if main_start_pos {
+                AxisStaticEdge::Start
+            } else {
+                AxisStaticEdge::End
+            }
+        }
+        (AlignContentKeyword::FlexEnd, false)
+        | (AlignContentKeyword::FlexStart, true)
+        | (AlignContentKeyword::Normal | AlignContentKeyword::Stretch, true)
+        | (AlignContentKeyword::SpaceBetween, true) => AxisStaticEdge::End,
+        (AlignContentKeyword::SpaceEvenly, _)
+        | (AlignContentKeyword::SpaceAround, _)
+        | (AlignContentKeyword::Center, _) => AxisStaticEdge::Center,
+    };
+
+    let raw_cross = ts.align_self.unwrap_or(p_ts.align_items);
+    let norm_cross = AlignItems {
+        keyword: if raw_cross.keyword == AlignItemsKeyword::Normal {
+            AlignItemsKeyword::Stretch
+        } else {
+            raw_cross.keyword
+        },
+        safety: raw_cross.safety,
+    }
+    .resolve_self_relative(ts.direction, p_ts.direction, !is_row);
+    let cross_edge = match (norm_cross.keyword, cross_rev) {
+        (AlignItemsKeyword::Start | AlignItemsKeyword::Baseline, _) => {
+            if !cross_is_rtl {
+                AxisStaticEdge::Start
+            } else {
+                AxisStaticEdge::End
+            }
+        }
+        (AlignItemsKeyword::End, _) => {
+            if cross_is_rtl {
+                AxisStaticEdge::Start
+            } else {
+                AxisStaticEdge::End
+            }
+        }
+        (AlignItemsKeyword::Stretch | AlignItemsKeyword::FlexStart, false)
+        | (AlignItemsKeyword::FlexEnd, true) => AxisStaticEdge::Start,
+        (AlignItemsKeyword::Stretch | AlignItemsKeyword::FlexStart, true)
+        | (AlignItemsKeyword::FlexEnd, false) => AxisStaticEdge::End,
+        (AlignItemsKeyword::Center, _) => AxisStaticEdge::Center,
+        _ => AxisStaticEdge::Start,
+    };
+
+    let main_sp = AxisStaticPosition {
+        area: if is_row { x_area } else { y_area },
+        align: AxisStaticAlign::from_keyword(main_edge),
+    };
+    let cross_sp = AxisStaticPosition {
+        area: if is_row { y_area } else { x_area },
+        align: AxisStaticAlign {
+            keyword: cross_edge,
+            safety: norm_cross.safety,
+            fallback: cross_edge,
+        },
+    };
+    if is_row {
+        (main_sp, cross_sp)
+    } else {
+        (cross_sp, main_sp)
+    }
+}
+
+/// Apply `#188-2` Flex/Grid DOM-parent self-alignment override identically to
+/// `harvest_needs_static_into`.
+#[allow(clippy::too_many_arguments)]
+fn apply_flex_grid_align_override<S: StyleLookup>(
+    styles: &S,
+    taffy_tree: &TaffyTree<TextLeaf>,
+    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
+    dom_id: NodeId,
+    tnid: diting_taffy::tree::NodeId,
+    parent_dom: NodeId,
+    parent_tnid: diting_taffy::tree::NodeId,
+    cb_orig: (f32, f32),
+    memo: &mut FxHashMap<diting_taffy::tree::NodeId, AbsNodeState>,
+    sx: &mut f32,
+    sy: &mut f32,
+) {
+    let (Some(style), Some(parent)) = (styles.get_style(&dom_id), styles.get_style(&parent_dom))
+    else {
+        return;
+    };
+    let is_flex = parent.display == Some(CssDisplay::Flex);
+    let is_grid = parent.display == Some(CssDisplay::Grid);
+    if !is_flex && !is_grid {
+        return;
+    }
+    let (Some(p_state), Ok(playout), Ok(clayout)) = (
+        resolve_abs_state_chain(taffy_tree, styles, node_map, icb_node, parent_tnid, memo),
+        taffy_tree.layout(parent_tnid),
+        taffy_tree.layout(tnid),
+    ) else {
+        return;
+    };
+    let prect = p_state.rect;
+    let (pb, pp) = (playout.border, playout.padding);
+    let ox = prect.x - cb_orig.0 + pb.left + pp.left;
+    let oy = prect.y - cb_orig.1 + pb.top + pp.top;
+    let cw = (playout.size.width - pb.left - pb.right - pp.left - pp.right).max(0.0);
+    let ch = (playout.size.height - pb.top - pb.bottom - pp.top - pp.bottom).max(0.0);
+    let mut m = clayout.margin;
+    if let Ok(ts) = taffy_tree.style(tnid) {
+        let p_u = taffy_tree.unrounded_layout(parent_tnid);
+        let p_area_w =
+            p_u.size.width - p_u.border.left - p_u.border.right - p_u.scrollbar_size.width;
+        m.left = resolve_oof_auto_margin(ts.margin.left, p_area_w);
+        m.right = resolve_oof_auto_margin(ts.margin.right, p_area_w);
+        m.top = resolve_oof_auto_margin(ts.margin.top, p_area_w);
+        m.bottom = resolve_oof_auto_margin(ts.margin.bottom, p_area_w);
+    }
+    let x_auto = style.left.is_none() && style.right.is_none();
+    let y_auto = style.top.is_none() && style.bottom.is_none();
+    if is_grid {
+        if x_auto {
+            let mode = style
+                .justify_self
+                .or(parent.justify_items)
+                .unwrap_or(JustifyMode::FlexStart);
+            *sx = ox + m.left + mode.static_offset(cw - m.left - m.right - clayout.size.width);
+        }
+        if y_auto {
+            let mode = style
+                .align_self
+                .or(parent.align_items)
+                .unwrap_or(AlignMode::Stretch);
+            *sy = oy + m.top + mode.static_offset(ch - m.top - m.bottom - clayout.size.height);
+        }
+    } else {
+        let column = matches!(
+            parent.flex_direction,
+            Some(CssFlexDirection::Column | CssFlexDirection::ColumnReverse)
+        );
+        if column
+            && x_auto
+            && let Some(mode) = style.align_self
+        {
+            *sx = ox + m.left + mode.static_offset(cw - m.left - m.right - clayout.size.width);
+        }
+        if !column
+            && y_auto
+            && let Some(mode) = style.align_self
+        {
+            *sy = oy + m.top + mode.static_offset(ch - m.top - m.bottom - clayout.size.height);
+        }
+    }
 }
 
 /// Populate `static_pos` after the single main Taffy solve for a validated
@@ -466,106 +758,36 @@ pub(crate) fn apply_post_solve_static_positions<S: StyleLookup>(
 ) {
     let mut memo: FxHashMap<diting_taffy::tree::NodeId, AbsNodeState> = FxHashMap::default();
     for e in entries {
+        let cb_orig = if e.cb_tnid == icb_node {
+            (0.0, 0.0)
+        } else {
+            resolve_abs_state_chain(taffy_tree, styles, node_map, icb_node, e.cb_tnid, &mut memo)
+                .map_or((0.0, 0.0), |st| (st.rect.x, st.rect.y))
+        };
         match e.kind {
-            PostSolveKind::SameCbAlign { tnid } => {
+            PostSolveKind::SameCbAlign { tnid, align_parent } => {
                 let Some(c_state) = resolve_abs_state_chain(
                     taffy_tree, styles, node_map, icb_node, tnid, &mut memo,
                 ) else {
                     continue;
                 };
-                let cb_orig = if e.cb_tnid == icb_node {
-                    (0.0, 0.0)
-                } else {
-                    resolve_abs_state_chain(
-                        taffy_tree, styles, node_map, icb_node, e.cb_tnid, &mut memo,
-                    )
-                    .map_or((0.0, 0.0), |st| (st.rect.x, st.rect.y))
-                };
                 let mut sx = c_state.rect.x - cb_orig.0;
                 let mut sy = c_state.rect.y - cb_orig.1;
-                if let Some(style) = styles.get_style(&e.dom_id)
-                    && let Some(&parent_dom) = node_map.get(&e.flow_parent)
-                {
-                    let parent = styles.get_style(&parent_dom);
-                    let is_flex = matches!(parent.and_then(|p| p.display), Some(CssDisplay::Flex));
-                    let is_grid = matches!(parent.and_then(|p| p.display), Some(CssDisplay::Grid));
-                    if (is_flex || is_grid)
-                        && let (Some(p_state), Ok(playout), Ok(clayout)) = (
-                            resolve_abs_state_chain(
-                                taffy_tree,
-                                styles,
-                                node_map,
-                                icb_node,
-                                e.flow_parent,
-                                &mut memo,
-                            ),
-                            taffy_tree.layout(e.flow_parent),
-                            taffy_tree.layout(tnid),
-                        )
-                    {
-                        let prect = p_state.rect;
-                        let crect = c_state.rect;
-                        let (pb, pp) = (playout.border, playout.padding);
-                        let ox = prect.x - cb_orig.0 + pb.left + pp.left;
-                        let oy = prect.y - cb_orig.1 + pb.top + pp.top;
-                        let cw =
-                            (playout.size.width - pb.left - pb.right - pp.left - pp.right).max(0.0);
-                        let ch = (playout.size.height - pb.top - pb.bottom - pp.top - pp.bottom)
-                            .max(0.0);
-                        let m = clayout.margin;
-                        let x_auto = style.left.is_none() && style.right.is_none();
-                        let y_auto = style.top.is_none() && style.bottom.is_none();
-                        if is_grid {
-                            if x_auto {
-                                let mode = style
-                                    .justify_self
-                                    .or(parent.and_then(|p| p.justify_items))
-                                    .unwrap_or(JustifyMode::FlexStart);
-                                sx = ox
-                                    + m.left
-                                    + mode.static_offset(cw - m.left - m.right - crect.width);
-                            }
-                            if y_auto {
-                                let mode = style
-                                    .align_self
-                                    .or(parent.and_then(|p| p.align_items))
-                                    .unwrap_or(AlignMode::Stretch);
-                                sy = oy
-                                    + m.top
-                                    + mode.static_offset(ch - m.top - m.bottom - crect.height);
-                            }
-                        } else {
-                            let column = matches!(
-                                parent.and_then(|p| p.flex_direction),
-                                Some(CssFlexDirection::Column | CssFlexDirection::ColumnReverse)
-                            );
-                            if column
-                                && x_auto
-                                && let Some(mode) = style.align_self
-                            {
-                                sx = ox
-                                    + m.left
-                                    + mode.static_offset(cw - m.left - m.right - crect.width);
-                            }
-                            if !column
-                                && y_auto
-                                && let Some(mode) = style.align_self
-                            {
-                                sy = oy
-                                    + m.top
-                                    + mode.static_offset(ch - m.top - m.bottom - crect.height);
-                            }
-                        }
-                    }
+                if let Some((ap_dom, ap_tnid)) = align_parent {
+                    apply_flex_grid_align_override(
+                        styles, taffy_tree, node_map, icb_node, e.dom_id, tnid, ap_dom, ap_tnid,
+                        cb_orig, &mut memo, &mut sx, &mut sy,
+                    );
                 }
                 static_pos.insert(e.dom_id, (sx, sy));
             }
             PostSolveKind::Reparented {
+                tnid,
                 prev_block_inflow,
+                align_parent,
                 x_auto,
                 y_auto,
-                margin_left,
-                margin_top,
+                treat_as_flex,
             } => {
                 let Some(p_state) = resolve_abs_state_chain(
                     taffy_tree,
@@ -577,55 +799,133 @@ pub(crate) fn apply_post_solve_static_positions<S: StyleLookup>(
                 ) else {
                     continue;
                 };
+                let (Ok(p_ts), Ok(ts)) = (taffy_tree.style(e.flow_parent), taffy_tree.style(tnid))
+                else {
+                    continue;
+                };
                 let p_u = taffy_tree.unrounded_layout(e.flow_parent);
+                let x_u = taffy_tree.unrounded_layout(tnid);
                 let (cum_x, cum_y) =
                     cumulative_unrounded_origin(taffy_tree, icb_node, e.flow_parent);
+                let p_rtl = p_ts.direction == Direction::Rtl;
+                let sb_l = if p_rtl { p_u.scrollbar_size.width } else { 0.0 };
+                let sb_r = if p_rtl { 0.0 } else { p_u.scrollbar_size.width };
+                let sb_b = p_u.scrollbar_size.height;
+                let area_off_x = p_u.border.left + sb_l;
+                let area_off_y = p_u.border.top;
+                let area_w =
+                    p_u.size.width - p_u.border.left - p_u.border.right - p_u.scrollbar_size.width;
+                let area_h = p_u.size.height - p_u.border.top - p_u.border.bottom - sb_b;
+                let x_area = Line {
+                    start: p_u.border.left + p_u.padding.left + sb_l,
+                    end: p_u.size.width - p_u.border.right - p_u.padding.right - sb_r,
+                };
+                let y_area = Line {
+                    start: p_u.border.top + p_u.padding.top,
+                    end: p_u.size.height - p_u.border.bottom - p_u.padding.bottom - sb_b,
+                };
+
+                let (sp_x, sp_y) = if treat_as_flex {
+                    flex_static_positions(p_ts, ts, x_area, y_area)
+                } else if p_ts.display == Display::Grid {
+                    let js = ts
+                        .justify_self
+                        .unwrap_or(p_ts.justify_items)
+                        .resolve_self_relative(ts.direction, p_ts.direction, true);
+                    let as_v = ts
+                        .align_self
+                        .unwrap_or(p_ts.align_items)
+                        .resolve_self_relative(ts.direction, p_ts.direction, false);
+                    (
+                        AxisStaticPosition::from_alignment(js, x_area, p_rtl),
+                        AxisStaticPosition::from_alignment(as_v, y_area, false),
+                    )
+                } else {
+                    let js = ts
+                        .justify_self
+                        .unwrap_or(p_ts.justify_items)
+                        .resolve_self_relative(ts.direction, p_ts.direction, true);
+                    let as_v = ts
+                        .align_self
+                        .unwrap_or(AlignItems::NORMAL)
+                        .resolve_self_relative(ts.direction, p_ts.direction, false);
+                    let base_y = if y_auto {
+                        match prev_block_inflow {
+                            Some(prev) => {
+                                let prev_u = taffy_tree.unrounded_layout(prev);
+                                let (_, bot_m, can_collapse_through) =
+                                    taffy_tree.cached_final_margins(prev).unwrap_or((
+                                        CollapsibleMarginSet::ZERO,
+                                        CollapsibleMarginSet::ZERO,
+                                        false,
+                                    ));
+                                if can_collapse_through {
+                                    prev_u.location.y + prev_u.size.height
+                                } else {
+                                    prev_u.location.y
+                                        + prev_u.size.height
+                                        + bot_m.collapse_with_margin(prev_u.margin.bottom).resolve()
+                                }
+                            }
+                            None => y_area.start,
+                        }
+                    } else {
+                        0.0
+                    };
+                    (
+                        AxisStaticPosition::from_alignment(js, x_area, p_rtl),
+                        AxisStaticPosition::from_alignment(
+                            as_v,
+                            Line {
+                                start: base_y,
+                                end: base_y,
+                            },
+                            false,
+                        ),
+                    )
+                };
+
                 let loc_x = if x_auto {
-                    let off_x = p_u.border.left + p_u.padding.left + margin_left;
+                    let ml = resolve_oof_auto_margin(ts.margin.left, area_w);
+                    let mr = resolve_oof_auto_margin(ts.margin.right, area_w);
+                    let off_x = post_solve_oof_axis_offset(
+                        sp_x,
+                        area_off_x,
+                        area_w,
+                        x_u.size.width,
+                        ml,
+                        mr,
+                        p_rtl,
+                    );
                     taffy_round(cum_x + off_x) - taffy_round(cum_x)
                 } else {
                     0.0
                 };
                 let loc_y = if y_auto {
-                    let base_y = match prev_block_inflow {
-                        Some(prev) => {
-                            let prev_u = taffy_tree.unrounded_layout(prev);
-                            let (_, bot_m, can_collapse_through) =
-                                taffy_tree.cached_final_margins(prev).unwrap_or((
-                                    CollapsibleMarginSet::ZERO,
-                                    CollapsibleMarginSet::ZERO,
-                                    false,
-                                ));
-                            if can_collapse_through {
-                                prev_u.location.y + prev_u.size.height
-                            } else {
-                                prev_u.location.y
-                                    + prev_u.size.height
-                                    + bot_m.collapse_with_margin(prev_u.margin.bottom).resolve()
-                            }
-                        }
-                        None => p_u.border.top + p_u.padding.top,
-                    };
-                    let off_y = base_y + margin_top;
+                    let mt = resolve_oof_auto_margin(ts.margin.top, area_w);
+                    let mb = resolve_oof_auto_margin(ts.margin.bottom, area_w);
+                    let off_y = post_solve_oof_axis_offset(
+                        sp_y,
+                        area_off_y,
+                        area_h,
+                        x_u.size.height,
+                        mt,
+                        mb,
+                        false,
+                    );
                     taffy_round(cum_y + off_y) - taffy_round(cum_y)
                 } else {
                     0.0
                 };
-                let cb_orig = if e.cb_tnid == icb_node {
-                    (0.0, 0.0)
-                } else {
-                    resolve_abs_state_chain(
-                        taffy_tree, styles, node_map, icb_node, e.cb_tnid, &mut memo,
-                    )
-                    .map_or((0.0, 0.0), |st| (st.rect.x, st.rect.y))
-                };
-                static_pos.insert(
-                    e.dom_id,
-                    (
-                        p_state.child_base.0 + loc_x - cb_orig.0,
-                        p_state.child_base.1 + loc_y - cb_orig.1,
-                    ),
-                );
+                let mut sx = p_state.child_base.0 + loc_x - cb_orig.0;
+                let mut sy = p_state.child_base.1 + loc_y - cb_orig.1;
+                if let Some((ap_dom, ap_tnid)) = align_parent {
+                    apply_flex_grid_align_override(
+                        styles, taffy_tree, node_map, icb_node, e.dom_id, tnid, ap_dom, ap_tnid,
+                        cb_orig, &mut memo, &mut sx, &mut sy,
+                    );
+                }
+                static_pos.insert(e.dom_id, (sx, sy));
             }
         }
     }
@@ -940,43 +1240,90 @@ pub(crate) fn collect_candidate_img_nodes(
     }
 }
 
-/// Fast composed children fetch: returns an empty `Vec` with zero allocation
-/// for childless non-shadow leaves, and collects plain light children in one
-/// `DomReadView` borrow without touching `render_children` unless a `<slot>` or
-/// `<noscript>` is present.
+/// Stack-buffered child slice for [`render_children_fast`]: avoids heap
+/// allocation for elements with `<= 8` composed children (95%+ of DOM nodes).
+pub(crate) enum SmallChildren {
+    Inline { buf: [NodeId; 8], len: u8 },
+    Heap(Vec<NodeId>),
+}
+
+impl std::ops::Deref for SmallChildren {
+    type Target = [NodeId];
+    #[inline]
+    fn deref(&self) -> &[NodeId] {
+        match self {
+            SmallChildren::Inline { buf, len } => &buf[..*len as usize],
+            SmallChildren::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Fast composed children fetch: returns an empty inline slice with zero
+/// allocation for childless leaves, uses a stack buffer for `<= 8` children,
+/// skips non-element/non-text nodes (comments, PIs, doctypes), and only falls
+/// back to `render_children` when a `<slot>` or `<noscript>` is present.
 #[inline]
-pub(crate) fn render_children_fast(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
-    let (raw, has_special) = {
+pub(crate) fn render_children_fast(tree: &DomTree, id: NodeId) -> SmallChildren {
+    let (out, has_special) = {
         let view = tree.read_view();
         let container = view.shadow_root(id).unwrap_or(id);
         let Some(first) = view.get(container).and_then(|n| n.first_child) else {
-            return Vec::new();
+            return SmallChildren::Inline {
+                buf: [id; 8],
+                len: 0,
+            };
         };
-        let mut raw = Vec::with_capacity(4);
+        let mut buf = [id; 8];
+        let mut len = 0usize;
+        let mut heap: Option<Vec<NodeId>> = None;
         let mut has_special = false;
         let max_nodes = view.node_slot_count();
+        let mut visited = 0usize;
         let mut child = Some(first);
         while let Some(cid) = child {
-            if raw.len() >= max_nodes {
+            if visited >= max_nodes {
                 break;
             }
-            if let Some(cn) = view.get(cid) {
-                if let Some(el) = cn.as_element()
-                    && &*el.ns == HTML_NS
-                    && matches!(el.local.as_str(), "slot" | "noscript")
-                {
-                    has_special = true;
-                }
-                raw.push(cid);
-                child = cn.next_sibling;
-            } else {
+            visited += 1;
+            let Some(cn) = view.get(cid) else {
                 break;
+            };
+            child = cn.next_sibling;
+            let keep = if let Some(el) = cn.as_element() {
+                if &*el.ns == HTML_NS && matches!(el.local.as_str(), "slot" | "noscript") {
+                    has_special = true;
+                    break;
+                }
+                true
+            } else {
+                cn.is_text()
+            };
+            if !keep {
+                continue;
+            }
+            if let Some(ref mut v) = heap {
+                v.push(cid);
+            } else if len < 8 {
+                buf[len] = cid;
+                len += 1;
+            } else {
+                let mut v = Vec::with_capacity(16);
+                v.extend_from_slice(&buf);
+                v.push(cid);
+                heap = Some(v);
             }
         }
-        (raw, has_special)
+        let res = match heap {
+            Some(v) => SmallChildren::Heap(v),
+            None => SmallChildren::Inline {
+                buf,
+                len: len as u8,
+            },
+        };
+        (res, has_special)
     };
     if !has_special {
-        return raw;
+        return out;
     }
-    render_children(tree, id)
+    SmallChildren::Heap(render_children(tree, id))
 }

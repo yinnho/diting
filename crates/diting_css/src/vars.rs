@@ -1151,7 +1151,7 @@ pub(crate) fn resolve_custom_properties_layered(
         steps_left: MAX_CUSTOM_RESOLVE_STEPS,
     };
     for name in raw_custom.keys() {
-        if !ctx.memo.contains_key(name.as_str()) {
+        if !matches!(ctx.memo.get(name.as_str()), Some(RState::Done { .. })) {
             let _ = resolve_one_custom(name, &mut ctx, 0, false);
         }
     }

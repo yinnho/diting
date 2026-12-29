@@ -1,24 +1,70 @@
 //! Pure HTML string splitting helpers for `_IframeDocument` population.
 
+use std::borrow::Cow;
+
 pub(super) fn find_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
     let h = haystack.as_bytes();
     let n = needle_lower.as_bytes();
     if n.is_empty() || from + n.len() > h.len() {
         return None;
     }
-    for i in from..=(h.len() - n.len()) {
-        let mut ok = true;
-        for j in 0..n.len() {
-            if h[i + j].to_ascii_lowercase() != n[j] {
-                ok = false;
-                break;
+    let first = n[0];
+    if !first.is_ascii_alphabetic() {
+        let mut pos = from;
+        let limit = h.len() - n.len();
+        while pos <= limit {
+            let rel = haystack[pos..].find(first as char)?;
+            let i = pos + rel;
+            if i > limit {
+                return None;
             }
+            if h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..]) {
+                return Some(i);
+            }
+            pos = i + 1;
         }
-        if ok {
+        return None;
+    }
+    for i in from..=(h.len() - n.len()) {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
             return Some(i);
         }
     }
     None
+}
+
+#[inline]
+fn raw_text_close_pat(tag: &str) -> Option<&'static str> {
+    if tag.eq_ignore_ascii_case("script") {
+        Some("</script")
+    } else if tag.eq_ignore_ascii_case("style") {
+        Some("</style")
+    } else if tag.eq_ignore_ascii_case("textarea") {
+        Some("</textarea")
+    } else if tag.eq_ignore_ascii_case("title") {
+        Some("</title")
+    } else if tag.eq_ignore_ascii_case("xmp") {
+        Some("</xmp")
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn implicit_head_close_pat(tag: &str) -> Option<&'static str> {
+    if tag.eq_ignore_ascii_case("style") {
+        Some("</style")
+    } else if tag.eq_ignore_ascii_case("script") {
+        Some("</script")
+    } else if tag.eq_ignore_ascii_case("title") {
+        Some("</title")
+    } else if tag.eq_ignore_ascii_case("noscript") {
+        Some("</noscript")
+    } else if tag.eq_ignore_ascii_case("template") {
+        Some("</template")
+    } else {
+        None
+    }
 }
 
 fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
@@ -42,8 +88,8 @@ fn split_implicit_head_body(html: &str) -> Option<(String, String)> {
     {
         s = &s[gt + 1..];
     }
-    let stripped_html = strip_tag_ci(s, "html");
-    let src = stripped_html.as_str();
+    let stripped_html = strip_tags_ci(s, &["html"]);
+    let src: &str = stripped_html.as_ref();
     let bytes = src.as_bytes();
     let mut pos = 0usize;
     let mut head_end = 0usize;
@@ -67,7 +113,7 @@ fn split_implicit_head_body(html: &str) -> Option<(String, String)> {
         if name_len == 0 {
             break;
         }
-        let tag_lower = rem[..name_len].to_ascii_lowercase();
+        let tag = &rem[..name_len];
         let after_name = i + 1 + name_len;
         if !is_tag_delim(bytes.get(after_name).copied(), true) {
             break;
@@ -76,26 +122,26 @@ fn split_implicit_head_body(html: &str) -> Option<(String, String)> {
             break;
         };
         let open_end = after_name + gt_rel + 1;
-        match tag_lower.as_str() {
-            "meta" | "link" | "base" => {
-                saw_head_el = true;
-                pos = open_end;
-                head_end = pos;
-            }
-            "style" | "script" | "title" | "noscript" | "template" => {
-                let close_pat = format!("</{tag_lower}");
-                let Some(close_idx) = find_tag_ci(src, &close_pat, open_end) else {
-                    break;
-                };
-                let after_close = close_idx + close_pat.len();
-                let Some(cgt_rel) = src[after_close..].find('>') else {
-                    break;
-                };
-                saw_head_el = true;
-                pos = after_close + cgt_rel + 1;
-                head_end = pos;
-            }
-            _ => break,
+        if tag.eq_ignore_ascii_case("meta")
+            || tag.eq_ignore_ascii_case("link")
+            || tag.eq_ignore_ascii_case("base")
+        {
+            saw_head_el = true;
+            pos = open_end;
+            head_end = pos;
+        } else if let Some(close_pat) = implicit_head_close_pat(tag) {
+            let Some(close_idx) = find_tag_ci(src, close_pat, open_end) else {
+                break;
+            };
+            let after_close = close_idx + close_pat.len();
+            let Some(cgt_rel) = src[after_close..].find('>') else {
+                break;
+            };
+            saw_head_el = true;
+            pos = after_close + cgt_rel + 1;
+            head_end = pos;
+        } else {
+            break;
         }
     }
 
@@ -118,23 +164,20 @@ fn find_structural_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Op
     if n.is_empty() || from + n.len() > h.len() {
         return None;
     }
+    let limit = h.len() - n.len();
     let mut i = 0usize;
-    while i + n.len() <= h.len() {
-        if h[i] != b'<' {
-            i += 1;
-            continue;
+    while i <= limit {
+        let rel = haystack[i..].find('<')?;
+        i += rel;
+        if i > limit {
+            return None;
         }
         if haystack[i..].starts_with("<!--") {
             let end = haystack[i + 4..].find("-->")?;
             i = i + 4 + end + 3;
             continue;
         }
-        if i >= from
-            && h[i..i + n.len()]
-                .iter()
-                .zip(n.iter())
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
-        {
+        if i >= from && h[i..i + n.len()].eq_ignore_ascii_case(n) {
             return Some(i);
         }
         // Skip bodies of raw-text / escapable-raw-text elements when opening them.
@@ -144,18 +187,13 @@ fn find_structural_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Op
             let tag = &rem[..name_len];
             let after_name = i + 1 + name_len;
             if is_tag_delim(h.get(after_name).copied(), true)
-                && (tag.eq_ignore_ascii_case("script")
-                    || tag.eq_ignore_ascii_case("style")
-                    || tag.eq_ignore_ascii_case("textarea")
-                    || tag.eq_ignore_ascii_case("title")
-                    || tag.eq_ignore_ascii_case("xmp"))
+                && let Some(close_pat) = raw_text_close_pat(tag)
                 && let Some(gt_rel) = haystack[after_name..].find('>')
             {
                 let body_start = after_name + gt_rel + 1;
-                let close_pat = format!("</{}", tag.to_ascii_lowercase());
                 let mut cp = body_start;
                 let mut found_close = None;
-                while let Some(cidx) = find_tag_ci(haystack, &close_pat, cp) {
+                while let Some(cidx) = find_tag_ci(haystack, close_pat, cp) {
                     if is_tag_delim(h.get(cidx + close_pat.len()).copied(), false)
                         && let Some(cgt) = haystack[cidx + close_pat.len()..].find('>')
                     {
@@ -240,18 +278,17 @@ pub(super) fn extract_head_inner(html: &str) -> Option<String> {
             bpos = bstart + 5;
             continue;
         }
-        let mut pre = html[..bstart].trim_start().to_string();
+        let mut pre = html[..bstart].trim_start();
         if pre
             .get(..9)
             .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
             && let Some(gt) = pre.find('>')
         {
-            pre = pre[gt + 1..].to_string();
+            pre = &pre[gt + 1..];
         }
-        pre = strip_tag_ci(&pre, "html");
-        pre = strip_tag_ci(&pre, "head");
-        if !pre.trim().is_empty() {
-            return Some(pre);
+        let cleaned = strip_tags_ci(pre, &["html", "head"]);
+        if !cleaned.trim().is_empty() {
+            return Some(cleaned.into_owned());
         }
         return None;
     }
@@ -274,9 +311,19 @@ fn decode_basic_attr_entities(raw: &str) -> String {
 }
 
 pub(super) fn parse_open_tag_attrs(html: &str, tag_lower: &str) -> Vec<(String, String)> {
-    let needle = format!("<{tag_lower}");
+    let owned_needle;
+    let needle: &str = match tag_lower {
+        "html" => "<html",
+        "body" => "<body",
+        "frameset" => "<frameset",
+        "head" => "<head",
+        _ => {
+            owned_needle = format!("<{tag_lower}");
+            &owned_needle
+        }
+    };
     let mut pos = 0;
-    while let Some(s) = find_structural_tag_ci(html, &needle, pos) {
+    while let Some(s) = find_structural_tag_ci(html, needle, pos) {
         let after = s + needle.len();
         let next = html.as_bytes().get(after).copied();
         if next.is_some_and(|b| b != b'>' && b != b'/' && !b.is_ascii_whitespace()) {
@@ -371,35 +418,56 @@ fn is_tag_delim(b: Option<u8>, allow_slash: bool) -> bool {
     }
 }
 
-fn strip_tag_ci(input: &str, tag_lower: &str) -> String {
-    let open_pat = format!("<{tag_lower}");
-    let close_pat = format!("</{tag_lower}");
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
+/// Single-pass SIMD-assisted (`str::find('<')`) case-insensitive tag stripper.
+/// Borrows `input` directly when no matching tags are present, and bulk-copies
+/// spans between stripped tags via `push_str` instead of per-UTF8-char iteration.
+fn strip_tags_ci<'a>(input: &'a str, tags_lower: &[&str]) -> Cow<'a, str> {
     let bytes = input.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let rem = &input[i..];
-            let is_open = rem
-                .get(..open_pat.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(&open_pat))
-                && is_tag_delim(rem.as_bytes().get(open_pat.len()).copied(), true);
-            let is_close = rem
-                .get(..close_pat.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(&close_pat))
-                && is_tag_delim(rem.as_bytes().get(close_pat.len()).copied(), false);
-            if (is_open || is_close)
-                && let Some(gt) = rem.find('>')
+    let mut scan = 0usize;
+    let mut copy_start = 0usize;
+    let mut out: Option<String> = None;
+    while scan < bytes.len() {
+        let Some(rel) = input[scan..].find('<') else {
+            break;
+        };
+        let tag_start = scan + rel;
+        let after_lt = tag_start + 1;
+        if after_lt >= bytes.len() {
+            break;
+        }
+        let is_close = bytes[after_lt] == b'/';
+        let name_start = if is_close { after_lt + 1 } else { after_lt };
+        let mut matched_end = None;
+        for &tag in tags_lower {
+            let tlen = tag.len();
+            let name_end = name_start + tlen;
+            if name_end <= bytes.len()
+                && bytes[name_start..name_end].eq_ignore_ascii_case(tag.as_bytes())
+                && is_tag_delim(bytes.get(name_end).copied(), !is_close)
             {
-                i += gt + 1;
-                continue;
+                matched_end = Some(name_end);
+                break;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        if let Some(name_end) = matched_end
+            && let Some(gt_rel) = input[name_end..].find('>')
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[copy_start..tag_start]);
+            let after_gt = name_end + gt_rel + 1;
+            copy_start = after_gt;
+            scan = after_gt;
+            continue;
+        }
+        scan = after_lt;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[copy_start..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 pub(super) fn extract_outer_frameset_inner(body_content: &str) -> Option<String> {
@@ -457,8 +525,7 @@ pub(super) fn extract_body_content(html: &str) -> String {
         }
         if let Some(gt_rel) = html[bstart + 5..].find('>') {
             let inner = &html[bstart + 5 + gt_rel + 1..];
-            let s = strip_tag_ci(inner, "body");
-            let mut body = strip_tag_ci(&s, "html");
+            let mut body = strip_tags_ci(inner, &["body", "html"]).into_owned();
             if let Some(hend) =
                 find_structural_tag_ci(html, "</head>", 0).filter(|&i| i + 7 < bstart)
             {
@@ -477,16 +544,17 @@ pub(super) fn extract_body_content(html: &str) -> String {
         }
         break;
     }
-    let mut s = html.trim_start().to_string();
+    let mut s_slice = html.trim_start();
     // ^<!DOCTYPE[^>]*>
-    if s.get(..9)
+    if s_slice
+        .get(..9)
         .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
-        && let Some(gt) = s.find('>')
+        && let Some(gt) = s_slice.find('>')
     {
-        s = s[gt + 1..].to_string();
+        s_slice = &s_slice[gt + 1..];
     }
     // strip </?html[^>]*>
-    s = strip_tag_ci(&s, "html");
+    let mut s = strip_tags_ci(s_slice, &["html"]).into_owned();
     // strip <head(?=[>\s/])[^>]*>[\s\S]*?</head>
     let mut hpos = 0;
     while let Some(hstart) = find_structural_tag_ci(&s, "<head", hpos) {
@@ -510,8 +578,57 @@ pub(super) fn extract_body_content(html: &str) -> String {
     // strip </?body[^>]*>
     let had_explicit_head = find_tag_ci(html, "<head", 0).is_some();
     if !had_explicit_head && let Some((_, body_part)) = split_implicit_head_body(html) {
-        return strip_tag_ci(&body_part, "body").trim_start().to_string();
+        return strip_tags_ci(&body_part, &["body"])
+            .trim_start()
+            .to_string();
     }
-    s = strip_tag_ci(&s, "body");
-    s.trim_start().to_string()
+    strip_tags_ci(&s, &["body"]).trim_start().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_tags_ci_borrows_when_unchanged_and_strips_mixed_case_and_utf8() {
+        let plain = "<div>Hello 世界 🚀 <span>body</span></div>";
+        let res = strip_tags_ci(plain, &["body", "html"]);
+        assert!(matches!(res, Cow::Borrowed(_)));
+        assert_eq!(res.as_ref(), plain);
+
+        let mixed = "<BODY class=\"a\">hi 中文<BoDy/>mid</BODY>end</HtMl>!";
+        let stripped = strip_tags_ci(mixed, &["body", "html"]);
+        assert!(matches!(stripped, Cow::Owned(_)));
+        assert_eq!(stripped.as_ref(), "hi 中文midend!");
+
+        // Tag-name prefix must not be stripped (e.g. `<bodyguard>`).
+        let prefix = "<bodyguard>keep</bodyguard><html5>ok</html5>";
+        let kept = strip_tags_ci(prefix, &["body", "html"]);
+        assert!(matches!(kept, Cow::Borrowed(_)));
+        assert_eq!(kept.as_ref(), prefix);
+    }
+
+    #[test]
+    fn extract_body_and_head_skip_script_and_comment_decoys() {
+        let html = concat!(
+            "<!DOCTYPE html><HTML lang=\"en\"><HEAD>",
+            "<!-- <body>fake</body> -->",
+            "<script>var s = '<body data-fake>x</body>';</script>",
+            "<TITLE>Demo</TITLE></HEAD>",
+            "<BODY class=\"main\"><p>real 日本語</p></BODY></HTML>"
+        );
+        let head = extract_head_inner(html).expect("head must exist");
+        assert!(head.contains("<TITLE>Demo</TITLE>"));
+        assert!(find_tag_ci(&head, "<title", 0).is_some());
+        let body = extract_body_content(html);
+        assert_eq!(body, "<p>real 日本語</p>");
+        assert_eq!(
+            parse_open_tag_attrs(html, "html"),
+            vec![("lang".to_string(), "en".to_string())]
+        );
+        assert_eq!(
+            parse_open_tag_attrs(html, "body"),
+            vec![("class".to_string(), "main".to_string())]
+        );
+    }
 }

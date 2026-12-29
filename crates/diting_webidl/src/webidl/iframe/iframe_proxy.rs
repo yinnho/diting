@@ -27,7 +27,8 @@ fn live_win_from_holder<'s>(
     holder: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Object>> {
     if let Some(el) = idx_obj(scope, holder, 1)
-        && let Some(w) = prop_obj(scope, el, "_iframeWin")
+        && let Some(w) = priv_get_obj(scope, el, b"diting#iframeWin")
+            .or_else(|| prop_obj(scope, el, "_iframeWin"))
     {
         return Some(w);
     }
@@ -39,21 +40,49 @@ fn holder_is_same_origin(
     global: Local<'_, v8::Object>,
     holder: Local<'_, v8::Array>,
 ) -> bool {
+    let cur_win = live_win_from_holder(scope, holder);
+    holder_is_same_origin_with_win(scope, global, holder, cur_win)
+}
+
+fn holder_is_same_origin_with_win(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    holder: Local<'_, v8::Array>,
+    cur_win: Option<Local<'_, v8::Object>>,
+) -> bool {
     if let Some(el) = idx_obj(scope, holder, 1) {
-        if prop_bool(scope, el, "_iframeBlocked") {
+        if crate::webidl::core::v8_util::priv_get_bool(scope, el, b"diting#iframeBlocked") {
             return false;
         }
-        if let Some(inc) = super::iframe_nav::active_incumbent_window(scope, global)
-            && (holder
+        let inc = super::iframe_nav::active_incumbent_window(scope, global);
+        if let Some(inc) = inc {
+            if holder
                 .get_index(scope, 0)
                 .is_some_and(|p| inc.strict_equals(p))
-                || live_win_from_holder(scope, holder).is_some_and(|w| inc.strict_equals(w.into())))
+                || cur_win.is_some_and(|w| inc.strict_equals(w.into()))
+            {
+                return true;
+            }
+        } else if let Some(w) = cur_win
+            && crate::dom_wrapper::iframe_fast_is_win_xo_or_sb(scope, w) == Some(false)
+            && !super::iframe_context::any_iframe_domain_set(scope)
+            && priv_get_obj(scope, el, b"diting#iframeWin")
+                .is_some_and(|ew| ew.strict_equals(w.into()))
+            && let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+            && nid >= 0
+            && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                h.is_connected(nid) && !h.has_attribute(nid, "sandbox")
+            }) == Some(true)
+            && crate::dom_wrapper::cached_main_doc_fast(scope).is_some_and(|md| {
+                let dk = crate::webidl::core::v8_util::istr(scope, b"_domainSet");
+                md.has_own_property(scope, dk.into()) != Some(true)
+            })
         {
             return true;
         }
         return is_same_origin_frame(scope, global, el);
     }
-    let Some(target_win) = live_win_from_holder(scope, holder) else {
+    let Some(target_win) = cur_win else {
         return false;
     };
     let caller_win = super::iframe_nav::active_incumbent_window(scope, global)
@@ -261,7 +290,7 @@ webidl_cb!(pub(crate) fn cb_xo_loc_trap(scope, global, args, mut rv) -> Option<(
                 rv.set_undefined();
                 return None;
             }
-            if let Some(ps) = prop_str.as_deref() {
+            if let Some(ps) = prop_str {
                 if ps == "replace" {
                     rv_opt(
                         &mut rv,
@@ -384,18 +413,25 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
     let holder = idx_arr(scope, cfg, 1)?;
     let op = idx_i32(scope, cfg, 2).unwrap_or(-1);
     let prop = args.get(1);
-    let prop_str = if prop.is_string() {
-        Some(prop.to_rust_string_lossy(scope))
+    let mut prop_buf = [0u8; 48];
+    let prop_owned;
+    let prop_str: Option<&str> = if let Ok(s) = Local::<v8::String>::try_from(prop) {
+        if let Some(fast) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut prop_buf) {
+            Some(fast)
+        } else {
+            prop_owned = s.to_rust_string_lossy(scope);
+            Some(prop_owned.as_str())
+        }
     } else {
         None
     };
     let cur_win = live_win_from_holder(scope, holder);
-    let same_origin = holder_is_same_origin(scope, global, holder);
+    let same_origin = holder_is_same_origin_with_win(scope, global, holder, cur_win);
 
     if same_origin {
         let Some(cur_win) = cur_win else {
             match op {
-                0 => match prop_str.as_deref() {
+                0 => match prop_str {
                     Some("closed") => rv.set_bool(true),
                     Some("window" | "self" | "frames" | "globalThis") => {
                         rv_opt(&mut rv, holder.get_index(scope, 0));
@@ -406,7 +442,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 },
                 1 => rv.set_bool(true),
                 2 => rv.set_bool(matches!(
-                    prop_str.as_deref(),
+                    prop_str,
                     Some("closed" | "window" | "self" | "frames" | "globalThis" | "length")
                 )),
                 3 => rv.set_undefined(),
@@ -416,21 +452,20 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
             }
             return None;
         };
+        if op == 0
+            && matches!(prop_str, Some("window" | "self" | "frames" | "globalThis"))
+            && let Some(p) = holder.get_index(scope, 0)
+        {
+            rv.set(p);
+            return None;
+        }
         let child_g = super::iframe_context::child_global_for_win(scope, global, cur_win);
         let t = child_g.unwrap_or(cur_win);
         match op {
             0 => {
-                if matches!(
-                    prop_str.as_deref(),
-                    Some("window" | "self" | "frames" | "globalThis")
-                )
-                    && let Some(p) = holder.get_index(scope, 0) {
-                        rv.set(p);
-                        return None;
-                    }
                 if child_g.is_some()
                     && matches!(
-                        prop_str.as_deref(),
+                        prop_str,
                         Some("addEventListener" | "removeEventListener" | "dispatchEvent" | "when")
                     )
                 {
@@ -445,7 +480,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                         }
                 }
                 if let Some(v) = t.get(scope, prop) {
-                    if child_g.is_some() && prop_str.as_deref() == Some("eval")
+                    if child_g.is_some() && prop_str == Some("eval")
                         && let (Some(orig_e), Some(inc_e)) = (
                             crate::webidl::core::v8_util::priv_get(
                                 scope,
@@ -464,9 +499,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                             }
                     if child_g.is_none()
                         && v.is_function()
-                        && prop_str
-                            .as_deref()
-                            .is_some_and(should_bind_window_proxy_method)
+                        && prop_str.is_some_and(should_bind_window_proxy_method)
                         && let Some(f) = as_obj(v)
                             && let Some(bound) = call_method(scope, f, "bind", &[cur_win.into()]) {
                                 rv.set(bound);
@@ -476,7 +509,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 }
             }
             1 => {
-                if prop_str.as_deref() == Some("location")
+                if prop_str == Some("location")
                     && let Some(loc) = prop_obj(scope, cur_win, "location") {
                         let hk = crate::webidl::fetch::blob_form::v8_str(scope, "href");
                         let ok = loc.set(scope, hk.into(), args.get(2)).unwrap_or(false);
@@ -511,7 +544,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                     });
                     if let Some(dobj) = desc {
                         if matches!(
-                            prop_str.as_deref(),
+                            prop_str,
                             Some("window" | "self" | "frames" | "globalThis")
                         )
                             && let Some(p) = holder.get_index(scope, 0) {
@@ -525,7 +558,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 rv.set_undefined();
             }
             4 => {
-                if prop_str.as_deref().is_some_and(is_protected_window_prop) {
+                if prop_str.is_some_and(is_protected_window_prop) {
                     rv.set_bool(false);
                     return None;
                 }
@@ -553,7 +586,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
             }
             5 => {
                 if matches!(
-                    prop_str.as_deref(),
+                    prop_str,
                     Some("window" | "document" | "location" | "top")
                 ) {
                     rv.set_bool(false);
@@ -606,7 +639,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 rv.set_undefined();
                 return None;
             }
-            if let Some(ps) = prop_str.as_deref() {
+            if let Some(ps) = prop_str {
                 if ps == "then" {
                     rv.set_undefined();
                     return None;
@@ -785,7 +818,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
             throw_xo_sec_err(scope, global);
         }
         1 => {
-            if prop_str.as_deref() == Some("location") {
+            if prop_str == Some("location") {
                 if let Some(t) = cur_win
                     && let Some(loc) = prop_obj(scope, t, "location") {
                         set_prop(scope, loc, "href", args.get(2));
@@ -797,7 +830,6 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
         }
         2 => {
             let ok = prop_str
-                .as_deref()
                 .map(|ps| {
                     is_ascii_digits(ps)
                         || is_xo_allowed(ps)
@@ -813,7 +845,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 rv.set_undefined();
                 return None;
             }
-            if let Some(ps) = prop_str.as_deref()
+            if let Some(ps) = prop_str
                 && is_xo_allowed(ps) {
                     let desc = v8::Object::new(scope);
                     let tr = v8::Boolean::new(scope, true);

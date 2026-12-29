@@ -245,6 +245,20 @@ pub(crate) fn mo_has_observer_on_chain(core: &DomCore, dom: &DomTree, target: No
     false
 }
 
+/// O(1) check whether any active `MutationObserver` in `core` watches
+/// `"attributes"` mutations (allowing same-value `setAttribute` no-ops even
+/// when a `childList`-only observer is registered).
+#[inline]
+pub(crate) fn mo_has_attribute_observer(core: &DomCore) -> bool {
+    if !core.has_mo.get() {
+        return false;
+    }
+    let reg = core.mo_registry.borrow();
+    reg.observers.iter().any(|(_, obs)| {
+        !(obs.signal_only && obs.dirty) && obs.targets.iter().any(|t| t.options.attributes)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mo_notify(
     core: &DomCore,
@@ -258,6 +272,9 @@ pub(crate) fn mo_notify(
     prev: i32,
     next: i32,
 ) -> bool {
+    if !core.has_mo.get() {
+        return false;
+    }
     let target = NodeId::new(target);
     let added_ids: Vec<NodeId> = added
         .iter()
@@ -341,7 +358,12 @@ pub(crate) fn mo_emit_with_ns(
         return false;
     }
     let norm_ns = attr_ns.filter(|s| !s.is_empty());
-    let mut chain: Option<Vec<NodeId>> = None;
+    let is_child_list = kind_static == "childList";
+    let is_attrs = kind_static == "attributes";
+    let mut chain_ready = false;
+    let mut chain_stack = [target; 64];
+    let mut chain_len = 0usize;
+    let mut chain_overflow: Option<Vec<NodeId>> = None;
     let mut matched_any = false;
     let mut any_transients = false;
     let seq = reg.seq.get();
@@ -353,33 +375,56 @@ pub(crate) fn mo_emit_with_ns(
         let mut wants_old = false;
         let mut new_transients: Vec<MoTarget> = Vec::new();
         for t in &obs.targets {
+            // Check kind + attributeFilter BEFORE walking DOM ancestors so e.g.
+            // `childList`-only observers never walk ancestors during `setAttribute`.
+            let wants = if is_attrs {
+                t.options.attributes
+                    && match (&t.options.attribute_filter, attr_name) {
+                        (Some(f), Some(a)) => norm_ns.is_none() && f.iter().any(|x| x == a),
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    }
+            } else if is_child_list {
+                t.options.child_list
+            } else {
+                t.options.character_data
+            };
+            let need_transients =
+                !obs.signal_only && is_child_list && !removed.is_empty() && t.options.subtree;
+            if !wants && !need_transients {
+                continue;
+            }
             let direct = t.nid == target;
             let in_subtree = if !direct && t.options.subtree {
-                if chain.is_none() {
-                    let mut v = Vec::new();
-                    let max_anc = dom.node_slot_count().saturating_add(1);
-                    let mut cur = dom.get_node(target).and_then(|n| n.parent);
+                if !chain_ready {
+                    chain_ready = true;
+                    let rv = dom.read_view();
+                    let max_anc = rv.node_slot_count().saturating_add(1);
+                    let mut cur = rv.get(target).and_then(|n| n.parent);
+                    let mut total = 0usize;
                     while let Some(p) = cur {
-                        if v.len() >= max_anc {
+                        if total >= max_anc {
                             break;
                         }
-                        v.push(p);
-                        cur = dom.get_node(p).and_then(|n| n.parent);
+                        if chain_len < chain_stack.len() {
+                            chain_stack[chain_len] = p;
+                            chain_len += 1;
+                        } else {
+                            chain_overflow.get_or_insert_with(Vec::new).push(p);
+                        }
+                        total += 1;
+                        cur = rv.get(p).and_then(|n| n.parent);
                     }
-                    chain = Some(v);
                 }
-                chain.as_ref().unwrap().contains(&t.nid)
+                chain_stack[..chain_len].contains(&t.nid)
+                    || chain_overflow.as_ref().is_some_and(|v| v.contains(&t.nid))
             } else {
                 false
             };
             if !direct && !in_subtree {
                 continue;
             }
-            if !obs.signal_only
-                && kind_static == "childList"
-                && !removed.is_empty()
-                && t.options.subtree
-            {
+            if need_transients {
                 for &rem in removed {
                     if !obs.targets.iter().any(|et| et.nid == rem)
                         && !new_transients.iter().any(|nt| nt.nid == rem)
@@ -393,18 +438,6 @@ pub(crate) fn mo_emit_with_ns(
                     }
                 }
             }
-            let wants = match kind_static {
-                "attributes" => {
-                    t.options.attributes
-                        && match (&t.options.attribute_filter, attr_name) {
-                            (Some(f), Some(a)) => norm_ns.is_none() && f.iter().any(|x| x == a),
-                            (Some(_), None) => false,
-                            (None, _) => true,
-                        }
-                }
-                "characterData" => t.options.character_data,
-                _ => t.options.child_list,
-            };
             if !wants {
                 continue;
             }
@@ -412,10 +445,10 @@ pub(crate) fn mo_emit_with_ns(
             if obs.signal_only {
                 break;
             }
-            match kind_static {
-                "attributes" if t.options.attribute_old_value => wants_old = true,
-                "characterData" if t.options.character_data_old_value => wants_old = true,
-                _ => {}
+            if (is_attrs && t.options.attribute_old_value)
+                || (!is_attrs && !is_child_list && t.options.character_data_old_value)
+            {
+                wants_old = true;
             }
         }
         if !new_transients.is_empty() {

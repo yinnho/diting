@@ -6,7 +6,7 @@
 //! helpers.
 
 mod run_flush;
-pub(crate) use run_flush::{RunOwner, RunSeg, flush_run_into};
+pub(crate) use run_flush::{ChildKind, RunOwner, RunSeg, classify_child, flush_run_into};
 
 use std::collections::HashMap;
 
@@ -79,6 +79,12 @@ pub(crate) fn build_element<S: StyleLookup>(
     )
 }
 
+#[derive(Clone, Copy)]
+struct BuildFlags {
+    page_has_floats: bool,
+    track_floats: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_element_with_flags<S: StyleLookup>(
     tree: &DomTree,
@@ -94,6 +100,10 @@ pub(crate) fn build_element_with_flags<S: StyleLookup>(
     page_has_floats: bool,
 ) -> Option<diting_taffy::tree::NodeId> {
     let base_depth = BUILD_DEPTH.with(|d| d.get());
+    let flags = BuildFlags {
+        page_has_floats,
+        track_floats: page_has_floats || float_flow::wrap_all() || float_flow::in_env(),
+    };
     build_element_with_ctx(
         tree,
         id,
@@ -108,7 +118,7 @@ pub(crate) fn build_element_with_flags<S: StyleLookup>(
         None,
         false,
         base_depth,
-        page_has_floats,
+        flags,
         None,
     )
 }
@@ -128,7 +138,7 @@ fn build_element_with_ctx<S: StyleLookup>(
     parent_ctx: Option<(NodeId, ResolvedTextCtx)>,
     skip_blockify_check: bool,
     depth: usize,
-    page_has_floats: bool,
+    flags: BuildFlags,
     known: Option<(&ComputedStyle, Option<NodeId>, bool)>,
 ) -> Option<diting_taffy::tree::NodeId> {
     if depth >= MAX_BUILD_DEPTH {
@@ -137,7 +147,11 @@ fn build_element_with_ctx<S: StyleLookup>(
     // The float environment is a parent-to-child fact: inner reads what
     // the parent decided for THIS element and re-sets it for its own
     // children — restored here so a later sibling never inherits it.
-    let env_saved = float_flow::in_env();
+    let env_saved = if flags.track_floats {
+        float_flow::in_env()
+    } else {
+        false
+    };
     let node = build_element_inner(
         tree,
         id,
@@ -152,12 +166,20 @@ fn build_element_with_ctx<S: StyleLookup>(
         parent_ctx,
         skip_blockify_check,
         depth + 1,
-        page_has_floats,
+        flags,
         known,
     );
-    float_flow::set_env(env_saved);
+    if flags.track_floats {
+        float_flow::set_env(env_saved);
+    }
     let node = node?;
-    append_pseudo_leaves(tree, id, styles, node, fonts, taffy_tree);
+    let has_pseudos = match known {
+        Some((st, _, _)) => st.pseudos.is_some(),
+        None => styles.get_style(&id).is_some_and(|s| s.pseudos.is_some()),
+    };
+    if has_pseudos {
+        append_pseudo_leaves(tree, id, styles, node, fonts, taffy_tree);
+    }
     Some(node)
 }
 
@@ -178,7 +200,7 @@ fn build_flattened_inline_children<S: StyleLookup>(
     meta: &mut TableBuildMeta,
     parent_ctx: Option<(NodeId, ResolvedTextCtx)>,
     depth: usize,
-    page_has_floats: bool,
+    flags: BuildFlags,
     known_style: Option<&ComputedStyle>,
     known_parent: Option<Option<NodeId>>,
 ) -> Option<Vec<diting_taffy::tree::NodeId>> {
@@ -196,17 +218,22 @@ fn build_flattened_inline_children<S: StyleLookup>(
     if child_ids.is_empty() {
         return Some(Vec::new());
     }
-    let env_saved = float_flow::in_env();
-    let wrap_v2 = float_flow::wrap_all()
-        && float_flow::eligible_with_display(
-            tree,
-            styles,
-            id,
-            raw_style,
-            CssDisplay::Inline,
-            &child_ids,
-        );
-    float_flow::set_env(wrap_v2);
+    let (env_saved, wrap_v2) = if flags.track_floats {
+        let saved = float_flow::in_env();
+        let w = float_flow::wrap_all()
+            && float_flow::eligible_with_display(
+                tree,
+                styles,
+                id,
+                raw_style,
+                CssDisplay::Inline,
+                &child_ids,
+            );
+        float_flow::set_env(w);
+        (saved, w)
+    } else {
+        (false, false)
+    };
     let mut direct: Vec<diting_taffy::tree::NodeId> = Vec::new();
     let mut run: Vec<RunSeg> = Vec::new();
     let mut run_clip: Option<NodeId> = None;
@@ -246,7 +273,7 @@ fn build_flattened_inline_children<S: StyleLookup>(
         &mut run,
         &mut run_clip,
         depth + 1,
-        page_has_floats,
+        flags,
     );
     flush_run_into(
         tree,
@@ -260,90 +287,10 @@ fn build_flattened_inline_children<S: StyleLookup>(
         run_wrappers,
         run_clip.take(),
     );
-    float_flow::set_env(env_saved);
-    Some(direct)
-}
-
-struct ChildKind<'a> {
-    is_text: bool,
-    is_br: bool,
-    is_replaced: bool,
-    is_q: bool,
-    is_button: bool,
-    parent: Option<NodeId>,
-    text: Option<String>,
-    style: Option<&'a ComputedStyle>,
-    display: Option<CssDisplay>,
-    inline_level: bool,
-    out_of_flow: bool,
-}
-
-fn classify_child<'a, S: StyleLookup>(
-    tree: &DomTree,
-    child: NodeId,
-    styles: &'a S,
-) -> ChildKind<'a> {
-    let (is_text, is_br, is_replaced, is_q, is_noscript, is_button, parent, text) = tree
-        .with_node(child, |n| {
-            if n.is_text() {
-                (
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    n.parent,
-                    Some(n.text_content_of_text_node().unwrap_or("").to_string()),
-                )
-            } else if let Some(e) = n.as_element() {
-                let s = e.local.as_str();
-                (
-                    false,
-                    s == "br",
-                    is_replaced_tag(s),
-                    s == "q",
-                    s == "noscript" && &*e.ns == "http://www.w3.org/1999/xhtml",
-                    s == "button",
-                    n.parent,
-                    None,
-                )
-            } else {
-                (false, false, false, false, false, false, n.parent, None)
-            }
-        })
-        .unwrap_or((false, false, false, false, false, false, None, None));
-    let style = styles.get_style(&child);
-    let display = if is_noscript {
-        Some(CssDisplay::None)
-    } else {
-        style.and_then(|s| s.display).or(if is_text {
-            Some(CssDisplay::Inline)
-        } else {
-            Some(CssDisplay::Block)
-        })
-    };
-    let inline_level =
-        matches!(display, Some(CssDisplay::Inline)) && style.is_none_or(|s| s.float_side.is_none());
-    let out_of_flow = style.is_some_and(|s| {
-        matches!(
-            s.position,
-            Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
-        )
-    });
-    ChildKind {
-        is_text,
-        is_br,
-        is_replaced,
-        is_q,
-        is_button,
-        parent,
-        text,
-        style,
-        display,
-        inline_level,
-        out_of_flow,
+    if flags.track_floats {
+        float_flow::set_env(env_saved);
     }
+    Some(direct)
 }
 
 #[inline(never)]
@@ -392,7 +339,10 @@ pub(crate) fn build_flow_children<S: StyleLookup>(
         run,
         run_clip,
         base_depth,
-        true,
+        BuildFlags {
+            page_has_floats: true,
+            track_floats: true,
+        },
     );
 }
 
@@ -414,7 +364,7 @@ fn build_flow_children_inner<S: StyleLookup>(
     run: &mut Vec<RunSeg>,
     run_clip: &mut Option<NodeId>,
     depth: usize,
-    page_has_floats: bool,
+    flags: BuildFlags,
 ) {
     let (font_size, lh_elem, atomic_container, float_host, wrap_v2, parent_ctx, owner_id) =
         match owner {
@@ -438,7 +388,21 @@ fn build_flow_children_inner<S: StyleLookup>(
                 font_size, lh_elem, ..
             } => (font_size, lh_elem, false, false, false, None, None),
         };
-    for &child in child_ids {
+    let owner_ws_can_drop_empty = match owner {
+        RunOwner::Element {
+            eff_display,
+            elem_ctx,
+            ..
+        } => {
+            eff_display != CssDisplay::Inline
+                && !elem_ctx.white_space.preserves_spaces()
+                && !elem_ctx.white_space.preserves_newlines()
+        }
+        RunOwner::AnonymousColumn { container_ws, .. } => {
+            !container_ws.preserves_spaces() && !container_ws.preserves_newlines()
+        }
+    };
+    for (idx, &child) in child_ids.iter().enumerate() {
         let ChildKind {
             is_text,
             is_br,
@@ -451,7 +415,14 @@ fn build_flow_children_inner<S: StyleLookup>(
             display: child_display,
             inline_level,
             out_of_flow,
-        } = classify_child(tree, child, styles);
+        } = classify_child(
+            tree,
+            child,
+            styles,
+            owner_ws_can_drop_empty && run.is_empty(),
+            atomic_container,
+            child_ids.get(idx + 1).copied(),
+        );
         if !is_text && child_display == Some(CssDisplay::None) {
             continue;
         } // hidden: no box, must not cut the run
@@ -606,7 +577,7 @@ fn build_flow_children_inner<S: StyleLookup>(
                 parent_ctx,
                 false,
                 depth,
-                page_has_floats,
+                flags,
                 child_style.map(|s| (s, child_parent, is_button)),
             ) {
                 run.push(RunSeg::Nodes(vec![sub]));
@@ -631,7 +602,7 @@ fn build_flow_children_inner<S: StyleLookup>(
                     meta,
                     parent_ctx,
                     depth,
-                    page_has_floats,
+                    flags,
                     child_style,
                     Some(child_parent),
                 )
@@ -650,7 +621,7 @@ fn build_flow_children_inner<S: StyleLookup>(
                     parent_ctx,
                     true,
                     depth,
-                    page_has_floats,
+                    flags,
                     child_style.map(|s| (s, child_parent, is_button)),
                 )
                 .map(|sub| {
@@ -671,7 +642,8 @@ fn build_flow_children_inner<S: StyleLookup>(
                     );
                 }
                 // #313: a pre* inline among OTHER content beside a float explodes at hard breaks.
-                let explode = owner_id.is_some()
+                let explode = flags.track_floats
+                    && owner_id.is_some()
                     && (float_host || float_flow::in_env())
                     && (run.iter().any(|seg| match seg {
                         RunSeg::Text(tx, .., w, _, _) => {
@@ -885,10 +857,10 @@ fn build_flow_children_inner<S: StyleLookup>(
                 parent_ctx,
                 false,
                 depth,
-                page_has_floats,
+                flags,
                 child_style.map(|s| (s, child_parent, is_button)),
             ) {
-                if page_has_floats && owner_id.is_some() && float_flow::enabled() {
+                if flags.page_has_floats && owner_id.is_some() && float_flow::enabled() {
                     float_flow::mark(taffy_tree, node, child_style);
                 }
                 direct.push(node);
@@ -912,7 +884,7 @@ fn build_element_inner<S: StyleLookup>(
     parent_ctx: Option<(NodeId, ResolvedTextCtx)>,
     skip_blockify_check: bool,
     depth: usize,
-    page_has_floats: bool,
+    flags: BuildFlags,
     known: Option<(&ComputedStyle, Option<NodeId>, bool)>,
 ) -> Option<diting_taffy::tree::NodeId> {
     // #187: an element missing from the styles map used to fall to
@@ -997,17 +969,19 @@ fn build_element_inner<S: StyleLookup>(
     // ancestor floats a band. A static, non-floated block is such a
     // passthrough; everything else (flex/grid/table, abspos/fixed,
     // floats) starts a fresh context.
-    let in_float_env = float_flow::in_env()
+    let in_float_env = flags.track_floats
+        && float_flow::in_env()
         && eff_display == CssDisplay::Block
         && !matches!(
             raw_style.position,
             Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
         )
         && raw_style.float_side.is_none();
-    let child_ids: Vec<NodeId> = render_children_fast(tree, id);
+    let child_ids = render_children_fast(tree, id);
     let mut direct: Vec<diting_taffy::tree::NodeId> = Vec::new();
     let wrap_v2 = if child_ids.is_empty() {
-        float_flow::wrap_all()
+        flags.track_floats
+            && float_flow::wrap_all()
             && float_flow::eligible_with_display(tree, styles, id, raw_style, eff_display, &[])
     } else {
         let is_float_child = |cid: &NodeId| -> bool {
@@ -1015,8 +989,9 @@ fn build_element_inner<S: StyleLookup>(
                 .get_style(cid)
                 .is_some_and(|s| s.float_side.is_some() && s.display != Some(CssDisplay::None))
         };
-        let has_float_child = page_has_floats && child_ids.iter().any(is_float_child);
-        let wrap_v2 = (has_float_child || float_flow::wrap_all())
+        let has_float_child = flags.page_has_floats && child_ids.iter().any(is_float_child);
+        let wrap_v2 = flags.track_floats
+            && (has_float_child || float_flow::wrap_all())
             && float_flow::eligible_with_display(
                 tree,
                 styles,
@@ -1025,9 +1000,11 @@ fn build_element_inner<S: StyleLookup>(
                 eff_display,
                 &child_ids,
             );
-        // Children see the host's floats — or the environment the host itself
-        // inherited as a plain block.
-        float_flow::set_env(wrap_v2 || in_float_env);
+        if flags.track_floats {
+            // Children see the host's floats — or the environment the host itself
+            // inherited as a plain block.
+            float_flow::set_env(wrap_v2 || in_float_env);
+        }
         // #314: beside real floats a lone plain inline element mounts directly
         // (its run leaf then takes the float slots like bare text). Anywhere
         // else the wrapper keeps the span's box content-driven — its own
@@ -1113,7 +1090,7 @@ fn build_element_inner<S: StyleLookup>(
                 &mut run,
                 &mut run_clip,
                 depth,
-                page_has_floats,
+                flags,
             );
         }
         flush_run_into(
@@ -1240,7 +1217,7 @@ pub(crate) fn build_normal_sibling<S: StyleLookup>(
         inline_level,
         out_of_flow,
         ..
-    } = classify_child(tree, child, styles);
+    } = classify_child(tree, child, styles, false, atomic_container, None);
     if !is_text && child_display == Some(CssDisplay::None) {
         return;
     } // hidden: no box, must not cut the run
@@ -1369,7 +1346,10 @@ pub(crate) fn build_normal_sibling<S: StyleLookup>(
                     meta,
                     None,
                     base_depth,
-                    true,
+                    BuildFlags {
+                        page_has_floats: true,
+                        track_floats: true,
+                    },
                     child_style,
                     None,
                 )

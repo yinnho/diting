@@ -698,3 +698,86 @@ pub(super) fn band_children(
         }
     }
 }
+
+#[inline]
+pub(super) fn shared_style<'a>(
+    styles: &'a crate::style_tree::SharedStyleMap,
+    id: &NodeId,
+) -> Option<&'a diting_css::ComputedStyle> {
+    styles.get(id).map(std::sync::Arc::as_ref)
+}
+
+#[inline]
+pub(super) fn pseudo_leaf_style_shared<'a>(
+    taffy_tree: &crate::flow_tree::FlowTree<crate::text_run::TextLeaf>,
+    styles: &'a crate::style_tree::SharedStyleMap,
+    node: diting_taffy::tree::NodeId,
+) -> Option<&'a diting_css::ComputedStyle> {
+    let crate::text_run::TextLeaf::Pseudo { host, before } = taffy_tree.get_node_context(node)?
+    else {
+        return None;
+    };
+    let pp = styles.get(host)?.pseudos.as_deref()?;
+    if *before {
+        pp.before.as_ref()
+    } else {
+        pp.after.as_ref()
+    }
+}
+
+#[inline]
+pub(super) fn f32_pair_eq(a: (f32, f32), b: (f32, f32)) -> bool {
+    a.0.to_bits() == b.0.to_bits() && a.1.to_bits() == b.1.to_bits()
+}
+
+#[inline]
+pub(super) fn opt_f32_pair_eq(a: Option<(f32, f32)>, b: Option<(f32, f32)>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => f32_pair_eq(x, y),
+        _ => false,
+    }
+}
+
+#[inline]
+pub(super) fn xf_arr_eq(a: [f32; 6], b: [f32; 6]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+#[inline]
+pub(super) fn resolve_t_len(l: diting_css::Length, basis: f32) -> f32 {
+    match l {
+        diting_css::Length::Px(v) => v,
+        diting_css::Length::Percent(p) => p / 100.0 * basis,
+        diting_css::Length::Calc { percent, px } => percent / 100.0 * basis + px,
+        _ => 0.0,
+    }
+}
+
+#[inline]
+pub(super) fn is_table_row_group(dom_view: &diting_dom::DomReadView<'_>, d: NodeId) -> bool {
+    dom_view
+        .get(d)
+        .and_then(|n| n.as_element())
+        .is_some_and(|e| {
+            let l = e.local.as_str();
+            l.len() == 5
+                && (matches!(l, "tbody" | "thead" | "tfoot")
+                    || l.eq_ignore_ascii_case("tbody")
+                    || l.eq_ignore_ascii_case("thead")
+                    || l.eq_ignore_ascii_case("tfoot"))
+        })
+}
+
+#[inline]
+pub(super) fn is_positioned_style(s: &diting_css::ComputedStyle) -> bool {
+    matches!(
+        s.position,
+        Some(
+            PositionMode::Relative
+                | PositionMode::Absolute
+                | PositionMode::Fixed
+                | PositionMode::Sticky
+        )
+    )
+}

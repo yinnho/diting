@@ -569,6 +569,7 @@ pub(crate) struct DomTreeInner {
     pub(crate) within_match_cache: Option<Box<WithinMatchCache>>,
     /// The layout crate's cascade memo (opaque; see tree/caches.rs).
     style_memo: Option<Box<dyn std::any::Any>>,
+    pub(crate) fast_aux: bulk_free::DomFastAux,
 }
 
 /// Persisted rule-match state for [`DomTree::rule_match_sets_within_incremental`].
@@ -631,7 +632,7 @@ pub use dirty_bits::{
     DIRTY_ALL_MASK, DIRTY_LAYOUT_DESCENDANT, DIRTY_LAYOUT_MASK, DIRTY_LAYOUT_SELF,
     DIRTY_STYLE_DESCENDANT, DIRTY_STYLE_MASK, DIRTY_STYLE_SELF, DIRTY_STYLE_SUBTREE,
 };
-pub use fragment::BatchNode;
+pub use fragment::{BATCH_NONE, BatchNode};
 pub use read_view::DomReadView;
 pub use shadow::{
     AttachShadowError, ShadowRoot, ShadowRootFlags, ShadowRootMode, is_valid_custom_element_name,
@@ -724,6 +725,7 @@ impl DomTree {
                 within_match_dirty: MatchDirty::default(),
                 within_match_cache: None,
                 style_memo: None,
+                fast_aux: bulk_free::DomFastAux::default(),
             })),
         }
     }

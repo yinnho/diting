@@ -22,6 +22,59 @@ pub(crate) fn node_owning_doc<'s>(
     global: Local<'_, v8::Object>,
     node: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    // fast-path: non-packed / proxy nodes fall back to `nodeType` / `ownerDocument` below.
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(node) {
+        if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0 {
+            return Some(Local::new(scope, node));
+        }
+        if nid >= 0 {
+            if let Some(od) =
+                crate::webidl::core::v8_util::owner_doc_get(scope, node.into()).and_then(as_obj)
+            {
+                return Some(od);
+            }
+            let fstate = crate::webidl::dom::domcore_node::foreign_doc_state(scope, global);
+            match crate::dom_wrapper::iframe_fast_resolve_owner_doc(scope, nid, fstate) {
+                crate::dom_wrapper::FastOwnerDocResult::MainDoc => {
+                    return crate::dom_wrapper::cached_main_doc_fast(scope)
+                        .or_else(|| prop_obj(scope, global, "document"));
+                }
+                crate::dom_wrapper::FastOwnerDocResult::ForeignDoc(doc) => return Some(doc),
+                crate::dom_wrapper::FastOwnerDocResult::Slow {
+                    top_nid,
+                    saw_doc: false,
+                    start_is_doc_root: false,
+                    iframe_root_needs_doc: false,
+                } => {
+                    let top_has_explicit = top_nid != nid
+                        && crate::dom_wrapper::wrapper_get_fast(scope, top_nid).is_some_and(|w| {
+                            crate::webidl::core::v8_util::owner_doc_get(scope, w.into()).is_some()
+                        });
+                    if !top_has_explicit {
+                        let rid = crate::dom_wrapper::node_creation_realm(scope, nid);
+                        if rid != 0
+                            && let Some(doc) =
+                                crate::dom_wrapper::iframe_fast_doc_for_rid(scope, rid)
+                        {
+                            return Some(doc);
+                        }
+                        if rid == 0
+                            && fstate == Some(crate::webidl::dom::domcore_node::FOREIGN_DOC_NONE)
+                        {
+                            return crate::dom_wrapper::cached_main_doc_fast(scope)
+                                .or_else(|| prop_obj(scope, global, "document"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if crate::webidl::core::v8_util::priv_has(scope, node, b"diting#iframeEl")
+        || crate::dom_wrapper::cached_main_doc_fast(scope)
+            .is_some_and(|md| md.strict_equals(node.into()))
+    {
+        return Some(Local::new(scope, node));
+    }
     if prop_i32(scope, node, "nodeType") == Some(9) {
         return Some(Local::new(scope, node));
     }

@@ -3,8 +3,10 @@
 use std::borrow::Cow;
 
 use super::event_target::{
-    E_CAPTURE, E_CB, E_INCUMBENT, E_ON_PROP, E_ONCE, E_PASSIVE, E_REMOVED, flag, handler_incumbent,
-    hook_fn, list, private, receiver, remove_entry, s, store, throw_dom, throw_type,
+    E_CAPTURE, E_CB, E_INCUMBENT, E_ON_PROP, E_ONCE, E_PASSIVE, E_REMOVED, F_CAPTURE, F_HAS_INC,
+    F_ONCE, F_PASSIVE, F_REMOVED, ListenerSnap, flag, handler_incumbent, hook_fn, intern_ascii_ty,
+    list, private, receiver, remove_entry, s, skip_fallback_handler_fast, store, throw_dom,
+    throw_type,
 };
 use super::event_target_cdp::maybe_pause_event_listener;
 use crate::webidl::core::v8_util::{istr, priv_get_bool};
@@ -476,63 +478,6 @@ fn inline_handler_key_fast(ty_s: &str) -> Option<Cow<'static, str>> {
     Some(Cow::Borrowed(k))
 }
 
-enum ListenerSnap<'a> {
-    Empty,
-    Inline([Local<'a, v8::Array>; 4], usize),
-    Heap(Vec<Local<'a, v8::Array>>),
-}
-
-impl<'a> ListenerSnap<'a> {
-    #[inline]
-    fn as_slice(&self) -> &[Local<'a, v8::Array>] {
-        match self {
-            Self::Empty => &[],
-            Self::Inline(arr, len) => &arr[..*len],
-            Self::Heap(v) => v.as_slice(),
-        }
-    }
-
-    #[inline]
-    fn collect(
-        scope: &mut v8::PinScope<'a, '_>,
-        l: Local<'a, v8::Array>,
-        n: u32,
-        skip_fb: bool,
-        cap: bool,
-    ) -> Option<(Self, bool)> {
-        let get_arr = |sc: &mut v8::PinScope<'a, '_>, i: u32| {
-            l.get_index(sc, i)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        };
-        if n == 1 {
-            let Some(arr) = get_arr(scope, 0) else {
-                return (!skip_fb).then_some((Self::Empty, false));
-            };
-            if skip_fb && (flag(scope, arr, E_REMOVED) || flag(scope, arr, E_CAPTURE) != cap) {
-                return None;
-            }
-            return Some((Self::Inline([arr, arr, arr, arr], 1), skip_fb));
-        }
-        if n <= 4 {
-            let (mut count, mut arrs) = (0usize, None);
-            for i in 0..n {
-                if let Some(arr) = get_arr(scope, i) {
-                    arrs.get_or_insert([arr, arr, arr, arr])[count] = arr;
-                    count += 1;
-                }
-            }
-            return Some((arrs.map_or(Self::Empty, |a| Self::Inline(a, count)), false));
-        }
-        let mut v = Vec::with_capacity(n as usize);
-        for i in 0..n {
-            if let Some(arr) = get_arr(scope, i) {
-                v.push(arr);
-            }
-        }
-        Some((Self::Heap(v), false))
-    }
-}
-
 fn legacy_event_type_alias(ty: &str) -> Option<&'static str> {
     match ty {
         "animationstart" => Some("webkitAnimationStart"),
@@ -672,9 +617,9 @@ pub(super) fn invoke<'a>(
         any_listener_ran,
     );
     if !found
+        && let Some(legacy) = legacy_event_type_alias(ctx.ty_s)
         && ev.truthy(scope, S_TRUSTED)
         && !ev.truthy(scope, S_IMMEDIATE)
-        && let Some(legacy) = legacy_event_type_alias(ctx.ty_s)
     {
         let legacy_ty = s(scope, legacy);
         let legacy_on_key = inline_handler_key_fast(legacy);
@@ -736,7 +681,7 @@ fn invoke_for_type<'a>(
     let skip_fallback_handler = capture_pass
         || (native_hooks
             && !legacy_on_handler
-            && event_hooks::eh_definitely_no_handler_fast(
+            && skip_fallback_handler_fast(
                 scope,
                 global_for_ty,
                 target,
@@ -764,9 +709,13 @@ fn invoke_for_type<'a>(
     let snap_slice = snapshot.as_slice();
     if skip_fallback_handler
         && !first_entry_verified
-        && !snap_slice
-            .iter()
-            .any(|&e| !flag(scope, e, E_REMOVED) && flag(scope, e, E_CAPTURE) == capture_pass)
+        && !snap_slice.iter().any(|&(e, f)| {
+            if f >= 0 {
+                (f & F_REMOVED) == 0 && ((f & F_CAPTURE) != 0) == capture_pass
+            } else {
+                !flag(scope, e, E_REMOVED) && flag(scope, e, E_CAPTURE) == capture_pass
+            }
+        })
     {
         return false;
     }
@@ -784,7 +733,7 @@ fn invoke_for_type<'a>(
         let has_synced_on_prop = !legacy_on_handler
             && snap_slice
                 .iter()
-                .any(|&e| flag(scope, e, E_ON_PROP) && !flag(scope, e, E_REMOVED));
+                .any(|&(e, f)| f < 0 && flag(scope, e, E_ON_PROP) && !flag(scope, e, E_REMOVED));
         let fallback_handler = if has_synced_on_prop {
             None
         } else if native_hooks {
@@ -890,21 +839,42 @@ fn invoke_for_type<'a>(
             | PathTargetKind::MainWin
             | PathTargetKind::IframeDoc
     );
-    for (entry_idx, &e) in snap_slice.iter().enumerate() {
-        if !(entry_idx == 0 && first_entry_verified)
-            && (flag(scope, e, E_REMOVED) || flag(scope, e, E_CAPTURE) != capture_pass)
-        {
-            continue;
-        }
-        let is_on_prop = flag(scope, e, E_ON_PROP);
-        if is_on_prop && legacy_on_handler {
-            continue;
-        }
+    for (entry_idx, &(e, f)) in snap_slice.iter().enumerate() {
+        let (is_on_prop, is_once, passive, has_inc) = if f >= 0 {
+            let removed = (f & F_REMOVED) != 0
+                || ((entry_idx > 0 || !skip_fallback_handler)
+                    && *any_listener_ran
+                    && flag(scope, e, E_REMOVED));
+            if removed || ((f & F_CAPTURE) != 0) != capture_pass {
+                continue;
+            }
+            (
+                false,
+                (f & F_ONCE) != 0,
+                (f & F_PASSIVE) != 0,
+                (f & F_HAS_INC) != 0,
+            )
+        } else {
+            if !(entry_idx == 0 && first_entry_verified)
+                && (flag(scope, e, E_REMOVED) || flag(scope, e, E_CAPTURE) != capture_pass)
+            {
+                continue;
+            }
+            let op = flag(scope, e, E_ON_PROP);
+            if op && legacy_on_handler {
+                continue;
+            }
+            (
+                op,
+                !op && flag(scope, e, E_ONCE),
+                flag(scope, e, E_PASSIVE),
+                true,
+            )
+        };
         found_listener = true;
-        if !is_on_prop && flag(scope, e, E_ONCE) {
+        if is_once {
             remove_entry_by(scope, target, ty, e);
         }
-        let passive = flag(scope, e, E_PASSIVE);
         if passive {
             ev.set_bool(scope, S_PASSIVE, true);
         }
@@ -929,16 +899,19 @@ fn invoke_for_type<'a>(
             }
             continue;
         }
-        let inc_override = e
-            .get_index(scope, E_INCUMBENT)
-            .filter(|v| v.is_object() && !v.is_null())
-            .or_else(|| {
-                if !ctx.has_stamped_incumbent && !*any_listener_ran && dom_or_main_kind {
-                    None
-                } else {
-                    cb_obj_opt.and_then(|co| handler_incumbent(scope, co, target))
-                }
-            });
+        let inc_override = if has_inc {
+            e.get_index(scope, E_INCUMBENT)
+                .filter(|v| v.is_object() && !v.is_null())
+        } else {
+            None
+        }
+        .or_else(|| {
+            if !ctx.has_stamped_incumbent && !*any_listener_ran && dom_or_main_kind {
+                None
+            } else {
+                cb_obj_opt.and_then(|co| handler_incumbent(scope, co, target))
+            }
+        });
         let prev_inc = push_incumbent_override(scope, global, &mut inc_priv, inc_override);
         let saved_ev = cb_obj_opt
             .and_then(|_| push_cb_win_event(scope, ctx, step.hide_win_event, cb_iwin, ev.obj));
@@ -1006,7 +979,7 @@ fn invoke_for_type<'a>(
             diting_runtime::vm::perform_current_microtask_checkpoint(scope);
             restore_incumbent_override(scope, global, prev_mt);
         }
-        if ev.truthy(scope, S_IMMEDIATE) {
+        if entry_idx + 1 < snap_slice.len() && ev.truthy(scope, S_IMMEDIATE) {
             break;
         }
     }
@@ -1101,6 +1074,7 @@ pub(super) fn dispatch_direct<'a>(
             ty_cow = ty.to_rust_cow_lossy(scope, &mut ty_buf);
             ty_cow.as_ref()
         };
+    let ty = intern_ascii_ty(scope, ty, ty_s);
     let is_trusted = ev.truthy(scope, S_TRUSTED);
 
     // Inline pre-dispatch DOM/CSS state hook (replaces `cb_dispatch_event_state_hook`).
@@ -1328,59 +1302,66 @@ pub(super) fn dispatch_direct<'a>(
             } else {
                 path.len()
             };
-            let mut fire = |sc: &mut v8::PinScope<'a, '_>, idx: usize, phase: i32, cap: bool| {
-                let cur = if used_fast_path {
-                    resolve_lazy_target(
-                        sc,
-                        global,
-                        lazy_objs[idx],
-                        raw_nids.get(idx).copied(),
-                        any_listener_ran,
-                        cap,
-                        on_key,
-                    )
-                } else {
-                    Some(path[idx])
+            let mut stopped = ev.truthy(scope, S_STOPPED);
+            let mut fire =
+                |sc: &mut v8::PinScope<'a, '_>, idx: usize, phase: i32, cap: bool| -> bool {
+                    let cur = if used_fast_path {
+                        resolve_lazy_target(
+                            sc,
+                            global,
+                            lazy_objs[idx],
+                            raw_nids.get(idx).copied(),
+                            any_listener_ran,
+                            cap,
+                            on_key,
+                        )
+                    } else {
+                        Some(path[idx])
+                    };
+                    if let Some(cur) = cur {
+                        let prev_ran = any_listener_ran;
+                        invoke(
+                            sc,
+                            dctx,
+                            &ev,
+                            cur,
+                            kinds[idx],
+                            None,
+                            -1,
+                            &mut lazy_path,
+                            phase,
+                            cap,
+                            false,
+                            &mut host_empty_stack,
+                            &mut active_cache,
+                            &mut any_listener_ran,
+                        );
+                        if any_listener_ran || prev_ran {
+                            return ev.truthy(sc, S_STOPPED);
+                        }
+                    }
+                    false
                 };
-                if let Some(cur) = cur {
-                    invoke(
-                        sc,
-                        dctx,
-                        &ev,
-                        cur,
-                        kinds[idx],
-                        None,
-                        -1,
-                        &mut lazy_path,
-                        phase,
-                        cap,
-                        false,
-                        &mut host_empty_stack,
-                        &mut active_cache,
-                        &mut any_listener_ran,
-                    );
-                }
-            };
-            if any_capture {
+            if any_capture && !stopped {
                 for i in (1..n).rev() {
-                    if ev.truthy(scope, S_STOPPED) {
+                    if stopped {
                         break;
                     }
-                    fire(scope, i, 1, true);
+                    stopped = fire(scope, i, 1, true);
                 }
-                if !ev.truthy(scope, S_STOPPED) {
-                    fire(scope, 0, 2, true);
+                if !stopped {
+                    stopped = fire(scope, 0, 2, true);
                 }
             }
-            if !ev.truthy(scope, S_STOPPED) {
-                fire(scope, 0, 2, false);
+            if !stopped {
+                stopped = fire(scope, 0, 2, false);
             }
-            if bubbles {
+            if bubbles && !stopped {
                 for i in 1..n {
-                    if ev.truthy(scope, S_STOPPED) {
+                    if stopped {
                         break;
                     }
-                    fire(scope, i, 3, false);
+                    stopped = fire(scope, i, 3, false);
                 }
             }
         } else {

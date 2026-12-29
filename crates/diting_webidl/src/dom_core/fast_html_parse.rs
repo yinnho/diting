@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
-use diting_dom::tree::{Attribute, BatchNode};
+use diting_dom::tree::{Attribute, BATCH_NONE, BatchNode};
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use crate::dom_wrapper::{
@@ -100,52 +100,70 @@ const ATTR_NAME_TABLE: [u8; 256] = {
     t
 };
 
+/// Compact 12-byte fused open-element stack entry replacing separate
+/// `idx_stack` (`Vec<usize>`) + 32-byte `InlineTag` buffer copies.
 #[derive(Clone, Copy)]
-struct InlineTag {
-    buf: [u8; 30],
+struct OpenEntry {
+    node_idx: u32,
+    start: u32,
     len: u8,
     flags: u8,
+    upper: bool,
 }
 
-impl InlineTag {
-    #[inline]
-    fn from_bytes(b: &[u8], flags: u8) -> Self {
-        let mut buf = [0u8; 30];
-        buf[..b.len()].copy_from_slice(b);
-        Self {
-            buf,
-            len: b.len() as u8,
-            flags,
-        }
+impl OpenEntry {
+    #[inline(always)]
+    fn raw<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        let s = self.start as usize;
+        &bytes[s..s + self.len as usize]
     }
 
-    #[inline]
-    fn as_str(&self) -> &str {
-        // SAFETY: callers only populate ASCII-lowercased UTF-8 bytes from `name_buf`.
-        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len as usize]) }
+    #[inline(always)]
+    fn eq_lower(&self, bytes: &[u8], lower: &[u8]) -> bool {
+        let r = self.raw(bytes);
+        if !self.upper {
+            r == lower
+        } else {
+            r.eq_ignore_ascii_case(lower)
+        }
     }
 }
 
 /// Fused single-match start-tag classifier + compile-time `LocalName` atom +
-/// HTML5 implicit-close flag bitmask (replaces 4 separate string matches per
-/// start tag and eliminates string matching on close tags).
-#[inline]
+/// HTML5 implicit-close flag bitmask. Top hot tags stay inline; colder tags
+/// live in `lookup_start_tag_cold` to keep `parse_into_scratch` compact in I-cache.
+#[inline(always)]
 fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u16) {
     match tag {
         "div" => (TagClass::Normal, local_name!("div"), TAG_FLAG_CLOSES_P),
         "span" => (TagClass::Normal, local_name!("span"), 0),
         "li" => (TagClass::Normal, local_name!("li"), TAG_FLAG_LI),
+        "input" => (TagClass::Void, local_name!("input"), TAG_FLAG_INPUT),
+        "label" => (TagClass::Normal, local_name!("label"), 0),
+        "button" => (TagClass::Normal, local_name!("button"), TAG_FLAG_BTN),
         "ul" => (TagClass::Normal, local_name!("ul"), TAG_FLAG_CLOSES_P),
-        "ol" => (TagClass::Normal, local_name!("ol"), TAG_FLAG_CLOSES_P),
+        "a" => (TagClass::Normal, local_name!("a"), TAG_FLAG_A),
         "p" => (
             TagClass::Normal,
             local_name!("p"),
             TAG_FLAG_P | TAG_FLAG_CLOSES_P,
         ),
-        "a" => (TagClass::Normal, local_name!("a"), TAG_FLAG_A),
-        "input" => (TagClass::Void, local_name!("input"), TAG_FLAG_INPUT),
-        "label" => (TagClass::Normal, local_name!("label"), 0),
-        "button" => (TagClass::Normal, local_name!("button"), TAG_FLAG_BTN),
+        "strong" => (TagClass::Normal, local_name!("strong"), 0),
+        _ => lookup_start_tag_cold(tag),
+    }
+}
+
+macro_rules! dyn_atom {
+    ($lit:literal) => {{
+        static A: OnceLock<LocalName> = OnceLock::new();
+        A.get_or_init(|| LocalName::from($lit)).clone()
+    }};
+}
+
+#[inline(never)]
+fn lookup_start_tag_cold(tag: &str) -> (TagClass, LocalName, u16) {
+    match tag {
+        "ol" => (TagClass::Normal, local_name!("ol"), TAG_FLAG_CLOSES_P),
         "section" => (TagClass::Normal, local_name!("section"), TAG_FLAG_CLOSES_P),
         "header" => (TagClass::Normal, local_name!("header"), TAG_FLAG_CLOSES_P),
         "footer" => (TagClass::Normal, local_name!("footer"), TAG_FLAG_CLOSES_P),
@@ -183,7 +201,6 @@ fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u16) {
             local_name!("h6"),
             TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
         ),
-        "strong" => (TagClass::Normal, local_name!("strong"), 0),
         "em" => (TagClass::Normal, local_name!("em"), 0),
         "b" => (TagClass::Normal, local_name!("b"), 0),
         "i" => (TagClass::Normal, local_name!("i"), 0),
@@ -224,14 +241,7 @@ fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u16) {
         "hgroup" => (TagClass::Normal, local_name!("hgroup"), TAG_FLAG_CLOSES_P),
         "menu" => (TagClass::Normal, local_name!("menu"), TAG_FLAG_CLOSES_P),
         "dir" => (TagClass::Normal, local_name!("dir"), TAG_FLAG_CLOSES_P),
-        "search" => (
-            TagClass::Normal,
-            {
-                static A: OnceLock<LocalName> = OnceLock::new();
-                A.get_or_init(|| LocalName::from("search")).clone()
-            },
-            TAG_FLAG_CLOSES_P,
-        ),
+        "search" => (TagClass::Normal, dyn_atom!("search"), TAG_FLAG_CLOSES_P),
         "time" => (TagClass::Normal, local_name!("time"), 0),
         "mark" => (TagClass::Normal, local_name!("mark"), 0),
         "u" => (TagClass::Normal, local_name!("u"), 0),
@@ -244,10 +254,7 @@ fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u16) {
         "audio" => (TagClass::Normal, local_name!("audio"), 0),
         "selectedcontent" => (
             TagClass::Normal,
-            {
-                static A: OnceLock<LocalName> = OnceLock::new();
-                A.get_or_init(|| LocalName::from("selectedcontent")).clone()
-            },
+            dyn_atom!("selectedcontent"),
             TAG_FLAG_SELECT_OPT,
         ),
         // Special HTML5 tree-builder / rawtext / foreign / active tags: defer to html5ever.
@@ -263,18 +270,28 @@ fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u16) {
 }
 
 /// Fused compile-time static `LocalName` atom + flag lookup for HTML attributes.
-#[inline]
-fn lookup_attr_name(s: &str) -> (LocalName, u8) {
+/// Top hot attributes stay inline (with thread-local cached `"data-id"` atom);
+/// colder attributes live in `lookup_attr_name_cold`.
+#[inline(always)]
+fn lookup_attr_name(s: &str, atom_data_id: &LocalName) -> (LocalName, u8) {
     match s {
         "class" => (local_name!("class"), 0),
-        "id" => (local_name!("id"), ATTR_FLAG_NAMED | ATTR_FLAG_ID),
+        "data-id" => (atom_data_id.clone(), 0),
         "type" => (local_name!("type"), ATTR_FLAG_TYPE),
         "value" => (local_name!("value"), 0),
+        "checked" => (local_name!("checked"), 0),
+        "id" => (local_name!("id"), ATTR_FLAG_NAMED | ATTR_FLAG_ID),
         "name" => (local_name!("name"), ATTR_FLAG_NAMED),
         "href" => (local_name!("href"), 0),
-        "src" => (local_name!("src"), 0),
         "style" => (local_name!("style"), ATTR_FLAG_STYLE),
-        "checked" => (local_name!("checked"), 0),
+        _ => lookup_attr_name_cold(s),
+    }
+}
+
+#[inline(never)]
+fn lookup_attr_name_cold(s: &str) -> (LocalName, u8) {
+    match s {
+        "src" => (local_name!("src"), 0),
         "disabled" => (local_name!("disabled"), 0),
         "placeholder" => (local_name!("placeholder"), 0),
         "for" => (local_name!("for"), 0),
@@ -293,124 +310,32 @@ fn lookup_attr_name(s: &str) -> (LocalName, u8) {
         "lang" => (local_name!("lang"), 0),
         "dir" => (local_name!("dir"), 0),
         "slot" => (local_name!("slot"), 0),
-        "is" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (
-                A.get_or_init(|| LocalName::from("is")).clone(),
-                ATTR_FLAG_IS,
-            )
-        }
+        "is" => (dyn_atom!("is"), ATTR_FLAG_IS),
         "action" => (local_name!("action"), 0),
         "method" => (local_name!("method"), 0),
         "min" => (local_name!("min"), 0),
         "max" => (local_name!("max"), 0),
         "step" => (local_name!("step"), 0),
-        "data-id" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("data-id")).clone(), 0)
-        }
-        "data-priority" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (
-                A.get_or_init(|| LocalName::from("data-priority")).clone(),
-                0,
-            )
-        }
-        "data-index" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("data-index")).clone(), 0)
-        }
-        "data-action" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("data-action")).clone(), 0)
-        }
-        "data-state" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("data-state")).clone(), 0)
-        }
-        "data-value" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("data-value")).clone(), 0)
-        }
-        "data-key" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("data-key")).clone(), 0)
-        }
-        "data-item" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("data-item")).clone(), 0)
-        }
-        "data-testid" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("data-testid")).clone(), 0)
-        }
-        "aria-label" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("aria-label")).clone(), 0)
-        }
-        "aria-hidden" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("aria-hidden")).clone(), 0)
-        }
-        "aria-checked" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("aria-checked")).clone(), 0)
-        }
-        "aria-expanded" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (
-                A.get_or_init(|| LocalName::from("aria-expanded")).clone(),
-                0,
-            )
-        }
-        "aria-selected" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (
-                A.get_or_init(|| LocalName::from("aria-selected")).clone(),
-                0,
-            )
-        }
-        "aria-disabled" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (
-                A.get_or_init(|| LocalName::from("aria-disabled")).clone(),
-                0,
-            )
-        }
-        "aria-controls" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (
-                A.get_or_init(|| LocalName::from("aria-controls")).clone(),
-                0,
-            )
-        }
-        "aria-describedby" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (
-                A.get_or_init(|| LocalName::from("aria-describedby"))
-                    .clone(),
-                0,
-            )
-        }
-        "aria-labelledby" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (
-                A.get_or_init(|| LocalName::from("aria-labelledby")).clone(),
-                0,
-            )
-        }
-        "aria-current" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("aria-current")).clone(), 0)
-        }
-        "autocomplete" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("autocomplete")).clone(), 0)
-        }
-        "autofocus" => {
-            static A: OnceLock<LocalName> = OnceLock::new();
-            (A.get_or_init(|| LocalName::from("autofocus")).clone(), 0)
-        }
+        "data-priority" => (dyn_atom!("data-priority"), 0),
+        "data-index" => (dyn_atom!("data-index"), 0),
+        "data-action" => (dyn_atom!("data-action"), 0),
+        "data-state" => (dyn_atom!("data-state"), 0),
+        "data-value" => (dyn_atom!("data-value"), 0),
+        "data-key" => (dyn_atom!("data-key"), 0),
+        "data-item" => (dyn_atom!("data-item"), 0),
+        "data-testid" => (dyn_atom!("data-testid"), 0),
+        "aria-label" => (dyn_atom!("aria-label"), 0),
+        "aria-hidden" => (dyn_atom!("aria-hidden"), 0),
+        "aria-checked" => (dyn_atom!("aria-checked"), 0),
+        "aria-expanded" => (dyn_atom!("aria-expanded"), 0),
+        "aria-selected" => (dyn_atom!("aria-selected"), 0),
+        "aria-disabled" => (dyn_atom!("aria-disabled"), 0),
+        "aria-controls" => (dyn_atom!("aria-controls"), 0),
+        "aria-describedby" => (dyn_atom!("aria-describedby"), 0),
+        "aria-labelledby" => (dyn_atom!("aria-labelledby"), 0),
+        "aria-current" => (dyn_atom!("aria-current"), 0),
+        "autocomplete" => (dyn_atom!("autocomplete"), 0),
+        "autofocus" => (dyn_atom!("autofocus"), 0),
         _ => (LocalName::from(s), 0),
     }
 }
@@ -628,14 +553,15 @@ enum TagClass {
 /// Check HTML5 implicit-close conflicts against currently open ancestor tags.
 #[inline]
 fn has_implicit_close_conflict(
-    open_tags: &[InlineTag],
+    bytes: &[u8],
+    open_stack: &[OpenEntry],
     tag_flags: u16,
     open_p: u32,
     open_a: u32,
     open_btn: u32,
     open_heading: u32,
 ) -> bool {
-    if open_tags.is_empty() || (tag_flags & 0xFF) == 0 {
+    if open_stack.is_empty() || (tag_flags & 0xFF) == 0 {
         return false;
     }
     if open_p > 0 && (tag_flags & TAG_FLAG_CLOSES_P) != 0 {
@@ -651,24 +577,22 @@ fn has_implicit_close_conflict(
         return open_heading > 0;
     }
     if (tag_flags & TAG_FLAG_LI) != 0 {
-        for t in open_tags.iter().rev() {
-            let s = t.as_str();
-            if s == "li" {
+        for t in open_stack.iter().rev() {
+            if t.eq_lower(bytes, b"li") {
                 return true;
             }
-            if s == "ul" || s == "ol" || s == "menu" {
+            if t.eq_lower(bytes, b"ul") || t.eq_lower(bytes, b"ol") || t.eq_lower(bytes, b"menu") {
                 break;
             }
         }
         return false;
     }
     if (tag_flags & TAG_FLAG_DD_DT) != 0 {
-        for t in open_tags.iter().rev() {
-            let s = t.as_str();
-            if s == "dd" || s == "dt" {
+        for t in open_stack.iter().rev() {
+            if t.eq_lower(bytes, b"dd") || t.eq_lower(bytes, b"dt") {
                 return true;
             }
-            if s == "dl" {
+            if t.eq_lower(bytes, b"dl") {
                 break;
             }
         }
@@ -778,33 +702,32 @@ fn decode_html_text_known_special(raw: &str) -> Option<String> {
     Some(out)
 }
 
-const NONE_IDX: usize = usize::MAX;
+const NONE_IDX: u32 = BATCH_NONE;
 
 struct FastParseScratch {
     nodes: Vec<BatchNode>,
-    idx_stack: Vec<usize>,
-    tag_stack: Vec<InlineTag>,
+    open_stack: Vec<OpenEntry>,
     ids: Vec<NodeId>,
     top_roots: Vec<NodeId>,
-    last_top_root: usize,
+    last_top_root: u32,
+    atom_data_id: LocalName,
 }
 
 impl FastParseScratch {
     fn new() -> Self {
         Self {
             nodes: Vec::new(),
-            idx_stack: Vec::with_capacity(16),
-            tag_stack: Vec::with_capacity(16),
+            open_stack: Vec::with_capacity(16),
             ids: Vec::new(),
             top_roots: Vec::new(),
             last_top_root: NONE_IDX,
+            atom_data_id: LocalName::from("data-id"),
         }
     }
 
     fn reset(&mut self) {
         self.nodes.clear();
-        self.idx_stack.clear();
-        self.tag_stack.clear();
+        self.open_stack.clear();
         self.ids.clear();
         self.top_roots.clear();
         self.last_top_root = NONE_IDX;
@@ -819,11 +742,11 @@ impl FastParseScratch {
         }
     }
 
-    #[inline]
-    fn push_node(&mut self, parent: usize, data: NodeData) -> usize {
-        let idx = self.nodes.len();
+    #[inline(always)]
+    fn push_node(&mut self, parent: u32, data: NodeData) -> u32 {
+        let idx = self.nodes.len() as u32;
         let prev_sibling = if parent != NONE_IDX {
-            self.nodes[parent].last_child
+            self.nodes[parent as usize].last_child
         } else {
             self.last_top_root
         };
@@ -836,20 +759,17 @@ impl FastParseScratch {
             next_sibling: NONE_IDX,
             child_count: 0,
         });
+        if prev_sibling != NONE_IDX {
+            self.nodes[prev_sibling as usize].next_sibling = idx;
+        }
         if parent != NONE_IDX {
-            if prev_sibling != NONE_IDX {
-                self.nodes[prev_sibling].next_sibling = idx;
-            }
-            let p = &mut self.nodes[parent];
+            let p = &mut self.nodes[parent as usize];
             if prev_sibling == NONE_IDX {
                 p.first_child = idx;
             }
             p.last_child = idx;
             p.child_count = p.child_count.saturating_add(1);
         } else {
-            if prev_sibling != NONE_IDX {
-                self.nodes[prev_sibling].next_sibling = idx;
-            }
             self.last_top_root = idx;
         }
         idx
@@ -878,11 +798,13 @@ fn with_fast_scratch<R>(f: impl FnOnce(&mut FastParseScratch) -> R) -> R {
 fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<FastParseStats> {
     let bytes = html.as_bytes();
     let len = bytes.len();
+    if len > (u32::MAX as usize) {
+        return None;
+    }
     scratch.nodes.clear();
-    scratch.idx_stack.clear();
-    scratch.tag_stack.clear();
+    scratch.open_stack.clear();
     scratch.last_top_root = NONE_IDX;
-    let est = (len / 16).clamp(8, 4096);
+    let est = (len / 12).clamp(8, 4096);
     if scratch.nodes.capacity() < est {
         scratch.nodes.reserve(est);
     }
@@ -942,15 +864,15 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
         if b1 == b'/' {
             let start = after_lt + 1;
             // Fast path: match the expected top-of-stack lowercase tag + `>` directly.
-            let (open_flags, next_pos) = if let Some(open_tag) = scratch.tag_stack.last()
-                && start + (open_tag.len as usize) < len
-                && bytes[start + (open_tag.len as usize)] == b'>'
-                && bytes[start..start + (open_tag.len as usize)]
-                    == open_tag.buf[..open_tag.len as usize]
+            let (open_flags, next_pos) = if let Some(&open) = scratch.open_stack.last()
+                && !open.upper
+                && start + (open.len as usize) < len
+                && bytes[start + (open.len as usize)] == b'>'
+                && &bytes[start..start + (open.len as usize)] == open.raw(bytes)
             {
-                let of = u16::from(open_tag.flags);
-                let next = start + (open_tag.len as usize) + 1;
-                scratch.tag_stack.pop();
+                let of = u16::from(open.flags);
+                let next = start + (open.len as usize) + 1;
+                scratch.open_stack.pop();
                 (of, next)
             } else {
                 let mut i = start;
@@ -973,13 +895,13 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                 if tlen == 0 || tlen > name_buf.len() {
                     return None;
                 }
-                let close_tag = if !has_upper {
-                    &html[start..i]
+                let close_bytes = if !has_upper {
+                    &bytes[start..i]
                 } else {
                     for (dst, &src) in name_buf[..tlen].iter_mut().zip(&bytes[start..i]) {
                         *dst = src.to_ascii_lowercase();
                     }
-                    std::str::from_utf8(&name_buf[..tlen]).ok()?
+                    &name_buf[..tlen]
                 };
                 while i < len && is_ascii_ws(bytes[i]) {
                     i += 1;
@@ -987,11 +909,11 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                 if i >= len || bytes[i] != b'>' {
                     return None;
                 }
-                let open_tag = scratch.tag_stack.pop()?;
-                if open_tag.as_str() != close_tag {
+                let open = scratch.open_stack.pop()?;
+                if !open.eq_lower(bytes, close_bytes) {
                     return None;
                 }
-                (u16::from(open_tag.flags), i + 1)
+                (u16::from(open.flags), i + 1)
             };
             if (open_flags & (TAG_FLAG_P | TAG_FLAG_A | TAG_FLAG_BTN | TAG_FLAG_HEADING)) != 0 {
                 if (open_flags & TAG_FLAG_P) != 0 {
@@ -1004,8 +926,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     open_heading = open_heading.saturating_sub(1);
                 }
             }
-            scratch.idx_stack.pop()?;
-            cur_parent = scratch.idx_stack.last().copied().unwrap_or(NONE_IDX);
+            cur_parent = scratch.open_stack.last().map_or(NONE_IDX, |e| e.node_idx);
             pos = next_pos;
             continue;
         }
@@ -1051,7 +972,8 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             return None;
         }
         if has_implicit_close_conflict(
-            &scratch.tag_stack,
+            bytes,
+            &scratch.open_stack,
             tag_flags,
             open_p,
             open_a,
@@ -1076,14 +998,10 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                 stats.html_flags |= HTML_HAS_SELECT_OPT;
             }
         }
-        let tag_owned = if cls == TagClass::Normal {
-            if scratch.idx_stack.len() >= MAX_NESTING_DEPTH {
-                return None;
-            }
-            Some(InlineTag::from_bytes(tag_str.as_bytes(), tag_flags as u8))
-        } else {
-            None
-        };
+        let push_open = cls == TagClass::Normal;
+        if push_open && scratch.open_stack.len() >= MAX_NESTING_DEPTH {
+            return None;
+        }
 
         // Parse attributes (skip loop entirely for bare `<tag>`).
         let mut attrs: Vec<Attribute> = Vec::new();
@@ -1136,7 +1054,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     }
                     std::str::from_utf8(&name_buf[..alen]).ok()?
                 };
-                let (attr_local, attr_flags) = lookup_attr_name(aname);
+                let (attr_local, attr_flags) = lookup_attr_name(aname, &scratch.atom_data_id);
                 // Duplicate attribute check (HTML5 discards duplicates; defer to html5ever).
                 if !attrs.is_empty() && attrs.iter().any(|a| a.name.local == attr_local) {
                     return None;
@@ -1241,7 +1159,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     } else {
                         2
                     };
-                    attrs.reserve(cap);
+                    attrs.reserve_exact(cap);
                 }
                 attrs.push(Attribute {
                     name: QualName::new(None, ns_empty.clone(), attr_local),
@@ -1271,7 +1189,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                 live_indeterminate: false,
             },
         );
-        if let Some(t_own) = tag_owned {
+        if push_open {
             if (tag_flags & (TAG_FLAG_P | TAG_FLAG_A | TAG_FLAG_BTN | TAG_FLAG_HEADING)) != 0 {
                 if (tag_flags & TAG_FLAG_P) != 0 {
                     open_p += 1;
@@ -1283,14 +1201,19 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     open_heading += 1;
                 }
             }
-            scratch.idx_stack.push(elem_idx);
-            scratch.tag_stack.push(t_own);
+            scratch.open_stack.push(OpenEntry {
+                node_idx: elem_idx,
+                start: start as u32,
+                len: tlen as u8,
+                flags: tag_flags as u8,
+                upper: has_upper,
+            });
             cur_parent = elem_idx;
         }
         pos = i;
     }
 
-    if !scratch.idx_stack.is_empty() {
+    if !scratch.open_stack.is_empty() {
         return None;
     }
     Some(stats)
@@ -1368,6 +1291,7 @@ pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
 
     with_fast_scratch(|scratch| {
         let stats = parse_into_scratch(scratch, html)?;
+        let new_has_named_doc_item = stats.has_named_attr && (stats.html_flags & HTML_HAS_IMG) != 0;
         if !dom.materialize_and_replace_children_fast(
             target,
             &mut scratch.nodes,
@@ -1375,6 +1299,7 @@ pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
             &mut scratch.top_roots,
             stats.inline_style_count,
             stats.has_id_attr,
+            new_has_named_doc_item,
             detach_existing,
             old_style_summary,
         ) {
@@ -1464,6 +1389,7 @@ pub(crate) fn try_fast_parse_detached_html(
                 &mut scratch.top_roots,
                 stats.inline_style_count,
                 stats.has_id_attr,
+                stats.has_named_attr && (stats.html_flags & HTML_HAS_IMG) != 0,
                 false,
                 Some((0, 0, false)),
             )

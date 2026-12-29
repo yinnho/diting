@@ -103,47 +103,100 @@ pub(crate) fn fast_event_timestamp_now(scope: &mut v8::PinScope<'_, '_>) -> Opti
     .flatten()
 }
 
+const PRIV_PERF_BRAND: &[u8] = b"diting#perf:brand";
+const PRIV_PERF_COI_SYNCED: &[u8] = b"diting#perf:coi_synced";
+
 fn perf_now(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     st: Local<'_, v8::Array>,
     this: Local<'_, v8::Object>,
+    ps: Option<Local<'_, v8::Object>>,
+    brand_tag: i32,
 ) -> f64 {
-    let to = prop_f64(scope, this, "timeOrigin")
-        .filter(|n| !n.is_nan())
-        .unwrap_or(0.0);
-    let slot_obj = perf_slot(scope, global, this);
+    use crate::webidl::core::v8_util::{istr, priv_get, priv_set};
+    let to_k = istr(scope, b"timeOrigin");
+    let has_own_to = this.has_own_property(scope, to_k.into()) == Some(true);
+    let synced = brand_tag == 2
+        && !has_own_to
+        && priv_get(scope, this, PRIV_PERF_COI_SYNCED).is_some_and(|v| v.is_true());
+    if synced
+        && let Some(ms) = crate::realm_state::with_active_realm_ref(scope, |rs| {
+            let to = rs.perf_time_origin.get();
+            if !to.is_finite() {
+                return None;
+            }
+            let ms = coarsen_elapsed_ms(raw_epoch_ms_now() - to, rs.perf_coi.get())
+                .max(rs.perf_last_now.get());
+            rs.perf_last_now.set(ms);
+            Some(ms)
+        })
+        .flatten()
+    {
+        return ms;
+    }
+    let slot_obj = ps.or_else(|| perf_slot(scope, global, this));
+    let tk = istr(scope, b"_timeOrigin");
+    let to = if has_own_to {
+        this.get(scope, to_k.into())
+            .and_then(|v| v.number_value(scope))
+    } else if brand_tag == 2 {
+        crate::realm_state::with_active_realm_ref(scope, |rs| rs.perf_time_origin.get())
+            .filter(|n| n.is_finite())
+            .or_else(|| {
+                slot_obj
+                    .and_then(|s| s.get(scope, tk.into()))
+                    .and_then(|v| v.number_value(scope))
+            })
+    } else {
+        slot_obj
+            .and_then(|s| s.get(scope, tk.into()))
+            .and_then(|v| v.number_value(scope))
+    }
+    .filter(|n| n.is_finite())
+    .unwrap_or(0.0);
+    let ck = istr(scope, b"_coi");
     let coi = slot_obj
-        .and_then(|s| get_prop(scope, s, "_coi"))
+        .and_then(|s| s.get(scope, ck.into()))
         .filter(|v| v.is_boolean())
         .map(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| prop_bool(scope, global, "crossOriginIsolated"));
+        .unwrap_or_else(|| {
+            let gk = istr(scope, b"crossOriginIsolated");
+            global
+                .get(scope, gk.into())
+                .is_some_and(|v| v.boolean_value(scope))
+        });
     let mut ms = coarsen_elapsed_ms(raw_epoch_ms_now() - to, coi);
-    let is_main_perf = prop_obj(scope, global, "performance").is_some_and(|p| p == this);
+    if brand_tag == 2 && !has_own_to {
+        let _ = crate::realm_state::with_active_realm_ref(scope, |rs| {
+            rs.perf_time_origin.set(to);
+            rs.perf_coi.set(coi);
+            ms = ms.max(rs.perf_last_now.get());
+            rs.perf_last_now.set(ms);
+        });
+        let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+        priv_set(scope, this, PRIV_PERF_COI_SYNCED, tv);
+        return ms;
+    }
+    let is_main =
+        brand_tag == 2 || prop_obj(scope, global, "performance").is_some_and(|p| p == this);
+    let lk = istr(scope, b"_lastNow");
     let mut last = slot_obj
-        .and_then(|s| get_prop(scope, s, "_lastNow"))
+        .and_then(|s| s.get(scope, lk.into()))
         .and_then(|v| v.number_value(scope))
         .unwrap_or_else(|| idx_f64(scope, st, ST_PERF_LAST).unwrap_or(f64::NEG_INFINITY));
-    if is_main_perf
-        && let Some(rust_last) =
-            crate::realm_state::with_active_realm_ref(scope, |rs| rs.perf_last_now.get())
-        && rust_last > last
-    {
-        last = rust_last;
-    }
-    if ms < last {
-        ms = last;
-    }
-    if is_main_perf {
+    if is_main {
         let _ = crate::realm_state::with_active_realm_ref(scope, |rs| {
-            if ms > rs.perf_last_now.get() {
-                rs.perf_last_now.set(ms);
-            }
+            last = last.max(rs.perf_last_now.get());
+            ms = ms.max(last);
+            rs.perf_last_now.set(ms);
         });
+    } else {
+        ms = ms.max(last);
     }
     let mv = v8::Number::new(scope, ms);
     if let Some(s) = slot_obj {
-        set_prop(scope, s, "_lastNow", mv.into());
+        let _ = s.set(scope, lk.into(), mv.into());
     } else {
         st.set_index(scope, ST_PERF_LAST, mv.into());
     }
@@ -203,17 +256,13 @@ fn nav_timing<'s>(
         set_prop_str(scope, extra, k, &s);
     }
     let z = v8::Integer::new(scope, 0);
-    for k in [
-        "redirectCount",
-        "unloadEventStart",
-        "unloadEventEnd",
-        "transferSize",
-        "encodedBodySize",
-        "decodedBodySize",
-        "responseStatus",
-        "finalResponseHeadersStart",
-        "firstInterimResponseStart",
-    ] {
+    #[rustfmt::skip]
+    const NAV_NUM_KEYS: [&str; 9] = [
+        "redirectCount", "unloadEventStart", "unloadEventEnd", "transferSize",
+        "encodedBodySize", "decodedBodySize", "responseStatus",
+        "finalResponseHeadersStart", "firstInterimResponseStart",
+    ];
+    for k in NAV_NUM_KEYS {
         let v = nav_meta
             .and_then(|m| get_prop(scope, m, k))
             .filter(|v| v.is_number())
@@ -228,24 +277,14 @@ fn nav_timing<'s>(
         fs_raw
     };
     set_prop_f64(scope, extra, "fetchStart", fs);
-    for k in [
-        "redirectStart",
-        "redirectEnd",
-        "domainLookupStart",
-        "domainLookupEnd",
-        "connectStart",
-        "connectEnd",
-        "secureConnectionStart",
-        "requestStart",
-        "responseStart",
-        "responseEnd",
-        "domInteractive",
-        "domContentLoadedEventStart",
-        "domContentLoadedEventEnd",
-        "domComplete",
-        "loadEventStart",
-        "loadEventEnd",
-    ] {
+    #[rustfmt::skip]
+    const NAV_REL_KEYS: [&str; 16] = [
+        "redirectStart", "redirectEnd", "domainLookupStart", "domainLookupEnd",
+        "connectStart", "connectEnd", "secureConnectionStart", "requestStart",
+        "responseStart", "responseEnd", "domInteractive", "domContentLoadedEventStart",
+        "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd",
+    ];
+    for k in NAV_REL_KEYS {
         let v = read_rel(scope, k);
         set_prop_f64(scope, extra, k, v);
     }
@@ -371,25 +410,19 @@ pub(crate) fn script_preload_has_blocking_consumer(
         if !in_head {
             continue;
         }
-        let has_async = {
-            let k = v8_str(scope, "async");
-            call_method(scope, sc, "hasAttribute", &[k.into()])
-                .is_some_and(|v| v.boolean_value(scope))
+        let has_attr = |s: &mut v8::PinScope<'_, '_>, k: &str| {
+            let ks = v8_str(s, k);
+            call_method(s, sc, "hasAttribute", &[ks.into()]).is_some_and(|v| v.boolean_value(s))
         };
-        let has_defer = {
-            let k = v8_str(scope, "defer");
-            call_method(scope, sc, "hasAttribute", &[k.into()])
-                .is_some_and(|v| v.boolean_value(scope))
-        };
-        let ty = {
-            let k = v8_str(scope, "type");
-            call_method(scope, sc, "getAttribute", &[k.into()])
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
-                .unwrap_or_default()
-        };
-        let is_module = ty == "module";
-        if !has_async && !has_defer && !is_module {
+        let ty_k = v8_str(scope, "type");
+        let is_module = call_method(scope, sc, "getAttribute", &[ty_k.into()])
+            .filter(|v| v.is_string())
+            .is_some_and(|v| {
+                v.to_rust_string_lossy(scope)
+                    .trim()
+                    .eq_ignore_ascii_case("module")
+            });
+        if !has_attr(scope, "async") && !has_attr(scope, "defer") && !is_module {
             return true;
         }
     }
@@ -651,85 +684,68 @@ webidl_cb!(fn cb_perf_ctor(scope, global, args) -> Option<()> {
         return None;
     }
     let ps = perf_slot(scope, global, args.this())?;
-    let a1 = v8::Array::new(scope, 0);
-    let a2 = v8::Array::new(scope, 0);
-    let a3 = v8::Array::new(scope, 0);
-    let a4 = v8::Array::new(scope, 0);
-    let null_v: Local<v8::Value> = v8::null(scope).into();
-    let cap = v8::Integer::new(scope, 250);
-    let f = v8::Boolean::new(scope, false);
-    let z = v8::Integer::new(scope, 0);
-    set_prop(scope, ps, "_marks", a1.into());
-    set_prop(scope, ps, "_measures", a2.into());
-    set_prop(scope, ps, "_navEntry", null_v);
-    set_prop(scope, ps, "_paintEntries", null_v);
-    set_prop(scope, ps, "_resources", a3.into());
-    set_prop(scope, ps, "_resourceCap", cap.into());
-    set_prop(scope, ps, "_rtSecondary", a4.into());
-    set_prop(scope, ps, "_rtFullPending", f.into());
-    set_prop(scope, ps, "_timeOrigin", z.into());
+    let b1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+    crate::webidl::core::v8_util::priv_set(scope, args.this(), PRIV_PERF_BRAND, b1);
+    let (nl, z, cap): (Local<v8::Value>, Local<v8::Value>, Local<v8::Value>) = (
+        v8::null(scope).into(),
+        v8::Integer::new(scope, 0).into(),
+        v8::Integer::new(scope, 250).into(),
+    );
+    for k in ["_marks", "_measures", "_resources", "_rtSecondary"] {
+        let a = v8::Array::new(scope, 0);
+        set_prop(scope, ps, k, a.into());
+    }
+    set_prop(scope, ps, "_navEntry", nl);
+    set_prop(scope, ps, "_paintEntries", nl);
+    set_prop(scope, ps, "_resourceCap", cap);
+    set_prop_bool(scope, ps, "_rtFullPending", false);
+    set_prop(scope, ps, "_timeOrigin", z);
     let timing = v8::Object::new(scope);
-    set_prop(scope, timing, "navigationStart", z.into());
-    set_prop(scope, timing, "domContentLoadedEventEnd", z.into());
-    set_prop(scope, timing, "loadEventStart", z.into());
-    set_prop(scope, timing, "loadEventEnd", z.into());
+    for k in ["navigationStart", "domContentLoadedEventEnd", "loadEventStart", "loadEventEnd"] {
+        set_prop(scope, timing, k, z);
+    }
     set_prop(scope, ps, "_timing", timing.into());
     let nav = v8::Object::new(scope);
-    set_prop(scope, nav, "type", z.into());
-    set_prop(scope, nav, "redirectCount", z.into());
+    set_prop(scope, nav, "type", z);
+    set_prop(scope, nav, "redirectCount", z);
     set_prop(scope, ps, "_navigation", nav.into());
     let mem = v8::Object::new(scope);
-    let lim = v8::Number::new(scope, 2172649472.0);
-    let tot = v8::Number::new(scope, 19321856.0);
-    let used = v8::Number::new(scope, 16781520.0);
-    set_prop(scope, mem, "jsHeapSizeLimit", lim.into());
-    set_prop(scope, mem, "totalJSHeapSize", tot.into());
-    set_prop(scope, mem, "usedJSHeapSize", used.into());
+    for (k, v) in [("jsHeapSizeLimit", 2172649472.0), ("totalJSHeapSize", 19321856.0), ("usedJSHeapSize", 16781520.0)] {
+        set_prop_f64(scope, mem, k, v);
+    }
     set_prop(scope, ps, "_memory", mem.into());
 });
 
 webidl_cb!(fn cb_perf_acc(scope, global, args, mut rv) {
-    if !is_instance_of_global(scope, global, args.this().into(), "Performance") {
+    let this = args.this();
+    let branded = crate::webidl::core::v8_util::priv_get(scope, this, PRIV_PERF_BRAND)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        > 0;
+    if !branded && !is_instance_of_global(scope, global, this.into(), "Performance") {
         throw_type_err(scope, "Illegal invocation");
         return;
     }
-    let Some(ps) = perf_slot(scope, global, args.this()) else {
+    let Some(ps) = perf_slot(scope, global, this) else {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
-    if !get_prop(scope, ps, "_resources").is_some_and(|v| v.is_array()) {
+    if !branded && !get_prop(scope, ps, "_resources").is_some_and(|v| v.is_array()) {
         throw_type_err(scope, "Illegal invocation");
         return;
     }
     let op = args.data().int32_value(scope).unwrap_or(-1);
     match op {
-        5 => {
-            let v = get_prop(scope, ps, "_onRtBufFull")
-                .filter(|v| v.is_function())
-                .unwrap_or_else(|| v8::null(scope).into());
-            rv.set(v);
-        }
+        5 => rv.set(get_prop(scope, ps, "_onRtBufFull").filter(|v| v.is_function()).unwrap_or_else(|| v8::null(scope).into())),
         6 => {
             let v = args.get(0);
-            let stored: Local<v8::Value> = if v.is_function() {
-                v
-            } else {
-                v8::null(scope).into()
-            };
-            set_prop(scope, ps, "_onRtBufFull", stored);
+            let st_v = if v.is_function() { v } else { v8::null(scope).into() };
+            set_prop(scope, ps, "_onRtBufFull", st_v);
         }
-        0 => {
-            rv_opt(&mut rv, get_prop(scope, ps, "_timeOrigin"));
-        }
-        1 => {
-            rv_opt(&mut rv, get_prop(scope, ps, "_timing"));
-        }
-        2 => {
-            rv_opt(&mut rv, get_prop(scope, ps, "_navigation"));
-        }
-        3 => {
-            rv_opt(&mut rv, get_prop(scope, ps, "_memory"));
-        }
+        0 => rv_opt(&mut rv, get_prop(scope, ps, "_timeOrigin")),
+        1 => rv_opt(&mut rv, get_prop(scope, ps, "_timing")),
+        2 => rv_opt(&mut rv, get_prop(scope, ps, "_navigation")),
+        3 => rv_opt(&mut rv, get_prop(scope, ps, "_memory")),
         4 => {
             if let Some(ec) = get_prop(scope, ps, "_evtCounts").filter(|v| v.boolean_value(scope)) {
                 rv.set(ec);
@@ -762,16 +778,21 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
             return None;
         }
     let this = args.this();
-    if !is_instance_of_global(scope, global, this.into(), "Performance") {
+    let brand_tag = crate::webidl::core::v8_util::priv_get(scope, this, PRIV_PERF_BRAND)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if op == 0 && brand_tag == 2 {
+        rv.set_double(perf_now(scope, global, st, this, None, 2));
+        return Some(());
+    }
+    if brand_tag == 0 && !is_instance_of_global(scope, global, this.into(), "Performance") {
         throw_type_err(scope, "Illegal invocation");
         return None;
     }
     let ps = perf_slot(scope, global, this)?;
     match op {
         0 => {
-            // now()
-            let v = perf_now(scope, global, st, this);
-            rv.set_double(v);
+            rv.set_double(perf_now(scope, global, st, this, Some(ps), brand_tag));
         }
         1 => {
             // mark(name, options)
@@ -784,7 +805,7 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
             let name = crate::webidl::core::convert::dom_string(scope, args.get(0), PRE)?;
-            let default_t = perf_now(scope, global, st, this);
+            let default_t = perf_now(scope, global, st, this, Some(ps), brand_tag);
             let (t, detail) = parse_mark_options(scope, global, &name, args.get(1), default_t, PRE)?;
             if let Some(e) = mint_mark(scope, global, st, &name, t, detail) {
                 if let Some(marks) = prop_arr(scope, ps, "_marks") {
@@ -809,7 +830,7 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
             let name = crate::webidl::core::convert::dom_string(scope, args.get(0), PRE)?;
-            let now_val = perf_now(scope, global, st, this);
+            let now_val = perf_now(scope, global, st, this, Some(ps), brand_tag);
             let (start_t, dur_t, detail_v) = parse_measure_args(
                 scope,
                 global,
@@ -1111,6 +1132,8 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
             let f = v8::Boolean::new(scope, false);
             st.set_index(scope, ST_PERF_INIT, f.into());
             if let Some(p) = inst {
+                let b2: Local<v8::Value> = v8::Integer::new(scope, 2).into();
+                crate::webidl::core::v8_util::priv_set(scope, p, PRIV_PERF_BRAND, b2);
                 set_prop(scope, global, "performance", p.into());
             }
         }
@@ -1142,8 +1165,7 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
 }
 
 fn priv_sym<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
-    let k = v8_str(scope, name);
-    v8::Private::for_api(scope, Some(k))
+    crate::webidl::core::v8_util::priv_key_bytes(scope, name.as_bytes())
 }
 
 pub(crate) fn set_lifecycle_flag(

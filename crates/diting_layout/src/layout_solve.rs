@@ -19,10 +19,10 @@ use crate::layout_collect::layout_collect;
 use crate::paint_items::PaintItem;
 use crate::replaced::{repair_replaced_sizes, resolve_img_source};
 use crate::solve_fixup::{
-    StaticHarvestPlan, StyleLookup, apply_post_solve_static_positions, collect_candidate_img_nodes,
-    continue_floats, harvest_needs_static_into, plan_static_positions, pre_resolve_icb_calc_widths,
-    repair_box_sizes, repair_calc_widths, repair_wrap_host_intrinsics, reparent_out_of_flow_subset,
-    scan_fixup_candidates,
+    PostSolveStaticEntry, StaticHarvestPlan, StyleLookup, apply_post_solve_static_positions,
+    collect_candidate_img_nodes, continue_floats, harvest_needs_static_into, plan_static_positions,
+    pre_resolve_icb_calc_widths, re_solve_taffy, repair_box_sizes, repair_calc_widths,
+    repair_wrap_host_intrinsics, reparent_out_of_flow_subset, scan_fixup_candidates,
 };
 use crate::sticky::{LayoutCollect, PseudoHit};
 use crate::table::{TableBuildMeta, place_table_spans};
@@ -934,7 +934,7 @@ pub(crate) fn layout_solve_rooted_core<S: StyleLookup>(
     let mut vp = root.map_or_else(diting_css::UsedScrollbar::default, |r| {
         crate::scrollbars::viewport_plan(tree, styles, r)
     });
-    let (mut solved, mut can_fast_vp, mut dom_of) = solve_pass(
+    let (mut solved, mut fast_vp_entries, mut dom_of) = solve_pass(
         tree,
         styles,
         fonts,
@@ -966,7 +966,9 @@ pub(crate) fn layout_solve_rooted_core<S: StyleLookup>(
             break;
         }
         vp = crate::scrollbars::viewport_plan(tree, styles, root_id);
-        if !outcome.elem_changed && can_fast_vp {
+        if !outcome.elem_changed
+            && let Some(ref post_entries) = fast_vp_entries
+        {
             if solved
                 .taffy_tree
                 .with_style_mut(icb_node, |icb_style| {
@@ -995,15 +997,8 @@ pub(crate) fn layout_solve_rooted_core<S: StyleLookup>(
                     &pre_resolved,
                     &repaired,
                 );
-                let re_ok = solved
-                    .taffy_tree
-                    .compute_layout_with_block_measure(
-                        icb_node,
-                        available,
-                        |inputs, id, ctx, style, block| {
-                            float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-                        },
-                    )
+                let mut rep_changed = false;
+                let re_ok = re_solve_taffy(&mut solved.taffy_tree, fonts, icb_node, available)
                     .is_ok()
                     && repair_calc_widths(
                         styles,
@@ -1024,8 +1019,39 @@ pub(crate) fn layout_solve_rooted_core<S: StyleLookup>(
                         available,
                         &mut repaired,
                     )
-                    .is_ok();
+                    .is_ok()
+                    && match repair_replaced_sizes(
+                        tree,
+                        styles,
+                        &solved.images,
+                        fonts,
+                        &mut solved.taffy_tree,
+                        &cands.replaced_cands,
+                        &solved.run_wrappers,
+                        icb_node,
+                        available,
+                    ) {
+                        Ok(ch) => {
+                            rep_changed = ch;
+                            true
+                        }
+                        Err(_) => false,
+                    };
                 if re_ok {
+                    if !post_entries.is_empty() {
+                        solved.static_pos.clear();
+                        apply_post_solve_static_positions(
+                            styles,
+                            &solved.taffy_tree,
+                            &solved.node_map,
+                            icb_node,
+                            post_entries,
+                            &mut solved.static_pos,
+                        );
+                    }
+                    if rep_changed {
+                        fast_vp_entries = None;
+                    }
                     solved.baseline_shifts = compute_baseline_shifts(
                         tree,
                         &solved.node_map,
@@ -1056,7 +1082,7 @@ pub(crate) fn layout_solve_rooted_core<S: StyleLookup>(
             decode_mode,
         );
         solved = next.0;
-        can_fast_vp = next.1;
+        fast_vp_entries = next.1;
         dom_of = next.2;
     }
     if solved.icb_node.is_some() {
@@ -1089,7 +1115,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     decode_mode: ImageDecodeMode,
 ) -> (
     SolvedGeometry,
-    bool,
+    Option<Vec<PostSolveStaticEntry>>,
     rustc_hash::FxHashMap<NodeId, diting_taffy::tree::NodeId>,
 ) {
     text_src::reset();
@@ -1109,7 +1135,6 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     let mut img_srcs: Vec<(NodeId, String)> = Vec::new();
     let images_dims_only = decode_mode == ImageDecodeMode::DimensionsOnly;
     let has_shadows = root.is_some_and(|r| tree.subtree_has_shadow_roots(r));
-    let mut had_imgs = false;
     if let Some(root_id) = &root {
         let mut candidate_imgs: Vec<NodeId> = Vec::new();
         collect_candidate_img_nodes(tree, *root_id, has_shadows, &mut candidate_imgs);
@@ -1118,8 +1143,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
                 img_srcs.push((id, src));
             }
         }
-        had_imgs = !img_srcs.is_empty();
-        if had_imgs {
+        if !img_srcs.is_empty() {
             if images_dims_only {
                 for (id, src) in &img_srcs {
                     if let Some((w, h)) = image_cache.resolve_dimensions(src, network_bytes) {
@@ -1162,7 +1186,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     // places the lifted absolute cells over their spanned band.
     let mut table_meta = TableBuildMeta::default();
     let Some(root_id) = root else {
-        return (SolvedGeometry::aborted(), false, Default::default());
+        return (SolvedGeometry::aborted(), None, Default::default());
     };
     let page_has_floats = styles.any_style(|s| s.float_side.is_some());
     let Some(root_node) = build_element_with_flags(
@@ -1178,7 +1202,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
         &mut table_meta,
         page_has_floats,
     ) else {
-        return (SolvedGeometry::aborted(), false, Default::default());
+        return (SolvedGeometry::aborted(), None, Default::default());
     };
     // CSS 2.1 §8.3.1 / §10.6.7: root establishes a BFC so margins never collapse into ICB.
     let _ = taffy_tree.with_style_mut(root_node, |root_taffy| {
@@ -1316,15 +1340,8 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     let mut repaired = HashMap::new();
     if !(ran_pre_solve && !did_reparent && pre_resolved.is_empty()) {
         float_lines::reset();
-        let measured = taffy_tree.compute_layout_with_block_measure(
-            icb_node,
-            available,
-            |inputs, id, ctx, style, block| {
-                float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-            },
-        );
-        if measured.is_err() {
-            return (SolvedGeometry::aborted(), false, Default::default());
+        if re_solve_taffy(&mut taffy_tree, fonts, icb_node, available).is_err() {
+            return (SolvedGeometry::aborted(), None, Default::default());
         }
     }
     if !post_static_entries.is_empty() {
@@ -1350,7 +1367,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
         icb_node,
         available,
     ) else {
-        return (SolvedGeometry::aborted(), false, Default::default());
+        return (SolvedGeometry::aborted(), None, Default::default());
     };
     if repair_calc_widths(
         styles,
@@ -1363,7 +1380,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     )
     .is_err()
     {
-        return (SolvedGeometry::aborted(), false, Default::default());
+        return (SolvedGeometry::aborted(), None, Default::default());
     }
     let Ok(box_repaired) = repair_box_sizes(
         styles,
@@ -1374,7 +1391,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
         available,
         &mut repaired,
     ) else {
-        return (SolvedGeometry::aborted(), false, Default::default());
+        return (SolvedGeometry::aborted(), None, Default::default());
     };
     let Ok(replaced_repaired) = repair_replaced_sizes(
         tree,
@@ -1387,7 +1404,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
         icb_node,
         available,
     ) else {
-        return (SolvedGeometry::aborted(), false, Default::default());
+        return (SolvedGeometry::aborted(), None, Default::default());
     };
     let Ok(wrap_repaired) = repair_wrap_host_intrinsics(
         tree,
@@ -1401,16 +1418,15 @@ pub(crate) fn solve_pass<S: StyleLookup>(
         icb_node,
         available,
     ) else {
-        return (SolvedGeometry::aborted(), false, Default::default());
+        return (SolvedGeometry::aborted(), None, Default::default());
     };
     if place_table_spans(fonts, &mut taffy_tree, icb_node, available, &table_meta).is_err() {
-        return (SolvedGeometry::aborted(), false, Default::default());
+        return (SolvedGeometry::aborted(), None, Default::default());
     }
     let has_table_spans = !table_meta.span_jobs.is_empty();
     let calc_repaired = !pre_resolved.is_empty() || !repaired.is_empty();
     let has_floats = !cands.floats.is_empty();
-    let can_fast_vp = static_pos.is_empty()
-        && !had_imgs
+    let can_fast_vp = !ran_pre_solve
         && !floats_changed
         && !has_floats
         && !calc_repaired
@@ -1460,7 +1476,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
             floats_continued: floats_changed,
             has_table_spans,
         },
-        can_fast_vp,
+        can_fast_vp.then_some(post_static_entries),
         dom_of,
     )
 }

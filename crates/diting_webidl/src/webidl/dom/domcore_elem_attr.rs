@@ -448,8 +448,11 @@ fn snapshot_special_attr<'s>(
     } else {
         true
     };
-    let sc_prev_opt =
-        html_selectedcontent::snapshot_select_opt_before_attr(scope, global, this, n_s);
+    let sc_prev_opt = if matches!(n_s, "size" | "disabled") {
+        html_selectedcontent::snapshot_select_opt_before_attr(scope, global, this, n_s)
+    } else {
+        None
+    };
     SpecialAttrSnap {
         old_input_type,
         popover_prev,
@@ -460,10 +463,12 @@ fn snapshot_special_attr<'s>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn post_special_attr_common(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
+    brand: i32,
     n_s: &str,
     is_set: bool,
     is_conn: bool,
@@ -502,7 +507,7 @@ fn post_special_attr_common(
     }
     if matches!(n_s, "type" | "name" | "form") {
         forms_act::enforce_radio_group_exclusivity(scope, this);
-    } else if n_s == "id" {
+    } else if n_s == "id" && (brand & DOM_BRAND_SVG) == 0 {
         forms_act::enforce_radio_group_for_form_id_change(scope, this);
     }
     if let Some(old_t) = snap.old_input_type
@@ -521,7 +526,7 @@ fn post_special_attr_common(
             }
         }
     }
-    if is_face_sync_attr(n_s) {
+    if is_face_sync_attr(n_s) && (brand & DOM_BRAND_SVG) == 0 {
         crate::webidl::window::face::sync_face_after_attr(scope, global, this, n_s);
     }
 }
@@ -556,32 +561,80 @@ pub(crate) fn finish_class_name_write(
 
 #[inline]
 pub(super) fn is_special_set_attr_checked(n: &str, has_upper: bool) -> bool {
-    matches!(
-        n,
-        "class"
-            | "href"
-            | "nonce"
-            | "name"
-            | "open"
-            | "popover"
-            | "style"
-            | "src"
-            | "srcdoc"
-            | "selected"
-            | "srcset"
-            | "type"
-            | "xlink:href"
-            | "disabled"
-            | "data"
-            | "form"
-            | "id"
-    ) || (n.len() >= 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
-        || (has_upper
-            && (n.eq_ignore_ascii_case("disabled")
-                || n.eq_ignore_ascii_case("data")
-                || n.eq_ignore_ascii_case("form")
-                || n.eq_ignore_ascii_case("id")
-                || n.eq_ignore_ascii_case("style")))
+    let b = n.as_bytes();
+    if b.len() <= 1 {
+        return false;
+    }
+    let b0 = b[0] | 32;
+    if !has_upper {
+        return match b0 {
+            b'c' => n == "class",
+            b'd' => n == "disabled" || n == "data",
+            b'f' => n == "form",
+            b'h' => n == "href",
+            b'i' => n == "id",
+            b'n' => n == "name" || n == "nonce",
+            b'o' => b[1] == b'n' || n == "open",
+            b'p' => n == "popover",
+            b's' => matches!(n, "style" | "src" | "srcdoc" | "selected" | "srcset"),
+            b't' => n == "type",
+            b'x' => n == "xlink:href",
+            _ => false,
+        };
+    }
+    match b0 {
+        b'o' => (b[1] | 32) == b'n',
+        b'd' => n.eq_ignore_ascii_case("disabled") || n.eq_ignore_ascii_case("data"),
+        b'f' => n.eq_ignore_ascii_case("form"),
+        b'i' => n.eq_ignore_ascii_case("id"),
+        b's' => n.eq_ignore_ascii_case("style"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn fmt_i64_ascii(v: i64, buf: &mut [u8; 24]) -> &str {
+    if v == 0 {
+        return "0";
+    }
+    let neg = v < 0;
+    let mut u = v.unsigned_abs();
+    let mut i = buf.len();
+    while u > 0 {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    std::str::from_utf8(&buf[i..]).unwrap()
+}
+
+/// Same-value no-op check when `core.has_mo` is true (e.g. a `childList`-only
+/// MutationObserver) so unchanged SVG/DOM plain attributes avoid redundant
+/// DOM mutations, layout invalidations, and MO scans.
+#[inline]
+fn is_plain_attr_same_under_non_attr_mo(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+    n_s: &str,
+    val_str: &str,
+) -> bool {
+    if n_s == "rel" || nid < 0 {
+        return false;
+    }
+    crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, d, _| {
+        if !c.has_mo.get() || c.has_ce.get() || crate::dom_core::mo::mo_has_attribute_observer(c) {
+            return false;
+        }
+        let rv = d.read_view();
+        rv.get(diting_dom::NodeId::new(nid as u32))
+            .and_then(|n| n.get_attribute_ns("", n_s))
+            == Some(val_str)
+    })
+    .unwrap_or(false)
 }
 
 #[inline]
@@ -784,6 +837,24 @@ pub(super) fn set_element_attr_impl(
             }
             let mut ibuf = [0u8; 16];
             let val_str = fmt_i32_ascii(val_i.value(), &mut ibuf);
+            if is_plain_attr_same_under_non_attr_mo(scope, nid, n_s, val_str) {
+                return;
+            }
+            write_plain_attr_str_with_realm(scope, this, nid, n_s, val_str, true)
+        } else if val_arg.is_number()
+            && let Some(f) = val_arg.number_value(scope)
+            && f.is_finite()
+            && f.fract() == 0.0
+            && f.abs() <= 9_007_199_254_740_991.0
+        {
+            if any_surrogate_attr_ever() {
+                clear_raw_attr_surrogate(scope, this, n_s);
+            }
+            let mut ibuf = [0u8; 24];
+            let val_str = fmt_i64_ascii(f as i64, &mut ibuf);
+            if is_plain_attr_same_under_non_attr_mo(scope, nid, n_s, val_str) {
+                return;
+            }
             write_plain_attr_str_with_realm(scope, this, nid, n_s, val_str, true)
         } else {
             let Some(val_s) = v8_arg_to_str(scope, val_arg) else {
@@ -791,6 +862,13 @@ pub(super) fn set_element_attr_impl(
             };
             if !val_s.contains_only_onebyte() || any_surrogate_attr_ever() {
                 sync_raw_attr_surrogate(scope, this, n_s, val_s);
+            } else {
+                let mut vbuf = [0u8; 256];
+                if let Some(vs) = v8_str_ascii_fast(scope, val_s, &mut vbuf)
+                    && is_plain_attr_same_under_non_attr_mo(scope, nid, n_s, vs)
+                {
+                    return;
+                }
             }
             write_plain_attr_with_realm(scope, this, nid, n_s, val_s, true)
         };
@@ -825,7 +903,7 @@ pub(super) fn set_element_attr_impl(
         None
     };
 
-    let ok = set_element_attr_special_body(scope, global_opt, this, nid_opt, n_s, val_arg);
+    let ok = set_element_attr_special_body(scope, global_opt, this, nid_opt, brand, n_s, val_arg);
     if let Some(st) = csp_state
         && let Some(hooks) = CSP_SET_ATTR_HOOKS.get()
     {
@@ -838,6 +916,7 @@ fn set_element_attr_special_body(
     global_opt: Option<Local<'_, v8::Object>>,
     this: Local<'_, v8::Object>,
     nid_opt: Option<i32>,
+    brand: i32,
     n_s: &str,
     val_arg: Local<'_, v8::Value>,
 ) -> bool {
@@ -851,7 +930,9 @@ fn set_element_attr_special_body(
     }) else {
         return false;
     };
-    sync_raw_attr_surrogate(scope, this, n_s, val_s);
+    if !val_s.contains_only_onebyte() || any_surrogate_attr_ever() {
+        sync_raw_attr_surrogate(scope, this, n_s, val_s);
+    }
     if n_s == "nonce" {
         trusted_types::set_crypto_nonce_slot(scope, this, val_s.into());
     }
@@ -884,7 +965,9 @@ fn set_element_attr_special_body(
         return true;
     };
     finish_attr_write_and_sheet(scope, global, this, &w);
-    super::named_access::on_elem_attr_mutated(scope, this, n_s);
+    if n_s == "name" || n_s == "id" {
+        super::named_access::on_elem_attr_mutated(scope, this, n_s);
+    }
     if n_s == "open" || n_s == "name" {
         super::dom_shims_events::on_details_attr_changed(
             scope,
@@ -979,11 +1062,25 @@ fn set_element_attr_special_body(
         super::domhit_subres::maybe_prepare_object_or_embed(scope, global, this.into());
     }
     if (n_s == "href" || n_s == "xlink:href")
-        && prop_str_lossy(scope, this, "localName") == "script"
+        && nid_opt
+            .and_then(|nid| {
+                with_dom_tree_fast(scope, |h| {
+                    let rv = h.0.read_view();
+                    rv.get(diting_dom::NodeId::new(nid as u32))
+                        .is_some_and(|n| {
+                            matches!(
+                                &n.data,
+                                diting_dom::NodeData::Element { name, .. }
+                                    if name.local.as_str() == "script"
+                            )
+                        })
+                })
+            })
+            .unwrap_or_else(|| prop_str_lossy(scope, this, "localName") == "script")
     {
         maybe_prepare_script_attr(scope, global, this, "http://www.w3.org/2000/svg");
     }
-    post_special_attr_common(scope, global, this, n_s, true, w.conn, snap);
+    post_special_attr_common(scope, global, this, brand, n_s, true, w.conn, snap);
     if n_s == "disabled"
         && let Some(foc) = priv_get(scope, global, b"diting#g:focused").filter(|v| v.is_object())
         && call_global(scope, global, "_isFormControlDisabled", &[foc])
@@ -1078,7 +1175,7 @@ pub(crate) fn remove_element_attr_native(
             false,
         );
     }
-    post_special_attr_common(scope, global, this, n_s, false, w.conn, snap);
+    post_special_attr_common(scope, global, this, 0, n_s, false, w.conn, snap);
     if n_s == "nonce" {
         trusted_types::set_crypto_nonce_slot(scope, this, v8::String::empty(scope).into());
     }

@@ -69,7 +69,183 @@ webidl_cb!(fn cb_select_px_set(scope, args, mut rv) -> Option<()> {
     }
 });
 
+#[inline]
+fn normalize_valid_input_type_static(raw: &str) -> &'static str {
+    let b = raw.as_bytes();
+    if b.is_empty() || b.len() > 14 {
+        return "text";
+    }
+    let mut low = [0u8; 16];
+    for (i, &c) in b.iter().enumerate() {
+        low[i] = c.to_ascii_lowercase();
+    }
+    match &low[..b.len()] {
+        b"hidden" => "hidden",
+        b"text" => "text",
+        b"search" => "search",
+        b"tel" => "tel",
+        b"url" => "url",
+        b"email" => "email",
+        b"password" => "password",
+        b"date" => "date",
+        b"month" => "month",
+        b"week" => "week",
+        b"time" => "time",
+        b"datetime-local" => "datetime-local",
+        b"number" => "number",
+        b"range" => "range",
+        b"color" => "color",
+        b"checkbox" => "checkbox",
+        b"radio" => "radio",
+        b"file" => "file",
+        b"submit" => "submit",
+        b"image" => "image",
+        b"reset" => "reset",
+        b"button" => "button",
+        _ => "text",
+    }
+}
+
+/// Pure-Rust `DomReadView` helpers shared with `html_controls_sel.rs` to avoid
+/// per-node `v8::Object::Get` (`childNodes`, `localName`, `hasAttribute`).
+pub(super) fn collect_option_nids_rv(
+    rv: &diting_dom::DomReadView<'_>,
+    parent: diting_dom::NodeId,
+    in_optgroup: bool,
+    depth: usize,
+    out: &mut Vec<i32>,
+) {
+    if depth >= 128 {
+        return;
+    }
+    let mut cur = rv.get(parent).and_then(|n| n.first_child);
+    while let Some(cid) = cur {
+        let Some(n) = rv.get(cid) else { break };
+        cur = n.next_sibling;
+        let diting_dom::NodeData::Element { name, .. } = &n.data else {
+            continue;
+        };
+        match name.local.as_str() {
+            "option" => out.push(cid.raw() as i32),
+            "select" | "hr" | "datalist" => {}
+            "optgroup" => {
+                if !in_optgroup {
+                    collect_option_nids_rv(rv, cid, true, depth + 1, out);
+                }
+            }
+            _ => collect_option_nids_rv(rv, cid, in_optgroup, depth + 1, out),
+        }
+    }
+}
+
+pub(super) fn is_option_disabled_dom(
+    scope: &mut v8::PinScope<'_, '_>,
+    opt: Local<'_, v8::Object>,
+) -> Option<bool> {
+    let nid = crate::dom_wrapper::dom_node_nid(scope, opt).filter(|&n| n >= 0)?;
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let node = rv.get(diting_dom::NodeId::new(nid as u32))?;
+        if node.get_attribute("disabled").is_some() {
+            return Some(true);
+        }
+        let mut cur = node.parent;
+        for _ in 0..256 {
+            let p = rv.get(cur?)?;
+            if let diting_dom::NodeData::Element { name, .. } = &p.data {
+                match name.local.as_str() {
+                    "select" | "option" | "hr" => return Some(false),
+                    "optgroup" => return Some(p.get_attribute("disabled").is_some()),
+                    _ => {}
+                }
+            }
+            cur = p.parent;
+        }
+        Some(false)
+    })
+    .flatten()
+}
+
+pub(super) fn is_text_entry_dom(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<bool> {
+    let nid = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)?;
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let node = rv.get(diting_dom::NodeId::new(nid as u32))?;
+        let diting_dom::NodeData::Element { name, .. } = &node.data else {
+            return Some(false);
+        };
+        Some(match name.local.as_str() {
+            "textarea" => true,
+            "input" => {
+                let raw = node.get_attribute("type").unwrap_or("");
+                matches!(
+                    normalize_valid_input_type_static(raw),
+                    "text" | "search" | "url" | "tel" | "password"
+                )
+            }
+            _ => false,
+        })
+    })
+    .flatten()
+}
+
+#[inline]
+pub(super) fn own_prop_if_present<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    let k = crate::webidl::core::v8_util::istr(scope, name);
+    (obj.has_own_property(scope, k.into()) == Some(true))
+        .then(|| obj.get(scope, k.into()))
+        .flatten()
+        .filter(|v| !v.is_undefined())
+}
+
+#[inline]
+pub(super) fn dom_has_attr_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+) -> bool {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
+        && let Some(has) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            rv.get(diting_dom::NodeId::new(nid as u32))
+                .is_some_and(|n| n.get_attribute(attr).is_some())
+        })
+    {
+        return has;
+    }
+    let k = v8_str(scope, attr);
+    call_method(scope, el, "hasAttribute", &[k.into()]).is_some_and(|v| v.boolean_value(scope))
+}
+
 pub(crate) fn input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
+        && let Some(res) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            let n = rv.get(diting_dom::NodeId::new(nid as u32))?;
+            let diting_dom::NodeData::Element { name, .. } = &n.data else {
+                return Some(String::new());
+            };
+            if name.local.as_str() != "input" {
+                return Some(String::new());
+            }
+            let raw = n
+                .get_attribute_ns("", "type")
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "text".to_string());
+            Some(raw)
+        })
+        .flatten()
+    {
+        return res;
+    }
     let ln = prop_str_lossy(scope, el, "localName").unwrap_or_default();
     if ln != "input" {
         return String::new();
@@ -119,70 +295,118 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
 
     match op {
         0 => {
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0)
+                && let Some(out) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                    let rv = h.0.read_view();
+                    let n = rv.get(diting_dom::NodeId::new(nid as u32))?;
+                    let raw = n.get_attribute_ns("", "type").unwrap_or("");
+                    Some(normalize_valid_input_type_static(raw))
+                })
+                .flatten()
+            {
+                rv.set(crate::webidl::core::v8_util::istr(scope, out.as_bytes()).into());
+                return None;
+            }
             let nl: Local<v8::Value> = v8::null(scope).into();
             let tk = v8_str(scope, "type");
             let raw = call_method(scope, this, "getAttributeNS", &[nl, tk.into()])
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
                 .unwrap_or_else(|| "text".to_string());
-            let out = if is_valid_input_type(&raw) {
-                raw
-            } else {
-                "text".to_string()
-            };
-            rv.set(v8_str(scope, &out).into());
+            let out = normalize_valid_input_type_static(&raw);
+            rv.set(crate::webidl::core::v8_util::istr(scope, out.as_bytes()).into());
         }
         1 => {
             let tk = v8_str(scope, "type");
             let _ = call_method(scope, this, "setAttribute", &[tk.into(), args.get(0)]);
         }
         2 => {
-            // HTMLInputElement get value
-            let itype = input_type(scope, this);
-            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
+            // HTMLInputElement get value (single-borrow DomTree fast path)
+            let nid_opt = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0);
+            let dom_snap = nid_opt.and_then(|nid_i| {
+                let no_surr = !crate::webidl::dom::domcore_elem_attr::any_surrogate_attr_ever();
+                crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                    let live = h.get_live_value(nid_i);
+                    let rv = h.0.read_view();
+                    let n = rv.get(diting_dom::NodeId::new(nid_i as u32))?;
+                    let diting_dom::NodeData::Element { name, .. } = &n.data else {
+                        return None;
+                    };
+                    let itype = if name.local.as_str() != "input" {
+                        String::new()
+                    } else {
+                        n.get_attribute_ns("", "type")
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_else(|| "text".to_string())
+                    };
+                    let attr = no_surr.then(|| n.get_attribute("value").map(str::to_string));
+                    Some((itype, live, attr))
+                })
+                .flatten()
+            });
+            let (itype, live_opt, fast_attr_opt) = match dom_snap {
+                Some((it, lv, fa)) => (it, lv, fa),
+                None => {
+                    let it = input_type(scope, this);
+                    let lv = nid_opt.and_then(|nid_i| {
+                        crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i))
+                            .flatten()
+                    });
+                    (it, lv, None)
+                }
+            };
             if itype == "file" {
+                let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
                 if let Some(fi) = prop_obj(scope, global, "_fileInputs")
-                    && let Some(fs) = fi.get(scope, nid).and_then(as_obj) {
-                        let len = prop_u32(scope, fs, "length").unwrap_or(0);
-                        if len > 0
-                            && let Some(f0) = idx_obj(scope, fs, 0) {
-                                let nm = prop_str_lossy(scope, f0, "name").unwrap_or_default();
-                                rv.set(v8_str(scope, &format!("C:\\fakepath\\{nm}")).into());
-                                return None;
-                            }
+                    && let Some(fs) = fi.get(scope, nid).and_then(as_obj)
+                {
+                    let len = prop_u32(scope, fs, "length").unwrap_or(0);
+                    if len > 0
+                        && let Some(f0) = idx_obj(scope, fs, 0)
+                    {
+                        let nm = prop_str_lossy(scope, f0, "name").unwrap_or_default();
+                        rv.set(v8_str(scope, &format!("C:\\fakepath\\{nm}")).into());
+                        return None;
                     }
+                }
                 rv.set(v8_str(scope, "").into());
                 return None;
             }
-            let vk = v8_str(scope, "value");
-            let attr = call_method(scope, this, "getAttribute", &[vk.into()])
-                .unwrap_or_else(|| v8::null(scope).into());
             if matches!(
                 itype.as_str(),
                 "hidden" | "submit" | "image" | "reset" | "button"
             ) {
-                if !attr.is_null() {
-                    rv.set(attr);
+                if let Some(a_opt) = fast_attr_opt {
+                    rv.set(v8_str(scope, a_opt.as_deref().unwrap_or("")).into());
                 } else {
-                    rv.set(v8_str(scope, "").into());
+                    let vk = v8_str(scope, "value");
+                    let attr = call_method(scope, this, "getAttribute", &[vk.into()])
+                        .unwrap_or_else(|| v8::null(scope).into());
+                    rv.set(if !attr.is_null() {
+                        attr
+                    } else {
+                        v8_str(scope, "").into()
+                    });
                 }
                 return None;
             }
             if itype == "checkbox" || itype == "radio" {
-                if !attr.is_null() {
-                    rv.set(attr);
+                if let Some(a_opt) = fast_attr_opt {
+                    rv.set(v8_str(scope, a_opt.as_deref().unwrap_or("on")).into());
                 } else {
-                    rv.set(v8_str(scope, "on").into());
+                    let vk = v8_str(scope, "value");
+                    let attr = call_method(scope, this, "getAttribute", &[vk.into()])
+                        .unwrap_or_else(|| v8::null(scope).into());
+                    rv.set(if !attr.is_null() {
+                        attr
+                    } else {
+                        v8_str(scope, "on").into()
+                    });
                 }
                 return None;
             }
-            if let Some(live_s) = nid
-                .int32_value(scope)
-                .and_then(|nid_i| {
-                    crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i))
-                })
-                .flatten()
-            {
+            if let Some(live_s) = live_opt {
                 if matches!(itype.as_str(), "text" | "search" | "tel" | "password" | "url")
                     && let Some(raw_v) = crate::webidl::core::v8_util::priv_get(
                         scope,
@@ -190,18 +414,23 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                         b"diting#rawLiveVal",
                     )
                     .filter(|v| v.is_string())
-                    {
-                        rv.set(raw_v);
-                        return None;
-                    }
+                {
+                    rv.set(raw_v);
+                    return None;
+                }
                 let clean = sanitize_input_value_mode(scope, global, this, &itype, &live_s);
                 rv.set(v8_str(scope, &clean).into());
                 return None;
             }
-            let raw_attr = if !attr.is_null() && !attr.is_undefined() {
-                attr.to_rust_string_lossy(scope)
-            } else {
-                String::new()
+            let raw_attr = match fast_attr_opt {
+                Some(a_opt) => a_opt.unwrap_or_default(),
+                None => {
+                    let vk = v8_str(scope, "value");
+                    call_method(scope, this, "getAttribute", &[vk.into()])
+                        .filter(|a| !a.is_null() && !a.is_undefined())
+                        .map(|a| a.to_rust_string_lossy(scope))
+                        .unwrap_or_default()
+                }
             };
             let clean = sanitize_input_value_mode(scope, global, this, &itype, &raw_attr);
             rv.set(v8_str(scope, &clean).into());
@@ -217,10 +446,46 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
             let raw_s = raw_v8_s
                 .map(|s| s.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let itype = input_type(scope, this);
-            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
+            let nid_opt = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0);
+            let dom_snap = nid_opt.and_then(|nid_i| {
+                crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                    let live = h.get_live_value(nid_i);
+                    let rv = h.0.read_view();
+                    let n = rv.get(diting_dom::NodeId::new(nid_i as u32))?;
+                    let diting_dom::NodeData::Element { name, .. } = &n.data else {
+                        return None;
+                    };
+                    let ln = name.local.as_str();
+                    let is_input = ln == "input";
+                    let itype = if !is_input {
+                        String::new()
+                    } else {
+                        n.get_attribute_ns("", "type")
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_else(|| "text".to_string())
+                    };
+                    let attr = live
+                        .is_none()
+                        .then(|| n.get_attribute("value").map(str::to_string));
+                    Some((ln == "textarea", is_input, itype, live, attr))
+                })
+                .flatten()
+            });
+            let (is_ta, is_inp, itype, live_opt, attr_opt) = match dom_snap {
+                Some(x) => x,
+                None => {
+                    let it = input_type(scope, this);
+                    let lv = nid_opt.and_then(|nid_i| {
+                        crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i))
+                            .flatten()
+                    });
+                    (false, !it.is_empty(), it, lv, None)
+                }
+            };
             if itype == "file" {
                 if raw_s.is_empty() {
+                    let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
                     if let Some(fi) = prop_obj(scope, global, "_fileInputs") {
                         let _ = fi.delete(scope, nid);
                     }
@@ -255,7 +520,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                     crate::webidl::dom::dom_wrap_sel::date_draft_delete(scope, this);
                 }
                 bump_mutation_epoch(scope, global);
-                if let Some(nid_i) = nid.int32_value(scope) {
+                if let Some(nid_i) = nid_opt {
                     crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
                         d.set_live_value(nid_i, &clean_s)
                     });
@@ -266,24 +531,24 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                 let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
                 return None;
             }
-            let prev_val = nid
-                .int32_value(scope)
-                .and_then(|nid_i| {
-                    crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i))
-                })
-                .flatten()
-                .map(|s| sanitize_input_value_mode(scope, global, this, &itype, &s))
-                .unwrap_or_else(|| {
-                    let vk = v8_str(scope, "value");
-                    let raw_attr = call_method(scope, this, "getAttribute", &[vk.into()])
-                        .filter(|x| !x.is_null() && !x.is_undefined())
-                        .map(|x| x.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    sanitize_input_value_mode(scope, global, this, &itype, &raw_attr)
-                });
+            let prev_raw = match live_opt {
+                Some(s) => s,
+                None => match attr_opt {
+                    Some(a) => a.unwrap_or_default(),
+                    None => {
+                        let vk = v8_str(scope, "value");
+                        call_method(scope, this, "getAttribute", &[vk.into()])
+                            .filter(|x| !x.is_null() && !x.is_undefined())
+                            .map(|x| x.to_rust_string_lossy(scope))
+                            .unwrap_or_default()
+                    }
+                },
+            };
+            let prev_val = sanitize_input_value_mode(scope, global, this, &itype, &prev_raw);
             let shown = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
             let raw_live_surr: Option<Local<v8::String>> = raw_v8_s.and_then(|js_s| {
-                if !matches!(itype.as_str(), "text" | "search" | "tel" | "password" | "url")
+                if js_s.contains_only_onebyte()
+                    || !matches!(itype.as_str(), "text" | "search" | "tel" | "password" | "url")
                     || !crate::webidl::dom::domcore_elem_attr::v8_str_has_unpaired_surrogate(
                         scope, js_s,
                     )
@@ -297,20 +562,30 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                 v8::String::new_from_two_byte(scope, &u16s, v8::NewStringType::Normal)
             });
             if let Some(rs_v) = raw_live_surr {
-                crate::webidl::core::v8_util::priv_set(scope, this, b"diting#rawLiveVal", rs_v.into());
-            } else {
+                crate::webidl::core::v8_util::priv_set(
+                    scope,
+                    this,
+                    b"diting#rawLiveVal",
+                    rs_v.into(),
+                );
+            } else if crate::webidl::core::v8_util::priv_get(scope, this, b"diting#rawLiveVal")
+                .is_some()
+            {
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 crate::webidl::core::v8_util::priv_set(scope, this, b"diting#rawLiveVal", undef);
             }
             bump_mutation_epoch(scope, global);
-            if let Some(nid_i) = nid.int32_value(scope) {
+            if let Some(nid_i) = nid_opt {
                 crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
                     d.set_live_value(nid_i, &shown)
                 });
             }
-            let is_te = call_global(scope, global, "_ns_isTextEntry", &[this.into()])
-                .map(|x| x.boolean_value(scope))
-                .unwrap_or(false);
+            let is_te = is_ta
+                || (is_inp
+                    && matches!(
+                        normalize_valid_input_type_static(&itype),
+                        "text" | "search" | "url" | "tel" | "password"
+                    ));
             if is_te && shown != prev_val {
                 let len = shown.encode_utf16().count() as u32;
                 crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, len);
@@ -534,17 +809,23 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
             }
         }
         10 => {
-            if !is_checked_clean_after_reset(scope, this)
-                && let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this) {
-                    let c = crate::dom_direct::with_dom_tree_ref(scope, |d| {
-                        d.get_live_checked(nid_i)
-                    })
-                    .unwrap_or(-1);
-                    if c >= 0 {
-                        rv.set_bool(c == 1);
-                        return None;
+            if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0) {
+                let clean_after = is_checked_clean_after_reset(scope, this);
+                if let Some(has) = crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                    if !clean_after {
+                        let c = d.get_live_checked(nid_i);
+                        if c >= 0 {
+                            return c == 1;
+                        }
                     }
+                    let rv = d.0.read_view();
+                    rv.get(diting_dom::NodeId::new(nid_i as u32))
+                        .is_some_and(|n| n.get_attribute("checked").is_some())
+                }) {
+                    rv.set_bool(has);
+                    return None;
                 }
+            }
             let ck = v8_str(scope, "checked");
             let has = call_method(scope, this, "hasAttribute", &[ck.into()])
                 .map(|v| v.boolean_value(scope))
@@ -562,11 +843,23 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                 });
             }
             if checked {
-                let tk = v8_str(scope, "type");
-                let is_radio = call_method(scope, this, "getAttribute", &[tk.into()])
-                    .is_some_and(|v| {
-                        !v.is_null_or_undefined()
-                            && v.to_rust_string_lossy(scope).eq_ignore_ascii_case("radio")
+                let is_radio = nid_opt
+                    .filter(|&n| n >= 0)
+                    .and_then(|nid_i| {
+                        crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                            let rv = d.0.read_view();
+                            rv.get(diting_dom::NodeId::new(nid_i as u32)).is_some_and(|n| {
+                                n.get_attribute("type")
+                                    .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                            })
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        let tk = v8_str(scope, "type");
+                        call_method(scope, this, "getAttribute", &[tk.into()]).is_some_and(|v| {
+                            !v.is_null_or_undefined()
+                                && v.to_rust_string_lossy(scope).eq_ignore_ascii_case("radio")
+                        })
                     });
                 if is_radio {
                     for m in super::form_validation::radio_group_members(scope, this) {
@@ -602,16 +895,34 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
             }
         }
         14 => {
+            if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0)
+                && let Some(sz) = crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                    let rv = d.0.read_view();
+                    let s = rv
+                        .get(diting_dom::NodeId::new(nid_i as u32))
+                        .and_then(|n| n.get_attribute("size"));
+                    s.and_then(parse_leading_pos_int)
+                        .filter(|&p| (1..=2_147_483_647).contains(&p))
+                        .map(|p| p as i32)
+                        .unwrap_or(20)
+                })
+            {
+                rv.set_int32(sz);
+                return None;
+            }
             let sk = v8_str(scope, "size");
             if let Some(v) = call_method(scope, this, "getAttribute", &[sk.into()])
-                && !v.is_null() && !v.is_undefined() {
-                    let s = v.to_rust_string_lossy(scope);
-                    if let Some(p) = parse_leading_pos_int(&s)
-                        && (1..=2_147_483_647).contains(&p) {
-                            rv.set_int32(p as i32);
-                            return None;
-                        }
+                && !v.is_null()
+                && !v.is_undefined()
+            {
+                let s = v.to_rust_string_lossy(scope);
+                if let Some(p) = parse_leading_pos_int(&s)
+                    && (1..=2_147_483_647).contains(&p)
+                {
+                    rv.set_int32(p as i32);
+                    return None;
                 }
+            }
             rv.set_int32(20);
         }
         15 => {

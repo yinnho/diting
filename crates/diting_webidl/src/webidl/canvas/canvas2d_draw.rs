@@ -8,7 +8,7 @@ use v8::{Local, PropertyAttribute};
 
 use super::canvas2d_circle::{
     try_fast_clear_rect_native, try_fast_fill_native, try_fast_fill_native_rule,
-    try_fast_fill_rect_native, try_fast_stroke_native,
+    try_fast_fill_rect_native, try_fast_stroke_native, try_fast_stroke_rect_native,
 };
 use super::canvas2d_clip::{C2dClip, c2d_clip_native};
 use super::canvas2d_fast_api::{
@@ -394,6 +394,22 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                     return None;
                 }
             }
+            2 => {
+                let (Some(x), Some(y), Some(rw), Some(rh)) = (
+                    args.get(0).number_value(scope),
+                    args.get(1).number_value(scope),
+                    args.get(2).number_value(scope),
+                    args.get(3).number_value(scope),
+                ) else {
+                    return None;
+                };
+                if !x.is_finite() || !y.is_finite() || !rw.is_finite() || !rh.is_finite() {
+                    return None;
+                }
+                if try_fast_stroke_rect_native(c2d_id, x, y, rw, rh) {
+                    return None;
+                }
+            }
             7 => {
                 let (Some(x), Some(y)) = (
                     args.get(0).number_value(scope),
@@ -452,9 +468,51 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 }
                 return None;
             }
+            11 if args.length() == 0 || (args.length() == 1 && args.get(0).is_undefined()) => {
+                let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                return None;
+            }
             12 => {
                 let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
                 return None;
+            }
+            13 => {
+                let m = read_mat_native(c2d_id);
+                let out = v8::Object::new(scope);
+                for (k, v) in [
+                    (b"a".as_slice(), m[0]),
+                    (b"b", m[1]),
+                    (b"c", m[2]),
+                    (b"d", m[3]),
+                    (b"e", m[4]),
+                    (b"f", m[5]),
+                ] {
+                    let ks = crate::webidl::core::v8_util::istr(scope, k);
+                    let nv = v8::Number::new(scope, v);
+                    let _ = out.set(scope, ks.into(), nv.into());
+                }
+                rv.set(out.into());
+                return None;
+            }
+            19 => {
+                if let Some(st) = this
+                    .get_internal_field(scope, 1)
+                    .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+                    .and_then(as_obj)
+                {
+                    c2d_save_impl(scope, this, st, c2d_id);
+                    return None;
+                }
+            }
+            20 => {
+                if let Some(st) = this
+                    .get_internal_field(scope, 1)
+                    .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+                    .and_then(as_obj)
+                {
+                    c2d_restore_impl(scope, this, st, c2d_id);
+                    return None;
+                }
             }
             _ => {}
         }

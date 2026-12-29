@@ -7,6 +7,7 @@
 
 use rustc_hash::FxHashSet;
 
+use super::bulk_free as bf;
 use super::{DomTree, NodeId};
 
 /// Keep `id_index` + `id_index_complete` exact when attaching a node into a
@@ -158,6 +159,7 @@ impl DomTree {
             }
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        bf::on_node_attached(&mut inner, parent_id, child_id, anc.connected);
         super::id_index::maybe_invalidate_exact_attr_on_insert(&mut inner, child_id);
     }
 
@@ -298,6 +300,7 @@ impl DomTree {
             }
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        bf::on_node_attached(&mut inner, parent_id, new_sibling_id, anc.connected);
         super::id_index::maybe_invalidate_exact_attr_on_insert(&mut inner, new_sibling_id);
     }
 
@@ -362,6 +365,7 @@ impl DomTree {
         // OUTSIDE the subtree flip with no structure change of their own,
         // so the state rules re-match too.
         if let Some(parent_id) = parent_id {
+            bf::on_node_detached(&mut inner, node_id, parent_id);
             if inner.parser_reparent_depth == 0 && !inner.parser_form_owners.is_empty() {
                 // HTML §4.10.18.3: once a form or control is detached from its
                 // home subtree, reset any parser-assigned form owner whose root
@@ -823,6 +827,7 @@ impl DomTree {
                 if has_picker && inner.open_picker == Some(id) {
                     inner.open_picker = None;
                 }
+                bf::on_node_freed_realm(&mut inner, id);
                 if has_side_tables {
                     // Slot recycle safety: the freed NodeId can come back as a
                     // different node — its scroll offset must not follow it.
@@ -1096,6 +1101,7 @@ impl DomTree {
             inner.within_stylesheet_epoch_gen = inner.within_stylesheet_epoch_gen.wrapping_add(1);
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        bf::on_detached_fast_reparent(&mut inner, parent_id, child_id, old_parent);
         super::id_index::maybe_invalidate_exact_attr_on_insert(&mut inner, child_id);
         true
     }
@@ -1226,6 +1232,7 @@ impl DomTree {
             inner.within_stylesheet_epoch_gen = inner.within_stylesheet_epoch_gen.wrapping_add(1);
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        bf::on_fragment_spliced(&mut inner, parent_id, frag_id, first_k, anc.connected);
         true
     }
 
@@ -1303,6 +1310,21 @@ impl DomTree {
 
         let connected = Self::is_connected_inner(&inner, parent_id);
         let has_match_cache = inner.has_any_match_cache();
+        let mark_text_dirty = |inner: &mut super::DomTreeInner| {
+            if connected {
+                inner.bump_main_layout_epoch();
+                inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
+            } else {
+                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+            }
+            super::dirty_bits::mark_dirty_inner(
+                inner,
+                parent_id,
+                super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+            );
+            inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        };
 
         // Case 0: no existing children (most common during fresh DOM construction).
         let Some(first_cid) = first_child else {
@@ -1313,26 +1335,16 @@ impl DomTree {
                     p.last_child = Some(tn);
                     p.child_count = 1;
                 }
-                if connected {
-                    inner.bump_main_layout_epoch();
-                    inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                    inner.within_structure_epoch_gen =
-                        inner.within_structure_epoch_gen.wrapping_add(1);
-                }
-                super::dirty_bits::mark_dirty_inner(
-                    &mut inner,
-                    parent_id,
-                    super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
-                );
+                mark_text_dirty(&mut inner);
                 if has_match_cache {
                     super::dirty_bits::stamp_match_dirty_scoped(&mut inner, connected, |d| {
                         d.parent_zone(parent_id);
                         d.inserted(tn);
                     });
                 }
-                inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+                if !connected {
+                    bf::note_orphan_attach_inner(&mut inner, parent_id);
+                }
             }
             return Some(connected);
         };
@@ -1354,26 +1366,13 @@ impl DomTree {
                     contents.clear();
                     contents.push_str(text);
                 }
-                if connected {
-                    inner.bump_main_layout_epoch();
-                    inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
-                } else {
-                    inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                    inner.within_structure_epoch_gen =
-                        inner.within_structure_epoch_gen.wrapping_add(1);
-                }
-                super::dirty_bits::mark_dirty_inner(
-                    &mut inner,
-                    parent_id,
-                    super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
-                );
+                mark_text_dirty(&mut inner);
                 if has_match_cache {
                     super::dirty_bits::stamp_match_dirty_scoped(&mut inner, connected, |d| {
                         d.parent_zone(parent_id);
                         d.structure = true;
                     });
                 }
-                inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
                 return Some(connected);
             }
             if !can_detach_live && is_live(first_cid.raw() as i32) {
@@ -1386,28 +1385,13 @@ impl DomTree {
                 n.next_sibling = None;
             }
             detached_out.push(first_cid.raw() as i32);
-            let new_tn = if !text.is_empty() {
-                Some(alloc_text(&mut inner, parent_id, text))
-            } else {
-                None
-            };
+            let new_tn = (!text.is_empty()).then(|| alloc_text(&mut inner, parent_id, text));
             if let Some(Some(p)) = inner.nodes.get_mut(parent_id.index()) {
                 p.first_child = new_tn;
                 p.last_child = new_tn;
                 p.child_count = u32::from(new_tn.is_some());
             }
-            if connected {
-                inner.bump_main_layout_epoch();
-                inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
-            } else {
-                inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            }
-            super::dirty_bits::mark_dirty_inner(
-                &mut inner,
-                parent_id,
-                super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
-            );
+            mark_text_dirty(&mut inner);
             if has_match_cache {
                 super::dirty_bits::stamp_match_dirty_scoped(&mut inner, connected, |d| {
                     d.parent_zone(parent_id);
@@ -1417,7 +1401,13 @@ impl DomTree {
                     }
                 });
             }
-            inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+            bf::on_text_replaced(
+                &mut inner,
+                parent_id,
+                &[first_cid],
+                new_tn.is_some(),
+                connected,
+            );
             return Some(connected);
         }
 
@@ -1449,28 +1439,13 @@ impl DomTree {
             }
             detached_out.push(cid.raw() as i32);
         }
-        let new_tn = if !text.is_empty() {
-            Some(alloc_text(&mut inner, parent_id, text))
-        } else {
-            None
-        };
+        let new_tn = (!text.is_empty()).then(|| alloc_text(&mut inner, parent_id, text));
         if let Some(Some(p)) = inner.nodes.get_mut(parent_id.index()) {
             p.first_child = new_tn;
             p.last_child = new_tn;
             p.child_count = u32::from(new_tn.is_some());
         }
-        if connected {
-            inner.bump_main_layout_epoch();
-            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
-        } else {
-            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-            inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-        }
-        super::dirty_bits::mark_dirty_inner(
-            &mut inner,
-            parent_id,
-            super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
-        );
+        mark_text_dirty(&mut inner);
         if has_match_cache {
             super::dirty_bits::stamp_match_dirty_scoped(&mut inner, connected, |d| {
                 d.parent_zone(parent_id);
@@ -1482,7 +1457,13 @@ impl DomTree {
                 }
             });
         }
-        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        bf::on_text_replaced(
+            &mut inner,
+            parent_id,
+            &old_children,
+            new_tn.is_some(),
+            connected,
+        );
         Some(connected)
     }
 }

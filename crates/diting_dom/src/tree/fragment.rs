@@ -35,16 +35,19 @@ fn register_batch_ids_cold(inner: &mut DomTreeInner, ids: &[NodeId]) {
     }
 }
 
+/// Sentinel index for absent relative links in [`BatchNode`].
+pub const BATCH_NONE: u32 = u32::MAX;
+
 /// Descriptor for one pre-linked detached node in
-/// [`DomTree::materialize_nodes_batch`]. Relative indices (`usize::MAX` for
+/// [`DomTree::materialize_nodes_batch`]. Relative indices (`BATCH_NONE` for
 /// none) refer to positions in the input batch slice.
 pub struct BatchNode {
     pub data: NodeData,
-    pub parent: usize,
-    pub first_child: usize,
-    pub last_child: usize,
-    pub prev_sibling: usize,
-    pub next_sibling: usize,
+    pub parent: u32,
+    pub first_child: u32,
+    pub last_child: u32,
+    pub prev_sibling: u32,
+    pub next_sibling: u32,
     pub child_count: u32,
 }
 
@@ -102,6 +105,8 @@ impl DomTree {
             inner
                 .template_hosts_by_contents
                 .insert(contents_id, host_id);
+            let conn = Self::is_connected_inner(&inner, host_id);
+            super::bulk_free::on_node_attached(&mut inner, host_id, contents_id, conn);
         }
         bound
     }
@@ -174,6 +179,7 @@ impl DomTree {
             && inner.template_hosts_by_contents.get(&cid) == Some(&host_id)
         {
             inner.template_hosts_by_contents.remove(&cid);
+            super::bulk_free::on_node_detached(&mut inner, cid, host_id);
         }
         taken
     }
@@ -570,6 +576,7 @@ impl DomTree {
                 None => continue,
             };
             if let Some(op_id) = op {
+                super::bulk_free::on_node_detached(&mut inner, cid, op_id);
                 if let Some(p) = prev
                     && let Some(Some(pn)) = inner.nodes.get_mut(p.index())
                 {
@@ -593,6 +600,7 @@ impl DomTree {
         }
 
         // 2. Unlink all existing children of `parent_id`.
+        super::bulk_free::on_nodes_detached(&mut inner, &old_children, parent_id);
         for &oid in &old_children {
             if let Some(Some(on)) = inner.nodes.get_mut(oid.index()) {
                 on.parent = None;
@@ -616,6 +624,7 @@ impl DomTree {
             p.last_child = new_children.last().copied();
             p.child_count = new_children.len() as u32;
         }
+        super::bulk_free::on_nodes_attached(&mut inner, parent_id, new_children, anc.connected);
 
         // 4. Update counters, dirty bits, incremental match stamps, and epochs once.
         super::dirty_bits::mark_dirty_inner(
@@ -709,7 +718,7 @@ impl DomTree {
                 let gens = d.generations.as_slice();
                 let dirty = d.dirty_bits.as_mut_slice();
                 let dirty_len = dirty.len();
-                for &slot in &d.free_list[base..] {
+                for &slot in d.free_list[base..].iter().rev() {
                     let s = slot as usize;
                     if s < dirty_len {
                         dirty[s] = 0;
@@ -744,10 +753,7 @@ impl DomTree {
             let mut drain = nodes.drain(..);
             if take > 0 {
                 let arena_nodes = d.nodes.as_mut_slice();
-                for &id in &ids[..take] {
-                    let Some(spec) = drain.next() else {
-                        break;
-                    };
+                for (&id, spec) in ids[..take].iter().zip(drain.by_ref()) {
                     if let NodeData::Element {
                         ref name,
                         ref attrs,
@@ -770,11 +776,11 @@ impl DomTree {
                             saw_id = true;
                         }
                     }
-                    let parent = ids.get(spec.parent).copied();
+                    let parent = ids.get(spec.parent as usize).copied();
                     let (prev_sibling, next_sibling) = if parent.is_some() {
                         (
-                            ids.get(spec.prev_sibling).copied(),
-                            ids.get(spec.next_sibling).copied(),
+                            ids.get(spec.prev_sibling as usize).copied(),
+                            ids.get(spec.next_sibling as usize).copied(),
                         )
                     } else {
                         top_roots_out.push(id);
@@ -782,8 +788,8 @@ impl DomTree {
                     };
                     arena_nodes[id.index()] = Some(Node {
                         parent,
-                        first_child: ids.get(spec.first_child).copied(),
-                        last_child: ids.get(spec.last_child).copied(),
+                        first_child: ids.get(spec.first_child as usize).copied(),
+                        last_child: ids.get(spec.last_child as usize).copied(),
                         prev_sibling,
                         next_sibling,
                         child_count: spec.child_count,
@@ -792,10 +798,7 @@ impl DomTree {
                 }
             }
             if take < n {
-                for &id in &ids[take..] {
-                    let Some(spec) = drain.next() else {
-                        break;
-                    };
+                for (&id, spec) in ids[take..].iter().zip(drain) {
                     if let NodeData::Element {
                         ref name,
                         ref attrs,
@@ -818,11 +821,11 @@ impl DomTree {
                             saw_id = true;
                         }
                     }
-                    let parent = ids.get(spec.parent).copied();
+                    let parent = ids.get(spec.parent as usize).copied();
                     let (prev_sibling, next_sibling) = if parent.is_some() {
                         (
-                            ids.get(spec.prev_sibling).copied(),
-                            ids.get(spec.next_sibling).copied(),
+                            ids.get(spec.prev_sibling as usize).copied(),
+                            ids.get(spec.next_sibling as usize).copied(),
                         )
                     } else {
                         top_roots_out.push(id);
@@ -830,8 +833,8 @@ impl DomTree {
                     };
                     d.nodes.push(Some(Node {
                         parent,
-                        first_child: ids.get(spec.first_child).copied(),
-                        last_child: ids.get(spec.last_child).copied(),
+                        first_child: ids.get(spec.first_child as usize).copied(),
+                        last_child: ids.get(spec.last_child as usize).copied(),
                         prev_sibling,
                         next_sibling,
                         child_count: spec.child_count,
@@ -868,6 +871,7 @@ impl DomTree {
         top_roots_out: &mut Vec<NodeId>,
         new_inline_styles: usize,
         new_has_id: bool,
+        new_has_named_doc_item: bool,
         detach_existing: bool,
         old_style_summary: Option<(usize, usize, bool)>,
     ) -> bool {
@@ -965,22 +969,41 @@ impl DomTree {
         }
 
         // Collect and unlink existing direct children of `target` (if any).
+        let target_root_rid = if !anc.connected
+            && target_first_child.is_some()
+            && !inner.fast_aux.root_default_realms.is_empty()
+        {
+            super::bulk_free::root_default_realm_of(&inner, target)
+        } else {
+            0
+        };
+        let need_old_vec = has_match_cache
+            && !(if anc.connected {
+                inner.match_dirty.full
+            } else {
+                inner.within_match_dirty.full
+            });
         let mut old_children: Vec<NodeId> = Vec::new();
         let (old_inline_styles, old_stylesheet_elems, old_has_id) = if target_first_child.is_some()
         {
             let cap = inner.nodes.len();
-            old_children.reserve((target_child_count as usize).min(cap));
             if let Some(s) = old_style_summary {
+                if need_old_vec {
+                    old_children.reserve((target_child_count as usize).min(cap));
+                }
                 // Fused single-pass collect + unlink + dirty stamp when caller
                 // already pre-scanned `(old_inline_styles, old_ss, old_has_id)`.
                 let d = &mut *inner;
                 let arena_nodes = d.nodes.as_mut_slice();
                 let dirty_bits = d.dirty_bits.as_mut_slice();
                 let dirty_len = dirty_bits.len();
+                let fast_aux = &mut d.fast_aux;
                 let detach_dirty = super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF;
                 let mut cur = target_first_child;
+                let mut steps = 0usize;
                 while let Some(oid) = cur {
-                    if old_children.len() >= cap {
+                    steps += 1;
+                    if steps > cap {
                         break;
                     }
                     let idx = oid.index();
@@ -994,11 +1017,17 @@ impl DomTree {
                     if idx < dirty_len {
                         dirty_bits[idx] |= detach_dirty;
                     }
-                    old_children.push(oid);
+                    if target_root_rid != 0 {
+                        fast_aux.set_root_realm(oid, target_root_rid);
+                    }
+                    if need_old_vec {
+                        old_children.push(oid);
+                    }
                     cur = next;
                 }
                 s
             } else {
+                old_children.reserve((target_child_count as usize).min(cap));
                 let mut cur = target_first_child;
                 while let Some(oid) = cur {
                     if old_children.len() >= cap {
@@ -1155,6 +1184,9 @@ impl DomTree {
                     if let Some(b) = inner.dirty_bits.get_mut(idx) {
                         *b |= super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF;
                     }
+                    if target_root_rid != 0 {
+                        inner.fast_aux.set_root_realm(oid, target_root_rid);
+                    }
                 }
                 stats
             }
@@ -1176,7 +1208,7 @@ impl DomTree {
             let base = avail - take;
             if take > 0 {
                 let gens = d.generations.as_slice();
-                for &slot in &d.free_list[base..] {
+                for &slot in d.free_list[base..].iter().rev() {
                     let s = slot as usize;
                     debug_assert_eq!(d.dirty_bits[s], 0);
                     ids_out.push(NodeId::from_slot(slot, gens[s]));
@@ -1210,33 +1242,31 @@ impl DomTree {
             if take > 0 {
                 let arena_nodes = d.nodes.as_mut_slice();
                 let dirty_bits = d.dirty_bits.as_mut_slice();
-                for &id in &ids[..take] {
-                    let Some(spec) = drain.next() else {
-                        break;
-                    };
+                for (&id, spec) in ids[..take].iter().zip(drain.by_ref()) {
                     let slot_idx = id.index();
-                    if let NodeData::Element {
-                        ref name,
-                        ref attrs,
-                        ..
-                    } = spec.data
+                    if new_has_named_doc_item
+                        && let NodeData::Element {
+                            ref name,
+                            ref attrs,
+                            ..
+                        } = spec.data
                         && super::id_index::is_named_doc_item_candidate(name, attrs)
                     {
                         d.named_doc_item_nodes.insert(id);
                     }
-                    let parent = if spec.parent == usize::MAX {
+                    let parent = if spec.parent == BATCH_NONE {
                         top_roots_out.push(id);
                         dirty_bits[slot_idx] = root_dirty;
                         Some(target)
                     } else {
-                        ids.get(spec.parent).copied()
+                        ids.get(spec.parent as usize).copied()
                     };
                     arena_nodes[slot_idx] = Some(Node {
                         parent,
-                        first_child: ids.get(spec.first_child).copied(),
-                        last_child: ids.get(spec.last_child).copied(),
-                        prev_sibling: ids.get(spec.prev_sibling).copied(),
-                        next_sibling: ids.get(spec.next_sibling).copied(),
+                        first_child: ids.get(spec.first_child as usize).copied(),
+                        last_child: ids.get(spec.last_child as usize).copied(),
+                        prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
+                        next_sibling: ids.get(spec.next_sibling as usize).copied(),
                         child_count: spec.child_count,
                         data: spec.data,
                     });
@@ -1244,32 +1274,30 @@ impl DomTree {
             }
             if take < n {
                 let dirty_bits = d.dirty_bits.as_mut_slice();
-                for &id in &ids[take..] {
-                    let Some(spec) = drain.next() else {
-                        break;
-                    };
-                    if let NodeData::Element {
-                        ref name,
-                        ref attrs,
-                        ..
-                    } = spec.data
+                for (&id, spec) in ids[take..].iter().zip(drain) {
+                    if new_has_named_doc_item
+                        && let NodeData::Element {
+                            ref name,
+                            ref attrs,
+                            ..
+                        } = spec.data
                         && super::id_index::is_named_doc_item_candidate(name, attrs)
                     {
                         d.named_doc_item_nodes.insert(id);
                     }
-                    let parent = if spec.parent == usize::MAX {
+                    let parent = if spec.parent == BATCH_NONE {
                         top_roots_out.push(id);
                         dirty_bits[id.index()] = root_dirty;
                         Some(target)
                     } else {
-                        ids.get(spec.parent).copied()
+                        ids.get(spec.parent as usize).copied()
                     };
                     d.nodes.push(Some(Node {
                         parent,
-                        first_child: ids.get(spec.first_child).copied(),
-                        last_child: ids.get(spec.last_child).copied(),
-                        prev_sibling: ids.get(spec.prev_sibling).copied(),
-                        next_sibling: ids.get(spec.next_sibling).copied(),
+                        first_child: ids.get(spec.first_child as usize).copied(),
+                        last_child: ids.get(spec.last_child as usize).copied(),
+                        prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
+                        next_sibling: ids.get(spec.next_sibling as usize).copied(),
                         child_count: spec.child_count,
                         data: spec.data,
                     }));
@@ -1315,6 +1343,9 @@ impl DomTree {
             if old_stylesheet_elems > 0 {
                 inner.within_stylesheet_epoch_gen =
                     inner.within_stylesheet_epoch_gen.wrapping_add(1);
+            }
+            if n > 0 {
+                super::bulk_free::note_orphan_attach_inner(&mut inner, target);
             }
         }
         if has_match_cache {
@@ -1466,19 +1497,19 @@ mod tests {
         let mut specs = vec![
             BatchNode {
                 data: mk_el_data("section", Some("s1")),
-                parent: usize::MAX,
+                parent: BATCH_NONE,
                 first_child: 1,
                 last_child: 2,
-                prev_sibling: usize::MAX,
-                next_sibling: usize::MAX,
+                prev_sibling: BATCH_NONE,
+                next_sibling: BATCH_NONE,
                 child_count: 2,
             },
             BatchNode {
                 data: mk_el_data("p", Some("p1")),
                 parent: 0,
-                first_child: usize::MAX,
-                last_child: usize::MAX,
-                prev_sibling: usize::MAX,
+                first_child: BATCH_NONE,
+                last_child: BATCH_NONE,
+                prev_sibling: BATCH_NONE,
                 next_sibling: 2,
                 child_count: 0,
             },
@@ -1487,19 +1518,19 @@ mod tests {
                     contents: "hello".into(),
                 },
                 parent: 0,
-                first_child: usize::MAX,
-                last_child: usize::MAX,
+                first_child: BATCH_NONE,
+                last_child: BATCH_NONE,
                 prev_sibling: 1,
-                next_sibling: usize::MAX,
+                next_sibling: BATCH_NONE,
                 child_count: 0,
             },
             BatchNode {
                 data: mk_el_data("div", Some("s2")),
-                parent: usize::MAX,
-                first_child: usize::MAX,
-                last_child: usize::MAX,
-                prev_sibling: usize::MAX,
-                next_sibling: usize::MAX,
+                parent: BATCH_NONE,
+                first_child: BATCH_NONE,
+                last_child: BATCH_NONE,
+                prev_sibling: BATCH_NONE,
+                next_sibling: BATCH_NONE,
                 child_count: 0,
             },
         ];
@@ -1612,10 +1643,10 @@ mod tests {
         let mut specs = vec![
             BatchNode {
                 data: mk_el("li", &[("id", "n1"), ("style", "opacity:1")]),
-                parent: usize::MAX,
+                parent: BATCH_NONE,
                 first_child: 1,
                 last_child: 1,
-                prev_sibling: usize::MAX,
+                prev_sibling: BATCH_NONE,
                 next_sibling: 2,
                 child_count: 1,
             },
@@ -1624,26 +1655,26 @@ mod tests {
                     contents: "item".into(),
                 },
                 parent: 0,
-                first_child: usize::MAX,
-                last_child: usize::MAX,
-                prev_sibling: usize::MAX,
-                next_sibling: usize::MAX,
+                first_child: BATCH_NONE,
+                last_child: BATCH_NONE,
+                prev_sibling: BATCH_NONE,
+                next_sibling: BATCH_NONE,
                 child_count: 0,
             },
             BatchNode {
                 data: mk_el("li", &[("style", "opacity:0.5")]),
-                parent: usize::MAX,
-                first_child: usize::MAX,
-                last_child: usize::MAX,
+                parent: BATCH_NONE,
+                first_child: BATCH_NONE,
+                last_child: BATCH_NONE,
                 prev_sibling: 0,
-                next_sibling: usize::MAX,
+                next_sibling: BATCH_NONE,
                 child_count: 0,
             },
         ];
         let mut ids = Vec::new();
         let mut roots = Vec::new();
         assert!(tree.materialize_and_replace_children_fast(
-            ul, &mut specs, &mut ids, &mut roots, 2, true, true, None,
+            ul, &mut specs, &mut ids, &mut roots, 2, true, false, true, None,
         ));
         assert_eq!(roots, vec![ids[0], ids[2]]);
         assert_eq!(tree.children(ul), vec![ids[0], ids[2]]);
@@ -1796,11 +1827,11 @@ mod tests {
                     live_checked: None,
                     live_indeterminate: false,
                 },
-                parent: usize::MAX,
-                first_child: usize::MAX,
-                last_child: usize::MAX,
-                prev_sibling: usize::MAX,
-                next_sibling: usize::MAX,
+                parent: BATCH_NONE,
+                first_child: BATCH_NONE,
+                last_child: BATCH_NONE,
+                prev_sibling: BATCH_NONE,
+                next_sibling: BATCH_NONE,
                 child_count: 0,
             }
         };
@@ -1816,6 +1847,7 @@ mod tests {
             &mut ids,
             &mut roots,
             0,
+            false,
             false,
             true,
             Some((0, 0, false)),
@@ -1835,6 +1867,7 @@ mod tests {
             &mut roots,
             0,
             true,
+            false,
             true,
             Some((0, 0, false)),
         ));
@@ -1854,6 +1887,7 @@ mod tests {
             &mut roots,
             0,
             false,
+            false,
             true,
             Some((0, 0, true)),
         ));
@@ -1865,5 +1899,165 @@ mod tests {
         let plain_li = make_el(&tree, "li", &[]);
         assert!(tree.replace_children_fast(ul, &[plain_li]).is_some());
         assert_eq!(tree.inner.borrow().within_id_struct_gen, gen2);
+    }
+
+    #[test]
+    fn dom_fast_aux_root_inherited_realms_cross_realm_moves_and_refcounts() {
+        let tree = parse_html("<html><body><div id='host'></div></body></html>");
+        let body = tree.query_selector("body").unwrap().unwrap();
+        let iframe_root = make_el(&tree, "html", &[]);
+        let ul = make_el(&tree, "ul", &[]);
+        tree.append_child(iframe_root, ul);
+        tree.set_subdoc_root(iframe_root, true);
+
+        // O(1) root default realm stamp for iframe document (rid = 7).
+        tree.stamp_subtree_realm(iframe_root, 7, true);
+        {
+            let rv = tree.read_view();
+            assert!(!rv.has_node_realm_overrides());
+            assert_eq!(rv.root_default_realm(iframe_root), 7);
+            assert_eq!(rv.effective_node_realm(iframe_root), 7);
+            assert_eq!(rv.effective_node_realm(ul), 7);
+            assert_eq!(rv.realm_ref_count(7), 1);
+        }
+
+        // Batch materialize inside `ul` and stamp O(1) — STILL zero per-node overrides!
+        let mut specs = vec![
+            BatchNode {
+                data: NodeData::Element {
+                    name: QualName::new(None, ns!(html), LocalName::from("li")),
+                    attrs: Vec::new(),
+                    template_contents: None,
+                    mathml_annotation_xml_integration_point: false,
+                    live_value: None,
+                    live_checked: None,
+                    live_indeterminate: false,
+                },
+                parent: BATCH_NONE,
+                first_child: 1,
+                last_child: 1,
+                prev_sibling: BATCH_NONE,
+                next_sibling: BATCH_NONE,
+                child_count: 1,
+            },
+            BatchNode {
+                data: NodeData::Element {
+                    name: QualName::new(None, ns!(html), LocalName::from("span")),
+                    attrs: Vec::new(),
+                    template_contents: None,
+                    mathml_annotation_xml_integration_point: false,
+                    live_value: None,
+                    live_checked: None,
+                    live_indeterminate: false,
+                },
+                parent: 0,
+                first_child: BATCH_NONE,
+                last_child: BATCH_NONE,
+                prev_sibling: BATCH_NONE,
+                next_sibling: BATCH_NONE,
+                child_count: 0,
+            },
+        ];
+        let mut ids = Vec::new();
+        let mut roots = Vec::new();
+        assert!(tree.materialize_and_replace_children_fast(
+            ul,
+            &mut specs,
+            &mut ids,
+            &mut roots,
+            0,
+            false,
+            false,
+            false,
+            Some((0, 0, false)),
+        ));
+        let (li, span) = (ids[0], ids[1]);
+        tree.stamp_subtree_realm(ul, 7, false);
+        {
+            let rv = tree.read_view();
+            assert!(!rv.has_node_realm_overrides());
+            assert_eq!(rv.effective_node_realm(li), 7);
+            assert_eq!(rv.effective_node_realm(span), 7);
+            assert_eq!(rv.realm_ref_count(7), 1);
+        }
+
+        // Detach `li`: inherits root realm 7 in O(1), refcount becomes 2.
+        tree.detach(li);
+        {
+            let rv = tree.read_view();
+            assert!(!rv.has_node_realm_overrides());
+            assert_eq!(rv.root_default_realm(li), 7);
+            assert_eq!(rv.effective_node_realm(span), 7);
+            assert_eq!(rv.realm_ref_count(7), 2);
+        }
+
+        // Cross-realm move `li` into main `body` (realm 0): preserves realm 7 on both `li` & `span`!
+        tree.append_child(body, li);
+        {
+            let rv = tree.read_view();
+            assert!(rv.has_node_realm_overrides());
+            assert_eq!(rv.effective_node_realm(body), 0);
+            assert_eq!(rv.effective_node_realm(li), 7);
+            assert_eq!(rv.effective_node_realm(span), 7);
+        }
+
+        // Cross-realm move main-doc element (realm 0) into iframe `ul` (realm 7): stays realm 0!
+        let main_div = make_el(&tree, "div", &[]);
+        tree.append_child(ul, main_div);
+        assert_eq!(tree.read_view().effective_node_realm(main_div), 0);
+
+        // Detach & bulk-free all realm-7 nodes -> refcount returns cleanly to 0!
+        tree.detach(li);
+        tree.set_subdoc_root(iframe_root, false);
+        let (freed, freed_canvas) = tree.free_detached_subtrees_bulk_stats(&[li, iframe_root]);
+        assert!(freed);
+        assert!(!freed_canvas);
+        assert_eq!(tree.read_view().realm_ref_count(7), 0);
+        assert!(!tree.read_view().has_node_realm_overrides());
+    }
+
+    #[test]
+    fn bulk_free_stats_inline_shadow_template_canvas_and_freelist_compaction() {
+        let tree = parse_html("<html><body></body></html>");
+        // Shadow root + template + canvas in detached subtrees freed inline in one pass.
+        let host = make_el(&tree, "div", &[]);
+        let sr = tree
+            .attach_shadow_root(host, crate::ShadowRootMode::Open)
+            .unwrap();
+        let sr_child = make_el(&tree, "span", &[]);
+        tree.append_child(sr, sr_child);
+        let tmpl = make_el(&tree, "template", &[]);
+        let tc = tree.new_node(NodeData::DocumentFragment);
+        let tc_child = make_el(&tree, "p", &[]);
+        tree.append_child(tc, tc_child);
+        tree.set_template_contents(tmpl, tc);
+        tree.append_child(host, tmpl);
+
+        assert_eq!(tree.shadow_root_count(), 1);
+        let (freed, freed_canvas) = tree.free_detached_subtrees_bulk_stats(&[host]);
+        assert!(freed);
+        assert!(!freed_canvas);
+        assert_eq!(tree.shadow_root_count(), 0);
+        assert!(tree.get_node(sr).is_none());
+        assert!(tree.get_node(tc_child).is_none());
+
+        // Freeing a `<canvas>` reports `freed_canvas == true`.
+        let cv = make_el(&tree, "canvas", &[]);
+        let (freed_cv, has_cv) = tree.free_detached_subtrees_bulk_stats(&[cv]);
+        assert!(freed_cv);
+        assert!(has_cv);
+
+        // Arena churn -> descending `free_list` compaction hands out low slots first!
+        let mut batch: Vec<NodeId> = (0..3000).map(|_| make_el(&tree, "li", &[])).collect();
+        // Free in reverse order so unsorted free_list would leave low slots buried at the bottom.
+        batch.reverse();
+        let (freed_b, _) = tree.free_detached_subtrees_bulk_stats(&batch);
+        assert!(freed_b);
+        let next_alloc = make_el(&tree, "li", &[]);
+        assert!(
+            next_alloc.index() < 64,
+            "compacted free_list must hand out low arena slots first, got {}",
+            next_alloc.index()
+        );
     }
 }

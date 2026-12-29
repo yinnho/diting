@@ -1263,7 +1263,7 @@ impl ComputedStyle {
         }
 
         if w1 != 0 {
-            if (w1 & 0x7fff_ffff) != 0 {
+            if (w1 & 0x0000_00ff) != 0 {
                 hd!(
                     border_style,
                     box_sizing,
@@ -1273,6 +1273,10 @@ impl ComputedStyle {
                     text_transform,
                     white_space,
                     text_overflow,
+                );
+            }
+            if (w1 & 0x0000_7f00) != 0 {
+                hd!(
                     webkit_box,
                     text_align,
                     direction,
@@ -1280,6 +1284,10 @@ impl ComputedStyle {
                     overflow_y,
                     scrollbar_width,
                     text_align_last,
+                );
+            }
+            if (w1 & 0x007f_8000) != 0 {
+                hd!(
                     flex_direction,
                     flex_wrap,
                     justify_content,
@@ -1288,6 +1296,10 @@ impl ComputedStyle {
                     align_self,
                     justify_self,
                     justify_items,
+                );
+            }
+            if (w1 & 0x7f80_0000) != 0 {
+                hd!(
                     position,
                     float_side,
                     clear_side,

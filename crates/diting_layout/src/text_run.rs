@@ -224,11 +224,13 @@ pub(crate) fn blockifies_for_block_child<S: StyleLookup>(
     {
         let view = tree.read_view();
         let has_shadows = view.has_shadow_roots();
-        let mut need_composed = has_shadows && view.shadow_root(id).is_some();
-        if !need_composed {
-            let Some(first) = view.get(id).and_then(|n| n.first_child) else {
-                return false;
-            };
+        let mut need_composed = false;
+        let root_container = if has_shadows {
+            view.shadow_root(id).unwrap_or(id)
+        } else {
+            id
+        };
+        if let Some(first) = view.get(root_container).and_then(|n| n.first_child) {
             // Common case: single text child (e.g. `<span>Label</span>`).
             if view
                 .get(first)
@@ -267,12 +269,13 @@ pub(crate) fn blockifies_for_block_child<S: StyleLookup>(
                             | Some(CssDisplay::Grid)
                             | Some(CssDisplay::Table) => return true,
                             Some(CssDisplay::Inline) => {
-                                if has_shadows && view.shadow_root(cid).is_some() {
-                                    need_composed = true;
-                                    break;
-                                }
-                                if cn.first_child.is_some() {
-                                    stack.push((cid, 1));
+                                let sub_c = if has_shadows {
+                                    view.shadow_root(cid).unwrap_or(cid)
+                                } else {
+                                    cid
+                                };
+                                if view.get(sub_c).is_some_and(|sn| sn.first_child.is_some()) {
+                                    stack.push((sub_c, 1));
                                 }
                             }
                             _ => {}
@@ -282,11 +285,11 @@ pub(crate) fn blockifies_for_block_child<S: StyleLookup>(
                 cur = cn.next_sibling;
             }
             let mut visited = 0usize;
-            while !need_composed && let Some((inline_id, depth)) = stack.pop() {
+            while !need_composed && let Some((inline_container, depth)) = stack.pop() {
                 if depth >= MAX_BLOCKIFY_DEPTH {
                     continue;
                 }
-                let mut c = view.get(inline_id).and_then(|n| n.first_child);
+                let mut c = view.get(inline_container).and_then(|n| n.first_child);
                 while let Some(cid) = c {
                     visited += 1;
                     if visited > MAX_BLOCKIFY_VISITED {
@@ -320,12 +323,13 @@ pub(crate) fn blockifies_for_block_child<S: StyleLookup>(
                                 | Some(CssDisplay::Grid)
                                 | Some(CssDisplay::Table) => return true,
                                 Some(CssDisplay::Inline) => {
-                                    if has_shadows && view.shadow_root(cid).is_some() {
-                                        need_composed = true;
-                                        break;
-                                    }
-                                    if cn.first_child.is_some() {
-                                        stack.push((cid, depth + 1));
+                                    let sub_c = if has_shadows {
+                                        view.shadow_root(cid).unwrap_or(cid)
+                                    } else {
+                                        cid
+                                    };
+                                    if view.get(sub_c).is_some_and(|sn| sn.first_child.is_some()) {
+                                        stack.push((sub_c, depth + 1));
                                     }
                                 }
                                 _ => {}
@@ -338,6 +342,8 @@ pub(crate) fn blockifies_for_block_child<S: StyleLookup>(
             if !need_composed {
                 return false;
             }
+        } else {
+            return false;
         }
     }
     let mut stack: Vec<(NodeId, usize)> = Vec::new();

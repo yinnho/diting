@@ -27,8 +27,9 @@ use crate::replaced::{bust_subtree_cache, taffy_depth};
 #[path = "solve_fixup_static.rs"]
 pub(crate) mod static_pos_fast;
 pub(crate) use static_pos_fast::{
-    StaticHarvestPlan, apply_post_solve_static_positions, collect_candidate_img_nodes,
-    composed_preorder_cmp, plan_static_positions, render_children_fast, sort_reparents_fast,
+    PostSolveStaticEntry, StaticHarvestPlan, apply_post_solve_static_positions,
+    collect_candidate_img_nodes, composed_preorder_cmp, plan_static_positions,
+    render_children_fast, sort_reparents_fast,
 };
 
 pub(crate) trait StyleLookup {
@@ -226,11 +227,7 @@ pub(crate) fn harvest_needs_static_into<S: StyleLookup>(
         }
     };
     let view = tree.read_view();
-    let laid_out = taffy_tree
-        .compute_layout_with_block_measure(icb_node, available, |inputs, id, ctx, style, block| {
-            float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-        })
-        .is_ok();
+    let laid_out = re_solve_taffy(taffy_tree, fonts, icb_node, available).is_ok();
     if !laid_out {
         return true;
     }

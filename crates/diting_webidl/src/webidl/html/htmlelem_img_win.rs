@@ -1110,6 +1110,14 @@ fn body_window_inline<'s>(
     global: Local<'_, v8::Object>,
     key: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Value> {
+    if let Ok(ks) = Local::<v8::String>::try_from(key) {
+        let mut buf = [0u8; 64];
+        if let Some(key_s) = crate::dom_wrapper::v8_str_ascii_fast(scope, ks, &mut buf)
+            && crate::native::event_target::main_body_has_inline_attr(scope, key_s) == Some(false)
+        {
+            return v8::null(scope).into();
+        }
+    }
     if let Some(body) = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "body"))
         .and_then(as_obj)
@@ -1189,6 +1197,18 @@ webidl_cb!(pub(crate) fn cb_body_win_inline_fn(scope, global, args, mut rv) {
     rv.set(body_window_inline(scope, global, args.get(0)));
 });
 
+#[inline]
+fn win_on_handlers_store<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let k = crate::webidl::core::v8_util::istr(scope, b"__windowOnHandlers");
+    if global.has_own_property(scope, k.into()) != Some(true) {
+        return None;
+    }
+    global.get(scope, k.into()).and_then(as_obj)
+}
+
 webidl_cb!(pub(crate) fn cb_body_win_on_get(scope, global, args, mut rv) {
     let key_v = args.data();
     if !key_v.is_string() {
@@ -1196,12 +1216,13 @@ webidl_cb!(pub(crate) fn cb_body_win_on_get(scope, global, args, mut rv) {
         return;
     }
     if let Ok(key_nm) = Local::<Name>::try_from(key_v)
-        && let Some(store) = prop_obj(scope, global, "__windowOnHandlers")
-            && store.has_own_property(scope, key_nm).unwrap_or(false)
-                && let Some(hit) = store.get(scope, key_v) {
-                    rv.set(hit);
-                    return;
-                }
+        && let Some(store) = win_on_handlers_store(scope, global)
+        && store.has_own_property(scope, key_nm).unwrap_or(false)
+        && let Some(hit) = store.get(scope, key_v)
+    {
+        rv.set(hit);
+        return;
+    }
     rv.set(body_window_inline(scope, global, key_v));
 });
 
@@ -1212,12 +1233,13 @@ webidl_cb!(pub(crate) fn cb_plain_win_on_get(scope, global, args, mut rv) {
         return;
     }
     if let Ok(key_nm) = Local::<Name>::try_from(key_v)
-        && let Some(store) = prop_obj(scope, global, "__windowOnHandlers")
-            && store.has_own_property(scope, key_nm).unwrap_or(false)
-                && let Some(hit) = store.get(scope, key_v) {
-                    rv.set(hit);
-                    return;
-                }
+        && let Some(store) = win_on_handlers_store(scope, global)
+        && store.has_own_property(scope, key_nm).unwrap_or(false)
+        && let Some(hit) = store.get(scope, key_v)
+    {
+        rv.set(hit);
+        return;
+    }
     rv.set_null();
 });
 

@@ -20,7 +20,10 @@ use v8::{Local, PropertyAttribute};
 
 const PRIV_FRAME_ON: &[u8] = b"diting#frameOn";
 const PRIV_IFRAME_NAME: &[u8] = b"diting#iframeName";
-const PRIV_IFRAME_LOC: &[u8] = b"diting#iframeLoc";
+pub(super) const PRIV_IFRAME_LOC: &[u8] = b"diting#iframeLoc";
+const PRIV_IFRAME_COI_GETTERS: &[u8] = b"diting#g:iframeCoiGetters";
+const PRIV_IFRAME_FORCED_CACHE: &[u8] = b"diting#g:iframeForcedCache";
+const PRIV_IFRAME_CENSUS_PLAN: &[u8] = b"diting#g:iframeCensusPlan";
 pub(crate) const PRIV_TIMER_REALM_WIN: &[u8] = b"diting#timerRealmWin";
 pub(crate) const PRIV_TIMER_OWNER_WIN: &[u8] = b"diting#timerOwnerWin";
 
@@ -64,13 +67,10 @@ webidl_cb!(fn cb_iframe_win_loc_set(scope, args) -> Option<()> {
 
 pub(crate) fn install_window_name_accessor(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
     backing_win: Local<'_, v8::Object>,
 ) {
-    let Some(oc) = prop_obj(scope, global, "Object") else {
-        return;
-    };
     let bw = Local::new(scope, backing_win);
     let (Some(gf), Some(sf)) = (
         make_native_fn(
@@ -90,30 +90,19 @@ pub(crate) fn install_window_name_accessor(
     ) else {
         return;
     };
-    let desc = v8::Object::new(scope);
-    let tr = v8::Boolean::new(scope, true);
-    set_prop(scope, desc, "get", gf.into());
-    set_prop(scope, desc, "set", sf.into());
-    set_prop(scope, desc, "enumerable", tr.into());
-    set_prop(scope, desc, "configurable", tr.into());
-    let nk = v8_str(scope, "name");
-    let _ = call_method(
-        scope,
-        oc,
-        "defineProperty",
-        &[target.into(), nk.into(), desc.into()],
-    );
+    let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+    desc.set_enumerable(true);
+    desc.set_configurable(true);
+    let nk = crate::webidl::core::v8_util::istr(scope, b"name");
+    let _ = target.define_property(scope, nk.into(), &desc);
 }
 
 pub(crate) fn install_window_location_accessor(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
     backing_win: Local<'_, v8::Object>,
 ) {
-    let Some(oc) = prop_obj(scope, global, "Object") else {
-        return;
-    };
     let bw = Local::new(scope, backing_win);
     let (Some(gf), Some(sf)) = (
         make_native_fn(
@@ -133,19 +122,11 @@ pub(crate) fn install_window_location_accessor(
     ) else {
         return;
     };
-    let desc = v8::Object::new(scope);
-    let tr = v8::Boolean::new(scope, true);
-    set_prop(scope, desc, "get", gf.into());
-    set_prop(scope, desc, "set", sf.into());
-    set_prop(scope, desc, "enumerable", tr.into());
-    set_prop(scope, desc, "configurable", tr.into());
-    let lk = v8_str(scope, "location");
-    let _ = call_method(
-        scope,
-        oc,
-        "defineProperty",
-        &[target.into(), lk.into(), desc.into()],
-    );
+    let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+    desc.set_enumerable(true);
+    desc.set_configurable(true);
+    let lk = crate::webidl::core::v8_util::istr(scope, b"location");
+    let _ = target.define_property(scope, lk.into(), &desc);
 }
 
 webidl_cb!(fn cb_iframe_win_vp(scope, global, args, mut rv) -> Option<()> {
@@ -230,19 +211,20 @@ webidl_cb!(fn cb_iframe_win_forced_get(scope, global, args, mut rv) -> Option<()
 
 // data: prop_name (V8 String)
 webidl_cb!(fn cb_iframe_win_on_get(scope, args, mut rv) {
-    let k = args.data().to_rust_string_lossy(scope);
+    let key = args.data();
     let target = super::iframe_context::unwrap_iframe_win(scope, args.this());
     if let Some(m) = priv_get_obj(scope, target, PRIV_FRAME_ON)
-        && let Some(v) = get_prop(scope, m, &k)
-            && !v.is_undefined() {
-                rv.set(v);
-                return;
-            }
+        && let Some(v) = m.get(scope, key)
+        && !v.is_undefined()
+    {
+        rv.set(v);
+        return;
+    }
     rv.set_null();
 });
 
 webidl_cb!(fn cb_iframe_win_on_set(scope, args) {
-    let k = args.data().to_rust_string_lossy(scope);
+    let key = args.data();
     let target = super::iframe_context::unwrap_iframe_win(scope, args.this());
     let m = match priv_get_obj(scope, target, PRIV_FRAME_ON) {
         Some(obj) => obj,
@@ -261,8 +243,445 @@ webidl_cb!(fn cb_iframe_win_on_set(scope, args) {
     } else {
         v8::null(scope).into()
     };
-    set_prop(scope, m, &k, stored);
+    let _ = m.set(scope, key, stored);
 });
+
+fn define_prop_from_desc_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    target: Local<'_, v8::Object>,
+    kname: Local<'_, v8::Name>,
+    d: Local<'_, v8::Object>,
+) {
+    let vk = crate::webidl::core::v8_util::istr(scope, b"value");
+    let en = prop_bool(scope, d, "enumerable");
+    let cf = prop_bool(scope, d, "configurable");
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let mut pd = if d.has(scope, vk.into()).unwrap_or(false) {
+        let val = d.get(scope, vk.into()).unwrap_or(undef);
+        v8::PropertyDescriptor::new_from_value_writable(val, prop_bool(scope, d, "writable"))
+    } else {
+        let gk = crate::webidl::core::v8_util::istr(scope, b"get");
+        let sk = crate::webidl::core::v8_util::istr(scope, b"set");
+        let g = d.get(scope, gk.into()).unwrap_or(undef);
+        let s = d.get(scope, sk.into()).unwrap_or(undef);
+        v8::PropertyDescriptor::new_from_get_set(g, s)
+    };
+    pd.set_enumerable(en);
+    pd.set_configurable(cf);
+    v8::tc_scope!(let tc, scope);
+    let _ = target.define_property(tc, kname, &pd);
+    if tc.has_caught() {
+        diting_runtime::tc_reset_safe!(tc);
+    }
+}
+
+fn get_cached_coi_getter<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    coi: bool,
+) -> Option<Local<'s, v8::Value>> {
+    let idx = u32::from(coi);
+    let arr = if let Some(a) = priv_get_arr(scope, global, PRIV_IFRAME_COI_GETTERS) {
+        a
+    } else {
+        let a = v8::Array::new(scope, 2);
+        for (i, flag) in [(0u32, false), (1u32, true)] {
+            let cfg = v8::Array::new(scope, 2);
+            let fv = v8::Boolean::new(scope, flag);
+            let k3 = v8::Integer::new(scope, 3);
+            cfg.set_index(scope, 0, fv.into());
+            cfg.set_index(scope, 1, k3.into());
+            if let Some(gf) = make_native_fn(
+                scope,
+                cb_iframe_win_forced_get,
+                "get crossOriginIsolated",
+                0,
+                Some(cfg.into()),
+            ) {
+                crate::webidl::core::bootstrap::mark_native_direct(scope, gf.into(), None);
+                a.set_index(scope, i, gf.into());
+            }
+        }
+        priv_set(scope, global, PRIV_IFRAME_COI_GETTERS, a.into());
+        a
+    };
+    arr.get_index(scope, idx).filter(|v| v.is_function())
+}
+
+fn install_forced_own_props_cached(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) {
+    let cache = if let Some(c) = priv_get_arr(scope, global, PRIV_IFRAME_FORCED_CACHE) {
+        c
+    } else {
+        let own_forced = [
+            ("isSecureContext", 0i32),
+            ("scrollX", 1),
+            ("scrollY", 2),
+            ("pageXOffset", 1),
+            ("pageYOffset", 2),
+        ];
+        let c = v8::Array::new(scope, 0);
+        let mut out_i = 0u32;
+        let vk = crate::webidl::core::v8_util::istr(scope, b"value");
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        for (k, kind) in own_forced {
+            let ks = v8_str(scope, k);
+            let Some(d) = global
+                .get_own_property_descriptor(scope, ks.into())
+                .and_then(as_obj)
+            else {
+                continue;
+            };
+            let en = prop_bool(scope, d, "enumerable");
+            let cf = prop_bool(scope, d, "configurable");
+            let flags = i32::from(en) | (i32::from(cf) << 1);
+            if d.has(scope, vk.into()).unwrap_or(false) {
+                let entry = v8::Array::new(scope, 3);
+                let tag0 = v8::Integer::new(scope, 0);
+                entry.set_index(scope, 0, tag0.into());
+                entry.set_index(scope, 1, ks.into());
+                entry.set_index(scope, 2, d.into());
+                c.set_index(scope, out_i, entry.into());
+                out_i += 1;
+            } else {
+                let cfg = v8::Array::new(scope, 2);
+                let orig_g = get_prop(scope, d, "get").unwrap_or_else(|| v8::null(scope).into());
+                let kv = v8::Integer::new(scope, kind);
+                cfg.set_index(scope, 0, orig_g);
+                cfg.set_index(scope, 1, kv.into());
+                let gn = format!("get {k}");
+                if let Some(gf) =
+                    make_native_fn(scope, cb_iframe_win_forced_get, &gn, 0, Some(cfg.into()))
+                {
+                    crate::webidl::core::bootstrap::mark_native_direct(scope, gf.into(), None);
+                    let sf = get_prop(scope, d, "set").unwrap_or(undef);
+                    let entry = v8::Array::new(scope, 5);
+                    let tag1 = v8::Integer::new(scope, 1);
+                    let fv = v8::Integer::new(scope, flags);
+                    entry.set_index(scope, 0, tag1.into());
+                    entry.set_index(scope, 1, ks.into());
+                    entry.set_index(scope, 2, gf.into());
+                    entry.set_index(scope, 3, sf);
+                    entry.set_index(scope, 4, fv.into());
+                    c.set_index(scope, out_i, entry.into());
+                    out_i += 1;
+                }
+            }
+        }
+        priv_set(scope, global, PRIV_IFRAME_FORCED_CACHE, c.into());
+        c
+    };
+    for i in 0..cache.length() {
+        let Some(entry) = crate::webidl::core::v8_util::idx_arr(scope, cache, i) else {
+            continue;
+        };
+        let Some(kv) = entry.get_index(scope, 1) else {
+            continue;
+        };
+        let Ok(kname) = Local::<v8::Name>::try_from(kv) else {
+            continue;
+        };
+        if this.has_own_property(scope, kname).unwrap_or(false) {
+            continue;
+        }
+        match idx_i32(scope, entry, 0).unwrap_or(-1) {
+            0 => {
+                if let Some(d) = idx_obj(scope, entry, 2) {
+                    define_prop_from_desc_obj(scope, this, kname, d);
+                }
+            }
+            1 => {
+                if let (Some(gf), Some(sf)) = (entry.get_index(scope, 2), entry.get_index(scope, 3))
+                {
+                    let flags = idx_i32(scope, entry, 4).unwrap_or(3);
+                    let mut pd = v8::PropertyDescriptor::new_from_get_set(gf, sf);
+                    pd.set_enumerable((flags & 1) != 0);
+                    pd.set_configurable((flags & 2) != 0);
+                    v8::tc_scope!(let tc, scope);
+                    let _ = this.define_property(tc, kname, &pd);
+                    if tc.has_caught() {
+                        diting_runtime::tc_reset_safe!(tc);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn install_census_parity_cached(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    same_origin_with_top: bool,
+) {
+    let frame_names_opt = priv_get_arr(scope, global, b"diting#g:frame_own_names");
+    let plan_entries = if let Some(names) = frame_names_opt {
+        let nlen = names.length();
+        let cached = priv_get_arr(scope, global, PRIV_IFRAME_CENSUS_PLAN).and_then(|p| {
+            let saved_len = p.get_index(scope, 0)?.uint32_value(scope)?;
+            (saved_len == nlen).then(|| crate::webidl::core::v8_util::idx_arr(scope, p, 1))?
+        });
+        if let Some(entries) = cached {
+            entries
+        } else {
+            let entries = v8::Array::new(scope, 0);
+            let mut out_i = 0u32;
+            let vk = crate::webidl::core::v8_util::istr(scope, b"value");
+            let mut protos: Vec<Local<v8::Object>> = Vec::with_capacity(8);
+            let mut cur = this.get_prototype(scope);
+            for _ in 0..64 {
+                let Some(po) = cur.and_then(as_obj) else {
+                    break;
+                };
+                protos.push(po);
+                cur = po.get_prototype(scope);
+            }
+            let mut kbuf = [0u8; 64];
+            for i in 0..nlen {
+                let Some(kv) = names.get_index(scope, i) else {
+                    continue;
+                };
+                let Ok(kstr) = Local::<v8::String>::try_from(kv) else {
+                    continue;
+                };
+                let kname: Local<v8::Name> = kstr.into();
+                let owned;
+                let ks: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, kstr, &mut kbuf) {
+                    Some(s) => s,
+                    None => {
+                        owned = kstr.to_rust_string_lossy(scope);
+                        &owned
+                    }
+                };
+                if ks == "constructor"
+                    || ks.starts_with('_')
+                    || ks.contains("diting")
+                    || ks.contains("Diting")
+                    || crate::webidl::finalize::finalize_sweeps::is_ecmascript_intrinsic_global(ks)
+                {
+                    continue;
+                }
+                let is_so_sensitive = matches!(
+                    ks,
+                    "screen"
+                        | "devicePixelRatio"
+                        | "crypto"
+                        | "console"
+                        | "chrome"
+                        | "navigator"
+                        | "performance"
+                );
+                if !is_so_sensitive && this.has_own_property(scope, kname).unwrap_or(false) {
+                    continue;
+                }
+                if ks.starts_with("on")
+                    && !protos.iter().any(|po| {
+                        po.get_own_property_descriptor(scope, kname)
+                            .and_then(as_obj)
+                            .is_some()
+                    })
+                    && let Some(md) = global
+                        .get_own_property_descriptor(scope, kname)
+                        .and_then(as_obj)
+                    && !md.has(scope, vk.into()).unwrap_or(false)
+                {
+                    let gn = format!("get {ks}");
+                    let sn = format!("set {ks}");
+                    if let (Some(gf), Some(sf)) = (
+                        make_native_fn(scope, cb_iframe_win_on_get, &gn, 0, Some(kv)),
+                        make_native_fn(scope, cb_iframe_win_on_set, &sn, 1, Some(kv)),
+                    ) {
+                        crate::webidl::core::bootstrap::mark_native_direct(scope, gf.into(), None);
+                        crate::webidl::core::bootstrap::mark_native_direct(scope, sf.into(), None);
+                        let flags = i32::from(prop_bool(scope, md, "enumerable"))
+                            | (i32::from(prop_bool(scope, md, "configurable")) << 1);
+                        let row = v8::Array::new(scope, 5);
+                        let t0 = v8::Integer::new(scope, 0);
+                        let fv = v8::Integer::new(scope, flags);
+                        row.set_index(scope, 0, t0.into());
+                        row.set_index(scope, 1, kv);
+                        row.set_index(scope, 2, gf.into());
+                        row.set_index(scope, 3, sf.into());
+                        row.set_index(scope, 4, fv.into());
+                        entries.set_index(scope, out_i, row.into());
+                        out_i += 1;
+                        continue;
+                    }
+                }
+                let row = v8::Array::new(scope, 3);
+                let t1 = v8::Integer::new(scope, 1);
+                let is_perf = v8::Integer::new(scope, i32::from(ks == "performance"));
+                row.set_index(scope, 0, t1.into());
+                row.set_index(scope, 1, kv);
+                row.set_index(scope, 2, is_perf.into());
+                entries.set_index(scope, out_i, row.into());
+                out_i += 1;
+            }
+            let plan = v8::Array::new(scope, 2);
+            let lv = v8::Integer::new_from_unsigned(scope, nlen);
+            plan.set_index(scope, 0, lv.into());
+            plan.set_index(scope, 1, entries.into());
+            priv_set(scope, global, PRIV_IFRAME_CENSUS_PLAN, plan.into());
+            entries
+        }
+    } else {
+        let Some(names) = global.get_own_property_names(scope, Default::default()) else {
+            return;
+        };
+        let mut protos: Vec<Local<v8::Object>> = Vec::with_capacity(8);
+        let mut cur = this.get_prototype(scope);
+        for _ in 0..64 {
+            let Some(po) = cur.and_then(as_obj) else {
+                break;
+            };
+            protos.push(po);
+            cur = po.get_prototype(scope);
+        }
+        let vk = crate::webidl::core::v8_util::istr(scope, b"value");
+        for i in 0..names.length() {
+            let Some(kv) = names.get_index(scope, i) else {
+                continue;
+            };
+            let Ok(kname) = Local::<v8::Name>::try_from(kv) else {
+                continue;
+            };
+            let ks = kv.to_rust_string_lossy(scope);
+            if ks == "constructor"
+                || ks.starts_with('_')
+                || ks.contains("diting")
+                || ks.contains("Diting")
+                || (!same_origin_with_top && ks == "performance")
+                || crate::webidl::finalize::finalize_sweeps::is_ecmascript_intrinsic_global(&ks)
+                || this.has_own_property(scope, kname).unwrap_or(false)
+            {
+                continue;
+            }
+            let desc_opt = protos.iter().find_map(|po| {
+                po.get_own_property_descriptor(scope, kname)
+                    .and_then(as_obj)
+            });
+            if let Some(d) = desc_opt {
+                define_prop_from_desc_obj(scope, this, kname, d);
+            } else if let Some(md) = global
+                .get_own_property_descriptor(scope, kname)
+                .and_then(as_obj)
+            {
+                if ks.starts_with("on") && !md.has(scope, vk.into()).unwrap_or(false) {
+                    let gn = format!("get {ks}");
+                    let sn = format!("set {ks}");
+                    if let (Some(gf), Some(sf)) = (
+                        make_native_fn(scope, cb_iframe_win_on_get, &gn, 0, Some(kv)),
+                        make_native_fn(scope, cb_iframe_win_on_set, &sn, 1, Some(kv)),
+                    ) {
+                        crate::webidl::core::bootstrap::mark_native_direct(scope, gf.into(), None);
+                        crate::webidl::core::bootstrap::mark_native_direct(scope, sf.into(), None);
+                        let mut pd = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+                        pd.set_enumerable(prop_bool(scope, md, "enumerable"));
+                        pd.set_configurable(prop_bool(scope, md, "configurable"));
+                        v8::tc_scope!(let tc, scope);
+                        let _ = this.define_property(tc, kname, &pd);
+                        if tc.has_caught() {
+                            diting_runtime::tc_reset_safe!(tc);
+                        }
+                    }
+                } else if let Some(val_fn) = md.get(scope, vk.into()).and_then(as_fn) {
+                    let mut attrs = PropertyAttribute::NONE;
+                    if !prop_bool(scope, md, "writable") {
+                        attrs = attrs | PropertyAttribute::READ_ONLY;
+                    }
+                    if !prop_bool(scope, md, "enumerable") {
+                        attrs = attrs | PropertyAttribute::DONT_ENUM;
+                    }
+                    if !prop_bool(scope, md, "configurable") {
+                        attrs = attrs | PropertyAttribute::DONT_DELETE;
+                    }
+                    install_lazy_iframe_fn(scope, global, this, val_fn, kname, attrs);
+                } else {
+                    define_prop_from_desc_obj(scope, this, kname, md);
+                }
+            }
+        }
+        return;
+    };
+
+    let mut protos: Vec<Local<v8::Object>> = Vec::new();
+    let vk = crate::webidl::core::v8_util::istr(scope, b"value");
+    for i in 0..plan_entries.length() {
+        let Some(row) = crate::webidl::core::v8_util::idx_arr(scope, plan_entries, i) else {
+            continue;
+        };
+        let Some(kv) = row.get_index(scope, 1) else {
+            continue;
+        };
+        let Ok(kname) = Local::<v8::Name>::try_from(kv) else {
+            continue;
+        };
+        if this.has_own_property(scope, kname).unwrap_or(false) {
+            continue;
+        }
+        match idx_i32(scope, row, 0).unwrap_or(-1) {
+            0 => {
+                if let (Some(gf), Some(sf)) = (row.get_index(scope, 2), row.get_index(scope, 3)) {
+                    let flags = idx_i32(scope, row, 4).unwrap_or(3);
+                    let mut pd = v8::PropertyDescriptor::new_from_get_set(gf, sf);
+                    pd.set_enumerable((flags & 1) != 0);
+                    pd.set_configurable((flags & 2) != 0);
+                    v8::tc_scope!(let tc, scope);
+                    let _ = this.define_property(tc, kname, &pd);
+                    if tc.has_caught() {
+                        diting_runtime::tc_reset_safe!(tc);
+                    }
+                }
+            }
+            1 => {
+                if !same_origin_with_top && idx_i32(scope, row, 2).unwrap_or(0) != 0 {
+                    continue;
+                }
+                if protos.is_empty() {
+                    let mut cur = this.get_prototype(scope);
+                    for _ in 0..64 {
+                        let Some(po) = cur.and_then(as_obj) else {
+                            break;
+                        };
+                        protos.push(po);
+                        cur = po.get_prototype(scope);
+                    }
+                }
+                let desc_opt = protos.iter().find_map(|po| {
+                    po.get_own_property_descriptor(scope, kname)
+                        .and_then(as_obj)
+                });
+                if let Some(d) = desc_opt {
+                    define_prop_from_desc_obj(scope, this, kname, d);
+                } else if let Some(md) = global
+                    .get_own_property_descriptor(scope, kname)
+                    .and_then(as_obj)
+                {
+                    if let Some(val_fn) = md.get(scope, vk.into()).and_then(as_fn) {
+                        let mut attrs = PropertyAttribute::NONE;
+                        if !prop_bool(scope, md, "writable") {
+                            attrs = attrs | PropertyAttribute::READ_ONLY;
+                        }
+                        if !prop_bool(scope, md, "enumerable") {
+                            attrs = attrs | PropertyAttribute::DONT_ENUM;
+                        }
+                        if !prop_bool(scope, md, "configurable") {
+                            attrs = attrs | PropertyAttribute::DONT_DELETE;
+                        }
+                        install_lazy_iframe_fn(scope, global, this, val_fn, kname, attrs);
+                    } else {
+                        define_prop_from_desc_obj(scope, this, kname, md);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     crate::dom_wrapper::mark_child_iframes_present(scope);
@@ -284,7 +703,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     set_prop(scope, this, "document", doc);
     let rid = super::iframe_proto::ensure_win_realm_id(scope, this);
     if let Some(dobj) = as_obj(doc) {
-        set_prop(scope, dobj, "_win", this.into());
+        super::iframe_doc::def_own_val(scope, global, dobj, "_win", this.into());
         super::iframe_proto::set_doc_realm_id(scope, dobj, rid);
     }
     crate::webidl::core::v8_util::priv_set(
@@ -438,31 +857,23 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         set_prop(scope, this, "devicePixelRatio", dpr);
     }
 
-    let obj_ctor = prop_obj(scope, global, "Object");
-    if let Some(oc) = obj_ctor {
-        for (prop, is_w) in [
-            ("innerWidth", true),
-            ("innerHeight", false),
-            ("outerWidth", true),
-            ("outerHeight", false),
-        ] {
-            let cfg = v8::Array::new(scope, 2);
-            cfg.set_index(scope, 0, doc);
-            let bw = v8::Boolean::new(scope, is_w);
-            cfg.set_index(scope, 1, bw.into());
-            if let Some(gf) = make_native_fn(scope, cb_iframe_win_vp, "", 0, Some(cfg.into())) {
-                let desc = v8::Object::new(scope);
-                let tr = v8::Boolean::new(scope, true);
-                set_prop(scope, desc, "get", gf.into());
-                set_prop(scope, desc, "configurable", tr.into());
-                let pk = v8_str(scope, prop);
-                let _ = call_method(
-                    scope,
-                    oc,
-                    "defineProperty",
-                    &[this.into(), pk.into(), desc.into()],
-                );
-            }
+    let undef_v: Local<v8::Value> = v8::undefined(scope).into();
+    for (prop, is_w) in [
+        (b"innerWidth" as &[u8], true),
+        (b"innerHeight", false),
+        (b"outerWidth", true),
+        (b"outerHeight", false),
+    ] {
+        let cfg = v8::Array::new(scope, 2);
+        cfg.set_index(scope, 0, doc);
+        let bw = v8::Boolean::new(scope, is_w);
+        cfg.set_index(scope, 1, bw.into());
+        if let Some(gf) = make_native_fn(scope, cb_iframe_win_vp, "", 0, Some(cfg.into())) {
+            let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef_v);
+            desc.set_enumerable(false);
+            desc.set_configurable(true);
+            let pk = crate::webidl::core::v8_util::istr(scope, prop);
+            let _ = this.define_property(scope, pk.into(), &desc);
         }
     }
 
@@ -471,36 +882,17 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     install_window_location_accessor(scope, global, this, this);
     let origin_s = super::iframe_nav::window_origin(scope, global, Some(this), "null");
     set_prop_str(scope, this, "origin", &origin_s);
-    if let Some(oc) = obj_ctor {
+    {
         let coi = super::iframe_nav::compute_iframe_coi(scope, global, owner_el, &origin_s);
         if let Some(perf_obj) = prop_obj(scope, this, "performance") {
             crate::webidl::perf::perf_api::set_perf_coi(scope, global, perf_obj, coi);
         }
-        let cfg = v8::Array::new(scope, 2);
-        let fv = v8::Boolean::new(scope, coi);
-        let k3 = v8::Integer::new(scope, 3);
-        cfg.set_index(scope, 0, fv.into());
-        cfg.set_index(scope, 1, k3.into());
-        if let Some(gf) = make_native_fn(
-            scope,
-            cb_iframe_win_forced_get,
-            "get crossOriginIsolated",
-            0,
-            Some(cfg.into()),
-        ) {
-            let _ = call_global(scope, global, "_markNative", &[gf.into()]);
-            let desc = v8::Object::new(scope);
-            let tr = v8::Boolean::new(scope, true);
-            set_prop(scope, desc, "get", gf.into());
-            set_prop(scope, desc, "enumerable", tr.into());
-            set_prop(scope, desc, "configurable", tr.into());
-            let ck = v8_str(scope, "crossOriginIsolated");
-            let _ = call_method(
-                scope,
-                oc,
-                "defineProperty",
-                &[this.into(), ck.into(), desc.into()],
-            );
+        if let Some(gf) = get_cached_coi_getter(scope, global, coi) {
+            let mut desc = v8::PropertyDescriptor::new_from_get_set(gf, undef_v);
+            desc.set_enumerable(true);
+            desc.set_configurable(true);
+            let ck = crate::webidl::core::v8_util::istr(scope, b"crossOriginIsolated");
+            let _ = this.define_property(scope, ck.into(), &desc);
         }
     }
     if let Some(cer_ctor) = prop_fn(scope, global, "CustomElementRegistry")
@@ -513,7 +905,13 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
             );
             set_prop(scope, this, "customElements", fresh_cer.into());
             if let Some(dobj) = as_obj(doc) {
-                set_prop(scope, dobj, "_customElementRegistry", fresh_cer.into());
+                super::iframe_doc::def_own_val(
+                    scope,
+                    global,
+                    dobj,
+                    "_customElementRegistry",
+                    fresh_cer.into(),
+                );
             }
         }
     crate::webidl::storage::storage_api::install_window_storage_accessors(scope, global, this);
@@ -546,13 +944,11 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         set_prop(scope, this, "Function", ff.into());
     }
 
-    if let Some(oc) = obj_ctor {
+    {
         // Copy snapshot frame globals with per-iframe function/constructor
         // isolation so iframe realm patches (e.g. Symbol.hasInstance on
         // HTMLIFrameElement / Array) never mutate or recurse into host globals.
-        if let Some(fg) =
-            priv_get_arr(scope, global, b"diting#g:frame_globals")
-        {
+        if let Some(fg) = priv_get_arr(scope, global, b"diting#g:frame_globals") {
             install_iframe_globals_native(scope, global, this, fg);
         }
         if let Some(dobj) = as_obj(doc) {
@@ -587,181 +983,9 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
             set_prop(scope, this, "CSSStyleSheet", css_ctor.into());
         }
 
-        // Forced own properties
-        let own_forced = [
-            "isSecureContext",
-            "scrollX",
-            "scrollY",
-            "pageXOffset",
-            "pageYOffset",
-        ];
-        for k in own_forced {
-            let ks = v8_str(scope, k);
-            if this.has_own_property(scope, ks.into()).unwrap_or(false) {
-                continue;
-            }
-            let Some(d) = call_method(
-                scope,
-                oc,
-                "getOwnPropertyDescriptor",
-                &[global.into(), ks.into()],
-            )
-            .and_then(as_obj) else {
-                continue;
-            };
-            let vk = v8_str(scope, "value");
-            if d.has(scope, vk.into()).unwrap_or(false) {
-                v8::tc_scope!(let tc, scope);
-                let _ = call_method(
-                    tc,
-                    oc,
-                    "defineProperty",
-                    &[this.into(), ks.into(), d.into()],
-                );
-                if tc.has_caught() {
-                    diting_runtime::tc_reset_safe!(tc);
-                }
-            } else {
-                let kind = match k {
-                    "isSecureContext" => 0,
-                    "scrollX" | "pageXOffset" => 1,
-                    "scrollY" | "pageYOffset" => 2,
-                    _ => -1,
-                };
-                let cfg = v8::Array::new(scope, 2);
-                let orig_g = get_prop(scope, d, "get").unwrap_or_else(|| v8::null(scope).into());
-                let kv = v8::Integer::new(scope, kind);
-                cfg.set_index(scope, 0, orig_g);
-                cfg.set_index(scope, 1, kv.into());
-                let gn = format!("get {k}");
-                if let Some(gf) =
-                    make_native_fn(scope, cb_iframe_win_forced_get, &gn, 0, Some(cfg.into()))
-                {
-                    let _ = call_global(scope, global, "_markNative", &[gf.into()]);
-                    let nd = v8::Object::new(scope);
-                    set_prop(scope, nd, "get", gf.into());
-                    if let Some(s) = get_prop(scope, d, "set") {
-                        set_prop(scope, nd, "set", s);
-                    }
-                    if let Some(en) = get_prop(scope, d, "enumerable") {
-                        set_prop(scope, nd, "enumerable", en);
-                    }
-                    if let Some(cf) = get_prop(scope, d, "configurable") {
-                        set_prop(scope, nd, "configurable", cf);
-                    }
-                    v8::tc_scope!(let tc, scope);
-                    let _ = call_method(
-                        tc,
-                        oc,
-                        "defineProperty",
-                        &[this.into(), ks.into(), nd.into()],
-                    );
-                    if tc.has_caught() {
-                        diting_runtime::tc_reset_safe!(tc);
-                    }
-                }
-            }
-        }
-
-        // Census parity with main window's bootstrap own names
-        let main_names =
-            priv_get_arr(scope, global, b"diting#g:frame_own_names")
-                .or_else(|| {
-            call_method(scope, oc, "getOwnPropertyNames", &[global.into()]).and_then(as_arr)
-        });
-        if let Some(names) = main_names {
-            for i in 0..names.length() {
-                let Some(kv) = names.get_index(scope, i) else {
-                    continue;
-                };
-                let ks = kv.to_rust_string_lossy(scope);
-                if ks == "constructor"
-                    || ks.starts_with('_')
-                    || ks.contains("diting")
-                    || ks.contains("Diting")
-                    || (!same_origin_with_top && ks == "performance")
-                    || crate::webidl::finalize::finalize_sweeps::is_ecmascript_intrinsic_global(&ks)
-                {
-                    continue;
-                }
-                let kname: Local<v8::Name> = v8_str(scope, &ks).into();
-                if this.has_own_property(scope, kname).unwrap_or(false) {
-                    continue;
-                }
-                let mut desc_opt: Option<Local<v8::Object>> = None;
-                let mut cur = this.get_prototype(scope);
-                for _ in 0..64 {
-                    let Some(pv) = cur else {
-                        break;
-                    };
-                    let Some(po) = as_obj(pv) else {
-                        break;
-                    };
-                    if let Some(d) =
-                        call_method(scope, oc, "getOwnPropertyDescriptor", &[po.into(), kv])
-                            .and_then(as_obj)
-                    {
-                        desc_opt = Some(d);
-                        break;
-                    }
-                    cur = po.get_prototype(scope);
-                }
-                if desc_opt.is_none() {
-                    let Some(md) =
-                        call_method(scope, oc, "getOwnPropertyDescriptor", &[global.into(), kv])
-                            .and_then(as_obj)
-                    else {
-                        continue;
-                    };
-                    let vk = v8_str(scope, "value");
-                    if ks.starts_with("on") && !md.has(scope, vk.into()).unwrap_or(false) {
-                        let gn = format!("get {ks}");
-                        let sn = format!("set {ks}");
-                        if let (Some(gf), Some(sf)) = (
-                            make_native_fn(scope, cb_iframe_win_on_get, &gn, 0, Some(kv)),
-                            make_native_fn(scope, cb_iframe_win_on_set, &sn, 1, Some(kv)),
-                        ) {
-                            let _ = call_global(scope, global, "_markNative", &[gf.into()]);
-                            let _ = call_global(scope, global, "_markNative", &[sf.into()]);
-                            let nd = v8::Object::new(scope);
-                            set_prop(scope, nd, "get", gf.into());
-                            set_prop(scope, nd, "set", sf.into());
-                            if let Some(en) = get_prop(scope, md, "enumerable") {
-                                set_prop(scope, nd, "enumerable", en);
-                            }
-                            if let Some(cf) = get_prop(scope, md, "configurable") {
-                                set_prop(scope, nd, "configurable", cf);
-                            }
-                            desc_opt = Some(nd);
-                        }
-                    } else if let Some(val_fn) =
-                        get_prop(scope, md, "value").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
-                        let mut attrs = PropertyAttribute::NONE;
-                        if !prop_bool(scope, md, "writable") {
-                            attrs = attrs | PropertyAttribute::READ_ONLY;
-                        }
-                        if !prop_bool(scope, md, "enumerable") {
-                            attrs = attrs | PropertyAttribute::DONT_ENUM;
-                        }
-                        if !prop_bool(scope, md, "configurable") {
-                            attrs = attrs | PropertyAttribute::DONT_DELETE;
-                        }
-                        install_lazy_iframe_fn(scope, global, this, val_fn, kname, attrs);
-                        continue;
-                    } else {
-                        desc_opt = Some(md);
-                    }
-                }
-                if let Some(d) = desc_opt {
-                    v8::tc_scope!(let tc, scope);
-                    let _ = call_method(tc, oc, "defineProperty", &[this.into(), kv, d.into()]);
-                    if tc.has_caught() {
-                        diting_runtime::tc_reset_safe!(tc);
-                    }
-                }
-            }
-        }
+        // Forced own properties + census parity (cached per realm on `global`).
+        install_forced_own_props_cached(scope, global, this);
+        install_census_parity_cached(scope, global, this, same_origin_with_top);
     }
 
     for cname in ["Text", "Comment"] {
@@ -834,7 +1058,6 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         super::iframe_proto::reproto_host_obj_to_iframe(scope, global, this, idb);
     }
 
-    let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
 });
 

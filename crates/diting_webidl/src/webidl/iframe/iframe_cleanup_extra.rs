@@ -995,6 +995,43 @@ pub(super) fn cleanup_adopted_stylesheets(
         }
         owners_empty = owners.size() == 0;
     }
+    if !dead_owners.is_empty() && owners_empty {
+        // `__adoptedResync` is a no-op when `owners.size === 0`; reset all maps,
+        // sets, and `\0adopted` / `\0adopted_shadow:*` entries in one batched pass
+        // instead of O(sheets * dead_owners) deletes and N layout invalidations.
+        for map_k in ["sheetOwners", "lastShadowByHost", "hostGroupTokens"] {
+            if let Some(m) = prop_map(scope, state, map_k) {
+                m.clear();
+            }
+        }
+        for set_k in ["activeDocSheets", "activeShadowSheets", "emittedHostTokens"] {
+            if let Some(s) = prop_set(scope, state, set_k) {
+                s.clear();
+            }
+        }
+        let empty = v8::String::empty(scope);
+        set_prop(scope, state, "lastText", empty.into());
+        set_prop_i32(scope, state, "hostSeq", 0);
+        let changed = crate::realm_state::with_active_realm_ref(scope, |st| {
+            let core = st.dom_core.borrow();
+            let mut sheets = core.ext_sheets.borrow_mut();
+            let prev_rev = sheets.rev();
+            sheets.retain(|k, _| k != "\u{0}adopted" && !k.starts_with("\u{0}adopted_shadow:"));
+            let changed = sheets.rev() != prev_rev;
+            if changed {
+                core.bump_mutation_epoch();
+            }
+            st.has_adopted_sheets.set(false);
+            changed
+        })
+        .unwrap_or(false);
+        if changed {
+            let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
+                h.invalidate_layout(true);
+            });
+        }
+        return;
+    }
     if !dead_owners.is_empty()
         && let Some(sheet_owners) = prop_map(scope, state, "sheetOwners")
         && sheet_owners.size() > 0
@@ -1027,6 +1064,7 @@ pub(super) fn cleanup_adopted_stylesheets(
             }
         }
     }
+    let mut dead_shadow_keys: Vec<String> = Vec::new();
     if let Some(last_shadow) = prop_map(scope, state, "lastShadowByHost")
         && last_shadow.size() > 0
     {
@@ -1042,7 +1080,7 @@ pub(super) fn cleanup_adopted_stylesheets(
                 let hk: Local<v8::Value> =
                     v8::Integer::new_from_unsigned(scope, hnid as u32).into();
                 let _ = last_shadow.delete(scope, hk);
-                crate::document::ext_sheet_put(scope, &format!("\u{0}adopted_shadow:{hnid}"), "");
+                dead_shadow_keys.push(format!("\u{0}adopted_shadow:{hnid}"));
             }
         }
         if disposed_rid != 0 && last_shadow.size() > 0 {
@@ -1055,38 +1093,34 @@ pub(super) fn cleanup_adopted_stylesheets(
                     && crate::dom_wrapper::node_creation_realm(scope, hnid) == disposed_rid
                 {
                     let _ = last_shadow.delete(scope, hk);
-                    crate::document::ext_sheet_put(
-                        scope,
-                        &format!("\u{0}adopted_shadow:{hnid}"),
-                        "",
-                    );
+                    dead_shadow_keys.push(format!("\u{0}adopted_shadow:{hnid}"));
                 }
                 i += 2;
             }
         }
     }
-    if !dead_owners.is_empty() && owners_empty {
-        // `__adoptedResync` is a no-op when `owners.size === 0`; explicitly reset
-        // global adopted state and `\0adopted` so stale iframe `:host` CSS and
-        // `has_adopted_sheets` never leak across iterations.
-        for map_k in ["sheetOwners", "lastShadowByHost", "hostGroupTokens"] {
-            if let Some(m) = prop_map(scope, state, map_k) {
-                m.clear();
+    if !dead_shadow_keys.is_empty() {
+        let changed = crate::realm_state::with_active_realm_ref(scope, |st| {
+            let core = st.dom_core.borrow();
+            let mut sheets = core.ext_sheets.borrow_mut();
+            let prev_rev = sheets.rev();
+            for key in &dead_shadow_keys {
+                let _ = sheets.remove(key.as_str());
             }
-        }
-        for set_k in ["activeDocSheets", "activeShadowSheets", "emittedHostTokens"] {
-            if let Some(s) = prop_set(scope, state, set_k) {
-                s.clear();
+            let changed = sheets.rev() != prev_rev;
+            if changed {
+                core.bump_mutation_epoch();
             }
+            changed
+        })
+        .unwrap_or(false);
+        if changed {
+            let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
+                h.invalidate_layout(true);
+            });
         }
-        let empty = v8::String::empty(scope);
-        set_prop(scope, state, "lastText", empty.into());
-        set_prop_i32(scope, state, "hostSeq", 0);
-        crate::document::ext_sheet_put(scope, "\0adopted", "");
-        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
-            st.has_adopted_sheets.set(false);
-        });
-    } else if removed_shadow_owner || !dead_owners.is_empty() {
+    }
+    if removed_shadow_owner || !dead_owners.is_empty() {
         v8::tc_scope!(let tc, scope);
         let _ = call_global(tc, top_global, "__adoptedResync", &[]);
         if tc.has_caught() {
@@ -1269,15 +1303,18 @@ pub(super) fn cleanup_iframe_nav_state(
 /// `(old_win_global, saved_init_handlers)` for post-replacement disposal.
 pub(crate) type SavedInitHandlers = Vec<(&'static str, v8::Global<v8::Value>)>;
 
+pub(crate) type ReplacedIframeWin = (v8::Global<v8::Object>, Option<v8::Global<v8::Object>>);
+
 pub(crate) fn pre_replace_iframe_win(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     preserve_init_handlers: bool,
-) -> (Option<v8::Global<v8::Object>>, SavedInitHandlers) {
+) -> (Option<ReplacedIframeWin>, SavedInitHandlers) {
     v8::scope!(let inner, scope);
     let mut saved_handlers: Vec<(&'static str, v8::Global<v8::Value>)> = Vec::new();
-    if let Some(old_doc) = prop_obj(inner, el, "_iframeDoc") {
+    let cleaned_doc_opt = prop_obj(inner, el, "_iframeDoc");
+    if let Some(old_doc) = cleaned_doc_opt {
         crate::webidl::dom::webmcp_api::on_iframe_doc_unload(inner, global, old_doc, false);
         super::iframe_proto::cleanup_unloaded_iframe_doc(inner, old_doc);
     }
@@ -1293,9 +1330,10 @@ pub(crate) fn pre_replace_iframe_win(
         crate::webidl::perf::navigator_subs::release_locks_for_window(inner, global, old_win);
         crate::webidl::streams::websocket::close_iframe_owned_websockets(inner, old_win);
         let g = v8::Global::new(inner, old_win);
+        let dg = cleaned_doc_opt.map(|d| v8::Global::new(inner, d));
         let nl = v8::null(inner);
         crate::webidl::html::htmlelem_core::def_own_hidden(inner, el, "_iframeWin", nl.into());
-        Some(g)
+        Some((g, dg))
     } else {
         None
     };
@@ -1326,16 +1364,18 @@ pub(crate) fn pre_replace_iframe_win(
 /// zero `Local` handles pinning the disposed window or child context.
 pub(crate) fn post_replace_dispose_old_win(
     scope: &mut v8::PinScope<'_, '_>,
-    old_win_g: Option<v8::Global<v8::Object>>,
+    old_win_g: Option<ReplacedIframeWin>,
 ) {
-    let Some(ow_g) = old_win_g else {
+    let Some((ow_g, od_g)) = old_win_g else {
         return;
     };
     let should_gc = {
         v8::scope!(let inner, scope);
         let old_win = Local::new(inner, &ow_g);
+        let old_doc = od_g.as_ref().map(|d| Local::new(inner, d));
         drop(ow_g);
-        super::iframe_context::dispose_for_win_safe_no_gc(inner, old_win)
+        drop(od_g);
+        super::iframe_context::dispose_for_win_safe_no_gc_ex(inner, old_win, old_doc)
     };
     if should_gc {
         super::iframe_context::run_iframe_gc_pressure(scope);
@@ -2098,13 +2138,13 @@ mod tests {
                 );
             }
         });
-        vm.eval_string(
-            "(() => { \
-                const f = globalThis.__stampIframe; \
-                for (const k of ['__stampIframe','__probeHost','__probeSr','__probeSrChild','__probeTpl','__probeTplContent','__probeTplChild']) delete globalThis[k]; \
-                f.remove(); \
-            })()",
-        )
+        vm.eval_string(concat!(
+            "(() => { ",
+            "const f = globalThis.__stampIframe; ",
+            "for (const k of ['__stampIframe','__probeHost','__probeSr','__probeSrChild','__probeTpl','__probeTplContent','__probeTplChild']) delete globalThis[k]; ",
+            "f.remove(); ",
+            "})()",
+        ))
         .unwrap();
         for _ in 0..3 {
             vm.with_scope(|scope| {
@@ -2256,7 +2296,7 @@ mod tests {
             .expect("event dispatch test must succeed");
         assert_eq!(
             ev_out,
-            r#"{"lightLog":["c:true:true","p:true"],"compLog":["in:true","host:true"],"nonCompLog":["in","sr"],"slotLog":["slot","host"],"directSrLog":["sr:true","host:true"],"closedOk":true}"#
+            "{\"lightLog\":[\"c:true:true\",\"p:true\"],\"compLog\":[\"in:true\",\"host:true\"],\"nonCompLog\":[\"in\",\"sr\"],\"slotLog\":[\"slot\",\"host\"],\"directSrLog\":[\"sr:true\",\"host:true\"],\"closedOk\":true}"
         );
     }
 
@@ -2299,6 +2339,127 @@ mod tests {
         assert_eq!(
             after, 0,
             "removing an iframe with <link rel=\"stylesheet\"> must not leak a ghost about:blank v8::Context"
+        );
+    }
+
+    #[test]
+    fn wave7c_frame_registry_fast_paths_and_cached_win_ctor_parity() {
+        let (mut vm, _dom, _core) = boot_iframe_vm();
+        // Zero registered frames initially -> O(1) fast-exit path.
+        assert!(!vm.with_scope(|s| super::super::iframe_context::has_registered_frames_fast(s)));
+
+        let setup_js = r#"
+        (() => {
+            const f1 = document.createElement('iframe');
+            f1.srcdoc = '<!doctype html><html><head><title>F1</title></head><body><div id="a">hi</div><script>window.v = 11;</script></body></html>';
+            document.body.appendChild(f1);
+
+            const f2 = document.createElement('iframe');
+            f2.srcdoc = '<!doctype html><html><head></head><body><div id="b">yo</div><script>window.v = 22;</script></body></html>';
+            document.body.appendChild(f2);
+            globalThis.__f1 = f1;
+            globalThis.__f2 = f2;
+            return 'ready';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(setup_js).unwrap(), "ready");
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        for _ in 0..8 {
+            let _ = vm.poll_event_loop(&mut cx);
+        }
+
+        let js = r#"
+        (() => { try {
+            const f1 = globalThis.__f1;
+            const f2 = globalThis.__f2;
+
+            // Removing non-iframe subtrees while iframes are registered must not prune f1/f2.
+            const box = document.createElement('div');
+            for (let i = 0; i < 40; i++) {
+                const p = document.createElement('p');
+                p.id = 'p-' + i;
+                p.textContent = 'row ' + i;
+                box.appendChild(p);
+            }
+            document.body.appendChild(box);
+            box.remove();
+
+            // Verify fast-path defaultView, location, activeElement, ownerDocument,
+            // cached census parity (`on*`, `crossOriginIsolated`, `scrollX`), and hidden `_` props.
+            const d1 = f1.contentDocument;
+            const d2 = f2.contentDocument;
+            const w1 = f1.contentWindow;
+            const w2 = f2.contentWindow;
+            const dvOk = d1.defaultView === w1 && d2.defaultView === w2;
+            const locOk = d1.location === w1.location && typeof d1.location.href === 'string';
+            const aeOk = d1.activeElement === d1.body && d2.activeElement === d2.body;
+            const titleOk = d1.title === 'F1' && d2.title === '';
+            const frag = d1.createDocumentFragment();
+            const child = d1.createElement('span');
+            frag.appendChild(child);
+            d1.body.appendChild(frag);
+            const ownerOk = child.ownerDocument === d1 && d1.getElementById('a').ownerDocument === d1;
+
+            // `on*` handlers must stay isolated per iframe despite cached census getters/setters.
+            const fn1 = () => 1;
+            const fn2 = () => 2;
+            w1.onclick = fn1;
+            w2.onclick = fn2;
+            const onOk = w1.onclick === fn1 && w2.onclick === fn2 && w1.onload === null;
+            const forcedOk = typeof w1.isSecureContext === 'boolean'
+                && typeof w1.crossOriginIsolated === 'boolean'
+                && w1.scrollX === 0 && w2.scrollY === 0;
+            const enumUnderscoreWin = Object.keys(w1).filter(k => k.startsWith('_'));
+            const enumUnderscoreDoc = Object.keys(d1).filter(k => k.startsWith('_') && k !== '_writeAnchor');
+
+            // Nested iframe inside f1 must also unregister when f1 is removed.
+            const nested = d1.createElement('iframe');
+            nested.srcdoc = '<!doctype html><html><body>nested</body></html>';
+            d1.body.appendChild(nested);
+            const nestedOk = Boolean(nested.contentWindow && nested.contentDocument.body.textContent === 'nested');
+
+            // Sandbox dynamic mutation must invalidate WindowProxy same-origin fast path.
+            const w1v = w1.v;
+            const w2v = w2.v;
+            f2.setAttribute('sandbox', '');
+            let blockedAfterSandbox = false;
+            try { void w2.document; } catch (e) { blockedAfterSandbox = Boolean(e && e.name === 'SecurityError'); }
+
+            return JSON.stringify({
+                dvOk, locOk, aeOk, titleOk, ownerOk, onOk, forcedOk, nestedOk,
+                blockedAfterSandbox,
+                w1v, w2v,
+                enumUnderscoreWin, enumUnderscoreDoc,
+            });
+        } catch (err) {
+            return 'ERR:' + String(err) + ' | ' + (err && err.stack);
+        } })()
+        "#;
+        let out = vm.eval_string(js).expect("wave7c js check must succeed");
+        assert_eq!(
+            out,
+            "{\"dvOk\":true,\"locOk\":true,\"aeOk\":true,\"titleOk\":true,\"ownerOk\":true,\"onOk\":true,\"forcedOk\":true,\"nestedOk\":true,\"blockedAfterSandbox\":true,\"w1v\":11,\"w2v\":22,\"enumUnderscoreWin\":[],\"enumUnderscoreDoc\":[]}"
+        );
+        assert!(vm.with_scope(|s| super::super::iframe_context::has_registered_frames_fast(s)));
+
+        let teardown = r#"
+        (() => {
+            globalThis.__f1.remove();
+            globalThis.__f2.remove();
+            delete globalThis.__f1;
+            delete globalThis.__f2;
+            return 'done';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(teardown).unwrap(), "done");
+        assert!(
+            !vm.with_scope(|s| super::super::iframe_context::has_registered_frames_fast(s)),
+            "all registered frames (including nested) must be unnoted after parent removal"
+        );
+        assert_eq!(
+            vm.with_scope(|s| super::super::iframe_context::live_context_count(s)),
+            0
         );
     }
 }
