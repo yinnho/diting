@@ -16,9 +16,15 @@ mod target;
 mod tex_cache;
 mod types;
 mod vk_dmabuf;
+mod vk_dmabuf_export;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 
 use diting_layout::paint::Canvas;
 use diting_layout::{FontBook, PaintItem};
@@ -28,6 +34,7 @@ pub use context::GpuInfo;
 pub use encoder::batch::DirtyRegionJob;
 pub use surface::GpuSurfaceId;
 pub use vk_dmabuf::VulkanDmaBufCaps;
+pub use vk_dmabuf_export::VkDmaBufId;
 
 /// Minimum pixel area worth dispatching to the GPU (smaller tiny dirty rects
 /// like a 23×34 score badge finish in ~20 µs on CPU without GPU readback cost).
@@ -245,6 +252,72 @@ pub fn canvas2d_destroy(canvas_id: u64) {
 /// Release a persistent VRAM surface owned by a closed compositor session.
 pub fn destroy_gpu_surface(surface_id: GpuSurfaceId) {
     let _ = context::with_renderer_if_initialized(|r| r.surfaces.remove(surface_id));
+}
+
+/// Allocate a zero-copy Vulkan linear DMA-BUF swapchain (1 or 2 slots) and
+/// return its exported kernel `dmabuf` file descriptors for UDS `SCM_RIGHTS`.
+#[cfg(unix)]
+pub fn vk_dmabuf_create(
+    width: u32,
+    height: u32,
+    double_buffer: bool,
+) -> io::Result<(VkDmaBufId, dmabuf::DmaBufInfo, Vec<OwnedFd>)> {
+    context::with_renderer(|r| vk_dmabuf_export::create_swapchain(r, width, height, double_buffer))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "hardware GPU renderer unavailable",
+            )
+        })?
+}
+
+/// Present a persistent VRAM [`GpuSurfaceId`] straight into the exported
+/// Vulkan DMA-BUF `slot_idx` on GPU (zero CPU readback, hardware RGBA→XRGB
+/// swizzle + detile).
+pub fn vk_dmabuf_present(vk_id: VkDmaBufId, surface_id: GpuSurfaceId, slot_idx: usize) -> bool {
+    context::with_renderer_if_initialized(|r| {
+        vk_dmabuf_export::present_surface(r, vk_id, surface_id, slot_idx)
+    })
+    .unwrap_or(false)
+}
+
+/// CPU-fallback safety net: upload RGBA8 pixel rects into `surface_id` and
+/// present into the exported Vulkan DMA-BUF `slot_idx`.
+pub fn vk_dmabuf_upload_subrects_and_present(
+    vk_id: VkDmaBufId,
+    surface_id: GpuSurfaceId,
+    slot_idx: usize,
+    rects: &[(u32, u32, u32, u32, &[u8])],
+) -> bool {
+    context::with_renderer_if_initialized(|r| {
+        vk_dmabuf_export::upload_subrects_and_present(r, vk_id, surface_id, slot_idx, rects)
+    })
+    .unwrap_or(false)
+}
+
+/// CPU-fallback safety net for scroll shifts on a zero-copy Vulkan DMA-BUF
+/// session: shift surviving VRAM pixels on GPU, upload newly exposed RGBA8
+/// strips, and present into `slot_idx`.
+pub fn vk_dmabuf_scroll_shift_upload_and_present(
+    vk_id: VkDmaBufId,
+    surface_id: GpuSurfaceId,
+    slot_idx: usize,
+    shift_x: i32,
+    shift_y: i32,
+    strips: &[(u32, u32, u32, u32, &[u8])],
+) -> bool {
+    context::with_renderer_if_initialized(|r| {
+        vk_dmabuf_export::scroll_shift_upload_and_present(
+            r, vk_id, surface_id, slot_idx, shift_x, shift_y, strips,
+        )
+    })
+    .unwrap_or(false)
+}
+
+/// Destroy an exported Vulkan DMA-BUF swapchain (frees its linear `VkImage`s
+/// and dedicated `VkDeviceMemory`).
+pub fn vk_dmabuf_destroy(vk_id: VkDmaBufId) {
+    let _ = context::with_renderer_if_initialized(|r| r.vk_dmabufs.remove(vk_id));
 }
 
 /// Release cached GPU textures, persistent surfaces, and offscreen render targets.

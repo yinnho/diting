@@ -458,6 +458,20 @@ impl SessionActor {
                     }
                 }
             }
+            BandDirtyKind::GpuResident { .. } => LiveDiffPayload {
+                unchanged: true,
+                url,
+                width: full_w,
+                height: full_h,
+                dirty_x: 0,
+                dirty_y: 0,
+                dirty_w: 0,
+                dirty_h: 0,
+                render_ms: t0.elapsed().as_millis() as u32,
+                png: Vec::new(),
+                challenge_active,
+                challenge_box,
+            },
         };
 
         self.live_stream.diff_state = Some(diff_state);

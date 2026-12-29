@@ -120,6 +120,18 @@ pub trait FrameSink {
         shift_y: i32,
         strips: &[(u32, u32, u32, u32, &[u8])],
     ) -> io::Result<Option<FrameWrite>>;
+
+    /// Present pixels already rasterized into the session's persistent VRAM
+    /// `GpuSurfaceId` straight into the exported DMA-BUF slot (zero CPU copy).
+    fn present_gpu_resident(
+        &mut self,
+        _dirty_rects: &[[u32; 4]],
+    ) -> io::Result<Option<FrameWrite>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "frame sink does not support zero-copy GPU presentation",
+        ))
+    }
 }
 
 /// Tightly-packed RGBA8888 pixel patch paired with its surface dirty rectangle.

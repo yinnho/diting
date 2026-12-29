@@ -171,6 +171,40 @@ pub(super) fn try_scroll_shift(
     }
 
     #[cfg(feature = "gpu")]
+    if let Some(sid) = state.gpu_surface {
+        let fonts = diting_layout::diting_fonts::font_book();
+        if diting_gpu::surface_scroll_shift(
+            sid,
+            full_w,
+            full_h,
+            shift_x as i32,
+            shift_y as i32,
+            items,
+            &fonts,
+            stamp.canvas_bg,
+            dx,
+            dy,
+            &strip_rects,
+            false,
+        )
+        .is_some()
+        {
+            state.stamp = Some(*stamp);
+            if let Some((vs, ve)) = viewport_span
+                && vs <= state.item_entries.len()
+                && ve == items.len()
+            {
+                let bar_analysis = analyze_items(&items[vs..ve]);
+                state.item_entries.truncate(vs);
+                state.item_entries.extend(bar_analysis.entries);
+            }
+            return Some(BandDirtyKind::GpuResident {
+                dirty_rects: vec![[0, 0, full_w, full_h]],
+            });
+        }
+    }
+
+    #[cfg(feature = "gpu")]
     let gpu_strips: Option<Vec<DirtyStrip>> = if strip_rects.len() > 1 {
         let jobs: Vec<diting_gpu::DirtyRegionJob> = strip_rects
             .iter()

@@ -4,13 +4,14 @@
 use std::sync::{Mutex, Once, OnceLock};
 
 use crate::canvas2d::GpuCanvasPool;
-use crate::shaders::{BLUR_WGSL, DOWNSAMPLE_WGSL, QUAD_WGSL, TEXTURED_WGSL};
+use crate::shaders::{BLUR_WGSL, DOWNSAMPLE_WGSL, PRESENT_BLIT_WGSL, QUAD_WGSL, TEXTURED_WGSL};
 use crate::surface::GpuSurfacePool;
 use crate::target::{RenderTargetPool, TARGET_FORMAT};
 use crate::tex_cache::GpuTextureCache;
 use crate::types::{
     BlurUniform, DownsampleUniform, GpuGradientStop, QuadInstance, TexturedUniform, ViewportUniform,
 };
+use crate::vk_dmabuf_export::VkDmaBufPool;
 
 /// Minimum dynamic uniform buffer offset alignment guaranteed by WebGPU / GLES 3.1.
 pub(crate) const UNIFORM_ALIGN: usize = 256;
@@ -116,6 +117,11 @@ pub(crate) struct GpuRenderer {
     pub blur_u_bgl: wgpu::BindGroupLayout,
     pub downsample_pipeline: wgpu::RenderPipeline,
     pub downsample_u_bgl: wgpu::BindGroupLayout,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", test)),
+        allow(dead_code)
+    )]
+    pub bgra_blit_pipeline: wgpu::RenderPipeline,
 
     pub nearest_sampler: wgpu::Sampler,
     pub linear_sampler: wgpu::Sampler,
@@ -143,6 +149,7 @@ pub(crate) struct GpuRenderer {
     pub surfaces: GpuSurfacePool,
     pub canvases: GpuCanvasPool,
     pub tex_cache: GpuTextureCache,
+    pub vk_dmabufs: VkDmaBufPool,
     pub scratch_u8: Vec<u8>,
 }
 
@@ -248,6 +255,8 @@ impl GpuRenderer {
         let blur_shader = compile_wgsl(&device, "diting_gpu.blur_wgsl", BLUR_WGSL)?;
         let downsample_shader =
             compile_wgsl(&device, "diting_gpu.downsample_wgsl", DOWNSAMPLE_WGSL)?;
+        let present_blit_shader =
+            compile_wgsl(&device, "diting_gpu.present_blit_wgsl", PRESENT_BLIT_WGSL)?;
 
         let quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("diting_gpu.quad_bgl"),
@@ -417,6 +426,19 @@ impl GpuRenderer {
             &downsample_shader,
             replace_blend,
         );
+        let present_blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("diting_gpu.present_blit_pl"),
+            bind_group_layouts: &[Some(&tex_sample_bgl)],
+            immediate_size: 0,
+        });
+        let bgra_blit_pipeline = create_pipeline_with_format(
+            &device,
+            "diting_gpu.bgra_blit_pipe",
+            &present_blit_pl,
+            &present_blit_shader,
+            replace_blend,
+            wgpu::TextureFormat::Bgra8Unorm,
+        );
 
         let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("diting_gpu.nearest"),
@@ -508,6 +530,7 @@ impl GpuRenderer {
             blur_u_bgl,
             downsample_pipeline,
             downsample_u_bgl,
+            bgra_blit_pipeline,
             nearest_sampler,
             linear_sampler,
             vp_buf,
@@ -529,6 +552,7 @@ impl GpuRenderer {
             surfaces: GpuSurfacePool::new(),
             canvases: GpuCanvasPool::new(),
             tex_cache: GpuTextureCache::new(),
+            vk_dmabufs: VkDmaBufPool::new(),
             scratch_u8: Vec::new(),
         })
     }
@@ -656,6 +680,17 @@ fn create_pipeline(
     shader: &wgpu::ShaderModule,
     blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
+    create_pipeline_with_format(device, label, layout, shader, blend, TARGET_FORMAT)
+}
+
+fn create_pipeline_with_format(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    blend: Option<wgpu::BlendState>,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
@@ -681,7 +716,7 @@ fn create_pipeline(
             entry_point: Some("fs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: TARGET_FORMAT,
+                format,
                 blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],

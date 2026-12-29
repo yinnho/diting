@@ -396,7 +396,7 @@ jobs:
             exit 1
           fi
           # Verify BoringSSL compiled with Release optimization (not -O0).
-          BSSL_BUILD=$(find target/aarch64-linux-android/release/build -maxdepth 4 -path '*/btls-sys-*/out/build' -type d | head -n 1)
+          BSSL_BUILD=$(find target/aarch64-linux-android/release/build -maxdepth 4 -path '*/btls-sys*/out/build' -type d | head -n 1)
           if [ -n "$BSSL_BUILD" ] && [ -f "$BSSL_BUILD/CMakeCache.txt" ]; then
             grep -E '^CMAKE_(BUILD_TYPE|C_FLAGS_RELEASE|CXX_FLAGS_RELEASE):' "$BSSL_BUILD/CMakeCache.txt"
             grep -q '^CMAKE_BUILD_TYPE:.*=Release$' "$BSSL_BUILD/CMakeCache.txt"

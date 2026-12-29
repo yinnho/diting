@@ -22,6 +22,8 @@ pub struct VulkanDmaBufCaps {
     pub linear_exportable: bool,
     /// Linear export supports direct `COLOR_ATTACHMENT` rendering (not just transfer).
     pub linear_renderable: bool,
+    /// Linear export supports `TRANSFER_DST | TRANSFER_SRC` GPU copies.
+    pub linear_transfer_dst: bool,
     /// `VK_EXT_image_drm_format_modifier` explicitly lists `DRM_FORMAT_MOD_LINEAR` (`0`).
     pub linear_modifier_listed: bool,
     /// Export DRM format modifier (`0` = `DRM_FORMAT_MOD_LINEAR`).
@@ -123,6 +125,7 @@ mod linux_vk {
             drm_format: "none",
             linear_exportable: false,
             linear_renderable: false,
+            linear_transfer_dst: false,
             linear_modifier_listed: false,
             modifier: DRM_FORMAT_MOD_LINEAR,
             probe_1080_stride: 0,
@@ -174,6 +177,7 @@ mod linux_vk {
                 caps.drm_format = fourcc;
                 caps.linear_exportable = true;
                 caps.linear_renderable = export_render;
+                caps.linear_transfer_dst = export_xfer;
                 caps.linear_modifier_listed = linear_listed;
                 caps.drm_modifiers = mods;
                 let probe_usage = if export_render {
@@ -325,6 +329,7 @@ mod tests {
             drm_format: "XR24",
             linear_exportable: true,
             linear_renderable: true,
+            linear_transfer_dst: true,
             linear_modifier_listed: true,
             modifier: 0,
             probe_1080_stride: 4352,
@@ -346,6 +351,7 @@ mod tests {
             drm_format: "none",
             linear_exportable: false,
             linear_renderable: false,
+            linear_transfer_dst: false,
             linear_modifier_listed: false,
             modifier: 0,
             probe_1080_stride: 0,

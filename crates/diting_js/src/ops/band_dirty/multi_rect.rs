@@ -22,7 +22,7 @@ pub(super) fn recycle_kind_into(slot: &mut Option<Vec<u8>>, kind: BandDirtyKind)
         }
     };
     match kind {
-        BandDirtyKind::Unchanged => {}
+        BandDirtyKind::Unchanged | BandDirtyKind::GpuResident { .. } => {}
         BandDirtyKind::Full { rgba } | BandDirtyKind::SubRect { rgba, .. } => keep(rgba),
         BandDirtyKind::SubRects { rects } | BandDirtyKind::ScrollShift { strips: rects, .. } => {
             for r in rects {

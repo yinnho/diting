@@ -42,15 +42,32 @@ pub struct BandDiffState {
     /// Single recycled RGBA8 scratch buffer (capped at 16 MiB) eliminating
     /// per-frame multi-megabyte `mmap`/`munmap` page-fault churn on Linux musl.
     rgba_pool: Option<Vec<u8>>,
+    /// Optional persistent VRAM surface for zero-copy GPU DMA-BUF sessions
+    /// (`readback = false`; falls back to CPU rasterization if unsupported).
+    #[cfg(feature = "gpu")]
+    gpu_surface: Option<diting_gpu::GpuSurfaceId>,
 }
 
 impl BandDiffState {
+    /// Attach or detach a persistent VRAM [`diting_gpu::GpuSurfaceId`] for
+    /// zero-copy rendering (`BandDirtyKind::GpuResident`, zero GPU→CPU readback).
+    #[cfg(feature = "gpu")]
+    pub fn set_zero_copy_gpu_surface(&mut self, surface_id: Option<diting_gpu::GpuSurfaceId>) {
+        self.gpu_surface = surface_id;
+    }
+
     /// Reset cached diff state to force a full repaint on the next call,
-    /// preserving the recycled RGBA scratch allocation across reloads.
+    /// preserving the recycled RGBA scratch allocation and attached GPU surface.
     pub fn reset(&mut self) {
         let pool = self.rgba_pool.take();
+        #[cfg(feature = "gpu")]
+        let gpu_surface = self.gpu_surface;
         *self = Self::default();
         self.rgba_pool = pool;
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_surface = gpu_surface;
+        }
     }
 
     /// Return a consumed frame's RGBA buffer(s) so the next frame reuses the
@@ -105,6 +122,10 @@ pub enum BandDirtyKind {
         shift_y: i32,
         strips: Vec<DirtyStrip>,
     },
+    /// Pixels were rendered directly into the session's persistent VRAM
+    /// `GpuSurfaceId` with zero GPU→CPU readback (`dirty_rects` lists updated
+    /// viewport `[x0, y0, x1, y1]` damage boxes).
+    GpuResident { dirty_rects: Vec<[u32; 4]> },
 }
 
 /// Differential viewport-band frame returned by [`band_frame_diff`].
@@ -1104,6 +1125,39 @@ fn rasterize_dirty_rect(
     }
 }
 
+fn render_full_or_gpu_resident(
+    items: &[PaintItem],
+    full_rect: [u32; 4],
+    stamp: &FrameStamp,
+    state: &mut BandDiffState,
+) -> BandDirtyKind {
+    #[cfg(feature = "gpu")]
+    if let Some(sid) = state.gpu_surface {
+        let fonts = diting_layout::diting_fonts::font_book();
+        if diting_gpu::surface_render_full(
+            sid,
+            full_rect[2],
+            full_rect[3],
+            items,
+            &fonts,
+            stamp.canvas_bg,
+            stamp.dx,
+            stamp.dy,
+            false,
+        )
+        .is_some()
+        {
+            return BandDirtyKind::GpuResident {
+                dirty_rects: vec![full_rect],
+            };
+        }
+    }
+    let reuse = state.rgba_pool.take();
+    BandDirtyKind::Full {
+        rgba: rasterize_region(items, full_rect, stamp, reuse),
+    }
+}
+
 fn diff_and_rasterize(
     items: &[PaintItem],
     analysis: &ItemAnalysis,
@@ -1113,10 +1167,7 @@ fn diff_and_rasterize(
     let (full_w, full_h) = stamp.viewport;
     let full_rect = [0, 0, full_w, full_h];
     let Some(prev_stamp) = state.stamp else {
-        let reuse = state.rgba_pool.take();
-        return BandDirtyKind::Full {
-            rgba: rasterize_region(items, full_rect, stamp, reuse),
-        };
+        return render_full_or_gpu_resident(items, full_rect, stamp, state);
     };
     if prev_stamp.viewport != stamp.viewport
         || prev_stamp.canvas_bg != stamp.canvas_bg
@@ -1126,10 +1177,7 @@ fn diff_and_rasterize(
         || stamp.dx != prev_stamp.dx
         || stamp.dy != prev_stamp.dy
     {
-        let reuse = state.rgba_pool.take();
-        return BandDirtyKind::Full {
-            rgba: rasterize_region(items, full_rect, stamp, reuse),
-        };
+        return render_full_or_gpu_resident(items, full_rect, stamp, state);
     }
 
     let (prev, new) = (&state.item_entries, &analysis.entries);
@@ -1194,10 +1242,35 @@ fn diff_and_rasterize(
 
     let total_dirty_area: u64 = dirty_rects.iter().copied().map(multi_rect::rect_area).sum();
     if total_dirty_area * 10 >= u64::from(full_w) * u64::from(full_h) * 7 {
-        let reuse = state.rgba_pool.take();
-        return BandDirtyKind::Full {
-            rgba: rasterize_region(items, full_rect, stamp, reuse),
-        };
+        return render_full_or_gpu_resident(items, full_rect, stamp, state);
+    }
+
+    #[cfg(feature = "gpu")]
+    if let Some(sid) = state.gpu_surface {
+        let jobs: Vec<diting_gpu::DirtyRegionJob> = dirty_rects
+            .iter()
+            .map(|&dirty| diting_gpu::DirtyRegionJob {
+                dirty,
+                raster: compute_raster_rect(dirty, &bf_rects, analysis, stamp),
+            })
+            .collect();
+        let fonts = diting_layout::diting_fonts::font_book();
+        if diting_gpu::surface_apply_dirty_rects(
+            sid,
+            full_w,
+            full_h,
+            items,
+            &fonts,
+            stamp.canvas_bg,
+            stamp.dx,
+            stamp.dy,
+            &jobs,
+            false,
+        )
+        .is_some()
+        {
+            return BandDirtyKind::GpuResident { dirty_rects };
+        }
     }
 
     if dirty_rects.len() == 1 {
@@ -1491,6 +1564,9 @@ mod tests {
                     );
                 }
                 *buf = shifted;
+            }
+            BandDirtyKind::GpuResident { .. } => {
+                unreachable!("CPU apply_dirty_frame does not attach a GpuSurfaceId")
             }
         }
     }
@@ -1859,5 +1935,74 @@ mod tests {
         apply_dirty_frame(&mut composite, &f2);
         let (full2, _) = band_frame(&gs, 0.0, 0.0, vp).expect("full2");
         assert_eq!(composite, full2.rgba);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn band_frame_diff_zero_copy_gpu_surface_full_patch_and_scroll_match_cpu() {
+        if !diting_gpu::gpu_info().available {
+            return;
+        }
+        let html = "<html><head><style>\
+            body { margin:0; background:#101828; height:900px; position:relative; }\
+            #hdr { position:absolute; left:16px; top:16px; width:160px; height:40px; background:#2563eb; border-radius:6px; }\
+            #card { position:absolute; left:24px; top:120px; width:240px; height:240px; background:#22c55e; border-radius:12px; }\
+            #foot { position:absolute; left:24px; top:420px; width:240px; height:180px; background:#f59e0b; }\
+            </style></head><body>\
+            <div id='hdr'></div><div id='card'></div><div id='foot'></div>\
+            </body></html>";
+        let vp = (320.0, 320.0);
+        let gs = make_state(html, vp);
+        let sid = diting_gpu::GpuSurfaceId::alloc();
+        let mut diff_state = BandDiffState::default();
+        diff_state.set_zero_copy_gpu_surface(Some(sid));
+
+        // 1. Initial full frame renders straight to VRAM (zero readback).
+        let (f1, _) = band_frame_diff(&gs, 0.0, 0.0, vp, &mut diff_state).expect("f1");
+        assert!(matches!(f1.kind, BandDirtyKind::GpuResident { .. }));
+        let (w1, h1, gpu1) = diting_gpu::surface_readback_full(sid).expect("readback 1");
+        let (cpu1, _) = band_frame(&gs, 0.0, 0.0, vp).expect("cpu1");
+        assert_eq!((w1, h1), (320, 320));
+        assert_eq!(
+            gpu1, cpu1.rgba,
+            "initial zero-copy GPU surface must match CPU"
+        );
+
+        // 2. Partial DOM mutation updates only the dirty rect in VRAM.
+        {
+            let dom = gs.dom.as_ref().unwrap();
+            let hdr = dom.get_element_by_id("hdr").unwrap();
+            dom.set_attribute_noted(hdr, "style", "background:#ef4444");
+            gs.drop_layout();
+        }
+        let (f2, _) = band_frame_diff(&gs, 0.0, 0.0, vp, &mut diff_state).expect("f2");
+        match &f2.kind {
+            BandDirtyKind::GpuResident { dirty_rects } => {
+                assert_eq!(dirty_rects.len(), 1);
+                assert!(
+                    dirty_rects[0][3] < 100,
+                    "dirty rect should stay tight around #hdr"
+                );
+            }
+            other => panic!("expected GpuResident patch, got {other:?}"),
+        }
+        let (_, _, gpu2) = diting_gpu::surface_readback_full(sid).expect("readback 2");
+        let (cpu2, _) = band_frame(&gs, 0.0, 0.0, vp).expect("cpu2");
+        assert_eq!(
+            gpu2, cpu2.rgba,
+            "patched zero-copy GPU surface must match CPU"
+        );
+
+        // 3. Root scroll shift shifts surviving VRAM pixels on GPU and paints only the bottom strip.
+        let (f3, _) = band_frame_diff(&gs, 0.0, 80.0, vp, &mut diff_state).expect("f3");
+        assert!(matches!(f3.kind, BandDirtyKind::GpuResident { .. }));
+        let (_, _, gpu3) = diting_gpu::surface_readback_full(sid).expect("readback 3");
+        let (cpu3, _) = band_frame(&gs, 0.0, 80.0, vp).expect("cpu3");
+        assert_eq!(
+            gpu3, cpu3.rgba,
+            "scrolled zero-copy GPU surface must match CPU"
+        );
+
+        diting_gpu::destroy_gpu_surface(sid);
     }
 }

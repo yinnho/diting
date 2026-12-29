@@ -423,6 +423,9 @@ impl SurfaceSession {
                 self.sink
                     .apply_scroll_shift_and_strips(*shift_x, *shift_y, &refs)
             }
+            diting::diting_js::ops::BandDirtyKind::GpuResident { dirty_rects } => {
+                self.sink.present_gpu_resident(dirty_rects)
+            }
         };
         self.band_diff.recycle_kind(diff.kind);
         let fw = write_res.map_err(|e| format!("SHM frame write failed: {e}"))?;
@@ -1080,18 +1083,35 @@ async fn run_surface_worker(
     #[cfg(unix)]
     #[allow(unused_mut)]
     let mut dmabuf_fds: Option<Arc<Vec<std::os::fd::OwnedFd>>> = None;
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "gpu"))]
+    let mut zero_copy_gpu_surface: Option<diting::diting_gpu::GpuSurfaceId> = None;
 
     let (sink, format): (Box<dyn FrameSink>, &'static str) = match sink_kind {
         #[cfg(unix)]
         SinkKind::Shm => {
             #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "gpu"))]
-            let dmabuf_attempt = if params.dmabuf {
-                match super::dmabuf_sink::DmaBufFrameSink::create(
+            let dmabuf_attempt: Option<(Box<dyn FrameSink>, &'static str)> = if params.dmabuf {
+                // 1. Prefer true zero-copy Vulkan linear DMA-BUF export
+                //    (e.g. Mesa Freedreno Turnip KGSL on Pixel 5 / RADV / ANV).
+                match super::dmabuf_sink::VulkanDmaBufFrameSink::create(
                     cfg.width,
                     cfg.height,
                     params.double_buffer,
                 ) {
-                    Ok((dsink, info, fds)) => {
+                    Ok((vsink, sid, info, fds)) => {
+                        tracing::info!(
+                            session = %cfg.session,
+                            fourcc = info.fourcc,
+                            stride = info.stride,
+                            slots = info.slots,
+                            "ui-compositor: zero-copy Vulkan DMA-BUF swapchain active"
+                        );
+                        zero_copy_gpu_surface = Some(sid);
+                        let fmt = if info.fourcc == "AB24" {
+                            "abgr8888"
+                        } else {
+                            "xrgb8888"
+                        };
                         dmabuf_wire = Some(DmaBufWireInfo {
                             fourcc: info.fourcc,
                             modifier: info.modifier,
@@ -1099,30 +1119,52 @@ async fn run_surface_worker(
                             slots: info.slots,
                         });
                         dmabuf_fds = Some(Arc::new(fds));
-                        Some(Box::new(dsink) as Box<dyn FrameSink>)
+                        Some((Box::new(vsink) as Box<dyn FrameSink>, fmt))
                     }
-                    Err(err) => {
+                    Err(vk_err) => {
                         tracing::debug!(
-                            "ui-compositor: DMA-BUF requested but unavailable ({err}); falling back to SHM"
+                            "ui-compositor: Vulkan DMA-BUF unavailable ({vk_err}); trying DRM PRIME dumb buffer"
                         );
-                        None
+                        // 2. Fallback to DRM PRIME dumb buffer when `/dev/dri` is accessible.
+                        match super::dmabuf_sink::DmaBufFrameSink::create(
+                            cfg.width,
+                            cfg.height,
+                            params.double_buffer,
+                        ) {
+                            Ok((dsink, info, fds)) => {
+                                dmabuf_wire = Some(DmaBufWireInfo {
+                                    fourcc: info.fourcc,
+                                    modifier: info.modifier,
+                                    stride: info.stride,
+                                    slots: info.slots,
+                                });
+                                dmabuf_fds = Some(Arc::new(fds));
+                                Some((Box::new(dsink) as Box<dyn FrameSink>, "xrgb8888"))
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    "ui-compositor: DMA-BUF requested but unavailable (vk={vk_err}; drm={err}); falling back to SHM"
+                                );
+                                None
+                            }
+                        }
                     }
                 }
             } else {
                 None
             };
             #[cfg(not(all(any(target_os = "linux", target_os = "android"), feature = "gpu")))]
-            let dmabuf_attempt: Option<Box<dyn FrameSink>> = {
+            let dmabuf_attempt: Option<(Box<dyn FrameSink>, &'static str)> = {
                 if params.dmabuf {
                     tracing::debug!(
-                        "ui-compositor: DMA-BUF requires Linux + gpu feature; falling back to SHM"
+                        "ui-compositor: DMA-BUF requires Linux/Android + gpu feature; falling back to SHM"
                     );
                 }
                 None
             };
 
-            if let Some(dsink) = dmabuf_attempt {
-                (dsink, "xrgb8888")
+            if let Some((dsink, fmt)) = dmabuf_attempt {
+                (dsink, fmt)
             } else {
                 match ShmSurface::create(&cfg.session, cfg.width, cfg.height, params.double_buffer)
                 {
@@ -1178,11 +1220,18 @@ async fn run_surface_worker(
         });
     }
 
+    #[allow(unused_mut)]
+    let mut band_diff = diting::diting_js::ops::BandDiffState::default();
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "gpu"))]
+    if let Some(sid) = zero_copy_gpu_surface {
+        band_diff.set_zero_copy_gpu_surface(Some(sid));
+    }
+
     let mut session = SurfaceSession {
         cfg,
         page,
         sink,
-        band_diff: diting::diting_js::ops::BandDiffState::default(),
+        band_diff,
         bridge,
         ime: ImeTracker::new(),
         media_loader: MediaLoader::new(allowed_media_roots, DEFAULT_MEDIA_LRU_BYTES),

@@ -1,11 +1,21 @@
-//! Safe `FrameSink` wrapper around Linux DRM PRIME DMA-BUF buffers exported
-//! by `diting::diting_gpu::dmabuf::DmaBufSurface` (zero `unsafe` in faces — R3).
+//! Safe `FrameSink` wrappers around Linux/Android DMA-BUF buffers exported by
+//! `diting::diting_gpu` (zero `unsafe` in faces — R3):
+//! - [`VulkanDmaBufFrameSink`]: true zero-copy Vulkan linear DMA-BUF export
+//!   (`VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf`), presenting
+//!   directly from persistent VRAM (`GpuSurfaceId`) with zero CPU readback.
+//! - [`DmaBufFrameSink`]: fallback DRM PRIME dumb-buffer DMA-BUF surface for
+//!   systems without Vulkan linear DMA-BUF export.
 
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use diting::diting_gpu::dmabuf::{DmaBufInfo, DmaBufSurface};
+use diting::diting_gpu::{
+    GpuSurfaceId, VkDmaBufId, destroy_gpu_surface, vk_dmabuf_create, vk_dmabuf_destroy,
+    vk_dmabuf_present, vk_dmabuf_scroll_shift_upload_and_present,
+    vk_dmabuf_upload_subrects_and_present,
+};
 
 use super::shm::{DirtyRect, FrameSink, FrameWrite};
 
@@ -276,6 +286,225 @@ impl FrameSink for DmaBufFrameSink {
             w: self.width,
             h: self.height,
         };
+        Ok(Some(FrameWrite {
+            dirty,
+            dirty_rects: vec![dirty],
+            slot: slot_out,
+        }))
+    }
+}
+
+/// True zero-copy Vulkan → DMA-BUF frame sink (1 or 2 linear `XR24`/`AB24` slots).
+///
+/// Paired with a persistent VRAM [`GpuSurfaceId`] attached to `BandDiffState`:
+/// frames render straight into VRAM with `readback = false`, then blit on GPU
+/// into the active exported linear DMA-BUF slot (`vk_dmabuf_present`) so the
+/// host DRM/KMS compositor scans out with zero CPU pixel copies.
+pub struct VulkanDmaBufFrameSink {
+    vk_id: VkDmaBufId,
+    surface_id: GpuSurfaceId,
+    width: u32,
+    height: u32,
+    stride: u32,
+    double_buffer: bool,
+    active_slot: usize,
+}
+
+impl VulkanDmaBufFrameSink {
+    pub fn create(
+        width: u32,
+        height: u32,
+        double_buffer: bool,
+    ) -> io::Result<(Self, GpuSurfaceId, DmaBufInfo, Vec<OwnedFd>)> {
+        let (vk_id, info, fds) = vk_dmabuf_create(width, height, double_buffer)?;
+        let surface_id = GpuSurfaceId::alloc();
+        let sink = Self {
+            vk_id,
+            surface_id,
+            width: info.width,
+            height: info.height,
+            stride: info.stride,
+            double_buffer: info.slots >= 2,
+            active_slot: 0,
+        };
+        Ok((sink, surface_id, info, fds))
+    }
+
+    fn next_slot(&mut self) -> (usize, Option<u8>) {
+        if self.double_buffer {
+            self.active_slot = 1 - self.active_slot;
+            (self.active_slot, Some(self.active_slot as u8))
+        } else {
+            (0, None)
+        }
+    }
+
+    fn full_dirty(&self) -> DirtyRect {
+        DirtyRect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        }
+    }
+}
+
+impl Drop for VulkanDmaBufFrameSink {
+    fn drop(&mut self) {
+        vk_dmabuf_destroy(self.vk_id);
+        destroy_gpu_surface(self.surface_id);
+    }
+}
+
+impl FrameSink for VulkanDmaBufFrameSink {
+    fn path(&self) -> &Path {
+        Path::new("")
+    }
+
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn stride(&self) -> u32 {
+        self.stride
+    }
+
+    fn double_buffered(&self) -> bool {
+        self.double_buffer
+    }
+
+    fn present_gpu_resident(&mut self, dirty_rects: &[[u32; 4]]) -> io::Result<Option<FrameWrite>> {
+        let rects: Vec<DirtyRect> = dirty_rects
+            .iter()
+            .filter_map(|&[x0, y0, x1, y1]| {
+                let cx0 = x0.min(self.width);
+                let cy0 = y0.min(self.height);
+                let cx1 = x1.min(self.width);
+                let cy1 = y1.min(self.height);
+                (cx1 > cx0 && cy1 > cy0).then_some(DirtyRect {
+                    x: cx0,
+                    y: cy0,
+                    w: cx1 - cx0,
+                    h: cy1 - cy0,
+                })
+            })
+            .collect();
+        if rects.is_empty() {
+            return Ok(None);
+        }
+        let (slot, slot_out) = self.next_slot();
+        if !vk_dmabuf_present(self.vk_id, self.surface_id, slot) {
+            return Err(io::Error::other("Vulkan DMA-BUF GPU present failed"));
+        }
+        let mut dirty = rects[0];
+        for r in &rects[1..] {
+            dirty = dirty.union(*r);
+        }
+        Ok(Some(FrameWrite {
+            dirty,
+            dirty_rects: rects,
+            slot: slot_out,
+        }))
+    }
+
+    fn write_full_rgba(&mut self, rgba: &[u8]) -> io::Result<Option<FrameWrite>> {
+        self.write_full_rgba_force(rgba).map(Some)
+    }
+
+    fn write_full_rgba_force(&mut self, rgba: &[u8]) -> io::Result<FrameWrite> {
+        let expected = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        if rgba.len() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RGBA length mismatch",
+            ));
+        }
+        let (slot, slot_out) = self.next_slot();
+        if !vk_dmabuf_upload_subrects_and_present(
+            self.vk_id,
+            self.surface_id,
+            slot,
+            &[(0, 0, self.width, self.height, rgba)],
+        ) {
+            return Err(io::Error::other(
+                "Vulkan DMA-BUF CPU-fallback upload failed",
+            ));
+        }
+        let dirty = self.full_dirty();
+        Ok(FrameWrite {
+            dirty,
+            dirty_rects: vec![dirty],
+            slot: slot_out,
+        })
+    }
+
+    fn write_subrect_rgba(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> io::Result<Option<FrameWrite>> {
+        self.write_subrects_rgba(&[(x, y, w, h, rgba)])
+    }
+
+    fn write_subrects_rgba(
+        &mut self,
+        rects: &[(u32, u32, u32, u32, &[u8])],
+    ) -> io::Result<Option<FrameWrite>> {
+        let mut out_rects = Vec::new();
+        for &(x, y, w, h, _) in rects {
+            if w > 0
+                && h > 0
+                && x.saturating_add(w) <= self.width
+                && y.saturating_add(h) <= self.height
+            {
+                out_rects.push(DirtyRect { x, y, w, h });
+            }
+        }
+        if out_rects.is_empty() {
+            return Ok(None);
+        }
+        let (slot, slot_out) = self.next_slot();
+        if !vk_dmabuf_upload_subrects_and_present(self.vk_id, self.surface_id, slot, rects) {
+            return Err(io::Error::other("Vulkan DMA-BUF subrect upload failed"));
+        }
+        let mut dirty = out_rects[0];
+        for r in &out_rects[1..] {
+            dirty = dirty.union(*r);
+        }
+        Ok(Some(FrameWrite {
+            dirty,
+            dirty_rects: out_rects,
+            slot: slot_out,
+        }))
+    }
+
+    fn apply_scroll_shift_and_strips(
+        &mut self,
+        shift_x: i32,
+        shift_y: i32,
+        strips: &[(u32, u32, u32, u32, &[u8])],
+    ) -> io::Result<Option<FrameWrite>> {
+        let (slot, slot_out) = self.next_slot();
+        if !vk_dmabuf_scroll_shift_upload_and_present(
+            self.vk_id,
+            self.surface_id,
+            slot,
+            shift_x,
+            shift_y,
+            strips,
+        ) {
+            return Err(io::Error::other("Vulkan DMA-BUF scroll upload failed"));
+        }
+        let dirty = self.full_dirty();
         Ok(Some(FrameWrite {
             dirty,
             dirty_rects: vec![dirty],

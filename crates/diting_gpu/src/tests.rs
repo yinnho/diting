@@ -840,3 +840,100 @@ fn gpu_clips_object_fit_cover_image_to_element_box_with_and_without_xf() {
         "GPU cover clip must match CPU pixel-for-pixel: max_d={max_d}, diff_px={diff_px}"
     );
 }
+
+#[test]
+fn gpu_present_blit_swizzles_rgba_to_opaque_xrgb8888() {
+    let out = crate::context::with_renderer(|r| {
+        let (w, h) = (8u32, 4u32);
+        let src = r.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test.src_rgba"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let dst = r.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test.dst_bgra"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        // Fill distinct pixels including semi-transparent alpha (0x40) to verify
+        // both R<->B channel swap and opaque X = 0xFF output.
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                rgba[idx] = (10 + x * 20) as u8; // R
+                rgba[idx + 1] = (40 + y * 50) as u8; // G
+                rgba[idx + 2] = (200 - x * 15) as u8; // B
+                rgba[idx + 3] = 0x40; // A (must become 0xFF in XRGB8888)
+            }
+        }
+        r.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+        let bpr = crate::target::aligned_bytes_per_row(w);
+        r.targets
+            .ensure_readback_bytes(&r.device, u64::from(bpr) * u64::from(h))
+            .expect("readback buf");
+        let mut encoder = r
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test.present_blit"),
+            });
+        crate::vk_dmabuf_export::encode_rgba_to_bgra_blit(r, &mut encoder, &src, &dst_view);
+        assert!(
+            r.targets
+                .encode_copy_region_to_readback(&mut encoder, &dst, 0, 0, w, h, 0, bpr)
+        );
+        r.queue.submit(Some(encoder.finish()));
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        assert!(r.targets.finish_readback(&r.device, w, h, bpr, &mut bgra));
+        (rgba, bgra)
+    });
+    let Some((rgba, bgra)) = out else {
+        return; // No hardware GPU in CI headless container.
+    };
+    for (src_px, dst_px) in rgba.as_chunks::<4>().0.iter().zip(bgra.as_chunks::<4>().0) {
+        assert_eq!(
+            *dst_px,
+            [src_px[2], src_px[1], src_px[0], 0xFF],
+            "present blit must convert RGBA {src_px:?} -> XRGB8888 [B,G,R,0xFF]"
+        );
+    }
+}

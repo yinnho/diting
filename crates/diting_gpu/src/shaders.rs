@@ -686,3 +686,31 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(clamp(acc.rgb / acc.a, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(acc.a, 0.0, 1.0));
 }
 "#;
+
+/// Fullscreen-triangle RGBA8 -> XRGB8888 (`Bgra8Unorm` with opaque `X = 1.0`)
+/// present blit used for zero-copy Vulkan DMA-BUF scanout (`DRM_FORMAT_XRGB8888`).
+pub(crate) const PRESENT_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let x = f32((vid << 1u) & 2u);
+    let y = f32(vid & 2u);
+    var out: VsOut;
+    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+
+@fragment
+fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSampleLevel(src_tex, src_sampler, inp.uv, 0.0);
+    return vec4<f32>(c.rgb, 1.0);
+}
+"#;
