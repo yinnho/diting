@@ -31,14 +31,15 @@ Measured independently by the [WebStone](https://webstone.lexmount.io/?track=web
 
 ---
 
-## 2. Speedometer 3.1 (`v0.22.0`, 3 Iterations, Apple Silicon macOS)
+## 2. Speedometer 3.1 (Apple Silicon macOS)
 
-| Engine / Version | Score | Wall Time (3 iters) | Peak RSS | Notes |
+| Engine / Version | Score | Wall Time / Geomean | RSS | Notes |
 | --- | ---: | ---: | ---: | --- |
-| **Diting `v0.22.0`** | **3.05** | **37.55 s** | **723.7 MB** | **`+22.5%`** vs. `v0.21.0`, **`+108.9%`** vs. `v0.20.0`, **`-61.3%`** Peak RSS vs. `v0.20.0` (`< 50%` of Chrome's RSS) |
-| Diting `v0.21.0` | 2.49 | 48.09 s | 747.8 MB | Eliminated iframe GC retention leak (`Editor-CodeMirror` 10.05×) |
-| Diting `v0.20.0` | 1.46 | 83.64 s | 1,868.9 MB | Initial baseline |
-| Headless Chrome (same machine) | 38.0 | — | 1,548.3 MB | Same Apple Silicon host reference |
+| **Diting `main` (Wave 6, 4 iters)** | **18.19** (peak **18.66**) | **55.02 ms** geomean | **425.0 MB** end RSS | **`5.96×`** vs. `v0.22.0`, **`12.46×`** vs. `v0.20.0`, **`-72.6%`** RSS vs. headless Chrome (`ExactAttrCache`, single-pass wrapper GC, zero-leak iframe/stylesheet teardown, V8 Fast API) |
+| Diting `v0.22.0` (3 iters) | **3.05** | 37.55 s wall | 723.7 MB peak | `+22.5%` vs. `v0.21.0`, `+108.9%` vs. `v0.20.0` |
+| Diting `v0.21.0` (3 iters) | 2.49 | 48.09 s wall | 747.8 MB peak | Eliminated iframe GC retention leak (`Editor-CodeMirror` 10.05×) |
+| Diting `v0.20.0` (3 iters) | 1.46 | 83.64 s wall | 1,868.9 MB peak | Initial baseline |
+| Headless Chrome (same machine) | 38.0 | — | 1,548.3 MB peak | Same Apple Silicon host reference |
 
 ---
 
@@ -98,6 +99,15 @@ Measured on **Apple M1 Pro (Metal)** at **1080p** (`1080×2252` / `1032×1832`) 
 | **Full-res single-frame Canvas 2D** (`1032×1832`, 1.89M px) | 5.56 ms | — | **5.38 ms** (min `4 ms`) | **1.03×** |
 
 Pixel parity against CPU reference on `baize_home` (`1080×2340`, 2.53M px): `max_channel_diff = 3`, `mean = 0.17`, `diff_px_gt8 = 0`. On `glass_stress_blur22`: `max_channel_diff = 7`, `diff_px_gt8 = 0`.
+
+### Real-Device ARM64 Hardware Vulkan (De-Androided Pixel 5 · Adreno 620, `main`)
+
+Measured on a 2020 Pixel 5 running bare Linux (`kernel 4.19`, zero Android framework) with a pure-Bionic 4-library `aarch64-linux-android` binary (`libc`/`libm`/`libdl`/`liblog`) driving stock Adreno 620 Vulkan (`/dev/kgsl-3d0`):
+
+| 1080p Mobile Workload | CPU musl | Adreno 620 Vulkan | Speedup |
+| --- | ---: | ---: | ---: |
+| **Home screen warm frame** (`1080×2340`) | 142–179 ms | **62–73 ms** | **2.3×–2.7×** |
+| **Glassmorphism stress** (`1080×2160`, `backdrop-filter: blur(24px)`) | 312–314 ms | **81–84 ms** | **3.85×** |
 
 ---
 
