@@ -1358,6 +1358,106 @@ pub(crate) fn pre_replace_iframe_win(
     (old_win_g, saved_handlers)
 }
 
+#[inline]
+pub(super) fn dom_tree_len(scope: &v8::PinScope<'_, '_>) -> usize {
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.0.len()).unwrap_or(0)
+}
+
+#[inline]
+pub(super) fn detached_shadow_root_count(scope: &v8::PinScope<'_, '_>) -> usize {
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let n = h.0.shadow_root_count();
+        if n > 0 && !h.0.has_connected_shadow_roots() {
+            n
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// Run tiered V8 GC pressure + `DomTree::free_subtree` drain after an inner
+/// `HandleScope` holding disposed iframe objects has dropped. Always tries
+/// cheap non-GC pruning first and escalates `Moderate` -> `Critical` only when
+/// `used_heap + external_memory > CRIT_MEM` (160 MiB) or genuine unreclaimed
+/// detached nodes (`>= 1,500`) remain after `Moderate`.
+pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
+    const CRIT_MEM: usize = 160 * 1024 * 1024;
+    const NODE_ESC: usize = 1_500;
+    let reg_opt = super::iframe_context::iframe_ctx_reg(scope);
+    let (critical, node_driven, mem_driven, shadow_cleanup, cur, base) = reg_opt
+        .as_ref()
+        .map(|reg| {
+            let mut b = reg.borrow_mut();
+            (
+                std::mem::take(&mut b.pending_gc_critical),
+                std::mem::take(&mut b.pending_gc_node_driven),
+                std::mem::take(&mut b.pending_gc_mem_driven),
+                std::mem::take(&mut b.pending_gc_shadow_cleanup),
+                b.pending_gc_cur_nodes,
+                b.base_dom_len.unwrap_or(0),
+            )
+        })
+        .unwrap_or((false, false, false, false, 0, 0));
+    if critical {
+        scope.low_memory_notification();
+        let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+        crate::dom_wrapper::iframe_fast_prune_dead(scope);
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.release_allocator_memory());
+        if let Some(ref reg) = reg_opt {
+            reg.borrow_mut().base_dom_len = Some(dom_tree_len(scope).saturating_sub(cur));
+        }
+        return;
+    }
+    let pre_drained = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+    crate::dom_wrapper::iframe_fast_prune_dead(scope);
+    if !mem_driven
+        && (!shadow_cleanup || detached_shadow_root_count(scope) == 0)
+        && (!node_driven
+            || (pre_drained
+                && dom_tree_len(scope).saturating_sub(base.saturating_add(cur)) < NODE_ESC))
+    {
+        return;
+    }
+    let before = dom_tree_len(scope);
+    scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+    let drained = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+    crate::dom_wrapper::iframe_fast_prune_dead(scope);
+    let after = dom_tree_len(scope);
+    if shadow_cleanup && let Some(ref reg) = reg_opt {
+        let rem = detached_shadow_root_count(scope);
+        let mut b = reg.borrow_mut();
+        b.sticky_shadow_count = rem;
+        if rem > 0 {
+            b.shadow_cleanup_sticky_at = Some(std::time::Instant::now());
+        }
+    }
+    let need_crit = if node_driven {
+        (!drained || before.saturating_sub(after) < 256)
+            && after.saturating_sub(base.saturating_add(cur)) >= NODE_ESC
+    } else {
+        let hs = scope.get_heap_statistics();
+        hs.used_heap_size().saturating_add(hs.external_memory()) > CRIT_MEM
+    };
+    if need_crit {
+        scope.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+        let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+        crate::dom_wrapper::iframe_fast_prune_dead(scope);
+        if !node_driven {
+            let _ =
+                crate::layout_host::with_layout_host_ref(scope, |h| h.release_allocator_memory());
+        }
+        if let Some(ref reg) = reg_opt {
+            let after_c = dom_tree_len(scope);
+            let mut b = reg.borrow_mut();
+            if after_c.saturating_sub(base.saturating_add(cur)) >= NODE_ESC {
+                b.base_dom_len = Some(after_c.saturating_sub(cur));
+            }
+            b.disposed_dom_nodes = cur;
+        }
+    }
+}
+
 /// Dispose a replaced `old_win` AFTER `el._iframeDoc`, `el._iframeWin`, and
 /// `_iframeWinProxy`'s `holder[2]` have been overwritten with the new document
 /// and window, isolating `old_win` in an inner `v8::scope!` so GC runs with
@@ -2460,6 +2560,84 @@ mod tests {
         assert_eq!(
             vm.with_scope(|s| super::super::iframe_context::live_context_count(s)),
             0
+        );
+    }
+
+    #[test]
+    fn wave8a_srcdoc_pure_rust_nested_frames_and_iframe_code_cache() {
+        let (mut vm, _dom, _core) = boot_iframe_vm();
+        let mut big_body = String::from("window.__sum = (function() { let s = 0;\n");
+        let mut idx = 0;
+        while big_body.len() < 2600 {
+            big_body.push_str(&format!(
+                "function f_{idx}(x) {{ return (x + {idx}) & 255; }}\n"
+            ));
+            idx += 1;
+        }
+        big_body.push_str("s = f_0(10) + f_1(20); return s; })();");
+
+        let before = diting_runtime::vm::code_cache::stats();
+        let html = format!(
+            concat!(
+                "<!doctype html><html><body>",
+                "<iframe id=\"before\" srcdoc=\"<!doctype html><body>B</body>\"></iframe>",
+                "<div id=\"pad\"><p><span>a</span><b>b</b></p></div>",
+                "<script>{big_body}</script>",
+                "<iframe id=\"after\" srcdoc=\"<!doctype html><body>A</body>\"></iframe>",
+                "</body></html>"
+            ),
+            big_body = big_body
+        );
+        let html_json = serde_json::to_string(&html).unwrap();
+
+        for iter in 0..2 {
+            let js = format!(
+                r#"
+                (() => {{
+                    const f = document.createElement('iframe');
+                    f.srcdoc = {html_json};
+                    document.body.appendChild(f);
+                    globalThis.__w8f = f;
+                    return 'iter-{iter}';
+                }})()
+                "#
+            );
+            assert_eq!(vm.eval_string(&js).unwrap(), format!("iter-{iter}"));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            for _ in 0..10 {
+                let _ = vm.poll_event_loop(&mut cx);
+            }
+            let check = r#"
+            (() => {
+                const f = globalThis.__w8f;
+                const d = f.contentDocument;
+                const w = f.contentWindow;
+                const b = d.getElementById('before');
+                const a = d.getElementById('after');
+                const res = JSON.stringify({
+                    sum: w.__sum,
+                    framesLen: w.length,
+                    bTxt: b && b.contentDocument && b.contentDocument.body && b.contentDocument.body.textContent,
+                    aTxt: a && a.contentDocument && a.contentDocument.body && a.contentDocument.body.textContent,
+                });
+                delete globalThis.__w8f;
+                f.remove();
+                return res;
+            })()
+            "#;
+            assert_eq!(
+                vm.eval_string(check).unwrap(),
+                "{\"sum\":31,\"framesLen\":2,\"bTxt\":\"B\",\"aTxt\":\"A\"}"
+            );
+        }
+
+        let after = diting_runtime::vm::code_cache::stats();
+        assert!(
+            after.hits > before.hits,
+            "second iframe load with same >=2KiB classic script must hit code cache (before={}, after={})",
+            before.hits,
+            after.hits
         );
     }
 }

@@ -25,7 +25,7 @@
 | **W3C WebDriver BiDi**（`wdspec`） | **97.6%**（`5,539 / 5,674`）—— **全球第 1** | `96.0%`（Chrome 159）· `95.6%`（Firefox 162） | — |
 | **WebMainBench**（545 页提取） | **81.82** 自测（`v0.22.0`，p50 `108 ms`）· **67.53** 第三方（**#1**） | `49.86`（p50 `1,463 ms`） | `47.27`（p50 `378 ms`） |
 | **官方上游 WPT Tier-A**（47 套件） | **94.54%**（`9,671 / 10,229`，子断言 `99.58%`） | 参考引擎 | — |
-| **Speedometer 3.1**（Apple Silicon） | **18.2** 均值 / **18.66** 峰值（`main`，末态 RSS `425 MB`） | `38.0`（RSS `1,548 MB`） | — |
+| **Speedometer 3.1**（Apple Silicon） | **20.3** 最佳 4 轮 / **20.0** 五轮均值（峰值 **20.41**，`main`，末态 RSS `388–404 MB`） | `38.0`（RSS `1,548 MB`） | — |
 | **CSS / 布局 / 渲染 / GPU** | 完整 CSS + Flexbox/Grid + 截图/PDF + **Metal/Vulkan/GLES/DX12**（1080p 毛玻璃 `10.1 ms`；零 Android Pixel 5 原生点亮 Adreno 620 Vulkan） | 完整 Blink + Skia | 无 CSS / 布局 / 渲染 |
 | **全协议单端口（`:8089`）** | **REST · 16 工具 MCP · Playwright CDP · BiDi · Firecrawl v1/v2 · WebMCP（`98.8%`）** | 仅 CDP + BiDi | 仅 CDP |
 

@@ -150,15 +150,11 @@ impl DomWrapperTable {
     fn is_live_or_arm_overflow(&mut self, nid: i32, arm_survivors: bool) -> bool {
         let upgrade_armed = match self.overflow.get(&nid) {
             Some(WrapperSlot::Strong(_)) => return true,
-            Some(WrapperSlot::WeakArmed(w)) if !w.is_empty() => return true,
-            Some(WrapperSlot::WeakArmed(_)) => {
+            Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) if w.is_empty() => {
                 self.overflow.remove(&nid);
                 return false;
             }
-            Some(WrapperSlot::Weak(w)) if w.is_empty() => {
-                self.overflow.remove(&nid);
-                return false;
-            }
+            Some(WrapperSlot::WeakArmed(_)) => return true,
             Some(WrapperSlot::Weak(w)) => {
                 if !arm_survivors {
                     return true;
@@ -184,17 +180,12 @@ impl DomWrapperTable {
         }
         match slot {
             WrapperSlot::Strong(_) => true,
-            WrapperSlot::WeakArmed(w) if !w.is_empty() => true,
-            WrapperSlot::WeakArmed(_) => {
+            WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w) if w.is_empty() => {
                 self.dense[idx] = None;
                 self.clear_live_bit(idx);
                 false
             }
-            WrapperSlot::Weak(w) if w.is_empty() => {
-                self.dense[idx] = None;
-                self.clear_live_bit(idx);
-                false
-            }
+            WrapperSlot::WeakArmed(_) => true,
             WrapperSlot::Weak(w) => {
                 if arm_survivors {
                     let armed = arm_weak_finalizer(&self.pending_gc, nid, w);
@@ -203,6 +194,18 @@ impl DomWrapperTable {
                 true
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn resolve_hc_elem_template<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        nid: i32,
+        tag_id: u8,
+        root_nid: i32,
+        dom_rid: u32,
+    ) -> Option<(Local<'s, v8::ObjectTemplate>, bool)> {
+        self.resolve_wrap_template_inner(scope, nid, tag_id, None, false, root_nid, dom_rid)
     }
 
     /// True if `nid` currently maps to a live wrapper. Cleans up dead weak
@@ -1289,11 +1292,8 @@ pub(crate) fn alloc_and_store_hc_elem<'s>(
     Some(el)
 }
 
-#[inline]
-pub(crate) fn inspect_hc_tag_id(node: &diting_dom::tree::Node) -> Option<u8> {
-    let diting_dom::NodeData::Element { name, .. } = &node.data else {
-        return None;
-    };
+#[inline(always)]
+pub(crate) fn inspect_hc_tag_id_qn(name: &diting_dom::diting_html5ever::QualName) -> Option<u8> {
     if name.ns != diting_dom::diting_html5ever::ns!(html) || name.prefix.is_some() {
         return None;
     }
@@ -1309,11 +1309,16 @@ pub(crate) fn inspect_hc_tag_id(node: &diting_dom::tree::Node) -> Option<u8> {
         local_name!("p") => 3,
         _ => super::known_html_tag_id(name.local.as_str()),
     };
-    (!matches!(
+    let reject = matches!(
         tid,
         0 | super::HTML_TAG_FORM | super::HTML_TAG_SELECT | super::HTML_TAG_SCRIPT
-    ))
-    .then_some(tid)
+    );
+    (!reject).then_some(tid)
+}
+
+#[inline]
+pub(crate) fn inspect_hc_tag_id(node: &diting_dom::tree::Node) -> Option<u8> {
+    node.as_element().and_then(inspect_hc_tag_id_qn)
 }
 
 #[inline]

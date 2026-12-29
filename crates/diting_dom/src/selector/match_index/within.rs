@@ -133,6 +133,7 @@ pub(super) fn collect_within_probe_ids_inner(
         push_children_rev_inner(inner, root, &mut stack, max_nodes);
     }
 
+    let has_shadows = !inner.shadow_roots_by_host.is_empty();
     let mut steps = 0usize;
     loop {
         while let Some(cur) = stack.pop() {
@@ -143,11 +144,17 @@ pub(super) fn collect_within_probe_ids_inner(
             if let Some(ref mut set) = all_nodes {
                 set.insert(cur);
             }
-            probe_ids.push(cur);
-            if let Some(&sr) = inner.shadow_roots_by_host.get(&cur) {
-                shadow_queue.push(sr);
+            if let Some(Some(n)) = inner.nodes.get(cur.index()) {
+                if n.is_element() {
+                    probe_ids.push(cur);
+                    if has_shadows && let Some(&sr) = inner.shadow_roots_by_host.get(&cur) {
+                        shadow_queue.push(sr);
+                    }
+                }
+                if n.last_child.is_some() {
+                    push_children_rev_inner(inner, cur, &mut stack, max_nodes);
+                }
             }
-            push_children_rev_inner(inner, cur, &mut stack, max_nodes);
         }
         let Some(sr) = shadow_queue.pop() else {
             break;
@@ -504,6 +511,7 @@ fn reprobe_wide_rules_within<F>(
     sets: &mut RuleMatchSets,
     root: NodeId,
     root_is_detached: bool,
+    subtree_count: usize,
     budget: usize,
     rules: &[usize],
     emit_scoped: bool,
@@ -618,19 +626,27 @@ fn reprobe_wide_rules_within<F>(
 
     let mut sub_hits = HashMap::new();
     let mut sub_pseudo = HashMap::new();
-    let cached_wc = cache_index
-        .within_wide_cache
-        .take()
-        .filter(|wc| wc.root == root && wc.rules.as_ref() == active_rules.as_slice());
-    if let Some(wc) = cached_wc {
-        tree.probe_elements_into_view(
-            &wc.sub.as_probe(cache_index),
-            wc.candidate_elems.iter().copied(),
-            false,
-            None,
-            &mut sub_hits,
-            &mut sub_pseudo,
-        );
+    let hit_wc = cache_index.within_wide_cache.take().and_then(|wc| {
+        if wc.root != root {
+            return None;
+        }
+        let exact = wc.rules.as_ref() == active_rules.as_slice();
+        let subset = !exact
+            && RuleIndex::is_sorted_subset(&active_rules, &wc.rules)
+            && wc.candidate_elems.len().saturating_mul(2) <= subtree_count.max(64);
+        (exact || subset).then_some((wc, exact))
+    });
+    if let Some((wc, exact)) = hit_wc {
+        if !wc.candidate_elems.is_empty() {
+            tree.probe_elements_into_view(
+                &wc.sub.as_probe(cache_index),
+                wc.candidate_elems.iter().copied(),
+                false,
+                (!exact).then_some(active_rules.as_slice()),
+                &mut sub_hits,
+                &mut sub_pseudo,
+            );
+        }
         cache_index.within_wide_cache = Some(wc);
     } else {
         let sub = SubBuckets::build(cache_index, &active_rules);
@@ -649,6 +665,7 @@ fn reprobe_wide_rules_within<F>(
             &mut sub_pseudo,
             Some(&mut static_cands),
         );
+        static_cands.sort_unstable_by_key(|n| n.index());
         cache_index.within_wide_cache = Some(WithinWideCache {
             root,
             rules: active_rules.into_boxed_slice(),
@@ -992,16 +1009,6 @@ impl DomTree {
             }
         }
 
-        if dirty.structure
-            || !dirty.roots.is_empty()
-            || !dirty.purge_roots.is_empty()
-            || attr_keys_present
-            || dirty.elem_zone_full
-            || dirty.parent_zone_full
-        {
-            cached.cache.index.within_wide_cache = None;
-        }
-
         let stamp_count = dirty.roots.len() + dirty.purge_roots.len();
         // Repeated `innerHTML` churn on a single container (e.g. TodoMVC
         // Adding100Items) produces tens of thousands of ephemeral dead nodes
@@ -1103,6 +1110,17 @@ impl DomTree {
             }
             return rebuild(self, cached);
         }
+
+        cached.cache.index.maintain_within_wide_cache(
+            self,
+            &dirty,
+            root,
+            root_is_detached,
+            budget,
+            &purge_seen,
+            &attached,
+            |inner, nid| is_live_inner(inner, nid) && match_probe_attached_within(inner, nid, root),
+        );
 
         // Pass 2 — rule-scoped: compute affected rules and their within-root
         // re-match zones before mutating `sets`, so large demotions bail cleanly
@@ -1306,6 +1324,7 @@ impl DomTree {
             }
         }
 
+        let live_subtree_count = cached.cached_nodes.len();
         if !no_pass2_work {
             reprobe_wide_rules_within(
                 self,
@@ -1313,6 +1332,7 @@ impl DomTree {
                 &mut sets,
                 root,
                 root_is_detached,
+                live_subtree_count,
                 budget,
                 &wide,
                 emit_scoped,
@@ -2949,5 +2969,98 @@ mod tests {
         assert_eq!(*s5, tree.rule_match_sets_within(&sels, &[iframe_root]));
         assert!(s5.hits.contains_key(&6));
         assert!(s5.hits.contains_key(&7));
+    }
+
+    #[test]
+    fn within_wide_cache_survives_text_attr_insert_remove_and_subset_queries() {
+        let (tree, _main, iframe_root) = build_host_and_iframe();
+        let ul = tree.new_node(mk_el("ul", &[("class", "list")]));
+        tree.append_child(iframe_root, ul);
+        let mut inputs = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..8 {
+            let li = tree.new_node(mk_el("li", &[("class", "row")]));
+            let cb = tree.new_node(mk_el("input", &[("type", "checkbox"), ("class", "toggle")]));
+            let lbl = tree.new_node(mk_el("label", &[("class", "lbl")]));
+            let txt = tree.new_node(mk_text(&format!("todo {i}")));
+            tree.append_child(lbl, txt);
+            tree.append_child(li, cb);
+            tree.append_child(li, lbl);
+            tree.append_child(ul, li);
+            inputs.push(cb);
+            items.push((li, lbl, txt));
+        }
+        let sels = [
+            "li.row",
+            "li.completed .lbl",
+            "input.toggle:checked + label",
+            "ul.list:has(li.completed)",
+            "li.row:has(input.toggle:checked)",
+        ];
+
+        // Cold build.
+        let s0 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s0, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        // Trigger both :checked (live) and :has (zone_unsafe) -> populates within_wide_cache.
+        tree.with_node_mut(inputs[0], |n| {
+            if let NodeData::Element { live_checked, .. } = &mut n.data {
+                *live_checked = Some(true);
+            }
+        });
+        tree.note_live_change_for(inputs[0]);
+        let s1 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s1, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert!(s1.hits.contains_key(&2));
+        assert!(s1.hits.contains_key(&4));
+
+        // Text edit + unrelated class toggle keeps within_wide_cache coherent and exact.
+        tree.with_node_mut(items[1].2, |n| {
+            if let NodeData::Text { contents } = &mut n.data {
+                *contents = "updated text".to_string();
+            }
+        });
+        tree.note_text_change(items[1].2);
+        tree.set_attribute_noted(items[1].0, "class", "row completed");
+        let s2 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s2, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert!(s2.hits.contains_key(&3));
+
+        // Insert a new checked row and remove an old row -> incremental wide-cache patch!
+        let new_li = tree.new_node(mk_el("li", &[("class", "row")]));
+        let new_cb = tree.new_node(mk_el("input", &[("type", "checkbox"), ("class", "toggle")]));
+        let new_lbl = tree.new_node(mk_el("label", &[("class", "lbl")]));
+        tree.with_node_mut(new_cb, |n| {
+            if let NodeData::Element { live_checked, .. } = &mut n.data {
+                *live_checked = Some(true);
+            }
+        });
+        tree.append_child(new_li, new_cb);
+        tree.append_child(new_li, new_lbl);
+        tree.append_child(ul, new_li);
+        tree.remove(items[0].0);
+        tree.note_live_change_for(new_cb);
+        let s3 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s3, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert_eq!(s3.hits.get(&2).map(Vec::len), Some(1));
+        assert_eq!(s3.hits.get(&4).map(Vec::len), Some(1));
+
+        // Subject-touched attr change on a new element gaining `class="toggle"`.
+        let late_cb = tree.new_node(mk_el("input", &[("type", "checkbox")]));
+        let late_lbl = tree.new_node(mk_el("label", &[("class", "lbl")]));
+        tree.with_node_mut(late_cb, |n| {
+            if let NodeData::Element { live_checked, .. } = &mut n.data {
+                *live_checked = Some(true);
+            }
+        });
+        tree.append_child(items[2].0, late_cb);
+        tree.append_child(items[2].0, late_lbl);
+        let s4 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s4, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        tree.set_attribute_noted(late_cb, "class", "toggle");
+        tree.note_live_change_for(late_cb);
+        let s5 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s5, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert_eq!(s5.hits.get(&2).map(Vec::len), Some(2));
     }
 }

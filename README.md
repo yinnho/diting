@@ -23,7 +23,7 @@ English | [中文](README.zh-CN.md)
 | **W3C WebDriver BiDi** (`wdspec`) | **97.6%** (`5,539 / 5,674`) — **#1 globally** | `96.0%` (Chrome 159) · `95.6%` (Firefox 162) | — |
 | **WebMainBench** (545 pages) | **81.82** self-run (`v0.22.0`, `108 ms`) · **67.53** indep. (**#1**) | `49.86` (`1,463 ms` p50) | `47.27` (`378 ms` p50) |
 | **Upstream WPT Tier-A** (47 suites) | **94.54%** (`9,671 / 10,229`, `99.58%` subtests) | Reference engine | — |
-| **Speedometer 3.1** (Apple Silicon) | **18.2** mean / **18.66** peak (`main`, `425 MB` end RSS) | `38.0` (`1,548 MB` RSS) | — |
+| **Speedometer 3.1** (Apple Silicon) | **20.3** best 4-iter / **20.0** 5-run mean (**20.41** peak, `main`, `388–404 MB` RSS) | `38.0` (`1,548 MB` RSS) | — |
 | **CSS / Layout / Paint / GPU** | Full CSS + Flexbox/Grid + PNG/PDF + **Metal/Vulkan/GLES/DX12** (`10.1 ms` 1080p blur; runs native Vulkan on de-Androided Pixel 5) | Full Blink + Skia | No CSS / layout / paint |
 | **Agent Protocols (`:8089`)** | **REST · 16-tool MCP · Playwright CDP · BiDi · Firecrawl v1/v2 · WebMCP (`98.8%`)** | CDP + BiDi only | CDP only |
 

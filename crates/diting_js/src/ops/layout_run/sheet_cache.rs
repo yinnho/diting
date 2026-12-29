@@ -232,7 +232,7 @@ pub(in crate::ops) fn build_light_sheet_fast_key(
     _ext_map: &HashMap<String, String>,
     reg_props: &[RegisteredPropEntry],
 ) -> Option<LightSheetFastKey> {
-    if dom.has_shadow_roots() || dom.may_have_base() || !gs.csp.borrow().is_empty() {
+    if dom.has_connected_shadow_roots() || dom.may_have_base() || !gs.csp.borrow().is_empty() {
         return None;
     }
     let mut rh = rustc_hash::FxHasher::default();
@@ -1232,7 +1232,7 @@ pub(in crate::ops) fn collect_shadow_groups(
     dom: &DomTree,
     ext_map: &HashMap<String, String>,
 ) -> Vec<(String, Vec<NodeId>)> {
-    if !dom.has_shadow_roots() {
+    if !dom.has_connected_shadow_roots() {
         return Vec::new();
     }
     let mut adopted_shadow_by_host: HashMap<u32, String> = HashMap::new();

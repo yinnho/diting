@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use diting_html5ever::ns;
 use diting_selectors::context::QuirksMode;
@@ -17,6 +17,7 @@ use diting_selectors::matching::{
 use diting_selectors::parser::SelectorList;
 
 use super::super::bloom::AncestorBloom;
+use super::super::dirty::MatchDirty;
 use super::super::rule_compile::{CompiledRule, RuleKey, compile_rule, selector_has_part};
 use super::super::rule_deps::{RuleDepTables, RuleDepTablesBuilder};
 use super::super::{DitingSelector, DomElement};
@@ -144,6 +145,147 @@ impl RuleIndex {
             dup_expansion,
         }
     }
+
+    /// True iff every element of strictly-ascending `needle` appears in
+    /// strictly-ascending `haystack`.
+    #[inline]
+    pub(super) fn is_sorted_subset(needle: &[usize], haystack: &[usize]) -> bool {
+        if needle.len() > haystack.len() {
+            return false;
+        }
+        let mut hi = 0usize;
+        for &r in needle {
+            while hi < haystack.len() && haystack[hi] < r {
+                hi += 1;
+            }
+            if hi >= haystack.len() || haystack[hi] != r {
+                return false;
+            }
+            hi += 1;
+        }
+        true
+    }
+
+    /// Keep `self.within_wide_cache` coherent across incremental mutations in
+    /// O(dirty) instead of wiping and re-scanning the entire iframe on every
+    /// text edit, unrelated attribute write, or small DOM insertion/removal.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn maintain_within_wide_cache(
+        &mut self,
+        tree: &DomTree,
+        dirty: &MatchDirty,
+        root: NodeId,
+        root_is_detached: bool,
+        budget: usize,
+        purge_seen: &FxHashSet<usize>,
+        attached: &[NodeId],
+        is_attached_in_root: impl Fn(&DomTreeInner, NodeId) -> bool,
+    ) {
+        let Some(wc_ref) = self.within_wide_cache.as_ref() else {
+            return;
+        };
+        let attr_keys_present =
+            !dirty.classes.is_empty() || !dirty.ids.is_empty() || !dirty.attrs.is_empty();
+        let has_shadows = tree.subtree_has_shadow_roots(root);
+        if wc_ref.root != root
+            || !root_is_detached
+            || dirty.elem_zone_full
+            || dirty.parent_zone_full
+            || has_shadows
+            || (attr_keys_present && dirty.elem_zones.is_empty())
+        {
+            self.within_wide_cache = None;
+            return;
+        }
+        let (subj_touched, desc_touched) = if attr_keys_present {
+            wide_cache_attr_touched(&self.deps, &wc_ref.rules, dirty)
+        } else {
+            (false, false)
+        };
+        if desc_touched {
+            self.within_wide_cache = None;
+            return;
+        }
+        if purge_seen.is_empty() && attached.is_empty() && !subj_touched {
+            return;
+        }
+        let mut to_reprobe: Vec<NodeId> =
+            Vec::with_capacity(attached.len() + dirty.elem_zones.len());
+        to_reprobe.extend_from_slice(attached);
+        if subj_touched {
+            let inner = tree.borrow_inner();
+            for &nid in &dirty.elem_zones {
+                if is_attached_in_root(&inner, nid) && !to_reprobe.contains(&nid) {
+                    to_reprobe.push(nid);
+                }
+            }
+        }
+        if to_reprobe.len() > budget {
+            self.within_wide_cache = None;
+            return;
+        }
+        let mut wc = self.within_wide_cache.take().expect("checked Some");
+        let mut cands: Vec<NodeId> = wc
+            .candidate_elems
+            .iter()
+            .copied()
+            .filter(|nid| {
+                !purge_seen.contains(&nid.index())
+                    && !(subj_touched && dirty.elem_zones.contains(nid))
+            })
+            .collect();
+        if !to_reprobe.is_empty() {
+            let mut dummy_hits = HashMap::new();
+            let mut dummy_pseudo = HashMap::new();
+            tree.probe_elements_into_view_recording(
+                &wc.sub.as_probe(self),
+                to_reprobe,
+                false,
+                None,
+                &mut dummy_hits,
+                &mut dummy_pseudo,
+                Some(&mut cands),
+            );
+        }
+        cands.sort_unstable_by_key(|n| n.index());
+        cands.dedup();
+        wc.candidate_elems = cands.into_boxed_slice();
+        self.within_wide_cache = Some(wc);
+    }
+}
+
+fn wide_cache_attr_touched(
+    deps: &RuleDepTables,
+    wc_rules: &[usize],
+    dirty: &MatchDirty,
+) -> (bool, bool) {
+    let mut subj = false;
+    let mut desc = false;
+    let scan = |map: &HashMap<Box<str>, Box<[u32]>>, keys: &[String], flag: &mut bool| {
+        if *flag || map.is_empty() || keys.is_empty() {
+            return;
+        }
+        for k in keys {
+            if let Some(list) = map.get(k.as_str())
+                && list
+                    .iter()
+                    .any(|&r| wc_rules.binary_search(&(r as usize)).is_ok())
+            {
+                *flag = true;
+                return;
+            }
+        }
+    };
+    scan(&deps.dep_class_desc, &dirty.classes, &mut desc);
+    scan(&deps.dep_id_desc, &dirty.ids, &mut desc);
+    scan(&deps.dep_attr_desc, &dirty.attrs, &mut desc);
+    if desc {
+        return (true, true);
+    }
+    scan(&deps.dep_class, &dirty.classes, &mut subj);
+    scan(&deps.dep_id, &dirty.ids, &mut subj);
+    scan(&deps.dep_attr, &dirty.attrs, &mut subj);
+    (subj, false)
 }
 
 pub(super) struct SubBuckets {
@@ -234,6 +376,7 @@ pub(super) fn compact_hit_maps(
 
 struct ProbeScratch {
     caches: diting_selectors::context::SelectorCaches,
+    used_selector_caches: bool,
     anc_bloom: AncestorBloom,
     fast_anc_bloom: FastAncestorBloom,
     candidates: Vec<usize>,
@@ -250,6 +393,7 @@ impl ProbeScratch {
     fn new() -> Self {
         Self {
             caches: diting_selectors::context::SelectorCaches::default(),
+            used_selector_caches: false,
             anc_bloom: AncestorBloom::new(),
             fast_anc_bloom: FastAncestorBloom::new(),
             candidates: Vec::with_capacity(32),
@@ -317,6 +461,10 @@ impl Drop for ScratchGuard {
             s.gated_hits.clear();
             s.fast_anc_bloom.clear();
             s.anc_bloom.clear();
+            if s.used_selector_caches {
+                s.caches = diting_selectors::context::SelectorCaches::default();
+                s.used_selector_caches = false;
+            }
             PROBE_SCRATCH.with(|cell| {
                 let mut slot = cell.borrow_mut();
                 if slot.is_none() {
@@ -651,10 +799,8 @@ impl DomTree {
         let mut guard = ScratchGuard::take();
         let scratch = guard.0.as_mut().expect("scratch initialized");
         scratch.prepare_rule_slots(index.rules.len());
-        scratch.caches = diting_selectors::context::SelectorCaches::default();
-        scratch.fast_anc_bloom.clear();
-        scratch.gated_hits.clear();
         let caches = &mut scratch.caches;
+        let used_selector_caches = &mut scratch.used_selector_caches;
         let anc_bloom = &mut scratch.anc_bloom;
         let fast_anc_bloom = &mut scratch.fast_anc_bloom;
         let candidates = &mut scratch.candidates;
@@ -668,7 +814,9 @@ impl DomTree {
         let mut servo_bloom_parent: Option<Option<NodeId>> = None;
         let mut last_shadow_parent: Option<(NodeId, bool)> = None;
         let mut last_gated_parent: Option<Option<NodeId>> = None;
+        let mut last_parent_info: Option<(NodeId, bool, Option<NodeId>)> = None;
         let has_unkeyed_gated = !index.buckets.unkeyed_gated.is_empty();
+        let need_eager_parent = has_unkeyed_gated || !index.buckets.root_only.is_empty();
         let recording = static_candidates_out.is_some();
         for desc_id in probe_ids {
             candidates.clear();
@@ -700,28 +848,42 @@ impl DomTree {
             if in_shadow_from_outer_doc && !index.has_part_rules {
                 continue;
             }
-            let (is_root, parent_elem) = match n.parent {
-                Some(p) => {
-                    if p == inner.document {
-                        (true, None)
-                    } else if inner.generations.get(p.index()).copied() == Some(p.generation())
-                        && let Some(Some(pn)) = inner.nodes.get(p.index())
-                    {
-                        match pn.data {
-                            NodeData::Element { .. } => (false, Some(p)),
-                            NodeData::Document => (true, None),
-                            _ => (false, None),
+            let mut resolve_parent = || -> (bool, Option<NodeId>) {
+                match n.parent {
+                    Some(p) => {
+                        if let Some((lp, lr, lpe)) = last_parent_info
+                            && lp == p
+                        {
+                            return (lr, lpe);
                         }
-                    } else {
-                        (false, None)
+                        let res = if p == inner.document {
+                            (true, None)
+                        } else if inner.generations.get(p.index()).copied() == Some(p.generation())
+                            && let Some(Some(pn)) = inner.nodes.get(p.index())
+                        {
+                            match pn.data {
+                                NodeData::Element { .. } => (false, Some(p)),
+                                NodeData::Document => (true, None),
+                                _ => (false, None),
+                            }
+                        } else {
+                            (false, None)
+                        };
+                        last_parent_info = Some((p, res.0, res.1));
+                        res
                     }
+                    None => (
+                        !inner.subdoc_roots.is_empty() && inner.subdoc_roots.contains(&desc_id),
+                        None,
+                    ),
                 }
-                None => (
-                    !inner.subdoc_roots.is_empty() && inner.subdoc_roots.contains(&desc_id),
-                    None,
-                ),
             };
             let mut fast_anc_opt: Option<AncBlooms> = None;
+            let (mut is_root, mut parent_elem) = if need_eager_parent {
+                resolve_parent()
+            } else {
+                (false, None)
+            };
             if has_unkeyed_gated {
                 let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
                 fast_anc_opt = Some(fa);
@@ -756,7 +918,7 @@ impl DomTree {
             }
             if let Some(allowed) = allowed_rules {
                 match index.dup_expansion {
-                    DupExpansion::None | DupExpansion::SubTargets(_) => {
+                    DupExpansion::None => {
                         candidates.retain(|ri| allowed.binary_search(ri).is_ok());
                     }
                     DupExpansion::LeadersPlusFollowers(map) => {
@@ -767,10 +929,23 @@ impl DomTree {
                                 })
                         });
                     }
+                    DupExpansion::SubTargets(map) => {
+                        candidates.retain(|ri| match map.get(ri) {
+                            Some(targets) => {
+                                targets.iter().any(|t| allowed.binary_search(t).is_ok())
+                            }
+                            None => allowed.binary_search(ri).is_ok(),
+                        });
+                    }
                 }
                 if candidates.is_empty() {
                     continue;
                 }
+            }
+            if !need_eager_parent {
+                let resolved = resolve_parent();
+                is_root = resolved.0;
+                parent_elem = resolved.1;
             }
             let is_html_in_html = !is_xml && name.ns == ns!(html);
             let mut servo_synced_for_elem = false;
@@ -915,25 +1090,38 @@ impl DomTree {
                         let list = list_opt?;
                         // Verify at least one sub-selector passes static Bloom128
                         // (and active state) BEFORE syncing the 4 KB Servo AncestorBloom.
-                        let mut any_static = false;
-                        let mut first_live: Option<usize> = None;
-                        for (bi, b) in blooms.iter().enumerate() {
-                            if in_shadow_from_outer_doc && !b.has_part {
-                                continue;
+                        let start_idx = if blooms.len() == 1 {
+                            if in_shadow_from_outer_doc && !blooms[0].has_part {
+                                return None;
                             }
-                            if !fa.matches(b.fast_mask, b.parent_mask, b.gp_mask) {
-                                continue;
+                            if recording {
+                                elem_static_candidate = true;
+                                if (common_state_mask & !active_state) != 0 {
+                                    return None;
+                                }
                             }
-                            any_static = true;
-                            if (b.req_state_mask & !active_state) == 0 {
-                                first_live = Some(bi);
-                                break;
+                            0
+                        } else {
+                            let mut any_static = false;
+                            let mut first_live: Option<usize> = None;
+                            for (bi, b) in blooms.iter().enumerate() {
+                                if in_shadow_from_outer_doc && !b.has_part {
+                                    continue;
+                                }
+                                if !fa.matches(b.fast_mask, b.parent_mask, b.gp_mask) {
+                                    continue;
+                                }
+                                any_static = true;
+                                if (b.req_state_mask & !active_state) == 0 {
+                                    first_live = Some(bi);
+                                    break;
+                                }
                             }
-                        }
-                        if recording && any_static {
-                            elem_static_candidate = true;
-                        }
-                        let start_idx = first_live?;
+                            if recording && any_static {
+                                elem_static_candidate = true;
+                            }
+                            first_live?
+                        };
                         let bloom_ref = if needs_servo_bloom {
                             if !servo_synced_for_elem {
                                 if servo_bloom_parent != Some(parent_elem) {
@@ -946,6 +1134,7 @@ impl DomTree {
                         } else {
                             None
                         };
+                        *used_selector_caches = true;
                         let mut context = MatchingContext::new(
                             MatchingMode::Normal,
                             bloom_ref,
@@ -1074,13 +1263,25 @@ impl DomTree {
                 }
                 DupExpansion::SubTargets(map) => {
                     if let Some(targets) = map.get(&ri) {
-                        if let Some((&last, init)) = targets.split_last() {
+                        if let Some(allowed) = allowed_rules {
+                            let mut last_allowed: Option<usize> = None;
+                            for &t in targets.iter() {
+                                if allowed.binary_search(&t).is_ok()
+                                    && let Some(prev) = last_allowed.replace(t)
+                                {
+                                    insert_hit_vec(hits, prev, v.to_vec());
+                                }
+                            }
+                            if let Some(last) = last_allowed {
+                                insert_hit_vec(hits, last, v);
+                            }
+                        } else if let Some((&last, init)) = targets.split_last() {
                             for &t in init {
                                 insert_hit_vec(hits, t, v.to_vec());
                             }
                             insert_hit_vec(hits, last, v);
                         }
-                    } else {
+                    } else if allowed_rules.is_none_or(|a| a.binary_search(&ri).is_ok()) {
                         insert_hit_vec(hits, ri, v);
                     }
                 }
@@ -1114,14 +1315,27 @@ impl DomTree {
                 }
                 DupExpansion::SubTargets(map) => {
                     if let Some(targets) = map.get(&ri) {
-                        if let Some((&last, init)) = targets.split_last() {
+                        if let Some(allowed) = allowed_rules {
+                            let mut last_allowed: Option<usize> = None;
+                            for &t in targets.iter() {
+                                if allowed.binary_search(&t).is_ok()
+                                    && let Some(prev) = last_allowed.replace(t)
+                                {
+                                    let cloned = [pair[0].to_vec(), pair[1].to_vec()];
+                                    insert_pseudo_vec(pseudo_hits, prev, cloned);
+                                }
+                            }
+                            if let Some(last) = last_allowed {
+                                insert_pseudo_vec(pseudo_hits, last, pair);
+                            }
+                        } else if let Some((&last, init)) = targets.split_last() {
                             for &t in init {
                                 let cloned = [pair[0].to_vec(), pair[1].to_vec()];
                                 insert_pseudo_vec(pseudo_hits, t, cloned);
                             }
                             insert_pseudo_vec(pseudo_hits, last, pair);
                         }
-                    } else {
+                    } else if allowed_rules.is_none_or(|a| a.binary_search(&ri).is_ok()) {
                         insert_pseudo_vec(pseudo_hits, ri, pair);
                     }
                 }

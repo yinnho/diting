@@ -632,10 +632,7 @@ webidl_cb!(fn cb_el_focus(scope, args) {
             .is_some_and(|v| v.boolean_value(scope));
     if !prevent {
         v8::tc_scope!(let tc, scope);
-        let opts = v8::Object::new(tc);
-        set_str(tc, opts, "block", "nearest");
-        set_str(tc, opts, "inline", "nearest");
-        let _ = call_method(tc, this, "scrollIntoView", &[opts.into()]);
+        super::domcore_elem_scroll::fast_walk::scroll_into_view_for_focus(tc, global, this);
     }
 });
 

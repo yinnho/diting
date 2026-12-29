@@ -369,8 +369,8 @@ pub(crate) struct DomTreeInner {
     /// `clone.rs` route mutations through `stamp_match_dirty` to maintain
     /// `dirty_bits` even before a selector match cache exists.
     pub(crate) dirty_tracking_enabled: bool,
-    /// Raw SLOT numbers (not tagged NodeIds) awaiting reuse.
-    pub(crate) free_list: Vec<u32>,
+    /// Raw SLOT numbers awaiting lowest-first reuse via O(1) bitmap.
+    pub(crate) free_list: free_bitmap::FreeSlotBitmap,
     pub(crate) document: NodeId,
     pub(crate) id_index: HashMap<String, NodeId>,
     pub(crate) dup_ids: HashSet<String>,
@@ -610,13 +610,11 @@ impl DomTreeInner {
     }
 }
 
-// Persisted match/cascade caches: tree/caches.rs (god-file ratchet).
 mod bulk_free;
 mod caches;
 mod dirty_bits;
+mod free_bitmap;
 mod slots;
-// Live interaction state (focus/hover/active/selection/scroll) lives in the
-// state child module; split for the god-file ratchet (ARCHITECTURE.md §6).
 mod state;
 
 mod clone;
@@ -658,7 +656,7 @@ impl DomTree {
                 attr_revs: vec![0],
                 dirty_bits: vec![0],
                 dirty_tracking_enabled: false,
-                free_list: Vec::new(),
+                free_list: free_bitmap::FreeSlotBitmap::new(),
                 document: NodeId(0),
                 id_index: HashMap::new(),
                 dup_ids: HashSet::new(),

@@ -479,6 +479,105 @@ fn scroll_container_to_target<'s>(
     scroll_container_to_rect(scope, global, scroller, r, cfg, group_entry)
 }
 
+/// Pure-Rust check that neither the document's `documentElement` nor its
+/// direct `<body>` child (quirks-mode `scrollingElement`) has an active smooth
+/// scroll — skipping JS `ownerDocument` / `scrollingElement` / `compatMode`
+/// `LookupIterator` chains on the hot zero-scroll `focus()` path.
+/// Returns `None` if no `documentElement` exists or `DomTree` is unavailable.
+fn root_has_no_active_smooth_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc_root_nid: Option<i32>,
+) -> Option<bool> {
+    let (de_nid, body_nid) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let view = h.0.read_view();
+        let anchor = match doc_root_nid {
+            Some(r) => diting_dom::NodeId::new(r as u32),
+            None => view.document(),
+        };
+        let cap = view.node_slot_count().saturating_add(16);
+        let anchor_node = view.get(anchor)?;
+        let de_id = if anchor_node.is_element() {
+            anchor
+        } else {
+            let mut cur = anchor_node.first_child;
+            let mut found = None;
+            for _ in 0..cap {
+                let cid = cur?;
+                let n = view.get(cid)?;
+                if n.is_element() {
+                    found = Some(cid);
+                    break;
+                }
+                cur = n.next_sibling;
+            }
+            found?
+        };
+        let mut body = None;
+        let mut bcur = view.get(de_id).and_then(|n| n.first_child);
+        for _ in 0..cap {
+            let Some(cid) = bcur else { break };
+            let Some(n) = view.get(cid) else { break };
+            if n.as_element().is_some_and(|e| {
+                e.local.as_str() == "body" && &*e.ns == "http://www.w3.org/1999/xhtml"
+            }) {
+                body = Some(cid.raw() as i32);
+                break;
+            }
+            bcur = n.next_sibling;
+        }
+        Some((de_id.raw() as i32, body))
+    })
+    .flatten()?;
+    if crate::dom_wrapper::wrapper_get_fast(scope, de_nid)
+        .is_some_and(|w| is_smooth_active(scope, w))
+    {
+        return Some(false);
+    }
+    if let Some(bn) = body_nid
+        && crate::dom_wrapper::wrapper_get_fast(scope, bn)
+            .is_some_and(|w| is_smooth_active(scope, w))
+    {
+        return Some(false);
+    }
+    Some(true)
+}
+
+#[inline]
+fn fast_owner_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    crate::webidl::core::v8_util::owner_doc_get(scope, el.into())
+        .and_then(crate::webidl::core::v8_util::as_obj)
+        .or_else(|| {
+            super::super::dom_wrap_sel::cached_main_document(scope, global)
+                .and_then(crate::webidl::core::v8_util::as_obj)
+        })
+        .or_else(|| {
+            get_prop(scope, el, "ownerDocument")
+                .filter(|v| v.is_object() && !v.is_null())
+                .or_else(|| get_prop(scope, global, "document"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
+}
+
+fn resolve_doc_scroll_root<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> (Option<Local<'s, v8::Object>>, Option<Local<'s, v8::Object>>) {
+    let owner_doc = fast_owner_doc(scope, global, el);
+    let root = owner_doc
+        .and_then(|d| {
+            get_prop(scope, d, "scrollingElement")
+                .filter(|v| v.is_object() && !v.is_null())
+                .or_else(|| get_prop(scope, d, "documentElement"))
+        })
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    (owner_doc, root)
+}
+
 /// Pure-Rust check that a 1-level iframe's enclosing `<iframe>` box is already
 /// completely visible inside the main viewport with zero scrollable ancestors
 /// and no active smooth scroll — guaranteeing `propagate_scroll_into_view_to_parent`
@@ -488,13 +587,22 @@ fn parent_frame_needs_no_scroll(
     global: Local<'_, v8::Object>,
     owner_doc: Local<'_, v8::Object>,
 ) -> bool {
-    let Some(frame_el) = get_prop(scope, owner_doc, "_iframeEl")
-        .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(frame_el) =
+        crate::webidl::core::v8_util::priv_get(scope, owner_doc, b"diting#iframeEl")
+            .and_then(crate::webidl::core::v8_util::as_obj)
+            .or_else(|| {
+                get_prop(scope, owner_doc, "_iframeEl")
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            })
     else {
         return true;
     };
-    let Some(fnid) = nid_i32(scope, frame_el) else {
+    let Some(fnid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(frame_el)
+        .filter(|&(n, _)| n >= 0)
+        .map(|(n, _)| n)
+        .or_else(|| nid_i32(scope, frame_el))
+    else {
         return false;
     };
     if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(fnid)) != Some(true) {
@@ -521,6 +629,9 @@ fn parent_frame_needs_no_scroll(
     {
         return false;
     }
+    if let Some(no_smooth) = root_has_no_active_smooth_fast(scope, None) {
+        return no_smooth;
+    }
     let main_root = get_prop(scope, global, "document")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|d| {
@@ -530,6 +641,23 @@ fn parent_frame_needs_no_scroll(
         })
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     main_root.is_none_or(|r| !is_smooth_active(scope, r))
+}
+
+/// Direct Rust `scrollIntoView({ block: "nearest", inline: "nearest" })` entry
+/// point for `HTMLElement.prototype.focus()` — skips JS options object
+/// allocation, prototype lookup, and `v8::Promise` creation on zero-scroll
+/// early exits.
+pub(crate) fn scroll_into_view_for_focus<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'s, v8::Object>,
+) {
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let _ = execute_scroll_into_view_inner(
+        scope, global, this, "nearest", "nearest", "all", "auto", false,
+    );
 }
 
 /// Fast pure-Rust `Element.prototype.scrollIntoView` executor (D.3.2).
@@ -546,76 +674,154 @@ pub(super) fn execute_scroll_into_view<'s>(
     container: &str,
     behavior: &str,
 ) -> Option<Local<'s, v8::Promise>> {
-    let plan_opt = nid_i32(scope, this).and_then(|nid| {
-        let ivp = resolve_iframe_vp_cached(scope, global, this);
-        if ivp.is_some()
-            && !get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
+    execute_scroll_into_view_inner(
+        scope, global, this, block, inline, container, behavior, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_scroll_into_view_inner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'s, v8::Object>,
+    block: &str,
+    inline: &str,
+    container: &str,
+    behavior: &str,
+    need_promise: bool,
+) -> Option<Local<'s, v8::Promise>> {
+    let mut doc_root_nid: Option<i32> = None;
+    let fast_nid = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        .filter(|&(n, _)| n >= 0)
+        .map(|(n, _)| n)
+        .or_else(|| nid_i32(scope, this));
+    let plan_opt = fast_nid.and_then(|nid| {
+        let ivp = match crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.cached_iframe_viewport(nid)
+        })
+        .flatten()
         {
-            return None;
-        }
+            Some(crate::layout_host::IframeVpLookup::MainDoc) => None,
+            Some(crate::layout_host::IframeVpLookup::CachedIframe {
+                root_nid,
+                w,
+                h,
+                no_scroll,
+            }) => {
+                doc_root_nid = Some(root_nid);
+                Some((w, h, no_scroll))
+            }
+            _ => {
+                let ivp = resolve_iframe_vp_cached(scope, global, this);
+                if ivp.is_some()
+                    && !crate::dom_wrapper::wrapper_is_in_live_iframe(scope, nid)
+                    && !get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
+                {
+                    return None;
+                }
+                ivp
+            }
+        };
         crate::layout_host::with_layout_host_ref(scope, |h| h.scroll_into_view_plan(nid, ivp))
             .flatten()
     });
 
     if let Some(plan) = plan_opt {
         if !plan.has_box {
-            return promises::make_resolved_scroll_promise(scope, false);
+            return if need_promise {
+                promises::make_resolved_scroll_promise(scope, false)
+            } else {
+                None
+            };
         }
-        let owner_doc = get_prop(scope, this, "ownerDocument")
-            .filter(|v| v.is_object() && !v.is_null())
-            .or_else(|| get_prop(scope, global, "document"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        let Some(root) = owner_doc
-            .and_then(|d| {
-                get_prop(scope, d, "scrollingElement")
-                    .filter(|v| v.is_object() && !v.is_null())
-                    .or_else(|| get_prop(scope, d, "documentElement"))
-            })
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            return promises::make_resolved_scroll_promise(scope, false);
-        };
 
         // Ultra-fast zero-scroll early exit (hot path for `cb_el_focus` on visible inputs):
-        // zero JS `getComputedStyle`, zero `styleSheets` scan, zero `querySelectorAll`.
+        // zero JS `getComputedStyle`, zero `styleSheets` scan, zero `querySelectorAll`,
+        // zero `scrollingElement` / `ownerDocument` LookupIterator, and zero Promise alloc
+        // when invoked from `focus()`.
         let [et, el, ew, eh] = plan.target_rect;
         let (vw, vh) = plan.viewport;
+        let mut cached_doc_root = None;
         if plan.scroll_ancestors.is_empty()
             && !plan.has_scroll_snap_box_css
             && !plan.root_non_default_scroll
             && !plan.hit_fixed
-            && !is_smooth_active(scope, root)
             && align_delta(et, eh, 0.0, vh, block) == 0.0
             && align_delta(el, ew, 0.0, vw, inline) == 0.0
         {
-            if !plan.is_iframe {
-                crate::webidl::perf::screen_cdp::scroll_visual_viewport_to_rect(
-                    scope,
-                    global,
-                    (et, el, ew, eh),
-                    block,
-                    inline,
-                );
-                if plan.has_lazy_img {
-                    crate::webidl::html::htmlelem_img_srcset::trigger_lazy_imgs_in_view(
-                        scope, global, this,
-                    );
+            let fast_no_smooth = if !plan.is_iframe || doc_root_nid.is_some() {
+                root_has_no_active_smooth_fast(scope, doc_root_nid)
+            } else {
+                None
+            };
+            let no_smooth = match fast_no_smooth {
+                Some(v) => v,
+                None => {
+                    let dr = resolve_doc_scroll_root(scope, global, this);
+                    let Some(r) = dr.1 else {
+                        return if need_promise {
+                            promises::make_resolved_scroll_promise(scope, false)
+                        } else {
+                            None
+                        };
+                    };
+                    let ok = !is_smooth_active(scope, r);
+                    cached_doc_root = Some(dr);
+                    ok
                 }
-                return promises::make_resolved_scroll_promise(scope, false);
-            }
-            if container == "nearest"
-                || (block == "nearest"
-                    && inline == "nearest"
-                    && owner_doc.is_some_and(|od| parent_frame_needs_no_scroll(scope, global, od)))
-            {
-                if plan.has_lazy_img {
-                    crate::webidl::html::htmlelem_img_srcset::trigger_lazy_imgs_in_view(
-                        scope, global, this,
+            };
+            if no_smooth {
+                if !plan.is_iframe {
+                    crate::webidl::perf::screen_cdp::scroll_visual_viewport_to_rect(
+                        scope,
+                        global,
+                        (et, el, ew, eh),
+                        block,
+                        inline,
                     );
+                    if plan.has_lazy_img {
+                        crate::webidl::html::htmlelem_img_srcset::trigger_lazy_imgs_in_view(
+                            scope, global, this,
+                        );
+                    }
+                    return if need_promise {
+                        promises::make_resolved_scroll_promise(scope, false)
+                    } else {
+                        None
+                    };
                 }
-                return promises::make_resolved_scroll_promise(scope, false);
+                let parent_ok = container == "nearest"
+                    || (block == "nearest"
+                        && inline == "nearest"
+                        && cached_doc_root
+                            .as_ref()
+                            .and_then(|(od, _)| *od)
+                            .or_else(|| fast_owner_doc(scope, global, this))
+                            .is_some_and(|od| parent_frame_needs_no_scroll(scope, global, od)));
+                if parent_ok {
+                    if plan.has_lazy_img {
+                        crate::webidl::html::htmlelem_img_srcset::trigger_lazy_imgs_in_view(
+                            scope, global, this,
+                        );
+                    }
+                    return if need_promise {
+                        promises::make_resolved_scroll_promise(scope, false)
+                    } else {
+                        None
+                    };
+                }
             }
         }
+
+        let (owner_doc, Some(root)) =
+            cached_doc_root.unwrap_or_else(|| resolve_doc_scroll_root(scope, global, this))
+        else {
+            return if need_promise {
+                promises::make_resolved_scroll_promise(scope, false)
+            } else {
+                None
+            };
+        };
 
         // General Rust-planned fast path: only wrap actual scrollable ancestors.
         let (outer_promise, outer_res_fn) = promises::new_deferred_promise(scope, global)?;
@@ -778,7 +984,16 @@ pub(super) fn execute_scroll_into_view<'s>(
     }
 
     // Fallback when layout is unavailable (`Mock` policy, `display: contents`, etc.).
-    execute_scroll_into_view_fallback(scope, global, this, block, inline, container, behavior)
+    execute_scroll_into_view_fallback(
+        scope,
+        global,
+        this,
+        block,
+        inline,
+        container,
+        behavior,
+        need_promise,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -790,14 +1005,16 @@ fn execute_scroll_into_view_fallback<'s>(
     inline: &str,
     container: &str,
     behavior: &str,
+    need_promise: bool,
 ) -> Option<Local<'s, v8::Promise>> {
     if has_no_layout_box(scope, global, this) {
-        return promises::make_resolved_scroll_promise(scope, false);
+        return if need_promise {
+            promises::make_resolved_scroll_promise(scope, false)
+        } else {
+            None
+        };
     }
-    let owner_doc = get_prop(scope, this, "ownerDocument")
-        .filter(|v| v.is_object() && !v.is_null())
-        .or_else(|| get_prop(scope, global, "document"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let owner_doc = fast_owner_doc(scope, global, this);
     let doc_root = owner_doc
         .and_then(|d| get_prop(scope, d, "documentElement"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
@@ -809,7 +1026,11 @@ fn execute_scroll_into_view_fallback<'s>(
         })
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
-        return promises::make_resolved_scroll_promise(scope, false);
+        return if need_promise {
+            promises::make_resolved_scroll_promise(scope, false)
+        } else {
+            None
+        };
     };
 
     let (outer_promise, outer_res_fn) = promises::new_deferred_promise(scope, global)?;

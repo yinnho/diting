@@ -543,14 +543,38 @@ impl DomTree {
         {
             return v;
         }
+        let mut last_miss_parent: Option<NodeId> = None;
         let val = inner.shadow_roots.values().any(|sr| {
-            let mut cur = Some(sr.host);
+            let host = sr.host;
+            if host == root {
+                return true;
+            }
+            if host == inner.document {
+                return false;
+            }
+            let first_parent = inner
+                .nodes
+                .get(host.index())
+                .and_then(|n| n.as_ref())
+                .and_then(|n| n.parent);
+            if first_parent.is_some() && first_parent == last_miss_parent {
+                return false;
+            }
+            let mut cur = first_parent.or_else(|| inner.shadow_roots.get(&host).map(|r| r.host));
             for _ in 0..=inner.nodes.len() {
-                let Some(c) = cur else { return false };
+                let Some(c) = cur else {
+                    if first_parent.is_some() {
+                        last_miss_parent = first_parent;
+                    }
+                    return false;
+                };
                 if c == root {
                     return true;
                 }
                 if c == inner.document {
+                    if first_parent.is_some() {
+                        last_miss_parent = first_parent;
+                    }
                     return false;
                 }
                 let next_parent = inner

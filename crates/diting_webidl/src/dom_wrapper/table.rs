@@ -226,6 +226,8 @@ pub(crate) struct DomWrapperTable {
     pub(super) detached_child_wrap_gen: u64,
     /// 1-slot cache `(dom_ep, owner_nid, root_nid, root_realm_id)` for live `HTMLCollection` scans.
     pub(crate) last_hc_owner: Cell<(u64, i32, i32, u32)>,
+    pub(crate) hc_fast_cache:
+        Option<Box<[crate::webidl::dom::live_collections_native::HcFastEntry; 16]>>,
     pub(super) upper_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     pub(super) lower_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     pub(super) node_name_strings: [Option<v8::Global<v8::String>>; 5],
@@ -302,6 +304,7 @@ impl DomWrapperTable {
             gc_defer_depth,
             detached_child_wrap_gen: 0,
             last_hc_owner: Cell::new((u64::MAX, -1, -1, 0)),
+            hc_fast_cache: None,
             upper_tag_strings: Vec::new(),
             lower_tag_strings: Vec::new(),
             node_name_strings: [const { None }; 5],

@@ -306,6 +306,9 @@ impl StyleTree {
         }
 
         // Fast Path 0: zero DOM/style mutations in our scope and unchanged environment.
+        let mut patch_touched_slots: Vec<usize> = Vec::new();
+        let mut purged_slots: Vec<usize> = Vec::new();
+        let mut buckets_synced = false;
         let any_dom_style_dirty = tree.has_dirty_in_subtree(root_anchor, DIRTY_STYLE_MASK);
         let any_dom_layout_dirty = tree.has_dirty_in_subtree(root_anchor, DIRTY_LAYOUT_MASK);
         if same_rules
@@ -321,31 +324,34 @@ impl StyleTree {
             && (self.always_check_nodes.is_empty() || mutate_gen == self.last_mutate_gen)
         {
             // Verify zero pending match_dirty in our scope (returns O(1) mode==0 when clean).
-            let mut unused_touched = Vec::new();
-            let mut unused_purged = Vec::new();
-            let (is_clean, _) = self.sync_buckets_patched(
+            // Track slots so a small incremental patch (e.g. :focus / :hover flip) falls
+            // through to O(dirty) incremental cascade instead of forcing a full rebuild.
+            let (is_clean, buckets_incremental) = self.sync_buckets_patched(
                 tree,
                 rules,
                 has_shadows,
-                false,
-                &mut unused_touched,
-                &mut unused_purged,
+                true,
+                &mut patch_touched_slots,
+                &mut purged_slots,
             );
             if is_clean {
                 self.last_mutate_gen = mutate_gen;
                 self.last_css_time = css_time;
                 return &self.styles;
             }
-            return self.recalc_full_shared_with_buckets(
-                tree,
-                rules,
-                keyframes,
-                css_time,
-                transitions,
-                viewport,
-                anim_custom,
-                has_shadows,
-            );
+            if !buckets_incremental || self.tree_has_counters_or_quotes {
+                return self.recalc_full_shared_with_buckets(
+                    tree,
+                    rules,
+                    keyframes,
+                    css_time,
+                    transitions,
+                    viewport,
+                    anim_custom,
+                    has_shadows,
+                );
+            }
+            buckets_synced = true;
         }
 
         // Refresh sheet metadata when the stylesheet or environment changed.
@@ -398,28 +404,28 @@ impl StyleTree {
         }
 
         // Step 1: Incrementally sync per-node rule buckets and capture touched slots.
-        let mut patch_touched_slots: Vec<usize> = Vec::new();
-        let mut purged_slots: Vec<usize> = Vec::new();
-        let (_, buckets_incremental) = self.sync_buckets_patched(
-            tree,
-            rules,
-            has_shadows,
-            true,
-            &mut patch_touched_slots,
-            &mut purged_slots,
-        );
-
-        if !buckets_incremental {
-            return self.recalc_full_shared_with_buckets(
+        if !buckets_synced {
+            let (_, buckets_incremental) = self.sync_buckets_patched(
                 tree,
                 rules,
-                keyframes,
-                css_time,
-                transitions,
-                viewport,
-                anim_custom,
                 has_shadows,
+                true,
+                &mut patch_touched_slots,
+                &mut purged_slots,
             );
+
+            if !buckets_incremental {
+                return self.recalc_full_shared_with_buckets(
+                    tree,
+                    rules,
+                    keyframes,
+                    css_time,
+                    transitions,
+                    viewport,
+                    anim_custom,
+                    has_shadows,
+                );
+            }
         }
 
         // Prune detached/removed nodes reported in Pass 1 `purged_slots`.
@@ -438,11 +444,39 @@ impl StyleTree {
         }
 
         // Mark any live node whose matched rule list was touched by the patch.
+        // Resolve already-styled slots under one `DomReadView` borrow and skip
+        // detached slots just pruned into `self.removed_nodes`.
         let mut patch_touched_in_scope = false;
         if !patch_touched_slots.is_empty() {
             patch_touched_slots.sort_unstable();
             patch_touched_slots.dedup();
-            for &slot in &patch_touched_slots {
+            let removed_slots: FxHashSet<usize> = if self.removed_nodes.is_empty() {
+                FxHashSet::default()
+            } else {
+                self.removed_nodes.iter().map(|n| n.index()).collect()
+            };
+            let mut to_mark: Vec<NodeId> = Vec::with_capacity(patch_touched_slots.len());
+            let mut fallback_slots: Vec<usize> = Vec::new();
+            {
+                let view = tree.read_view();
+                let slot_count = view.node_slot_count();
+                for &slot in &patch_touched_slots {
+                    if let Some(&known_nid) = self.slot_to_node.get(&(slot as u32))
+                        && view.get(known_nid).is_some()
+                    {
+                        if self.styles.contains_key(&known_nid) {
+                            patch_touched_in_scope = true;
+                        }
+                        to_mark.push(known_nid);
+                    } else if slot < slot_count && !removed_slots.contains(&slot) {
+                        fallback_slots.push(slot);
+                    }
+                }
+            }
+            for nid in to_mark {
+                tree.mark_style_dirty(nid, false);
+            }
+            for slot in fallback_slots {
                 if let Some(nid) = tree.live_node_id_at_slot(slot) {
                     if self.styles.contains_key(&nid) {
                         patch_touched_in_scope = true;
@@ -660,8 +694,8 @@ impl StyleTree {
                     (frame.parent_cs, frame.parent_inherited_changed)
                 };
             let bits = tree.dirty_bits(frame.nid);
-            let existing_cs = self.styles.get(&frame.nid).cloned();
-            let existing_meta = self.meta.get(&frame.nid).cloned();
+            let existing_cs = self.styles.get(&frame.nid);
+            let existing_meta = self.meta.get(&frame.nid);
             let is_present = existing_cs.is_some() && existing_meta.is_some();
             let force_here = has_shadows && force_descend.contains(&frame.nid);
 
@@ -672,13 +706,6 @@ impl StyleTree {
                 && !force_here
                 && (bits & DIRTY_STYLE_MASK) == 0
             {
-                continue;
-            }
-
-            let is_elem = tree
-                .with_node(frame.nid, |n| n.is_element())
-                .unwrap_or(false);
-            if !is_elem {
                 continue;
             }
 
@@ -697,11 +724,11 @@ impl StyleTree {
                 mut child_inherit_face,
                 is_html_slot,
             ) = if !need_self {
-                // This node itself is clean; only a strict descendant is dirty.
-                // Derive a canonical `parent_share_id` from the persisted `Arc`
-                // pointer (tagged with `CLEAN_PARENT_TAG`) so newly inserted
-                // sibling children share styles in O(1).
-                let cs = existing_cs.expect("checked is_present");
+                // This node itself is clean (`is_present` guarantees it is an element);
+                // only a strict descendant is dirty. Derive a canonical `parent_share_id`
+                // from the persisted `Arc` pointer (tagged with `CLEAN_PARENT_TAG`) so
+                // newly inserted sibling children share styles in O(1).
+                let cs = Arc::clone(existing_cs.expect("checked is_present"));
                 let meta = existing_meta.expect("checked is_present");
                 let clean_share_id =
                     ((Arc::as_ptr(&cs) as u64) & ((1u64 << 62) - 1)) | CLEAN_PARENT_TAG;
@@ -716,13 +743,6 @@ impl StyleTree {
                     false,
                 )
             } else {
-                *visited += 1;
-                if *visited > max_budget && self.styles.len() > 256 {
-                    return false;
-                }
-
-                let matched_idx = storage_for_pseudo.get_normal(frame.nid.index());
-                let focus_visible = tree.is_focus_visible(frame.nid);
                 let (
                     tag_local,
                     is_html_ns,
@@ -732,6 +752,7 @@ impl StyleTree {
                     share_flags,
                     live_attr_rev,
                     is_checkable,
+                    focus_visible,
                 ) = {
                     let view = tree.read_view();
                     let Some(node) = view.get(frame.nid) else {
@@ -763,8 +784,14 @@ impl StyleTree {
                         sf.map(|(la, _)| la),
                         view.attr_rev(frame.nid),
                         checkable,
+                        view.is_focus_visible(frame.nid),
                     )
                 };
+                *visited += 1;
+                if *visited > max_budget && self.styles.len() > 256 {
+                    return false;
+                }
+                let matched_idx = storage_for_pseudo.get_normal(frame.nid.index());
                 let tag_str = tag_local.as_str();
                 if elem_has_inline_inherit {
                     staged_inline_inherit = true;

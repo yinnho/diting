@@ -9,12 +9,18 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Maximum parent-chain depth before flattening into a fresh root scope.
 /// Bounds worst-case `get()` lookup to O(MAX_CHAIN_DEPTH) on deep trees.
 const MAX_CHAIN_DEPTH: u16 = 24;
+
+/// Number of active [`with_custom_props_eq_memo`] scopes across threads.
+/// Checked with a single relaxed load before touching TLS `EQ_MEMO` so
+/// comparisons outside diff passes pay zero `_tlv_get_addr` / `RefCell` cost.
+static EQ_MEMO_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// Scoped `(old_ptr, new_ptr) -> eq` cache active only during a
@@ -32,6 +38,7 @@ impl Drop for EqMemoGuard {
         EQ_MEMO.with(|m| {
             *m.borrow_mut() = self.prev.take();
         });
+        EQ_MEMO_DEPTH.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -40,6 +47,7 @@ impl Drop for EqMemoGuard {
 /// inside `f` stay alive for the duration of `f` so freed addresses cannot be
 /// reused while the memo is active.
 pub fn with_custom_props_eq_memo<R>(f: impl FnOnce() -> R) -> R {
+    EQ_MEMO_DEPTH.fetch_add(1, Ordering::Relaxed);
     let prev = EQ_MEMO.with(|m| {
         m.borrow_mut()
             .replace(FxHashMap::with_capacity_and_hasher(64, Default::default()))
@@ -624,29 +632,61 @@ impl PartialEq for CustomProps {
         match (&self.0, &other.0) {
             (None, None) => true,
             (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
-            _ if self.content_digest() != other.content_digest() => false,
-            (None, Some(_)) => other.is_empty(),
-            (Some(_), None) => self.is_empty(),
+            (None, Some(b)) => b.effective_len == 0,
+            (Some(a), None) => a.effective_len == 0,
             (Some(a), Some(b)) => {
+                if a.effective_len != b.effective_len
+                    || a.hash_sum != b.hash_sum
+                    || a.hash_xor != b.hash_xor
+                {
+                    return false;
+                }
+                if a.effective_len == 0 {
+                    return true;
+                }
+                let both_root = a.parent.is_none() && b.parent.is_none();
+                if both_root {
+                    if a.local.len() != b.local.len() {
+                        return false;
+                    }
+                    if a.local.len() <= 8 || EQ_MEMO_DEPTH.load(Ordering::Relaxed) == 0 {
+                        return a.local == b.local;
+                    }
+                } else {
+                    if let (Some(pa), Some(pb)) = (&a.parent, &b.parent)
+                        && Arc::ptr_eq(pa, pb)
+                        && a.local.len() <= 8
+                        && b.local.len() <= 8
+                        && a.local == b.local
+                    {
+                        return true;
+                    }
+                    if EQ_MEMO_DEPTH.load(Ordering::Relaxed) == 0 {
+                        return Self::chains_eq(a, b);
+                    }
+                }
                 let pa = Arc::as_ptr(a) as usize;
                 let pb = Arc::as_ptr(b) as usize;
                 let key = if pa <= pb { (pa, pb) } else { (pb, pa) };
-                if let Some(hit) =
-                    EQ_MEMO.with(|m| m.borrow().as_ref().and_then(|map| map.get(&key).copied()))
-                {
-                    return hit;
-                }
-                let res = if a.parent.is_none() && b.parent.is_none() {
-                    a.local == b.local
-                } else {
-                    Self::chains_eq(a, b)
-                };
                 EQ_MEMO.with(|m| {
-                    if let Some(map) = m.borrow_mut().as_mut() {
+                    let mut guard = m.borrow_mut();
+                    if let Some(map) = guard.as_mut() {
+                        if let Some(&hit) = map.get(&key) {
+                            return hit;
+                        }
+                        let res = if both_root {
+                            a.local == b.local
+                        } else {
+                            Self::chains_eq(a, b)
+                        };
                         map.insert(key, res);
+                        res
+                    } else if both_root {
+                        a.local == b.local
+                    } else {
+                        Self::chains_eq(a, b)
                     }
-                });
-                res
+                })
             }
         }
     }
@@ -933,5 +973,39 @@ mod tests {
         diff.insert("--antd-2".into(), Some("different".into()));
         let diff_chain = root1.with_overlay(diff);
         assert_ne!(shared_a, diff_chain);
+    }
+
+    #[test]
+    fn shallow_root_and_nested_eq_memo_depth_guards() {
+        let mut a = CustomProps::new();
+        let mut b = CustomProps::new();
+        let mut c = CustomProps::new();
+        for i in 0..6 {
+            a.insert(format!("--k{i}"), format!("v{i}"));
+            b.insert(format!("--k{i}"), format!("v{i}"));
+            c.insert(
+                format!("--k{i}"),
+                if i == 5 {
+                    "other".into()
+                } else {
+                    format!("v{i}")
+                },
+            );
+        }
+        assert!(!a.ptr_eq(&b));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+
+        let before = EQ_MEMO_DEPTH.load(Ordering::Relaxed);
+        with_custom_props_eq_memo(|| {
+            assert!(EQ_MEMO_DEPTH.load(Ordering::Relaxed) > before);
+            with_custom_props_eq_memo(|| {
+                assert!(EQ_MEMO_DEPTH.load(Ordering::Relaxed) >= before + 2);
+                assert_eq!(a, b);
+                assert_ne!(a, c);
+            });
+            assert!(EQ_MEMO_DEPTH.load(Ordering::Relaxed) > before);
+        });
+        assert_eq!(EQ_MEMO_DEPTH.load(Ordering::Relaxed), before);
     }
 }

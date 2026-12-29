@@ -135,12 +135,27 @@ pub(super) fn collect_affected_rules(
             }
         }
     }
+    let live_wide =
+        dirty.live || (dirty.state && (dirty.state_kinds & MatchDirty::STATE_KIND_LIVE) != 0);
     if has_attr_keys {
         affected.extend(idx.deps.wild_rules.iter().map(|&r| r as usize));
-    } else if dirty.live {
+    } else if live_wide {
         for &r in idx.deps.wild_rules.iter() {
             let r = r as usize;
             if rule_depends_on_live_control(&idx.rules[r]) {
+                affected.push(r);
+            }
+        }
+    } else if !dirty.state_nodes.is_empty()
+        && (dirty.state_kinds & MatchDirty::STATE_KIND_LIVE) != 0
+    {
+        for &r in idx.deps.wild_rules.iter() {
+            let r = r as usize;
+            let rule = &idx.rules[r];
+            if rule.dep_flags.zone_unsafe()
+                || classify_state_rule_for_kinds(rule, dirty.state_kinds, dirty.state_ancestors)
+                    != StateRuleReach::None
+            {
                 affected.push(r);
             }
         }
@@ -1496,6 +1511,31 @@ pub(crate) struct MatchCacheBox {
     /// drops its handle before the next sync (the style run's shape), the
     /// sync moves the sets in place instead of copying the whole hit map.
     sets: Arc<RuleMatchSets>,
+}
+
+impl MatchCacheBox {
+    /// True if writing a plain (non-`class`, non-`id`, non-prefixed)
+    /// ASCII-lowercase attribute `attr_lower` could flip ANY selector in this
+    /// cache's compiled [`RuleIndex`].
+    #[inline]
+    pub(crate) fn tracks_plain_attr(&self, attr_lower: &str, is_pseudo_attr: bool) -> bool {
+        let deps = &self.index.deps;
+        if is_pseudo_attr && !deps.wild_rules.is_empty() {
+            return true;
+        }
+        if !deps.zone_unsafe_rules.is_empty()
+            && !deps.wild_rules.is_empty()
+            && deps
+                .zone_unsafe_rules
+                .iter()
+                .any(|&r| self.index.rules[r as usize].dep_flags.wild())
+        {
+            return true;
+        }
+        (!deps.dep_attr.is_empty() && deps.dep_attr.contains_key(attr_lower))
+            || (!deps.dep_attr_desc.is_empty() && deps.dep_attr_desc.contains_key(attr_lower))
+            || (!deps.dep_attr_sib.is_empty() && deps.dep_attr_sib.contains_key(attr_lower))
+    }
 }
 
 #[cfg(test)]

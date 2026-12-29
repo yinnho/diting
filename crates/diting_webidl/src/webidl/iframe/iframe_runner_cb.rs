@@ -150,6 +150,235 @@ pub(super) fn wait_preceding_stylesheets_promise<'s>(
     Some(promise)
 }
 
+/// Discover nested `<iframe>`/`<frame>` elements in document order across
+/// `root` and any shadow trees inside it, attaching frames that precede
+/// `first_blocking_script` immediately and recording later ones on
+/// `doc._ditingDeferredNestedFrames`.
+///
+/// Uses a zero-allocation pure-Rust `DomReadView` walk whenever `root` has a
+/// native `NodeId` and `DomTree` is available (wrapping ONLY discovered frame
+/// elements — zero V8 wrappers, zero `querySelectorAll`, zero `NodeList`s in
+/// the 99% case with no nested frames). Falls back to JS `querySelectorAll`
+/// only when `root` has no native `NodeId` or `DomTree` is unavailable.
+#[allow(clippy::too_many_arguments)]
+fn scan_nested_frames_in_srcdoc(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    doc: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+    first_blocking_script: Option<Local<'_, v8::Object>>,
+) {
+    let root_nid_opt = crate::dom_wrapper::dom_node_nid(scope, root).filter(|&n| n >= 0);
+    if let Some(root_nid) = root_nid_opt {
+        let fs_nid = first_blocking_script
+            .and_then(|fs| crate::dom_wrapper::dom_node_nid(scope, fs))
+            .filter(|&n| n >= 0)
+            .map(|n| diting_dom::NodeId::new(n as u32));
+        let has_fs = first_blocking_script.is_some();
+        let rust_walk = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            let root_id = diting_dom::NodeId::new(root_nid as u32);
+            let has_shadow = rv.has_shadow_roots();
+            let max_steps = rv.node_slot_count().saturating_add(16);
+            let mut found: Vec<(i32, Option<bool>)> = Vec::new();
+            let mut extra_roots: Vec<diting_dom::NodeId> = Vec::new();
+            let mut seen_fs = false;
+            let mut r_idx = 0usize;
+            loop {
+                let is_light = r_idx == 0;
+                let cur_root = if is_light {
+                    root_id
+                } else {
+                    if r_idx > extra_roots.len() {
+                        break;
+                    }
+                    extra_roots[r_idx - 1]
+                };
+                r_idx += 1;
+                let mut steps = 0usize;
+                let mut cur = rv.get(cur_root).and_then(|n| n.first_child);
+                while let Some(id) = cur {
+                    steps += 1;
+                    if steps > max_steps {
+                        break;
+                    }
+                    if is_light && fs_nid == Some(id) {
+                        seen_fs = true;
+                    }
+                    let Some(node) = rv.get(id) else {
+                        break;
+                    };
+                    if let Some(el) = node.as_element() {
+                        let loc = el.local.as_str();
+                        if loc.eq_ignore_ascii_case("iframe") || loc.eq_ignore_ascii_case("frame") {
+                            let after_known = if !has_fs {
+                                Some(false)
+                            } else if is_light && fs_nid.is_some() {
+                                Some(seen_fs)
+                            } else {
+                                None
+                            };
+                            found.push((id.raw() as i32, after_known));
+                        }
+                    }
+                    if has_shadow
+                        && extra_roots.len() < 63
+                        && let Some(sr_id) = rv.shadow_root(id)
+                    {
+                        extra_roots.push(sr_id);
+                    }
+                    if let Some(fc) = node.first_child {
+                        cur = Some(fc);
+                    } else {
+                        let mut next = None;
+                        let mut climb = id;
+                        let mut csteps = 0usize;
+                        while climb != cur_root {
+                            csteps += 1;
+                            if csteps > max_steps {
+                                break;
+                            }
+                            let Some(cn) = rv.get(climb) else {
+                                break;
+                            };
+                            if let Some(ns) = cn.next_sibling {
+                                next = Some(ns);
+                                break;
+                            }
+                            let Some(p) = cn.parent else {
+                                break;
+                            };
+                            climb = p;
+                        }
+                        cur = next;
+                    }
+                }
+                if is_light {
+                    if fs_nid.is_some() && !seen_fs {
+                        for item in &mut found {
+                            item.1 = None;
+                        }
+                    }
+                    if extra_roots.is_empty() {
+                        break;
+                    }
+                }
+            }
+            found
+        });
+        if let Some(found_frames) = rust_walk {
+            if found_frames.is_empty() {
+                return;
+            }
+            v8::tc_scope!(let tc, scope);
+            let top_global =
+                super::iframe_context::top_global_for_child_global(tc, global).unwrap_or(global);
+            let mut deferred_frames: Option<Local<v8::Array>> = None;
+            for (nid, after_known) in found_frames {
+                let Some(nf) = crate::dom_wrapper::wrapper_get(tc, nid).or_else(|| {
+                    as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                        tc, top_global, nid,
+                    ))
+                }) else {
+                    continue;
+                };
+                let after_script = after_known.unwrap_or_else(|| {
+                    first_blocking_script.is_some_and(|fs| {
+                        call_method(tc, fs, "compareDocumentPosition", &[nf.into()])
+                            .and_then(|v| v.int32_value(tc))
+                            .is_some_and(|mask| (mask & 4) != 0)
+                    })
+                });
+                if after_script {
+                    let arr = *deferred_frames.get_or_insert_with(|| v8::Array::new(tc, 0));
+                    let dlen = arr.length();
+                    arr.set_index(tc, dlen, nf.into());
+                } else {
+                    attach_frame_to(tc, global, slot, nf, win);
+                }
+            }
+            if let Some(arr) = deferred_frames {
+                crate::webidl::fetch::blob_form::set_prop(
+                    tc,
+                    doc,
+                    "_ditingDeferredNestedFrames",
+                    arr.into(),
+                );
+                crate::webidl::core::v8_util::set_prop_i32(
+                    tc,
+                    doc,
+                    "_ditingDeferredNestedSlot",
+                    slot,
+                );
+            }
+            return;
+        }
+    }
+
+    // JS fallback when `root` has no native `nid` or `DomTree` is unavailable.
+    v8::tc_scope!(let tc, scope);
+    let mut roots_to_scan = vec![root];
+    let mut r_idx = 0usize;
+    let frame_sel = v8_str(tc, "iframe, frame");
+    let all_sel = v8_str(tc, "*");
+    let deferred_frames = v8::Array::new(tc, 0);
+    while r_idx < roots_to_scan.len() && roots_to_scan.len() <= 64 {
+        let cur_root = roots_to_scan[r_idx];
+        r_idx += 1;
+        if let Some(nested) =
+            call_method(tc, cur_root, "querySelectorAll", &[frame_sel.into()]).and_then(as_obj)
+        {
+            let nlen = prop_u32(tc, nested, "length").unwrap_or(0);
+            for i in 0..nlen {
+                if let Some(nf) = idx_obj(tc, nested, i) {
+                    let after_script = first_blocking_script.is_some_and(|fs| {
+                        call_method(tc, fs, "compareDocumentPosition", &[nf.into()])
+                            .and_then(|v| v.int32_value(tc))
+                            .is_some_and(|mask| (mask & 4) != 0)
+                    });
+                    if after_script {
+                        let dlen = deferred_frames.length();
+                        deferred_frames.set_index(tc, dlen, nf.into());
+                    } else {
+                        attach_frame_to(tc, global, slot, nf, win);
+                    }
+                }
+            }
+        }
+        if let Some(all_els) =
+            call_method(tc, cur_root, "querySelectorAll", &[all_sel.into()]).and_then(as_obj)
+        {
+            let alen = prop_u32(tc, all_els, "length").unwrap_or(0);
+            for i in 0..alen {
+                if let Some(sr) = idx_obj(tc, all_els, i)
+                    .and_then(|e| {
+                        get_prop(tc, e, "_shadowRoot")
+                            .filter(|v| v.is_object() && !v.is_null())
+                            .or_else(|| {
+                                get_prop(tc, e, "shadowRoot")
+                                    .filter(|v| v.is_object() && !v.is_null())
+                            })
+                    })
+                    .and_then(as_obj)
+                {
+                    roots_to_scan.push(sr);
+                }
+            }
+        }
+    }
+    if deferred_frames.length() > 0 {
+        crate::webidl::fetch::blob_form::set_prop(
+            tc,
+            doc,
+            "_ditingDeferredNestedFrames",
+            deferred_frames.into(),
+        );
+        crate::webidl::core::v8_util::set_prop_i32(tc, doc, "_ditingDeferredNestedSlot", slot);
+    }
+}
+
 webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option<()> {
     // Entry point: _runSrcdocScripts(el, seq) carries Smi slot in data
     if args.data().is_int32() {
@@ -194,7 +423,8 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                     doc_url
                 }
             });
-        let raw_scripts: Local<v8::Value> = prop_obj(scope, doc, "_root")
+        let root_opt = prop_obj(scope, doc, "_root");
+        let raw_scripts: Local<v8::Value> = root_opt
             .and_then(|r| {
                 let sel = v8_str(scope, "script");
                 call_method(scope, r, "querySelectorAll", &[sel.into()])
@@ -211,73 +441,8 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                     .is_some_and(|v| v.boolean_value(scope));
             (!is_deferred).then_some(so)
         });
-        if let Some(root) = prop_obj(scope, doc, "_root") {
-            v8::tc_scope!(let tc, scope);
-            let mut roots_to_scan = vec![root];
-            let mut r_idx = 0usize;
-            let frame_sel = v8_str(tc, "iframe, frame");
-            let all_sel = v8_str(tc, "*");
-            let deferred_frames = v8::Array::new(tc, 0);
-            while r_idx < roots_to_scan.len() && roots_to_scan.len() <= 64 {
-                let cur_root = roots_to_scan[r_idx];
-                r_idx += 1;
-                if let Some(nested) =
-                    call_method(tc, cur_root, "querySelectorAll", &[frame_sel.into()])
-                        .and_then(as_obj)
-                {
-                    let nlen = prop_u32(tc, nested, "length").unwrap_or(0);
-                    for i in 0..nlen {
-                        if let Some(nf) = idx_obj(tc, nested, i) {
-                            let after_script = first_blocking_script.is_some_and(|fs| {
-                                call_method(tc, fs, "compareDocumentPosition", &[nf.into()])
-                                    .and_then(|v| v.int32_value(tc))
-                                    .is_some_and(|mask| (mask & 4) != 0)
-                            });
-                            if after_script {
-                                let dlen = deferred_frames.length();
-                                deferred_frames.set_index(tc, dlen, nf.into());
-                            } else {
-                                attach_frame_to(tc, global, slot, nf, win);
-                            }
-                        }
-                    }
-                }
-                if let Some(all_els) =
-                    call_method(tc, cur_root, "querySelectorAll", &[all_sel.into()])
-                        .and_then(as_obj)
-                {
-                    let alen = prop_u32(tc, all_els, "length").unwrap_or(0);
-                    for i in 0..alen {
-                        if let Some(sr) = idx_obj(tc, all_els, i)
-                            .and_then(|e| {
-                                get_prop(tc, e, "_shadowRoot")
-                                    .filter(|v| v.is_object() && !v.is_null())
-                                    .or_else(|| {
-                                        get_prop(tc, e, "shadowRoot")
-                                            .filter(|v| v.is_object() && !v.is_null())
-                                    })
-                            })
-                            .and_then(as_obj)
-                        {
-                            roots_to_scan.push(sr);
-                        }
-                    }
-                }
-            }
-            if deferred_frames.length() > 0 {
-                crate::webidl::fetch::blob_form::set_prop(
-                    tc,
-                    doc,
-                    "_ditingDeferredNestedFrames",
-                    deferred_frames.into(),
-                );
-                crate::webidl::core::v8_util::set_prop_i32(
-                    tc,
-                    doc,
-                    "_ditingDeferredNestedSlot",
-                    slot,
-                );
-            }
+        if let Some(root) = root_opt {
+            scan_nested_frames_in_srcdoc(scope, global, slot, doc, win, root, first_blocking_script);
         }
         for si in 0..ordered.length() {
             if let Some(so) = idx_obj(scope, ordered, si) {

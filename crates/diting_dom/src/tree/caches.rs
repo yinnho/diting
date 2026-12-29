@@ -207,9 +207,57 @@ fn attr_dirty_flags(name: &str) -> u8 {
     flags
 }
 
+/// True for ASCII-lowercase attribute names read by ANY CSS pseudo-class
+/// implemented in `diting_dom::selector` (`:checked`, `:disabled`, `:enabled`,
+/// `:link`, `:open`, `:popover-open`, `:dir`, `:lang`, `:read-only`,
+/// `:read-write`, `:required`, `:optional`, `:placeholder-shown`, `:in-range`,
+/// `:out-of-range`, `:default`, `:indeterminate`, `:muted`, `:heading(...)`,
+/// `:valid`, `:invalid`, `::part`, `::slotted`, etc.).
+#[inline]
+fn is_pseudo_class_attr(lower: &str) -> bool {
+    matches!(
+        lower,
+        "checked"
+            | "selected"
+            | "type"
+            | "name"
+            | "value"
+            | "disabled"
+            | "readonly"
+            | "required"
+            | "placeholder"
+            | "min"
+            | "max"
+            | "step"
+            | "pattern"
+            | "minlength"
+            | "maxlength"
+            | "multiple"
+            | "novalidate"
+            | "form"
+            | "contenteditable"
+            | "href"
+            | "open"
+            | "popover"
+            | "dir"
+            | "lang"
+            | "muted"
+            | "part"
+            | "exportparts"
+            | "slot"
+            | "headingoffset"
+            | "headingreset"
+            | "hidden"
+            | "tabindex"
+            | "is"
+            | "style"
+    )
+}
+
 /// Directly stamp per-node dirty bits and route `MatchDirty` to the exact
 /// main-doc vs detached/iframe scope with zero temporary `MatchDirty`
-/// allocation and O(1) deduplication of repeated non-`class`/`id` attr names.
+/// allocation, skipping `MatchDirty` completely whenever NO rule in the
+/// active `MatchCacheBox` references the written attribute.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn stamp_attr_dirty_direct(
@@ -240,27 +288,56 @@ fn stamp_attr_dirty_direct(
             super::dirty_bits::mark_dirty_inner(inner, id, flags);
         }
     }
-    let need_match_dirty = if conn {
-        inner.match_cache.is_some()
-            || inner
-                .within_match_cache
-                .as_ref()
-                .is_some_and(|w| !w.root_is_detached)
+    let has_main = conn && inner.match_cache.is_some();
+    let has_within = if conn {
+        inner
+            .within_match_cache
+            .as_ref()
+            .is_some_and(|w| !w.root_is_detached)
     } else {
         inner.within_match_cache.is_some()
     };
-    if !need_match_dirty {
+    if !has_main && !has_within {
         return;
     }
     let is_ascii_lower = !name.bytes().any(|b| b.is_ascii_uppercase());
-    let can_dedup_attr = old != new
-        && if is_ascii_lower {
-            name != "class" && name != "id"
-        } else {
-            !name.eq_ignore_ascii_case("class") && !name.eq_ignore_ascii_case("id")
+    let has_colon = name.as_bytes().contains(&b':');
+    let mut lower_buf = [0u8; 32];
+    let plain_lower: Option<&str> = if has_colon {
+        None
+    } else if is_ascii_lower {
+        (name != "class" && name != "id").then_some(name)
+    } else if name.len() <= lower_buf.len() {
+        for (dst, &b) in lower_buf.iter_mut().zip(name.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
         }
-        && !name.as_bytes().contains(&b':');
-    super::dirty_bits::stamp_match_dirty_scoped(inner, conn, |d| {
+        std::str::from_utf8(&lower_buf[..name.len()])
+            .ok()
+            .filter(|&s| s != "class" && s != "id")
+    } else {
+        None
+    };
+    let (stamp_main, stamp_within) = if let Some(lower) = plain_lower {
+        let is_pseudo = is_pseudo_class_attr(lower);
+        let sm = has_main
+            && inner
+                .match_cache
+                .as_ref()
+                .is_some_and(|mc| mc.tracks_plain_attr(lower, is_pseudo));
+        let sw = has_within
+            && inner
+                .within_match_cache
+                .as_ref()
+                .is_some_and(|w| w.cache.tracks_plain_attr(lower, is_pseudo));
+        (sm, sw)
+    } else {
+        (has_main, has_within)
+    };
+    if !stamp_main && !stamp_within {
+        return;
+    }
+    let can_dedup_attr = old != new && plain_lower.is_some();
+    let stamp_one = |d: &mut MatchDirty| {
         if d.full {
             return;
         }
@@ -277,7 +354,13 @@ fn stamp_attr_dirty_direct(
             d.attr_change(name, old, new);
         }
         d.attr_zone(id, parent);
-    });
+    };
+    if stamp_main {
+        stamp_one(&mut inner.match_dirty);
+    }
+    if stamp_within {
+        stamp_one(&mut inner.within_match_dirty);
+    }
 }
 
 impl DomTree {
@@ -620,6 +703,184 @@ impl DomTree {
         (old, conn)
     }
 
+    /// Single-borrow fast writer for plain null-namespace attributes (neither
+    /// `id`/`name`/`slot`/`href`/`rel`/`style`, nor needing `old` for MO/CE).
+    /// Fuses unchanged-value detection, `existed` check, ancestor `root_info`
+    /// walk (only when `need_root_info_if_new && !existed`), in-place mutation,
+    /// and `stamp_attr_dirty_direct` into ONE `DomTree` borrow.
+    ///
+    /// Returns `(changed, existed, mutated, connected, root_info)`.
+    /// When `mutate_if_connected` is `false` and the element is connected to
+    /// the main document with a changed value, returns `mutated = false` so the
+    /// caller can invoke pre-mutation layout-observer triage before writing.
+    pub fn set_plain_attr_fast(
+        &self,
+        id: NodeId,
+        name: &str,
+        value: &str,
+        check_conn: bool,
+        need_root_info_if_new: bool,
+        mutate_if_connected: bool,
+    ) -> (bool, bool, bool, bool, Option<i32>) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.generations.get(id.index()).copied() != Some(id.generation()) {
+            return (false, true, false, false, None);
+        }
+        let (found_idx, parent, is_ss_elem, is_svg_desc) = {
+            let Some(Some(node)) = inner.nodes.get(id.index()) else {
+                return (false, true, false, false, None);
+            };
+            let NodeData::Element {
+                name: el_name,
+                attrs,
+                ..
+            } = &node.data
+            else {
+                return (false, true, false, false, None);
+            };
+            let found_idx = attrs.iter().position(|a| a.qualified_name_eq(name));
+            if let Some(idx) = found_idx
+                && attrs[idx].value == value
+            {
+                return (false, true, false, false, None);
+            }
+            let el_local = el_name.local.as_str();
+            let ss_el =
+                el_local.eq_ignore_ascii_case("style") || el_local.eq_ignore_ascii_case("link");
+            let svg_desc = el_name.ns == ns!(svg) && !matches!(el_local, "svg" | "foreignObject");
+            (found_idx, node.parent, ss_el, svg_desc)
+        };
+        let existed = found_idx.is_some();
+        let has_match_cache = inner.has_any_match_cache();
+        let need_within_check =
+            !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();
+        let need_conn = check_conn
+            || !mutate_if_connected
+            || is_ss_elem
+            || need_within_check
+            || has_match_cache;
+        let conn = if need_conn {
+            match parent {
+                Some(p) => Self::is_connected_inner(&inner, p),
+                None => {
+                    if id == inner.document {
+                        true
+                    } else if inner.shadow_roots.is_empty() {
+                        false
+                    } else {
+                        inner
+                            .shadow_roots
+                            .get(&id)
+                            .is_some_and(|sr| Self::is_connected_inner(&inner, sr.host))
+                    }
+                }
+            }
+        } else {
+            false
+        };
+        let root_info = if need_root_info_if_new && !existed {
+            if conn {
+                Some(0)
+            } else {
+                let doc = inner.document;
+                let has_shadow = !inner.shadow_roots.is_empty();
+                let mut cur = id;
+                for _ in 0..512 {
+                    if cur == doc {
+                        break;
+                    }
+                    if let Some(p) = inner
+                        .nodes
+                        .get(cur.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|n| n.parent)
+                    {
+                        cur = p;
+                        continue;
+                    }
+                    if has_shadow && let Some(sr) = inner.shadow_roots.get(&cur) {
+                        cur = sr.host;
+                        continue;
+                    }
+                    break;
+                }
+                if cur == doc {
+                    Some(0)
+                } else {
+                    let r = cur.raw() as i32;
+                    (r != id.raw() as i32).then_some(r)
+                }
+            }
+        } else {
+            None
+        };
+        if conn && !mutate_if_connected {
+            return (true, existed, false, true, root_info);
+        }
+        let has_real_match_cache =
+            inner.match_cache.is_some() || inner.within_match_cache.is_some();
+        let need_old_for_match =
+            has_real_match_cache && (name == "class" || name.eq_ignore_ascii_case("class"));
+        let old_for_class = {
+            let Some(Some(node)) = inner.nodes.get_mut(id.index()) else {
+                return (false, existed, false, conn, root_info);
+            };
+            let NodeData::Element { attrs, .. } = &mut node.data else {
+                return (false, existed, false, conn, root_info);
+            };
+            let old = if need_old_for_match {
+                found_idx.map(|i| attrs[i].value.clone())
+            } else {
+                None
+            };
+            if let Some(idx) = found_idx {
+                attrs[idx].value.clear();
+                attrs[idx].value.push_str(value);
+            } else {
+                attrs.push(Attribute {
+                    name: QualName::new(None, Namespace::default(), static_attr_local_name(name)),
+                    value: value.to_string(),
+                });
+            }
+            old
+        };
+        if let Some(rev) = inner.attr_revs.get_mut(id.index()) {
+            *rev = rev.wrapping_add(1);
+        }
+        super::id_index::maybe_invalidate_exact_attr_on_attr_write(&mut inner, name);
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        if !conn {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+            if !is_svg_desc && attr_may_affect_intrinsic_geometry(name) {
+                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+            }
+            if is_ss_elem {
+                inner.within_stylesheet_epoch_gen =
+                    inner.within_stylesheet_epoch_gen.wrapping_add(1);
+            }
+        } else if is_ss_elem {
+            inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+        }
+        if has_match_cache {
+            let old_for_dirty = if need_old_for_match {
+                old_for_class.as_deref()
+            } else {
+                None
+            };
+            stamp_attr_dirty_direct(
+                &mut inner,
+                id,
+                parent,
+                conn,
+                name,
+                old_for_dirty,
+                Some(value),
+                is_svg_desc,
+            );
+        }
+        (true, existed, true, conn, root_info)
+    }
+
     /// Write an attribute and stamp exactly what changed; returns the old
     /// value (the ops layer's id index wants it).
     pub fn set_attribute_noted(&self, id: NodeId, name: &str, value: &str) -> Option<String> {
@@ -748,9 +1009,34 @@ impl DomTree {
     pub fn note_live_change_for(&self, id: NodeId) {
         let mut inner = self.inner.borrow_mut();
         let conn = Self::is_connected_inner(&inner, id);
+        let is_scoped_leaf_input = inner.generations.get(id.index()).copied()
+            == Some(id.generation())
+            && inner
+                .nodes
+                .get(id.index())
+                .and_then(Option::as_ref)
+                .is_some_and(|n| {
+                    n.first_child.is_none()
+                        && match &n.data {
+                            NodeData::Element { name, attrs, .. } => {
+                                &*name.local == "input"
+                                    && *name.ns == diting_html5ever::ns!(html)
+                                    && !attrs.iter().any(|a| {
+                                        a.name.ns.is_empty()
+                                            && &*a.name.local == "type"
+                                            && a.value.eq_ignore_ascii_case("radio")
+                                    })
+                            }
+                            _ => false,
+                        }
+                });
         super::dirty_bits::stamp_match_dirty_scoped(&mut inner, conn, |d| {
-            d.live = true;
-            d.state = true;
+            if is_scoped_leaf_input {
+                d.note_live_node(id);
+            } else {
+                d.live = true;
+                d.state = true;
+            }
         });
         super::dirty_bits::mark_dirty_inner(
             &mut inner,
@@ -850,6 +1136,68 @@ mod tests {
         let _ = tree.set_attribute_fast(svg, "width", "500", false, false);
         assert_ne!(tree.dirty_bits(svg) & DIRTY_LAYOUT_SELF, 0);
         assert_ne!(tree.dirty_bits(svg) & DIRTY_STYLE_SELF, 0);
+    }
+
+    #[test]
+    fn untracked_svg_attrs_skip_match_dirty_while_tracked_and_pseudo_attrs_still_stamp() {
+        let tree = parse_html(
+            "<html><body><svg width='400' height='200'>\
+             <g><path id='p' d='M0 0'/><rect id='r' x='0' y='0' width='10' height='10'/></g>\
+             </svg><button id='b'>ok</button><div id='h'><span id='s'></span></div></body></html>",
+        );
+        let path = tree.get_element_by_id("p").unwrap();
+        let rect = tree.get_element_by_id("r").unwrap();
+        let btn = tree.get_element_by_id("b").unwrap();
+        let span = tree.get_element_by_id("s").unwrap();
+        // Stylesheet uses `:disabled` (wild rule), `[data-hot='1']`, and `:has([data-flag])`,
+        // but does NOT reference `[d]`, `[x]`, `[width]`, or `[transform]`.
+        let rules = ["button:disabled", "[data-hot='1']", "div:has([data-flag])"];
+        let _ = tree.rule_match_sets_incremental(&rules, 1);
+        assert!(!tree.match_dirty_any());
+
+        // Untracked SVG geometry attrs must NOT dirty match_dirty at all!
+        let _ = tree.set_attribute_fast(path, "d", "M1 2 L3 4", false, false);
+        let _ = tree.set_attribute_fast(rect, "x", "42", false, false);
+        let _ = tree.set_attribute_fast(rect, "width", "99", false, false);
+        let _ = tree.set_attribute_fast(rect, "transform", "translate(5,6)", false, false);
+        assert!(
+            !tree.match_dirty_any(),
+            "untracked SVG attrs must skip MatchDirty stamping"
+        );
+
+        // Pseudo-class attribute (`disabled`) MUST still stamp when wild rules exist.
+        let _ = tree.set_attribute_fast(btn, "disabled", "", false, false);
+        assert!(tree.match_dirty_any());
+        let sets1 = tree.rule_match_sets_incremental(&rules, 1);
+        assert!(
+            sets1
+                .hits
+                .get(&0)
+                .is_some_and(|h| h.iter().any(|&(s, _)| s == btn.index()))
+        );
+
+        // Explicitly referenced `[data-hot]` MUST still stamp.
+        let _ = tree.set_attribute_fast(rect, "data-hot", "1", false, false);
+        assert!(tree.match_dirty_any());
+        let sets2 = tree.rule_match_sets_incremental(&rules, 1);
+        assert!(
+            sets2
+                .hits
+                .get(&1)
+                .is_some_and(|h| h.iter().any(|&(s, _)| s == rect.index()))
+        );
+
+        // `:has([data-flag])` tracks `data-flag` in dep_attr_desc -> MUST still stamp.
+        let _ = tree.set_attribute_fast(span, "data-flag", "yes", false, false);
+        assert!(tree.match_dirty_any());
+        let sets3 = tree.rule_match_sets_incremental(&rules, 1);
+        let host = tree.get_element_by_id("h").unwrap();
+        assert!(
+            sets3
+                .hits
+                .get(&2)
+                .is_some_and(|h| h.iter().any(|&(s, _)| s == host.index()))
+        );
     }
 
     #[test]

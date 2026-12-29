@@ -4,7 +4,7 @@
 
 use rustc_hash::FxHashMap;
 
-use super::{DomReadView, DomTree, DomTreeInner, Node, NodeData, NodeId};
+use super::{DomReadView, DomTree, DomTreeInner, NodeData, NodeId};
 
 /// Auxiliary fast-path state owned by [`DomTreeInner`]:
 /// - O(1) root-inherited creation realms (`root_default_realms` + sparse
@@ -26,6 +26,7 @@ pub(crate) struct DomFastAux {
     pub(crate) within_bits_gen: u64,
     pub(crate) within_bits_min_slot: usize,
     pub(crate) within_bits: Vec<u64>,
+    pub(crate) realm_gen: u64,
 }
 
 impl DomFastAux {
@@ -77,6 +78,7 @@ impl DomFastAux {
             self.inc_realm_ref(rid);
             self.root_default_realms.insert(root, rid);
             self.single_root_realm = Some((root, rid));
+            self.realm_gen = self.realm_gen.wrapping_add(1);
             return;
         }
         let prev = self.root_default_realms.insert(root, rid);
@@ -87,6 +89,7 @@ impl DomFastAux {
             self.dec_realm_ref(old);
         }
         self.inc_realm_ref(rid);
+        self.realm_gen = self.realm_gen.wrapping_add(1);
         if self.root_default_realms.len() == 1 {
             self.single_root_realm = Some((root, rid));
         } else {
@@ -106,6 +109,7 @@ impl DomFastAux {
             self.root_default_realms.clear();
             self.single_root_realm = None;
             self.dec_realm_ref(srid);
+            self.realm_gen = self.realm_gen.wrapping_add(1);
             return srid;
         }
         let Some(old) = self.root_default_realms.remove(&root) else {
@@ -113,6 +117,7 @@ impl DomFastAux {
         };
         self.dec_realm_ref(old);
         self.refresh_single_root();
+        self.realm_gen = self.realm_gen.wrapping_add(1);
         old
     }
 
@@ -126,6 +131,7 @@ impl DomFastAux {
             self.dec_realm_ref(old);
         }
         self.inc_realm_ref(rid);
+        self.realm_gen = self.realm_gen.wrapping_add(1);
     }
 
     #[inline]
@@ -134,6 +140,7 @@ impl DomFastAux {
             && let Some(old) = self.node_realm_overrides.remove(&id)
         {
             self.dec_realm_ref(old);
+            self.realm_gen = self.realm_gen.wrapping_add(1);
         }
     }
 
@@ -829,11 +836,12 @@ fn free_taken_node_cold_id(
     inner: &mut DomTreeInner,
     st: &mut BulkFreeState,
     id: NodeId,
-    attrs: &[super::Attribute],
+    idx: usize,
 ) {
-    if let Some(a) = attrs
-        .iter()
-        .find(|a| a.name.local == diting_html5ever::local_name!("id") && a.name.ns.is_empty())
+    if let Some(NodeData::Element { attrs, .. }) = inner.nodes[idx].as_ref().map(|n| &n.data)
+        && let Some(a) = attrs
+            .iter()
+            .find(|a| a.name.local == diting_html5ever::local_name!("id") && a.name.ns.is_empty())
         && !a.value.is_empty()
         && inner.id_index.get(a.value.as_str()) == Some(&id)
     {
@@ -1075,45 +1083,57 @@ fn detach_owned_shadow_or_tmpl_cold(
 }
 
 #[inline(always)]
-fn free_taken_node(
+fn free_slot_in_place(
     inner: &mut DomTreeInner,
     st: &mut BulkFreeState,
     roots: &[NodeId],
     id: NodeId,
-    node: &Node,
+    idx: usize,
     stack: &mut Vec<NodeId>,
-) {
-    let idx = id.index();
-    let kind = match &node.data {
-        NodeData::Element {
-            name,
-            attrs,
-            template_contents,
-            ..
-        } => {
-            if !st.freed_canvas && name.local == diting_html5ever::local_name!("canvas") {
-                st.freed_canvas = true;
-            }
-            if !attrs.is_empty() {
-                if !st.id_filter_built {
-                    st.id_filter = IdIndexFilter::build_id_index(inner, roots);
-                    st.id_filter_built = true;
+) -> (Option<NodeId>, Option<NodeId>) {
+    let (first_child, next_sibling, kind, has_attrs, tc_opt) = {
+        let Some(node) = inner.nodes[idx].as_ref() else {
+            return (None, None);
+        };
+        let (kind, has_attrs, tc_opt) = match &node.data {
+            NodeData::Element {
+                name,
+                attrs,
+                template_contents,
+                ..
+            } => {
+                if !st.freed_canvas && name.local == diting_html5ever::local_name!("canvas") {
+                    st.freed_canvas = true;
                 }
-                if st.id_filter.may_contain(id) {
-                    free_taken_node_cold_id(inner, st, id, attrs);
-                }
+                (
+                    FreedNodeKind::Element,
+                    !attrs.is_empty(),
+                    *template_contents,
+                )
             }
-            if (st.has_tmpl && template_contents.is_some())
-                || (st.has_shadow && st.shadow_filter.may_contain(id))
-            {
-                detach_owned_shadow_or_tmpl_cold(inner, st, id, *template_contents, stack);
-            }
-            FreedNodeKind::Element
-        }
-        NodeData::Text { .. } => FreedNodeKind::Text,
-        NodeData::DocumentFragment => FreedNodeKind::DocFrag,
-        _ => FreedNodeKind::Other,
+            NodeData::Text { .. } => (FreedNodeKind::Text, false, None),
+            NodeData::DocumentFragment => (FreedNodeKind::DocFrag, false, None),
+            _ => (FreedNodeKind::Other, false, None),
+        };
+        (node.first_child, node.next_sibling, kind, has_attrs, tc_opt)
     };
+    if has_attrs {
+        if !st.id_filter_built {
+            st.id_filter = IdIndexFilter::build_id_index(inner, roots);
+            st.id_filter_built = true;
+        }
+        if st.id_filter.may_contain(id) {
+            free_taken_node_cold_id(inner, st, id, idx);
+        }
+    }
+    if kind == FreedNodeKind::Element
+        && ((st.has_tmpl && tc_opt.is_some())
+            || (st.has_shadow && st.shadow_filter.may_contain(id)))
+    {
+        detach_owned_shadow_or_tmpl_cold(inner, st, id, tc_opt, stack);
+    }
+    // Drop `Node` directly in place (avoids copying ~160 bytes onto the stack).
+    inner.nodes[idx] = None;
     let is_state = if st.has_any_state
         && (st.focused_node == Some(id)
             || st.hovered_node == Some(id)
@@ -1193,9 +1213,22 @@ fn free_taken_node(
         }
     }
     st.freed_count += 1;
+    (first_child, next_sibling)
 }
 
 impl DomTree {
+    /// Single-borrow stamp `(mutate_gen, realm_gen, has_node_realm_overrides)`
+    /// for live `HTMLCollection` Rust fast-cache validation.
+    #[inline]
+    pub fn hc_fast_stamp(&self) -> (u64, u64, bool) {
+        let inner = self.inner.borrow();
+        (
+            inner.mutate_gen,
+            inner.fast_aux.realm_gen,
+            !inner.fast_aux.node_realm_overrides.is_empty(),
+        )
+    }
+
     /// Stamp creation realm `rid` onto `root_id`'s owned subtree in O(1) when
     /// `root_id` is a tree root (with `include_root`) or sits under a tree root
     /// whose default realm already equals `rid` and no sparse overrides exist.
@@ -1377,7 +1410,8 @@ impl DomTree {
             dirty_len: inner.dirty_bits.len(),
             rev_len: inner.attr_revs.len(),
         };
-        inner.free_list.reserve(roots.len());
+        let slot_cap = inner.nodes.len().min(inner.generations.len());
+        inner.free_list.reserve_slots(slot_cap);
         let mut stack: Vec<NodeId> = Vec::with_capacity(16);
 
         for &root in roots {
@@ -1385,13 +1419,11 @@ impl DomTree {
                 continue;
             }
             let r_idx = root.index();
-            if inner.generations.get(r_idx).copied() != Some(root.generation()) {
+            if r_idx >= slot_cap || inner.generations[r_idx] != root.generation() {
                 continue;
             }
-            if inner
-                .nodes
-                .get(r_idx)
-                .and_then(Option::as_ref)
+            if inner.nodes[r_idx]
+                .as_ref()
                 .is_none_or(|n| n.parent.is_some())
             {
                 continue;
@@ -1404,12 +1436,8 @@ impl DomTree {
             if has_root_realms {
                 inner.fast_aux.remove_root_realm(root);
             }
-            let Some(root_node) = inner.nodes[r_idx].take() else {
-                continue;
-            };
-            let first_child = root_node.first_child;
-            free_taken_node(&mut inner, &mut st, roots, root, &root_node, &mut stack);
-            drop(root_node);
+            let (first_child, _) =
+                free_slot_in_place(&mut inner, &mut st, roots, root, r_idx, &mut stack);
             let mut cur = match first_child {
                 Some(fc) => fc,
                 None => match stack.pop() {
@@ -1419,13 +1447,12 @@ impl DomTree {
             };
             loop {
                 let c_idx = cur.index();
-                if inner.generations.get(c_idx).copied() == Some(cur.generation())
-                    && let Some(node) = inner.nodes.get_mut(c_idx).and_then(Option::take)
+                if c_idx < slot_cap
+                    && inner.generations[c_idx] == cur.generation()
+                    && inner.nodes[c_idx].is_some()
                 {
-                    let next_sib = node.next_sibling;
-                    let first_ch = node.first_child;
-                    free_taken_node(&mut inner, &mut st, roots, cur, &node, &mut stack);
-                    drop(node);
+                    let (first_ch, next_sib) =
+                        free_slot_in_place(&mut inner, &mut st, roots, cur, c_idx, &mut stack);
                     if let Some(ch) = first_ch {
                         if let Some(ns) = next_sib {
                             stack.push(ns);
@@ -1456,13 +1483,6 @@ impl DomTree {
                 if st.was_subdoc_root {
                     inner.within_stylesheet_epoch_gen =
                         inner.within_stylesheet_epoch_gen.wrapping_add(1);
-                }
-            }
-            if st.freed_count >= 256 && inner.free_list.len() >= 2048 {
-                let thresh = (inner.live_nodes as u32).saturating_mul(2).max(2048);
-                let tail_start = inner.free_list.len().saturating_sub(32);
-                if inner.free_list[tail_start..].iter().any(|&s| s > thresh) {
-                    inner.free_list.sort_unstable_by(|a, b| b.cmp(a));
                 }
             }
             return (true, st.freed_canvas);

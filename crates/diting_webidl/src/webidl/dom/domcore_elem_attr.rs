@@ -612,31 +612,6 @@ fn fmt_i64_ascii(v: i64, buf: &mut [u8; 24]) -> &str {
     std::str::from_utf8(&buf[i..]).unwrap()
 }
 
-/// Same-value no-op check when `core.has_mo` is true (e.g. a `childList`-only
-/// MutationObserver) so unchanged SVG/DOM plain attributes avoid redundant
-/// DOM mutations, layout invalidations, and MO scans.
-#[inline]
-fn is_plain_attr_same_under_non_attr_mo(
-    scope: &mut v8::PinScope<'_, '_>,
-    nid: i32,
-    n_s: &str,
-    val_str: &str,
-) -> bool {
-    if n_s == "rel" || nid < 0 {
-        return false;
-    }
-    crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, d, _| {
-        if !c.has_mo.get() || c.has_ce.get() || crate::dom_core::mo::mo_has_attribute_observer(c) {
-            return false;
-        }
-        let rv = d.read_view();
-        rv.get(diting_dom::NodeId::new(nid as u32))
-            .and_then(|n| n.get_attribute_ns("", n_s))
-            == Some(val_str)
-    })
-    .unwrap_or(false)
-}
-
 #[inline]
 pub(super) fn maybe_trigger_live_frame_src(
     scope: &mut v8::PinScope<'_, '_>,
@@ -701,38 +676,88 @@ fn normalize_html_attr_name_cow<'b>(
     buf: &'b mut [MaybeUninit<u8>; 128],
 ) -> Option<(Cow<'b, str>, bool, bool)> {
     let raw_s = v8_arg_to_str(scope, name_arg)?;
-    let raw = if let Some(a) = v8_str_ascii_fast(scope, raw_s, a_buf) {
-        Cow::Borrowed(a)
-    } else {
-        raw_s.to_rust_cow_lossy(scope, buf)
-    };
-    let mut has_upper = false;
-    let mut is_valid = !raw.is_empty();
-    for &b in raw.as_bytes() {
-        if b.is_ascii_uppercase() {
-            has_upper = true;
-        } else if matches!(
-            b,
-            b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
-        ) {
-            is_valid = false;
+    let ascii_len = v8_str_ascii_fast(scope, raw_s, a_buf).map(str::len);
+    if let Some(n) = ascii_len {
+        let mut has_upper = false;
+        let mut is_valid = n > 0;
+        for &b in &a_buf[..n] {
+            if b.is_ascii_uppercase() {
+                has_upper = true;
+            } else if matches!(
+                b,
+                b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
+            ) {
+                is_valid = false;
+            }
         }
-    }
-    if !has_upper {
-        return Some((raw, false, is_valid));
-    }
-    if (brand & DOM_BRAND_HTML) != 0 {
-        return Some((Cow::Owned(raw.to_ascii_lowercase()), false, is_valid));
-    }
-    if (brand & (DOM_BRAND_SVG | DOM_BRAND_MATHML)) != 0 {
-        return Some((raw, true, is_valid));
-    }
-    if let Some(nid) = nid_opt {
-        return if with_dom_tree_fast(scope, |h| h.wrap_meta(nid).is_html_ns).unwrap_or(false) {
-            Some((Cow::Owned(raw.to_ascii_lowercase()), false, is_valid))
-        } else {
-            Some((raw, true, is_valid))
-        };
+        if !has_upper {
+            return Some((
+                Cow::Borrowed(std::str::from_utf8(&a_buf[..n]).unwrap()),
+                false,
+                is_valid,
+            ));
+        }
+        if (brand & DOM_BRAND_HTML) != 0 {
+            a_buf[..n].make_ascii_lowercase();
+            return Some((
+                Cow::Borrowed(std::str::from_utf8(&a_buf[..n]).unwrap()),
+                false,
+                is_valid,
+            ));
+        }
+        if (brand & (DOM_BRAND_SVG | DOM_BRAND_MATHML)) != 0 {
+            return Some((
+                Cow::Borrowed(std::str::from_utf8(&a_buf[..n]).unwrap()),
+                true,
+                is_valid,
+            ));
+        }
+        if let Some(nid) = nid_opt {
+            return if with_dom_tree_fast(scope, |h| h.wrap_meta(nid).is_html_ns).unwrap_or(false) {
+                a_buf[..n].make_ascii_lowercase();
+                Some((
+                    Cow::Borrowed(std::str::from_utf8(&a_buf[..n]).unwrap()),
+                    false,
+                    is_valid,
+                ))
+            } else {
+                Some((
+                    Cow::Borrowed(std::str::from_utf8(&a_buf[..n]).unwrap()),
+                    true,
+                    is_valid,
+                ))
+            };
+        }
+    } else {
+        let raw = raw_s.to_rust_cow_lossy(scope, buf);
+        let mut has_upper = false;
+        let mut is_valid = !raw.is_empty();
+        for &b in raw.as_bytes() {
+            if b.is_ascii_uppercase() {
+                has_upper = true;
+            } else if matches!(
+                b,
+                b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
+            ) {
+                is_valid = false;
+            }
+        }
+        if !has_upper {
+            return Some((raw, false, is_valid));
+        }
+        if (brand & DOM_BRAND_HTML) != 0 {
+            return Some((Cow::Owned(raw.to_ascii_lowercase()), false, is_valid));
+        }
+        if (brand & (DOM_BRAND_SVG | DOM_BRAND_MATHML)) != 0 {
+            return Some((raw, true, is_valid));
+        }
+        if let Some(nid) = nid_opt {
+            return if with_dom_tree_fast(scope, |h| h.wrap_meta(nid).is_html_ns).unwrap_or(false) {
+                Some((Cow::Owned(raw.to_ascii_lowercase()), false, is_valid))
+            } else {
+                Some((raw, true, is_valid))
+            };
+        }
     }
     let global = resolve_elem_global_opt(scope, global_opt, this);
     let n_v = call_global(scope, global, "_htmlAttrName", &[this.into(), raw_s.into()])
@@ -837,9 +862,6 @@ pub(super) fn set_element_attr_impl(
             }
             let mut ibuf = [0u8; 16];
             let val_str = fmt_i32_ascii(val_i.value(), &mut ibuf);
-            if is_plain_attr_same_under_non_attr_mo(scope, nid, n_s, val_str) {
-                return;
-            }
             write_plain_attr_str_with_realm(scope, this, nid, n_s, val_str, true)
         } else if val_arg.is_number()
             && let Some(f) = val_arg.number_value(scope)
@@ -852,23 +874,14 @@ pub(super) fn set_element_attr_impl(
             }
             let mut ibuf = [0u8; 24];
             let val_str = fmt_i64_ascii(f as i64, &mut ibuf);
-            if is_plain_attr_same_under_non_attr_mo(scope, nid, n_s, val_str) {
-                return;
-            }
             write_plain_attr_str_with_realm(scope, this, nid, n_s, val_str, true)
         } else {
             let Some(val_s) = v8_arg_to_str(scope, val_arg) else {
                 return;
             };
-            if !val_s.contains_only_onebyte() || any_surrogate_attr_ever() {
+            if (!val_s.is_onebyte() && !val_s.contains_only_onebyte()) || any_surrogate_attr_ever()
+            {
                 sync_raw_attr_surrogate(scope, this, n_s, val_s);
-            } else {
-                let mut vbuf = [0u8; 256];
-                if let Some(vs) = v8_str_ascii_fast(scope, val_s, &mut vbuf)
-                    && is_plain_attr_same_under_non_attr_mo(scope, nid, n_s, vs)
-                {
-                    return;
-                }
             }
             write_plain_attr_with_realm(scope, this, nid, n_s, val_s, true)
         };

@@ -251,7 +251,12 @@ fn merge_match_dirty(dst: &mut MatchDirty, src: &MatchDirty) {
         dst.structure = true;
     }
     if src.state {
+        if (dst.state_kinds & MatchDirty::STATE_KIND_LIVE) != 0 {
+            dst.live = true;
+        }
         dst.state = true;
+    } else if !src.state_nodes.is_empty() {
+        dst.note_state_nodes(&src.state_nodes, src.state_kinds, src.state_ancestors);
     }
     if src.live {
         dst.live = true;

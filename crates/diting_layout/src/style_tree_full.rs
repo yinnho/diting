@@ -174,7 +174,7 @@ impl StyleTree {
             Some(root) => tree.children(root),
             None => tree.children(tree.document()),
         };
-        for node in root_nodes {
+        for &node in &root_nodes {
             visit(
                 &walk_ctx,
                 node,
@@ -239,10 +239,9 @@ impl StyleTree {
                 .get(&r)
                 .and_then(|s| s.font_size)
                 .unwrap_or(root_fs_default),
-            None => tree
-                .children(tree.document())
-                .into_iter()
-                .find_map(|c| fresh.get(&c).and_then(|s| s.font_size))
+            None => root_nodes
+                .iter()
+                .find_map(|c| fresh.get(c).and_then(|s| s.font_size))
                 .unwrap_or(root_fs_default),
         };
         let root_el_fs_bits = root_el_fs.to_bits();
@@ -257,8 +256,11 @@ impl StyleTree {
         let mut has_anim = false;
         let mut arc_hashes: FxHashMap<usize, (u64, u64, bool)> =
             FxHashMap::with_capacity_and_hasher(256, Default::default());
-        let mut style_eq_cache: FxHashMap<(usize, usize), bool> =
-            FxHashMap::with_capacity_and_hasher(256, Default::default());
+        let mut style_eq_cache: FxHashMap<(usize, usize), bool> = if had_previous {
+            FxHashMap::with_capacity_and_hasher(256, Default::default())
+        } else {
+            FxHashMap::default()
+        };
         diting_css::with_custom_props_eq_memo(|| {
             for (&nid, new_cs) in &fresh {
                 if new_cs.animation.is_some() {
@@ -300,8 +302,8 @@ impl StyleTree {
                             old_meta.nid_raw = nid.raw();
                             self.slot_to_node.insert(nid.index() as u32, nid);
                         }
-                    } else if (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
-                        && get_node().is_some_and(is_checkable_input_node)
+                    } else if get_node().is_some_and(is_checkable_input_node)
+                        && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
                     {
                         self.pure_live_check_nodes.push(nid);
                     }
@@ -352,11 +354,10 @@ impl StyleTree {
                     if is_uncacheable {
                         self.always_check_nodes.push(nid);
                     }
-                    let layout_dirty = (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0;
                     if old_meta.layout_hash != new_layout_hash
-                        || (layout_dirty
-                            && old_meta.attr_rev != live_attr_rev
-                            && get_node().is_some_and(is_checkable_input_node))
+                        || (old_meta.attr_rev != live_attr_rev
+                            && get_node().is_some_and(is_checkable_input_node)
+                            && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0)
                     {
                         self.dirty_layout_nodes.push(nid);
                         self.dirty_paint_nodes.push(nid);
@@ -376,15 +377,15 @@ impl StyleTree {
                                 self.pure_live_check_nodes.push(nid);
                             }
                             self.dirty_paint_nodes.push(nid);
-                        } else if layout_dirty
-                            && old_meta.attr_rev == live_attr_rev
+                        } else if old_meta.attr_rev == live_attr_rev
                             && get_node().is_some_and(is_checkable_input_node)
+                            && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
                         {
                             self.pure_live_check_nodes.push(nid);
                         }
-                    } else if layout_dirty
-                        && old_meta.attr_rev == live_attr_rev
+                    } else if old_meta.attr_rev == live_attr_rev
                         && get_node().is_some_and(is_checkable_input_node)
+                        && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
                     {
                         self.pure_live_check_nodes.push(nid);
                     }

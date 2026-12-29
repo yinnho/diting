@@ -2,7 +2,7 @@
 //! (`v8::script_compiler::CachedData`).
 //!
 //! Caches V8 serialized bytecode for classic scripts and ES modules whose UTF-8
-//! source is at least [`MIN_SCRIPT_BYTES`] (4 KiB), keyed by a 128-bit
+//! source is at least [`MIN_SCRIPT_BYTES`] (2 KiB), keyed by a 128-bit
 //! MurmurHash3-x64 digest + exact byte length + module flag + V8 version tag.
 //! Bounded by both [`MAX_ENTRIES`] and [`MAX_TOTAL_BYTES`] with strict LRU
 //! eviction, and safe against stale/corrupted cached bytes (V8 marks
@@ -14,16 +14,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Minimum UTF-8 source length (in bytes) eligible for code caching.
 /// Tiny inline expressions and probes bypass the cache completely.
-pub(crate) const MIN_SCRIPT_BYTES: usize = 4096;
+pub(crate) const MIN_SCRIPT_BYTES: usize = 2048;
 
 /// Maximum size of a single cached bytecode blob (4 MiB).
 const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum total cached bytecode across all entries (32 MiB).
-const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum total cached bytecode across all entries (64 MiB).
+const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum number of distinct scripts/modules retained in the cache.
-const MAX_ENTRIES: usize = 256;
+const MAX_ENTRIES: usize = 384;
 
 /// Lightweight snapshot of process-wide code cache telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -409,6 +409,90 @@ fn compile_module_with_cache<'s>(
     Some(compiled)
 }
 
+/// Opaque cache key token returned by [`compile_classic_cached_deferred_store`]
+/// on a cache miss (or rejected cache entry) so the caller can serialize and
+/// store bytecode via [`store_classic_code_cache_after_run`] AFTER executing
+/// `script.run(scope)`. Serializing post-run captures inner functions that were
+/// lazily compiled during script initialization, cutting `Runtime_CompileLazy`
+/// on subsequent loads while serializing only once per unique script.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingClassicCacheStore {
+    key: CacheKey,
+}
+
+fn compile_classic_deferred_with_cache<'s>(
+    cache: &Mutex<CodeCache>,
+    scope: &mut v8::PinScope<'s, '_>,
+    source_str: &str,
+    code_v8: v8::Local<'s, v8::String>,
+    origin: Option<&v8::ScriptOrigin>,
+) -> Option<(v8::Local<'s, v8::Script>, Option<PendingClassicCacheStore>)> {
+    if source_str.len() < MIN_SCRIPT_BYTES {
+        return v8::Script::compile(scope, code_v8, origin).map(|s| (s, None));
+    }
+
+    let key = CacheKey::new(source_str, false);
+    let cached_bytes = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&key)
+    };
+
+    if let Some(bytes) = cached_bytes
+        && bytes.len() <= i32::MAX as usize
+    {
+        // SAFETY INVARIANT: `source` (owning the non-owning `CachedData`)
+        // drops at the end of this block strictly before `bytes` drops.
+        let (compiled, rejected) = {
+            let cd = v8::script_compiler::CachedData::new(&bytes);
+            let mut source = v8::script_compiler::Source::new_with_cached_data(code_v8, origin, cd);
+            let compiled = v8::script_compiler::compile(
+                scope,
+                &mut source,
+                v8::script_compiler::CompileOptions::ConsumeCodeCache,
+                v8::script_compiler::NoCacheReason::NoReason,
+            );
+            let rejected = source.get_cached_data().is_some_and(|d| d.rejected());
+            (compiled, rejected)
+        };
+        drop(bytes);
+
+        if rejected {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.record_rejection(&key, None);
+            return compiled.map(|s| (s, Some(PendingClassicCacheStore { key })));
+        }
+        return compiled.map(|s| (s, None));
+    }
+
+    let mut source = v8::script_compiler::Source::new(code_v8, origin);
+    let compiled = v8::script_compiler::compile(
+        scope,
+        &mut source,
+        v8::script_compiler::CompileOptions::NoCompileOptions,
+        v8::script_compiler::NoCacheReason::NoReason,
+    )?;
+    Some((compiled, Some(PendingClassicCacheStore { key })))
+}
+
+fn store_classic_after_run_with_cache(
+    cache: &Mutex<CodeCache>,
+    scope: &mut v8::PinScope<'_, '_>,
+    script: v8::Local<'_, v8::Script>,
+    pending: PendingClassicCacheStore,
+) {
+    if let Some(cd) = script.get_unbound_script(scope).create_code_cache() {
+        let vec = cd.to_vec();
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(pending.key, vec);
+    }
+}
+
 /// Compile a classic script using the process-wide V8 bytecode cache.
 ///
 /// Scripts shorter than [`MIN_SCRIPT_BYTES`] bypass the cache with zero
@@ -423,8 +507,31 @@ pub fn compile_classic_cached<'s>(
     compile_classic_with_cache(global_cache(), scope, source_str, code_v8, origin)
 }
 
+/// Compile a classic script consuming cached bytecode on hit, or deferring
+/// bytecode serialization until after `script.run(scope)` on miss/rejection.
+/// Call [`store_classic_code_cache_after_run`] if `script.run` completes
+/// without throwing or terminating.
+pub fn compile_classic_cached_deferred_store<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source_str: &str,
+    code_v8: v8::Local<'s, v8::String>,
+    origin: Option<&v8::ScriptOrigin>,
+) -> Option<(v8::Local<'s, v8::Script>, Option<PendingClassicCacheStore>)> {
+    compile_classic_deferred_with_cache(global_cache(), scope, source_str, code_v8, origin)
+}
+
+/// Serialize and store post-execution V8 bytecode for a script previously
+/// compiled via [`compile_classic_cached_deferred_store`].
+pub fn store_classic_code_cache_after_run(
+    scope: &mut v8::PinScope<'_, '_>,
+    script: v8::Local<'_, v8::Script>,
+    pending: PendingClassicCacheStore,
+) {
+    store_classic_after_run_with_cache(global_cache(), scope, script, pending);
+}
+
 /// Convenience wrapper for callers that only hold a `v8::Local<v8::String>`:
-/// avoids allocating a Rust `String` completely when `utf8_length < 4096`.
+/// avoids allocating a Rust `String` completely when `utf8_length < MIN_SCRIPT_BYTES`.
 pub fn compile_classic_v8_str_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     code_v8: v8::Local<'s, v8::String>,
@@ -752,5 +859,94 @@ mod tests {
             before.hits,
             after.hits
         );
+    }
+
+    #[test]
+    fn deferred_store_captures_post_run_lazy_bytecode_and_hits_cleanly() {
+        let cache = Mutex::new(CodeCache::new());
+        let src = make_large_classic_script("deferred-post-run", 314);
+
+        let mut vm1 = Vm::new();
+        let out1 = vm1.with_scope(|scope| {
+            let code = v8::String::new(scope, &src).unwrap();
+            let origin = mk_origin(scope, "https://a.example/deferred.js", false);
+            let (script, pending) =
+                compile_classic_deferred_with_cache(&cache, scope, &src, code, Some(&origin))
+                    .unwrap();
+            let pending = pending.expect("cache miss must return deferred store token");
+            assert_eq!(
+                cache.lock().unwrap().stats().entries,
+                0,
+                "miss must not serialize before script.run()"
+            );
+            let res = script.run(scope).unwrap().to_rust_string_lossy(scope);
+            store_classic_after_run_with_cache(&cache, scope, script, pending);
+            res
+        });
+        assert_eq!(out1, "deferred-post-run:314");
+        let st1 = cache.lock().unwrap().stats();
+        assert_eq!(st1.misses, 1);
+        assert_eq!(st1.hits, 0);
+        assert_eq!(st1.rejections, 0);
+        assert_eq!(st1.entries, 1);
+        assert!(st1.bytes > 0);
+
+        let mut vm2 = Vm::new();
+        let out2 = vm2.with_scope(|scope| {
+            let code = v8::String::new(scope, &src).unwrap();
+            let origin = mk_origin(scope, "https://b.example/deferred.js", false);
+            let (script, pending) =
+                compile_classic_deferred_with_cache(&cache, scope, &src, code, Some(&origin))
+                    .unwrap();
+            assert!(pending.is_none(), "clean hit must not re-serialize");
+            script.run(scope).unwrap().to_rust_string_lossy(scope)
+        });
+        assert_eq!(out2, "deferred-post-run:314");
+        let st2 = cache.lock().unwrap().stats();
+        assert_eq!(st2.misses, 1);
+        assert_eq!(st2.hits, 1);
+        assert_eq!(st2.rejections, 0);
+        assert_eq!(st2.entries, 1);
+    }
+
+    #[test]
+    fn deferred_store_recovers_from_corrupted_entry() {
+        let cache = Mutex::new(CodeCache::new());
+        let src = make_large_classic_script("deferred-corrupt", 888);
+        let mut vm = Vm::new();
+
+        let key = CacheKey::new(&src, false);
+        cache
+            .lock()
+            .unwrap()
+            .insert(key, vec![0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4]);
+
+        let out1 = vm.with_scope(|scope| {
+            let code = v8::String::new(scope, &src).unwrap();
+            let (script, pending) =
+                compile_classic_deferred_with_cache(&cache, scope, &src, code, None).unwrap();
+            let pending = pending.expect("rejected entry must schedule fresh post-run store");
+            let res = script.run(scope).unwrap().to_rust_string_lossy(scope);
+            store_classic_after_run_with_cache(&cache, scope, script, pending);
+            res
+        });
+        assert_eq!(out1, "deferred-corrupt:888");
+        let st1 = cache.lock().unwrap().stats();
+        assert_eq!(st1.hits, 1);
+        assert_eq!(st1.rejections, 1);
+        assert_eq!(st1.entries, 1);
+        assert!(st1.bytes > 8);
+
+        let out2 = vm.with_scope(|scope| {
+            let code = v8::String::new(scope, &src).unwrap();
+            let (script, pending) =
+                compile_classic_deferred_with_cache(&cache, scope, &src, code, None).unwrap();
+            assert!(pending.is_none());
+            script.run(scope).unwrap().to_rust_string_lossy(scope)
+        });
+        assert_eq!(out2, "deferred-corrupt:888");
+        let st2 = cache.lock().unwrap().stats();
+        assert_eq!(st2.hits, 2);
+        assert_eq!(st2.rejections, 1);
     }
 }

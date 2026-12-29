@@ -29,8 +29,9 @@ use crate::webidl::security::trusted_types;
 
 /// Tiered zero-heap V8 string reader for attribute values:
 /// - `""` for empty strings
-/// - 256-byte ASCII stack buffer for ordinary attributes (`transform`, `fill`, `class`, coords)
-/// - `PooledV8Str` thread-local reusable UTF-8 buffer for large SVG `d="..."` paths
+/// - 256-byte and 1024-byte ASCII stack buffers for ordinary attributes and
+///   medium SVG `d="..."` paths (zero TLS, zero UTF-8 conversion)
+/// - `PooledV8Str` thread-local reusable UTF-8 buffer for large SVG paths
 ///   (eliminating per-call heap allocations on 5KB–30KB SVG path writes).
 #[inline]
 pub(super) fn with_attr_val_str_fast<'s, 'i, R>(
@@ -42,10 +43,17 @@ pub(super) fn with_attr_val_str_fast<'s, 'i, R>(
     if len == 0 {
         return f(scope, "");
     }
-    if len <= 256 && s.is_onebyte() {
-        let mut small = [0u8; 256];
-        if let Some(a) = v8_str_ascii_fast(scope, s, &mut small) {
-            return f(scope, a);
+    if s.is_onebyte() {
+        if len <= 256 {
+            let mut small = [0u8; 256];
+            if let Some(a) = v8_str_ascii_fast(scope, s, &mut small) {
+                return f(scope, a);
+            }
+        } else if len <= 1024 {
+            let mut med = [0u8; 1024];
+            if let Some(a) = v8_str_ascii_fast(scope, s, &mut med) {
+                return f(scope, a);
+            }
         }
     }
     let pooled = PooledV8Str::read(scope, s);
@@ -121,11 +129,13 @@ pub(super) fn elem_doc_realm_id_fast(
 
 /// Write a plain (non-special or `"class"`) null-namespace attribute from a
 /// Rust `&str` slice, fusing:
-/// 1. Same-value early-out when neither MutationObserver nor CustomElement is
-///    active (skipping `bump_mutation_epoch`, `invalidate_attr_layout`,
-///    `DomTree` mutable borrow, creation-realm lookup, and `finish_class_name_write`).
-/// 2. `existed` check + `root_info` ancestor walk in a SINGLE `DomReadView`
-///    borrow (eliminating the second `DomTree` borrow in `elem_doc_realm_id_fast`).
+/// 1. Same-value early-out when neither an attribute-observing MutationObserver
+///    nor CustomElement is active (skipping `bump_mutation_epoch`,
+///    `invalidate_attr_layout`, `DomTree` double borrow, creation-realm lookup,
+///    and `finish_class_name_write`).
+/// 2. Single-borrow `DomTree::set_plain_attr_fast` for plain/SVG/class writes
+///    (eliminating the separate `DomReadView` borrow and second `attrs` scan on
+///    every iframe/SVG or observer-free attribute write).
 #[inline]
 pub(super) fn write_plain_attr_str_with_realm(
     scope: &mut v8::PinScope<'_, '_>,
@@ -137,7 +147,45 @@ pub(super) fn write_plain_attr_str_with_realm(
 ) -> Option<DomAttrWrite> {
     let check_realm = has_creation_realms(scope);
     let (existed, root_info, w) = with_dom_core_tree_host_fast(scope, |c, dom, h| {
-        let can_noop = allow_same_val_noop && !c.has_mo.get() && !c.has_ce.get() && n_s != "rel";
+        let has_mo = c.has_mo.get();
+        let has_ce = c.has_ce.get();
+        let can_noop = allow_same_val_noop
+            && !has_ce
+            && n_s != "rel"
+            && (!has_mo || !crate::dom_core::mo::mo_has_attribute_observer(c));
+        let is_core_special = matches!(n_s, "id" | "name" | "slot" | "href" | "rel" | "style")
+            || n_s.eq_ignore_ascii_case("style");
+        if can_noop && !is_core_special {
+            let is_class = n_s == "class" || n_s.eq_ignore_ascii_case("class");
+            let has_obs = h.is_some_and(|host| host.has_layout_observers());
+            let node_id = diting_dom::NodeId::new(nid.max(0) as u32);
+            let (changed, existed, mutated, conn, root_info) =
+                dom.set_plain_attr_fast(node_id, n_s, val_str, is_class, check_realm, !has_obs);
+            if !changed {
+                return (true, None, DomAttrWrite::default());
+            }
+            if mutated {
+                c.bump_mutation_epoch();
+                if has_obs && let Some(host) = h {
+                    host.invalidate_attr_layout(nid, n_s, Some(val_str), None);
+                }
+                return (
+                    existed,
+                    root_info,
+                    DomAttrWrite {
+                        conn: is_class && conn,
+                        ..DomAttrWrite::default()
+                    },
+                );
+            }
+            // Connected main-doc element with active layout observers: delegate
+            // to `c.set_attribute` so pre-mutation layout triage inspects old value.
+            return (
+                existed,
+                root_info,
+                c.set_attribute(dom, h, nid, n_s, val_str, ""),
+            );
+        }
         let (existed, root_info) = if check_realm || can_noop {
             let view = dom.read_view();
             let node_id = diting_dom::NodeId::new(nid as u32);

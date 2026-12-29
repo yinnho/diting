@@ -212,19 +212,56 @@ webidl_cb!(pub(crate) fn cb_img_state_lookup(scope, args, mut rv) {
 
 // ---------- Image & Audio ---------------------------------------------------
 
+type B64DimsSlot = (usize, u64, u64, [u8; 32], [u8; 32], Option<(f64, f64)>);
+
+thread_local! {
+    static B64_DIMS_TLS_CACHE: std::cell::RefCell<Box<[B64DimsSlot; 64]>> =
+        std::cell::RefCell::new(Box::new([(0, 0, 0, [0; 32], [0; 32], None); 64]));
+}
+
+#[inline]
+fn b64_dims_cache_key(b: &[u8]) -> (usize, u64, u64, [u8; 32], [u8; 32]) {
+    let mut h1 = (b.len() as u64) ^ 0xcbf2_9ce4_8422_2325;
+    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+    for c in b.chunks(8) {
+        let mut buf = [0u8; 8];
+        buf[..c.len()].copy_from_slice(c);
+        let w = u64::from_le_bytes(buf);
+        h1 = (h1.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h2 = (h2.rotate_left(7) ^ w.swap_bytes()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    let (mut hd, mut tl, n) = ([0u8; 32], [0u8; 32], b.len().min(32));
+    hd[..n].copy_from_slice(&b[..n]);
+    tl[..n].copy_from_slice(&b[b.len() - n..]);
+    (b.len(), h1 ^ (h2 >> 33), h2 ^ (h1 >> 31), hd, tl)
+}
+
 fn dims_from_b64(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     b64: &str,
 ) -> Option<(f64, f64)> {
+    if b64.is_empty() {
+        return None;
+    }
+    let (len, h1, h2, hd, tl) = b64_dims_cache_key(b64.as_bytes());
+    let slot = (h1 as usize) & 63;
+    if let Some(hit) = B64_DIMS_TLS_CACHE.with(|c| {
+        let e = &c.borrow()[slot];
+        (e.0 == len && e.1 == h1 && e.2 == h2 && e.3 == hd && e.4 == tl).then_some(e.5)
+    }) {
+        return hit;
+    }
     v8::tc_scope!(let tc, scope);
     let ops = prop_obj(tc, global, "_OPS")?;
     let bv = v8_str(tc, b64);
     let raw = call_method(tc, ops, "op_image_info", &[bv.into()])?;
     let d_obj = crate::webidl::core::v8_util::as_obj_or_parse_json(tc, raw)?;
-    let dw = get_num(tc, d_obj, "width").filter(|&w| w > 0.0)?;
-    let dh = get_num(tc, d_obj, "height").unwrap_or(0.0);
-    Some((dw, dh))
+    let res = get_num(tc, d_obj, "width")
+        .filter(|&w| w > 0.0)
+        .map(|dw| (dw, get_num(tc, d_obj, "height").unwrap_or(0.0)));
+    B64_DIMS_TLS_CACHE.with(|c| c.borrow_mut()[slot] = (len, h1, h2, hd, tl, res));
+    res
 }
 
 pub(super) fn img_owner_iframe_doc<'s>(
@@ -492,11 +529,7 @@ webidl_cb!(pub(crate) fn cb_img_timer_data_blob(scope, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
     let img = idx_obj(scope, ctx, 0)?;
     let st = idx_obj(scope, ctx, 1)?;
-    let full_url = ctx
-        .get_index(scope, 2)
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let full_url = idx_str_lossy(scope, ctx, 2).unwrap_or_default();
     let is_blob = idx_bool(scope, ctx, 3);
     let global = scope.get_current_context().global(scope);
     if !check_img_load_csp(scope, global, img, &full_url, true) {
@@ -505,16 +538,26 @@ webidl_cb!(pub(crate) fn cb_img_timer_data_blob(scope, args) -> Option<()> {
     }
     set_prop_str(scope, st, "currentSrc", &full_url);
     if !is_blob {
-        let dims = if let Ok(decoded) =
+        let fast_b64 = full_url.split('#').next().and_then(|s| {
+            let (m, p) = s.get(..5)?.eq_ignore_ascii_case("data:").then(|| &s[5..])?.split_once(',')?;
+            let meta = diting_dom::data_url::parse_data_url_mime(m);
+            let clean = !p.is_empty() && p.len().is_multiple_of(4) && !p.bytes().any(|b| b == b'%' || b.is_ascii_whitespace() || b == 0x0C);
+            (meta.is_base64 && !meta.mime.eq_ignore_ascii_case("image/svg+xml") && clean).then_some(p)
+        });
+        let dims = if let Some(b64) = fast_b64 {
+            let d = dims_from_b64(scope, global, b64);
+            if let Some((w, h)) = d {
+                set_img_natural_ratio(scope, st, (w > 0.0 && h > 0.0).then_some(w / h));
+            }
+            d
+        } else if let Ok(decoded) =
             diting_dom::data_url::decode_data_url_bounded(&full_url, None)
         {
             if decoded.meta.mime.eq_ignore_ascii_case("image/svg+xml") {
-                if let Some((w, h, ratio)) = parse_svg_intrinsic_info(&decoded.bytes) {
+                parse_svg_intrinsic_info(&decoded.bytes).map(|(w, h, ratio)| {
                     set_img_natural_ratio(scope, st, ratio);
-                    Some((w, h))
-                } else {
-                    None
-                }
+                    (w, h)
+                })
             } else {
                 let d = dims_from_b64(scope, global, &base64_encode_u8(&decoded.bytes));
                 if let Some((w, h)) = d {
@@ -1450,4 +1493,28 @@ pub(crate) fn eval_valid_invalid_pseudo(
         return Some(if want_valid { all_valid } else { !all_valid });
     }
     Some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b64_dims_cache_key_distinguishes_middle_byte_mutations() {
+        let mut a = vec![b'A'; 4096];
+        let mut b = a.clone();
+        b[2048] = b'B';
+        let ka = b64_dims_cache_key(&a);
+        let kb = b64_dims_cache_key(&b);
+        assert_eq!(ka.0, kb.0);
+        assert_eq!(ka.3, kb.3);
+        assert_eq!(ka.4, kb.4);
+        assert_ne!((ka.1, ka.2), (kb.1, kb.2));
+
+        // Tail mutation changes both hash and tail32 guard.
+        a[4095] = b'Z';
+        let kc = b64_dims_cache_key(&a);
+        assert_ne!(kc.4, kb.4);
+        assert_ne!((kc.1, kc.2), (kb.1, kb.2));
+    }
 }

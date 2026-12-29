@@ -705,41 +705,68 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     rctx.set_index(scope, 1, zv);
     rctx.set_index(scope, 7, v8::Boolean::new(scope, false).into());
-    if is_document_render_blocked(scope, global) {
-        if let Some(pending) = idx_map(scope, rctx, 2)
-            && pending.size() > 0 {
-                ensure_raf_scheduled(scope, global);
+    // Fast-skip `<link rel="expect">` render-block check when readyState is
+    // already known to be non-"loading" (avoids `document` + `readyState` lookups).
+    let maybe_loading = {
+        let rs_sym = super::v8_util::priv_key_bytes(scope, b"diting#readyState_val");
+        match global
+            .get_private(scope, rs_sym)
+            .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        {
+            Some(s) => {
+                let mut buf = [0u8; 16];
+                crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut buf)
+                    .is_none_or(|rs| rs == "loading")
             }
+            None => true,
+        }
+    };
+    if maybe_loading && is_document_render_blocked(scope, global) {
+        if let Some(pending) = idx_map(scope, rctx, 2)
+            && pending.size() > 0
+        {
+            ensure_raf_scheduled(scope, global);
+        }
         return None;
     }
-    let global = scope.get_current_context().global(scope);
-    let pk = istr(scope, b"performance");
-    let nk = istr(scope, b"now");
-    let ts = global
-        .get(scope, pk.into())
-        .and_then(as_obj)
-        .and_then(|p| {
-            p.get(scope, nk.into())
-                .and_then(as_fn)
-                .and_then(|f| f.call(scope, p.into(), &[]))
-        })
-        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    let ts: Local<v8::Value> =
+        if let Some(ms) = crate::webidl::perf::perf_api::fast_event_timestamp_now(scope) {
+            v8::Number::new(scope, ms).into()
+        } else {
+            let pk = istr(scope, b"performance");
+            let nk = istr(scope, b"now");
+            global
+                .get(scope, pk.into())
+                .and_then(as_obj)
+                .and_then(|p| {
+                    p.get(scope, nk.into())
+                        .and_then(as_fn)
+                        .and_then(|f| f.call(scope, p.into(), &[]))
+                })
+                .unwrap_or_else(|| v8::Number::new(scope, 0.0).into())
+        };
     rctx.set_index(scope, 5, ts);
     rctx.set_index(scope, 6, v8::Boolean::new(scope, true).into());
     let pending = idx_map(scope, rctx, 2)?;
-    let flat = pending.as_array(scope);
-    let count = flat.length() / 2;
-    let mut fns = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        if let Some(f) = idx_fn(scope, flat, i * 2 + 1) {
-            fns.push(f);
+    let pending_size = pending.size();
+    let mut single_fn: Option<Local<v8::Function>> = None;
+    let mut multi_fns: Vec<Local<v8::Function>> = Vec::new();
+    if pending_size == 1 {
+        let flat = pending.as_array(scope);
+        single_fn = idx_fn(scope, flat, 1);
+        pending.clear();
+    } else if pending_size > 1 {
+        let flat = pending.as_array(scope);
+        let count = flat.length() / 2;
+        multi_fns.reserve(count as usize);
+        for i in 0..count {
+            if let Some(f) = idx_fn(scope, flat, i * 2 + 1) {
+                multi_fns.push(f);
+            }
         }
+        pending.clear();
     }
-    pending.clear();
-    let report_fn =
-        crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:reportUncaughtError");
-    let raf_ts_k = istr(scope, b"diting:raf_ts");
-    let raf_ts_sym = v8::Private::for_api(scope, Some(raf_ts_k));
+    let raf_ts_sym = super::v8_util::priv_key_bytes(scope, b"diting:raf_ts");
     let _ = global.set_private(scope, raf_ts_sym, ts);
     // Advance live CSS `@keyframes` animation clock before rendering callbacks.
     let keep_css_anim_ticking =
@@ -749,29 +776,52 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     crate::webidl::dom::domcore_elem_scroll::cross_frame::clamp_tracked_scrollers_on_frame(
         scope, global,
     );
-    for f in fns {
-        let tc = std::pin::pin!(v8::TryCatch::new(scope));
-        let mut tc = tc.init();
-        let _ = f.call(&tc, global.into(), &[ts]);
-        if tc.has_caught() {
-            let exc = tc.exception();
-            diting_runtime::tc_reset_safe!(tc);
-            if let Some(e) = exc
-                && let Some(rf) = report_fn {
-                    let _ = rf.call(&tc, global.into(), &[e]);
-                }
+    let mut report_fn_cache: Option<Option<Local<v8::Function>>> = None;
+    let mut run_cb = |f: Local<v8::Function>| {
+        let exc = {
+            let tc = std::pin::pin!(v8::TryCatch::new(scope));
+            let mut tc = tc.init();
+            let _ = f.call(&tc, global.into(), &[ts]);
+            if tc.has_caught() {
+                let e = tc.exception();
+                diting_runtime::tc_reset_safe!(tc);
+                e
+            } else {
+                None
+            }
+        };
+        if let Some(e) = exc {
+            let rf = *report_fn_cache.get_or_insert_with(|| {
+                crate::webidl::core::v8_util::priv_get_fn(
+                    scope,
+                    global,
+                    b"diting#g:reportUncaughtError",
+                )
+            });
+            if let Some(rf) = rf {
+                let _ = rf.call(scope, global.into(), &[e]);
+            }
+        }
+    };
+    if let Some(f) = single_fn {
+        run_cb(f);
+    } else {
+        for f in multi_fns {
+            run_cb(f);
         }
     }
     // HTML §6.6.3 "Update the rendering" focus fixup: after this frame's rAF
     // callbacks finish, cascade-check the focused node so a `display: none`
     // transition clears focus before the next frame without breaking same-frame rAFs.
-    if let Some(focused_nid) =
-        crate::dom_direct::with_dom_tree_ref(scope, |h| h.0.focused_node()).flatten()
+    if let Some(focused_nid) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.0.focused_node())
+        .or_else(|| crate::dom_direct::with_dom_tree_ref(scope, |h| h.0.focused_node()))
+        .flatten()
     {
         let _ = crate::layout_host::with_layout_host(scope, |h| {
             h.computed_style_prop(focused_nid.index() as i32, "display")
         });
-        if crate::dom_direct::with_dom_tree_ref(scope, |h| h.0.focused_node())
+        if crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.0.focused_node())
+            .or_else(|| crate::dom_direct::with_dom_tree_ref(scope, |h| h.0.focused_node()))
             .flatten()
             .is_none()
         {

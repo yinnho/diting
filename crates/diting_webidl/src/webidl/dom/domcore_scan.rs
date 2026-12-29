@@ -19,8 +19,17 @@ pub(crate) fn ce_ever_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    crate::dom_core::with_dom_core_ref(scope, |c| {
-        c.ce_observed.borrow().values().any(|m| !m.is_empty()) || !c.ce_state.borrow().is_empty()
+    crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, _, _| {
+        if c.has_ce.get() {
+            return true;
+        }
+        let obs = c.ce_observed.borrow();
+        !obs.is_empty() && obs.values().any(|m| !m.is_empty())
+    })
+    .or_else(|| {
+        crate::dom_core::with_dom_core_ref(scope, |c| {
+            c.has_ce.get() || c.ce_observed.borrow().values().any(|m| !m.is_empty())
+        })
     })
     .unwrap_or_else(|| priv_get_bool(scope, global, b"diting#g:ceEver"))
 }
@@ -192,24 +201,27 @@ pub(crate) fn post_remove_scan_reactions_ex(
     bits: i32,
     is_elem_known: bool,
 ) {
-    if let Some(sc) = scan {
-        let is_text_or_comment = as_obj(node_w)
+    let is_text_or_comment = !is_elem_known
+        && as_obj(node_w)
             .and_then(crate::dom_wrapper::dom_node_brand_fast)
             .is_some_and(|b| {
                 (b & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
                     != 0
             });
+    let mut ce_ever_cached: Option<bool> = None;
+    if let Some(sc) = scan {
         if !is_text_or_comment {
-            let ce_active = (bits & 0x080) == 0 && ce_ever_fast(scope, global);
-            let root_nid = as_obj(node_w)
-                .and_then(|no| {
-                    crate::dom_wrapper::dom_node_nid_and_brand_fast(no)
-                        .map(|(n, _)| n)
-                        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, no))
-                })
-                .filter(|&n| n >= 0);
+            let ce_active = (bits & 0x080) == 0
+                && *ce_ever_cached.get_or_insert_with(|| ce_ever_fast(scope, global));
             let need_prune =
                 if crate::webidl::iframe::iframe_context::has_registered_frames_fast(scope) {
+                    let root_nid = as_obj(node_w)
+                        .and_then(|no| {
+                            crate::dom_wrapper::dom_node_nid_and_brand_fast(no)
+                                .map(|(n, _)| n)
+                                .or_else(|| crate::dom_wrapper::dom_node_nid(scope, no))
+                        })
+                        .filter(|&n| n >= 0);
                     crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
                         scope, root_nid, None,
                     )
@@ -241,21 +253,30 @@ pub(crate) fn post_remove_scan_reactions_ex(
                 let _ = call_global(scope, global, "_namedDelta", &[nd]);
             }
         }
-    } else {
+    } else if !is_text_or_comment
+        && *ce_ever_cached.get_or_insert_with(|| ce_ever_fast(scope, global))
+    {
         let nv: Local<v8::Value> = v8::null(scope).into();
         let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[node_w, nv]);
     }
+    if is_text_or_comment {
+        return;
+    }
     let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
-    crate::webidl::anim::anim_lifecycle::cancel_anims_and_transitions_direct(
-        scope,
-        global,
-        anim_st,
-        node_w,
-        scan,
-        bits,
-        is_elem_known,
-    );
-    crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, node_w);
+    if anim_st.is_none() || has_active_anims_or_transitions(scope, anim_st) {
+        crate::webidl::anim::anim_lifecycle::cancel_anims_and_transitions_direct(
+            scope,
+            global,
+            anim_st,
+            node_w,
+            scan,
+            bits,
+            is_elem_known,
+        );
+    }
+    if *ce_ever_cached.get_or_insert_with(|| ce_ever_fast(scope, global)) {
+        crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, node_w);
+    }
     if (bits & 0x8000) != 0
         && let Some(no) = as_obj(node_w)
     {
@@ -981,6 +1002,7 @@ pub(crate) fn finish_text_content_remove_native(
         let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
         let need_anim = has_active_anims_or_transitions(scope, anim_st);
         let has_frame = !payload.e.is_empty()
+            && crate::webidl::iframe::iframe_context::has_registered_frames_fast(scope)
             && crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
                 scope,
                 Some(cid),
@@ -1005,9 +1027,29 @@ pub(crate) fn finish_text_content_remove_native(
     }
 }
 
-/// Pure-Rust post-removal pipeline for `Node.prototype.removeChild`: avoids
-/// allocating a 14-property V8 `DomScanPayload` object and JS `querySelectorAll`
-/// radio scan whenever `payload.bits() == 0` and no frame/CE/animation is active.
+/// Build a minimal null-prototype `{ e: [nid, ...] }` scan object on demand
+/// ONLY when removing a registered frame or canceling active animations/transitions.
+fn build_minimal_e_scan<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    e_nids: &[i32],
+) -> Local<'s, v8::Object> {
+    let arr = v8::Array::new(scope, e_nids.len() as i32);
+    for (i, &nid) in e_nids.iter().enumerate() {
+        let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
+        arr.set_index(scope, i as u32, nv);
+    }
+    let null_p: Local<v8::Value> = v8::null(scope).into();
+    let names: [Local<v8::Name>; 1] = [istr(scope, b"e").into()];
+    let vals: [Local<v8::Value>; 1] = [arr.into()];
+    v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals)
+}
+
+/// Unified pure-Rust post-removal pipeline for `Node.prototype.removeChild`:
+/// handles ALL removal bits (`mo`, `ce`, `nd`, `select_parent`, `has_base`,
+/// `has_dialog`, `has_link`, `has_details`) directly without ever calling
+/// `encode_dom_scan_payload`, avoids `post_remove_scan_reactions_ex` overhead,
+/// and short-circuits quiescent frames, custom elements, FACE, animations,
+/// dialogs, textareas, and radio scans.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_remove_child_native(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1024,111 +1066,106 @@ pub(crate) fn finish_remove_child_native(
 ) {
     let c_v: Local<v8::Value> = c.into();
     let bits = payload.bits();
-    let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
-    if (bits & !(0x400 | 0x080)) == 0 && !has_active_anims_or_transitions(scope, anim_st) {
-        let has_frame = !payload.e.is_empty()
-            && crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
-                scope,
-                Some(c_nid),
-                Some(&payload.e),
-            );
-        if !has_frame {
-            let has_ce_bits = (bits & 0x080) != 0;
-            let check_ce = !has_ce_bits && ce_ever_fast(scope, global);
-            let has_ce = if check_ce {
-                subtree_has_frame_or_ce_by_nid(scope, c_nid).1
-            } else {
-                false
-            };
-            if has_ce_bits {
-                let ce_arr = v8::Array::new(scope, payload.ce.len() as i32);
-                for (i, &(nid, _)) in payload.ce.iter().enumerate() {
-                    let nv = v8::Integer::new(scope, nid);
-                    ce_arr.set_index(scope, i as u32, nv.into());
-                }
-                let ce_scan = v8::Object::new(scope);
-                let ck = istr(scope, b"ce");
-                let _ = ce_scan.set(scope, ck.into(), ce_arr.into());
-                let _ = call_global(
-                    scope,
-                    global,
-                    "__disconnectCustomElementsIn",
-                    &[c_v, ce_scan.into()],
-                );
-            } else if check_ce && has_ce {
-                let nv: Local<v8::Value> = v8::null(scope).into();
-                let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[c_v, nv]);
-            }
-            if c_is_elem {
-                crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, c_v);
-            }
-            let has_fs = crate::dom_wrapper::cached_main_doc_fast(scope).is_none_or(|d| {
-                crate::webidl::core::v8_util::priv_get(scope, d, b"diting#d:fullscreenEl")
-                    .is_some_and(|v| v.is_object())
-            });
-            if has_fs
-                || crate::webidl::core::v8_util::priv_get_arr(
-                    scope,
-                    global,
-                    b"diting#g:openCloseables",
-                )
-                .is_some_and(|a| a.length() > 0)
-                || crate::webidl::core::v8_util::priv_get_arr(
-                    scope,
-                    global,
-                    b"diting#g:modalDialogs",
-                )
-                .is_some_and(|a| a.length() > 0)
-            {
-                crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
-            }
-            let c_tag_id = if c_brand != 0 {
-                crate::dom_wrapper::dom_brand_tag_id(c_brand)
-            } else {
-                0
-            };
-            if c_is_elem
-                && (c_tag_id == crate::dom_wrapper::HTML_TAG_STYLE
-                    || (c_tag_id == 0
-                        && super::domcore_node::elem_special_kind(scope, global, sr_arr, c)
-                            == super::domcore_node::ELEM_KIND_STYLE))
-            {
-                crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, c);
-            }
-            if this_kind == super::domcore_node::ELEM_KIND_STYLE {
-                crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, this);
-            }
-            if this_tag_id == 0 || this_tag_id == 15 {
-                crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
-                    scope, this, false,
-                );
-            }
-            let skip_radio_walk = payload.e.len() <= 1
-                && c_tag_id != 0
-                && c_tag_id != crate::dom_wrapper::HTML_TAG_INPUT;
-            if c_is_elem && !skip_radio_walk && subtree_has_radio_form_input(scope, c_nid) {
-                crate::webidl::html::forms_act::enforce_radio_group_on_subtree_remove(scope, c);
-            }
-            if !matches!(
-                crate::dom_wrapper::cached_realm_doc_flags(scope),
-                Some((0, _))
-            ) {
-                super::named_access::sync_node_non_main_doc_for_children(scope, this, &[c]);
-            }
-            return;
-        }
-    }
-    let scan_v = super::dom_tokens_life::encode_dom_scan_payload(scope, payload, 2);
-    let scan_ok = Local::<v8::Object>::try_from(scan_v).ok();
     if (bits & 0x004) != 0 {
         let _ = call_global(scope, global, "__moArm", &[]);
     }
-    post_remove_scan_reactions_ex(scope, global, sr_arr, c_v, scan_ok, bits, c_is_elem);
-    crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(scope, this, false);
-    if c_is_elem {
+    let has_frame = !payload.e.is_empty()
+        && crate::webidl::iframe::iframe_context::has_registered_frames_fast(scope)
+        && crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
+            scope,
+            Some(c_nid),
+            Some(&payload.e),
+        );
+    let anim_st = if c_is_elem {
+        sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr)
+    } else {
+        None
+    };
+    let need_anim = c_is_elem && has_active_anims_or_transitions(scope, anim_st);
+    let min_e_scan = if has_frame || (need_anim && (bits & 0x400) != 0) {
+        Some(build_minimal_e_scan(scope, &payload.e))
+    } else {
+        None
+    };
+    if has_frame && let Some(sc) = min_e_scan {
+        crate::webidl::iframe::iframe_registry::prune_removed_frames_direct(
+            scope, global, sr_arr, sc,
+        );
+    }
+    let has_ce_bits = (bits & 0x080) != 0;
+    let ce_ever = if c_is_elem || has_ce_bits {
+        ce_ever_fast(scope, global)
+    } else {
+        false
+    };
+    if has_ce_bits {
+        let ce_arr = v8::Array::new(scope, payload.ce.len() as i32);
+        for (i, &(nid, _)) in payload.ce.iter().enumerate() {
+            let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
+            ce_arr.set_index(scope, i as u32, nv);
+        }
+        let null_p: Local<v8::Value> = v8::null(scope).into();
+        let names: [Local<v8::Name>; 1] = [istr(scope, b"ce").into()];
+        let vals: [Local<v8::Value>; 1] = [ce_arr.into()];
+        let ce_scan = v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals);
+        let _ = call_global(
+            scope,
+            global,
+            "__disconnectCustomElementsIn",
+            &[c_v, ce_scan.into()],
+        );
+    } else if ce_ever && !payload.e.is_empty() && subtree_has_frame_or_ce_by_nid(scope, c_nid).1 {
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[c_v, nv]);
+    }
+    if !payload.nd.is_empty() {
+        let nd_arr = v8::Array::new(scope, payload.nd.len() as i32);
+        for (i, name) in payload.nd.iter().enumerate() {
+            let s = v8_str(scope, name);
+            nd_arr.set_index(scope, i as u32, s.into());
+        }
+        let _ = call_global(scope, global, "_namedDelta", &[nd_arr.into()]);
+    }
+    if need_anim {
+        crate::webidl::anim::anim_lifecycle::cancel_anims_and_transitions_direct(
+            scope, global, anim_st, c_v, min_e_scan, bits, c_is_elem,
+        );
+    }
+    if c_is_elem && ce_ever {
+        crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, c_v);
+    }
+    if (bits & 0x8000) != 0 {
+        super::dom_shims_events::on_details_inserted_subtree(scope, global, c, false);
+    }
+    if this_tag_id == 0 || this_tag_id == 15 {
+        crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
+            scope, this, false,
+        );
+    }
+    let c_tag_id = if c_brand != 0 {
+        crate::dom_wrapper::dom_brand_tag_id(c_brand)
+    } else {
+        0
+    };
+    let skip_radio_walk =
+        payload.e.len() <= 1 && c_tag_id != 0 && c_tag_id != crate::dom_wrapper::HTML_TAG_INPUT;
+    if c_is_elem && !skip_radio_walk && subtree_has_radio_form_input(scope, c_nid) {
         crate::webidl::html::forms_act::enforce_radio_group_on_subtree_remove(scope, c);
     }
-    crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
+    if c_is_elem {
+        let has_fs = crate::dom_wrapper::cached_main_doc_fast(scope).is_none_or(|d| {
+            crate::webidl::core::v8_util::priv_get(scope, d, b"diting#d:fullscreenEl")
+                .is_some_and(|v| v.is_object())
+        });
+        if has_fs
+            || crate::webidl::core::v8_util::priv_get_arr(scope, global, b"diting#g:openCloseables")
+                .is_some_and(|a| a.length() > 0)
+            || crate::webidl::core::v8_util::priv_get_arr(scope, global, b"diting#g:modalDialogs")
+                .is_some_and(|a| a.length() > 0)
+        {
+            crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
+        }
+    }
     if (bits & 0x800) != 0 {
         crate::webidl::html::html_controls_sel::maybe_ask_select_reset(scope, global, this, None);
     }
@@ -1142,15 +1179,22 @@ pub(crate) fn finish_remove_child_native(
         crate::webidl::cssom::css_state::on_link_removed(scope, global, c);
     }
     if c_is_elem
-        && super::domcore_node::elem_special_kind(scope, global, sr_arr, c)
-            == super::domcore_node::ELEM_KIND_STYLE
+        && (c_tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+            || (c_tag_id == 0
+                && super::domcore_node::elem_special_kind(scope, global, sr_arr, c)
+                    == super::domcore_node::ELEM_KIND_STYLE))
     {
         crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, c);
     }
     if this_kind == super::domcore_node::ELEM_KIND_STYLE {
         crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, this);
     }
-    super::named_access::sync_node_non_main_doc_for_children(scope, this, &[c]);
+    if !matches!(
+        crate::dom_wrapper::cached_realm_doc_flags(scope),
+        Some((0, _))
+    ) {
+        super::named_access::sync_node_non_main_doc_for_children(scope, this, &[c]);
+    }
 }
 
 /// Bulk-append all plain children of a native `DocumentFragment` (`cnid`) into

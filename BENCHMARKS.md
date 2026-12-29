@@ -35,7 +35,8 @@ Measured independently by the [WebStone](https://webstone.lexmount.io/?track=web
 
 | Engine / Version | Score | Wall Time / Geomean | RSS | Notes |
 | --- | ---: | ---: | ---: | --- |
-| **Diting `main` (Wave 6, 4 iters)** | **18.19** (peak **18.66**) | **55.02 ms** geomean | **425.0 MB** end RSS | **`5.96×`** vs. `v0.22.0`, **`12.46×`** vs. `v0.20.0`, **`-72.6%`** RSS vs. headless Chrome (`ExactAttrCache`, single-pass wrapper GC, zero-leak iframe/stylesheet teardown, V8 Fast API) |
+| **Diting `main` (Wave 8, 4 iters)** | **20.28** best 4-iter (**19.95** 5-run mean, **20.41** peak) | **49.32 ms** geomean (`9.13 s` wall) | **388–404 MB** end RSS | **`6.65×`** vs. `v0.22.0`, **`13.89×`** vs. `v0.20.0`, **`-73.9%`–`-75.0%`** RSS vs. headless Chrome (iframe/ESM V8 bytecode code cache, `FreeSlotBitmap` O(1) slot reuse, single-field `HTMLCollection` cache, scoped `STATE_KIND_LIVE` & connected-shadow sheet cache, prefix-only `image_info` sniff, direct Rust `focus()` scroll, hybrid static `NodeList`) |
+| Diting `main` (Wave 6, 4 iters) | 18.19 (peak 18.66) | 55.02 ms geomean | 425.0 MB end RSS | `5.96×` vs. `v0.22.0`, `-72.6%` RSS vs. headless Chrome (`ExactAttrCache`, single-pass wrapper GC, zero-leak iframe/stylesheet teardown, V8 Fast API) |
 | Diting `v0.22.0` (3 iters) | **3.05** | 37.55 s wall | 723.7 MB peak | `+22.5%` vs. `v0.21.0`, `+108.9%` vs. `v0.20.0` |
 | Diting `v0.21.0` (3 iters) | 2.49 | 48.09 s wall | 747.8 MB peak | Eliminated iframe GC retention leak (`Editor-CodeMirror` 10.05×) |
 | Diting `v0.20.0` (3 iters) | 1.46 | 83.64 s wall | 1,868.9 MB peak | Initial baseline |

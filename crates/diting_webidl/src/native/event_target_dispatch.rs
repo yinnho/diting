@@ -9,7 +9,7 @@ use super::event_target::{
     throw_type,
 };
 use super::event_target_cdp::maybe_pause_event_listener;
-use crate::webidl::core::v8_util::{istr, priv_get_bool};
+use crate::webidl::core::v8_util::{as_fn, as_obj, istr, priv_get_bool, prop_bool};
 use crate::webidl::dom::event_hooks::{self, PathTargetKind};
 use crate::webidl::iframe::iframe_context as ictx;
 use v8::Local;
@@ -22,8 +22,8 @@ use super::event::{
     S_WAS_DISPATCHED, state_of,
 };
 use super::event_target_shadow::{
-    ActiveCheckCache, ActivePathGuard, LazyPath, build_fast_event_path, dispatch_shadow,
-    resolve_lazy_target,
+    ActiveCheckCache, ActivePathGuard, FastEventPath, LazyPath, build_fast_event_path,
+    dispatch_shadow, resolve_lazy_target,
 };
 
 /// A branded event, viewed as its state array. Invariants are event.rs':
@@ -39,13 +39,10 @@ impl<'a> EventView<'a> {
         obj: Local<'a, v8::Object>,
         key: Local<'a, v8::Private>,
     ) -> Option<Self> {
-        if let Some(st) = obj
-            .get_private(scope, key)
+        obj.get_private(scope, key)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            return Some(EventView { obj, st });
-        }
-        state_of(scope, obj).map(|st| EventView { obj, st })
+            .or_else(|| state_of(scope, obj))
+            .map(|st| EventView { obj, st })
     }
     pub(super) fn get(&self, scope: &mut v8::PinScope<'a, '_>, i: u32) -> Local<'a, v8::Value> {
         self.st
@@ -103,9 +100,8 @@ fn stamp_caught_err_loc<'a>(
         private(scope, "diting#err_line"),
         private(scope, "diting#err_col"),
     );
-    let (lv, cv) = (v8::Integer::new(scope, line), v8::Integer::new(scope, col));
-    let _ = err_obj.set_private(scope, lk, lv.into());
-    let _ = err_obj.set_private(scope, ck, cv.into());
+    let _ = err_obj.set_private(scope, lk, v8::Integer::new(scope, line).into());
+    let _ = err_obj.set_private(scope, ck, v8::Integer::new(scope, col).into());
 }
 
 #[inline]
@@ -180,10 +176,10 @@ fn call_listener_cb<'a>(
     ev: &EventView<'a>,
     cb: Local<'a, v8::Value>,
     cb_iwin: Option<Local<'a, v8::Object>>,
-    is_on_prop: bool,
-    is_beforeunload: bool,
-    same_realm: bool,
+    flags: u8,
 ) -> CbOutcome {
+    let (is_on_prop, is_beforeunload, same_realm) =
+        ((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0);
     v8::tc_scope!(let tc, scope);
     let (recv, evv): (Local<v8::Value>, Local<v8::Value>) = (target.into(), ev.obj.into());
     let mut missing_ctx = None;
@@ -195,10 +191,7 @@ fn call_listener_cb<'a>(
         }
     } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
         let k = istr(tc, b"handleEvent");
-        if let Some(hf) = o
-            .get(tc, k.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(hf) = o.get(tc, k.into()).and_then(as_fn) {
             maybe_pause_event_listener(tc, target, ctx.ty, cb);
             diting_runtime::vm::without_cdp_bridge_privileged(|| {
                 hf.call(tc, o.into(), &[evv]);
@@ -244,17 +237,13 @@ fn mql_owner_type_error<'a>(
     m: Local<'a, v8::String>,
 ) -> Option<Local<'a, v8::Value>> {
     let w = crate::webidl::core::v8_util::priv_get(tc, target, b"diting#mql:ownerWin")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(as_obj)?;
     let raw_w = ictx::unwrap_iframe_win(tc, w);
     let g = ictx::existing_child_global_for_win(tc, raw_w)
         .or_else(|| ictx::child_global_for_win(tc, global, raw_w))
         .unwrap_or(w);
-    let tk = istr(tc, b"TypeError");
-    let te = g
-        .get(tc, tk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    te.new_instance(tc, &[m.into()])
-        .map(Local::<v8::Value>::from)
+    let te = g.get(tc, istr(tc, b"TypeError").into()).and_then(as_fn)?;
+    te.new_instance(tc, &[m.into()]).map(Into::into)
 }
 
 fn report<'a>(
@@ -298,9 +287,9 @@ fn activate_window_user_activation(
         let Some(win) = cur else { break };
         if let Some(ua) = win
             .get(scope, nav_k.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|nav| nav.get(scope, ua_k.into()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             let _ = ua.set(scope, hba_k.into(), tr);
             let _ = ua.set(scope, ia_k.into(), tr);
@@ -310,7 +299,7 @@ fn activate_window_user_activation(
         }
         let next = win
             .get(scope, par_k.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .filter(|p| !p.strict_equals(win.into()));
         cur = next.or(Some(global));
     }
@@ -324,7 +313,7 @@ fn is_error_event_obj(
     let (ek, pk) = (istr(scope, b"ErrorEvent"), istr(scope, b"prototype"));
     let Some(ee_proto) = global
         .get(scope, ek.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|c| c.get(scope, pk.into()))
     else {
         return false;
@@ -335,9 +324,7 @@ fn is_error_event_obj(
         if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, ee_proto) {
             return true;
         }
-        cur = Local::<v8::Object>::try_from(p)
-            .ok()
-            .and_then(|o| o.get_prototype(scope));
+        cur = as_obj(p).and_then(|o| o.get_prototype(scope));
     }
     false
 }
@@ -350,17 +337,17 @@ fn call_on_error_5args<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let empty: Local<v8::Value> = s(tc, "").into();
     let zero: Local<v8::Value> = v8::Integer::new(tc, 0).into();
-    let get_or = |k: &[u8], def: Local<'s, v8::Value>| {
-        let ks = istr(tc, k);
-        evo.get(tc, ks.into()).unwrap_or(def)
-    };
-    let msg = get_or(b"message", empty);
-    let file = get_or(b"filename", empty);
-    let line = get_or(b"lineno", zero);
-    let col = get_or(b"colno", zero);
     let nul: Local<v8::Value> = v8::null(tc).into();
-    let err = get_or(b"error", nul);
-    handler.call(tc, target.into(), &[msg, file, line, col, err])
+    let get_or =
+        |k: &[u8], def: Local<'s, v8::Value>| evo.get(tc, istr(tc, k).into()).unwrap_or(def);
+    let args = [
+        get_or(b"message", empty),
+        get_or(b"filename", empty),
+        get_or(b"lineno", zero),
+        get_or(b"colno", zero),
+        get_or(b"error", nul),
+    ];
+    handler.call(tc, target.into(), &args)
 }
 
 fn push_cb_win_event<'s>(
@@ -379,11 +366,10 @@ fn push_cb_win_event<'s>(
     } else {
         evo.into()
     };
-    if prev.strict_equals(next) {
-        return None;
-    }
-    let _ = ev_win.set_private(scope, ctx.cur_ev_priv, next);
-    Some((ev_win, prev))
+    (!prev.strict_equals(next)).then(|| {
+        let _ = ev_win.set_private(scope, ctx.cur_ev_priv, next);
+        (ev_win, prev)
+    })
 }
 
 fn restore_cb_win_event(
@@ -479,13 +465,13 @@ fn inline_handler_key_fast(ty_s: &str) -> Option<Cow<'static, str>> {
 }
 
 fn legacy_event_type_alias(ty: &str) -> Option<&'static str> {
-    match ty {
-        "animationstart" => Some("webkitAnimationStart"),
-        "animationiteration" => Some("webkitAnimationIteration"),
-        "animationend" => Some("webkitAnimationEnd"),
-        "transitionend" => Some("webkitTransitionEnd"),
-        _ => None,
-    }
+    Some(match ty {
+        "animationstart" => "webkitAnimationStart",
+        "animationiteration" => "webkitAnimationIteration",
+        "animationend" => "webkitAnimationEnd",
+        "transitionend" => "webkitTransitionEnd",
+        _ => return None,
+    })
 }
 
 fn apply_on_prop_return<'a>(
@@ -567,6 +553,79 @@ pub(super) struct DispatchCtx<'a, 's> {
     pub(super) has_win_event: bool,
     pub(super) has_iframes: bool,
     pub(super) has_stamped_incumbent: bool,
+    pub(super) has_membrane: bool,
+}
+
+struct RunState<'a, 'b, 'p> {
+    lazy_path: &'b mut LazyPath<'a, 'p>,
+    host_empty_stack: &'b mut Option<bool>,
+    active_cache: &'b mut ActiveCheckCache<'a>,
+    any_listener_ran: &'b mut bool,
+}
+
+enum ListLookupCache<'a, 'b> {
+    None,
+    Record(&'b mut Option<Local<'a, v8::Array>>, &'b mut bool),
+    Reuse(Option<Local<'a, v8::Array>>),
+}
+
+#[inline]
+fn lookup_iframe_win_fallback_fast<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    global: Local<'a, v8::Object>,
+    raw_iwin: Local<'a, v8::Object>,
+    ty_str: &str,
+    on_key: Option<&str>,
+) -> Option<Local<'a, v8::Function>> {
+    let key = on_key?;
+    if ty_str == "error"
+        && (priv_get_bool(scope, global, b"diting#g:reporting")
+            || prop_bool(scope, raw_iwin, "_ditingIframeReportingError"))
+    {
+        return None;
+    }
+    let ks = if key.is_ascii() {
+        istr(scope, key.as_bytes())
+    } else {
+        s(scope, key)
+    };
+    let own_fn = |sc: &mut v8::PinScope<'a, '_>, o: Local<'a, v8::Object>| {
+        o.get(sc, ks.into())
+            .and_then(as_fn)
+            .filter(|_| o.has_own_property(sc, ks.into()) == Some(true))
+    };
+    let fo_pk = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#frameOn");
+    if let Some(m) = raw_iwin.get_private(scope, fo_pk).and_then(as_obj)
+        && let Some(f) = own_fn(scope, m)
+    {
+        return Some(f);
+    }
+    let wh_k = istr(scope, b"__windowOnHandlers");
+    if let Some(st) = raw_iwin
+        .get(scope, wh_k.into())
+        .and_then(as_obj)
+        .filter(|_| raw_iwin.has_own_property(scope, wh_k.into()) == Some(true))
+        && let Some(f) = own_fn(scope, st)
+    {
+        return Some(f);
+    }
+    (!crate::webidl::dom::events_handlers::is_window_event_name(ty_str))
+        .then(|| own_fn(scope, raw_iwin))
+        .flatten()
+}
+
+#[inline]
+fn call_hook_noarg<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    h: Option<Local<'a, v8::Object>>,
+    name: &str,
+) {
+    if let Some(h) = h
+        && let Some(f) = hook_fn(scope, h, name)
+    {
+        let u = v8::undefined(scope);
+        f.call(scope, u.into(), &[]);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -587,11 +646,11 @@ pub(super) fn invoke<'a>(
     ev: &EventView<'a>,
     target: Local<'a, v8::Object>,
     kind: PathTargetKind<'a>,
-    retargeted_target: Option<Local<'a, v8::Object>>,
-    cur_scope_root_nid: i32,
+    retargeted: Option<Local<'a, v8::Object>>,
+    scope_root: i32,
     lazy_path: &mut LazyPath<'a, '_>,
     phase: i32,
-    capture_pass: bool,
+    capture: bool,
     hide_win_event: bool,
     host_empty_stack: &mut Option<bool>,
     active_cache: &mut ActiveCheckCache<'a>,
@@ -600,22 +659,30 @@ pub(super) fn invoke<'a>(
     let step = InvokeStep {
         target,
         kind,
-        retargeted: retargeted_target,
-        scope_root: cur_scope_root_nid,
+        retargeted,
+        scope_root,
         phase,
-        capture: capture_pass,
+        capture,
         hide_win_event,
     };
-    let found = invoke_for_type(
-        scope,
-        ctx,
-        ev,
-        step,
+    let mut run = RunState {
         lazy_path,
         host_empty_stack,
         active_cache,
         any_listener_ran,
-    );
+    };
+    invoke_with_cache(scope, ctx, ev, step, &mut run, ListLookupCache::None);
+}
+
+fn invoke_with_cache<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    ctx: DispatchCtx<'a, '_>,
+    ev: &EventView<'a>,
+    step: InvokeStep<'a>,
+    run: &mut RunState<'a, '_, '_>,
+    list_cache: ListLookupCache<'a, '_>,
+) {
+    let found = invoke_for_type(scope, ctx, ev, step, run, list_cache);
     if !found
         && let Some(legacy) = legacy_event_type_alias(ctx.ty_s)
         && ev.truthy(scope, S_TRUSTED)
@@ -630,71 +697,81 @@ pub(super) fn invoke<'a>(
             ..ctx
         };
         ev.set(scope, S_TYPE, legacy_ty.into());
-        let _ = invoke_for_type(
-            scope,
-            legacy_ctx,
-            ev,
-            step,
-            lazy_path,
-            host_empty_stack,
-            active_cache,
-            any_listener_ran,
-        );
+        let _ = invoke_for_type(scope, legacy_ctx, ev, step, run, ListLookupCache::None);
         ev.set(scope, S_TYPE, ctx.ty.into());
     }
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn invoke_for_type<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     ctx: DispatchCtx<'a, '_>,
     ev: &EventView<'a>,
     step: InvokeStep<'a>,
-    lazy_path: &mut LazyPath<'a, '_>,
-    host_empty_stack: &mut Option<bool>,
-    active_cache: &mut ActiveCheckCache<'a>,
-    any_listener_ran: &mut bool,
+    run: &mut RunState<'a, '_, '_>,
+    list_cache: ListLookupCache<'a, '_>,
 ) -> bool {
     let (target, kind, capture_pass) = (step.target, step.kind, step.capture);
     let (global_for_ty, h, ty, ty_str, on_key) = (ctx.global, ctx.h, ctx.ty, ctx.ty_s, ctx.on_key);
     let (native_hooks, has_iframes) = (ctx.native_hooks, ctx.has_iframes);
-    let st_opt = if !target.is_proxy()
-        && (matches!(kind, PathTargetKind::MainWin)
-            || crate::dom_wrapper::dom_node_brand_fast(target).is_some())
-    {
-        target
-            .get_private(scope, ctx.et_listeners_priv)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    } else {
-        store(scope, target, false)
+    let l = match list_cache {
+        ListLookupCache::Reuse(cached) => cached,
+        mut mode => {
+            let st_opt = if (!target.is_proxy()
+                && (matches!(
+                    kind,
+                    PathTargetKind::MainWin | PathTargetKind::MainDoc | PathTargetKind::IframeDoc
+                ) || crate::dom_wrapper::dom_node_brand_fast(target).is_some()))
+                || (!ctx.has_membrane && matches!(kind, PathTargetKind::IframeWin(_)))
+            {
+                target
+                    .get_private(scope, ctx.et_listeners_priv)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            } else {
+                store(scope, target, false)
+            };
+            let found_l = st_opt.and_then(|st| list(scope, st, ty, false));
+            if let ListLookupCache::Record(slot, is_empty) = &mut mode {
+                if found_l.as_ref().is_none_or(|a| a.length() == 0) {
+                    **is_empty = true;
+                } else {
+                    **slot = found_l;
+                }
+            }
+            found_l
+        }
     };
-    let l = st_opt.and_then(|st| list(scope, st, ty, false));
-    // Fast bailout before reading listener entries or touching S_TARGET/S_PATH
-    // when this target has zero listeners for `ty` in this pass.
     let n_listeners = l.map_or(0, |arr| arr.length());
     if capture_pass && n_listeners == 0 {
         return false;
     }
     let legacy_on_handler = ty_str == "error"
         && (matches!(kind, PathTargetKind::MainWin) || target.strict_equals(global_for_ty.into()));
-    let skip_fallback_handler = capture_pass
-        || (native_hooks
-            && !legacy_on_handler
-            && skip_fallback_handler_fast(
+    let mut pre_fallback_handler: Option<Local<'a, v8::Function>> = None;
+    let skip_fallback_handler = if capture_pass {
+        true
+    } else if native_hooks && !legacy_on_handler {
+        if let PathTargetKind::IframeWin(raw_iwin) = kind {
+            pre_fallback_handler =
+                lookup_iframe_win_fallback_fast(scope, global_for_ty, raw_iwin, ty_str, on_key);
+            pre_fallback_handler.is_none()
+        } else {
+            skip_fallback_handler_fast(
                 scope,
                 global_for_ty,
                 target,
                 ty_str,
                 on_key,
                 kind,
-                *any_listener_ran,
-            ));
+                *run.any_listener_ran,
+            )
+        }
+    } else {
+        false
+    };
     if n_listeners == 0 && skip_fallback_handler {
         return false;
     }
-    // Spec: iterate a snapshot; listeners added during the walk do not run,
-    // removed ones (flag) are skipped. Inline stack storage for <= 4 listeners.
     let (snapshot, first_entry_verified) = match l {
         Some(l) if n_listeners > 0 => {
             let Some(res) =
@@ -722,13 +799,12 @@ fn invoke_for_type<'a>(
     if let Some(rt) = step.retargeted {
         ev.set(scope, S_TARGET, rt.into());
     }
-    lazy_path.materialize_for(scope, ev, target, step.scope_root);
+    run.lazy_path
+        .materialize_for(scope, ev, target, step.scope_root);
     ev.set_phase(scope, step.phase, target.into());
     let is_beforeunload = ty_str == "beforeunload";
     let mut found_listener = false;
     let mut inc_priv: Option<Local<'a, v8::Private>> = None;
-    // Fallback for event handler IDL attributes (`target.onfoo` or inline
-    // HTML attributes) that were not registered via `sync_on_handler_listener`.
     if !skip_fallback_handler && !ev.truthy(scope, S_IMMEDIATE) {
         let has_synced_on_prop = !legacy_on_handler
             && snap_slice
@@ -736,6 +812,8 @@ fn invoke_for_type<'a>(
                 .any(|&(e, f)| f < 0 && flag(scope, e, E_ON_PROP) && !flag(scope, e, E_REMOVED));
         let fallback_handler = if has_synced_on_prop {
             None
+        } else if pre_fallback_handler.is_some() {
+            pre_fallback_handler
         } else if native_hooks {
             event_hooks::eh_lookup_handler_direct(
                 scope,
@@ -744,7 +822,7 @@ fn invoke_for_type<'a>(
                 ty_str,
                 on_key,
                 kind,
-                *any_listener_ran,
+                *run.any_listener_ran,
                 ctx.all_targets_fully_active,
             )
         } else {
@@ -768,9 +846,9 @@ fn invoke_for_type<'a>(
                 .then(|| ictx::object_iframe_win(scope, global_for_ty, handler.into()))
                 .flatten();
             let handler_active = !has_iframes
-                || (active_cache.check_target(scope, global_for_ty, target)
+                || (run.active_cache.check_target(scope, global_for_ty, target)
                     && handler_iwin
-                        .is_none_or(|cw| active_cache.check_cb_win(scope, global_for_ty, cw)));
+                        .is_none_or(|cw| run.active_cache.check_cb_win(scope, global_for_ty, cw)));
             if handler_active {
                 let inc_override = handler_incumbent(scope, handler.into(), target);
                 let global = global_for_ty;
@@ -788,8 +866,8 @@ fn invoke_for_type<'a>(
                             handler.call(tc, target.into(), &[evv])
                         }
                     });
-                    *any_listener_ran = true;
-                    active_cache.invalidate();
+                    *run.any_listener_ran = true;
+                    run.active_cache.invalidate();
                     if let Some(r) = ret {
                         if use_5args {
                             if r.is_true()
@@ -821,13 +899,10 @@ fn invoke_for_type<'a>(
     }
     if native_hooks {
         event_hooks::eh_enter_direct(scope, global_for_ty);
-    } else if let Some(h) = h
-        && let Some(f) = hook_fn(scope, h, "enter")
-    {
-        let u = v8::undefined(scope);
-        f.call(scope, u.into(), &[]);
+    } else {
+        call_hook_noarg(scope, h, "enter");
     }
-    let need_host_mt_checkpoint = *host_empty_stack.get_or_insert_with(|| {
+    let need_host_mt_checkpoint = *run.host_empty_stack.get_or_insert_with(|| {
         !scope.is_execution_terminating()
             && v8::StackTrace::current_stack_trace(scope, 1)
                 .is_none_or(|st| st.get_frame_count() == 0)
@@ -843,17 +918,17 @@ fn invoke_for_type<'a>(
         let (is_on_prop, is_once, passive, has_inc) = if f >= 0 {
             let removed = (f & F_REMOVED) != 0
                 || ((entry_idx > 0 || !skip_fallback_handler)
-                    && *any_listener_ran
+                    && *run.any_listener_ran
                     && flag(scope, e, E_REMOVED));
             if removed || ((f & F_CAPTURE) != 0) != capture_pass {
                 continue;
             }
-            (
-                false,
+            let (once, pas, inc) = (
                 (f & F_ONCE) != 0,
                 (f & F_PASSIVE) != 0,
                 (f & F_HAS_INC) != 0,
-            )
+            );
+            (false, once, pas, inc)
         } else {
             if !(entry_idx == 0 && first_entry_verified)
                 && (flag(scope, e, E_REMOVED) || flag(scope, e, E_CAPTURE) != capture_pass)
@@ -864,12 +939,8 @@ fn invoke_for_type<'a>(
             if op && legacy_on_handler {
                 continue;
             }
-            (
-                op,
-                !op && flag(scope, e, E_ONCE),
-                flag(scope, e, E_PASSIVE),
-                true,
-            )
+            let (once, pas) = (!op && flag(scope, e, E_ONCE), flag(scope, e, E_PASSIVE));
+            (op, once, pas, true)
         };
         found_listener = true;
         if is_once {
@@ -891,8 +962,8 @@ fn invoke_for_type<'a>(
             (None, None)
         };
         if has_iframes
-            && (!active_cache.check_target(scope, global, target)
-                || cb_iwin.is_some_and(|cw| !active_cache.check_cb_win(scope, global, cw)))
+            && (!run.active_cache.check_target(scope, global, target)
+                || cb_iwin.is_some_and(|cw| !run.active_cache.check_cb_win(scope, global, cw)))
         {
             if passive {
                 ev.set_bool(scope, S_PASSIVE, false);
@@ -906,7 +977,7 @@ fn invoke_for_type<'a>(
             None
         }
         .or_else(|| {
-            if !ctx.has_stamped_incumbent && !*any_listener_ran && dom_or_main_kind {
+            if !ctx.has_stamped_incumbent && !*run.any_listener_ran && dom_or_main_kind {
                 None
             } else {
                 cb_obj_opt.and_then(|co| handler_incumbent(scope, co, target))
@@ -915,35 +986,17 @@ fn invoke_for_type<'a>(
         let prev_inc = push_incumbent_override(scope, global, &mut inc_priv, inc_override);
         let saved_ev = cb_obj_opt
             .and_then(|_| push_cb_win_event(scope, ctx, step.hide_win_event, cb_iwin, ev.obj));
-        let outcome = if let Some(cb_ctx) = cb_realm_ctx {
-            v8::scope!(let hs, scope);
-            let cs = &mut v8::ContextScope::new(hs, cb_ctx);
-            call_listener_cb(
-                cs,
-                ctx,
-                target,
-                ev,
-                cb,
-                cb_iwin,
-                is_on_prop,
-                is_beforeunload,
-                false,
-            )
-        } else {
-            call_listener_cb(
-                scope,
-                ctx,
-                target,
-                ev,
-                cb,
-                cb_iwin,
-                is_on_prop,
-                is_beforeunload,
-                true,
-            )
+        let cb_flags = u8::from(is_on_prop) | (u8::from(is_beforeunload) << 1);
+        let outcome = match cb_realm_ctx {
+            Some(cb_ctx) => {
+                v8::scope!(let hs, scope);
+                let cs = &mut v8::ContextScope::new(hs, cb_ctx);
+                call_listener_cb(cs, ctx, target, ev, cb, cb_iwin, cb_flags)
+            }
+            None => call_listener_cb(scope, ctx, target, ev, cb, cb_iwin, cb_flags | 4),
         };
-        *any_listener_ran = true;
-        active_cache.invalidate();
+        *run.any_listener_ran = true;
+        run.active_cache.invalidate();
         match outcome {
             CbOutcome::Done => {}
             CbOutcome::CrossRealmExc(exc_g) => {
@@ -985,11 +1038,8 @@ fn invoke_for_type<'a>(
     }
     if native_hooks {
         event_hooks::eh_exit_direct(scope, global_for_ty);
-    } else if let Some(h) = h
-        && let Some(f) = hook_fn(scope, h, "exit")
-    {
-        let u = v8::undefined(scope);
-        f.call(scope, u.into(), &[]);
+    } else {
+        call_hook_noarg(scope, h, "exit");
     }
     found_listener
 }
@@ -1007,7 +1057,7 @@ fn remove_entry_by<'a>(
 
 #[inline]
 fn has_click_in_progress(scope: &mut v8::PinScope<'_, '_>, target: Local<'_, v8::Object>) -> bool {
-    let k = crate::webidl::core::v8_util::istr(scope, b"_ditingClickInProgress");
+    let k = istr(scope, b"_ditingClickInProgress");
     target.has_own_property(scope, k.into()) == Some(true)
         && target
             .get(scope, k.into())
@@ -1026,9 +1076,7 @@ pub(super) fn dispatch_direct<'a>(
         has_win_event,
         has_stamped_incumbent,
     ) = fast_dispatch_realm_info(scope, global);
-    let h = global
-        .get_private(scope, hooks_priv)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let h = global.get_private(scope, hooks_priv).and_then(as_obj);
     let Some(ev) = EventView::new_with_key(scope, evo, ev_state_priv) else {
         throw_type(
             scope,
@@ -1148,71 +1196,41 @@ pub(super) fn dispatch_direct<'a>(
             f.call(scope, u.into(), &[target.into(), evo.into()]);
         }
 
-        let mut path;
-        let lazy_objs;
-        let kinds;
-        let mut raw_nids;
-        let append_global;
-        let tail_objs;
-        let fast_meta;
-        let shadow_links;
-        let (
-            has_shadow_from_path,
-            has_closed_shadow,
-            orig_target_in_shadow,
-            all_targets_fully_active,
-        );
-        let (fp_iframe_win, fp_start_nid, used_fast_path);
-        if let Some(fp) = fast_path_opt {
-            (path, lazy_objs, kinds, raw_nids) = (fp.path, fp.lazy_objs, fp.kinds, fp.raw_nids);
-            (append_global, tail_objs, fast_meta, shadow_links) = (
-                fp.append_global,
-                fp.tail_objs,
-                Some(fp.meta),
-                fp.shadow_links,
-            );
-            (
-                has_shadow_from_path,
-                has_closed_shadow,
-                orig_target_in_shadow,
-                all_targets_fully_active,
-            ) = (
-                fp.has_shadow,
-                fp.has_closed_shadow,
-                fp.orig_target_in_shadow,
-                fp.all_targets_fully_active,
-            );
-            (fp_iframe_win, fp_start_nid, used_fast_path) = (fp.iframe_win, fp.start_nid, true);
-        } else {
+        let used_fast_path = fast_path_opt.is_some();
+        let mut fp = fast_path_opt.unwrap_or_else(|| {
             let mut p = vec![target];
             if let Some(pf) = h.and_then(|h| hook_fn(scope, h, "parent")) {
                 let mut cur = target;
                 for _ in 0..4096 {
                     let u = v8::undefined(scope);
                     let next = pf.call(scope, u.into(), &[cur.into(), evo.into(), target.into()]);
-                    match next.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
-                        Some(n) => {
-                            p.push(n);
-                            cur = n;
-                        }
-                        None => break,
-                    }
+                    let Some(n) = next.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+                        break;
+                    };
+                    p.push(n);
+                    cur = n;
                 }
             }
             let orig_in_s = event_hooks::is_in_shadow_tree(scope, target);
             let p_has_s = orig_in_s || event_hooks::path_has_shadow_root(scope, &p);
-            let k = vec![PathTargetKind::Generic; p.len()];
-            (path, lazy_objs, kinds, raw_nids) = (p, Vec::new(), k, Vec::new());
-            (append_global, tail_objs, fast_meta, shadow_links) =
-                (false, Vec::new(), None, Vec::new());
-            (
-                has_shadow_from_path,
-                has_closed_shadow,
-                orig_target_in_shadow,
-                all_targets_fully_active,
-            ) = (p_has_s, p_has_s, orig_in_s, !p_has_s);
-            (fp_iframe_win, fp_start_nid, used_fast_path) = (None, None, false);
-        }
+            let kinds = vec![PathTargetKind::Generic; p.len()];
+            FastEventPath {
+                path: p,
+                lazy_objs: Vec::new(),
+                kinds,
+                raw_nids: Vec::new(),
+                append_global: false,
+                tail_objs: Vec::new(),
+                meta: Vec::new(),
+                shadow_links: Vec::new(),
+                has_shadow: p_has_s,
+                has_closed_shadow: p_has_s,
+                orig_target_in_shadow: orig_in_s,
+                all_targets_fully_active: !p_has_s,
+                iframe_win: None,
+                start_nid: None,
+            }
+        });
 
         let any_sr = crate::dom_wrapper::with_fast_dom_tree(scope, |d| d.0.has_shadow_roots())
             .unwrap_or_else(|| event_hooks::any_shadow_roots(scope));
@@ -1223,14 +1241,14 @@ pub(super) fn dispatch_direct<'a>(
         };
         let rel_in_shadow =
             rel_obj.is_some_and(|rt| crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, rt));
-        let has_shadow = has_shadow_from_path || rel_in_shadow;
+        let has_shadow = fp.has_shadow || rel_in_shadow;
 
         ev.set(scope, S_PATH_DONE, bool_false);
         let bubbles = ev.truthy(scope, S_BUBBLES);
         if native_hooks {
             if ty_s == "click" {
                 click_in_progress = has_click_in_progress(scope, target);
-                let is_click_node = fp_start_nid.is_some()
+                let is_click_node = fp.start_nid.is_some()
                     || crate::webidl::core::v8_util::prop_i32(scope, target, "nodeType")
                         .is_some_and(|n| n > 0);
                 if is_click_node && !click_in_progress {
@@ -1254,8 +1272,8 @@ pub(super) fn dispatch_direct<'a>(
         let any_capture = crate::dom_wrapper::has_capture_listeners(scope);
         let has_iframes = crate::dom_wrapper::has_child_iframes(scope);
         let mut active_cache = ActiveCheckCache::new(
-            all_targets_fully_active.then_some(true),
-            fp_iframe_win.filter(|_| all_targets_fully_active),
+            fp.all_targets_fully_active.then_some(true),
+            fp.iframe_win.filter(|_| fp.all_targets_fully_active),
         );
         let dctx = DispatchCtx {
             global,
@@ -1266,116 +1284,121 @@ pub(super) fn dispatch_direct<'a>(
             ty_s,
             on_key,
             native_hooks,
-            all_targets_fully_active,
+            all_targets_fully_active: fp.all_targets_fully_active,
             has_win_event,
             has_iframes,
             has_stamped_incumbent,
+            has_membrane: crate::dom_wrapper::has_membrane_objects(scope),
         };
 
         if !has_shadow {
             let mut lazy_path = if used_fast_path {
-                let first_ov = if raw_nids.is_empty() {
-                    (!append_global).then_some(target)
+                let first_ov = if fp.raw_nids.is_empty() {
+                    (!fp.append_global).then_some(target)
                 } else {
                     target.is_proxy().then_some(target)
                 };
-                let pass_nids = if lazy_objs.iter().all(Option::is_some) {
-                    std::mem::take(&mut raw_nids)
+                let pass_nids = if fp.lazy_objs.iter().all(Option::is_some) {
+                    std::mem::take(&mut fp.raw_nids)
                 } else {
-                    raw_nids.clone()
+                    fp.raw_nids.clone()
                 };
-                let (guard, token) =
-                    ActivePathGuard::push(scope, first_ov, pass_nids, append_global, &tail_objs);
+                let (guard, token) = ActivePathGuard::push(
+                    scope,
+                    first_ov,
+                    pass_nids,
+                    fp.append_global,
+                    &fp.tail_objs,
+                );
                 active_path_guard = Some(guard);
                 let tv: Local<v8::Value> = v8::Integer::new(scope, token).into();
                 ev.set(scope, S_PATH, tv);
                 LazyPath::Token
             } else {
                 LazyPath::Shared {
-                    path: &path,
+                    path: &fp.path,
                     built: None,
                     stamped: false,
                 }
             };
             let n = if used_fast_path {
-                lazy_objs.len()
+                fp.lazy_objs.len()
             } else {
-                path.len()
+                fp.path.len()
             };
             let mut stopped = ev.truthy(scope, S_STOPPED);
-            let mut fire =
-                |sc: &mut v8::PinScope<'a, '_>, idx: usize, phase: i32, cap: bool| -> bool {
-                    let cur = if used_fast_path {
-                        resolve_lazy_target(
-                            sc,
-                            global,
-                            lazy_objs[idx],
-                            raw_nids.get(idx).copied(),
-                            any_listener_ran,
-                            cap,
-                            on_key,
-                        )
-                    } else {
-                        Some(path[idx])
-                    };
-                    if let Some(cur) = cur {
-                        let prev_ran = any_listener_ran;
-                        invoke(
-                            sc,
-                            dctx,
-                            &ev,
-                            cur,
-                            kinds[idx],
-                            None,
-                            -1,
-                            &mut lazy_path,
-                            phase,
-                            cap,
-                            false,
-                            &mut host_empty_stack,
-                            &mut active_cache,
-                            &mut any_listener_ran,
-                        );
-                        if any_listener_ran || prev_ran {
-                            return ev.truthy(sc, S_STOPPED);
-                        }
-                    }
-                    false
+            let mut cap_cache_valid = any_capture;
+            let mut cap_empty_mask = 0u64;
+            let mut cap_lists: [Option<Local<'a, v8::Array>>; 32] = [None; 32];
+            let mut fire = |sc: &mut v8::PinScope<'a, '_>, idx: usize, phase: i32, cap: bool| {
+                let cur = if used_fast_path {
+                    resolve_lazy_target(
+                        sc,
+                        global,
+                        fp.lazy_objs[idx],
+                        fp.raw_nids.get(idx).copied(),
+                        any_listener_ran,
+                        cap,
+                        on_key,
+                    )
+                } else {
+                    Some(fp.path[idx])
                 };
+                let Some(cur) = cur else { return false };
+                let prev_ran = any_listener_ran;
+                let step = InvokeStep {
+                    target: cur,
+                    kind: fp.kinds[idx],
+                    retargeted: None,
+                    scope_root: -1,
+                    phase,
+                    capture: cap,
+                    hide_win_event: false,
+                };
+                let mut is_empty = false;
+                let mode = if !cap_cache_valid || idx >= 32 {
+                    ListLookupCache::None
+                } else if cap {
+                    ListLookupCache::Record(&mut cap_lists[idx], &mut is_empty)
+                } else if (cap_empty_mask & (1u64 << idx)) != 0 {
+                    ListLookupCache::Reuse(None)
+                } else if cap_lists[idx].is_some() {
+                    ListLookupCache::Reuse(cap_lists[idx])
+                } else {
+                    ListLookupCache::None
+                };
+                let mut run = RunState {
+                    lazy_path: &mut lazy_path,
+                    host_empty_stack: &mut host_empty_stack,
+                    active_cache: &mut active_cache,
+                    any_listener_ran: &mut any_listener_ran,
+                };
+                invoke_with_cache(sc, dctx, &ev, step, &mut run, mode);
+                if any_listener_ran {
+                    cap_cache_valid = false;
+                } else if cap && is_empty && idx < 32 {
+                    cap_empty_mask |= 1u64 << idx;
+                }
+                (any_listener_ran || prev_ran) && ev.truthy(sc, S_STOPPED)
+            };
             if any_capture && !stopped {
-                for i in (1..n).rev() {
-                    if stopped {
-                        break;
-                    }
-                    stopped = fire(scope, i, 1, true);
-                }
-                if !stopped {
-                    stopped = fire(scope, 0, 2, true);
-                }
+                stopped = (1..n).rev().any(|i| fire(scope, i, 1, true)) || fire(scope, 0, 2, true);
             }
-            if !stopped {
-                stopped = fire(scope, 0, 2, false);
-            }
-            if bubbles && !stopped {
-                for i in 1..n {
-                    if stopped {
-                        break;
-                    }
-                    stopped = fire(scope, i, 3, false);
-                }
+            if !stopped && !fire(scope, 0, 2, false) && bubbles {
+                let _ = (1..n).any(|i| fire(scope, i, 3, false));
             }
         } else {
-            if used_fast_path && path.is_empty() && !lazy_objs.is_empty() {
-                path.reserve(lazy_objs.len());
-                for (idx, opt_o) in lazy_objs.iter().enumerate() {
+            if used_fast_path && fp.path.is_empty() && !fp.lazy_objs.is_empty() {
+                fp.path.reserve(fp.lazy_objs.len());
+                for (idx, opt_o) in fp.lazy_objs.iter().enumerate() {
                     if let Some(o) = opt_o {
-                        path.push(*o);
-                    } else if let Some(&pnid) = raw_nids.get(idx)
+                        fp.path.push(*o);
+                    } else if let Some(&pnid) = fp.raw_nids.get(idx)
                         && let Ok(o) = Local::<v8::Object>::try_from(
                             crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(scope, global, pnid),
                         )
                     {
-                        path.push(o);
+                        fp.path.push(o);
                     }
                 }
             }
@@ -1385,12 +1408,12 @@ pub(super) fn dispatch_direct<'a>(
                 dctx,
                 &ev,
                 target,
-                &path,
-                &kinds,
-                fast_meta.as_deref(),
-                &shadow_links,
-                has_closed_shadow,
-                orig_target_in_shadow,
+                &fp.path,
+                &fp.kinds,
+                used_fast_path.then_some(fp.meta.as_slice()),
+                &fp.shadow_links,
+                fp.has_closed_shadow,
+                fp.orig_target_in_shadow,
                 rel_obj,
                 any_capture,
                 &mut host_empty_stack,
@@ -1403,11 +1426,15 @@ pub(super) fn dispatch_direct<'a>(
     } // !dead_unload
     let nul = v8::null(scope);
     ev.set_phase(scope, 0, nul.into());
-    ev.set(scope, S_STOPPED, bool_false);
-    ev.set(scope, S_IMMEDIATE, bool_false);
-    ev.set(scope, S_PATH, nul.into());
-    ev.set(scope, S_PATH_DONE, bool_true);
-    ev.set(scope, S_DISPATCHED, bool_false);
+    for (slot, val) in [
+        (S_STOPPED, bool_false),
+        (S_IMMEDIATE, bool_false),
+        (S_PATH, nul.into()),
+        (S_PATH_DONE, bool_true),
+        (S_DISPATCHED, bool_false),
+    ] {
+        ev.set(scope, slot, val);
+    }
     drop(active_path_guard);
     if clear_targets {
         ev.set(scope, S_TARGET, nul.into());
@@ -1458,16 +1485,13 @@ pub(super) fn dispatch_direct<'a>(
 crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut rv) {
     let prefix = "Failed to execute 'dispatchEvent' on 'EventTarget'";
     let Some(target) = receiver(scope, args.this().into()) else {
-        throw_type(scope, "Illegal invocation");
-        return;
+        return throw_type(scope, "Illegal invocation");
     };
     if args.length() < 1 {
-        throw_type(scope, &format!("{prefix}: 1 argument required, but only 0 present."));
-        return;
+        return throw_type(scope, &format!("{prefix}: 1 argument required, but only 0 present."));
     }
     let Ok(evo) = Local::<v8::Object>::try_from(args.get(0)) else {
-        throw_type(scope, &format!("{prefix}: parameter 1 is not of type 'Event'."));
-        return;
+        return throw_type(scope, &format!("{prefix}: parameter 1 is not of type 'Event'."));
     };
     if let Some(ret) = dispatch_direct(scope, target, evo) {
         rv.set_bool(ret);

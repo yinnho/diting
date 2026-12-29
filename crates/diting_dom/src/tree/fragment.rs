@@ -706,27 +706,20 @@ impl DomTree {
         ids_out.reserve(n);
         let mut inner = self.inner.borrow_mut();
 
-        // Pass 1: reserve/pop all `n` arena slots up front in forward order
-        // (matching `bulk_free` preorder push order for sequential writes) and
-        // reserve fresh slots without zero-filling `nodes` with `None`.
+        // Pass 1: pop up to `n` lowest arena slots in ascending order via
+        // `FreeSlotBitmap` and reserve fresh slots without zero-filling `nodes`.
         let take = {
             let d = &mut *inner;
-            let avail = d.free_list.len();
-            let take = n.min(avail);
-            let base = avail - take;
-            if take > 0 {
-                let gens = d.generations.as_slice();
-                let dirty = d.dirty_bits.as_mut_slice();
-                let dirty_len = dirty.len();
-                for &slot in d.free_list[base..].iter().rev() {
-                    let s = slot as usize;
-                    if s < dirty_len {
-                        dirty[s] = 0;
-                    }
-                    ids_out.push(NodeId::from_slot(slot, gens[s]));
+            let gens = d.generations.as_slice();
+            let dirty = d.dirty_bits.as_mut_slice();
+            let dirty_len = dirty.len();
+            let take = d.free_list.pop_n_with(n, |slot| {
+                let s = slot as usize;
+                if s < dirty_len {
+                    dirty[s] = 0;
                 }
-                d.free_list.truncate(base);
-            }
+                ids_out.push(NodeId::from_slot(slot, gens[s]));
+            });
             let fresh = n - take;
             if fresh > 0 {
                 let start = d.nodes.len();
@@ -1194,27 +1187,21 @@ impl DomTree {
             (0, 0, false)
         };
 
-        // Pass 1: bulk allocate `n` arena slots into `ids_out` in forward
-        // `free_list` order (matching `bulk_free` preorder pushes for sequential
-        // writes) and reserve fresh tail slots without zero-filling `nodes`.
+        // Pass 1: bulk allocate `n` lowest arena slots into `ids_out` in
+        // ascending order via `FreeSlotBitmap` and reserve fresh tail slots.
         ids_out.reserve(n);
         let take = {
             let d = &mut *inner;
             if d.dirty_bits.len() < d.nodes.len() {
                 d.dirty_bits.resize(d.nodes.len(), 0);
             }
-            let avail = d.free_list.len();
-            let take = n.min(avail);
-            let base = avail - take;
-            if take > 0 {
-                let gens = d.generations.as_slice();
-                for &slot in d.free_list[base..].iter().rev() {
-                    let s = slot as usize;
-                    debug_assert_eq!(d.dirty_bits[s], 0);
-                    ids_out.push(NodeId::from_slot(slot, gens[s]));
-                }
-                d.free_list.truncate(base);
-            }
+            let gens = d.generations.as_slice();
+            let dirty = d.dirty_bits.as_slice();
+            let take = d.free_list.pop_n_with(n, |slot| {
+                let s = slot as usize;
+                debug_assert_eq!(dirty[s], 0);
+                ids_out.push(NodeId::from_slot(slot, gens[s]));
+            });
             let fresh = n - take;
             if fresh > 0 {
                 let start = d.nodes.len();
@@ -2047,17 +2034,23 @@ mod tests {
         assert!(freed_cv);
         assert!(has_cv);
 
-        // Arena churn -> descending `free_list` compaction hands out low slots first!
+        // Arena churn -> O(1) lowest-slot `FreeSlotBitmap` always hands out low slots first!
         let mut batch: Vec<NodeId> = (0..3000).map(|_| make_el(&tree, "li", &[])).collect();
-        // Free in reverse order so unsorted free_list would leave low slots buried at the bottom.
+        // Free in reverse order: lowest freed slot must still be allocated first.
         batch.reverse();
         let (freed_b, _) = tree.free_detached_subtrees_bulk_stats(&batch);
         assert!(freed_b);
         let next_alloc = make_el(&tree, "li", &[]);
         assert!(
             next_alloc.index() < 64,
-            "compacted free_list must hand out low arena slots first, got {}",
+            "FreeSlotBitmap must hand out low arena slots first, got {}",
             next_alloc.index()
         );
+        // Even freeing a single low slot when thousands of high slots are free reuses it immediately.
+        let low_idx = next_alloc.index();
+        let (freed_one, _) = tree.free_detached_subtrees_bulk_stats(&[next_alloc]);
+        assert!(freed_one);
+        let reused = make_el(&tree, "li", &[]);
+        assert_eq!(reused.index(), low_idx);
     }
 }

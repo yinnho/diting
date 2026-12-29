@@ -1372,20 +1372,22 @@ fn fmt_u32_ascii(mut n: u32, buf: &mut [u8; 16]) -> &[u8] {
 }
 
 /// Construct a tamper-proof static `NodeList` directly in Rust from a slice of
-/// V8 elements, bypassing the JS `global._nodeList(arr)` call, duplicate
-/// `v8::Array` copy, and per-index `i.to_string()` heap allocations.
+/// V8 elements via a native 2-internal-field `IndexedPropertyHandler` instance
+/// (zero per-index `v8::String` / `define_own_property` / `LookupIterator`
+/// overhead), with snapshot-bake and pre-hardening fallbacks.
 pub(crate) fn build_static_nodelist_direct<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     receiver: Local<'_, v8::Object>,
     elems: &[Local<'s, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
-    // Only use direct hardened private-slot layout once `collections_api` has
-    // installed `install_static_nodelist_hardening`; minimal pre-hardening VMs
-    // fall back to `global._nodeList`.
-    let hardened =
-        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:mkCollection").is_some();
-    let nl: Local<'s, v8::Value> = if hardened
+    let nl: Local<'s, v8::Value> = if (elems.is_empty() || elems.len() > 8)
+        && let Some(nl_obj) =
+            super::collections_api::try_build_static_nodelist_native(scope, global, elems)
+    {
+        nl_obj.into()
+    } else if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:mkCollection")
+        .is_some()
         && let Some(nl_obj) = super::dom_shims_events::alloc_nodelist_obj(scope, global)
     {
         let len = elems.len().min(1_000_000) as u32;

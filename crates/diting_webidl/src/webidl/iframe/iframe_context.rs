@@ -132,35 +132,22 @@ pub(crate) struct IframeContextRegistry {
     /// Maps CDP isolated `world_id` -> owning child iframe `ctx_id` so detaching
     /// or navigating a child iframe evicts its isolated-world contexts too.
     pub(super) iso_owners: HashMap<i64, u32>,
-    disposed_since_gc: u32,
-    disposed_dom_nodes: usize,
-    last_disposed_nodes: usize,
-    base_dom_len: Option<usize>,
-    last_pressure_at: Option<std::time::Instant>,
-    pending_gc_critical: bool,
-    pending_gc_node_driven: bool,
-    pending_gc_shadow_cleanup: bool,
-    shadow_cleanup_sticky_at: Option<std::time::Instant>,
-    pending_gc_cur_nodes: usize,
+    pub(super) disposed_since_gc: u32,
+    pub(super) disposed_tiny_since_gc: u32,
+    pub(super) disposed_dom_nodes: usize,
+    pub(super) last_disposed_nodes: usize,
+    pub(super) base_dom_len: Option<usize>,
+    pub(super) last_pressure_at: Option<std::time::Instant>,
+    pub(super) pending_gc_critical: bool,
+    pub(super) pending_gc_node_driven: bool,
+    pub(super) pending_gc_mem_driven: bool,
+    pub(super) pending_gc_shadow_cleanup: bool,
+    pub(super) shadow_cleanup_sticky_at: Option<std::time::Instant>,
+    pub(super) sticky_shadow_count: usize,
+    pub(super) pending_gc_cur_nodes: usize,
     registered_frame_nids: Vec<i32>,
     registered_non_nid_frames: u32,
     any_iframe_domain_set: bool,
-}
-
-#[inline]
-fn dom_tree_len(scope: &v8::PinScope<'_, '_>) -> usize {
-    crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.0.len()).unwrap_or(0)
-}
-
-#[inline]
-fn dom_has_detached_shadow_or_tmpl(scope: &v8::PinScope<'_, '_>) -> bool {
-    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-        let rv = h.0.read_view();
-        let any = rv.has_shadow_roots() || rv.has_template_hosts();
-        drop(rv);
-        any && !h.0.has_connected_shadow_roots()
-    })
-    .unwrap_or(false)
 }
 
 impl IframeContextRegistry {
@@ -169,14 +156,17 @@ impl IframeContextRegistry {
         self.script_ids.clear();
         self.iso_owners.clear();
         self.disposed_since_gc = 0;
+        self.disposed_tiny_since_gc = 0;
         self.disposed_dom_nodes = 0;
         self.last_disposed_nodes = 0;
         self.base_dom_len = None;
         self.last_pressure_at = None;
         self.pending_gc_critical = false;
         self.pending_gc_node_driven = false;
+        self.pending_gc_mem_driven = false;
         self.pending_gc_shadow_cleanup = false;
         self.shadow_cleanup_sticky_at = None;
+        self.sticky_shadow_count = 0;
         self.pending_gc_cur_nodes = 0;
         self.registered_frame_nids.clear();
         self.registered_non_nid_frames = 0;
@@ -206,13 +196,15 @@ impl IframeContextRegistry {
 
     fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) -> bool {
         const HIGH_MEM: usize = 256 * 1024 * 1024;
-        const MID_MEM: usize = 96 * 1024 * 1024;
-        const LOW_MEM: usize = 64 * 1024 * 1024;
+        const MID_MEM: usize = 128 * 1024 * 1024;
+        const LOW_MEM: usize = 96 * 1024 * 1024;
+        const TINY_NODES: usize = 16;
         const NODE_MOD: usize = 1_500;
-        const NODE_MOD_BIG: usize = 3_500;
+        const NODE_MOD_BIG: usize = 4_500;
         const NODE_CRIT: usize = 25_000;
-        const CTX_CD: std::time::Duration = std::time::Duration::from_millis(150);
-        const HIGH_CD: std::time::Duration = std::time::Duration::from_millis(750);
+        const CTX_CD: std::time::Duration = std::time::Duration::from_millis(500);
+        const HIGH_CD: std::time::Duration = std::time::Duration::from_millis(1500);
+        const SHADOW_CD: std::time::Duration = std::time::Duration::from_millis(2000);
         self.modules.remove(&id);
         iframe_fast_dispose_child_ctx(scope, id);
         if let Some(sids) = self.script_ids.remove(&id)
@@ -228,10 +220,21 @@ impl IframeContextRegistry {
             }
             drop(ctx_g);
             scope.context_disposed_notification(v8::ContextDependants::SomeDependants);
+            // Always run cheap non-GC pruning without forcing V8 MarkCompact on tiny teardowns.
             let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
-            self.disposed_since_gc = self.disposed_since_gc.saturating_add(1);
+            crate::dom_wrapper::iframe_fast_prune_dead(scope);
             let cur = std::mem::take(&mut self.last_disposed_nodes);
-            let dom_len = dom_tree_len(scope);
+            let is_tiny = cur <= TINY_NODES;
+            if is_tiny {
+                self.disposed_tiny_since_gc = self.disposed_tiny_since_gc.saturating_add(1);
+                if self.disposed_tiny_since_gc >= 6 {
+                    self.disposed_tiny_since_gc = 0;
+                    self.disposed_since_gc = self.disposed_since_gc.saturating_add(1);
+                }
+            } else {
+                self.disposed_since_gc = self.disposed_since_gc.saturating_add(1);
+            }
+            let dom_len = super::iframe_cleanup_extra::dom_tree_len(scope);
             let base = self.base_dom_len.map_or(dom_len.saturating_sub(cur), |b| {
                 b.min(dom_len.saturating_sub(cur))
             });
@@ -247,25 +250,35 @@ impl IframeContextRegistry {
             let cd_ok = |cd| self.last_pressure_at.is_none_or(|t| t.elapsed() >= cd);
             let critical = unreclaimed >= NODE_CRIT || (live_bytes > HIGH_MEM && cd_ok(HIGH_CD));
             let node_mod = !critical
-                && ((unreclaimed >= NODE_MOD && self.disposed_since_gc >= 3)
+                && !is_tiny
+                && ((unreclaimed >= NODE_MOD && self.disposed_since_gc >= 4)
                     || (unreclaimed >= NODE_MOD_BIG && self.disposed_since_gc >= 2));
             let mem_mod = !critical
                 && !node_mod
                 && cd_ok(CTX_CD)
-                && ((self.disposed_since_gc >= 4 && live_bytes > LOW_MEM)
-                    || (self.disposed_since_gc >= 2 && live_bytes > MID_MEM));
-            let shadow_cleanup = !critical
-                && self.contexts.is_empty()
+                && ((!is_tiny && self.disposed_since_gc >= 5 && live_bytes > LOW_MEM)
+                    || (self.disposed_since_gc >= 3 && live_bytes > MID_MEM));
+            let det_shadows = if !critical && self.contexts.is_empty() {
+                super::iframe_cleanup_extra::detached_shadow_root_count(scope)
+            } else {
+                0
+            };
+            if det_shadows == 0 {
+                self.sticky_shadow_count = 0;
+            }
+            let shadow_cleanup = det_shadows > 0
+                && det_shadows > self.sticky_shadow_count
                 && self
                     .shadow_cleanup_sticky_at
-                    .is_none_or(|t| t.elapsed() >= HIGH_CD)
-                && dom_has_detached_shadow_or_tmpl(scope);
+                    .is_none_or(|t| t.elapsed() >= SHADOW_CD);
             if critical || node_mod || mem_mod || shadow_cleanup {
                 self.disposed_since_gc = 0;
+                self.disposed_tiny_since_gc = 0;
                 self.disposed_dom_nodes = cur;
                 self.last_pressure_at = Some(std::time::Instant::now());
                 self.pending_gc_critical |= critical;
                 self.pending_gc_node_driven |= node_mod;
+                self.pending_gc_mem_driven |= mem_mod;
                 self.pending_gc_shadow_cleanup |= shadow_cleanup;
                 self.pending_gc_cur_nodes = cur;
                 should_pressure = true;
@@ -971,7 +984,13 @@ pub(crate) fn exec_script_in_child_with_options<'s>(
             false,
             Some(opts_v8),
         );
-        let script = v8::Script::compile(tc, src, Some(&origin))?;
+        let (script, pending_cache) =
+            diting_runtime::vm::code_cache::compile_classic_cached_deferred_store(
+                tc,
+                code_str,
+                src,
+                Some(&origin),
+            )?;
         let sid = script.script_id();
         crate::document::register_script_id_options(tc, sid, eff_opts.clone());
         if let Some(cid) = ctx_id_of_win(tc, win)
@@ -986,7 +1005,14 @@ pub(crate) fn exec_script_in_child_with_options<'s>(
         if is_xo {
             crate::realm_state::record_xo_child_script_id(tc, sid);
         }
-        script.run(tc)
+        let res = script.run(tc);
+        if let Some(pending) = pending_cache
+            && res.is_some()
+            && !tc.is_execution_terminating()
+        {
+            diting_runtime::vm::code_cache::store_classic_code_cache_after_run(tc, script, pending);
+        }
+        res
     })
 }
 
@@ -1141,70 +1167,7 @@ pub(super) fn note_disposed_iframe_dom_nodes(scope: &v8::PinScope<'_, '_>, count
     }
 }
 
-/// Run tiered V8 GC pressure + `DomTree::free_subtree` drain after an inner
-/// `HandleScope` holding disposed iframe objects has dropped. Escalates from
-/// `Moderate` to `Critical` only when genuine unreclaimed prior iframe DOM
-/// nodes (`>= 1,500`) or high V8 heap (`> 160 MB`) remain after `Moderate`.
-pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
-    const CRIT_MEM: usize = 96 * 1024 * 1024;
-    const NODE_ESC: usize = 1_500;
-    let (critical, node_driven, shadow_cleanup, cur, base) = iframe_ctx_reg(scope)
-        .map(|reg| {
-            let mut b = reg.borrow_mut();
-            let c = std::mem::take(&mut b.pending_gc_critical);
-            let n = std::mem::take(&mut b.pending_gc_node_driven);
-            let s = std::mem::take(&mut b.pending_gc_shadow_cleanup);
-            (c, n, s, b.pending_gc_cur_nodes, b.base_dom_len.unwrap_or(0))
-        })
-        .unwrap_or((false, false, false, 0, 0));
-    if critical {
-        scope.low_memory_notification();
-        let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
-        crate::dom_wrapper::iframe_fast_prune_dead(scope);
-        let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.release_allocator_memory());
-        let after = dom_tree_len(scope);
-        if let Some(reg) = iframe_ctx_reg(scope) {
-            reg.borrow_mut().base_dom_len = Some(after.saturating_sub(cur));
-        }
-        return;
-    }
-    let before = dom_tree_len(scope);
-    scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
-    let drained = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
-    crate::dom_wrapper::iframe_fast_prune_dead(scope);
-    let after = dom_tree_len(scope);
-    let shadow_still = shadow_cleanup && dom_has_detached_shadow_or_tmpl(scope);
-    let need_crit = shadow_still
-        || if node_driven {
-            (!drained || before.saturating_sub(after) < 256)
-                && after.saturating_sub(base.saturating_add(cur)) >= NODE_ESC
-        } else {
-            let hs = scope.get_heap_statistics();
-            hs.used_heap_size().saturating_add(hs.external_memory()) > CRIT_MEM
-        };
-    if need_crit {
-        scope.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
-        let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
-        if !node_driven && !shadow_still {
-            let _ =
-                crate::layout_host::with_layout_host_ref(scope, |h| h.release_allocator_memory());
-        }
-        if shadow_still
-            && dom_has_detached_shadow_or_tmpl(scope)
-            && let Some(reg) = iframe_ctx_reg(scope)
-        {
-            reg.borrow_mut().shadow_cleanup_sticky_at = Some(std::time::Instant::now());
-        }
-        let after_c = dom_tree_len(scope);
-        if let Some(reg) = iframe_ctx_reg(scope) {
-            let mut b = reg.borrow_mut();
-            if after_c.saturating_sub(base.saturating_add(cur)) >= NODE_ESC {
-                b.base_dom_len = Some(after_c.saturating_sub(cur));
-            }
-            b.disposed_dom_nodes = cur;
-        }
-    }
-}
+pub(crate) use super::iframe_cleanup_extra::run_iframe_gc_pressure;
 
 /// Deterministically clear all V8 slots and dispose the child `v8::Context`
 /// owned by `_IframeWindow` `win` and any nested child iframes (called on

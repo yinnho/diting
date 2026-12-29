@@ -104,6 +104,7 @@ impl MatchDirty {
     pub(crate) const STATE_KIND_HOVER: u8 = 1 << 1;
     pub(crate) const STATE_KIND_ACTIVE: u8 = 1 << 2;
     pub(crate) const STATE_KIND_OTHER: u8 = 1 << 3;
+    pub(crate) const STATE_KIND_LIVE: u8 = 1 << 4;
 
     fn overflow_to_full(&mut self) {
         self.full = true;
@@ -139,9 +140,15 @@ impl MatchDirty {
     /// `self.state = true` past [`STATE_NODES_CAP`].
     pub(crate) fn note_state_nodes(&mut self, nodes: &[NodeId], kinds: u8, ancestors: bool) {
         if self.full || self.state {
+            if (kinds & Self::STATE_KIND_LIVE) != 0 {
+                self.live = true;
+            }
             return;
         }
         if nodes.is_empty() {
+            if ((self.state_kinds | kinds) & Self::STATE_KIND_LIVE) != 0 {
+                self.live = true;
+            }
             self.state = true;
             self.state_nodes.clear();
             self.state_kinds = 0;
@@ -155,6 +162,9 @@ impl MatchDirty {
                 continue;
             }
             if self.state_nodes.len() >= STATE_NODES_CAP {
+                if (self.state_kinds & Self::STATE_KIND_LIVE) != 0 {
+                    self.live = true;
+                }
                 self.state = true;
                 self.state_nodes.clear();
                 self.state_kinds = 0;
@@ -163,6 +173,34 @@ impl MatchDirty {
             }
             self.state_nodes.push(id);
         }
+    }
+
+    /// Record a scoped form-control live-state mutation (e.g. checkbox toggle or
+    /// text input value edit on a non-radio leaf `<input>`) so `:hover`/`:focus`
+    /// rules are skipped and `:checked`/`:valid` rules re-probe only the target's
+    /// bounded reach instead of the entire document.
+    pub(crate) fn note_live_node(&mut self, id: NodeId) {
+        if self.full || (self.live && self.state) {
+            return;
+        }
+        if self.state {
+            self.live = true;
+            return;
+        }
+        self.state_kinds |= Self::STATE_KIND_LIVE;
+        self.state_ancestors = true;
+        if self.state_nodes.contains(&id) {
+            return;
+        }
+        if self.state_nodes.len() >= STATE_NODES_CAP {
+            self.live = true;
+            self.state = true;
+            self.state_nodes.clear();
+            self.state_kinds = 0;
+            self.state_ancestors = false;
+            return;
+        }
+        self.state_nodes.push(id);
     }
 
     pub(crate) fn any(&self) -> bool {
@@ -400,7 +438,24 @@ fn state_pseudo_kind_and_anc(pc: &PseudoClass) -> (u8, bool) {
         PseudoClass::FocusWithin => (MatchDirty::STATE_KIND_FOCUS, true),
         PseudoClass::Hover => (MatchDirty::STATE_KIND_HOVER, true),
         PseudoClass::Active => (MatchDirty::STATE_KIND_ACTIVE, true),
-        PseudoClass::Valid | PseudoClass::Invalid => (MatchDirty::STATE_KIND_OTHER, true),
+        PseudoClass::Valid | PseudoClass::Invalid => (
+            MatchDirty::STATE_KIND_OTHER | MatchDirty::STATE_KIND_LIVE,
+            true,
+        ),
+        PseudoClass::UserValid | PseudoClass::UserInvalid => (
+            MatchDirty::STATE_KIND_OTHER | MatchDirty::STATE_KIND_LIVE,
+            true,
+        ),
+        PseudoClass::Checked
+        | PseudoClass::Indeterminate
+        | PseudoClass::PlaceholderShown
+        | PseudoClass::InRange
+        | PseudoClass::OutOfRange => (MatchDirty::STATE_KIND_LIVE, false),
+        PseudoClass::Dir(_) => (MatchDirty::STATE_KIND_LIVE, true),
+        PseudoClass::Open => (
+            MatchDirty::STATE_KIND_OTHER | MatchDirty::STATE_KIND_LIVE,
+            false,
+        ),
         PseudoClass::Target
         | PseudoClass::PopoverOpen
         | PseudoClass::Modal
@@ -408,8 +463,6 @@ fn state_pseudo_kind_and_anc(pc: &PseudoClass) -> (u8, bool) {
         | PseudoClass::ToolSubmitActive
         | PseudoClass::Defined
         | PseudoClass::State(_)
-        | PseudoClass::UserValid
-        | PseudoClass::UserInvalid
         | PseudoClass::Autofill
         | PseudoClass::Fullscreen
         | PseudoClass::PictureInPicture
@@ -419,8 +472,7 @@ fn state_pseudo_kind_and_anc(pc: &PseudoClass) -> (u8, bool) {
         | PseudoClass::Buffering
         | PseudoClass::Stalled
         | PseudoClass::VolumeLocked
-        | PseudoClass::Muted
-        | PseudoClass::Open => (MatchDirty::STATE_KIND_OTHER, false),
+        | PseudoClass::Muted => (MatchDirty::STATE_KIND_OTHER, false),
         _ => (0, false),
     }
 }
@@ -578,6 +630,12 @@ pub(super) fn classify_state_rule_for_kinds(
                         }
                     }
                     Component::NonTSPseudoClass(pc) => {
+                        if (self.active_kinds & MatchDirty::STATE_KIND_LIVE) != 0
+                            && matches!(pc, PseudoClass::HostContext(_) | PseudoClass::HostHas(_))
+                        {
+                            self.force_wide = true;
+                            return;
+                        }
                         let (kind, anc) = state_pseudo_kind_and_anc(pc);
                         if (kind & self.active_kinds) != 0 {
                             self.matched_any = true;
@@ -1112,18 +1170,21 @@ pub(super) fn route_affected_rules(
 ) -> RoutedRules {
     let mut out = RoutedRules::default();
     let scoped_state = !dirty.state && !dirty.state_nodes.is_empty();
+    let live_wide =
+        dirty.live || (dirty.state && (dirty.state_kinds & MatchDirty::STATE_KIND_LIVE) != 0);
+    let scoped_live = scoped_state && (dirty.state_kinds & MatchDirty::STATE_KIND_LIVE) != 0;
     for &r in affected {
         let rule = &rules[r];
         let flags = rule.dep_flags;
         if flags.zone_unsafe()
             || (dirty.state && flags.state())
-            || (dirty.live && flags.wild() && rule_depends_on_live_control(rule))
+            || (live_wide && flags.wild() && rule_depends_on_live_control(rule))
         {
             out.wide.push(r);
             continue;
         }
         let mut routed_state = false;
-        if scoped_state && flags.state() {
+        if scoped_state && (flags.state() || (scoped_live && flags.wild())) {
             match classify_state_rule_for_kinds(rule, dirty.state_kinds, dirty.state_ancestors) {
                 StateRuleReach::Wide => {
                     out.wide.push(r);

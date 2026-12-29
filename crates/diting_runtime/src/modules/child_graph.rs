@@ -205,8 +205,7 @@ impl ChildModuleGraph {
         );
         let (mod_g, script_id, requests) = {
             v8::tc_scope!(let tc, scope);
-            let mut source = v8::script_compiler::Source::new(code_s, Some(&origin));
-            let maybe_mod = v8::script_compiler::compile_module(tc, &mut source);
+            let maybe_mod = crate::vm::code_cache::compile_module_cached(tc, code, code_s, &origin);
             if tc.has_caught() || maybe_mod.is_none() {
                 let ex = tc.exception().unwrap_or_else(|| {
                     let m = v8_str(tc, "SyntaxError compiling ES module");
@@ -399,4 +398,77 @@ pub fn eval_synthetic_default<'s>(
     let undef = v8::undefined(scope);
     let _ = resolver.resolve(scope, undef.into());
     Some(resolver.get_promise(scope).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::Vm;
+
+    #[test]
+    fn child_graph_compile_js_module_hits_code_cache_and_preserves_syntax_errors() {
+        let mut src = String::from("const seed = 7;\n");
+        let mut i = 0;
+        while src.len() < 2600 {
+            src.push_str(&format!(
+                "function cg_h_{i}(x) {{ return (x ^ {i}) + 1; }}\n"
+            ));
+            i += 1;
+        }
+        src.push_str("export const answer = cg_h_0(seed) + 34;\n");
+
+        let before = crate::vm::code_cache::stats();
+        let mut vm1 = Vm::new();
+        vm1.with_scope(|scope| {
+            let mut g = ChildModuleGraph::default();
+            let (idx, reqs) = g
+                .compile_js_module(
+                    scope,
+                    "https://a.example/m.mjs",
+                    "https://a.example/m.mjs",
+                    &src,
+                    false,
+                    true,
+                )
+                .ok()
+                .expect("first compile must succeed");
+            assert_eq!(idx, 0);
+            assert!(reqs.is_empty());
+        });
+
+        let mut vm2 = Vm::new();
+        vm2.with_scope(|scope| {
+            let mut g = ChildModuleGraph::default();
+            let (idx, _) = g
+                .compile_js_module(
+                    scope,
+                    "https://b.example/m.mjs",
+                    "https://b.example/m.mjs",
+                    &src,
+                    false,
+                    true,
+                )
+                .ok()
+                .expect("second compile must hit cache cleanly");
+            assert_eq!(idx, 0);
+
+            let bad = format!("{} export const x = {{{{;", " ".repeat(2200));
+            let err = g.compile_js_module(
+                scope,
+                "https://b.example/bad.mjs",
+                "https://b.example/bad.mjs",
+                &bad,
+                false,
+                false,
+            );
+            assert!(matches!(err, Err(ChildCompileError::Syntax { .. })));
+        });
+        let after = crate::vm::code_cache::stats();
+        assert!(
+            after.hits > before.hits,
+            "second ChildModuleGraph compile must hit code cache (before={}, after={})",
+            before.hits,
+            after.hits
+        );
+    }
 }

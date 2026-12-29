@@ -866,7 +866,18 @@ fn cascade_enter(
     };
     let t_ch = ctx.styles_trace.then(std::time::Instant::now);
     let children = if !ctx.has_shadows {
-        FrameChildren::Direct(node.first_child)
+        let mut first_elem = node.first_child;
+        while let Some(cid) = first_elem {
+            let Some(cn) = view.get(cid) else {
+                first_elem = None;
+                break;
+            };
+            if cn.is_element() {
+                break;
+            }
+            first_elem = cn.next_sibling;
+        }
+        FrameChildren::Direct(first_elem)
     } else {
         let is_slot_node = |n: &diting_dom::tree::Node| {
             n.as_element().is_some_and(|e| {
@@ -1172,6 +1183,14 @@ pub(crate) fn visit<S: StyleSink>(
     ) else {
         return;
     };
+    let root_has_children = match &root_frame.children {
+        FrameChildren::Direct(first) => first.is_some(),
+        FrameChildren::Slotted { pairs, .. } => !pairs.is_empty(),
+    };
+    if !root_has_children {
+        cascade_leave(ctx, root_frame, out, counters, memo, &mut share_cache);
+        return;
+    }
     let mut stack: Vec<WalkFrame> = Vec::with_capacity(32);
     stack.push(root_frame);
     while !stack.is_empty() {
@@ -1250,7 +1269,15 @@ pub(crate) fn visit<S: StyleSink>(
                 )
             };
             if let Some(frame) = next_frame {
-                stack.push(frame);
+                let has_children = match &frame.children {
+                    FrameChildren::Direct(first) => first.is_some(),
+                    FrameChildren::Slotted { pairs, .. } => !pairs.is_empty(),
+                };
+                if has_children {
+                    stack.push(frame);
+                } else {
+                    cascade_leave(ctx, frame, out, counters, memo, &mut share_cache);
+                }
             }
         } else {
             let done = stack.pop().expect("non-empty");

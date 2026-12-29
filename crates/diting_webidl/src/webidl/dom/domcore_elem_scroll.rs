@@ -4,7 +4,7 @@
 //! `scroll-padding`, flat-tree traversal, and `scroll`/`scrollend` event dispatch.
 
 pub(crate) mod cross_frame;
-mod fast_walk;
+pub(crate) mod fast_walk;
 pub(crate) mod promises;
 
 use fast_walk::{ScrollAlignCfg, scroll_container_to_rect};
