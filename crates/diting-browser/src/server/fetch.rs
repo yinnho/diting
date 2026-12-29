@@ -881,14 +881,16 @@ async fn do_fetch_with_prefetch_inner(
         (content, sanitize_report)
     };
 
-    let (content, references) = if (req.reference_links || req.format == OutputFormat::Citations)
+    let (content, references, cited_for_chunks) = if (req.reference_links
+        || req.format == OutputFormat::Citations)
         && matches!(req.format, OutputFormat::Markdown | OutputFormat::Citations)
     {
         let cited = diting_html2md::fold_reference_links(&content);
-        let refs = cited.references.into_iter().map(Into::into).collect();
-        (cited.markdown, refs)
+        let refs = cited.references.iter().cloned().map(Into::into).collect();
+        let md = cited.markdown.clone();
+        (md, refs, Some(cited))
     } else {
-        (content, Vec::new())
+        (content, Vec::new(), None)
     };
 
     let chunks = if req.chunks
@@ -896,10 +898,12 @@ async fn do_fetch_with_prefetch_inner(
             req.format,
             OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
         ) {
-        diting_html2md::chunk_markdown(&content, req.chunk_max_chars.unwrap_or(0))
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        let max_c = req.chunk_max_chars.unwrap_or(0);
+        let raw_chunks = match cited_for_chunks.as_ref() {
+            Some(cited) => diting_html2md::chunk_cited_markdown(cited, max_c),
+            None => diting_html2md::chunk_markdown(&content, max_c),
+        };
+        raw_chunks.into_iter().map(Into::into).collect()
     } else {
         Vec::new()
     };

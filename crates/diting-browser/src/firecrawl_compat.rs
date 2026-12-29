@@ -6,7 +6,11 @@
 //! session: navigate once, execute the actions in order on that page, then
 //! extract content (and optionally a screenshot) from its final state.
 
-use axum::{Json, http::StatusCode, response::IntoResponse};
+use axum::{
+    Json,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::render::smart_fetch;
@@ -60,6 +64,20 @@ pub struct ScrapeRequest {
     /// when a `screenshot` action is present — its `fullPage` field wins.
     #[serde(default = "default_screenshot_full_page")]
     pub screenshot_full_page: bool,
+    /// Optional Diting extension: fold inline links into numbered `[label][n]`
+    /// citations and return `data.references`. Can also be enabled via the
+    /// `X-Diting-Citations: 1` header (handy for Firecrawl SDKs whose client
+    /// schema validates `formats` strictly and rejects `"citations"`).
+    #[serde(default)]
+    pub citations: bool,
+    /// Optional Diting extension: attach heading-aware, table-header-repeating,
+    /// self-contained-citation `data.chunks` alongside Markdown. Can also be
+    /// enabled via the `X-Diting-Chunks: 1` header.
+    #[serde(default)]
+    pub chunks: bool,
+    /// Optional character ceiling per chunk when `chunks` is enabled.
+    #[serde(default, rename = "chunkMaxChars", alias = "chunk_max_chars")]
+    pub chunk_max_chars: Option<usize>,
 }
 
 fn default_true() -> bool {
@@ -107,6 +125,10 @@ pub enum ScrapeAction {
 #[derive(Debug, Serialize)]
 pub struct ScrapeResponse {
     pub success: bool,
+    /// Top-level error string populated when `success` is false (matches
+    /// Firecrawl v1/v2 SDK error parsing alongside `data.metadata.error`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub data: ScrapeData,
 }
 
@@ -118,9 +140,12 @@ pub struct ScrapeData {
     pub html: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub links: Option<Vec<String>>,
-    /// Deduplicated 1-based reference links when `formats` includes `"citations"`.
+    /// Deduplicated 1-based reference links when citations are requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<crate::html_md::FetchReference>>,
+    /// Optional heading-aware retrieval chunks when `chunks` / `X-Diting-Chunks` is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<Vec<crate::html_md::FetchChunk>>,
     /// Base64 data-URI PNG of the rendered page, present when a `screenshot`
     /// action or `formats: ["screenshot"]` is requested and the binary is built
     /// with the `screenshot` feature.
@@ -137,6 +162,8 @@ pub struct ScrapeMetadata {
     pub source_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Firecrawl calls this `statusCode` (camelCase).
+    #[serde(rename = "statusCode")]
     pub status_code: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -184,8 +211,21 @@ fn effective_selector(req: &ScrapeRequest) -> Option<String> {
     }
 }
 
+fn header_truthy(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        })
+}
+
 /// Handle `POST /v1/scrape` and `POST /v2/scrape`.
-pub async fn scrape_handler(Json(req): Json<ScrapeRequest>) -> Result<impl IntoResponse, AppError> {
+pub async fn scrape_handler(
+    headers: HeaderMap,
+    Json(req): Json<ScrapeRequest>,
+) -> Result<impl IntoResponse, AppError> {
     if !is_http_or_https(&req.url) {
         return Ok(scrape_failure(
             &req.url,
@@ -204,12 +244,16 @@ pub async fn scrape_handler(Json(req): Json<ScrapeRequest>) -> Result<impl IntoR
             ),
         ));
     }
-    crate::robots::assert_allowed(&req.url)
-        .await
-        .map_err(AppError::Forbidden)?;
+    if let Err(e) = crate::robots::assert_allowed(&req.url).await {
+        return Ok(scrape_failure(&req.url, 403, e));
+    }
     let wants_html = req.formats.iter().any(|f| f == "html" || f == "rawHtml");
-    let wants_citations = req.formats.iter().any(|f| f == "citations");
-    let wants_markdown = wants_citations || req.formats.iter().any(|f| f == "markdown");
+    let wants_citations = req.citations
+        || header_truthy(&headers, "x-diting-citations")
+        || req.formats.iter().any(|f| f == "citations");
+    let wants_chunks = req.chunks || header_truthy(&headers, "x-diting-chunks");
+    let wants_markdown =
+        wants_citations || wants_chunks || req.formats.iter().any(|f| f == "markdown");
     let wants_links = req.formats.iter().any(|f| f == "links");
     let wants_screenshot = req
         .actions
@@ -238,6 +282,7 @@ pub async fn scrape_handler(Json(req): Json<ScrapeRequest>) -> Result<impl IntoR
             wants_html,
             wants_markdown,
             wants_citations,
+            wants_chunks,
             wants_links,
             wants_screenshot,
             deadline,
@@ -249,6 +294,7 @@ pub async fn scrape_handler(Json(req): Json<ScrapeRequest>) -> Result<impl IntoR
         wants_html,
         wants_markdown,
         wants_citations,
+        wants_chunks,
         wants_links,
         deadline,
     )
@@ -318,11 +364,23 @@ async fn under_deadline<T>(
     }
 }
 
-/// `metadata.status_code` for a failed scrape: a timeout is 504, the rest 500.
+/// HTTP + `metadata.statusCode` for a failed scrape: timeout is 504,
+/// per-domain rate budget is 429, robots disallow is 403, the rest 500.
 fn failure_code(e: &anyhow::Error) -> u16 {
-    if e.is::<ScrapeTimeout>() { 504 } else { 500 }
+    if e.is::<ScrapeTimeout>() {
+        return 504;
+    }
+    let msg = e.to_string();
+    if msg.starts_with("rate limit:") || msg.starts_with("rate limited:") {
+        return 429;
+    }
+    if msg.starts_with("robots disallowed:") {
+        return 403;
+    }
+    500
 }
 
+#[allow(clippy::too_many_arguments)]
 fn convert_html_to_markdown_and_refs(
     raw_html: &str,
     base: Option<&url::Url>,
@@ -330,9 +388,15 @@ fn convert_html_to_markdown_and_refs(
     exclude_tags: &[String],
     wants_markdown: bool,
     wants_citations: bool,
-) -> (Option<String>, Option<Vec<crate::html_md::FetchReference>>) {
+    wants_chunks: bool,
+    chunk_max_chars: Option<usize>,
+) -> (
+    Option<String>,
+    Option<Vec<crate::html_md::FetchReference>>,
+    Option<Vec<crate::html_md::FetchChunk>>,
+) {
     if !wants_markdown {
-        return (None, None);
+        return (None, None, None);
     }
     let stripped = crate::render::strip_non_content(raw_html);
     let raw_md = if only_main_content {
@@ -340,32 +404,54 @@ fn convert_html_to_markdown_and_refs(
     } else {
         crate::html_md::parse_html_filtered(&stripped, base, exclude_tags, false)
     };
+    let max_c = chunk_max_chars.unwrap_or(0);
     if wants_citations {
         let cited = diting_html2md::fold_reference_links(&raw_md);
+        let chunks = wants_chunks.then(|| {
+            diting_html2md::chunk_cited_markdown(&cited, max_c)
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        });
         let refs: Vec<crate::html_md::FetchReference> =
             cited.references.into_iter().map(Into::into).collect();
-        (Some(cited.markdown), (!refs.is_empty()).then_some(refs))
+        (
+            Some(cited.markdown),
+            (!refs.is_empty()).then_some(refs),
+            chunks,
+        )
     } else {
-        (Some(raw_md), None)
+        let chunks = wants_chunks.then(|| {
+            diting_html2md::chunk_markdown(&raw_md, max_c)
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        });
+        (Some(raw_md), None, chunks)
     }
 }
 
-/// Firecrawl's failure shape: HTTP 200, `success:false`, the reason in
-/// `metadata.error` — never a bare transport error.
+/// Firecrawl v1/v2 failure shape: real HTTP status code + `success: false` +
+/// top-level `error` + `data.metadata.{statusCode, error}` so official SDKs
+/// (e.g. `firecrawl-py`) raise the right error class with the real message.
 fn scrape_failure(
     url: &str,
     status_code: u16,
     error: String,
 ) -> (StatusCode, Json<ScrapeResponse>) {
+    let http_status =
+        StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (
-        StatusCode::OK,
+        http_status,
         Json(ScrapeResponse {
             success: false,
+            error: Some(error.clone()),
             data: ScrapeData {
                 markdown: None,
                 html: None,
                 links: None,
                 references: None,
+                chunks: None,
                 screenshot: None,
                 metadata: ScrapeMetadata {
                     title: None,
@@ -381,11 +467,13 @@ fn scrape_failure(
 
 /// Fast path: plain scrape with no interactive actions. Uses the layered
 /// renderer (HTTP direct when the page is static, browser when JS is needed).
+#[allow(clippy::too_many_arguments)]
 async fn scrape_with_fetch(
     req: &ScrapeRequest,
     wants_html: bool,
     wants_markdown: bool,
     wants_citations: bool,
+    wants_chunks: bool,
     wants_links: bool,
     deadline: ScrapeDeadline,
 ) -> (StatusCode, Json<ScrapeResponse>) {
@@ -435,8 +523,8 @@ async fn scrape_with_fetch(
         resources: false,
         reference_links: wants_citations,
         exclude_selectors: req.exclude_tags.clone(),
-        chunks: false,
-        chunk_max_chars: None,
+        chunks: wants_chunks && !need_raw_html,
+        chunk_max_chars: req.chunk_max_chars,
         tables: false,
         full_document: !req.only_main_content,
         viewport: None,
@@ -446,20 +534,22 @@ async fn scrape_with_fetch(
     match under_deadline(deadline, smart_fetch(fetch_req)).await {
         Ok(resp) => {
             let base = url::Url::parse(&resp.url).ok();
-            let (markdown, html, links, references) = match format {
+            let (markdown, html, links, references, chunks) = match format {
                 OutputFormat::Html => {
                     let raw = &resp.content;
-                    let (md, refs) = convert_html_to_markdown_and_refs(
+                    let (md, refs, ch) = convert_html_to_markdown_and_refs(
                         raw,
                         base.as_ref(),
                         req.only_main_content,
                         &req.exclude_tags,
                         wants_markdown,
                         wants_citations,
+                        wants_chunks,
+                        req.chunk_max_chars,
                     );
                     let h = wants_html.then(|| resp.content.clone());
                     let l = wants_links.then(|| crate::html_md::extract_links(raw, base.as_ref()));
-                    (md, h, l, refs)
+                    (md, h, l, refs, ch)
                 }
                 OutputFormat::Markdown | OutputFormat::Citations => {
                     let md = if wants_markdown {
@@ -472,9 +562,14 @@ async fn scrape_with_fetch(
                     } else {
                         None
                     };
-                    (md, None, None, refs)
+                    let ch = if wants_chunks && !resp.chunks.is_empty() {
+                        Some(resp.chunks.clone())
+                    } else {
+                        None
+                    };
+                    (md, None, None, refs, ch)
                 }
-                OutputFormat::Text => (Some(resp.content.clone()), None, None, None),
+                OutputFormat::Text => (Some(resp.content.clone()), None, None, None, None),
             };
 
             let description = html.as_deref().and_then(extract_description);
@@ -483,6 +578,7 @@ async fn scrape_with_fetch(
                 html,
                 links,
                 references,
+                chunks,
                 screenshot: None,
                 metadata: ScrapeMetadata {
                     title: resp.title.clone(),
@@ -496,6 +592,7 @@ async fn scrape_with_fetch(
                 StatusCode::OK,
                 Json(ScrapeResponse {
                     success: true,
+                    error: None,
                     data,
                 }),
             )
@@ -516,11 +613,13 @@ struct ScrapeSessionOutcome {
 
 /// Run all actions sequentially on a single page, then extract markdown/html
 /// (and optionally a screenshot) from that page's final state.
+#[allow(clippy::too_many_arguments)]
 async fn scrape_with_session(
     req: &ScrapeRequest,
     wants_html: bool,
     wants_markdown: bool,
     wants_citations: bool,
+    wants_chunks: bool,
     wants_links: bool,
     wants_screenshot: bool,
     deadline: ScrapeDeadline,
@@ -809,13 +908,15 @@ async fn scrape_with_session(
             // allocates a lowercased copy + same-capacity output, wasted on a
             // screenshot-only or html-only request.
             let base = url::Url::parse(&outcome.url).ok();
-            let (markdown, references) = convert_html_to_markdown_and_refs(
+            let (markdown, references, chunks) = convert_html_to_markdown_and_refs(
                 &outcome.html,
                 base.as_ref(),
                 req.only_main_content,
                 &req.exclude_tags,
                 wants_markdown,
                 wants_citations,
+                wants_chunks,
+                req.chunk_max_chars,
             );
             let links =
                 wants_links.then(|| crate::html_md::extract_links(&outcome.html, base.as_ref()));
@@ -831,6 +932,7 @@ async fn scrape_with_session(
                 html,
                 links,
                 references,
+                chunks,
                 screenshot,
                 metadata: ScrapeMetadata {
                     title: outcome.title,
@@ -844,6 +946,7 @@ async fn scrape_with_session(
                 StatusCode::OK,
                 Json(ScrapeResponse {
                     success: true,
+                    error: None,
                     data,
                 }),
             )
@@ -953,10 +1056,19 @@ mod tests {
         let _net = crate::server::test_util::net_env_guard();
         let _ephemeral = Ephemeral::on();
         let req = hanging_request(black_hole(), 300);
-        let (status, Json(resp)) =
-            scrape_with_fetch(&req, false, true, false, false, scrape_deadline(&req)).await;
-        assert_eq!(status, StatusCode::OK);
+        let (status, Json(resp)) = scrape_with_fetch(
+            &req,
+            false,
+            true,
+            false,
+            false,
+            false,
+            scrape_deadline(&req),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert!(!resp.success, "{resp:?}");
+        assert_eq!(resp.error.as_deref(), Some("timed out after 300 ms"));
         assert_eq!(resp.data.metadata.status_code, 504, "{resp:?}");
         assert_eq!(
             resp.data.metadata.error.as_deref(),
@@ -980,11 +1092,13 @@ mod tests {
             false,
             false,
             false,
+            false,
             scrape_deadline(&req),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert!(!resp.success, "{resp:?}");
+        assert_eq!(resp.error.as_deref(), Some("timed out after 500 ms"));
         assert_eq!(resp.data.metadata.status_code, 504, "{resp:?}");
         assert_eq!(
             resp.data.metadata.error.as_deref(),
@@ -1066,6 +1180,9 @@ mod tests {
             selector: None,
             tls_fingerprint: None,
             screenshot_full_page: true,
+            citations: false,
+            chunks: false,
+            chunk_max_chars: None,
         };
         assert_eq!(
             scrape_deadline(&base_req(None)).map(|(_, ms)| ms),
@@ -1083,5 +1200,33 @@ mod tests {
             scrape_deadline(&base_req(Some(5_000))).map(|(_, ms)| ms),
             Some(5_000)
         );
+    }
+
+    #[test]
+    fn scrape_failure_carries_http_status_top_level_error_and_camel_status_code() {
+        let (status, Json(resp)) =
+            scrape_failure("https://example.com/limited", 429, "rate limited".into());
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["success"], false);
+        assert_eq!(v["error"], "rate limited");
+        assert_eq!(v["data"]["metadata"]["statusCode"], 429);
+        assert_eq!(
+            v["data"]["metadata"]["sourceURL"],
+            "https://example.com/limited"
+        );
+        assert_eq!(v["data"]["metadata"]["error"], "rate limited");
+
+        assert_eq!(failure_code(&anyhow::anyhow!("rate limit: capped")), 429);
+        assert_eq!(failure_code(&anyhow::anyhow!("rate limited: capped")), 429);
+        assert_eq!(failure_code(&anyhow::anyhow!("robots disallowed: /")), 403);
+        assert_eq!(failure_code(&ScrapeTimeout(500).into()), 504);
+
+        let mut hdrs = HeaderMap::new();
+        assert!(!header_truthy(&hdrs, "x-diting-citations"));
+        hdrs.insert("x-diting-citations", "1".parse().unwrap());
+        hdrs.insert("x-diting-chunks", "true".parse().unwrap());
+        assert!(header_truthy(&hdrs, "x-diting-citations"));
+        assert!(header_truthy(&hdrs, "x-diting-chunks"));
     }
 }

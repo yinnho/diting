@@ -42,6 +42,8 @@ pub struct FetchChunk {
     pub heading_path: Vec<String>,
     pub text: String,
     pub char_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<FetchReference>,
 }
 
 impl From<diting_html2md::LinkReference> for FetchReference {
@@ -61,6 +63,7 @@ impl From<diting_html2md::MarkdownChunk> for FetchChunk {
             heading_path: c.heading_path,
             text: c.text,
             char_count: c.char_count,
+            references: c.references.into_iter().map(Into::into).collect(),
         }
     }
 }

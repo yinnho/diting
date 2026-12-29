@@ -30,6 +30,139 @@ pub struct CitedMarkdown {
     pub references: Vec<LinkReference>,
 }
 
+/// Format one [`LinkReference`] as a Markdown link reference definition line
+/// (`[id]: url` or `[id]: <url> "title"`, without trailing newline).
+pub fn format_reference_line(r: &LinkReference) -> String {
+    let mut line = String::with_capacity(r.url.len() + 16);
+    line.push('[');
+    line.push_str(&r.id.to_string());
+    line.push_str("]: ");
+    if r.url.chars().any(char::is_whitespace) {
+        line.push('<');
+        line.push_str(&r.url);
+        line.push('>');
+    } else {
+        line.push_str(&r.url);
+    }
+    if let Some(t) = &r.title {
+        line.push_str(" \"");
+        for ch in t.chars() {
+            if ch == '"' || ch == '\\' {
+                line.push('\\');
+            }
+            line.push(ch);
+        }
+        line.push('"');
+    }
+    line
+}
+
+/// Collect unique 1-based reference IDs referenced as `[...][N]` in `markdown`
+/// (in order of first appearance), skipping fenced code blocks, inline code
+/// spans, and backslash-escaped brackets.
+pub(crate) fn collect_citation_ids(markdown: &str) -> Vec<usize> {
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for segment in markdown.split_inclusive('\n') {
+        let trimmed = segment.trim_start_matches([' ', '\t']);
+        if let Some((fch, flen)) = active_fence {
+            if is_closing_fence(trimmed, fch, flen) {
+                active_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = parse_opening_fence(trimmed) {
+            active_fence = Some(fence);
+            continue;
+        }
+        let bytes = segment.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        while i < len {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < len {
+                i = next_char_end(segment, i + 1);
+                continue;
+            }
+            if b == b'`' {
+                let run = count_byte(bytes, i, b'`');
+                if let Some(close_end) = find_code_span_end(bytes, i + run, run) {
+                    i = close_end;
+                } else {
+                    i += run;
+                }
+                continue;
+            }
+            if b == b']' && i + 1 < len && bytes[i + 1] == b'[' {
+                let start = i + 2;
+                let mut j = start;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start && j < len && bytes[j] == b']' {
+                    if let Ok(id) = segment[start..j].parse::<usize>()
+                        && id > 0
+                        && seen.insert(id)
+                    {
+                        ids.push(id);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    ids
+}
+
+/// Parse a single Markdown reference definition line (`[N]: url` or
+/// `[N]: <url> "title"`). Returns `None` for non-numeric or malformed lines.
+pub(crate) fn parse_reference_def_line(line: &str) -> Option<LinkReference> {
+    let t = line.trim();
+    let rest = t.strip_prefix('[')?;
+    let (id_str, after) = rest.split_once("]:")?;
+    if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = id_str.parse::<usize>().ok().filter(|&n| n > 0)?;
+    let after = after.trim();
+    if after.is_empty() {
+        return None;
+    }
+    let (url, rem) = if let Some(inner) = after.strip_prefix('<') {
+        let (u, r) = inner.split_once('>')?;
+        (u.to_string(), r.trim())
+    } else {
+        match after.find(char::is_whitespace) {
+            Some(ws) => (after[..ws].to_string(), after[ws..].trim()),
+            None => (after.to_string(), ""),
+        }
+    };
+    if url.is_empty() {
+        return None;
+    }
+    let title = if let Some(inner) = rem.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && let Some(next) = chars.next()
+            {
+                out.push(next);
+            } else {
+                out.push(c);
+            }
+        }
+        Some(out)
+    } else {
+        None
+    };
+    Some(LinkReference { id, url, title })
+}
+
 /// Convert inline Markdown links `[label](url)` to numbered citations `[label][N]`.
 ///
 /// Preserves fenced code blocks (` ``` ` / ` ~~~ `), inline code spans, image
@@ -65,26 +198,7 @@ pub fn fold_reference_links(markdown: &str) -> CitedMarkdown {
         full.push_str(body.trim_end_matches('\n'));
         full.push_str("\n\n");
         for r in &references {
-            full.push('[');
-            full.push_str(&r.id.to_string());
-            full.push_str("]: ");
-            if r.url.chars().any(char::is_whitespace) {
-                full.push('<');
-                full.push_str(&r.url);
-                full.push('>');
-            } else {
-                full.push_str(&r.url);
-            }
-            if let Some(t) = &r.title {
-                full.push_str(" \"");
-                for ch in t.chars() {
-                    if ch == '"' || ch == '\\' {
-                        full.push('\\');
-                    }
-                    full.push(ch);
-                }
-                full.push('"');
-            }
+            full.push_str(&format_reference_line(r));
             full.push('\n');
         }
         full

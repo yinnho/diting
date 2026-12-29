@@ -1172,15 +1172,6 @@ async fn http_fetch_inner(
         }
     };
 
-    let (content, references) =
-        if want_refs && matches!(format, OutputFormat::Markdown | OutputFormat::Citations) {
-            let cited = diting_html2md::fold_reference_links(&content);
-            let refs = cited.references.into_iter().map(Into::into).collect();
-            (cited.markdown, refs)
-        } else {
-            (content, Vec::new())
-        };
-
     // Safety net under the sufficiency bar: if the conversion produced
     // nothing at all, this page had no content outside script/style (or the
     // selector didn't match the static DOM). Tier 2 may still render real
@@ -1197,18 +1188,11 @@ async fn http_fetch_inner(
         });
     }
 
-    let (content, truncated) = if max_chars > 0 && content.chars().count() > max_chars {
-        (content.chars().take(max_chars).collect::<String>(), true)
-    } else {
-        (content, false)
-    };
-
     let captcha_event = crate::captcha::detect_captcha_event(resp.url.as_ref(), &html);
 
-    // Injection stripper, same contract as the browser tier. No DOM probe
-    // here (no live page) — zero-width characters and instruction-shaped
-    // lines still apply; hidden-span quarantine needs rendering, and an
-    // `opacity:0` span doesn't survive `strip_html_tags` into text anyway.
+    // Injection stripper, same contract as the browser tier. Run before
+    // reference-link folding and chunking so `cited.body` is already sanitized
+    // and every chunk attaches only its own `[n]: url` definitions.
     let (content, sanitize_report) = if format == OutputFormat::Html || !sanitize {
         (content, None)
     } else {
@@ -1221,17 +1205,35 @@ async fn http_fetch_inner(
         (clean, report)
     };
 
+    let (content, references, cited_for_chunks) =
+        if want_refs && matches!(format, OutputFormat::Markdown | OutputFormat::Citations) {
+            let cited = diting_html2md::fold_reference_links(&content);
+            let refs = cited.references.iter().cloned().map(Into::into).collect();
+            let md = cited.markdown.clone();
+            (md, refs, Some(cited))
+        } else {
+            (content, Vec::new(), None)
+        };
+
     let chunks = if extract.chunks
         && matches!(
             format,
             OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
         ) {
-        diting_html2md::chunk_markdown(&content, extract.chunk_max_chars.unwrap_or(0))
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        let max_c = extract.chunk_max_chars.unwrap_or(0);
+        let raw_chunks = match cited_for_chunks.as_ref() {
+            Some(cited) => diting_html2md::chunk_cited_markdown(cited, max_c),
+            None => diting_html2md::chunk_markdown(&content, max_c),
+        };
+        raw_chunks.into_iter().map(Into::into).collect()
     } else {
         Vec::new()
+    };
+
+    let (content, truncated) = if max_chars > 0 && content.chars().count() > max_chars {
+        (content.chars().take(max_chars).collect::<String>(), true)
+    } else {
+        (content, false)
     };
     let tables = if extract.tables {
         crate::html_md::extract_tables_json_dom(&doc)
