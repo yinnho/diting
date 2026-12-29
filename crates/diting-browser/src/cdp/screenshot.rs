@@ -193,8 +193,7 @@ pub(super) async fn capture(
                 })??
         }
         Take::Viewport => {
-            let mut image = raster_rgba(&engine_session, false, scale, None).await?;
-            composite_iframes_rgba(&engine_session, &mut image, false, scale, (0.0, 0.0)).await?;
+            let image = raster_rgba(&engine_session, false, scale, None).await?;
             tokio::task::spawn_blocking(move || encoded(image, optimize_for_speed))
                 .await
                 .map_err(|err| {
@@ -202,8 +201,7 @@ pub(super) async fn capture(
                 })??
         }
         Take::Document => {
-            let mut image = raster_rgba(&engine_session, true, scale, None).await?;
-            composite_iframes_rgba(&engine_session, &mut image, true, scale, (0.0, 0.0)).await?;
+            let image = raster_rgba(&engine_session, true, scale, None).await?;
             tokio::task::spawn_blocking(move || encoded(image, optimize_for_speed))
                 .await
                 .map_err(|err| {
@@ -242,16 +240,7 @@ pub(super) async fn capture(
                         (ix1 - ix0) as f32 / scale as f32,
                         (iy1 - iy0) as f32 / scale as f32,
                     );
-                    let mut image =
-                        raster_rgba(&engine_session, true, scale, Some(clip_css)).await?;
-                    composite_iframes_rgba(
-                        &engine_session,
-                        &mut image,
-                        true,
-                        scale,
-                        (clip_css.0 as f64, clip_css.1 as f64),
-                    )
-                    .await?;
+                    let image = raster_rgba(&engine_session, true, scale, Some(clip_css)).await?;
                     let exact = cut.x == ix0
                         && cut.y == iy0
                         && image.width == cut.width
@@ -276,9 +265,7 @@ pub(super) async fn capture(
                     })??
                 }
             } else {
-                let mut image = raster_rgba(&engine_session, false, scale, None).await?;
-                composite_iframes_rgba(&engine_session, &mut image, false, scale, (0.0, 0.0))
-                    .await?;
+                let image = raster_rgba(&engine_session, false, scale, None).await?;
                 let cut = *cut;
                 tokio::task::spawn_blocking(move || {
                     encoded(cut_out(&image, &cut), optimize_for_speed)
@@ -436,7 +423,9 @@ fn cut(x: f64, y: f64, width: f64, height: f64, scale: f64) -> Cut {
 }
 
 /// The session's own live RGBA capture: viewport band or whole document at
-/// `scale`, without intermediate PNG or base64 encoding.
+/// `scale` (with visible same-origin and cross-origin `<iframe>` subdocuments
+/// already composited inside `Page::capture_rgba`), without intermediate PNG
+/// or base64 encoding.
 async fn raster_rgba(
     engine_session: &str,
     whole_document: bool,
@@ -452,204 +441,6 @@ async fn raster_rgba(
     .await
     .map_err(session_msg)?;
     Ok(DecodedImage::new(w, h, rgba))
-}
-
-struct IframeComposite {
-    x: f64,
-    y: f64,
-    cw: f64,
-    ch: f64,
-    scale_x: f64,
-    root_nid: u32,
-}
-
-async fn collect_visible_iframes(
-    engine_session: &str,
-    whole_document: bool,
-) -> Vec<IframeComposite> {
-    let whole = if whole_document { "true" } else { "false" };
-    let script = format!(
-        r#"(function(){{
-  var __c = globalThis.__diting_cdp;
-  var __cw = __c && __c.isoCleanWin;
-  var __cpGet = __c && __c.isoCleanProtoGet;
-  var __call = (__c && __c.fnCall) || Function.prototype.call.bind(Function.prototype.call);
-  var __docCtor = (__cw && __cw.Document && __cw.Document.value) || globalThis.Document;
-  var __elCtor = (__cw && __cw.Element && __cw.Element.value) || globalThis.Element;
-  var __ifrCtor = (__cw && __cw.HTMLIFrameElement && __cw.HTMLIFrameElement.value) || globalThis.HTMLIFrameElement;
-  var __docP = __cpGet && __docCtor && __docCtor.prototype ? __cpGet(__docCtor.prototype) : null;
-  var __elP = __cpGet && __elCtor && __elCtor.prototype ? __cpGet(__elCtor.prototype) : null;
-  var __ifrP = __cpGet && __ifrCtor && __ifrCtor.prototype ? __cpGet(__ifrCtor.prototype) : null;
-  var __doc = (__cw && __cw.document && __cw.document.get) ? __call(__cw.document.get, globalThis) : document;
-  var __qsa = (__docP && __docP.querySelectorAll && __docP.querySelectorAll.value) || (__doc && __doc.querySelectorAll);
-  var list = typeof __qsa === 'function' ? __call(__qsa, __doc, 'iframe') : [];
-  if (!list || !list.length) return [];
-  var out = [];
-  var sx = (__cw && __cw.scrollX && __cw.scrollX.get ? __call(__cw.scrollX.get, globalThis) : window.scrollX) || 0;
-  var sy = (__cw && __cw.scrollY && __cw.scrollY.get ? __call(__cw.scrollY.get, globalThis) : window.scrollY) || 0;
-  var geomFn = (__c && __c.iframeHostGeom) || null;
-  var __cdGet = __ifrP && __ifrP.contentDocument && __ifrP.contentDocument.get;
-  var __deGet = __docP && __docP.documentElement && __docP.documentElement.get;
-  var __gbcr = __elP && __elP.getBoundingClientRect && __elP.getBoundingClientRect.value;
-  for (var i = 0; i < list.length; i++) {{
-    var f = list[i];
-    var doc = null;
-    try {{ doc = __cdGet ? __call(__cdGet, f) : f.contentDocument; }} catch (_) {{}}
-    var docEl = null;
-    try {{ docEl = doc ? (__deGet ? __call(__deGet, doc) : doc.documentElement) : null; }} catch (_) {{}}
-    if (!doc || !docEl) continue;
-    var g = null;
-    if (typeof geomFn === 'function') {{
-      try {{
-        g = geomFn(f, '');
-      }} catch (_) {{}}
-    }}
-    var x, y, cw, ch, scx;
-    if (g && g.length >= 15 && g[2] > 0 && g[3] > 0) {{
-      var bx = g[0], by = g[1];
-      cw = Math.round(g[2]); ch = Math.round(g[3]);
-      var a = g[4], b = g[5], c = g[6], d = g[7], ex = g[8], ey = g[9];
-      var shx = g[10], shy = g[11], blpl = g[12], btpt = g[13], fixed = g[14];
-      var lx = bx + blpl, ly = by + btpt;
-      x = a * lx + c * ly + ex + shx - (({whole} || fixed) ? 0 : sx);
-      y = b * lx + d * ly + ey + shy - (({whole} || fixed) ? 0 : sy);
-      scx = Math.hypot(a, b) || 1;
-    }} else {{
-      var r = typeof __gbcr === 'function' ? __call(__gbcr, f) : (f.getBoundingClientRect ? f.getBoundingClientRect() : null);
-      if (!r || r.width <= 0 || r.height <= 0) continue;
-      x = r.left + ({whole} ? sx : 0);
-      y = r.top + ({whole} ? sy : 0);
-      cw = Math.round(r.width);
-      ch = Math.round(r.height);
-      scx = 1;
-    }}
-    if (cw <= 0 || ch <= 0) continue;
-    var __fh = (__c && __c.iframeHandles) ? __c.iframeHandles(f) : null;
-    var idoc = (__fh && __fh.doc) || doc;
-    var rEl = (idoc && idoc._root) || docEl;
-    var rNidRaw = (rEl && globalThis._nodeId) ? globalThis._nodeId(rEl) : undefined;
-    if (rNidRaw === undefined || rNidRaw === null) continue;
-    out.push({{ x: x, y: y, cw: cw, ch: ch, scx: scx, rootNid: rNidRaw }});
-  }}
-  return out;
-}})()"#
-    );
-    let val = send_command(engine_session, |reply| SessionCommand::EvalPrivileged {
-        script,
-        timeout_ms: Some(2000),
-        reply,
-    })
-    .await
-    .ok();
-    let Some(arr) = val.as_ref().and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            Some(IframeComposite {
-                x: item.get("x")?.as_f64()?,
-                y: item.get("y")?.as_f64()?,
-                cw: item.get("cw")?.as_f64()?,
-                ch: item.get("ch")?.as_f64()?,
-                scale_x: item.get("scx").and_then(Value::as_f64).unwrap_or(1.0),
-                root_nid: item.get("rootNid")?.as_u64()? as u32,
-            })
-        })
-        .collect()
-}
-
-/// Cap composited iframes per screenshot capture so an iframe-flood page
-/// cannot trigger unbounded subdocument raster allocations.
-const MAX_COMPOSITED_IFRAMES: usize = 32;
-/// Hard per-iframe pixel cap (16M pixels = 64 MiB RGBA) matching band_frame_subdoc.
-const MAX_IFRAME_COMPOSITE_PIXELS: u64 = 16_777_216;
-
-use diting::diting_js::ops::blit_rgba_clipped;
-
-async fn composite_iframes_rgba(
-    engine_session: &str,
-    image: &mut DecodedImage,
-    whole_document: bool,
-    scale: f64,
-    origin_css: (f64, f64),
-) -> Result<(), String> {
-    if !scale.is_finite() || scale <= 0.0 {
-        return Ok(());
-    }
-    let iframes = collect_visible_iframes(engine_session, whole_document).await;
-    if iframes.is_empty() {
-        return Ok(());
-    }
-    let bw = image.width as usize;
-    let bh = image.height as usize;
-    let Some(base_bytes) = bw.checked_mul(bh).and_then(|n| n.checked_mul(4)) else {
-        return Ok(());
-    };
-    if image.rgba.len() < base_bytes {
-        return Ok(());
-    }
-    for ifr in iframes.iter().take(MAX_COMPOSITED_IFRAMES) {
-        if !ifr.x.is_finite()
-            || !ifr.y.is_finite()
-            || !ifr.cw.is_finite()
-            || !ifr.ch.is_finite()
-            || !ifr.scale_x.is_finite()
-            || ifr.cw <= 0.0
-            || ifr.ch <= 0.0
-        {
-            continue;
-        }
-        let mut eff_scale = ((scale * ifr.scale_x) as f32).clamp(0.1, 4.0);
-        let dst_x0 = ((ifr.x - origin_css.0) * scale).round();
-        let dst_y0 = ((ifr.y - origin_css.1) * scale).round();
-        // Keep the iframe's REAL CSS viewport `(cw, ch)` (clamped only to 4096)
-        // so clipped captures never distort responsive layout inside the iframe;
-        // `blit_rgba_clipped` handles clipping against the target `(bw, bh)` canvas.
-        let cw = (ifr.cw as f32).clamp(1.0, 4096.0);
-        let ch = (ifr.ch as f32).clamp(1.0, 4096.0);
-        let approx_w_full = (cw * eff_scale).ceil() as f64;
-        let approx_h_full = (ch * eff_scale).ceil() as f64;
-        if dst_x0 >= bw as f64
-            || dst_y0 >= bh as f64
-            || dst_x0 + approx_w_full <= 0.0
-            || dst_y0 + approx_h_full <= 0.0
-        {
-            continue;
-        }
-        let est_px =
-            ((cw * eff_scale).ceil() as u64).saturating_mul((ch * eff_scale).ceil() as u64);
-        if est_px > MAX_IFRAME_COMPOSITE_PIXELS {
-            let factor = (MAX_IFRAME_COMPOSITE_PIXELS as f64 / est_px as f64).sqrt();
-            eff_scale = (eff_scale as f64 * factor).max(0.1) as f32;
-        }
-        // Rasterize ONE iframe at a time and blit immediately into the target
-        // canvas so at most one iframe RGBA buffer lives in memory at once.
-        if let Some((width, height, src_rgba)) =
-            send_command(engine_session, |reply| SessionCommand::SubdocRaster {
-                root_nid: ifr.root_nid,
-                width: cw,
-                height: ch,
-                scale: eff_scale,
-                reply,
-            })
-            .await
-            .ok()
-            .flatten()
-        {
-            let rgba = std::sync::Arc::make_mut(&mut image.rgba);
-            blit_rgba_clipped(
-                rgba,
-                bw,
-                bh,
-                &src_rgba,
-                width as usize,
-                height as usize,
-                dst_x0 as i64,
-                dst_y0 as i64,
-            );
-        }
-    }
-    Ok(())
 }
 
 pub(super) struct ScreencastSnapshot {
@@ -693,8 +484,7 @@ pub(super) async fn capture_viewport_rgba(
         let guard = hub.lock().await;
         page_of(&guard, session)?.engine_session.clone()
     };
-    let mut image = raster_rgba(&engine_session, false, dpr, None).await?;
-    composite_iframes_rgba(&engine_session, &mut image, false, dpr, (0.0, 0.0)).await?;
+    let image = raster_rgba(&engine_session, false, dpr, None).await?;
     Ok(ScreencastSnapshot {
         image,
         device_width: geom.view_width,
@@ -1080,6 +870,7 @@ mod tests {
 
     #[test]
     fn round50_blit_rgba_clipped_handles_extreme_offsets_and_short_buffers() {
+        use diting::diting_js::ops::blit_rgba_clipped;
         let mut dst = vec![0u8; 4 * 4 * 4];
         let src = vec![255u8; 2 * 2 * 4];
         // Extreme i64 offsets must not overflow or panic.

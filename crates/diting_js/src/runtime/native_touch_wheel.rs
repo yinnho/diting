@@ -209,6 +209,7 @@ fn delete_prop_str(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>,
 fn build_touch_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
     fallback_target: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
@@ -218,6 +219,9 @@ fn build_touch_obj<'s>(
     let cy = num_prop(scope, st, "cy");
     let root_x = num_prop(scope, st, "rootX");
     let root_y = num_prop(scope, st, "rootY");
+    let scroll_x = num_prop(scope, win, "scrollX");
+    let scroll_y = num_prop(scope, win, "scrollY");
+    let screen = compute_screen_xy(scope, global, root_x, root_y);
     let rx = num_prop(scope, st, "rx");
     let ry = num_prop(scope, st, "ry");
     let rot = num_prop(scope, st, "rot");
@@ -227,8 +231,10 @@ fn build_touch_obj<'s>(
     let id_v = v8::Number::new(scope, id);
     let cx_v = v8::Number::new(scope, cx);
     let cy_v = v8::Number::new(scope, cy);
-    let root_x_v = v8::Number::new(scope, root_x);
-    let root_y_v = v8::Number::new(scope, root_y);
+    let px_v = v8::Number::new(scope, cx + scroll_x);
+    let py_v = v8::Number::new(scope, cy + scroll_y);
+    let sx_v = v8::Number::new(scope, screen.0);
+    let sy_v = v8::Number::new(scope, screen.1);
     let rx_v = v8::Number::new(scope, rx);
     let ry_v = v8::Number::new(scope, ry);
     let rot_v = v8::Number::new(scope, rot);
@@ -237,10 +243,10 @@ fn build_touch_obj<'s>(
     set_prop(scope, init, "target", t.into());
     set_prop(scope, init, "clientX", cx_v.into());
     set_prop(scope, init, "clientY", cy_v.into());
-    set_prop(scope, init, "pageX", cx_v.into());
-    set_prop(scope, init, "pageY", cy_v.into());
-    set_prop(scope, init, "screenX", root_x_v.into());
-    set_prop(scope, init, "screenY", root_y_v.into());
+    set_prop(scope, init, "pageX", px_v.into());
+    set_prop(scope, init, "pageY", py_v.into());
+    set_prop(scope, init, "screenX", sx_v.into());
+    set_prop(scope, init, "screenY", sy_v.into());
     set_prop(scope, init, "radiusX", rx_v.into());
     set_prop(scope, init, "radiusY", ry_v.into());
     set_prop(scope, init, "rotationAngle", rot_v.into());
@@ -249,6 +255,7 @@ fn build_touch_obj<'s>(
     if let Some(ctor) = get_native_ctor(scope, global, "Touch") {
         v8::tc_scope!(let tc, scope);
         if let Some(inst) = ctor.new_instance(tc, &[init.into()]) {
+            reproto_if_iframe(tc, global, win, inst);
             return Local::new(tc, inst);
         }
         if tc.has_caught() {
@@ -820,6 +827,7 @@ impl JsRuntime {
                     set_prop(s, init, "deltaY", dy_v.into());
                     if let Some(ev) = ctor.new_instance(s, &[kv.into(), init.into()]) {
                         let ev = mark_trusted(s, global, ev);
+                        reproto_if_iframe(s, global, win, ev);
                         if !dispatch_native_event(s, global, target, ev) {
                             prevented = true;
                         }
@@ -851,6 +859,7 @@ impl JsRuntime {
                             set_prop(s, mwev, "wheelDeltaY", wdy_v.into());
                             set_prop(s, mwev, "wheelDelta", wd_v.into());
                             let mwev = mark_trusted(s, global, mwev);
+                            reproto_if_iframe(s, global, win, mwev);
                             if !dispatch_native_event(s, global, target, mwev) {
                                 prevented = true;
                             }
@@ -1155,12 +1164,19 @@ impl JsRuntime {
                         );
                         let w_v = v8::Number::new(itc, rx2);
                         let h_v = v8::Number::new(itc, ry2);
+                        let root_x = num_prop(itc, *sc2, "rootX");
+                        let root_y = num_prop(itc, *sc2, "rootY");
+                        let screen = compute_screen_xy(itc, global, root_x, root_y);
+                        let sx_v = v8::Number::new(itc, screen.0);
+                        let sy_v = v8::Number::new(itc, screen.1);
                         set_prop(itc, init, "bubbles", tv.into());
                         set_prop(itc, init, "cancelable", tv.into());
                         set_prop(itc, init, "composed", tv.into());
                         set_prop(itc, init, "view", win.into());
                         set_prop(itc, init, "clientX", cx_v.into());
                         set_prop(itc, init, "clientY", cy_v.into());
+                        set_prop(itc, init, "screenX", sx_v.into());
+                        set_prop(itc, init, "screenY", sy_v.into());
                         set_prop(itc, init, "button", zero_v.into());
                         set_prop(itc, init, "buttons", btns_v.into());
                         set_prop(itc, init, "pointerId", pid_v.into());
@@ -1171,6 +1187,7 @@ impl JsRuntime {
                         set_prop(itc, init, "height", h_v.into());
                         if let Some(ev) = pe_ctor.new_instance(itc, &[kv.into(), init.into()]) {
                             let ev = mark_trusted(itc, global, ev);
+                            reproto_if_iframe(itc, global, win, ev);
                             let _ = dispatch_native_event(itc, global, pe_target, ev);
                         }
                         if idx == 0 {
@@ -1214,12 +1231,12 @@ impl JsRuntime {
                 }
                 let touches = v8::Array::new(s, all_list.len() as i32);
                 for (i, st) in all_list.iter().enumerate() {
-                    let t_obj = build_touch_obj(s, global, *st, target);
+                    let t_obj = build_touch_obj(s, global, win, *st, target);
                     touches.set_index(s, i as u32, t_obj.into());
                 }
                 let changed_touches = v8::Array::new(s, changed.len() as i32);
                 for (i, st) in changed.iter().enumerate() {
-                    let t_obj = build_touch_obj(s, global, *st, target);
+                    let t_obj = build_touch_obj(s, global, win, *st, target);
                     changed_touches.set_index(s, i as u32, t_obj.into());
                 }
                 let touch_cancelable = match kind {
@@ -1283,6 +1300,7 @@ impl JsRuntime {
                 };
                 if let Some(ev) = ev {
                     let ev = mark_trusted(s, global, ev);
+                    reproto_if_iframe(s, global, win, ev);
                     let not_canceled = dispatch_native_event(s, global, target, ev);
                     touch_not_canceled = not_canceled;
                     if matches!(kind, NativeTouchKind::Start) {

@@ -225,6 +225,34 @@ impl Page {
         }
     }
 
+    /// Pin a session-wide locale across HTTP `Accept-Language`,
+    /// `navigator.language(s)`, and `Intl` default locale so all three faces
+    /// agree before the first navigation.
+    pub async fn set_session_locale(&mut self, primary_bcp47: &str, accept_language: &str) {
+        self.set_locale_override(Some(primary_bcp47.to_string()));
+        self.http_client.set_accept_language(accept_language).await;
+        if let Some(js) = &mut self.js {
+            js.set_navigator_language(accept_language);
+        }
+    }
+
+    /// True when the session emulates a mobile/touch device via viewport pin,
+    /// touch emulation, or a mobile User-Agent.
+    pub fn is_mobile_session(&self) -> bool {
+        if self.viewport_override.is_some_and(|(_, _, mobile)| mobile)
+            || self.touch_override.is_some()
+        {
+            return true;
+        }
+        if let Ok(ua) = self.http_client.user_agent.try_read() {
+            return ua.contains("Mobile")
+                || ua.contains("Android")
+                || ua.contains("iPhone")
+                || ua.contains("iPad");
+        }
+        false
+    }
+
     /// Replay the emulated media into the current realm: the bootstrap
     /// recomputes its matchMedia truth tables (firing change events on
     /// crossing MQLs) and pushes the same pairs to the Rust layout state
@@ -347,6 +375,127 @@ impl Page {
         js.with_state(|st| diting_js::ops::band_frame_subdoc(st, root_nid, viewport, scale))
     }
 
+    /// Collect all visible `<iframe>` subdocuments (both same-origin and
+    /// cross-origin, recursively) with their CSS-px geometry and `DomTree` root.
+    pub fn collect_visible_iframes(
+        &mut self,
+        whole_document: bool,
+    ) -> Vec<diting_js::VisibleIframe> {
+        self.js
+            .as_mut()
+            .map(|js| js.collect_visible_iframes(whole_document))
+            .unwrap_or_default()
+    }
+
+    /// Composite visible `<iframe>` subdocuments (both same-origin and
+    /// cross-origin) onto an RGBA8 frame buffer of `(width, height)` pixels.
+    /// Fetches any missing `<img>` subresources inside visible iframe
+    /// subdocuments before rasterizing one iframe at a time.
+    #[cfg(feature = "screenshot")]
+    pub async fn composite_iframes_into(
+        &mut self,
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        iframes: &[diting_js::VisibleIframe],
+        scale: f64,
+        origin_css: (f64, f64),
+    ) -> usize {
+        const MAX_COMPOSITED_IFRAMES: usize = 32;
+        const MAX_IFRAME_COMPOSITE_PIXELS: u64 = 16_777_216;
+
+        if iframes.is_empty() || !scale.is_finite() || scale <= 0.0 {
+            return 0;
+        }
+        let bw = width as usize;
+        let bh = height as usize;
+        let Some(base_bytes) = bw.checked_mul(bh).and_then(|n| n.checked_mul(4)) else {
+            return 0;
+        };
+        if rgba.len() < base_bytes {
+            return 0;
+        }
+
+        // Collect missing `<img>` resources inside visible iframes once before
+        // rasterizing so CAPTCHA / embedded iframe graphics never paint blank.
+        let mut missing_urls: Vec<String> = Vec::new();
+        let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(js) = &self.js {
+            for ifr in iframes.iter().take(MAX_COMPOSITED_IFRAMES) {
+                if !ifr.cw.is_finite() || ifr.cw <= 0.0 {
+                    continue;
+                }
+                let urls = js.with_state(|st| {
+                    diting_js::ops::collect_missing_subdoc_images(
+                        st,
+                        ifr.root_nid,
+                        &ifr.doc_url,
+                        ifr.cw as f32,
+                    )
+                });
+                for u in urls {
+                    if missing_urls.len() >= 32 {
+                        break;
+                    }
+                    if seen_urls.insert(u.clone()) {
+                        missing_urls.push(u);
+                    }
+                }
+            }
+        }
+        if !missing_urls.is_empty() {
+            self.fetch_band_images(missing_urls).await;
+        }
+
+        let mut composited = 0usize;
+        for ifr in iframes.iter().take(MAX_COMPOSITED_IFRAMES) {
+            if !ifr.x.is_finite()
+                || !ifr.y.is_finite()
+                || !ifr.cw.is_finite()
+                || !ifr.ch.is_finite()
+                || !ifr.scale_x.is_finite()
+                || ifr.cw <= 0.0
+                || ifr.ch <= 0.0
+            {
+                continue;
+            }
+            let mut eff_scale = ((scale * ifr.scale_x) as f32).clamp(0.1, 4.0);
+            let dst_x0 = ((ifr.x - origin_css.0) * scale).round();
+            let dst_y0 = ((ifr.y - origin_css.1) * scale).round();
+            let cw = (ifr.cw as f32).clamp(1.0, 4096.0);
+            let ch = (ifr.ch as f32).clamp(1.0, 4096.0);
+            let approx_w_full = (cw * eff_scale).ceil() as f64;
+            let approx_h_full = (ch * eff_scale).ceil() as f64;
+            if dst_x0 >= bw as f64
+                || dst_y0 >= bh as f64
+                || dst_x0 + approx_w_full <= 0.0
+                || dst_y0 + approx_h_full <= 0.0
+            {
+                continue;
+            }
+            let est_px =
+                ((cw * eff_scale).ceil() as u64).saturating_mul((ch * eff_scale).ceil() as u64);
+            if est_px > MAX_IFRAME_COMPOSITE_PIXELS {
+                let factor = (MAX_IFRAME_COMPOSITE_PIXELS as f64 / est_px as f64).sqrt();
+                eff_scale = (eff_scale as f64 * factor).max(0.1) as f32;
+            }
+            if let Some(sub) = self.subdoc_band_frame_dpr(ifr.root_nid, (cw, ch), eff_scale) {
+                diting_js::ops::blit_rgba_clipped(
+                    rgba,
+                    bw,
+                    bh,
+                    &sub.rgba,
+                    sub.width as usize,
+                    sub.height as usize,
+                    dst_x0 as i64,
+                    dst_y0 as i64,
+                );
+                composited += 1;
+            }
+        }
+        composited
+    }
+
     /// Single-source live RGBA screenshot capture serving REST `/screenshot`,
     /// session screenshots, CDP `Page.captureScreenshot`, CDP screencast, and
     /// Firecrawl screenshot mode. Preserves live form values, Shadow DOM,
@@ -411,7 +560,7 @@ impl Page {
                 js.with_state(|st| diting_js::ops::capture_live_rgba(st, &opts))
             };
 
-        let result = match capture_once(self) {
+        let mut result = match capture_once(self) {
             Ok((frame, missing)) => {
                 let frame = if missing.is_empty() {
                     frame
@@ -423,6 +572,33 @@ impl Page {
             }
             Err(e) => Err(e),
         };
+
+        if let Ok(ref mut frame) = result {
+            let eff_scale = if !req.scale.is_finite() || req.scale <= 0.0 {
+                1.0f64
+            } else {
+                req.scale.clamp(1.0, 3.0) as f64
+            };
+            let is_cropped = req.clip.is_some() || (req.selector.is_some() && !req.selector_all);
+            let whole_document = req.full_page || is_cropped;
+            let origin_css = if whole_document {
+                (frame.dx as f64, frame.dy as f64)
+            } else {
+                (0.0, 0.0)
+            };
+            let iframes = self.collect_visible_iframes(whole_document);
+            if !iframes.is_empty() {
+                self.composite_iframes_into(
+                    &mut frame.rgba,
+                    frame.width,
+                    frame.height,
+                    &iframes,
+                    eff_scale,
+                    origin_css,
+                )
+                .await;
+            }
+        }
 
         if resized {
             self.restore_viewport_state(prev_vp, prev_dpr, prev_screen);

@@ -9,6 +9,154 @@
 
 pub const FALLBACK_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
+/// True when the process environment explicitly specifies a non-C/POSIX locale
+/// via `DITING_ACCEPT_LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, or `LANG`.
+pub fn has_explicit_locale_env() -> bool {
+    if let Ok(pinned) = std::env::var("DITING_ACCEPT_LANGUAGE")
+        && !pinned.trim().is_empty()
+    {
+        return true;
+    }
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(raw) = std::env::var(key)
+            && accept_language_from_posix_locale(&raw).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read an explicit IANA timezone from the `TZ` environment variable (stripping
+/// a leading POSIX `:` prefix), returning `None` if unset, empty, or malformed.
+pub fn default_timezone_from_env() -> Option<String> {
+    let raw = std::env::var("TZ").ok()?;
+    normalize_timezone_id(&raw)
+}
+
+/// Validate and normalize an IANA timezone identifier (e.g. `Asia/Shanghai`,
+/// `:Asia/Shanghai`, `Etc/GMT-8`), rejecting control characters or oversized values.
+pub fn normalize_timezone_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches(':').trim();
+    if trimmed.is_empty() || trimmed.len() > 80 {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '/'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Normalize a user-supplied locale override (`"zh-CN"`, `"zh_CN.UTF-8"`, or a
+/// full `Accept-Language` list like `"zh-CN,zh;q=0.9"`) into
+/// `(primary_bcp47_tag, accept_language_header)`.
+pub fn normalize_locale_override(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    if trimmed.contains(',') {
+        let first = trimmed.split(',').next()?.split(';').next()?.trim();
+        let primary = accept_language_from_posix_locale(first)
+            .and_then(|hdr| hdr.split(',').next().map(str::to_string))?;
+        return Some((primary, trimmed.to_string()));
+    }
+    let header = accept_language_from_posix_locale(trimmed)?;
+    let primary = header.split(',').next()?.to_string();
+    Some((primary, header))
+}
+
+/// Infer a consistent IANA timezone from explicit geographic coordinates so
+/// sessions supplying `geolocation` without an explicit `timezone` do not
+/// silently fall back to `America/New_York` (13h off for East Asia).
+pub fn infer_timezone_from_geo(lat: f64, lon: f64) -> &'static str {
+    if !lat.is_finite() || !lon.is_finite() {
+        return "UTC";
+    }
+    // East / Southeast Asia
+    if (21.8..=25.4).contains(&lat) && (119.3..=122.1).contains(&lon) {
+        return "Asia/Taipei";
+    }
+    if (22.1..=22.6).contains(&lat) && (113.5..=114.5).contains(&lon) {
+        return "Asia/Hong_Kong";
+    }
+    if (33.0..=39.0).contains(&lat) && (124.5..=131.0).contains(&lon) {
+        return "Asia/Seoul";
+    }
+    if ((24.0..=46.0).contains(&lat) && (129.5..=146.0).contains(&lon))
+        || ((24.0..=28.5).contains(&lat) && (122.9..=132.0).contains(&lon))
+    {
+        return "Asia/Tokyo";
+    }
+    if (18.0..=53.6).contains(&lat) && (73.5..=135.1).contains(&lon) {
+        return "Asia/Shanghai";
+    }
+    if (1.1..=1.5).contains(&lat) && (103.5..=104.2).contains(&lon) {
+        return "Asia/Singapore";
+    }
+    // UK & Western / Central Europe
+    if (49.8..=61.0).contains(&lat) && (-8.5..=2.0).contains(&lon) {
+        return "Europe/London";
+    }
+    if (41.3..=51.2).contains(&lat) && (-5.2..=8.2).contains(&lon) {
+        return "Europe/Paris";
+    }
+    if (36.0..=55.5).contains(&lat) && (5.5..=24.0).contains(&lon) {
+        return "Europe/Berlin";
+    }
+    // Continental United States
+    if (24.5..=49.5).contains(&lat) && (-125.0..=-66.5).contains(&lon) {
+        if lon < -114.5 {
+            return "America/Los_Angeles";
+        }
+        if lon < -102.0 {
+            return "America/Denver";
+        }
+        if lon < -86.0 {
+            return "America/Chicago";
+        }
+        return "America/New_York";
+    }
+    // Eastern Australia
+    if (-39.0..=-26.0).contains(&lat) && (140.0..=154.0).contains(&lon) {
+        return "Australia/Sydney";
+    }
+    // Longitude-band fallback using POSIX/IANA Etc/GMT (inverted sign: UTC+8 = Etc/GMT-8).
+    let offset_h = (lon / 15.0).round().clamp(-12.0, 14.0) as i32;
+    match offset_h {
+        -12 => "Etc/GMT+12",
+        -11 => "Etc/GMT+11",
+        -10 => "Etc/GMT+10",
+        -9 => "Etc/GMT+9",
+        -8 => "Etc/GMT+8",
+        -7 => "Etc/GMT+7",
+        -6 => "Etc/GMT+6",
+        -5 => "Etc/GMT+5",
+        -4 => "Etc/GMT+4",
+        -3 => "Etc/GMT+3",
+        -2 => "Etc/GMT+2",
+        -1 => "Etc/GMT+1",
+        0 => "Etc/GMT",
+        1 => "Etc/GMT-1",
+        2 => "Etc/GMT-2",
+        3 => "Etc/GMT-3",
+        4 => "Etc/GMT-4",
+        5 => "Etc/GMT-5",
+        6 => "Etc/GMT-6",
+        7 => "Etc/GMT-7",
+        8 => "Etc/GMT-8",
+        9 => "Etc/GMT-9",
+        10 => "Etc/GMT-10",
+        11 => "Etc/GMT-11",
+        12 => "Etc/GMT-12",
+        13 => "Etc/GMT-13",
+        _ => "Etc/GMT-14",
+    }
+}
+
 /// Resolve the default `Accept-Language` header value for HTTP transports and
 /// JS `navigator.language(s)`.
 pub fn default_accept_language() -> String {
@@ -97,5 +245,56 @@ mod tests {
         assert_eq!(accept_language_from_posix_locale("C.UTF-8"), None);
         assert_eq!(accept_language_from_posix_locale("POSIX"), None);
         assert_eq!(accept_language_from_posix_locale(""), None);
+    }
+
+    #[test]
+    fn normalizes_locale_and_timezone_overrides() {
+        assert_eq!(
+            normalize_locale_override("zh-CN"),
+            Some(("zh-CN".to_string(), "zh-CN,zh;q=0.9".to_string()))
+        );
+        assert_eq!(
+            normalize_locale_override("zh_CN.UTF-8"),
+            Some(("zh-CN".to_string(), "zh-CN,zh;q=0.9".to_string()))
+        );
+        assert_eq!(
+            normalize_locale_override("zh-CN,zh;q=0.9,en;q=0.8"),
+            Some(("zh-CN".to_string(), "zh-CN,zh;q=0.9,en;q=0.8".to_string()))
+        );
+        assert_eq!(normalize_locale_override("C.UTF-8"), None);
+        assert_eq!(normalize_locale_override("zh-CN\r\nX-Bad: 1"), None);
+
+        assert_eq!(
+            normalize_timezone_id(":Asia/Shanghai").as_deref(),
+            Some("Asia/Shanghai")
+        );
+        assert_eq!(
+            normalize_timezone_id("Etc/GMT-8").as_deref(),
+            Some("Etc/GMT-8")
+        );
+        assert_eq!(normalize_timezone_id("Asia/Shanghai;evil"), None);
+        assert_eq!(normalize_timezone_id(""), None);
+    }
+
+    #[test]
+    fn infers_consistent_timezone_from_geolocation() {
+        assert_eq!(infer_timezone_from_geo(32.0603, 118.7969), "Asia/Shanghai"); // Nanjing
+        assert_eq!(infer_timezone_from_geo(31.2304, 121.4737), "Asia/Shanghai"); // Shanghai
+        assert_eq!(infer_timezone_from_geo(22.3193, 114.1694), "Asia/Hong_Kong"); // Hong Kong
+        assert_eq!(infer_timezone_from_geo(25.0330, 121.5654), "Asia/Taipei"); // Taipei
+        assert_eq!(infer_timezone_from_geo(35.6762, 139.6503), "Asia/Tokyo"); // Tokyo
+        assert_eq!(infer_timezone_from_geo(37.5665, 126.9780), "Asia/Seoul"); // Seoul
+        assert_eq!(infer_timezone_from_geo(1.3521, 103.8198), "Asia/Singapore"); // Singapore
+        assert_eq!(infer_timezone_from_geo(51.5074, -0.1278), "Europe/London"); // London
+        assert_eq!(infer_timezone_from_geo(48.8566, 2.3522), "Europe/Paris"); // Paris
+        assert_eq!(infer_timezone_from_geo(52.5200, 13.4050), "Europe/Berlin"); // Berlin
+        assert_eq!(
+            infer_timezone_from_geo(37.7749, -122.4194),
+            "America/Los_Angeles"
+        );
+        assert_eq!(
+            infer_timezone_from_geo(40.7128, -74.0060),
+            "America/New_York"
+        );
     }
 }

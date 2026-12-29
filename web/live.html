@@ -40,6 +40,7 @@
   button.warn { border-color: var(--warn); color: #f0c965; background: rgba(210, 153, 34, 0.14); }
   button.warn:hover { background: rgba(210, 153, 34, 0.24); }
   button.warn.on { background: #7a5710; border-color: #f0c965; color: #fff8e1; font-weight: 600; }
+  button.toggle.on { background: #1f4d2a; border-color: #3fb950; color: #e6ffed; font-weight: 600; }
   #focusGate { display: none; }
   select, input[type=text], input[type=number] {
     padding: 6px 8px; background: var(--bg); color: var(--fg);
@@ -117,6 +118,7 @@
   <input id="urlbar" type="text" placeholder="https:// — navigate the session here" spellcheck="false">
   <button class="primary" id="go">Go</button>
   <button id="refresh" title="Refresh frame immediately">Refresh</button>
+  <button class="toggle" id="touchMode" title="Map desktop mouse drags to mobile TouchEvents (auto-enabled on mobile sessions)">Touch: Off</button>
   <button class="warn" id="focusGate" title="Zoom onto the verification widget">Focus Challenge</button>
   <select id="ms" title="HTTP fallback frame poll interval">
     <option value="5000">0.2 fps</option>
@@ -206,6 +208,7 @@ const state = {
   wsRetryTimer: 0, wsRetryDelay: 1500, wsDormant: false,
   // Real-time pointer tracking on #wsstage
   pendingMove: null, moveRaf: 0, activeTouchId: null,
+  touchMode: false, touchModePinned: false, sessionMobile: false,
   clickAt: 0, clickX: 0, clickY: 0, clickCount: 1,
   lastFrameAt: 0, frameMs: null, frames: 0, errStreak: 0,
   natW: 0, natH: 0,
@@ -282,6 +285,12 @@ function effectiveChallengeBox() {
     }
   }
   return null;
+}
+
+function syncTouchButton() {
+  const btn = $("touchMode");
+  btn.classList.toggle("on", state.touchMode);
+  btn.textContent = state.touchMode ? "Touch: On" : "Touch: Off";
 }
 
 function syncFocusButton() {
@@ -388,6 +397,10 @@ function showLive(id) {
   state.challengeBox = null;
   state.challengeGates = [];
   state.wsDormant = false;
+  state.touchMode = false;
+  state.touchModePinned = false;
+  state.sessionMobile = false;
+  state.activeTouchId = null;
   state.frames = 0;
   state.errStreak = 0;
   history.replaceState(null, "", buildLocationQuery(id));
@@ -395,6 +408,7 @@ function showLive(id) {
   $("stagewrap").style.display = "block";
   $("inputbar").style.display = "flex";
   banner("");
+  syncTouchButton();
   syncFocusButton();
   startLoops();
   connectWs(id);
@@ -586,6 +600,13 @@ function onWsTextMessage(raw) {
     if (msg.url) {
       const ub = $("urlbar");
       if (document.activeElement !== ub) ub.value = msg.url;
+    }
+    if (typeof msg.mobile === "boolean") {
+      state.sessionMobile = msg.mobile;
+      if (!state.touchModePinned) {
+        state.touchMode = msg.mobile;
+        syncTouchButton();
+      }
     }
     state.wsChallengeActive = !!msg.challenge_active;
     state.challengeBox = Array.isArray(msg.challenge_box) && msg.challenge_box.length === 4
@@ -786,6 +807,7 @@ function updateStats() {
     const fps = state.wsFrameTs.length;
     $("stats").textContent =
       `WS live · ${ms}ms · ${fps}fps` +
+      (state.touchMode ? " · touch" : "") +
       (state.challengeActive ? " · 需人工验证" : "") +
       (state.focusZoom ? " · zoomed" : "");
     return;
@@ -793,6 +815,7 @@ function updateStats() {
   const fps = state.frameMs ? (1000 / pollMs()).toFixed(1) : "—";
   $("stats").textContent =
     `${state.frameMs != null ? state.frameMs + "ms/frame" : "…"} · poll ${fps}/s · ${state.frames}f` +
+    (state.touchMode ? " · touch" : "") +
     (state.challengeActive ? " · 需人工验证" : "") +
     (state.focusZoom ? " · zoomed" : "") +
     (state.slow ? " · idle-slow" : "") +
@@ -854,13 +877,17 @@ async function act(path, body) {
 }
 
 // --- real-time WS input forwarding on #wsstage -----------------------------
+function shouldEmitTouch(ev) {
+  return ev.pointerType === "touch" || (state.touchMode && ev.pointerType === "mouse");
+}
+
 state.wsCanvas.addEventListener("pointerdown", (ev) => {
   state.wsCanvas.focus({ preventScroll: true });
   try { state.wsCanvas.setPointerCapture(ev.pointerId); } catch {}
   const p = toNatural(ev);
   updateTargetAt(p.x, p.y);
   ripple(ev);
-  if (ev.pointerType === "touch") {
+  if (ev.pointerType === "touch" || (state.touchMode && ev.pointerType === "mouse" && ev.button === 0)) {
     state.activeTouchId = ev.pointerId;
     wsSend({ op: "touch", phase: "down", x: p.x, y: p.y });
     return;
@@ -884,7 +911,7 @@ state.wsCanvas.addEventListener("pointerdown", (ev) => {
 state.wsCanvas.addEventListener("pointermove", (ev) => {
   if (!state.wsConnected) return;
   const p = toNatural(ev);
-  if (ev.pointerType === "touch") {
+  if (shouldEmitTouch(ev)) {
     if (state.activeTouchId === ev.pointerId) {
       queueMove({ op: "touch", phase: "move", x: p.x, y: p.y });
     }
@@ -904,13 +931,12 @@ state.wsCanvas.addEventListener("pointermove", (ev) => {
 state.wsCanvas.addEventListener("pointerup", (ev) => {
   flushPendingMove();
   const p = toNatural(ev);
-  if (ev.pointerType === "touch") {
-    if (state.activeTouchId === ev.pointerId) {
-      state.activeTouchId = null;
-      wsSend({ op: "touch", phase: "up", x: p.x, y: p.y });
-    }
+  if (state.activeTouchId === ev.pointerId) {
+    state.activeTouchId = null;
+    wsSend({ op: "touch", phase: "up", x: p.x, y: p.y });
     return;
   }
+  if (shouldEmitTouch(ev)) return;
   wsSend({
     op: "mouse",
     phase: "up",
@@ -924,7 +950,7 @@ state.wsCanvas.addEventListener("pointerup", (ev) => {
 
 state.wsCanvas.addEventListener("pointercancel", (ev) => {
   clearPendingMove();
-  if (ev.pointerType === "touch" && state.activeTouchId === ev.pointerId) {
+  if (state.activeTouchId === ev.pointerId) {
     state.activeTouchId = null;
     const p = toNatural(ev);
     wsSend({ op: "touch", phase: "cancel", x: p.x, y: p.y });
@@ -972,7 +998,9 @@ state.img.addEventListener("click", async (ev) => {
   if (state.suppressClick) { state.suppressClick = false; return; }
   const p = toNatural(ev); ripple(ev);
   updateTargetAt(p.x, p.y);
-  if (await act("click_xy", { x: Math.round(p.x), y: Math.round(p.y) })) grabFrame();
+  const body = { x: Math.round(p.x), y: Math.round(p.y) };
+  if (state.touchMode) body.touch = true;
+  if (await act("click_xy", body)) grabFrame();
 });
 state.img.addEventListener("dblclick", async (ev) => {
   const p = toNatural(ev);
@@ -1094,6 +1122,14 @@ $("refresh").onclick = () => {
   if (state.wsConnected) wsSend({ op: "refresh" });
   else grabFrame();
   grabState(); grabChallenges();
+};
+$("touchMode").onclick = () => {
+  state.touchMode = !state.touchMode;
+  state.touchModePinned = true;
+  state.activeTouchId = null;
+  clearPendingMove();
+  syncTouchButton();
+  updateStats();
 };
 $("focusGate").onclick = () => {
   state.focusZoom = !state.focusZoom;

@@ -641,6 +641,49 @@ pub(super) fn collect_missing_band_images(
     missing
 }
 
+/// Collect missing `<img>` URLs inside an orphan `<iframe>` subdocument rooted
+/// at `root_nid`, resolving relative URLs against the iframe's own `doc_url`.
+#[cfg(feature = "screenshot")]
+pub fn collect_missing_subdoc_images(
+    gs: &JsState,
+    root_nid: u32,
+    doc_url: &str,
+    vw: f32,
+) -> Vec<String> {
+    const MAX_SUBDOC_MISSING_IMAGES: usize = 16;
+    let Some(dom) = gs.dom.as_ref() else {
+        return Vec::new();
+    };
+    let root = diting_dom::NodeId::new(root_nid);
+    if root == dom.document() {
+        return Vec::new();
+    }
+    let Ok(imgs) = dom.query_selector_all_from(root, "img") else {
+        return Vec::new();
+    };
+    let base_owned = if doc_url.is_empty() {
+        gs.document.url()
+    } else {
+        doc_url.to_string()
+    };
+    let table = gs.image_bytes.borrow();
+    let mut missing = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for nid in imgs {
+        if missing.len() >= MAX_SUBDOC_MISSING_IMAGES {
+            break;
+        }
+        if let Some(src) =
+            diting_layout::resolve_img_source(dom, nid, vw, Some(base_owned.as_str()))
+            && !table.contains_key(&src)
+            && seen.insert(src.clone())
+        {
+            missing.push(src);
+        }
+    }
+    missing
+}
+
 #[cfg(feature = "screenshot")]
 pub(super) fn compute_canvas_bg(
     dom: &diting_dom::DomTree,

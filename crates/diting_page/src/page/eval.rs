@@ -103,6 +103,26 @@ impl Page {
         }
     }
 
+    /// Host-privileged twin of [`Self::evaluate_with_timeout_result`] that
+    /// grants access to `globalThis.__diting_cdp` (used by `/live` challenge
+    /// probing across cross-origin iframes).
+    pub fn evaluate_with_timeout_privileged_result(
+        &mut self,
+        expression: &str,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.materialize_deferred_realm();
+        if let Some(js) = &mut self.js {
+            js.evaluate_with_timeout_privileged(expression, timeout)
+                .map_err(|e| {
+                    let preview: String = expression.chars().take(80).collect();
+                    format!("privileged JS eval error/timeout for '{preview}': {e}")
+                })
+        } else {
+            Ok(self.evaluate(expression))
+        }
+    }
+
     /// Detect whether the committed page body is a short geo-block stub natively.
     pub fn is_geo_block_stub(&mut self) -> bool {
         self.materialize_deferred_realm();

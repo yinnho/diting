@@ -29,7 +29,7 @@ pub use ops::ed25519::verify_ed25519;
 pub use ops::{BgNetStats, LiveFetchStreamInfo, bg_net_stats};
 pub use runtime::{
     MarkdownStyle, NativeDragKind, NativeInputOp, NativeKeyEvent, NativeKeyKind, NativeMouseEvent,
-    NativeMouseKind, NativeTouchKind, NativeTouchPoint, SharedIsolateScope,
+    NativeMouseKind, NativeTouchKind, NativeTouchPoint, SharedIsolateScope, VisibleIframe,
     cancel_current_shared_isolate_termination, dom_key_code, enter_shared_isolate_scope,
 };
 pub use worker_thread::{set_worker_cpu_profiler_active, stop_and_harvest_worker_cpu_profiles};

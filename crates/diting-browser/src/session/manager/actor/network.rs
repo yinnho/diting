@@ -62,6 +62,7 @@ impl SessionActor {
             pending_replay,
             nav_shared,
             close_requested,
+            close_notify,
             ..
         } = self;
         let mut nav_deferred: Vec<SessionCommand> = Vec::new();
@@ -100,8 +101,21 @@ impl SessionActor {
                         }
                     });
                     loop {
+                        let close_fut = close_notify.notified();
+                        tokio::pin!(close_fut);
+                        close_fut.as_mut().enable();
+                        if close_requested.load(std::sync::atomic::Ordering::Acquire) {
+                            nav_deferred.clear();
+                            pending_replay.clear();
+                            break Err(crate::error::Error::Navigation("session closed".into()));
+                        }
                         tokio::select! {
                             biased;
+                            _ = &mut close_fut => {
+                                nav_deferred.clear();
+                                pending_replay.clear();
+                                break Err(crate::error::Error::Navigation("session closed".into()));
+                            }
                             r = &mut goto => break r,
                             incoming = cmd_rx.recv() => {
                                 match incoming {

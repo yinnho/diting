@@ -94,6 +94,17 @@ pub struct SessionCreateRequest {
     /// session, e.g. mobile iPhone/Android H5 pages).
     #[serde(default)]
     pub user_agent: Option<String>,
+    /// Optional explicit locale override (e.g. `"zh-CN"`, `"en-US"`, or
+    /// `"zh-CN,zh;q=0.9"`) applied BEFORE the initial navigation to HTTP
+    /// `Accept-Language`, `navigator.language(s)`, and `Intl` defaults.
+    #[serde(default)]
+    pub locale: Option<String>,
+    /// Optional explicit IANA timezone override (e.g. `"Asia/Shanghai"`)
+    /// applied BEFORE the initial navigation to `Intl.DateTimeFormat` and
+    /// `Date.prototype.getTimezoneOffset()`. When omitted and `geolocation` is
+    /// provided, the timezone is inferred from the coordinates.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// Optional explicit geolocation `{ latitude, longitude, accuracy? }`
     /// injected natively into `navigator.geolocation` before navigation.
     /// When omitted, `navigator.geolocation` denies instead of fabricating
@@ -323,6 +334,38 @@ pub(crate) async fn session_create_handler(
         }
         Some(ua) => Some(ua.to_string()),
     };
+    let locale = match req
+        .locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => {
+            if diting::locale::normalize_locale_override(raw).is_none() {
+                return Err(AppError::BadRequest(
+                    "invalid locale override value".to_string(),
+                ));
+            }
+            Some(raw.to_string())
+        }
+    };
+    let timezone = match req
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match diting::locale::normalize_timezone_id(raw) {
+            Some(tz) => Some(tz),
+            None => {
+                return Err(AppError::BadRequest(
+                    "invalid timezone override value".to_string(),
+                ));
+            }
+        },
+    };
     let geolocation = match req.geolocation {
         None => None,
         Some(g) => {
@@ -375,6 +418,8 @@ pub(crate) async fn session_create_handler(
     };
     let overrides = crate::runtime_pool::SessionOverrides {
         user_agent,
+        locale,
+        timezone,
         geolocation,
         viewport: pin,
     };

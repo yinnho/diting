@@ -16,6 +16,7 @@ const CHALLENGE_REPROBE_MIN_INTERVAL: std::time::Duration = std::time::Duration:
 pub(super) struct LiveStreamState {
     diff_state: Option<diting::diting_js::ops::BandDiffState>,
     shadow_rgba: Option<(u32, u32, Vec<u8>)>,
+    last_composited_rgba: Option<(u32, u32, Vec<u8>)>,
     challenge_cache_key: Option<(u64, u64, usize, String)>,
     challenge_last_probe: Option<std::time::Instant>,
     challenge_active: bool,
@@ -25,12 +26,15 @@ pub(super) struct LiveStreamState {
 #[cfg(feature = "screenshot")]
 impl LiveStreamState {
     pub(super) fn has_buffers(&self) -> bool {
-        self.diff_state.is_some() || self.shadow_rgba.is_some()
+        self.diff_state.is_some()
+            || self.shadow_rgba.is_some()
+            || self.last_composited_rgba.is_some()
     }
 
     pub(super) fn clear_buffers(&mut self) {
         self.diff_state = None;
         self.shadow_rgba = None;
+        self.last_composited_rgba = None;
     }
 }
 
@@ -93,6 +97,7 @@ impl SessionActor {
         self.page.inner.materialize_deferred_realm();
 
         let t0 = std::time::Instant::now();
+        let mut reset = reset;
         if reset {
             self.live_stream.clear_buffers();
         }
@@ -104,6 +109,14 @@ impl SessionActor {
         let (sx, sy) = self.page.inner.scroll_offset();
         let (vw, vh) = self.page.inner.effective_viewport();
         let url = self.page.url();
+        let mobile = self.page.inner.is_mobile_session();
+        let visible_iframes = self.page.inner.collect_visible_iframes(false);
+        if visible_iframes.is_empty() && self.live_stream.last_composited_rgba.is_some() {
+            // A previously composited iframe disappeared (e.g. CAPTCHA dismissed):
+            // drop the stale composited snapshot and emit a clean full frame.
+            self.live_stream.last_composited_rgba = None;
+            reset = true;
+        }
 
         if loaded_bg && let Some(state) = self.live_stream.diff_state.as_mut() {
             state.reset();
@@ -135,6 +148,181 @@ impl SessionActor {
         let full_w = diff.full_width.max(1);
         let full_h = diff.full_height.max(1);
 
+        // When visible iframes (same-origin OR cross-origin) are present, keep
+        // `shadow_rgba` as the clean main-document frame, composite the live
+        // iframe subdocuments onto a working buffer, and diff against the last
+        // composited frame so static frames pay 0 PNG encode and interactive
+        // iframe sliders stream tight dirty rects at 30 FPS.
+        if !visible_iframes.is_empty() {
+            let expected_len = (full_w as usize)
+                .saturating_mul(full_h as usize)
+                .saturating_mul(4);
+            match diff.kind {
+                BandDirtyKind::Full { rgba } => {
+                    self.live_stream.shadow_rgba = Some((full_w, full_h, rgba));
+                }
+                BandDirtyKind::SubRect { x, y, w, h, rgba } => {
+                    if let Some((sw, sh, ref mut shadow)) = self.live_stream.shadow_rgba
+                        && sw == full_w
+                        && sh == full_h
+                        && shadow.len() == expected_len
+                    {
+                        patch_subrect_rgba(shadow, full_w, full_h, x, y, w, h, &rgba);
+                    } else {
+                        self.live_stream.shadow_rgba = None;
+                    }
+                }
+                BandDirtyKind::SubRects { rects } => {
+                    if let Some((sw, sh, ref mut shadow)) = self.live_stream.shadow_rgba
+                        && sw == full_w
+                        && sh == full_h
+                        && shadow.len() == expected_len
+                    {
+                        for r in &rects {
+                            if r.w > 0 && r.h > 0 {
+                                patch_subrect_rgba(
+                                    shadow, full_w, full_h, r.x, r.y, r.w, r.h, &r.rgba,
+                                );
+                            }
+                        }
+                    } else {
+                        self.live_stream.shadow_rgba = None;
+                    }
+                }
+                BandDirtyKind::ScrollShift {
+                    shift_x,
+                    shift_y,
+                    strips,
+                } => {
+                    if let Some((sw, sh, ref mut shadow)) = self.live_stream.shadow_rgba
+                        && sw == full_w
+                        && sh == full_h
+                        && shadow.len() == expected_len
+                    {
+                        shift_rgba_buffer(shadow, full_w, full_h, shift_x, shift_y);
+                        for strip in &strips {
+                            patch_subrect_rgba(
+                                shadow,
+                                full_w,
+                                full_h,
+                                strip.x,
+                                strip.y,
+                                strip.w,
+                                strip.h,
+                                &strip.rgba,
+                            );
+                        }
+                    } else {
+                        self.live_stream.shadow_rgba = None;
+                    }
+                }
+                BandDirtyKind::Unchanged | BandDirtyKind::GpuResident { .. } => {}
+            }
+
+            let shadow_ready =
+                self.live_stream
+                    .shadow_rgba
+                    .as_ref()
+                    .is_some_and(|(sw, sh, buf)| {
+                        *sw == full_w && *sh == full_h && buf.len() == expected_len
+                    });
+            if !shadow_ready {
+                diff_state.reset();
+                let Some((full_frame, _)) = self.page.inner.viewport_band_frame(sx, sy, (vw, vh))
+                else {
+                    self.live_stream.diff_state = Some(diff_state);
+                    return Err("live iframe viewport frame unavailable".to_string());
+                };
+                self.live_stream.shadow_rgba = Some((
+                    full_frame.width.max(1),
+                    full_frame.height.max(1),
+                    full_frame.rgba,
+                ));
+            }
+
+            let (cw, ch, mut composited) = match self.live_stream.shadow_rgba.as_ref() {
+                Some((sw, sh, buf)) => (*sw, *sh, buf.clone()),
+                None => {
+                    self.live_stream.diff_state = Some(diff_state);
+                    return Err("live iframe shadow buffer unavailable".to_string());
+                }
+            };
+            self.page
+                .inner
+                .composite_iframes_into(&mut composited, cw, ch, &visible_iframes, 1.0, (0.0, 0.0))
+                .await;
+
+            let payload = if !reset
+                && let Some((pw, ph, ref prev)) = self.live_stream.last_composited_rgba
+                && pw == cw
+                && ph == ch
+                && prev.len() == composited.len()
+            {
+                match diff_rgba_dirty_rect(prev, &composited, cw, ch) {
+                    None => LiveDiffPayload {
+                        unchanged: true,
+                        url,
+                        width: cw,
+                        height: ch,
+                        dirty_x: 0,
+                        dirty_y: 0,
+                        dirty_w: 0,
+                        dirty_h: 0,
+                        render_ms: t0.elapsed().as_millis() as u32,
+                        png: Vec::new(),
+                        mobile,
+                        challenge_active,
+                        challenge_box,
+                    },
+                    Some((dx, dy, dw, dh)) => {
+                        let png = if dx == 0 && dy == 0 && dw == cw && dh == ch {
+                            encode_png_rgba_fastest(cw, ch, &composited)
+                        } else {
+                            let crop = crop_rgba_rect(&composited, cw, dx, dy, dw, dh);
+                            encode_png_rgba_fastest(dw, dh, &crop)
+                        }
+                        .map_err(|e| format!("live iframe png encode failed: {e}"))?;
+                        LiveDiffPayload {
+                            unchanged: false,
+                            url,
+                            width: cw,
+                            height: ch,
+                            dirty_x: dx,
+                            dirty_y: dy,
+                            dirty_w: dw,
+                            dirty_h: dh,
+                            render_ms: t0.elapsed().as_millis() as u32,
+                            png,
+                            mobile,
+                            challenge_active,
+                            challenge_box,
+                        }
+                    }
+                }
+            } else {
+                let png = encode_png_rgba_fastest(cw, ch, &composited)
+                    .map_err(|e| format!("live iframe full png encode failed: {e}"))?;
+                LiveDiffPayload {
+                    unchanged: false,
+                    url,
+                    width: cw,
+                    height: ch,
+                    dirty_x: 0,
+                    dirty_y: 0,
+                    dirty_w: cw,
+                    dirty_h: ch,
+                    render_ms: t0.elapsed().as_millis() as u32,
+                    png,
+                    mobile,
+                    challenge_active,
+                    challenge_box,
+                }
+            };
+            self.live_stream.last_composited_rgba = Some((cw, ch, composited));
+            self.live_stream.diff_state = Some(diff_state);
+            return Ok(payload);
+        }
+
         let payload = match diff.kind {
             BandDirtyKind::Unchanged if !reset => LiveDiffPayload {
                 unchanged: true,
@@ -147,6 +335,7 @@ impl SessionActor {
                 dirty_h: 0,
                 render_ms: t0.elapsed().as_millis() as u32,
                 png: Vec::new(),
+                mobile,
                 challenge_active,
                 challenge_box,
             },
@@ -180,6 +369,7 @@ impl SessionActor {
                             dirty_h: rh,
                             render_ms: t0.elapsed().as_millis() as u32,
                             png,
+                            mobile,
                             challenge_active,
                             challenge_box,
                         }
@@ -195,6 +385,7 @@ impl SessionActor {
                         dirty_h: 0,
                         render_ms: t0.elapsed().as_millis() as u32,
                         png: Vec::new(),
+                        mobile,
                         challenge_active,
                         challenge_box,
                     },
@@ -215,6 +406,7 @@ impl SessionActor {
                     dirty_h: full_h,
                     render_ms: t0.elapsed().as_millis() as u32,
                     png,
+                    mobile,
                     challenge_active,
                     challenge_box,
                 }
@@ -232,6 +424,7 @@ impl SessionActor {
                         dirty_h: 0,
                         render_ms: t0.elapsed().as_millis() as u32,
                         png: Vec::new(),
+                        mobile,
                         challenge_active,
                         challenge_box,
                     }
@@ -255,6 +448,7 @@ impl SessionActor {
                         dirty_h: h,
                         render_ms: t0.elapsed().as_millis() as u32,
                         png,
+                        mobile,
                         challenge_active,
                         challenge_box,
                     }
@@ -299,6 +493,7 @@ impl SessionActor {
                             dirty_h: 0,
                             render_ms: t0.elapsed().as_millis() as u32,
                             png: Vec::new(),
+                            mobile,
                             challenge_active,
                             challenge_box,
                         }
@@ -307,13 +502,7 @@ impl SessionActor {
                         let uy = min_y;
                         let uw = max_x - min_x;
                         let uh = max_y - min_y;
-                        let mut crop = Vec::with_capacity((uw as usize) * (uh as usize) * 4);
-                        let stride = (full_w as usize) * 4;
-                        let row_bytes = (uw as usize) * 4;
-                        for row in uy..max_y {
-                            let start = (row as usize) * stride + (ux as usize) * 4;
-                            crop.extend_from_slice(&shadow[start..start + row_bytes]);
-                        }
+                        let crop = crop_rgba_rect(shadow, full_w, ux, uy, uw, uh);
                         let png = encode_png_rgba_fastest(uw, uh, &crop)
                             .map_err(|e| format!("live multi-rect png encode failed: {e}"))?;
                         LiveDiffPayload {
@@ -327,6 +516,7 @@ impl SessionActor {
                             dirty_h: uh,
                             render_ms: t0.elapsed().as_millis() as u32,
                             png,
+                            mobile,
                             challenge_active,
                             challenge_box,
                         }
@@ -357,6 +547,7 @@ impl SessionActor {
                         dirty_h: full_frame.height,
                         render_ms: t0.elapsed().as_millis() as u32,
                         png,
+                        mobile,
                         challenge_active,
                         challenge_box,
                     }
@@ -405,6 +596,7 @@ impl SessionActor {
                         dirty_h: full_h,
                         render_ms: t0.elapsed().as_millis() as u32,
                         png,
+                        mobile,
                         challenge_active,
                         challenge_box,
                     }
@@ -437,6 +629,7 @@ impl SessionActor {
                                 dirty_h: rh,
                                 render_ms: t0.elapsed().as_millis() as u32,
                                 png,
+                                mobile,
                                 challenge_active,
                                 challenge_box,
                             }
@@ -452,6 +645,7 @@ impl SessionActor {
                             dirty_h: 0,
                             render_ms: t0.elapsed().as_millis() as u32,
                             png: Vec::new(),
+                            mobile,
                             challenge_active,
                             challenge_box,
                         },
@@ -469,6 +663,7 @@ impl SessionActor {
                 dirty_h: 0,
                 render_ms: t0.elapsed().as_millis() as u32,
                 png: Vec::new(),
+                mobile,
                 challenge_active,
                 challenge_box,
             },
@@ -580,10 +775,17 @@ fn probe_visible_challenge_box(
         } catch (e) {}
         if (depth === 0) {
           try {
+            var __c = globalThis.__diting_cdp;
             var frames = doc.querySelectorAll('iframe');
             for (var k = 0; k < frames.length && k < 12; k++) {
               var fr = frames[k], idoc = null;
-              try { idoc = fr.contentDocument; } catch (e) {}
+              try {
+                var fh = (__c && typeof __c.iframeHandles === 'function') ? __c.iframeHandles(fr, false) : null;
+                idoc = (fh && fh.doc) || null;
+              } catch (e) {}
+              if (!idoc) {
+                try { idoc = fr.contentDocument; } catch (e) {}
+              }
               if (!idoc) continue;
               var fx = offX, fy = offY;
               try {
@@ -599,7 +801,8 @@ fn probe_visible_challenge_box(
       return JSON.stringify({ active: found, box: best });
     })()"#;
 
-    let Ok(val) = page.evaluate_with_timeout_result(PROBE, std::time::Duration::from_millis(120))
+    let Ok(val) =
+        page.evaluate_with_timeout_privileged_result(PROBE, std::time::Duration::from_millis(120))
     else {
         return (false, None);
     };
@@ -626,6 +829,81 @@ fn probe_visible_challenge_box(
             .then_some([x, y, w, h])
     });
     (active, box_rect)
+}
+
+#[cfg(feature = "screenshot")]
+fn crop_rgba_rect(buf: &[u8], full_w: u32, ux: u32, uy: u32, uw: u32, uh: u32) -> Vec<u8> {
+    let mut crop = Vec::with_capacity((uw as usize).saturating_mul(uh as usize).saturating_mul(4));
+    let stride = (full_w as usize).saturating_mul(4);
+    let row_bytes = (uw as usize).saturating_mul(4);
+    for row in uy..uy.saturating_add(uh) {
+        let start = (row as usize)
+            .saturating_mul(stride)
+            .saturating_add((ux as usize).saturating_mul(4));
+        if start + row_bytes <= buf.len() {
+            crop.extend_from_slice(&buf[start..start + row_bytes]);
+        }
+    }
+    crop
+}
+
+#[cfg(feature = "screenshot")]
+fn diff_rgba_dirty_rect(prev: &[u8], curr: &[u8], w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+    let fw = w as usize;
+    let fh = h as usize;
+    let stride = fw.checked_mul(4)?;
+    let expected = fh.checked_mul(stride)?;
+    if prev.len() < expected || curr.len() < expected || fw == 0 || fh == 0 {
+        return Some((0, 0, w, h));
+    }
+    let mut min_x = fw;
+    let mut min_y = fh;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..fh {
+        let row_start = y * stride;
+        let p_row = &prev[row_start..row_start + stride];
+        let c_row = &curr[row_start..row_start + stride];
+        if p_row == c_row {
+            continue;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        max_y = y + 1;
+        let mut x0 = 0usize;
+        while x0 < fw {
+            let off = x0 * 4;
+            if p_row[off..off + 4] != c_row[off..off + 4] {
+                break;
+            }
+            x0 += 1;
+        }
+        let mut x1 = fw;
+        while x1 > x0 {
+            let off = (x1 - 1) * 4;
+            if p_row[off..off + 4] != c_row[off..off + 4] {
+                break;
+            }
+            x1 -= 1;
+        }
+        if x0 < min_x {
+            min_x = x0;
+        }
+        if x1 > max_x {
+            max_x = x1;
+        }
+    }
+    if max_x <= min_x || max_y <= min_y {
+        None
+    } else {
+        Some((
+            min_x as u32,
+            min_y as u32,
+            (max_x - min_x) as u32,
+            (max_y - min_y) as u32,
+        ))
+    }
 }
 
 #[cfg(feature = "screenshot")]

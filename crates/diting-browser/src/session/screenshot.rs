@@ -66,7 +66,9 @@ pub(super) async fn screenshot(
             vh,
             scale,
         );
-        if let Some(hit) = page.band_frame_cache.as_ref()
+        let has_iframes = !page.inner.collect_visible_iframes(false).is_empty();
+        if !has_iframes
+            && let Some(hit) = page.band_frame_cache.as_ref()
             && hit.sig == sig
         {
             return Ok(cached_frame_json(&url, hit.width, hit.height, &hit.png));

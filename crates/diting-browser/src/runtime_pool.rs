@@ -61,10 +61,13 @@ impl Drop for V8WorkerThreadGuard {
 }
 
 /// Per-session launch overrides applied to `Page` BEFORE the initial
-/// `start_url` navigation (user-agent, native geolocation, viewport/mobile).
+/// `start_url` navigation (user-agent, locale, timezone, native geolocation,
+/// viewport/mobile).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionOverrides {
     pub(crate) user_agent: Option<String>,
+    pub(crate) locale: Option<String>,
+    pub(crate) timezone: Option<String>,
     pub(crate) geolocation: Option<(f64, f64, f64)>,
     pub(crate) viewport: Option<(Option<u32>, Option<u32>, bool)>,
 }
@@ -89,6 +92,7 @@ pub(crate) struct SessionLaunch {
     pub(crate) proxy_bypass_list: Option<String>,
     pub(crate) nav_shared: Arc<NavFrameShared>,
     pub(crate) close_requested: Arc<AtomicBool>,
+    pub(crate) close_notify: Arc<tokio::sync::Notify>,
     pub(crate) cmd_rx: mpsc::Receiver<SessionCommand>,
 }
 

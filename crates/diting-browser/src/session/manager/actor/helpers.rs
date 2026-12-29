@@ -7,9 +7,10 @@ use serde_json::Value;
 
 use super::super::super::record::RecordedAction;
 
-/// Apply session-creation overrides (`user_agent`, `geolocation`, `viewport` /
-/// `mobile`) to `page` BEFORE the initial `start_url` navigation so even the
-/// first HTTP request and inline scripts observe the requested persona/location.
+/// Apply session-creation overrides (`user_agent`, `locale`, `timezone`,
+/// `geolocation`, `viewport` / `mobile`) to `page` BEFORE the initial
+/// `start_url` navigation so even the first HTTP request and inline scripts
+/// observe the requested persona/location.
 pub(super) async fn apply_launch_overrides(
     page: &mut crate::page::Page,
     overrides: crate::runtime_pool::SessionOverrides,
@@ -20,8 +21,28 @@ pub(super) async fn apply_launch_overrides(
     {
         page.inner.set_user_agent_override(ua, None, None).await;
     }
+    let has_explicit_locale = overrides
+        .locale
+        .as_deref()
+        .is_some_and(|raw| diting::locale::normalize_locale_override(raw).is_some());
+    if let Some(raw_locale) = overrides.locale.as_deref()
+        && let Some((primary, accept_lang)) = diting::locale::normalize_locale_override(raw_locale)
+    {
+        page.inner.set_session_locale(&primary, &accept_lang).await;
+    }
     if let Some(geo) = overrides.geolocation {
         page.inner.set_geolocation_override(Some(geo));
+    }
+    if let Some(tz) = overrides.timezone.filter(|tz| !tz.is_empty()) {
+        page.inner.set_timezone_override(Some(tz));
+    } else if let Some((lat, lon, _)) = overrides.geolocation {
+        let inferred = diting::locale::infer_timezone_from_geo(lat, lon);
+        page.inner.set_timezone_override(Some(inferred.to_string()));
+    } else if !has_explicit_locale
+        && !diting::locale::has_explicit_locale_env()
+        && let Some(env_tz) = diting::locale::default_timezone_from_env()
+    {
+        page.inner.set_timezone_override(Some(env_tz));
     }
     if let Some((w, h, mobile)) = overrides.viewport {
         let ew = w.unwrap_or(if mobile { 390 } else { 1440 }).clamp(1, 16384);

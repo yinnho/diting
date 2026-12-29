@@ -544,6 +544,7 @@ impl NavFrameShared {
 pub(super) struct BrowserSession {
     pub(super) cmd_tx: mpsc::Sender<SessionCommand>,
     pub(super) close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) close_notify: std::sync::Arc<tokio::sync::Notify>,
     pub(super) last_active: Instant,
     pub(super) timeout: Duration,
     /// keepalive sessions are exempt from the idle reaper — a long workflow

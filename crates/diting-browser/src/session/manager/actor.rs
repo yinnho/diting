@@ -16,6 +16,7 @@ mod eval_remote;
 mod failure;
 mod helpers;
 mod inspect;
+mod interact;
 mod live;
 mod network;
 mod page_op;
@@ -25,13 +26,8 @@ use std::collections::HashMap;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use super::super::commands::{
-    ScrollDirection, SessionClickResponse, SessionCommand, SessionEvent, SessionNavResponse,
-};
-use super::super::interact::{
-    ElementRefMeta, click_by_index, click_xy, drag_xy, extract_indexed_state, input_by_index,
-    set_files_by_selector,
-};
+use super::super::commands::{ScrollDirection, SessionCommand, SessionEvent, SessionNavResponse};
+use super::super::interact::{ElementRefMeta, extract_indexed_state};
 use super::super::record::RecordedAction;
 use super::super::snapshot::extract_snapshot;
 use super::super::state::{NavFrameShared, drain_console_publish, publish_network};
@@ -80,6 +76,7 @@ pub(crate) async fn run_session_actor_task(
         proxy_bypass_list,
         nav_shared,
         close_requested,
+        close_notify,
         mut cmd_rx,
     } = launch;
     let actor_gen = super::pause_eval::next_actor_gen();
@@ -387,6 +384,7 @@ pub(crate) async fn run_session_actor_task(
                     #[cfg(feature = "screenshot")]
                     live_stream: live::LiveStreamState::default(),
                     close_requested,
+                    close_notify,
                 };
                 actor.sync_isolate_handle();
                 let mut close_reply: Option<oneshot::Sender<()>> = None;
@@ -477,8 +475,21 @@ pub(crate) async fn run_session_actor_task(
                         let slice_start = std::time::Instant::now();
                         let parser_gate = actor.page.inner.parser_gate();
                         let parser_media_gate = actor.page.inner.parser_media_gate();
+                        let close_notify = std::sync::Arc::clone(&actor.close_notify);
+                        let close_fut = close_notify.notified();
+                        tokio::pin!(close_fut);
+                        close_fut.as_mut().enable();
+                        if actor
+                            .close_requested
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            continue;
+                        }
                         let cmd = tokio::select! {
                         biased;
+                        _ = &mut close_fut => {
+                            continue;
+                        }
                         cmd = cmd_rx.recv() => match cmd {
                             Some(c) => c,
                             None => break,
@@ -1009,17 +1020,36 @@ pub(crate) async fn run_session_actor_task(
                     }
                     last_v8_active_ns = actor.page.inner.v8_active_ns();
                     // 11f duty enforcement on the command path: sample busy window
-                    // here and park 3× duty_spent when frozen so polling caps at 25%.
+                    // here and park up to 3× duty_spent (capped at 2s per turn and
+                    // immediately interruptible by `close_notify` so `DELETE /session`
+                    // never stalls behind a busy-throttled realm).
                     let duty_spent = actor.page.inner.v8_active_ns().saturating_sub(duty_before);
                     actor.page.inner.track_busy_window();
                     if duty_spent > 0 && actor.page.inner.js_busy_frozen() {
-                        tokio::time::sleep(std::time::Duration::from_nanos(duty_spent.saturating_mul(3))).await;
+                        let park = std::time::Duration::from_nanos(duty_spent.saturating_mul(3))
+                            .min(std::time::Duration::from_secs(2));
+                        let close_notify = std::sync::Arc::clone(&actor.close_notify);
+                        let close_fut = close_notify.notified();
+                        tokio::pin!(close_fut);
+                        close_fut.as_mut().enable();
+                        if !actor
+                            .close_requested
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            tokio::select! {
+                                biased;
+                                _ = &mut close_fut => {}
+                                _ = tokio::time::sleep(park) => {}
+                            }
+                        }
                     }
                     if worker_ctx.active_sessions() > 1 {
                         tokio::task::yield_now().await;
                     }
                 }
                 drop(actor);
+                diting::clear_thread_caches();
+                crate::release_mem::release_to_os();
                 close_reply
     })
     .await
@@ -1071,6 +1101,7 @@ struct SessionActor {
     live_stream: live::LiveStreamState,
     actor_gen: u64,
     close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    close_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Drop for SessionActor {
@@ -1267,233 +1298,6 @@ impl SessionActor {
             None => e,
         });
         let _ = reply.send(result);
-    }
-
-    async fn on_click(
-        &mut self,
-        index: usize,
-        reply: oneshot::Sender<Result<SessionClickResponse, String>>,
-    ) {
-        let Self {
-            page,
-            recorder,
-            pages_loaded,
-            element_map,
-            ..
-        } = self;
-        // A click that changes the page is a page walk and
-        // spends the budget; one that only toggles state
-        // (a checkbox, a menu) is free.
-        let result = match crate::rate::check_page_budget(*pages_loaded) {
-            Err(reason) => Err(reason),
-            Ok(()) => {
-                let before = page.url();
-                click_by_index(page, element_map, index)
-                    .await
-                    .inspect(|resp| {
-                        if resp.url != before {
-                            *pages_loaded += 1;
-                        }
-                    })
-            }
-        };
-        recorder.push(RecordedAction::Click {
-            index,
-            ok: result.is_ok(),
-        });
-        let _ = reply.send(result);
-    }
-
-    async fn on_input(
-        &mut self,
-        index: usize,
-        text: String,
-        full_events: bool,
-        reply: oneshot::Sender<Result<Value, String>>,
-    ) {
-        let Self {
-            page,
-            recorder,
-            element_map,
-            ..
-        } = self;
-        let result = input_by_index(page, element_map, index, &text, full_events);
-        // A filled Enter can submit the form implicitly
-        // (#194) and a change listener can navigate by
-        // itself — drain the queued navigation so the
-        // next command sees the landing page, same
-        // contract as the click path.
-        let filled = result
-            .as_ref()
-            .map(|v| v.get("filled").and_then(Value::as_bool).unwrap_or(false))
-            .unwrap_or(false);
-        if filled {
-            let _ = page.process_pending_navigation().await;
-        }
-        recorder.push(RecordedAction::Input {
-            index,
-            text,
-            ok: filled,
-        });
-        let _ = reply.send(result);
-    }
-
-    async fn on_set_files(
-        &mut self,
-        selector: Option<String>,
-        files: Vec<Value>,
-        reply: oneshot::Sender<Result<Value, String>>,
-    ) {
-        let Self { page, recorder, .. } = self;
-        let result = set_files_by_selector(page, selector.as_deref(), &files);
-        recorder.push(RecordedAction::SetFiles {
-            selector,
-            names: files
-                .iter()
-                .filter_map(|f| f.get("name").and_then(Value::as_str).map(str::to_owned))
-                .collect(),
-            ok: result
-                .as_ref()
-                .map(|v| v.get("set").and_then(Value::as_bool).unwrap_or(false))
-                .unwrap_or(false),
-        });
-        let _ = reply.send(result);
-    }
-
-    async fn on_click_xy(
-        &mut self,
-        x: f64,
-        y: f64,
-        button: String,
-        click_count: u32,
-        touch: Option<bool>,
-        reply: oneshot::Sender<Result<String, String>>,
-    ) {
-        let Self {
-            page,
-            recorder,
-            pages_loaded,
-            touch_emulated,
-            ..
-        } = self;
-        // A coordinate click can navigate exactly like an
-        // indexed one, so it spends the same page budget.
-        // #236: an eval error in the dispatch chain IS the
-        // result — "coordinates accepted" no longer masquerades
-        // as "event chain actually dispatched".
-        let result = match crate::rate::check_page_budget(*pages_loaded) {
-            Err(reason) => Err(reason),
-            Ok(()) => {
-                let before = page.url();
-                match click_xy(page, x, y, &button, click_count, touch, *touch_emulated).await {
-                    Err(stage) => Err(format!("click dispatch incomplete: {stage}")),
-                    Ok(()) => {
-                        let _ = page.process_pending_navigation().await;
-                        if page.url() != before {
-                            *pages_loaded += 1;
-                        }
-                        Ok(serde_json::json!({
-                            "url": page.url(),
-                            "x": x,
-                            "y": y,
-                        })
-                        .to_string())
-                    }
-                }
-            }
-        };
-        recorder.push(RecordedAction::ClickXY {
-            x,
-            y,
-            ok: result.is_ok(),
-        });
-        let _ = reply.send(result);
-    }
-
-    #[allow(clippy::too_many_arguments)] // one arg per drag protocol field
-    async fn on_drag(
-        &mut self,
-        from_x: f64,
-        from_y: f64,
-        to_x: f64,
-        to_y: f64,
-        steps: u32,
-        delay_ms: u64,
-        humanize: bool,
-        points: Vec<super::super::commands::DragWaypoint>,
-        reply: oneshot::Sender<Result<String, String>>,
-    ) {
-        let Self {
-            page,
-            recorder,
-            pages_loaded,
-            ..
-        } = self;
-        let steps = steps.clamp(1, 200);
-        let delay_ms = delay_ms.min(1000);
-        let replayed = points.len();
-        let result = match crate::rate::check_page_budget(*pages_loaded) {
-            Err(reason) => Err(reason),
-            Ok(()) => {
-                let before = page.url();
-                match drag_xy(
-                    page, from_x, from_y, to_x, to_y, steps, delay_ms, humanize, &points,
-                )
-                .await
-                {
-                    Err(stage) => Err(format!("drag dispatch incomplete: {stage}")),
-                    Ok(()) => {
-                        let _ = page.process_pending_navigation().await;
-                        if page.url() != before {
-                            *pages_loaded += 1;
-                        }
-                        let mut body = serde_json::json!({
-                            "url": page.url(),
-                            "from": {"x": from_x, "y": from_y},
-                            "to": {"x": to_x, "y": to_y},
-                            "steps": if replayed > 0 { replayed as u32 } else { steps },
-                            "humanized": humanize,
-                        });
-                        if replayed > 0 {
-                            body["replayed_points"] = serde_json::json!(replayed);
-                        }
-                        Ok(body.to_string())
-                    }
-                }
-            }
-        };
-        recorder.push(RecordedAction::Drag {
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-            steps,
-        });
-        let _ = reply.send(result);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn on_scroll(
-        &mut self,
-        dx: f64,
-        dy: f64,
-        x: Option<f64>,
-        y: Option<f64>,
-        selector: Option<String>,
-        direction: ScrollDirection,
-        amount: u32,
-        reply: oneshot::Sender<Result<bool, String>>,
-    ) {
-        let Self { page, recorder, .. } = self;
-        let res = super::super::interact_actions::scroll_page(page, dx, dy, x, y, selector);
-        recorder.push(RecordedAction::Scroll {
-            direction: match direction {
-                ScrollDirection::Up => "up".to_string(),
-                ScrollDirection::Down => "down".to_string(),
-            },
-            amount,
-        });
-        let _ = reply.send(res);
     }
 }
 

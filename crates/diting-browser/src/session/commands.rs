@@ -350,6 +350,7 @@ pub struct LiveDiffPayload {
     pub dirty_h: u32,
     pub render_ms: u32,
     pub png: Vec<u8>,
+    pub mobile: bool,
     pub challenge_active: bool,
     pub challenge_box: Option<[f32; 4]>,
 }

@@ -143,6 +143,7 @@ struct LiveMetaSnapshot {
     url: String,
     width: u32,
     height: u32,
+    mobile: bool,
     challenge_active: bool,
     challenge_box: Option<[f32; 4]>,
 }
@@ -415,6 +416,7 @@ async fn poll_and_emit_frame(
         url: payload.url,
         width: payload.width,
         height: payload.height,
+        mobile: payload.mobile,
         challenge_active: payload.challenge_active,
         challenge_box: payload.challenge_box,
     };
@@ -425,6 +427,7 @@ async fn poll_and_emit_frame(
             "url": meta.url,
             "width": meta.width,
             "height": meta.height,
+            "mobile": meta.mobile,
             "challenge_active": meta.challenge_active,
             "challenge_box": meta.challenge_box,
         })
@@ -609,8 +612,8 @@ fn build_touch_op(phase: &str, x: f64, y: f64) -> Option<NativeInputOp> {
             id: 0,
             x,
             y,
-            radius_x: 1.0,
-            radius_y: 1.0,
+            radius_x: 12.0,
+            radius_y: 12.0,
             rotation_angle: 0.0,
             force,
         }],
@@ -1060,5 +1063,321 @@ mod tests {
         let _ = ws.close(None).await;
         crate::session::close_session_and_wait(&sid).await;
         server_task.abort();
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn live_ws_and_screenshot_render_and_touch_cross_origin_iframe() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let decode_rgba = |png_bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let img = diting::diting_layout::image::decode_bytes(png_bytes).expect("valid png");
+            (img.width, img.height, img.rgba.to_vec())
+        };
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::build_core_router()).await;
+        });
+
+        // Mobile session so `/live` WS meta must report `mobile: true`.
+        let sid = {
+            let mut mgr = crate::session::SESSIONS.lock().await;
+            mgr.create(
+                None,
+                false,
+                Vec::new(),
+                None,
+                Some(120),
+                Some((Some(320), Some(320), true)),
+                false,
+                false,
+                None,
+            )
+        };
+
+        // `sandbox="allow-scripts"` (without `allow-same-origin`) creates a genuine
+        // opaque cross-origin iframe where `iframe.contentDocument === null`.
+        let html = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; width: 320px; height: 320px; background: #ffffff; overflow: hidden; }
+  iframe { position: absolute; left: 20px; top: 20px; width: 200px; height: 200px; border: 0; }
+</style>
+</head>
+<body>
+  <iframe id="xo" sandbox="allow-scripts" srcdoc="&lt;!doctype html&gt;&lt;html&gt;&lt;body style=&quot;margin:0;width:200px;height:200px;background:#e02020&quot;&gt;&lt;div id=&quot;pad&quot; style=&quot;width:200px;height:200px;background:#e02020&quot;&gt;&lt;/div&gt;&lt;script&gt;
+    var okStart=false, okMove=false;
+    var pad=document.getElementById('pad');
+    pad.addEventListener('touchstart', function(e){
+      if (e instanceof TouchEvent &amp;&amp; e.isTrusted &amp;&amp; e.touches.length===1 &amp;&amp; e.touches[0] instanceof Touch) okStart=true;
+    });
+    pad.addEventListener('touchmove', function(e){
+      if (okStart &amp;&amp; e instanceof TouchEvent &amp;&amp; e.isTrusted &amp;&amp; e.touches.length===1 &amp;&amp; e.touches[0] instanceof Touch) okMove=true;
+    });
+    pad.addEventListener('touchend', function(e){
+      if (okStart &amp;&amp; okMove &amp;&amp; e instanceof TouchEvent &amp;&amp; e.isTrusted &amp;&amp; e.changedTouches.length===1 &amp;&amp; e.changedTouches[0] instanceof Touch) {
+        pad.style.background='#20d040';
+        document.body.style.background='#20d040';
+      }
+    });
+  &lt;/script&gt;&lt;/body&gt;&lt;/html&gt;"></iframe>
+</body>
+</html>"##;
+
+        crate::session::send_command(&sid, |reply| SessionCommand::SetContent {
+            html: html.to_string(),
+            reply,
+        })
+        .await
+        .expect("set_content");
+
+        // Confirm SOP blocks `contentDocument` on the sandboxed cross-origin iframe.
+        let sop_null = crate::session::send_command(&sid, |reply| SessionCommand::Eval {
+            script: "document.getElementById('xo').contentDocument === null".to_string(),
+            timeout_ms: Some(5000),
+            reply,
+        })
+        .await
+        .expect("eval sop");
+        assert_eq!(
+            sop_null,
+            json!(true),
+            "test iframe must be genuinely cross-origin (contentDocument === null)"
+        );
+
+        // 1. Verify REST `/session/:id/screenshot` composites the cross-origin iframe (red pixels).
+        let shot_raw =
+            crate::session::send_screenshot(&sid, None, None, false, None, false, Some(1.0))
+                .await
+                .expect("session screenshot");
+        let shot_json: serde_json::Value = serde_json::from_str(&shot_raw).expect("shot json");
+        let shot_png = STANDARD
+            .decode(shot_json["image_base64"].as_str().expect("base64"))
+            .expect("decode b64");
+        let (sw, sh, srgba) = decode_rgba(&shot_png);
+        assert_eq!((sw, sh), (320, 320));
+        let px_idx = (100usize * sw as usize + 100usize) * 4;
+        assert!(
+            srgba[px_idx] > 200 && srgba[px_idx + 1] < 60 && srgba[px_idx + 2] < 60,
+            "session screenshot must composite cross-origin iframe red pixels at (100,100), got {:?}",
+            &srgba[px_idx..px_idx + 4]
+        );
+
+        // 2. Connect to `/live/ws`, verify `meta.mobile === true` and initial red frame.
+        let ws_url = format!("ws://{addr}/session/{sid}/live/ws");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect /live/ws");
+        let meta_txt = match tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("meta timeout")
+            .expect("ws stream")
+            .expect("ws msg")
+        {
+            WsMsg::Text(t) => t,
+            other => panic!("expected text meta, got {other:?}"),
+        };
+        let meta: serde_json::Value = serde_json::from_str(&meta_txt).unwrap();
+        assert_eq!(meta["event"], "meta");
+        assert_eq!(
+            meta["mobile"],
+            json!(true),
+            "mobile session must advertise mobile:true in /live WS meta"
+        );
+
+        let bin1 = match tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("frame1 timeout")
+            .expect("ws stream")
+            .expect("ws msg")
+        {
+            WsMsg::Binary(b) => b,
+            other => panic!("expected binary frame1, got {other:?}"),
+        };
+        let (fw, fh, frgba) = decode_rgba(&bin1[24..]);
+        assert_eq!((fw, fh), (320, 320));
+        let f_idx = (100usize * fw as usize + 100usize) * 4;
+        assert!(
+            frgba[f_idx] > 200 && frgba[f_idx + 1] < 60 && frgba[f_idx + 2] < 60,
+            "/live initial frame must composite cross-origin iframe red pixels, got {:?}",
+            &frgba[f_idx..f_idx + 4]
+        );
+
+        // 3. Dispatch real-time touch drag inside the cross-origin iframe and verify
+        // `TouchEvent`/`Touch` `instanceof` + `isTrusted` succeed and turn it green.
+        for msg in [
+            json!({"op":"touch","phase":"down","x":60,"y":100}),
+            json!({"op":"touch","phase":"move","x":130,"y":100}),
+            json!({"op":"touch","phase":"up","x":180,"y":100}),
+        ] {
+            ws.send(WsMsg::Text(msg.to_string().into())).await.unwrap();
+        }
+
+        let mut saw_green = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(600), ws.next()).await {
+                Ok(Some(Ok(WsMsg::Binary(bin)))) if bin.len() > 24 => {
+                    let (_, _, rgba) = decode_rgba(&bin[24..]);
+                    if rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|p| p[1] > 180 && p[0] < 60 && p[2] < 90)
+                    {
+                        saw_green = true;
+                        break;
+                    }
+                }
+                Ok(Some(Ok(WsMsg::Text(_)))) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_green,
+            "/live must stream green dirty-rect update after TouchEvent drag inside cross-origin iframe"
+        );
+
+        let _ = ws.close(None).await;
+        crate::session::close_session_and_wait(&sid).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn session_create_locale_timezone_and_geo_inferred_timezone() {
+        // 1. Explicit `locale` + `timezone` overrides apply before navigation.
+        let sid_explicit = {
+            let mut mgr = crate::session::SESSIONS.lock().await;
+            mgr.create_with_strict_direct(
+                None,
+                false,
+                false,
+                Vec::new(),
+                None,
+                Some(120),
+                crate::runtime_pool::SessionOverrides {
+                    locale: Some("zh-CN".to_string()),
+                    timezone: Some("Asia/Shanghai".to_string()),
+                    ..Default::default()
+                },
+                false,
+                false,
+                None,
+            )
+        };
+        crate::session::send_command(&sid_explicit, |reply| SessionCommand::SetContent {
+            html: "<html><body>ok</body></html>".to_string(),
+            reply,
+        })
+        .await
+        .expect("set_content explicit");
+        let explicit_info = crate::session::send_command(&sid_explicit, |reply| {
+            SessionCommand::Eval {
+                script: "({ lang: navigator.language, tz: Intl.DateTimeFormat().resolvedOptions().timeZone, off: new Date(Date.UTC(2026, 0, 15, 0, 0, 0)).getTimezoneOffset() })".to_string(),
+                timeout_ms: Some(5000),
+                reply,
+            }
+        })
+        .await
+        .expect("eval explicit");
+        assert_eq!(explicit_info["lang"], json!("zh-CN"));
+        assert_eq!(explicit_info["tz"], json!("Asia/Shanghai"));
+        assert_eq!(explicit_info["off"], json!(-480));
+        crate::session::close_session_and_wait(&sid_explicit).await;
+
+        // 2. Explicit Nanjing `geolocation` WITHOUT explicit `timezone` must infer
+        // `Asia/Shanghai` (UTC+8, offset -480) instead of falling back to `America/New_York`.
+        let sid_geo = {
+            let mut mgr = crate::session::SESSIONS.lock().await;
+            mgr.create_with_strict_direct(
+                None,
+                false,
+                false,
+                Vec::new(),
+                None,
+                Some(120),
+                crate::runtime_pool::SessionOverrides {
+                    geolocation: Some((32.0603, 118.7969, 20.0)),
+                    ..Default::default()
+                },
+                false,
+                false,
+                None,
+            )
+        };
+        crate::session::send_command(&sid_geo, |reply| SessionCommand::SetContent {
+            html: "<html><body>geo</body></html>".to_string(),
+            reply,
+        })
+        .await
+        .expect("set_content geo");
+        let geo_info = crate::session::send_command(&sid_geo, |reply| SessionCommand::Eval {
+            script: "({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone, off: new Date(Date.UTC(2026, 0, 15, 0, 0, 0)).getTimezoneOffset() })".to_string(),
+            timeout_ms: Some(5000),
+            reply,
+        })
+        .await
+        .expect("eval geo");
+        assert_eq!(geo_info["tz"], json!("Asia/Shanghai"));
+        assert_eq!(geo_info["off"], json!(-480));
+        crate::session::close_session_and_wait(&sid_geo).await;
+    }
+
+    #[tokio::test]
+    async fn delete_session_interrupts_busy_loop_promptly() {
+        let sid = {
+            let mut mgr = crate::session::SESSIONS.lock().await;
+            mgr.create(
+                None,
+                false,
+                Vec::new(),
+                None,
+                Some(120),
+                None,
+                false,
+                false,
+                None,
+            )
+        };
+        crate::session::send_command(&sid, |reply| SessionCommand::SetContent {
+            html: "<html><body>spin</body></html>".to_string(),
+            reply,
+        })
+        .await
+        .expect("set_content");
+
+        // Launch a long V8 spin loop on the session in the background.
+        let sid_eval = sid.clone();
+        let eval_task = tokio::spawn(async move {
+            let _ = crate::session::send_command(&sid_eval, |reply| SessionCommand::Eval {
+                script: "for (;;) {}".to_string(),
+                timeout_ms: Some(15_000),
+                reply,
+            })
+            .await;
+        });
+
+        // Wait briefly so V8 enters the spin loop, then close the session.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let t0 = Instant::now();
+        let closed = crate::session::close_session_and_wait(&sid).await;
+        let elapsed = t0.elapsed();
+        let _ = tokio::time::timeout(Duration::from_secs(2), eval_task).await;
+        assert!(
+            closed,
+            "close_session_and_wait must succeed on busy-loop session"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "DELETE /session must interrupt busy loop quickly, took {elapsed:?}"
+        );
     }
 }

@@ -31,6 +31,8 @@ pub struct SessionManager {
 mod actor;
 pub(crate) use actor::run_session_actor_task;
 pub(crate) use actor::to_cdp_cookie;
+mod close;
+pub(crate) use close::close_session_and_wait;
 pub(crate) mod pause_eval;
 mod persist;
 mod wait;
@@ -70,69 +72,6 @@ fn sibling_wedged_error(session_id: &str) -> SessionError {
         "session {session_id} is blocked because a sibling session on its shared worker thread \
          is wedged; retry to revive on a healthy worker"
     ))
-}
-
-/// The two halves of a close-and-wait. Removal and the Close command belong
-/// under the manager lock; the thread ack does not. A navigation or a
-/// watchdog-bounded eval can legitimately keep that ack away for seconds,
-/// and holding SESSIONS across it turned one closing page into a process-wide
-/// creation/command freeze.
-enum CloseWait {
-    Done(bool),
-    Pending(oneshot::Receiver<()>),
-}
-
-impl CloseWait {
-    async fn finish(self) -> bool {
-        match self {
-            CloseWait::Done(done) => done,
-            CloseWait::Pending(rx) => {
-                match tokio::time::timeout(std::time::Duration::from_secs(20), rx).await {
-                    Ok(Ok(())) => true,
-                    Ok(Err(_)) => true, // dropped sender = thread exiting
-                    Err(_) => false,
-                }
-            }
-        }
-    }
-}
-
-/// Close a session through the global manager without holding that manager
-/// across the thread-ack wait. The session is removed and its Close is queued
-/// in one short locked section; the bounded wait then runs lock-free, so a
-/// stuck navigation contains itself instead of freezing every other target.
-///
-/// Once the closing actor acknowledges (after dropping its Page/Isolate and
-/// purging its thread-local caches), if no live sessions remain we also flush
-/// idle process-global engine caches and release freed segments to the OS.
-pub(crate) async fn close_session_and_wait(session_id: &str) -> bool {
-    let (wait, delete_snapshot, snapshots) = {
-        let mut mgr = SESSIONS.lock().await;
-        let snapshots = mgr.snapshots.clone();
-        let (wait, delete_snapshot) = mgr.begin_close_inner(session_id, false);
-        (wait, delete_snapshot, snapshots)
-    };
-    if delete_snapshot {
-        let sid = session_id.to_string();
-        let _ = tokio::task::spawn_blocking(move || {
-            snapshots.delete(&sid);
-        })
-        .await;
-    }
-    let closed = wait.finish().await;
-    if closed {
-        let no_active_sessions = {
-            let mgr = SESSIONS.lock().await;
-            mgr.sessions.is_empty()
-        };
-        if no_active_sessions {
-            diting::flush_idle_global_caches();
-            crate::server::clear_idle_caches();
-            let _ = tokio::task::spawn_blocking(crate::store::shrink_memory).await;
-            crate::release_mem::release_to_os();
-        }
-    }
-    closed
 }
 
 /// Await a session's reply, giving up once the engine declares its thread a
@@ -783,6 +722,7 @@ impl SessionManager {
         crate::release_mem::ensure_nofile_limit();
         let (cmd_tx, cmd_rx) = mpsc::channel(super::state::SESSION_CMD_CAPACITY);
         let close_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let close_notify = std::sync::Arc::new(tokio::sync::Notify::new());
 
         // #195: shared nav-state + live URL snapshot for O(1) listing and
         // channel-layer old-frame answers (NavFrameShared). Seeded with
@@ -819,6 +759,7 @@ impl SessionManager {
             proxy_bypass_list,
             nav_shared: std::sync::Arc::clone(&nav_shared),
             close_requested: std::sync::Arc::clone(&close_requested),
+            close_notify: std::sync::Arc::clone(&close_notify),
             cmd_rx,
         };
         // Isolate CDP contexts, authenticated account sessions, and persistent
@@ -852,6 +793,7 @@ impl SessionManager {
             BrowserSession {
                 cmd_tx: cmd_tx.clone(),
                 close_requested,
+                close_notify,
                 last_active: Instant::now(),
                 timeout,
                 keepalive,
@@ -1178,110 +1120,6 @@ impl SessionManager {
         self.evict_after_thread_died_inner(session_id)
     }
 
-    fn close_inner_with_wait_inner(
-        &mut self,
-        session_id: &str,
-        drop_snapshot: bool,
-        delete_snapshot_inline: bool,
-    ) -> Option<oneshot::Receiver<()>> {
-        pause_eval::terminate_execution(session_id);
-        pause_eval::clear_pause_handle(session_id);
-        pause_eval::clear_isolate_handle(session_id);
-        pause_eval::clear_session_worker_handles(session_id);
-        if drop_snapshot {
-            pool::clear_session_quarantine(session_id);
-        }
-        self.dormant.remove(session_id);
-        let wait = if let Some(session) = self.sessions.remove(session_id) {
-            session.close_requested.store(true, Ordering::SeqCst);
-            if drop_snapshot {
-                session.drop_snapshot_on_close.store(true, Ordering::SeqCst);
-            }
-            let (tx, rx) = oneshot::channel();
-            session
-                .cmd_tx
-                .try_send(SessionCommand::Close { reply: tx })
-                .ok()
-                .map(|()| rx)
-        } else {
-            None
-        };
-        if drop_snapshot && delete_snapshot_inline {
-            self.snapshots.delete(session_id);
-        }
-        wait
-    }
-
-    fn close_inner_with_wait(
-        &mut self,
-        session_id: &str,
-        drop_snapshot: bool,
-    ) -> Option<oneshot::Receiver<()>> {
-        self.close_inner_with_wait_inner(session_id, drop_snapshot, true)
-    }
-
-    pub(super) fn close_inner(&mut self, session_id: &str, drop_snapshot: bool) {
-        let _ = self.close_inner_with_wait(session_id, drop_snapshot);
-    }
-
-    /// The locked half of close-and-wait: remove the session and queue its
-    /// Close. The returned wait is deliberately separable so global callers
-    /// can drop the manager lock before awaiting the thread ack and (when
-    /// `delete_snapshot_inline == false`) deleting the SQLite snapshot off the
-    /// Tokio worker thread.
-    fn begin_close_inner(
-        &mut self,
-        session_id: &str,
-        delete_snapshot_inline: bool,
-    ) -> (CloseWait, bool) {
-        pause_eval::terminate_execution(session_id);
-        pause_eval::clear_pause_handle(session_id);
-        pause_eval::clear_isolate_handle(session_id);
-        pause_eval::clear_session_worker_handles(session_id);
-        pool::clear_session_quarantine(session_id);
-        if let Some(session) = self.sessions.remove(session_id) {
-            session.close_requested.store(true, Ordering::SeqCst);
-            session.drop_snapshot_on_close.store(true, Ordering::SeqCst);
-            if delete_snapshot_inline {
-                self.snapshots.delete(session_id);
-            }
-            let (tx, rx) = oneshot::channel();
-            if session
-                .cmd_tx
-                .try_send(SessionCommand::Close { reply: tx })
-                .is_err()
-            {
-                return (CloseWait::Done(true), !delete_snapshot_inline);
-            }
-            (CloseWait::Pending(rx), !delete_snapshot_inline)
-        } else if self.dormant.remove(session_id).is_some() {
-            // A shell has no thread to wait on; close means done — the
-            // snapshot goes with it, same as a live close.
-            if delete_snapshot_inline {
-                self.snapshots.delete(session_id);
-            }
-            (CloseWait::Done(true), !delete_snapshot_inline)
-        } else {
-            (CloseWait::Done(false), false)
-        }
-    }
-
-    #[cfg(test)]
-    fn begin_close(&mut self, session_id: &str) -> CloseWait {
-        self.begin_close_inner(session_id, true).0
-    }
-
-    /// Close and wait (bounded) for the session thread to acknowledge. Returns
-    /// true if the thread exited (or was already dead); false means it did not
-    /// ack within the budget - the command stays queued and the thread will
-    /// exit when its current (watchdog-bounded) command finishes. Production
-    /// callers use the lock-free global helper above; this direct form is the
-    /// local-manager test face.
-    #[cfg(test)]
-    pub async fn close_and_wait(&mut self, session_id: &str) -> bool {
-        self.begin_close(session_id).finish().await
-    }
-
     /// Reap expired/dead sessions, returning `(became_idle, close_waits,
     /// snapshots_to_delete)`. When `run_sqlite_inline` is `false` (used by
     /// `evict_expired_global`), snapshot deletes and `snapshots.purge` are
@@ -1495,6 +1333,7 @@ mod evict_idle_tests {
         let session = BrowserSession {
             cmd_tx,
             close_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            close_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             last_active,
             timeout: Duration::from_secs(10),
             keepalive: false,

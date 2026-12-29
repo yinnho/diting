@@ -114,6 +114,7 @@ mod module_eval;
 // media probes, WAI-ARIA accessibility tree, and session interaction executors.
 mod a11y;
 mod css_bg_load;
+mod iframe_collect;
 mod interactive_state;
 mod media_probe;
 mod native_drag;
@@ -130,6 +131,7 @@ mod native_touch_wheel;
 mod rendered_text;
 mod subresource_boot;
 pub use a11y::{AX_NO_DOM_HELPER, AxRequest, AxResponse, AxTarget};
+pub use iframe_collect::VisibleIframe;
 pub use native_drag::NativeDragKind;
 pub use native_input_ops::NativeInputOp;
 pub use native_keyboard::{NativeKeyEvent, NativeKeyKind, dom_key_code};
