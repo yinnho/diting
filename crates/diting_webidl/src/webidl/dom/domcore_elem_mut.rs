@@ -7,6 +7,8 @@
 #[path = "domcore_elem_mut_fast.rs"]
 mod fast;
 
+pub(crate) use fast::maybe_install_child_node_tc_fast;
+
 #[cfg(test)]
 use fast::DIRECT_APPEND_HITS;
 
@@ -292,88 +294,90 @@ fn subtree_intersects_ce_state(
     false
 }
 
-/// Collect any ALREADY-wrapped strict descendants of `roots` without minting
-/// wrappers for unwrapped descendants. Used to keep `PRIV_OWNER_DOC` coherent
-/// on cross-document `replaceChildren` adoption.
-fn collect_wrapped_descendants(scope: &v8::PinScope<'_, '_>, roots: &[i32]) -> Vec<i32> {
-    let mut out = Vec::new();
-    let _ = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-        let rv = h.0.read_view();
-        for &root_i in roots {
-            if root_i < 0 {
+/// Collect any ALREADY-wrapped strict descendants of `roots` using an already
+/// borrowed `DomReadView` and `DomWrapperTable` (zero per-node `RefCell`
+/// borrows or TLS lookups). Used to keep `PRIV_OWNER_DOC` coherent on
+/// cross-document `replaceChildren` adoption.
+fn collect_wrapped_descendants_in_borrow(
+    rv: &diting_dom::DomReadView<'_>,
+    wrappers: &crate::dom_wrapper::DomWrapperTable,
+    roots: &[i32],
+    out: &mut Vec<i32>,
+) {
+    for &root_i in roots {
+        if root_i < 0 {
+            continue;
+        }
+        let root = diting_dom::NodeId::new(root_i as u32);
+        let Some(mut cur) = rv.get(root).and_then(|n| n.first_child) else {
+            continue;
+        };
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > 200_000 {
+                break;
+            }
+            let cid = cur.raw() as i32;
+            if wrappers.is_live_ref(cid) {
+                out.push(cid);
+            }
+            if let Some(child) = rv.get(cur).and_then(|n| n.first_child)
+                && child != cur
+            {
+                cur = child;
                 continue;
             }
-            let root = diting_dom::NodeId::new(root_i as u32);
-            let Some(mut cur) = rv.get(root).and_then(|n| n.first_child) else {
-                continue;
-            };
-            let mut steps = 0usize;
             loop {
-                steps += 1;
-                if steps > 200_000 {
-                    break;
-                }
-                let cid = cur.raw() as i32;
-                if crate::dom_wrapper::wrapper_is_live(scope, cid) {
-                    out.push(cid);
-                }
-                if let Some(child) = rv.get(cur).and_then(|n| n.first_child)
-                    && child != cur
-                {
-                    cur = child;
-                    continue;
-                }
-                loop {
-                    if cur == root {
-                        break;
-                    }
-                    let node = rv.get(cur);
-                    if let Some(next) = node.and_then(|n| n.next_sibling) {
-                        cur = next;
-                        break;
-                    }
-                    match node.and_then(|n| n.parent) {
-                        Some(p) if p != cur => cur = p,
-                        _ => {
-                            cur = root;
-                            break;
-                        }
-                    }
-                }
                 if cur == root {
                     break;
                 }
+                let node = rv.get(cur);
+                if let Some(next) = node.and_then(|n| n.next_sibling) {
+                    cur = next;
+                    break;
+                }
+                match node.and_then(|n| n.parent) {
+                    Some(p) if p != cur => cur = p,
+                    _ => {
+                        cur = root;
+                        break;
+                    }
+                }
+            }
+            if cur == root {
+                break;
             }
         }
-    });
-    out
+    }
 }
 
 #[cfg(test)]
 static BULK_RC_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Single-borrow Rust fast path for `Element.prototype.replaceChildren(...nodes)`.
+/// Single-borrow Rust fast path for `Element.prototype.replaceChildren(...nodes)`
+/// (and empty `element.textContent = ""` clearing element children).
 ///
-/// Bypasses temporary `DocumentFragment` construction and `2N + M` JS
-/// `appendChild`/`removeChild` round-trips when no observers, live ranges,
-/// node iterators, active animations, custom-element descendants, or special
-/// elements are involved. Handles focused elements (both outside and inside
-/// `this`) and detached cross-document adoption (e.g. `DOMParser` documents)
-/// directly without wrapping unwrapped descendants.
-/// Returns `false` without mutating on any edge case so the caller runs the
-/// exact spec slow path.
-fn try_replace_children_bulk(
-    scope: &mut v8::PinScope<'_, '_>,
+/// Bypasses `convert_nodes`, temporary `DocumentFragment` construction, and
+/// `2N + M` JS `appendChild`/`removeChild` round-trips when no observers, live
+/// ranges, node iterators, active animations, custom-element descendants, or
+/// special elements are involved. Fuses doc-root validation, MO/focus/CE checks,
+/// `replace_children_fast`, and wrapped-descendant collection into ONE realm
+/// borrow.
+fn try_replace_children_bulk_inner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
-    conv: &[Local<'_, v8::Object>],
+    objs: &[Local<'s, v8::Object>],
+    new_ids: &[diting_dom::NodeId],
+    new_i32s: &[i32],
+    has_elem_arg: bool,
 ) -> bool {
     use crate::dom_wrapper::{
-        DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_TEXT, dom_node_nid,
-        dom_node_nid_and_brand, dom_node_nid_and_brand_fast, is_doc_root_nid,
+        DOM_BRAND_ELEMENT, dom_node_nid, dom_node_nid_and_brand, dom_node_nid_and_brand_fast,
     };
     use crate::webidl::core::v8_util::{
-        PRIV_OWNER_DOC, as_map, istr, priv_get, priv_get_arr, priv_get_bool, priv_get_obj,
+        PRIV_OWNER_DOC, as_map, priv_get, priv_get_arr, priv_get_bool, priv_get_obj,
         priv_key_bytes, priv_set,
     };
 
@@ -385,20 +389,12 @@ fn try_replace_children_bulk(
     if parent_nid < 0 || (parent_brand & DOM_BRAND_ELEMENT) == 0 {
         return false;
     }
-    let mo_k = istr(scope, b"__moCount");
-    let has_any_mo = global
-        .get(scope, mo_k.into())
-        .is_some_and(|v| v.boolean_value(scope));
     let sr_arr = super::domcore_node::sr_slot_arr(scope, global);
     let has_live_range_map = sr_arr
         .and_then(|a| a.get_index(scope, 6))
         .and_then(as_map)
         .is_some_and(|m| m.size() > 0);
     let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
-    // On removal, `cancel_anims_and_transitions_direct` is a 100% no-op unless
-    // active animations or transitions are currently tracked. Only bail when
-    // active tracking exists; if stylesheets exist we schedule one insert check
-    // on `this` after bulk replacement.
     let has_active_anims = anim_st.is_some_and(|st| {
         crate::webidl::anim::anim_lifecycle::st_map(
             scope,
@@ -433,7 +429,8 @@ fn try_replace_children_bulk(
         } else {
             None
         };
-    let has_fs = crate::dom_wrapper::cached_main_doc_fast(scope).is_some_and(|d| {
+    let main_doc_cached = crate::dom_wrapper::cached_main_doc_fast(scope);
+    let has_fs = main_doc_cached.is_some_and(|d| {
         priv_get(scope, d, b"diting#d:fullscreenEl").is_some_and(|v| v.is_object())
     });
     if has_fs
@@ -443,92 +440,114 @@ fn try_replace_children_bulk(
         return false;
     }
 
-    let check_owner_doc = !matches!(
-        crate::dom_wrapper::cached_realm_doc_flags(scope),
-        Some((0, _))
-    );
-    let mut new_ids = Vec::with_capacity(conv.len());
-    let mut new_i32s = Vec::with_capacity(conv.len());
-    for &obj in conv {
-        let Some((cnid, cbrand)) =
-            dom_node_nid_and_brand_fast(obj).or_else(|| dom_node_nid_and_brand(scope, obj))
-        else {
-            return false;
-        };
-        if cnid < 0
-            || (cbrand & (DOM_BRAND_ELEMENT | DOM_BRAND_TEXT | DOM_BRAND_COMMENT)) == 0
-            || (cbrand & DOM_BRAND_CDATA) != 0
-            || is_doc_root_nid(scope, cnid)
-        {
-            return false;
-        }
-        new_ids.push(diting_dom::NodeId::new(cnid as u32));
-        new_i32s.push(cnid);
-    }
-
+    let doc_flags = crate::dom_wrapper::cached_realm_doc_flags(scope);
+    let check_owner_doc = !matches!(doc_flags, Some((0, _)));
     let parent_id = diting_dom::NodeId::new(parent_nid as u32);
-    let Some((old_children, parent_is_connected, clear_focus)) =
-        crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-            if has_any_mo {
-                if c.mo_has_observer_on_chain(dom, parent_id) {
-                    return None;
-                }
-                let rv = dom.read_view();
-                for &nid in &new_ids {
-                    if let Some(op) = rv.get(nid).and_then(|n| n.parent)
-                        && op != parent_id
-                        && c.mo_has_observer_on_chain(dom, op)
-                    {
-                        return None;
-                    }
-                }
+    let mut wrapped_descs: Vec<i32> = Vec::new();
+    let run_core = |c: &crate::dom_core::DomCore,
+                    dom: &diting_dom::DomTree,
+                    h: Option<&dyn crate::layout_host::LayoutStyleHost>,
+                    wrappers_opt: Option<&crate::dom_wrapper::DomWrapperTable>,
+                    wrapped_descs: &mut Vec<i32>|
+     -> Option<(Vec<diting_dom::NodeId>, bool, bool)> {
+        if has_elem_arg
+            && let Some(w) = wrappers_opt
+            && new_i32s.iter().any(|&cnid| w.is_doc_root_nid(cnid))
+        {
+            return None;
+        }
+        if c.has_mo.get() {
+            if c.mo_has_observer_on_chain(dom, parent_id) {
+                return None;
             }
-            // Check focused node relationship against `parent_id` and `new_ids`
-            // BEFORE mutating so we bail cleanly if focus is inside an incoming
-            // subtree, or clear focus atomically if focus is inside `old_children`.
-            let mut clear_focus = false;
-            if let Some(fnid) = focused_nid {
-                let fid = diting_dom::NodeId::new(fnid as u32);
-                let rv = dom.read_view();
-                let mut cur = Some(fid);
-                let mut hops = 0usize;
-                while let Some(id) = cur {
-                    hops += 1;
-                    if hops > 65_536 || new_ids.contains(&id) {
-                        return None;
-                    }
-                    if id == parent_id && fid != parent_id {
-                        clear_focus = true;
-                    }
-                    cur = rv.get(id).and_then(|n| n.parent);
-                }
-            }
-            // `dom.replace_children_fast` already rejects tags with `-` and
-            // elements carrying an `is` attribute; check `ce_state` only for
-            // customized built-ins whose `is` attribute was later removed.
-            {
-                let ce_states = c.ce_state.borrow();
-                if !ce_states.is_empty()
-                    && subtree_intersects_ce_state(dom, parent_id, &new_ids, &ce_states)
+            let rv = dom.read_view();
+            for &nid in new_ids {
+                if let Some(op) = rv.get(nid).and_then(|n| n.parent)
+                    && op != parent_id
+                    && c.mo_has_observer_on_chain(dom, op)
                 {
                     return None;
                 }
             }
-            let res = dom.replace_children_fast(parent_id, &new_ids)?;
-            if clear_focus && let Some(fnid) = focused_nid {
-                let fid = diting_dom::NodeId::new(fnid as u32);
-                if dom.focused_node() == Some(fid) {
-                    dom.set_focused_node(None);
+        }
+        let mut clear_focus = false;
+        if let Some(fnid) = focused_nid {
+            let fid = diting_dom::NodeId::new(fnid as u32);
+            let rv = dom.read_view();
+            let mut cur = Some(fid);
+            let mut hops = 0usize;
+            while let Some(id) = cur {
+                hops += 1;
+                if hops > 65_536 || new_ids.contains(&id) {
+                    return None;
                 }
+                if id == parent_id && fid != parent_id {
+                    clear_focus = true;
+                }
+                cur = rv.get(id).and_then(|n| n.parent);
             }
-            c.bump_mutation_epoch();
-            if let Some(host) = h {
-                host.invalidate_layout(res.1);
+        }
+        {
+            let ce_states = c.ce_state.borrow();
+            if !ce_states.is_empty()
+                && subtree_intersects_ce_state(dom, parent_id, new_ids, &ce_states)
+            {
+                return None;
             }
-            Some((res.0, res.1, clear_focus))
-        })
-        .flatten()
-    else {
+        }
+        let res = dom.replace_children_fast(parent_id, new_ids)?;
+        if clear_focus && let Some(fnid) = focused_nid {
+            let fid = diting_dom::NodeId::new(fnid as u32);
+            if dom.focused_node() == Some(fid) {
+                dom.set_focused_node(None);
+            }
+        }
+        c.bump_mutation_epoch();
+        if let Some(host) = h {
+            host.invalidate_layout(res.1);
+        }
+        if check_owner_doc
+            && !new_i32s.is_empty()
+            && let Some(w) = wrappers_opt
+        {
+            let rv = dom.read_view();
+            collect_wrapped_descendants_in_borrow(&rv, w, new_i32s, wrapped_descs);
+        }
+        Some((res.0, res.1, clear_focus))
+    };
+
+    let mut did_wrapper_checks = false;
+    let realm_res = crate::dom_wrapper::with_fast_realm(scope, |st| {
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let core_g = st.dom_core.borrow();
+        let host_g = st.layout_host.borrow();
+        let wrappers_g = st.dom_wrappers.borrow();
+        did_wrapper_checks = true;
+        run_core(
+            core_g.as_ref(),
+            dom,
+            host_g.as_deref(),
+            Some(&wrappers_g),
+            &mut wrapped_descs,
+        )
+    });
+    let Some((old_children, parent_is_connected, clear_focus)) = (match realm_res {
+        Some(res) => res,
+        None => {
+            if has_elem_arg
+                && new_i32s
+                    .iter()
+                    .any(|&cnid| crate::dom_wrapper::is_doc_root_nid(scope, cnid))
+            {
+                return false;
+            }
+            crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+                run_core(c, dom, h, None, &mut wrapped_descs)
+            })
+            .flatten()
+        }
+    }) else {
         return false;
     };
 
@@ -537,38 +556,117 @@ fn try_replace_children_bulk(
         priv_set(scope, global, b"diting#g:focused", nl);
     }
 
-    // Cross-document adoption: keep `PRIV_OWNER_DOC` coherent on `conv` nodes
+    // Cross-document adoption: keep `PRIV_OWNER_DOC` coherent on `objs`
     // and any ALREADY-wrapped descendants without wrapping unwrapped nodes.
-    // (`replace_children_fast` already guarantees zero `<script>`, `<template>`,
-    // or shadow roots in `new_ids`.)
-    if check_owner_doc
-        && !conv.is_empty()
-        && let Some(dest_doc) =
-            crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, this)
-    {
-        let dest_is_main = super::dom_wrap_sel::is_main_document_fast(scope, global, dest_doc);
-        let dest_val: Local<v8::Value> = dest_doc.into();
-        let od_pk = priv_key_bytes(scope, PRIV_OWNER_DOC);
-        let stamp_wrapper = |sc: &mut v8::PinScope<'_, '_>, w: Local<'_, v8::Object>| {
-            let cur = w.get_private(sc, od_pk);
-            if dest_is_main {
-                if let Some(v) = cur
-                    && v.is_object()
-                    && !v.strict_equals(dest_val)
-                {
-                    let _ = w.set_private(sc, od_pk, dest_val);
+    if check_owner_doc && !objs.is_empty() {
+        let dest_opt = if parent_is_connected && matches!(doc_flags, Some((1, _))) {
+            main_doc_cached.map(|d| (d, true)).or_else(|| {
+                crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, this)
+                    .map(|d| (d, true))
+            })
+        } else {
+            let fstate = doc_flags.map(|(f, _)| i32::from(f));
+            match crate::dom_wrapper::iframe_fast_resolve_owner_doc(scope, parent_nid, fstate) {
+                crate::dom_wrapper::FastOwnerDocResult::MainDoc => {
+                    main_doc_cached.map(|d| (d, true))
                 }
-            } else if !cur.is_some_and(|v| v.strict_equals(dest_val)) {
-                let _ = w.set_private(sc, od_pk, dest_val);
+                crate::dom_wrapper::FastOwnerDocResult::ForeignDoc(d) => Some((d, false)),
+                _ => crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, this)
+                    .map(|d| {
+                        let is_main = if let Some(md) = main_doc_cached
+                            && !d.is_proxy()
+                        {
+                            md.strict_equals(d.into())
+                        } else {
+                            super::dom_wrap_sel::is_main_document_fast(scope, global, d)
+                        };
+                        (d, is_main)
+                    }),
             }
         };
-        for &obj in conv {
-            stamp_wrapper(scope, obj);
-        }
-        let wrapped_descs = collect_wrapped_descendants(scope, &new_i32s);
-        for dnid in wrapped_descs {
-            if let Some(w) = crate::dom_wrapper::wrapper_get_fast(scope, dnid) {
-                stamp_wrapper(scope, w);
+        if let Some((dest_doc, dest_is_main)) = dest_opt {
+            let dest_val: Local<v8::Value> = dest_doc.into();
+            let od_pk = priv_key_bytes(scope, PRIV_OWNER_DOC);
+            if dest_is_main {
+                for &obj in objs {
+                    if let Some(v) = obj.get_private(scope, od_pk)
+                        && v.is_object()
+                        && !v.strict_equals(dest_val)
+                    {
+                        let _ = obj.set_private(scope, od_pk, dest_val);
+                    }
+                }
+            } else {
+                // Direct `set_private` skips the redundant `get_private` FFI per
+                // adopted node (100% of freshly parsed `DOMParser` nodes lack it).
+                for &obj in objs {
+                    let _ = obj.set_private(scope, od_pk, dest_val);
+                }
+            }
+            if !did_wrapper_checks {
+                let _ = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                    let rv = h.0.read_view();
+                    for &root_i in new_i32s {
+                        if root_i < 0 {
+                            continue;
+                        }
+                        let root = diting_dom::NodeId::new(root_i as u32);
+                        let Some(mut cur) = rv.get(root).and_then(|n| n.first_child) else {
+                            continue;
+                        };
+                        let mut steps = 0usize;
+                        loop {
+                            steps += 1;
+                            if steps > 200_000 {
+                                break;
+                            }
+                            let cid = cur.raw() as i32;
+                            if crate::dom_wrapper::wrapper_is_live(scope, cid) {
+                                wrapped_descs.push(cid);
+                            }
+                            if let Some(child) = rv.get(cur).and_then(|n| n.first_child)
+                                && child != cur
+                            {
+                                cur = child;
+                                continue;
+                            }
+                            loop {
+                                if cur == root {
+                                    break;
+                                }
+                                let node = rv.get(cur);
+                                if let Some(next) = node.and_then(|n| n.next_sibling) {
+                                    cur = next;
+                                    break;
+                                }
+                                match node.and_then(|n| n.parent) {
+                                    Some(p) if p != cur => cur = p,
+                                    _ => {
+                                        cur = root;
+                                        break;
+                                    }
+                                }
+                            }
+                            if cur == root {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            for dnid in wrapped_descs {
+                if let Some(w) = crate::dom_wrapper::wrapper_get_fast(scope, dnid) {
+                    if dest_is_main {
+                        if let Some(v) = w.get_private(scope, od_pk)
+                            && v.is_object()
+                            && !v.strict_equals(dest_val)
+                        {
+                            let _ = w.set_private(scope, od_pk, dest_val);
+                        }
+                    } else {
+                        let _ = w.set_private(scope, od_pk, dest_val);
+                    }
+                }
             }
         }
     }
@@ -580,7 +678,7 @@ fn try_replace_children_bulk(
     let in_live_iframe =
         !parent_is_connected && crate::dom_wrapper::wrapper_is_in_live_iframe(scope, parent_nid);
     if !new_i32s.is_empty() && (parent_is_connected || in_live_iframe) {
-        crate::dom_wrapper::wrapper_promote_subtrees(scope, &new_i32s);
+        crate::dom_wrapper::wrapper_promote_subtrees(scope, new_i32s);
         if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(scope, global) {
             crate::webidl::anim::anim_lifecycle::schedule_anim_insert_direct(
                 scope,
@@ -597,17 +695,130 @@ fn try_replace_children_bulk(
     true
 }
 
+/// Fast single-borrow clear for `element.textContent = ""` when `this` has
+/// non-Text (element) children (e.g. Perf-Dashboard `ComponentBase.renderReplace`).
+#[inline]
+pub(super) fn try_replace_children_bulk_empty(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) -> bool {
+    try_replace_children_bulk_inner(scope, global, this, &[], &[], &[], false)
+}
+
+/// Single-pass `replaceChildren(...args)` fast path avoiding `convert_nodes`'s
+/// double `(nid, brand)` unpack and throwaway `Vec` when all args are clean
+/// DOM wrappers (with stack arrays for `<= 16` args).
+fn try_replace_children_bulk_args<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'s, v8::Object>,
+    args: &FunctionCallbackArguments<'s>,
+) -> bool {
+    use crate::dom_wrapper::{
+        DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_TEXT,
+        dom_node_nid_and_brand, dom_node_nid_and_brand_fast,
+    };
+
+    let nargs = args.length().max(0) as usize;
+    if nargs == 0 {
+        return try_replace_children_bulk_inner(scope, global, this, &[], &[], &[], false);
+    }
+    let has_mem = crate::dom_wrapper::has_membrane_objects(scope);
+    let mut has_elem_arg = false;
+    if nargs <= 16 {
+        let mut objs = [this; 16];
+        let mut new_ids = [diting_dom::NodeId::new(0); 16];
+        let mut new_i32s = [0i32; 16];
+        for i in 0..nargs {
+            let Some(no) = as_obj(args.get(i as i32)) else {
+                return false;
+            };
+            let raw = if has_mem {
+                crate::webidl::core::dispatch::unwrap_membrane_only(scope, no).unwrap_or(no)
+            } else {
+                no
+            };
+            let Some((cnid, cbrand)) =
+                dom_node_nid_and_brand_fast(raw).or_else(|| dom_node_nid_and_brand(scope, raw))
+            else {
+                return false;
+            };
+            if cnid < 0
+                || (cbrand & (DOM_BRAND_ELEMENT | DOM_BRAND_TEXT | DOM_BRAND_COMMENT)) == 0
+                || (cbrand & DOM_BRAND_CDATA) != 0
+            {
+                return false;
+            }
+            if (cbrand & DOM_BRAND_ELEMENT) != 0 {
+                has_elem_arg = true;
+            }
+            objs[i] = raw;
+            new_ids[i] = diting_dom::NodeId::new(cnid as u32);
+            new_i32s[i] = cnid;
+        }
+        return try_replace_children_bulk_inner(
+            scope,
+            global,
+            this,
+            &objs[..nargs],
+            &new_ids[..nargs],
+            &new_i32s[..nargs],
+            has_elem_arg,
+        );
+    }
+    let mut objs = Vec::with_capacity(nargs);
+    let mut new_ids = Vec::with_capacity(nargs);
+    let mut new_i32s = Vec::with_capacity(nargs);
+    for i in 0..nargs {
+        let Some(no) = as_obj(args.get(i as i32)) else {
+            return false;
+        };
+        let raw = if has_mem {
+            crate::webidl::core::dispatch::unwrap_membrane_only(scope, no).unwrap_or(no)
+        } else {
+            no
+        };
+        let Some((cnid, cbrand)) =
+            dom_node_nid_and_brand_fast(raw).or_else(|| dom_node_nid_and_brand(scope, raw))
+        else {
+            return false;
+        };
+        if cnid < 0
+            || (cbrand & (DOM_BRAND_ELEMENT | DOM_BRAND_TEXT | DOM_BRAND_COMMENT)) == 0
+            || (cbrand & DOM_BRAND_CDATA) != 0
+        {
+            return false;
+        }
+        if (cbrand & DOM_BRAND_ELEMENT) != 0 {
+            has_elem_arg = true;
+        }
+        objs.push(raw);
+        new_ids.push(diting_dom::NodeId::new(cnid as u32));
+        new_i32s.push(cnid);
+    }
+    try_replace_children_bulk_inner(
+        scope,
+        global,
+        this,
+        &objs,
+        &new_ids,
+        &new_i32s,
+        has_elem_arg,
+    )
+}
+
 webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<()> {
-    let conv = convert_nodes(scope, global, &args)?;
     let raw_this = args.this();
     let this = if crate::dom_wrapper::has_membrane_objects(scope) {
         crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this).unwrap_or(raw_this)
     } else {
         raw_this
     };
-    if try_replace_children_bulk(scope, global, this, &conv) {
+    if try_replace_children_bulk_args(scope, global, this, &args) {
         return None;
     }
+    let conv = convert_nodes(scope, global, &args)?;
     let this_is_elem = prop_i32(scope, this, "nodeType") == Some(1);
     // DOM §4.2.5 replaceChildren: validate pre-insertion of the converted
     // nodes/fragment BEFORE removing any existing children.

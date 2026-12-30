@@ -39,7 +39,12 @@ pub(crate) fn get_ops_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    get_prop(scope, global, "_OPS").and_then(as_obj)
+    get_prop(scope, global, "_OPS")
+        .and_then(as_obj)
+        .or_else(|| {
+            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                .and_then(|tg| get_prop(scope, tg, "_OPS").and_then(as_obj))
+        })
 }
 
 fn def_hidden_own(
@@ -89,24 +94,48 @@ fn mint_c2d<'s>(
     canvas: Local<'_, v8::Object>,
     existing_this: Option<Local<'s, v8::Object>>,
 ) -> Option<Local<'s, v8::Object>> {
+    let top_global = if crate::dom_wrapper::has_child_iframes(scope) {
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+            .unwrap_or_else(|| Local::new(scope, global))
+    } else {
+        Local::new(scope, global)
+    };
     let ctx = if let Some(t) = existing_this {
         t
     } else {
-        let p = prop_obj(scope, global, "CanvasRenderingContext2D")
+        let host_p = prop_obj(scope, top_global, "CanvasRenderingContext2D")
             .and_then(|c| get_prop(scope, c, "prototype"))
             .or_else(|| {
-                prop_obj(scope, global, "OffscreenCanvasRenderingContext2D")
+                prop_obj(scope, top_global, "OffscreenCanvasRenderingContext2D")
                     .and_then(|c| get_prop(scope, c, "prototype"))
             })
             .and_then(as_obj)?;
-        alloc_monomorphic_c2d(scope, p)?
+        let target_p = if crate::dom_wrapper::has_child_iframes(scope) {
+            let rid = crate::webidl::iframe::iframe_proto::receiver_realm_id(scope, canvas);
+            if rid != 0
+                && let Some((_, Some(win))) = crate::dom_wrapper::lookup_creation_realm(scope, rid)
+            {
+                let cp = crate::webidl::iframe::iframe_proto::win_child_proto(
+                    scope, top_global, win, host_p,
+                );
+                super::canvas2d_path_fast::ensure_child_c2d_fast_apis(
+                    scope, top_global, win, host_p, cp,
+                );
+                cp
+            } else {
+                host_p
+            }
+        } else {
+            host_p
+        };
+        alloc_monomorphic_c2d(scope, target_p)?
     };
-    if let Some(ls) = lift_slot(scope, global, ctx) {
+    if let Some(ls) = lift_slot(scope, top_global, ctx) {
         set_prop(scope, ls, "canvas", canvas.into());
     }
     let w = canvas_dim_or_default(scope, canvas, "width", 300);
     let h = canvas_dim_or_default(scope, canvas, "height", 150);
-    init_c2d_state(scope, global, ctx, w, h, true);
+    init_c2d_state(scope, top_global, ctx, w, h, true);
     Some(ctx)
 }
 
@@ -177,11 +206,19 @@ pub(super) fn set_c2d_font_val(
     } else {
         None
     };
-    if let Some(sp) =
-        call_global(scope, global, "_ditingParseFont", &[v]).filter(|x| !x.is_null_or_undefined())
+    let parse_global = if crate::dom_wrapper::has_child_iframes(scope) {
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+            .unwrap_or_else(|| Local::new(scope, global))
+    } else {
+        Local::new(scope, global)
+    };
+    if let Some(sp) = call_global(scope, parse_global, "_ditingParseFont", &[v])
+        .filter(|x| !x.is_null_or_undefined())
     {
-        priv_set(scope, this, PRIV_C2D_FONT, sp);
         if let (Some(id), Some(sp_obj)) = (c2d_id, as_obj(sp)) {
+            if this.internal_field_count() != C2D_PACKED_FIELD_COUNT {
+                priv_set(scope, this, PRIV_C2D_FONT, sp);
+            }
             super::canvas2d_text::cache_parsed_font_slot(
                 scope,
                 id,
@@ -189,12 +226,13 @@ pub(super) fn set_c2d_font_val(
                 sp_obj,
             );
         } else {
+            priv_set(scope, this, PRIV_C2D_FONT, sp);
             super::canvas2d_raster::c2d_invalidate_font(scope, this);
         }
     }
 }
 
-webidl_cb!(fn cb_c2d_font_acc(scope, global, args, mut rv) {
+webidl_cb!(pub(super) fn cb_c2d_font_acc(scope, global, args, mut rv) {
     let this = args.this();
     if args.data().int32_value(scope).unwrap_or(0) == 0 {
         // get font
@@ -731,19 +769,39 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
 
 webidl_cb!(fn cb_c2d_canvas_get(scope, global, args, mut rv) {
     let this = args.this();
-    if !crate::webidl::core::value_families::is_instance_of_global(
-        scope,
-        global,
-        this.into(),
-        "OffscreenCanvasRenderingContext2D",
-    ) && !crate::webidl::core::value_families::is_instance_of_global(
-        scope,
-        global,
-        this.into(),
-        "CanvasRenderingContext2D",
-    ) {
-        crate::webidl::core::convert::illegal_invocation(scope);
-        return;
+    if super::canvas2d_raster::c2d_id_fast(this).is_none()
+        && !crate::webidl::core::value_families::is_instance_of_global(
+            scope,
+            global,
+            this.into(),
+            "OffscreenCanvasRenderingContext2D",
+        )
+        && !crate::webidl::core::value_families::is_instance_of_global(
+            scope,
+            global,
+            this.into(),
+            "CanvasRenderingContext2D",
+        )
+    {
+        let top_ok = crate::dom_wrapper::has_child_iframes(scope)
+            && crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                .is_some_and(|tg| {
+                    crate::webidl::core::value_families::is_instance_of_global(
+                        scope,
+                        tg,
+                        this.into(),
+                        "CanvasRenderingContext2D",
+                    ) || crate::webidl::core::value_families::is_instance_of_global(
+                        scope,
+                        tg,
+                        this.into(),
+                        "OffscreenCanvasRenderingContext2D",
+                    )
+                });
+        if !top_ok {
+            crate::webidl::core::convert::illegal_invocation(scope);
+            return;
+        }
     }
     if let Some(ls) = lift_slot(scope, global, this)
         && let Some(c) = get_prop(scope, ls, "canvas") {

@@ -21,8 +21,8 @@ use super::super::rule_deps::{RuleDepTables, RuleDepTablesBuilder};
 use super::super::{DitingSelector, DomElement};
 pub(in crate::selector) use super::fast_match::RuleBuckets;
 use super::fast_match::{
-    FastListPlan, STATE_SUBJ_FOCUS, WithinWideCache, active_tree_state, bucket_compiled_rule,
-    rule_gate_masks,
+    FastEvalOutcome, FastListPlan, STATE_SUBJ_FOCUS, WithinWideCache, active_tree_state,
+    bucket_compiled_rule, rule_gate_masks,
 };
 use super::invalidation::{AncBlooms, Bloom128, InvalidationTable, PseudoListPlans};
 pub(in crate::selector) use super::invalidation::{RuleAncestorHashes, SelectorBloomFilter};
@@ -951,119 +951,30 @@ impl DomTree {
                                  blooms: &[SelectorBloomFilter],
                                  list_opt: Option<&SelectorList<DitingSelector>>|
              -> Option<u32> {
-                match plan {
-                    FastListPlan::Never => None,
-                    FastListPlan::SingleSimple(comp, spec) => {
-                        if in_shadow_from_outer_doc {
-                            return None;
-                        }
-                        if recording {
-                            elem_static_candidate = true;
-                        }
-                        comp.matches(
-                            name,
-                            attrs,
-                            class_val,
-                            id_val,
-                            is_html_in_html,
-                            is_root,
-                            index.quirks,
-                        )
-                        .then_some(*spec)
-                    }
-                    FastListPlan::MultiSimple(items) => {
-                        if in_shadow_from_outer_doc {
-                            return None;
-                        }
-                        if recording {
-                            elem_static_candidate = true;
-                        }
-                        for (comp, spec) in items.iter() {
-                            if comp.matches(
-                                name,
-                                attrs,
-                                class_val,
-                                id_val,
-                                is_html_in_html,
-                                is_root,
-                                index.quirks,
-                            ) {
-                                return Some(*spec);
-                            }
-                        }
-                        None
-                    }
-                    FastListPlan::SingleChain(ch) => {
-                        if in_shadow_from_outer_doc {
-                            return None;
-                        }
-                        let fa = if let Some(fa) = fast_anc_opt {
-                            fa
-                        } else {
-                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
-                            fast_anc_opt = Some(fa);
-                            fa
-                        };
-                        if !fa.matches(ch.cum_mask, ch.parent_mask, ch.gp_mask) {
-                            return None;
-                        }
-                        if recording {
-                            elem_static_candidate = true;
-                        }
-                        ch.matches_after_bloom(
-                            &inner,
-                            fast_anc_bloom.stack_slice(),
-                            name,
-                            attrs,
-                            class_val,
-                            id_val,
-                            is_html_in_html,
-                            is_xml,
-                            is_root,
-                            index.quirks,
-                        )
-                        .then_some(ch.specificity)
-                    }
-                    FastListPlan::MultiChain(chs) => {
-                        if in_shadow_from_outer_doc {
-                            return None;
-                        }
-                        let fa = if let Some(fa) = fast_anc_opt {
-                            fa
-                        } else {
-                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
-                            fast_anc_opt = Some(fa);
-                            fa
-                        };
-                        if !fa.matches(common_mask, common_parent, common_gp) {
-                            return None;
-                        }
-                        let anc_stack = fast_anc_bloom.stack_slice();
-                        for ch in chs.iter() {
-                            if !fa.matches(ch.cum_mask, ch.parent_mask, ch.gp_mask) {
-                                continue;
-                            }
-                            if recording {
-                                elem_static_candidate = true;
-                            }
-                            if ch.matches_after_bloom(
-                                &inner,
-                                anc_stack,
-                                name,
-                                attrs,
-                                class_val,
-                                id_val,
-                                is_html_in_html,
-                                is_xml,
-                                is_root,
-                                index.quirks,
-                            ) {
-                                return Some(ch.specificity);
-                            }
-                        }
-                        None
-                    }
-                    &FastListPlan::General {
+                match plan.eval_fast(
+                    &inner,
+                    desc_id,
+                    name,
+                    attrs,
+                    class_val,
+                    id_val,
+                    is_html_in_html,
+                    is_xml,
+                    is_root,
+                    index.quirks,
+                    in_shadow_from_outer_doc,
+                    recording,
+                    &mut elem_static_candidate,
+                    parent_elem,
+                    fast_anc_bloom,
+                    &mut fast_anc_opt,
+                    common_mask,
+                    common_parent,
+                    common_gp,
+                ) {
+                    FastEvalOutcome::Hit(spec) => Some(spec),
+                    FastEvalOutcome::Miss => None,
+                    FastEvalOutcome::FallbackGeneral {
                         needs_servo_bloom,
                         common_state_mask,
                     } => {

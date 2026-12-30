@@ -719,6 +719,12 @@ impl StyleTree {
         let mut staged_inline_url = false;
         let mut staged_saw_slot = false;
         let mut arc_hashes: FxHashMap<usize, (u64, u64, bool)> = FxHashMap::default();
+        // Hold ONE shared `DomReadView` across the entire incremental walk
+        // (all helpers inside this loop borrow `tree` immutably only):
+        // eliminates 3-5 `RefCell::borrow()` calls per visited node AND
+        // borrows `tag_str` + `inline_opt` directly with zero `LocalName::clone`
+        // or `String` heap allocation per dirty element.
+        let view = tree.read_view();
 
         while let Some(frame) = stack.pop() {
             if frame.depth > MAX_DEPTH {
@@ -740,7 +746,7 @@ impl StyleTree {
                 } else {
                     (frame.parent_cs, frame.parent_inherited_changed)
                 };
-            let bits = tree.dirty_bits(frame.nid);
+            let bits = view.dirty_bits(frame.nid);
             let existing_cs = self.styles.get(&frame.nid);
             let existing_meta = self.meta.get(&frame.nid);
             let is_present = existing_cs.is_some() && existing_meta.is_some();
@@ -801,60 +807,37 @@ impl StyleTree {
                     false,
                 )
             } else {
-                let (
-                    tag_local,
-                    is_html_ns,
-                    inline_opt,
-                    is_uncacheable,
-                    elem_has_inline_inherit,
-                    share_flags,
-                    live_attr_rev,
-                    is_checkable,
-                    focus_visible,
-                ) = {
-                    let view = tree.read_view();
-                    let Some(node) = view.get(frame.nid) else {
-                        continue;
-                    };
-                    let Some(el) = node.as_element() else {
-                        continue;
-                    };
-                    let tag_local = el.local.clone();
-                    let is_html = &*el.ns == "http://www.w3.org/1999/xhtml";
-                    let (uncacheable, inline_inh) = inspect_style_node_flags(node);
-                    let sf = shareable_element_flags(tag_local.as_str(), is_html, node.attrs());
-                    let inline = if sf.is_some() {
-                        sf.and_then(|(_, s)| s).map(str::to_string)
-                    } else {
-                        node.get_attribute("style").map(str::to_string)
-                    };
-                    let checkable = node.first_child.is_none()
-                        && tag_local.as_str().eq_ignore_ascii_case("input")
-                        && node.get_attribute_ns("", "type").is_some_and(|ty| {
-                            ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
-                        });
-                    (
-                        tag_local,
-                        is_html,
-                        inline,
-                        uncacheable,
-                        inline_inh,
-                        sf.map(|(la, _)| la),
-                        view.attr_rev(frame.nid),
-                        checkable,
-                        view.is_focus_visible(frame.nid),
-                    )
+                let Some(node) = view.get(frame.nid) else {
+                    continue;
                 };
+                let Some(el) = node.as_element() else {
+                    continue;
+                };
+                let tag_str = el.local.as_str();
+                let is_html_ns = &*el.ns == "http://www.w3.org/1999/xhtml";
+                let (is_uncacheable, elem_has_inline_inherit) = inspect_style_node_flags(node);
+                let sf = shareable_element_flags(tag_str, is_html_ns, node.attrs());
+                let inline_opt: Option<&str> = match sf {
+                    Some((_, s)) => s,
+                    None => node.get_attribute("style"),
+                };
+                let share_flags = sf.map(|(la, _)| la);
+                let live_attr_rev = view.attr_rev(frame.nid);
+                let is_checkable = node.first_child.is_none()
+                    && tag_str.eq_ignore_ascii_case("input")
+                    && node.get_attribute_ns("", "type").is_some_and(|ty| {
+                        ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
+                    });
+                let focus_visible = view.is_focus_visible(frame.nid);
                 *visited += 1;
                 if *visited > max_budget && pre_prune_len > 256 {
                     return false;
                 }
                 let matched_idx = storage_for_pseudo.get_normal(frame.nid.index());
-                let tag_str = tag_local.as_str();
                 if elem_has_inline_inherit {
                     staged_inline_inherit = true;
                 }
-                if inline_opt.as_deref().is_some_and(|s| {
+                if inline_opt.is_some_and(|s| {
                     s.len() >= 5
                         && s.as_bytes()
                             .windows(4)
@@ -869,7 +852,7 @@ impl StyleTree {
                     share_cache.select_parent_key(
                         rules,
                         matched_idx,
-                        inline_opt.as_deref(),
+                        inline_opt,
                         frame.parent_share_id,
                         frame.parent_inherit_face,
                     )
@@ -881,7 +864,7 @@ impl StyleTree {
                         root_fs_bits: frame.root_fs.to_bits(),
                         flags,
                         tag: tag_str,
-                        inline_style: inline_opt.as_deref(),
+                        inline_style: inline_opt,
                         matched: matched_idx,
                     };
                     let h = StyleShareCache::key_hash(sk);
@@ -897,7 +880,7 @@ impl StyleTree {
                             rules,
                             matched_idx,
                             parent_cs.as_deref(),
-                            inline_opt.as_deref(),
+                            inline_opt,
                             frame.root_fs,
                             viewport,
                         );
@@ -905,7 +888,7 @@ impl StyleTree {
                         let has_var_inh = share_cache.compute_has_var_inherit(
                             rules,
                             matched_idx,
-                            inline_opt.as_deref(),
+                            inline_opt,
                             frame.parent_inherit_face.is_some_and(|(_, v)| v),
                         );
                         let (sid, face, shared) =
@@ -922,7 +905,7 @@ impl StyleTree {
                         rules,
                         matched_idx,
                         parent_cs.as_deref(),
-                        inline_opt.as_deref(),
+                        inline_opt,
                         frame.root_fs,
                         viewport,
                     );
@@ -944,7 +927,7 @@ impl StyleTree {
                         &mut cs,
                         rules,
                         matched_idx,
-                        inline_opt.as_deref(),
+                        inline_opt,
                         parent_cs.as_deref(),
                         keyframes,
                         css_time,
@@ -1181,8 +1164,8 @@ impl StyleTree {
 
             let mut sr_force_subtree = false;
             let mut sr_descendant_dirty = false;
-            if has_shadows && let Some(sr) = tree.shadow_root(frame.nid) {
-                let sr_bits = tree.dirty_bits(sr);
+            if has_shadows && let Some(sr) = view.shadow_root(frame.nid) {
+                let sr_bits = view.dirty_bits(sr);
                 sr_force_subtree = (sr_bits & (DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE)) != 0;
                 sr_descendant_dirty = (sr_bits & DIRTY_STYLE_MASK) != 0;
                 prepare_shadow_host_for_walk(
@@ -1217,127 +1200,128 @@ impl StyleTree {
             }
 
             // Collect element children (crossing shadow roots & `<slot>` assignments)
-            // in reverse order onto DFS stack under one `DomReadView` borrow,
-            // pre-filtering clean siblings BEFORE cloning `cur_cs` for BOTH
-            // light-only and shadow-DOM trees.
+            // in reverse order onto DFS stack reusing the active `DomReadView` borrow.
             let mut prune_slot_fallbacks = false;
+            if has_shadows
+                && view.is_html_slot_element(frame.nid)
+                && view
+                    .assigned_nodes(frame.nid)
+                    .is_some_and(|a| !a.is_empty())
             {
-                let view = tree.read_view();
-                if has_shadows
-                    && view.is_html_slot_element(frame.nid)
-                    && view
-                        .assigned_nodes(frame.nid)
-                        .is_some_and(|a| !a.is_empty())
-                {
-                    prune_slot_fallbacks = true;
+                prune_slot_fallbacks = true;
+            } else {
+                let container = if has_shadows {
+                    view.shadow_root(frame.nid).unwrap_or(frame.nid)
                 } else {
-                    let container = if has_shadows {
-                        view.shadow_root(frame.nid).unwrap_or(frame.nid)
-                    } else {
-                        frame.nid
+                    frame.nid
+                };
+                let cap = view.node_slot_count().saturating_add(16);
+                let mut cur = view.get(container).and_then(|n| n.last_child);
+                let mut steps = 0usize;
+                let filter_clean = !child_inherited_changed && !child_force_subtree;
+                let fast_clean_light = !has_shadows
+                    && !self.structural_change
+                    && !staged_structural
+                    && frame.depth < MAX_DEPTH - 2;
+                while let Some(cid) = cur {
+                    steps += 1;
+                    if steps > cap {
+                        break;
+                    }
+                    let Some(cn) = view.get(cid) else {
+                        break;
                     };
-                    let cap = view.node_slot_count().saturating_add(16);
-                    let mut cur = view.get(container).and_then(|n| n.last_child);
-                    let mut steps = 0usize;
-                    let filter_clean = !child_inherited_changed && !child_force_subtree;
-                    while let Some(cid) = cur {
-                        steps += 1;
-                        if steps > cap {
-                            break;
-                        }
-                        let Some(cn) = view.get(cid) else {
-                            break;
-                        };
-                        cur = cn.prev_sibling;
-                        if !cn.is_element() {
-                            continue;
-                        }
-                        if has_shadows && view.is_html_slot_element(cid) {
-                            let slot_clean = filter_clean
-                                && !child_non_inh_changed
-                                && (view.dirty_bits(cid) & DIRTY_STYLE_MASK) == 0
-                                && !force_descend.contains(&cid)
-                                && self.styles.contains_key(&cid);
-                            let inh = child_inherited_changed || child_non_inh_changed;
-                            if let Some(assigned) = view.assigned_nodes(cid) {
-                                for a in assigned.into_iter().rev() {
-                                    if !view.get(a).is_some_and(|n| n.is_element())
-                                        || (slot_clean
-                                            && (view.dirty_bits(a) & DIRTY_STYLE_MASK) == 0
-                                            && !force_descend.contains(&a)
-                                            && self.styles.contains_key(&a))
-                                    {
-                                        continue;
-                                    }
-                                    stack.push(IncFrame {
-                                        nid: a,
-                                        parent_cs: Some(Arc::clone(&cur_cs)),
-                                        alt_inherit_slot: Some(cid),
-                                        parent_inherited_changed: inh,
-                                        force_subtree: child_force_subtree,
-                                        root_fs: child_root_fs,
-                                        zoom_accum: child_z,
-                                        depth: frame.depth + 1,
-                                        parent_share_id: None,
-                                        parent_inherit_face: None,
-                                    });
+                    cur = cn.prev_sibling;
+                    if !cn.is_element() {
+                        continue;
+                    }
+                    if has_shadows && view.is_html_slot_element(cid) {
+                        let slot_clean = filter_clean
+                            && !child_non_inh_changed
+                            && (view.dirty_bits(cid) & DIRTY_STYLE_MASK) == 0
+                            && !force_descend.contains(&cid)
+                            && self.styles.contains_key(&cid);
+                        let inh = child_inherited_changed || child_non_inh_changed;
+                        if let Some(assigned) = view.assigned_nodes(cid) {
+                            for a in assigned.into_iter().rev() {
+                                if !view.get(a).is_some_and(|n| n.is_element())
+                                    || (slot_clean
+                                        && (view.dirty_bits(a) & DIRTY_STYLE_MASK) == 0
+                                        && !force_descend.contains(&a)
+                                        && self.styles.contains_key(&a))
+                                {
+                                    continue;
                                 }
-                            }
-                            if !slot_clean {
                                 stack.push(IncFrame {
-                                    nid: cid,
+                                    nid: a,
                                     parent_cs: Some(Arc::clone(&cur_cs)),
-                                    alt_inherit_slot: None,
+                                    alt_inherit_slot: Some(cid),
                                     parent_inherited_changed: inh,
                                     force_subtree: child_force_subtree,
                                     root_fs: child_root_fs,
                                     zoom_accum: child_z,
                                     depth: frame.depth + 1,
-                                    parent_share_id: child_share_id,
-                                    parent_inherit_face: child_inherit_face,
+                                    parent_share_id: None,
+                                    parent_inherit_face: None,
                                 });
                             }
-                            continue;
                         }
-                        let mut child_inh_flag = child_inherited_changed;
-                        if filter_clean && (!has_shadows || !force_descend.contains(&cid)) {
-                            let dirty_bits = view.dirty_bits(cid) & DIRTY_STYLE_MASK;
-                            if !child_non_inh_changed {
-                                if dirty_bits == 0 && self.styles.contains_key(&cid) {
-                                    continue;
-                                }
-                            } else if let Some(cm) = self.meta.get(&cid) {
-                                let uses_non_inh = cm.has_inline_inherit
-                                    || !share_cache.can_use_inherit_face(
-                                        rules,
-                                        storage_for_pseudo.get_normal(cid.index()),
-                                        parent_has_var_inh
-                                            .then(|| cn.get_attribute("style"))
-                                            .flatten(),
-                                        parent_has_var_inh,
-                                    );
-                                if uses_non_inh {
-                                    child_inh_flag = true;
-                                } else if dirty_bits == 0 {
-                                    continue;
-                                }
-                            }
-                        } else if has_shadows && child_non_inh_changed {
-                            child_inh_flag = true;
+                        if !slot_clean {
+                            stack.push(IncFrame {
+                                nid: cid,
+                                parent_cs: Some(Arc::clone(&cur_cs)),
+                                alt_inherit_slot: None,
+                                parent_inherited_changed: inh,
+                                force_subtree: child_force_subtree,
+                                root_fs: child_root_fs,
+                                zoom_accum: child_z,
+                                depth: frame.depth + 1,
+                                parent_share_id: child_share_id,
+                                parent_inherit_face: child_inherit_face,
+                            });
                         }
-                        stack.push(IncFrame {
-                            nid: cid,
-                            parent_cs: Some(Arc::clone(&cur_cs)),
-                            alt_inherit_slot: None,
-                            parent_inherited_changed: child_inh_flag,
-                            force_subtree: child_force_subtree,
-                            root_fs: child_root_fs,
-                            zoom_accum: child_z,
-                            depth: frame.depth + 1,
-                            parent_share_id: child_share_id,
-                            parent_inherit_face: child_inherit_face,
-                        });
+                        continue;
                     }
+                    let mut child_inh_flag = child_inherited_changed;
+                    if filter_clean && (!has_shadows || !force_descend.contains(&cid)) {
+                        let dirty_bits = view.dirty_bits(cid) & DIRTY_STYLE_MASK;
+                        if !child_non_inh_changed {
+                            if dirty_bits == 0
+                                && (fast_clean_light || self.styles.contains_key(&cid))
+                            {
+                                continue;
+                            }
+                        } else if let Some(cm) = self.meta.get(&cid) {
+                            let uses_non_inh = cm.has_inline_inherit
+                                || !share_cache.can_use_inherit_face(
+                                    rules,
+                                    storage_for_pseudo.get_normal(cid.index()),
+                                    parent_has_var_inh
+                                        .then(|| cn.get_attribute("style"))
+                                        .flatten(),
+                                    parent_has_var_inh,
+                                );
+                            if uses_non_inh {
+                                child_inh_flag = true;
+                            } else if dirty_bits == 0 {
+                                continue;
+                            }
+                        }
+                    } else if has_shadows && child_non_inh_changed {
+                        child_inh_flag = true;
+                    }
+                    stack.push(IncFrame {
+                        nid: cid,
+                        parent_cs: Some(Arc::clone(&cur_cs)),
+                        alt_inherit_slot: None,
+                        parent_inherited_changed: child_inh_flag,
+                        force_subtree: child_force_subtree,
+                        root_fs: child_root_fs,
+                        zoom_accum: child_z,
+                        depth: frame.depth + 1,
+                        parent_share_id: child_share_id,
+                        parent_inherit_face: child_inherit_face,
+                    });
                 }
             }
             if prune_slot_fallbacks {
@@ -1350,6 +1334,7 @@ impl StyleTree {
                 );
             }
         }
+        drop(view);
         if staged_inline_inherit {
             self.has_inline_inherit = true;
         }

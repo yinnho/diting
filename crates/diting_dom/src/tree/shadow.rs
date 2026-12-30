@@ -4,136 +4,11 @@
 
 use std::fmt;
 
-use rustc_hash::FxHashSet;
-
 use super::{DomTree, DomTreeInner, Node, NodeData, NodeId};
 
-/// Cached exact set of all inclusive shadow-including ancestors of every live
-/// shadow host (`sr.host` for `sr` in `inner.shadow_roots`).
-///
-/// Rebuilt lazily in a single O(|ancestors|) pass (stopping each host walk as
-/// soon as it meets an already-inserted ancestor), making `subtree_has_shadow_roots`
-/// O(1) for every `root` (iframe root, arbitrary dirty element, or shadow root)
-/// without 2-slot cache thrashing.
-///
-/// Invariant: because `ancestors` contains every inclusive shadow-including
-/// ancestor of every live shadow host (connected OR detached), any non-shadow
-/// DOM mutation (attach, detach, reparent, splice, innerHTML replace, attr/text
-/// edit, or bulk free) on nodes NOT in `ancestors` cannot change `ancestors`
-/// and NEVER invalidates this cache or `subtree_shadow_cache`.
-#[derive(Default)]
-pub(crate) struct ShadowAncestorsCache {
-    valid: bool,
-    shadow_count: usize,
-    #[allow(dead_code)]
-    rebuild_count: u64,
-    ancestors: FxHashSet<NodeId>,
-}
-
-impl ShadowAncestorsCache {
-    #[inline]
-    pub(crate) fn invalidate(&mut self) {
-        self.valid = false;
-        if self.ancestors.capacity() > 512 {
-            self.ancestors.clear();
-            self.ancestors.shrink_to(64);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn rebuild(&mut self, inner: &DomTreeInner, shadow_count: usize) {
-        self.ancestors.clear();
-        let doc = inner.document;
-        let max_steps = inner.nodes.len();
-        for sr in inner.shadow_roots.values() {
-            let mut cur = Some(sr.host);
-            for _ in 0..=max_steps {
-                let Some(c) = cur else {
-                    break;
-                };
-                if !self.ancestors.insert(c) {
-                    break;
-                }
-                if c == doc {
-                    break;
-                }
-                let next_parent = inner
-                    .nodes
-                    .get(c.index())
-                    .and_then(|n| n.as_ref())
-                    .and_then(|n| n.parent);
-                cur = next_parent.or_else(|| inner.shadow_roots.get(&c).map(|r| r.host));
-            }
-        }
-        self.shadow_count = shadow_count;
-        self.rebuild_count = self.rebuild_count.wrapping_add(1);
-        self.valid = true;
-    }
-}
-
-/// Unconditionally invalidate `ShadowAncestorsCache` and both shadow-query
-/// fast caches (called whenever a shadow root is attached, cloned, or removed).
-#[inline]
-pub(crate) fn invalidate_shadow_anc_all(inner: &mut DomTreeInner) {
-    inner.connected_shadow_cache.set(None);
-    inner.subtree_shadow_cache.set([None, None]);
-    inner.fast_aux.shadow_topo_gen = inner.fast_aux.shadow_topo_gen.wrapping_add(1);
-    inner.fast_aux.invalidate_shadow_anc();
-}
-
-/// Topology-exact invalidation when `id`'s parent edge changes (attach,
-/// detach, fragment splice, `innerHTML` replace on `target`, `with_node_mut`
-/// parent edit, or node free). O(1) no-op whenever `id` is not a shadow-host
-/// ancestor, keeping both `ShadowAncestorsCache` and `subtree_shadow_cache`
-/// warm across all non-shadow DOM mutations.
-#[inline]
-pub(crate) fn on_shadow_anc_node_moved(inner: &mut DomTreeInner, id: NodeId) {
-    if inner.shadow_roots.is_empty() {
-        return;
-    }
-    let needs_inval = {
-        let mut sac = inner.fast_aux.shadow_anc.borrow_mut();
-        if sac.valid
-            && (sac.shadow_count != inner.shadow_roots.len() || sac.ancestors.contains(&id))
-        {
-            sac.invalidate();
-            true
-        } else {
-            false
-        }
-    };
-    if needs_inval {
-        inner.connected_shadow_cache.set(None);
-        inner.subtree_shadow_cache.set([None, None]);
-        inner.fast_aux.shadow_topo_gen = inner.fast_aux.shadow_topo_gen.wrapping_add(1);
-    }
-}
-
-/// Batch variant of [`on_shadow_anc_node_moved`] for multi-node detach/attach.
-#[inline]
-pub(crate) fn on_shadow_anc_nodes_moved(inner: &mut DomTreeInner, ids: &[NodeId]) {
-    if ids.is_empty() || inner.shadow_roots.is_empty() {
-        return;
-    }
-    let needs_inval = {
-        let mut sac = inner.fast_aux.shadow_anc.borrow_mut();
-        if sac.valid
-            && (sac.shadow_count != inner.shadow_roots.len()
-                || ids.iter().any(|id| sac.ancestors.contains(id)))
-        {
-            sac.invalidate();
-            true
-        } else {
-            false
-        }
-    };
-    if needs_inval {
-        inner.connected_shadow_cache.set(None);
-        inner.subtree_shadow_cache.set([None, None]);
-        inner.fast_aux.shadow_topo_gen = inner.fast_aux.shadow_topo_gen.wrapping_add(1);
-    }
-}
+#[path = "shadow_anc.rs"]
+mod anc;
+pub(crate) use anc::*;
 
 type SlotEntry = (NodeId, Vec<NodeId>);
 type ShadowSlotSnapshot = Vec<(NodeId, Vec<SlotEntry>)>;
@@ -625,7 +500,7 @@ impl DomTree {
         };
         inner.shadow_roots.insert(root, info);
         inner.shadow_roots_by_host.insert(host, root);
-        invalidate_shadow_anc_all(&mut inner);
+        on_shadow_root_added(&mut inner, host, root);
         let anc = super::style_epoch::ancestor_info_inner(&inner, host);
         super::dirty_bits::mark_dirty_inner(
             &mut inner,
@@ -691,14 +566,7 @@ impl DomTree {
         if root_node.first_child.is_none() {
             return false;
         }
-        let shadow_count = inner.shadow_roots.len();
-        let val = {
-            let mut sac = inner.fast_aux.shadow_anc.borrow_mut();
-            if !sac.valid || sac.shadow_count != shadow_count {
-                sac.rebuild(&inner, shadow_count);
-            }
-            sac.ancestors.contains(&root)
-        };
+        let val = sac_subtree_has_shadow_roots(&inner, root);
         inner
             .subtree_shadow_cache
             .set([Some((tgen, root, val)), slots[0]]);

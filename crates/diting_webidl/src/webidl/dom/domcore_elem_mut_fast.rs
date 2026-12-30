@@ -645,3 +645,98 @@ pub(super) fn try_before_after_single_direct(
         scope, parent_obj, pnid, child_obj, cnid, c_is_elem, rnid, old_pid, doc_flags,
     )
 }
+
+const PRIV_IFRAME_TC_FAST: &[u8] = b"diting#iframe_tc_fast";
+
+/// Upgrade a same-origin iframe's `Node.prototype.textContent` setter to a
+/// `child_ctx`-instantiated V8 158 Fast API function ONCE per iframe so
+/// TurboFan lowers `el.textContent = str` inside iframe realms (`Perf-Dashboard`).
+/// On iframe disposal, `iframe_proto::scrub_child_proto_iframe_props` detects
+/// `creation_context == child_ctx` and restores `host_node_proto`'s descriptor.
+#[inline(never)]
+pub(crate) fn maybe_install_child_node_tc_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    data_v: Local<'_, v8::Value>,
+    cb: crate::webidl::finalize::finalize_window::RawCb,
+    fast_cf: &'static crate::webidl::finalize::finalize_window::SyncCFunction,
+) {
+    use crate::webidl::core::v8_util::{as_obj, istr, priv_get_bool, priv_set, prop_obj};
+    use crate::webidl::fetch::blob_form::get_prop;
+
+    let cur_g = scope.get_current_context().global(scope);
+    if crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur_g).is_some() {
+        return;
+    }
+    let rid = crate::webidl::iframe::iframe_proto::receiver_realm_id(scope, this);
+    if rid == 0 {
+        return;
+    }
+    let Some((_, Some(win))) = crate::dom_wrapper::lookup_creation_realm(scope, rid) else {
+        return;
+    };
+    if crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, win) {
+        return;
+    }
+    let Some(child_ctx) =
+        crate::webidl::iframe::iframe_context::existing_child_context_for_win(scope, win)
+    else {
+        return;
+    };
+    let Some(host_np) = prop_obj(scope, cur_g, "Node")
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(as_obj)
+    else {
+        return;
+    };
+    let child_np = crate::webidl::iframe::iframe_proto::win_child_proto(scope, cur_g, win, host_np);
+    if priv_get_bool(scope, child_np, PRIV_IFRAME_TC_FAST) {
+        return;
+    }
+    priv_set(
+        scope,
+        child_np,
+        PRIV_IFRAME_TC_FAST,
+        v8::Boolean::new(scope, true).into(),
+    );
+    let data_i = data_v.int32_value(scope).unwrap_or(0);
+    let cscope = &mut v8::ContextScope::new(scope, child_ctx);
+    let kn: Local<v8::Name> = istr(cscope, b"textContent").into();
+    let k_get = istr(cscope, b"get");
+    let k_set = istr(cscope, b"set");
+    let (Some(hd), Some(cd)) = (
+        host_np
+            .get_own_property_descriptor(cscope, kn)
+            .and_then(as_obj),
+        child_np
+            .get_own_property_descriptor(cscope, kn)
+            .and_then(as_obj),
+    ) else {
+        return;
+    };
+    let (Some(hs), Some(cs), Some(cg)) = (
+        hd.get(cscope, k_set.into()),
+        cd.get(cscope, k_set.into()),
+        cd.get(cscope, k_get.into()),
+    ) else {
+        return;
+    };
+    if !hs.strict_equals(cs) {
+        return;
+    }
+    let dv: Local<v8::Value> = v8::Integer::new(cscope, data_i).into();
+    if let Some(sf) = crate::webidl::finalize::finalize_window::make_native_fn_fast(
+        cscope,
+        cb,
+        fast_cf.as_slice(),
+        "set textContent",
+        1,
+        Some(dv),
+    ) {
+        crate::webidl::core::bootstrap::mark_native_direct(cscope, sf.into(), None);
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(cg, sf.into());
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let _ = child_np.define_property(cscope, kn, &desc);
+    }
+}

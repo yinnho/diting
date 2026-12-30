@@ -58,6 +58,9 @@ pub(super) fn check_ctx_receiver(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<v8::Object>,
 ) -> bool {
+    if super::canvas2d_raster::c2d_id_fast(this).is_some() {
+        return true;
+    }
     let global = scope.get_current_context().global(scope);
     if is_instance_of_global(scope, global, this.into(), "CanvasRenderingContext2D")
         || is_instance_of_global(
@@ -69,8 +72,52 @@ pub(super) fn check_ctx_receiver(
     {
         return true;
     }
+    if crate::dom_wrapper::has_child_iframes(scope)
+        && let Some(tg) =
+            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+        && (is_instance_of_global(scope, tg, this.into(), "CanvasRenderingContext2D")
+            || is_instance_of_global(scope, tg, this.into(), "OffscreenCanvasRenderingContext2D"))
+    {
+        return true;
+    }
+    if crate::dom_wrapper::has_child_iframes(scope)
+        && let Some(proto) = this.get_prototype(scope)
+        && let Some(hp) = crate::webidl::iframe::iframe_proto::host_proto_of(scope, proto)
+    {
+        let tg = crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+            .unwrap_or(global);
+        for name in [
+            "CanvasRenderingContext2D",
+            "OffscreenCanvasRenderingContext2D",
+        ] {
+            if let Some((_, p)) = get_proto(scope, tg, name)
+                && hp.strict_equals(p.into())
+            {
+                return true;
+            }
+        }
+    }
     illegal_invocation(scope);
     false
+}
+
+/// Return the private-slot host object for a Canvas2D context: for 6-field
+/// packed contexts, store lazy cold slots (`PRIV_C2D_ATTR`, `PRIV_C2D_STYLE`)
+/// on internal-field 1 (`st`) so `ctx`'s own V8 Map never mutates or triggers
+/// `MigrateToMap` across canvases.
+#[inline]
+pub(super) fn c2d_slot_holder<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if this.internal_field_count() == super::canvas2d_raster::C2D_PACKED_FIELD_COUNT
+        && let Some(raw) = this.get_internal_field(scope, 1)
+        && let Ok(val) = Local::<v8::Value>::try_from(raw)
+        && let Ok(st) = Local::<v8::Object>::try_from(val)
+    {
+        return st;
+    }
+    Local::new(scope, this)
 }
 
 fn is_valid_color(scope: &mut v8::PinScope<'_, '_>, raw: &str) -> bool {
@@ -426,12 +473,13 @@ fn get_or_init_ctx_state<'s>(
     if !check_ctx_receiver(scope, this) {
         return None;
     }
-    if let Some(existing) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
+    let holder = c2d_slot_holder(scope, this);
+    if let Some(existing) = priv_get_obj(scope, holder, PRIV_C2D_ATTR) {
         return Some(existing);
     }
     let s = v8::Object::new(scope);
     fill_state_defaults(scope, s);
-    priv_set(scope, this, PRIV_C2D_ATTR, s.into());
+    priv_set(scope, holder, PRIV_C2D_ATTR, s.into());
     Some(s)
 }
 
@@ -706,7 +754,7 @@ webidl_cb!(fn cb_ctx_set_line_dash(scope, args) -> Option<()> {
 // `textBaseline`, `lineCap`, `lineJoin`)
 // ---------------------------------------------------------------------------
 
-const HOT_STYLE_ATTRS: [&str; 9] = [
+pub(super) const HOT_STYLE_ATTRS: [&str; 9] = [
     "fillStyle",
     "strokeStyle",
     "globalAlpha",
@@ -744,12 +792,13 @@ fn get_or_init_style_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    if let Some(existing) = priv_get_obj(scope, this, PRIV_C2D_STYLE) {
+    let holder = c2d_slot_holder(scope, this);
+    if let Some(existing) = priv_get_obj(scope, holder, PRIV_C2D_STYLE) {
         return existing;
     }
     let null_v: Local<v8::Value> = v8::null(scope).into();
     let s = v8::Object::with_prototype_and_properties(scope, null_v, &[], &[]);
-    priv_set(scope, this, PRIV_C2D_STYLE, s.into());
+    priv_set(scope, holder, PRIV_C2D_STYLE, s.into());
     s
 }
 
@@ -807,7 +856,8 @@ webidl_cb!(fn cb_ctx_hot_style_get(scope, args, mut rv) -> Option<()> {
                     }
                     Some(None) => {
                         let key = if is_fill { b"fillStyle".as_slice() } else { b"strokeStyle".as_slice() };
-                        if let Some(slot) = priv_get_obj(scope, this, PRIV_C2D_STYLE) {
+                        let holder = c2d_slot_holder(scope, this);
+                        if let Some(slot) = priv_get_obj(scope, holder, PRIV_C2D_STYLE) {
                             let k = istr(scope, key);
                             rv_opt(&mut rv, slot.get(scope, k.into()));
                         } else {
@@ -860,7 +910,8 @@ webidl_cb!(fn cb_ctx_hot_style_get(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let name = HOT_STYLE_ATTRS[idx as usize];
-    if let Some(slot) = priv_get_obj(scope, this, PRIV_C2D_STYLE) {
+    let holder = c2d_slot_holder(scope, this);
+    if let Some(slot) = priv_get_obj(scope, holder, PRIV_C2D_STYLE) {
         let k = istr(scope, name.as_bytes());
         if let Some(v) = slot.get(scope, k.into())
             && !v.is_undefined()
@@ -1011,7 +1062,7 @@ pub(super) fn set_hot_style_val(
     set_istr(scope, slot, name.as_bytes(), v);
 }
 
-webidl_cb!(fn cb_ctx_hot_style_set(scope, args) -> Option<()> {
+webidl_cb!(pub(super) fn cb_ctx_hot_style_set(scope, args) -> Option<()> {
     let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX);
     if idx >= HOT_STYLE_ATTRS.len() as u32 {
         illegal_invocation(scope);
@@ -1065,7 +1116,10 @@ webidl_cb!(fn cb_ctx_reset(scope, args) -> Option<()> {
 
     let global = scope.get_current_context().global(scope);
     let undef = v8::undefined(scope);
-    priv_set(scope, this, PRIV_C2D_FONT, undef.into());
+    let is_packed = this.internal_field_count() == super::canvas2d_raster::C2D_PACKED_FIELD_COUNT;
+    if !is_packed {
+        priv_set(scope, this, PRIV_C2D_FONT, undef.into());
+    }
     if let Some(c2d_st) = super::canvas2d_raster::c2d_state(scope, global, this) {
         super::canvas2d_gpu::reset_gpu_canvas(scope, c2d_st);
         if let Some(ab) = super::canvas2d_raster::c2d_ab_of(scope, this, c2d_st) {

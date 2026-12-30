@@ -34,6 +34,9 @@ pub(crate) fn def_own_val(
         crate::webidl::core::v8_util::priv_set(scope, obj, pk, val);
         return;
     }
+    if name == "_customElementRegistry" {
+        crate::webidl::core::v8_util::priv_set(scope, obj, iframe_doc_fast::PRIV_IFRAME_CER, val);
+    }
     let k = v8_str(scope, name);
     let mut d = v8::PropertyDescriptor::new_from_value_writable(val, true);
     d.set_enumerable(false);
@@ -884,9 +887,14 @@ fn prepend_root_nodelist<'s>(
 // 7: createElement, 8: createElementNS, 9: createTextNode, 10: createComment,
 // 11: createDocumentFragment, 12: createEvent, 13: createRange, 14: hasFocus,
 // 15: write, 16: writeln, 17: open, 18: close
-webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
+webidl_cb!(fn cb_iframe_doc_method(scope, args, mut rv) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
+    if (7..=12).contains(&op) {
+        iframe_doc_fast::handle_iframe_doc_create_op(scope, this, op, &args, &mut rv);
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
 
     match op {
         0 => {
@@ -1000,9 +1008,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                     rv.set(r);
                 }
         }
-        7..=12 => {
-            iframe_doc_fast::handle_iframe_doc_create_op(scope, global, this, op, &args, &mut rv);
-        }
+        7..=12 => {}
         13 => {
             if let Some(rc) = prop_fn(scope, global, "Range")
                 && let Some(r) = rc.new_instance(scope, &[]) {

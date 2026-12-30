@@ -2187,7 +2187,8 @@ mod tests {
             }
             match &rh.plain_plan {
                 super::super::fast_match::FastListPlan::Never => n_never += 1,
-                super::super::fast_match::FastListPlan::SingleSimple(..) => n_single += 1,
+                super::super::fast_match::FastListPlan::SingleSimple(..)
+                | super::super::fast_match::FastListPlan::TagSet(..) => n_single += 1,
                 super::super::fast_match::FastListPlan::MultiSimple(..) => n_multi += 1,
                 super::super::fast_match::FastListPlan::SingleChain(..)
                 | super::super::fast_match::FastListPlan::MultiChain(..) => n_chain += 1,
@@ -2332,6 +2333,7 @@ mod tests {
                     match &rh.plain_plan {
                         super::super::fast_match::FastListPlan::Never => never_cands += 1,
                         super::super::fast_match::FastListPlan::SingleSimple(..)
+                        | super::super::fast_match::FastListPlan::TagSet(..)
                         | super::super::fast_match::FastListPlan::MultiSimple(..)
                         | super::super::fast_match::FastListPlan::SingleChain(..)
                         | super::super::fast_match::FastListPlan::MultiChain(..) => {

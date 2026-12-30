@@ -1224,6 +1224,7 @@ pub(crate) fn try_fast_parse_detached_html(
             dt,
             quirks,
             detached,
+            has_details: (stats.html_flags & HTML_HAS_DETAILS) != 0,
         })
     })
 }

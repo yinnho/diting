@@ -747,6 +747,7 @@ pub(crate) fn init_c2d_state(
     set_prop(scope, st, "ab", ab.into());
     set_prop(scope, st, "buf", buf.into());
 
+    let is_packed = ctx.internal_field_count() == C2D_PACKED_FIELD_COUNT;
     let backing = Some(ab.get_backing_store());
     let c2d_id = if let Some(id) = old_id {
         C2D_NATIVE.with(|map| {
@@ -760,8 +761,10 @@ pub(crate) fn init_c2d_state(
             map.borrow_mut()
                 .insert(id, NativeC2dState::new(w, h, canvas_nid, backing));
         });
-        let id_v = v8::Number::new(scope, id as f64);
-        priv_set(scope, ctx, PRIV_C2D_ID, id_v.into());
+        if !is_packed {
+            let id_v = v8::Number::new(scope, id as f64);
+            priv_set(scope, ctx, PRIV_C2D_ID, id_v.into());
+        }
         id
     };
     crate::dom_wrapper::register_c2d_weak(scope, c2d_id, ctx);
@@ -777,7 +780,7 @@ pub(crate) fn init_c2d_state(
     };
     super::canvas2d_gpu::init_gpu_canvas(scope, gpu_prev_st, st, c2d_id, w, h);
 
-    if ctx.internal_field_count() == C2D_PACKED_FIELD_COUNT {
+    if is_packed {
         let undef = v8::undefined(scope);
         stamp_c2d_id_fast(ctx, c2d_id);
         ctx.set_internal_field(1, st.into());
@@ -785,6 +788,13 @@ pub(crate) fn init_c2d_state(
         ctx.set_internal_field(3, undef.into());
         ctx.set_internal_field(4, undef.into());
         ctx.set_internal_field(5, stack.into());
+        // Packed 6-field Canvas2D contexts store `c2d_id` (slot 0), `st` (slot 1),
+        // `ab` (slot 2), cached paint strings (slots 3/4), and `stack` (slot 5)
+        // in internal fields, and `NativeC2dState::new` already initializes all 8
+        // hot style/font defaults. Skipping `priv_set` on `ctx` keeps every
+        // canvas wrapper's V8 Map 100% immutable and monomorphic (zero `MigrateToMap`).
+        let _ = reset_comp;
+        return;
     }
     priv_set(scope, ctx, PRIV_C2D_ST, st.into());
     if let Some(attr_st) = priv_get_obj(scope, ctx, PRIV_C2D_ATTR) {

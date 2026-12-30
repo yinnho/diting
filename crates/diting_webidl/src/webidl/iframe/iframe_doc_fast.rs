@@ -25,19 +25,27 @@ use crate::dom_wrapper::{
     iframe_fast_doc_iframe_el, iframe_fast_doc_is_html_and_rid, iframe_fast_doc_realm_id,
     iframe_fast_doc_root_nid, iframe_fast_doc_root_obj, iframe_fast_doc_win,
     iframe_fast_register_doc, iframe_fast_set_doc_root_nid, known_html_tag_id,
-    record_node_creation_realm, stamp_dom_packed, store_realm_leaf_template, v8_str_ascii_fast,
-    with_fast_dom_tree, wrapper_get_fast, wrapper_insert_weak_with_realm,
+    record_node_creation_realm, stamp_dom_packed, store_realm_html_tag_template,
+    store_realm_leaf_template, v8_str_ascii_fast, with_fast_dom_tree, wrapper_get_fast,
+    wrapper_insert_weak_with_realm,
 };
 use crate::webidl::core::v8_util::{
-    PRIV_OWNER_DOC, as_fn, as_obj, idx_obj, istr, priv_get, priv_get_arr, priv_get_bool,
-    priv_get_obj, priv_set, prop_obj, prop_str_lossy,
+    PRIV_OWNER_DOC, as_fn, as_obj, idx_obj, istr, owner_doc_get, priv_get, priv_get_arr,
+    priv_get_bool, priv_get_obj, priv_key_bytes, priv_set, prop_obj, prop_str_lossy,
 };
 use crate::webidl::core::value_families::call_method;
+use crate::webidl::dom::custom_elements_core::{cer_has_defs, cer_has_extends, is_valid_ce_name};
 use crate::webidl::fetch::blob_form::get_prop;
 use crate::webidl::iframe::{iframe_context, iframe_proto};
 
 const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
+/// `KNOWN_HTML_TAGS` slot for `"section"` (tag_id = 48), whose host interface is
+/// directly `HTMLElement.prototype`. Reused as the per-realm `ObjectTemplate`
+/// cache slot for plain `HTMLElement`-inheriting tags (hyphenated Angular /
+/// custom-element tags when the iframe defines no custom elements, and extra
+/// plain HTML tags like `center`/`ruby`).
+const HTML_TAG_PLAIN_SLOT: u8 = 48;
 
 /// Private `v8::Array` on `_IframeDocument` caching top-context-built 3-field
 /// packed allocator `v8::Function`s whose `.prototype` is already the iframe's
@@ -45,6 +53,10 @@ const SVG_NS: &str = "http://www.w3.org/2000/svg";
 /// = `KNOWN_SVG_TAGS`). Built in `top_ctx` so unload never retains `child_ctx`.
 const PRIV_IFRAME_DOC_ALLOCS: &[u8] = b"diting#iframeDocAllocs";
 pub(super) const PRIV_IFRAME_IS_HTML: &[u8] = b"diting#iframeIsHtml";
+/// Private slot caching `_IframeDocument._customElementRegistry` to avoid
+/// per-`createElement` JS property lookup (`Object::Get`) when `ce_binds_ever`
+/// is set (e.g. Perf-Dashboard / WebComponents).
+pub(super) const PRIV_IFRAME_CER: &[u8] = b"diting#iframeCer";
 
 const KNOWN_SVG_TAGS: [&str; 36] = [
     "svg",
@@ -360,7 +372,10 @@ fn finish_new_iframe_node(
     el: Local<'_, v8::Object>,
 ) {
     wrapper_insert_weak_with_realm(scope, nid, el, rid);
-    priv_set(scope, el, PRIV_OWNER_DOC, this.into());
+    // `el` is a freshly minted packed 3-field DOM wrapper (never a Proxy/membrane),
+    // so set `PRIV_OWNER_DOC` directly without `priv_unwrapped` / intl checks.
+    let pk = priv_key_bytes(scope, PRIV_OWNER_DOC);
+    let _ = el.set_private(scope, pk, this.into());
 }
 
 #[inline]
@@ -450,7 +465,6 @@ fn resolve_svg_host_proto<'s>(
 #[inline(never)]
 fn build_and_cache_realm_leaf_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
     rid: u32,
     leaf_slot: usize,
@@ -462,6 +476,7 @@ fn build_and_cache_realm_leaf_template<'s>(
     {
         return None;
     }
+    let global = scope.get_current_context().global(scope);
     let top_g = iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
     let host_proto = prop_obj(scope, top_g, ctor_name)
         .and_then(|c| get_prop(scope, c, "prototype"))
@@ -472,17 +487,96 @@ fn build_and_cache_realm_leaf_template<'s>(
     Some(tmpl)
 }
 
+#[inline(never)]
+fn build_and_cache_realm_html_tag_template<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    rid: u32,
+    tag_id: u8,
+    lower_tag: &str,
+) -> Option<Local<'s, v8::ObjectTemplate>> {
+    let win = iframe_fast_doc_win(scope, this).or_else(|| prop_obj(scope, this, "_win"))?;
+    if priv_get(scope, win, iframe_context::PRIV_IFRAME_DISPOSED)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return None;
+    }
+    let global = scope.get_current_context().global(scope);
+    let top_g = iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+    let html_ctor = if tag_id == HTML_TAG_PLAIN_SLOT {
+        priv_get(scope, top_g, b"diting#g:domNative")
+            .and_then(as_obj)
+            .and_then(|dn| get_prop(scope, dn, "HTMLElement"))
+            .and_then(as_obj)
+            .or_else(|| prop_obj(scope, top_g, "HTMLElement"))?
+    } else {
+        let ws_k = istr(scope, b"diting::wrapState");
+        let ws_pk = v8::Private::for_api(scope, Some(ws_k));
+        top_g
+            .get_private(scope, ws_pk)
+            .and_then(as_obj)
+            .and_then(|st| {
+                let k = istr(scope, b"htmlTags");
+                st.get(scope, k.into())
+            })
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            .and_then(|m| {
+                let tk = istr(scope, lower_tag.as_bytes());
+                m.get(scope, tk.into())
+            })
+            .and_then(as_obj)
+            .or_else(|| {
+                priv_get(scope, top_g, b"diting#g:domNative")
+                    .and_then(as_obj)
+                    .and_then(|dn| get_prop(scope, dn, "HTMLElement"))
+                    .and_then(as_obj)
+            })
+            .or_else(|| prop_obj(scope, top_g, "HTMLElement"))?
+    };
+    let host_proto = get_prop(scope, html_ctor, "prototype").and_then(as_obj)?;
+    let child_proto = iframe_proto::win_child_proto(scope, top_g, win, host_proto);
+    let (tmpl, alloc_fn) = build_dom_obj_template(scope, child_proto)?;
+    store_realm_html_tag_template(scope, rid, tag_id, tmpl, alloc_fn);
+    Some(tmpl)
+}
+
+#[inline]
+fn create_iframe_doc_fragment_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    rid: u32,
+) -> Option<Local<'s, v8::Object>> {
+    let alloc_fn = get_cached_doc_alloc(scope, this, 0).or_else(|| {
+        let global = scope.get_current_context().global(scope);
+        let top_g = iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+        let hp = prop_obj(scope, top_g, "DocumentFragment")
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .and_then(as_obj)?;
+        build_and_cache_doc_alloc(scope, global, this, 0, hp)
+    })?;
+    let nid = with_fast_dom_tree(scope, |h| h.create_document_fragment())?;
+    if nid < 0 {
+        return None;
+    }
+    let el = alloc_fn.new_instance(scope, &[])?;
+    stamp_dom_packed(el, Some(nid), DOM_BRAND_FRAGMENT);
+    finish_new_iframe_node(scope, this, nid, rid, el);
+    Some(el)
+}
+
 #[inline]
 fn try_create_known_html_in_iframe<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
     rid: u32,
     tag_id: u8,
+    lower_tag: &str,
 ) -> Option<Local<'s, v8::Object>> {
     if tag_id == 0 || matches!(tag_id, HTML_TAG_TEMPLATE | HTML_TAG_FORM | HTML_TAG_SELECT) {
         return None;
     }
-    let tmpl = cached_realm_html_tag_template(scope, rid, tag_id)?;
+    let tmpl = cached_realm_html_tag_template(scope, rid, tag_id)
+        .or_else(|| build_and_cache_realm_html_tag_template(scope, this, rid, tag_id, lower_tag))?;
     let nid = with_fast_dom_tree(scope, |h| h.create_known_html_element(tag_id))?;
     if nid < 0 {
         return None;
@@ -493,15 +587,55 @@ fn try_create_known_html_in_iframe<'s>(
     Some(el)
 }
 
+#[inline]
+fn is_extra_plain_html_tag(lower: &str) -> bool {
+    matches!(
+        lower,
+        "acronym"
+            | "big"
+            | "center"
+            | "nobr"
+            | "noembed"
+            | "noframes"
+            | "plaintext"
+            | "rb"
+            | "rp"
+            | "rt"
+            | "rtc"
+            | "ruby"
+            | "strike"
+            | "tt"
+    )
+}
+
+#[inline]
+fn try_create_plain_html_elem_in_iframe<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    rid: u32,
+    lower_tag: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let tmpl = cached_realm_html_tag_template(scope, rid, HTML_TAG_PLAIN_SLOT).or_else(|| {
+        build_and_cache_realm_html_tag_template(scope, this, rid, HTML_TAG_PLAIN_SLOT, "section")
+    })?;
+    let nid = with_fast_dom_tree(scope, |h| h.create_element(lower_tag, HTML_NS))?;
+    if nid < 0 {
+        return None;
+    }
+    let el = alloc_dom_node_from_template(scope, tmpl, nid, DOM_BRAND_ELEMENT | DOM_BRAND_HTML)?;
+    finish_new_iframe_node(scope, this, nid, rid, el);
+    Some(el)
+}
+
 #[inline(never)]
 fn iframe_doc_create_slow(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
     op: i32,
     args: &v8::FunctionCallbackArguments<'_>,
     rv: &mut v8::ReturnValue<'_, v8::Value>,
 ) {
+    let global = scope.get_current_context().global(scope);
     let mname = match op {
         7 => "createElement",
         8 => "createElementNS",
@@ -537,7 +671,8 @@ fn iframe_doc_create_slow(
     };
     if let Some(r) = res {
         if let Some(ro) = as_obj(r) {
-            if (7..=11).contains(&op) {
+            let already_owned = (op == 7 || op == 8) && owner_doc_get(scope, ro.into()).is_some();
+            if (7..=11).contains(&op) && !already_owned {
                 crate::webidl::core::v8_util::owner_doc_set(scope, global, ro.into(), this.into());
                 let rid = iframe_proto::doc_realm_id(scope, this);
                 if rid != 0
@@ -546,16 +681,18 @@ fn iframe_doc_create_slow(
                     record_node_creation_realm(scope, nid, rid);
                 }
             }
-            let top_g =
-                iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
-            if let Some(win) =
-                iframe_fast_doc_win(scope, this).or_else(|| prop_obj(scope, this, "_win"))
-            {
-                iframe_proto::reproto_host_obj_to_iframe(scope, top_g, win, ro);
-            } else {
-                let rid = iframe_proto::doc_realm_id(scope, this);
-                if rid != 0 {
-                    iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, ro);
+            if !already_owned {
+                let top_g =
+                    iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+                if let Some(win) =
+                    iframe_fast_doc_win(scope, this).or_else(|| prop_obj(scope, this, "_win"))
+                {
+                    iframe_proto::reproto_host_obj_to_iframe(scope, top_g, win, ro);
+                } else {
+                    let rid = iframe_proto::doc_realm_id(scope, this);
+                    if rid != 0 {
+                        iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, ro);
+                    }
                 }
             }
         }
@@ -564,21 +701,46 @@ fn iframe_doc_create_slow(
 }
 
 #[inline]
-fn can_skip_ce_bind(
+fn iframe_doc_cer_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(cer) = priv_get_obj(scope, this, PRIV_IFRAME_CER) {
+        return Some(cer);
+    }
+    let cer = prop_obj(scope, this, "_customElementRegistry")?;
+    priv_set(scope, this, PRIV_IFRAME_CER, cer.into());
+    Some(cer)
+}
+
+#[inline]
+fn can_skip_ce_bind(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> bool {
+    if cached_ce_binds_ever_fast(scope) == Some(false) {
+        return true;
+    }
+    if let Some(cer) = priv_get_obj(scope, this, PRIV_IFRAME_CER) {
+        return !cer_has_extends(scope, cer);
+    }
+    if crate::webidl::dom::custom_elements_core::iframe_doc_can_skip_ce_for_known_tag(scope, this) {
+        if let Some(cer) = prop_obj(scope, this, "_customElementRegistry") {
+            priv_set(scope, this, PRIV_IFRAME_CER, cer.into());
+        }
+        return true;
+    }
+    let global = scope.get_current_context().global(scope);
+    get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()))
+}
+
+#[inline]
+fn iframe_doc_has_no_ce_defs_fast(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> bool {
-    cached_ce_binds_ever_fast(scope) == Some(false)
-        || crate::webidl::dom::custom_elements_core::iframe_doc_can_skip_ce_for_known_tag(
-            scope, this,
-        )
-        || get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()))
+    iframe_doc_cer_fast(scope, this).is_some_and(|cer| !cer_has_defs(scope, cer))
 }
 
 pub(super) fn handle_iframe_doc_create_op(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
     op: i32,
     args: &v8::FunctionCallbackArguments<'_>,
@@ -586,21 +748,18 @@ pub(super) fn handle_iframe_doc_create_op(
 ) {
     match op {
         7 => {
-            if args.length() >= 1 && args.get(1).is_undefined() {
+            if args.length() >= 1 && args.get(1).is_null_or_undefined() {
                 let fast_info = iframe_fast_doc_is_html_and_rid(scope, this);
                 let is_html = match fast_info {
                     Some((h, _)) => h,
                     None => priv_get_bool(scope, this, PRIV_IFRAME_IS_HTML),
                 };
-                if is_html
-                    && can_skip_ce_bind(scope, global, this)
-                    && let Ok(ts) = Local::<v8::String>::try_from(args.get(0))
-                {
-                    let mut raw_buf = [0u8; 32];
+                if is_html && let Ok(ts) = Local::<v8::String>::try_from(args.get(0)) {
+                    let mut raw_buf = [0u8; 64];
                     if let Some(raw) = v8_str_ascii_fast(scope, ts, &mut raw_buf)
                         && !raw.is_empty()
                     {
-                        let mut low_buf = [0u8; 32];
+                        let mut low_buf = [0u8; 64];
                         let lower = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
                             for (d, &s) in low_buf[..raw.len()].iter_mut().zip(raw.as_bytes()) {
                                 *d = s.to_ascii_lowercase();
@@ -611,16 +770,39 @@ pub(super) fn handle_iframe_doc_create_op(
                         };
                         let tag_id = known_html_tag_id(lower);
                         if tag_id != 0 {
-                            let rid = match fast_info {
-                                Some((_, r)) if r != 0 => r,
-                                _ => doc_realm_id_fast(scope, this),
-                            };
-                            if rid != 0
-                                && let Some(el) =
-                                    try_create_known_html_in_iframe(scope, this, rid, tag_id)
-                            {
-                                rv.set(el.into());
-                                return;
+                            if can_skip_ce_bind(scope, this) {
+                                let rid = match fast_info {
+                                    Some((_, r)) if r != 0 => r,
+                                    _ => doc_realm_id_fast(scope, this),
+                                };
+                                if rid != 0
+                                    && let Some(el) = try_create_known_html_in_iframe(
+                                        scope, this, rid, tag_id, lower,
+                                    )
+                                {
+                                    rv.set(el.into());
+                                    return;
+                                }
+                            }
+                        } else if !lower.as_bytes().contains(&b':') {
+                            let is_plain_ce = is_valid_ce_name(lower)
+                                && iframe_doc_has_no_ce_defs_fast(scope, this);
+                            let is_extra_plain = !is_plain_ce
+                                && is_extra_plain_html_tag(lower)
+                                && can_skip_ce_bind(scope, this);
+                            if is_plain_ce || is_extra_plain {
+                                let rid = match fast_info {
+                                    Some((_, r)) if r != 0 => r,
+                                    _ => doc_realm_id_fast(scope, this),
+                                };
+                                if rid != 0
+                                    && let Some(el) = try_create_plain_html_elem_in_iframe(
+                                        scope, this, rid, lower,
+                                    )
+                                {
+                                    rv.set(el.into());
+                                    return;
+                                }
                             }
                         }
                     }
@@ -629,24 +811,26 @@ pub(super) fn handle_iframe_doc_create_op(
         }
         8 => {
             if args.length() >= 2
-                && args.get(2).is_undefined()
-                && can_skip_ce_bind(scope, global, this)
+                && args.get(2).is_null_or_undefined()
                 && let Ok(ns_s) = Local::<v8::String>::try_from(args.get(0))
                 && let Ok(tag_s) = Local::<v8::String>::try_from(args.get(1))
             {
                 let mut ns_buf = [0u8; 40];
-                let mut tag_buf = [0u8; 32];
+                let mut tag_buf = [0u8; 64];
                 if let (Some(ns_str), Some(tag_str)) = (
                     v8_str_ascii_fast(scope, ns_s, &mut ns_buf),
                     v8_str_ascii_fast(scope, tag_s, &mut tag_buf),
                 ) {
                     if ns_str == SVG_NS {
-                        if let Some(svg_idx) = known_svg_tag_index(tag_str) {
+                        if can_skip_ce_bind(scope, this)
+                            && let Some(svg_idx) = known_svg_tag_index(tag_str)
+                        {
                             let rid = doc_realm_id_fast(scope, this);
                             if rid != 0 {
                                 let slot = (svg_idx + 1) as u32;
                                 let alloc_opt =
                                     get_cached_doc_alloc(scope, this, slot).or_else(|| {
+                                        let global = scope.get_current_context().global(scope);
                                         let hp = resolve_svg_host_proto(scope, global, tag_s)?;
                                         build_and_cache_doc_alloc(scope, global, this, slot, hp)
                                     });
@@ -668,13 +852,28 @@ pub(super) fn handle_iframe_doc_create_op(
                                 }
                             }
                         }
-                    } else if ns_str == HTML_NS {
+                    } else if ns_str == HTML_NS && !tag_str.is_empty() {
                         let tag_id = known_html_tag_id(tag_str);
                         if tag_id != 0 {
+                            if can_skip_ce_bind(scope, this) {
+                                let rid = doc_realm_id_fast(scope, this);
+                                if rid != 0
+                                    && let Some(el) = try_create_known_html_in_iframe(
+                                        scope, this, rid, tag_id, tag_str,
+                                    )
+                                {
+                                    rv.set(el.into());
+                                    return;
+                                }
+                            }
+                        } else if !tag_str.as_bytes().contains(&b':')
+                            && is_valid_ce_name(tag_str)
+                            && iframe_doc_has_no_ce_defs_fast(scope, this)
+                        {
                             let rid = doc_realm_id_fast(scope, this);
                             if rid != 0
                                 && let Some(el) =
-                                    try_create_known_html_in_iframe(scope, this, rid, tag_id)
+                                    try_create_plain_html_elem_in_iframe(scope, this, rid, tag_str)
                             {
                                 rv.set(el.into());
                                 return;
@@ -694,28 +893,42 @@ pub(super) fn handle_iframe_doc_create_op(
                     let tmpl_opt =
                         cached_realm_leaf_template(scope, rid, leaf_slot).or_else(|| {
                             build_and_cache_realm_leaf_template(
-                                scope, global, this, rid, leaf_slot, ctor_name,
+                                scope, this, rid, leaf_slot, ctor_name,
                             )
                         });
                     if let Some(tmpl) = tmpl_opt {
-                        let Some(ts) = args.get(0).to_string(scope) else {
+                        let arg0 = args.get(0);
+                        let Some(ts) = Local::<v8::String>::try_from(arg0)
+                            .ok()
+                            .or_else(|| arg0.to_string(scope))
+                        else {
                             return;
                         };
-                        let mut ascii_buf = [0u8; 256];
-                        let mut cow_buf = [MaybeUninit::<u8>::uninit(); 256];
-                        let text_cow = if let Some(a) = v8_str_ascii_fast(scope, ts, &mut ascii_buf)
-                        {
-                            std::borrow::Cow::Borrowed(a)
+                        let nid_opt = if ts.length() == 0 {
+                            with_fast_dom_tree(scope, |h| {
+                                if is_text {
+                                    h.create_text_node("")
+                                } else {
+                                    h.create_comment_node("")
+                                }
+                            })
                         } else {
-                            ts.to_rust_cow_lossy(scope, &mut cow_buf)
+                            let mut ascii_buf = [0u8; 256];
+                            let mut cow_buf = [MaybeUninit::<u8>::uninit(); 256];
+                            let text_cow =
+                                if let Some(a) = v8_str_ascii_fast(scope, ts, &mut ascii_buf) {
+                                    std::borrow::Cow::Borrowed(a)
+                                } else {
+                                    ts.to_rust_cow_lossy(scope, &mut cow_buf)
+                                };
+                            with_fast_dom_tree(scope, |h| {
+                                if is_text {
+                                    h.create_text_node(&text_cow)
+                                } else {
+                                    h.create_comment_node(&text_cow)
+                                }
+                            })
                         };
-                        let nid_opt = with_fast_dom_tree(scope, |h| {
-                            if is_text {
-                                h.create_text_node(&text_cow)
-                            } else {
-                                h.create_comment_node(&text_cow)
-                            }
-                        });
                         if let Some(nid) = nid_opt
                             && nid >= 0
                             && let Some(el) = alloc_dom_node_from_template(
@@ -739,28 +952,14 @@ pub(super) fn handle_iframe_doc_create_op(
         }
         11 => {
             let rid = doc_realm_id_fast(scope, this);
-            if rid != 0 {
-                let alloc_opt = get_cached_doc_alloc(scope, this, 0).or_else(|| {
-                    let top_g = iframe_context::top_global_for_child_global(scope, global)
-                        .unwrap_or(global);
-                    let hp = prop_obj(scope, top_g, "DocumentFragment")
-                        .and_then(|c| get_prop(scope, c, "prototype"))
-                        .and_then(as_obj)?;
-                    build_and_cache_doc_alloc(scope, global, this, 0, hp)
-                });
-                if let Some(alloc_fn) = alloc_opt
-                    && let Some(nid) = with_fast_dom_tree(scope, |h| h.create_document_fragment())
-                    && nid >= 0
-                    && let Some(el) = alloc_fn.new_instance(scope, &[])
-                {
-                    stamp_dom_packed(el, Some(nid), DOM_BRAND_FRAGMENT);
-                    finish_new_iframe_node(scope, this, nid, rid, el);
-                    rv.set(el.into());
-                    return;
-                }
+            if rid != 0
+                && let Some(el) = create_iframe_doc_fragment_fast(scope, this, rid)
+            {
+                rv.set(el.into());
+                return;
             }
         }
         _ => {}
     }
-    iframe_doc_create_slow(scope, global, this, op, args, rv);
+    iframe_doc_create_slow(scope, this, op, args, rv);
 }

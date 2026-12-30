@@ -671,10 +671,18 @@ impl DomTree {
             || !inner.shadow_roots_by_host.is_empty()
             || !inner.template_hosts_by_contents.is_empty()
         {
-            let mut removed_any_shadow = false;
+            let direct_sr_host = if was_shadow_root_direct {
+                inner
+                    .shadow_roots
+                    .get(&node_id)
+                    .map(|r| (r.host, super::shadow::sac_direct_sr_delta(&inner, node_id)))
+            } else {
+                None
+            };
+            let mut removed_shadow_count = 0usize;
             for &id in &nodes_to_remove {
                 if let Some(root) = inner.shadow_roots.remove(&id) {
-                    removed_any_shadow = true;
+                    removed_shadow_count += 1;
                     inner.shadow_root_flags.remove(&id);
                     if inner.shadow_roots_by_host.get(&root.host) == Some(&id) {
                         inner.shadow_roots_by_host.remove(&root.host);
@@ -686,8 +694,9 @@ impl DomTree {
                     );
                 }
                 if let Some(root_id) = inner.shadow_roots_by_host.remove(&id) {
-                    removed_any_shadow = true;
-                    inner.shadow_roots.remove(&root_id);
+                    if inner.shadow_roots.remove(&root_id).is_some() {
+                        removed_shadow_count += 1;
+                    }
                     inner.shadow_root_flags.remove(&root_id);
                 }
                 inner.template_hosts_by_contents.remove(&id);
@@ -707,8 +716,14 @@ impl DomTree {
                     inner.template_hosts_by_contents.remove(&contents_id);
                 }
             }
-            if removed_any_shadow {
-                super::shadow::invalidate_shadow_anc_all(&mut inner);
+            if removed_shadow_count > 0 || !inner.shadow_roots.is_empty() {
+                super::shadow::on_shadow_anc_detached_nodes_freed(
+                    &mut inner,
+                    node_id,
+                    &nodes_to_remove,
+                    direct_sr_host,
+                    removed_shadow_count,
+                );
             }
         }
 

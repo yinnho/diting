@@ -4,8 +4,8 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, priv_get_arr, priv_key_bytes, priv_set,
-    prop_bool, prop_fn, prop_obj, webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, istr, priv_get, priv_get_arr, priv_key_bytes,
+    priv_set, prop_bool, prop_fn, prop_obj, webidl_cb,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::dom::dom_wrap_sel::{mk_ctor, mk_fn};
@@ -109,11 +109,218 @@ webidl_cb!(fn cb_iframe_fn_apply(scope, global, args, mut rv) -> Option<()> {
     rv_opt(&mut rv, res);
 });
 
-// pack: [0] hostFn, [1] win, [2] hostGlobal, [3] proxy, [4] childProto, [5] hostProto, [6] Reflect.construct, [7] isHTMLElement
-webidl_cb!(fn cb_iframe_fn_construct(scope, global, args, mut rv) -> Option<()> {
+// pack[7] fast-path kinds:
+//   - `v8::Array` (`diting#g:ceState` from `host_global`) or `true` => `HTMLElement`
+//   - Smi `1` => native `Event`
+//   - Smi `2` => native `CustomEvent`
+const CTOR_FAST_EVENT: i32 = 1;
+const CTOR_FAST_CUSTOM_EVENT: i32 = 2;
+
+/// Direct Rust `new Event(ty, init)` / `new CustomEvent(ty, init)` fast path
+/// inside an iframe realm: allocates with `child_proto` directly via Oilpan
+/// `new_event_wrapper` + `init_event_on_obj` (ZERO `NewInstanceWithSideEffectType`,
+/// ZERO `PRIV_CURRENT_REALM_WIN` swap, ZERO `PRIV_FN_REALM_WIN`, ZERO `get_prototype`).
+/// Returns `Some(true)` if constructed (or threw a dict-getter exception),
+/// `Some(false)` if argument validation should fall back to `host_fn.new_instance`.
+#[inline]
+fn try_fast_construct_iframe_event<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    pack: Local<'_, v8::Array>,
+    arg_list: Local<'_, v8::Value>,
+    kind: i32,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> bool {
+    let Some(arr) = as_arr(arg_list) else {
+        return false;
+    };
+    let len = arr.length();
+    if len < 1 {
+        return false;
+    }
+    let Some(a0) = arr.get_index(scope, 0) else {
+        return false;
+    };
+    let Ok(ty) = Local::<v8::String>::try_from(a0) else {
+        return false;
+    };
+    let d_opt = if len >= 2 {
+        arr.get_index(scope, 1)
+            .filter(|v| !v.is_undefined() && !v.is_null())
+    } else {
+        None
+    };
+    let dict_opt = match d_opt {
+        None => None,
+        Some(dv) => match Local::<v8::Object>::try_from(dv) {
+            Ok(dict) => Some(dict),
+            Err(_) => {
+                let (nm, init_nm) = if kind == CTOR_FAST_CUSTOM_EVENT {
+                    ("CustomEvent", "CustomEventInit")
+                } else {
+                    ("Event", "EventInit")
+                };
+                let msg = v8_str(
+                    scope,
+                    &format!(
+                        "Failed to construct '{nm}': The provided value is not of type '{init_nm}'."
+                    ),
+                );
+                let te: Local<v8::Value> = idx_obj(scope, pack, 1)
+                    .and_then(|win| {
+                        super::iframe_context::existing_child_global_for_win(scope, win)
+                            .and_then(|cg| prop_fn(scope, cg, "TypeError"))
+                            .or_else(|| prop_fn(scope, win, "TypeError"))
+                    })
+                    .and_then(|ctor| ctor.new_instance(scope, &[msg.into()]))
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8::Exception::type_error(scope, msg));
+                scope.throw_exception(te);
+                return true;
+            }
+        },
+    };
+    let Some(cp) = pack.get_index(scope, 4).filter(|v| v.is_object()) else {
+        return false;
+    };
+    // Past this point user getters on `dict` may run, so never fall back.
+    let mut bubbles = false;
+    let mut cancelable = false;
+    let mut composed = false;
+    let mut detail: Option<Local<v8::Value>> = None;
+    if let Some(dict) = dict_opt {
+        let kb = istr(scope, b"bubbles");
+        let Some(bv) = dict.get(scope, kb.into()) else {
+            return true;
+        };
+        bubbles = bv.boolean_value(scope);
+        let kc = istr(scope, b"cancelable");
+        let Some(cv) = dict.get(scope, kc.into()) else {
+            return true;
+        };
+        cancelable = cv.boolean_value(scope);
+        let kp = istr(scope, b"composed");
+        let Some(pv) = dict.get(scope, kp.into()) else {
+            return true;
+        };
+        composed = pv.boolean_value(scope);
+        if kind == CTOR_FAST_CUSTOM_EVENT {
+            let kd = istr(scope, b"detail");
+            let Some(dv) = dict.get(scope, kd.into()) else {
+                return true;
+            };
+            if !dv.is_undefined() && !dv.is_null() {
+                detail = Some(dv);
+            }
+        }
+    }
+    let Some(obj) = crate::native::event::new_event_wrapper(scope, cp) else {
+        return true;
+    };
+    if crate::native::event::init_event_on_obj(
+        scope, obj, ty, bubbles, cancelable, composed, detail, false,
+    )
+    .is_some()
+    {
+        rv.set(obj.into());
+    }
+    true
+}
+
+/// Direct Rust `new CustomEl()` (`super()` into iframe `HTMLElement` when not
+/// in an upgrade) fast path: bypasses `Reflect.construct` (`Function::Call`),
+/// `PRIV_CURRENT_REALM_WIN` swap, `wrap_new_html_elem_direct`, `SetPrototype`,
+/// and `call_global("_ceSetUpgraded")`.
+#[inline]
+fn try_fast_construct_iframe_ce_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    pack: Local<'_, v8::Array>,
+    new_target: Local<'_, v8::Value>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> bool {
+    let Some(nto) = as_obj(new_target) else {
+        return false;
+    };
+    let Some(win) = idx_obj(scope, pack, 1) else {
+        return false;
+    };
+    let Some(ce) = prop_obj(scope, win, "customElements") else {
+        return false;
+    };
+    let Some(by_ctor) =
+        get_prop(scope, ce, "_byCtor").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let Some(tag_v) = by_ctor
+        .get(scope, new_target)
+        .filter(|v| v.is_string())
+        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let Some(ce_rid) = get_prop(scope, ce, "_ceRid")
+        .and_then(|v| v.int32_value(scope))
+        .filter(|&n| n > 0)
+    else {
+        return false;
+    };
+    let Some(nt_proto) = get_prop(scope, nto, "prototype").and_then(as_obj) else {
+        return false;
+    };
+    let mut raw_buf = [0u8; 64];
+    let mut low_buf = [0u8; 64];
+    let tag_owned;
+    let tag_lc: &str =
+        if let Some(raw) = crate::dom_wrapper::v8_str_ascii_fast(scope, tag_v, &mut raw_buf) {
+            if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+                for (d, &s) in low_buf[..raw.len()].iter_mut().zip(raw.as_bytes()) {
+                    *d = s.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&low_buf[..raw.len()]).unwrap_or(raw)
+            } else {
+                raw
+            }
+        } else {
+            tag_owned = tag_v.to_rust_string_lossy(scope).to_ascii_lowercase();
+            tag_owned.as_str()
+        };
+    let Some(nid) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        h.create_element(tag_lc, "http://www.w3.org/1999/xhtml")
+    })
+    .filter(|&n| n >= 0) else {
+        return false;
+    };
+    let Some(fresh_o) = crate::dom_wrapper::alloc_dom_node_packed(
+        scope,
+        nt_proto,
+        nid,
+        crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
+    ) else {
+        return false;
+    };
+    let rid = super::iframe_proto::win_realm_id(scope, win);
+    crate::dom_wrapper::wrapper_insert_weak_with_realm(scope, nid, fresh_o, rid);
+    if let Some(owner_doc) =
+        get_prop(scope, ce, "_ownerDoc").filter(|v| v.is_object() && !v.is_null())
+    {
+        let pk = priv_key_bytes(scope, crate::webidl::core::v8_util::PRIV_OWNER_DOC);
+        let _ = fresh_o.set_private(scope, pk, owner_doc);
+    }
+    if let Some(host_global) = idx_obj(scope, pack, 2) {
+        crate::webidl::window::face::face_mark_if_needed(scope, host_global, fresh_o, nto);
+    }
+    crate::webidl::dom::custom_elements_core::ce_set_upgraded_with_rid(
+        scope,
+        nid,
+        Some(ce_rid as u32),
+    );
+    rv.set(fresh_o.into());
+    true
+}
+
+// pack: [0] hostFn, [1] win, [2] hostGlobal, [3] proxy, [4] childProto, [5] hostProto, [6] Reflect.construct, [7] fastTag (ceState Array | true | 1=Event | 2=CustomEvent)
+webidl_cb!(fn cb_iframe_fn_construct(scope, args, mut rv) -> Option<()> {
     let pack = as_arr(args.data())?;
-    let host_fn = idx_fn(scope, pack, 0)?;
-    let win_v = pack.get_index(scope, 1)?;
     let proxy_v = pack
         .get_index(scope, 3)
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -121,19 +328,44 @@ webidl_cb!(fn cb_iframe_fn_construct(scope, global, args, mut rv) -> Option<()> 
     let new_target = args.get(2);
     let same_nt = new_target.strict_equals(proxy_v);
 
-    // Fast path: custom-element upgrade `super()` into `HTMLElement` returns
-    // `ST_UPGRADE_TARGET` directly without `Reflect.construct` or realm-win swap.
+    // Fast path A: custom-element `super()` into `HTMLElement` (both upgrade via
+    // `ST_UPGRADE_TARGET` AND direct `new CustomEl()` via `win.customElements._byCtor`)
+    // without `Reflect.construct`, realm-win swap, or `SetPrototype`.
     if !same_nt
-        && !crate::webidl::dom::custom_elements_core::ce_upgrade_target_definitely_null()
-        && pack.get_index(scope, 7).is_some_and(|v| v.is_true())
-        && let Some(upg) = priv_get_arr(scope, global, b"diting#g:ceState")
-            .and_then(|st| st.get_index(scope, 0))
-            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        && let Some(p7) = pack.get_index(scope, 7)
+        && (p7.is_array() || p7.is_true())
     {
-        rv.set(upg);
+        if !crate::webidl::dom::custom_elements_core::ce_upgrade_target_definitely_null()
+            && let Some(st) = as_arr(p7).or_else(|| {
+                idx_obj(scope, pack, 2)
+                    .and_then(|hg| priv_get_arr(scope, hg, b"diting#g:ceState"))
+            })
+            && let Some(upg) = st
+                .get_index(scope, 0)
+                .filter(|v| v.is_object() && !v.is_null())
+        {
+            rv.set(upg);
+            return None;
+        }
+        if try_fast_construct_iframe_ce_direct(scope, pack, new_target, &mut rv) {
+            return None;
+        }
+    }
+
+    // Fast path B: direct `new Event(...)` / `new CustomEvent(...)` in iframe realm.
+    if same_nt
+        && let Some(p7) = pack.get_index(scope, 7)
+        && p7.is_int32()
+        && let Some(kind) = p7.int32_value(scope)
+        && (kind == CTOR_FAST_EVENT || kind == CTOR_FAST_CUSTOM_EVENT)
+        && try_fast_construct_iframe_event(scope, pack, arg_list, kind, &mut rv)
+    {
         return None;
     }
 
+    let global = scope.get_current_context().global(scope);
+    let host_fn = idx_fn(scope, pack, 0)?;
+    let win_v = pack.get_index(scope, 1)?;
     let pk_cur = priv_key_bytes(scope, PRIV_CURRENT_REALM_WIN);
     let prev_realm = global
         .get_private(scope, pk_cur)
@@ -172,7 +404,12 @@ webidl_cb!(fn cb_iframe_fn_construct(scope, global, args, mut rv) -> Option<()> 
     }
     if let Some(res) = constructed {
         if let Some(res_obj) = as_obj(res) {
-            priv_set(scope, res_obj, PRIV_FN_REALM_WIN, win_v);
+            if !res_obj.is_proxy() {
+                let pk_fn = priv_key_bytes(scope, PRIV_FN_REALM_WIN);
+                let _ = res_obj.set_private(scope, pk_fn, win_v);
+            } else {
+                priv_set(scope, res_obj, PRIV_FN_REALM_WIN, win_v);
+            }
             if same_nt
                 && let Some(cp) = pack.get_index(scope, 4).filter(|v| v.is_object())
                 && let Some(cur_p) = res_obj.get_prototype(scope)
@@ -359,8 +596,21 @@ fn wrap_iframe_fn_native_inner<'s>(
         }
     }
 
-    let is_htmlelem_ctor = get_prop(scope, host_global, "HTMLElement")
-        .is_some_and(|hv| Local::<v8::Value>::from(host_fn).strict_equals(hv));
+    let host_fn_val: Local<v8::Value> = host_fn.into();
+    let is_htmlelem_ctor =
+        get_prop(scope, host_global, "HTMLElement").is_some_and(|hv| host_fn_val.strict_equals(hv));
+    let native_ev_ctor = priv_get(scope, host_global, b"diting#ev-ctor");
+    let is_event_ctor = native_ev_ctor
+        .as_ref()
+        .is_some_and(|ev| host_fn_val.strict_equals(*ev));
+    let is_custom_event_ctor = !is_event_ctor
+        && native_ev_ctor.is_some_and(|ev| {
+            get_prop(scope, host_global, "CustomEvent")
+                .is_some_and(|cev| host_fn_val.strict_equals(cev))
+                && host_fn
+                    .get_prototype(scope)
+                    .is_some_and(|p| p.strict_equals(ev))
+        });
     let pack = v8::Array::new(scope, 8);
     let _ = pack.set_index(scope, 0, host_fn.into());
     let _ = pack.set_index(scope, 1, win.into());
@@ -373,8 +623,18 @@ fn wrap_iframe_fn_native_inner<'s>(
         let _ = pack.set_index(scope, 6, rc.into());
     }
     if is_htmlelem_ctor {
-        let tr = v8::Boolean::new(scope, true);
-        let _ = pack.set_index(scope, 7, tr.into());
+        if let Some(ce_st) = priv_get_arr(scope, host_global, b"diting#g:ceState") {
+            let _ = pack.set_index(scope, 7, ce_st.into());
+        } else {
+            let tr = v8::Boolean::new(scope, true);
+            let _ = pack.set_index(scope, 7, tr.into());
+        }
+    } else if is_event_ctor {
+        let k = v8::Integer::new(scope, CTOR_FAST_EVENT);
+        let _ = pack.set_index(scope, 7, k.into());
+    } else if is_custom_event_ctor {
+        let k = v8::Integer::new(scope, CTOR_FAST_CUSTOM_EVENT);
+        let _ = pack.set_index(scope, 7, k.into());
     }
 
     let traps = v8::Object::new(scope);

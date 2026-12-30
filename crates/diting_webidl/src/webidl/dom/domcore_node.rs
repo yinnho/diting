@@ -913,187 +913,104 @@ webidl_cb!(pub(crate) fn cb_node_text_content_get(scope, args, mut rv) {
 /// Pre-unpacked fast path for `Node.prototype.textContent = val` when the
 /// caller already verified `this` is a non-`<script>` known HTML Element.
 #[inline]
-pub(crate) fn node_text_content_set_elem_packed(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    nid_i: i32,
-    tag_id: u8,
-    val: Local<'_, v8::Value>,
-) {
-    let mut ascii_buf = [0u8; 256];
-    let mut text_buf = [MaybeUninit::<u8>::uninit(); 256];
-    let text_cow = if val.is_null_or_undefined() {
-        std::borrow::Cow::Borrowed("")
-    } else if let Ok(s) = Local::<v8::String>::try_from(val) {
-        if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut ascii_buf) {
-            std::borrow::Cow::Borrowed(a)
-        } else {
-            s.to_rust_cow_lossy(scope, &mut text_buf)
-        }
+fn resolve_top_global<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Object> {
+    let g = scope.get_current_context().global(scope);
+    if crate::dom_wrapper::has_child_iframes(scope) {
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, g).unwrap_or(g)
     } else {
-        let Some(s) = val.to_string(scope) else {
-            return;
-        };
-        if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut ascii_buf) {
-            std::borrow::Cow::Borrowed(a)
-        } else {
-            s.to_rust_cow_lossy(scope, &mut text_buf)
-        }
-    };
-    let mut detached_text = Vec::new();
-    let (fast_ok, had_children) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-        let had = dom
-            .with_node(diting_dom::NodeId::new(nid_i.max(0) as u32), |n| {
-                n.first_child
-            })
-            .flatten()
-            .is_some();
-        let ok = c.set_element_text_fast_checked(
-            dom,
-            h,
-            nid_i,
-            &text_cow,
-            &|cid| crate::dom_wrapper::wrapper_is_live(scope, cid),
-            true,
-            &mut detached_text,
-        );
-        (ok, had)
-    })
-    .unwrap_or((false, false));
-    if fast_ok {
-        if !detached_text.is_empty() {
-            crate::dom_wrapper::wrapper_demote_and_queue_gc(scope, &detached_text);
-        }
-        let is_style = tag_id == crate::dom_wrapper::HTML_TAG_STYLE
-            || (tag_id == 0
-                && is_style_elem_fast(scope, scope.get_current_context().global(scope), this));
-        let style_noop = is_style && !had_children && text_cow.is_empty();
-        if !style_noop
-            && (tag_id == 0
-                || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
-                || tag_id == crate::dom_wrapper::HTML_TAG_STYLE)
-        {
-            let global = scope.get_current_context().global(scope);
-            notify_element_children_changed(scope, global, this);
-        }
-        if had_children {
-            crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
-                scope, this, true,
-            );
-        }
-        return;
+        g
     }
-    node_text_content_set_impl(scope, this, val);
 }
 
-pub(crate) fn node_text_content_set_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    val: Local<'_, v8::Value>,
-) {
-    let (nid_i_opt, t, tag_id) =
-        if let Some((nid_i, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this) {
-            let nt = crate::dom_wrapper::dom_brand_to_node_type(brand);
-            let nt = if nt != 0 {
-                nt
-            } else {
-                host_or_prop_node_type(scope, this)
-            };
-            (Some(nid_i), nt, crate::dom_wrapper::dom_brand_tag_id(brand))
-        } else {
-            (
-                nid_i32(scope, this),
-                host_or_prop_node_type(scope, this),
-                0u8,
-            )
-        };
-    if matches!(t, 3 | 4 | 7 | 8) {
-        let global = scope.get_current_context().global(scope);
-        let sv = if val.is_null_or_undefined() {
-            v8::String::empty(scope)
-        } else {
-            let Some(s) = val.to_string(scope) else {
-                return;
-            };
-            s
-        };
-        super::domcore_chardata::replace_character_data_all(scope, global, this, sv);
-        return;
+/// Shared O(1) identical-unwrapped-text / empty-no-children no-op check +
+/// single-borrow text fast-path for `Node.prototype.textContent = val`.
+/// Returns `(handled, had_children)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_set_element_text_or_noop(
+    c: &crate::dom_core::DomCore,
+    dom: &diting_dom::DomTree,
+    h: Option<&dyn crate::layout_host::LayoutStyleHost>,
+    nid_i: i32,
+    tag_id: u8,
+    text: &str,
+    is_live: &dyn Fn(i32) -> bool,
+    can_detach_live: bool,
+    detached_out: &mut Vec<i32>,
+) -> (bool, bool) {
+    if nid_i < 0 {
+        return (false, false);
     }
-    if t != 1 && t != 11 {
-        return;
-    }
-    let val_sv = if val.is_null_or_undefined() {
-        None
-    } else {
-        let Some(s) = val.to_string(scope) else {
-            return;
-        };
-        Some(s)
-    };
-    if t == 1 {
-        if tag_id == 0 || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT {
-            let global = scope.get_current_context().global(scope);
-            maybe_mark_parser_script_started_before_mutation(scope, global, this);
-        }
-        if let Some(nid_i) = nid_i_opt {
-            let mut text_buf = [MaybeUninit::<u8>::uninit(); 256];
-            let text_cow = match val_sv {
-                Some(s) => s.to_rust_cow_lossy(scope, &mut text_buf),
-                None => std::borrow::Cow::Borrowed(""),
-            };
-            let mut detached_text = Vec::new();
-            let (fast_ok, had_children) =
-                crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-                    let had = dom
-                        .with_node(diting_dom::NodeId::new(nid_i.max(0) as u32), |n| {
-                            n.first_child
-                        })
-                        .flatten()
-                        .is_some();
-                    let ok = c.set_element_text_fast_checked(
-                        dom,
-                        h,
-                        nid_i,
-                        &text_cow,
-                        &|cid| crate::dom_wrapper::wrapper_is_live(scope, cid),
-                        true,
-                        &mut detached_text,
-                    );
-                    (ok, had)
-                })
-                .unwrap_or((false, false));
-            if fast_ok {
-                if !detached_text.is_empty() {
-                    crate::dom_wrapper::wrapper_demote_and_queue_gc(scope, &detached_text);
-                }
-                let is_style = tag_id == crate::dom_wrapper::HTML_TAG_STYLE
-                    || (tag_id == 0
-                        && is_style_elem_fast(
-                            scope,
-                            scope.get_current_context().global(scope),
-                            this,
-                        ));
-                let style_noop = is_style && !had_children && text_cow.is_empty();
-                if !style_noop
-                    && (tag_id == 0
-                        || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
-                        || tag_id == crate::dom_wrapper::HTML_TAG_STYLE)
+    let id = diting_dom::NodeId::new(nid_i as u32);
+    if !c.has_mo.get() {
+        let rv = dom.read_view();
+        if let Some(p) = rv.get(id) {
+            match (p.first_child, p.last_child) {
+                (None, _) if text.is_empty() => return (true, false),
+                (Some(fc), Some(lc))
+                    if fc == lc
+                        && !text.is_empty()
+                        && tag_id != crate::dom_wrapper::HTML_TAG_STYLE
+                        && tag_id != crate::dom_wrapper::HTML_TAG_SCRIPT
+                        && tag_id != crate::dom_wrapper::HTML_TAG_TEXTAREA
+                        && (tag_id != 0
+                            || matches!(
+                                &p.data,
+                                diting_dom::NodeData::Element { name, .. }
+                                    if !matches!(name.local.as_str(), "style" | "script" | "textarea" | "slot")
+                            ))
+                        && !is_live(fc.raw() as i32)
+                        && matches!(
+                            rv.get(fc).map(|n| &n.data),
+                            Some(diting_dom::NodeData::Text { contents }) if contents == text
+                        ) =>
                 {
-                    let global = scope.get_current_context().global(scope);
-                    notify_element_children_changed(scope, global, this);
+                    return (true, true);
                 }
-                if had_children {
-                    crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
-                        scope, this, true,
-                    );
-                }
-                return;
+                _ => {}
             }
         }
     }
-    let global = scope.get_current_context().global(scope);
-    let nid_i = nid_i_opt.or_else(|| nid_val(scope, this).int32_value(scope));
+    if tag_id == crate::dom_wrapper::HTML_TAG_STYLE || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
+    {
+        return (false, false);
+    }
+    let had = dom.with_node(id, |n| n.first_child).flatten().is_some();
+    let ok = c.set_element_text_fast_checked(
+        dom,
+        h,
+        nid_i,
+        text,
+        is_live,
+        can_detach_live,
+        detached_out,
+    );
+    (ok, had)
+}
+
+fn finish_element_text_slow_parsed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    nid_i: Option<i32>,
+    t: i32,
+    tag_id: u8,
+    text_s: &str,
+) {
+    // Fast single-borrow clear for `el.textContent = ""` when `el` has Element
+    // children (e.g. Perf-Dashboard `ComponentBase.renderReplace`), bypassing
+    // per-child `run_scan_op_native` loops.
+    if t == 1
+        && text_s.is_empty()
+        && tag_id != 0
+        && tag_id != crate::dom_wrapper::HTML_TAG_STYLE
+        && tag_id != crate::dom_wrapper::HTML_TAG_SCRIPT
+        && tag_id != crate::dom_wrapper::HTML_TAG_TEXTAREA
+        && super::domcore_elem_mut::try_replace_children_bulk_empty(scope, global, this)
+    {
+        return;
+    }
+    let nid_i = nid_i.or_else(|| nid_val(scope, this).int32_value(scope));
     let old_nids = nid_i
         .and_then(|i| crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(i)))
         .unwrap_or_default();
@@ -1119,19 +1036,14 @@ pub(crate) fn node_text_content_set_impl(
         }
     }
     let mut added_id: Option<i32> = None;
-    if let Some(sv) = val_sv {
-        let mut s_buf = [MaybeUninit::<u8>::uninit(); 256];
-        let s_cow = sv.to_rust_cow_lossy(scope, &mut s_buf);
-        if !s_cow.is_empty()
-            && let Some(pnid_i) = nid_i
-            && let Some(id) =
-                crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_text_node(&s_cow))
-        {
-            let _ = super::dom_tokens_life::run_scan_op_native(
-                scope, global, 0, pnid_i, id, true, None,
-            );
-            added_id = Some(id);
-        }
+    if !text_s.is_empty()
+        && let Some(pnid_i) = nid_i
+        && let Some(id) =
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_text_node(text_s))
+    {
+        let _ =
+            super::dom_tokens_life::run_scan_op_native(scope, global, 0, pnid_i, id, true, None);
+        added_id = Some(id);
     }
     if has_mo && (added_id.is_some() || old_count > 0) {
         let nid: Local<v8::Value> = match nid_i {
@@ -1174,6 +1086,192 @@ pub(crate) fn node_text_content_set_impl(
             );
         }
     }
+}
+
+/// Pre-unpacked fast path for `Node.prototype.textContent = val` when the
+/// caller already verified `this` is a non-`<script>` known HTML Element.
+#[inline]
+pub(crate) fn node_text_content_set_elem_packed(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    nid_i: i32,
+    tag_id: u8,
+    val: Local<'_, v8::Value>,
+) {
+    let mut ascii_buf = [0u8; 256];
+    let mut text_buf = [MaybeUninit::<u8>::uninit(); 256];
+    let text_cow = if val.is_null_or_undefined() {
+        std::borrow::Cow::Borrowed("")
+    } else if let Ok(s) = Local::<v8::String>::try_from(val) {
+        if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut ascii_buf) {
+            std::borrow::Cow::Borrowed(a)
+        } else {
+            s.to_rust_cow_lossy(scope, &mut text_buf)
+        }
+    } else {
+        let Some(s) = val.to_string(scope) else {
+            return;
+        };
+        if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut ascii_buf) {
+            std::borrow::Cow::Borrowed(a)
+        } else {
+            s.to_rust_cow_lossy(scope, &mut text_buf)
+        }
+    };
+    let mut detached_text = Vec::new();
+    let realm_try = crate::dom_wrapper::with_fast_realm(scope, |st| {
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let core_g = st.dom_core.borrow();
+        let host_g = st.layout_host.borrow();
+        let wrappers_g = st.dom_wrappers.borrow();
+        Some(try_set_element_text_or_noop(
+            core_g.as_ref(),
+            dom,
+            host_g.as_deref(),
+            nid_i,
+            tag_id,
+            &text_cow,
+            &|cid| wrappers_g.is_live_ref(cid),
+            true,
+            &mut detached_text,
+        ))
+    })
+    .flatten();
+    let (fast_ok, had_children) = match realm_try {
+        Some(pair) => pair,
+        None => crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            try_set_element_text_or_noop(
+                c,
+                dom,
+                h,
+                nid_i,
+                tag_id,
+                &text_cow,
+                &|cid| crate::dom_wrapper::wrapper_is_live(scope, cid),
+                true,
+                &mut detached_text,
+            )
+        })
+        .unwrap_or((false, false)),
+    };
+    if fast_ok {
+        if !detached_text.is_empty() {
+            crate::dom_wrapper::wrapper_demote_and_queue_gc(scope, &detached_text);
+        }
+        if tag_id == 0
+            || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
+            || tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+        {
+            let global = resolve_top_global(scope);
+            let is_style = tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+                || (tag_id == 0 && is_style_elem_fast(scope, global, this));
+            if !(is_style && !had_children && text_cow.is_empty()) {
+                notify_element_children_changed(scope, global, this);
+            }
+        }
+        if had_children && (tag_id == 0 || tag_id == crate::dom_wrapper::HTML_TAG_TEXTAREA) {
+            crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
+                scope, this, true,
+            );
+        }
+        return;
+    }
+    let global = resolve_top_global(scope);
+    finish_element_text_slow_parsed(scope, global, this, Some(nid_i), 1, tag_id, &text_cow);
+}
+
+pub(crate) fn node_text_content_set_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
+    let (nid_i_opt, t, tag_id) =
+        if let Some((nid_i, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this) {
+            let nt = crate::dom_wrapper::dom_brand_to_node_type(brand);
+            let nt = if nt != 0 {
+                nt
+            } else {
+                host_or_prop_node_type(scope, this)
+            };
+            (Some(nid_i), nt, crate::dom_wrapper::dom_brand_tag_id(brand))
+        } else {
+            (
+                nid_i32(scope, this),
+                host_or_prop_node_type(scope, this),
+                0u8,
+            )
+        };
+    if matches!(t, 3 | 4 | 7 | 8) {
+        let global = resolve_top_global(scope);
+        let sv = if val.is_null_or_undefined() {
+            v8::String::empty(scope)
+        } else {
+            let Some(s) = val.to_string(scope) else {
+                return;
+            };
+            s
+        };
+        super::domcore_chardata::replace_character_data_all(scope, global, this, sv);
+        return;
+    }
+    if t != 1 && t != 11 {
+        return;
+    }
+    let mut text_buf = [MaybeUninit::<u8>::uninit(); 256];
+    let text_cow = if val.is_null_or_undefined() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        let Some(s) = val.to_string(scope) else {
+            return;
+        };
+        s.to_rust_cow_lossy(scope, &mut text_buf)
+    };
+    let global = resolve_top_global(scope);
+    if t == 1 {
+        if tag_id == 0 || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT {
+            maybe_mark_parser_script_started_before_mutation(scope, global, this);
+        }
+        if let Some(nid_i) = nid_i_opt {
+            let mut detached_text = Vec::new();
+            let (fast_ok, had_children) =
+                crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+                    try_set_element_text_or_noop(
+                        c,
+                        dom,
+                        h,
+                        nid_i,
+                        tag_id,
+                        &text_cow,
+                        &|cid| crate::dom_wrapper::wrapper_is_live(scope, cid),
+                        true,
+                        &mut detached_text,
+                    )
+                })
+                .unwrap_or((false, false));
+            if fast_ok {
+                if !detached_text.is_empty() {
+                    crate::dom_wrapper::wrapper_demote_and_queue_gc(scope, &detached_text);
+                }
+                let is_style = tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+                    || (tag_id == 0 && is_style_elem_fast(scope, global, this));
+                if !(is_style && !had_children && text_cow.is_empty())
+                    && (tag_id == 0
+                        || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
+                        || tag_id == crate::dom_wrapper::HTML_TAG_STYLE)
+                {
+                    notify_element_children_changed(scope, global, this);
+                }
+                if had_children {
+                    crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
+                        scope, this, true,
+                    );
+                }
+                return;
+            }
+        }
+    }
+    finish_element_text_slow_parsed(scope, global, this, nid_i_opt, t, tag_id, &text_cow);
 }
 
 webidl_cb!(fn cb_node_text_content_set(scope, args) {

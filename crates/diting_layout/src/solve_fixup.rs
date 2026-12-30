@@ -487,10 +487,11 @@ pub(crate) fn scan_fixup_candidates<S: StyleLookup>(
         if needs_box_repair(st) {
             out.box_cands.push((tnid, dom_id));
         }
-        if matches!(
-            taffy_tree.get_node_context(tnid),
-            Some(TextLeaf::Replaced { .. })
-        ) && crate::replaced::replaced_needs_repair_candidate(st)
+        if crate::replaced::replaced_needs_repair_candidate(st)
+            && matches!(
+                taffy_tree.get_node_context(tnid),
+                Some(TextLeaf::Replaced { .. })
+            )
         {
             out.replaced_cands.push((tnid, dom_id));
         }

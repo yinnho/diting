@@ -769,7 +769,10 @@ pub(crate) fn c2d_save_impl(
                 && let Some(cached) = get_istr(scope, st, b"attrSnap")
             {
                 cached
-            } else if let Some(attr_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
+            } else if let Some(attr_st) = {
+                let holder = super::super::canvas_api::c2d_slot_holder(scope, this);
+                priv_get_obj(scope, holder, PRIV_C2D_ATTR)
+            } {
                 let n_attrs = super::super::canvas_api::STATE_ATTRS.len();
                 let attr_arr = v8::Array::new(scope, (n_attrs + 1) as i32);
                 for (i, &attr) in super::super::canvas_api::STATE_ATTRS.iter().enumerate() {
@@ -803,7 +806,10 @@ pub(crate) fn c2d_save_impl(
     }
     let fs = priv_get(scope, this, PRIV_C2D_FONT).unwrap_or_else(|| v8::null(scope).into());
     snap.set_index(scope, 9, fs);
-    let attr_v: Local<v8::Value> = if let Some(attr_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
+    let attr_v: Local<v8::Value> = if let Some(attr_st) = {
+        let holder = super::super::canvas_api::c2d_slot_holder(scope, this);
+        priv_get_obj(scope, holder, PRIV_C2D_ATTR)
+    } {
         let n_attrs = super::super::canvas_api::STATE_ATTRS.len();
         let attr_arr = v8::Array::new(scope, (n_attrs + 1) as i32);
         for (i, &attr) in super::super::canvas_api::STATE_ATTRS.iter().enumerate() {
@@ -970,7 +976,8 @@ fn restore_attr_snap(
     saved_attrs: Local<'_, v8::Value>,
 ) {
     if saved_attrs.is_null_or_undefined() {
-        if let Some(cur_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
+        let holder = super::super::canvas_api::c2d_slot_holder(scope, this);
+        if let Some(cur_st) = priv_get_obj(scope, holder, PRIV_C2D_ATTR) {
             super::super::canvas_api::fill_state_defaults(scope, cur_st);
         }
         let _ = with_c2d_native_mut(c2d_id, |ns| {
@@ -978,11 +985,12 @@ fn restore_attr_snap(
             ns.cached_attr_snap_ver = u64::MAX;
         });
     } else if let Ok(attr_arr) = Local::<v8::Array>::try_from(saved_attrs) {
-        let target_st = match priv_get_obj(scope, this, PRIV_C2D_ATTR) {
+        let holder = super::super::canvas_api::c2d_slot_holder(scope, this);
+        let target_st = match priv_get_obj(scope, holder, PRIV_C2D_ATTR) {
             Some(o) => o,
             None => {
                 let o = v8::Object::new(scope);
-                priv_set(scope, this, PRIV_C2D_ATTR, o.into());
+                priv_set(scope, holder, PRIV_C2D_ATTR, o.into());
                 o
             }
         };

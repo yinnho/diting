@@ -110,29 +110,43 @@ pub(crate) fn install_on_handler(
 
 webidl_cb!(fn cb_on_get(scope, args, mut rv) {
     let raw_d = args.data();
-    if !raw_d.is_string() {
+    let Ok(raw_s) = Local::<v8::String>::try_from(raw_d) else {
         return;
-    }
-    let raw_s = raw_d.to_rust_string_lossy(scope);
-    let (fallback, name_v): (bool, Local<v8::Value>) = match raw_s.strip_prefix('!') {
-        Some(rest) => (true, v8::String::new(scope, rest).unwrap().into()),
+    };
+    let mut raw_buf = [0u8; 64];
+    let raw_owned;
+    let raw_str: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, raw_s, &mut raw_buf) {
+        Some(s) => s,
+        None => {
+            raw_owned = raw_s.to_rust_string_lossy(scope);
+            &raw_owned
+        }
+    };
+    let (fallback, name_v): (bool, Local<v8::Value>) = match raw_str.strip_prefix('!') {
+        Some(rest) => (true, istr(scope, rest.as_bytes()).into()),
         None => (false, raw_d),
     };
     let this = args.this();
     let sk = istr(scope, b"__onHandlers");
     if let Some(store) = this.get(scope, sk.into()).and_then(as_obj)
         && let Ok(nk) = Local::<v8::Name>::try_from(name_v)
-            && store.has_own_property(scope, nk) == Some(true)
-                && let Some(val) = store.get(scope, name_v) {
-                    rv.set(val);
-                    return;
-                }
+        && store.has_own_property(scope, nk) == Some(true)
+        && let Some(val) = store.get(scope, name_v)
+    {
+        rv.set(val);
+        return;
+    }
     if fallback {
-        let ntk = istr(scope, b"nodeType");
-        let is_el = this
-            .get(scope, ntk.into())
-            .and_then(|v| v.int32_value(scope))
-            == Some(1);
+        let is_el = if let Some((_, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        {
+            // fast-path: non-packed / proxy receivers fall back to `nodeType` property read below.
+            (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+        } else {
+            let ntk = istr(scope, b"nodeType");
+            this.get(scope, ntk.into())
+                .and_then(|v| v.int32_value(scope))
+                == Some(1)
+        };
         if is_el {
             let global = scope.get_current_context().global(scope);
             if let Some(res) = priv_call(
@@ -149,32 +163,121 @@ webidl_cb!(fn cb_on_get(scope, args, mut rv) {
     rv.set_null();
 });
 
+#[inline]
+fn dom_elem_lacks_inline_on_attr(
+    scope: &v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
+    prop: &str,
+) -> bool {
+    // fast-path: only skips `__onHandlers` creation for packed native DOM elements without inline attr;
+    // proxies / non-DOM targets take the full `__onHandlers` store path in `cb_on_set`.
+    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) else {
+        return false;
+    };
+    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 || nid < 0 {
+        return false;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        h.0.read_view()
+            .get(diting_dom::NodeId::new(nid as u32))
+            .is_none_or(|n| n.get_attribute(prop).is_none())
+    }) == Some(true)
+}
+
 webidl_cb!(fn cb_on_set(scope, args) {
     let name_v = args.data();
-    if !name_v.is_string() {
+    let Ok(name_s) = Local::<v8::String>::try_from(name_v) else {
         return;
-    }
-    let raw = args.get(0);
-    let val: Local<v8::Value> = if raw.is_function() {
-        crate::native::event_target::stamp_incumbent_on_handler(scope, raw);
-        raw
-    } else {
-        v8::null(scope).into()
     };
+    let raw = args.get(0);
+    let is_fn = raw.is_function();
     let this = args.this();
     let sk = istr(scope, b"__onHandlers");
-    let store = match this.get(scope, sk.into()).and_then(as_obj) {
+    let store_opt = this.get(scope, sk.into()).and_then(as_obj);
+
+    let mut name_buf = [0u8; 64];
+    let name_owned;
+    let prop: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, name_s, &mut name_buf) {
         Some(s) => s,
+        None => {
+            name_owned = name_s.to_rust_string_lossy(scope);
+            &name_owned
+        }
+    };
+
+    if !is_fn {
+        match store_opt {
+            None => {
+                if dom_elem_lacks_inline_on_attr(scope, this, prop) {
+                    if let Some(ev_name) = prop.strip_prefix("on") {
+                        crate::native::event_target_cdp::clear_on_handler_if_present(
+                            scope, this, ev_name,
+                        );
+                    }
+                    return;
+                }
+                let s = v8::Object::new(scope);
+                this.set(scope, sk.into(), s.into());
+                let nl: Local<v8::Value> = v8::null(scope).into();
+                s.set(scope, name_v, nl);
+                if let Some(ev_name) = prop.strip_prefix("on") {
+                    crate::native::event_target_cdp::clear_on_handler_if_present(
+                        scope, this, ev_name,
+                    );
+                }
+                return;
+            }
+            Some(store) => {
+                let prev = store.get(scope, name_v);
+                if prev.is_some_and(|p| p.is_null()) {
+                    return;
+                }
+                if prev.is_some_and(|p| p.is_undefined())
+                    && dom_elem_lacks_inline_on_attr(scope, this, prop)
+                {
+                    if let Some(ev_name) = prop.strip_prefix("on") {
+                        crate::native::event_target_cdp::clear_on_handler_if_present(
+                            scope, this, ev_name,
+                        );
+                    }
+                    return;
+                }
+                let nl: Local<v8::Value> = v8::null(scope).into();
+                store.set(scope, name_v, nl);
+                if let Some(ev_name) = prop.strip_prefix("on") {
+                    crate::native::event_target_cdp::clear_on_handler_if_present(
+                        scope, this, ev_name,
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    let (store, already_same_fn) = match store_opt {
+        Some(s) => {
+            let same = s.get(scope, name_v).is_some_and(|p| p.strict_equals(raw));
+            (s, same)
+        }
         None => {
             let s = v8::Object::new(scope);
             this.set(scope, sk.into(), s.into());
-            s
+            (s, false)
         }
     };
-    store.set(scope, name_v, val);
-    let prop = name_v.to_rust_string_lossy(scope);
+    if !already_same_fn {
+        store.set(scope, name_v, raw);
+    }
     if let Some(ev_name) = prop.strip_prefix("on") {
-        crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, val);
+        crate::native::event_target_cdp::sync_on_handler_and_stamp(
+            scope,
+            this,
+            ev_name,
+            raw,
+            already_same_fn,
+        );
+    } else {
+        crate::native::event_target::stamp_incumbent_on_handler(scope, raw);
     }
 });
 

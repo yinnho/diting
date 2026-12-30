@@ -815,6 +815,22 @@ pub(crate) fn set_xml_fragment_impl(
     })
 }
 
+#[inline]
+fn bytes_has_details_tag_fast(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let Some(off) = bytes[i..].iter().position(|&b| b == b'<') else {
+            return false;
+        };
+        i += off;
+        if i + 8 <= bytes.len() && bytes[i + 1..i + 8].eq_ignore_ascii_case(b"details") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn parse_detached_html(
     core: &DomCore,
     dom: &DomTree,
@@ -884,6 +900,7 @@ pub(crate) fn parse_detached_html(
         dt: doctype_info,
         quirks: parsed.is_quirks(),
         detached,
+        has_details: bytes_has_details_tag_fast(html.as_bytes()),
     }
 }
 

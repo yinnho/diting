@@ -1,0 +1,859 @@
+//! O(1) root-inherited creation-realm tracking, dense slot-indexed
+//! `node_realm_overrides`, orphan-attach epoch, and auxiliary fast-path state
+//! ([`DomFastAux`]).
+//!
+//! Extracted from `bulk_free.rs` so both modules stay focused and well below
+//! the 1,500-line god-file cap.
+
+use std::cell::RefCell;
+
+use rustc_hash::FxHashMap;
+
+use super::super::{DomReadView, DomTree, DomTreeInner, NodeData, NodeId, dirty_bits, shadow};
+
+/// Sentinel value in [`DomFastAux::node_realm_overrides`] indicating that a
+/// slot inherits its root's default creation realm (no per-node override).
+pub(crate) const REALM_OVERRIDE_NONE: u32 = u32::MAX;
+
+/// Auxiliary fast-path state owned by [`DomTreeInner`]:
+/// - O(1) root-inherited creation realms (`root_default_realms` + dense
+///   slot-indexed `node_realm_overrides` + exact `realm_ref_counts`) so
+///   single-realm iframe `innerHTML` never walks or stamps newly parsed
+///   subtrees per node, and cross-realm `DOMParser` subtrees materialize &
+///   free in O(1) array loads/stores with zero hashing.
+/// - `detached_orphan_attach_gen`: bumped when a child/shadow/template attaches
+///   inside a non-document, non-subdoc detached tree, making O(wrapped) GC
+///   watches in `DomWrapperTable` 100% sound without subtree rescans.
+/// - Cached slot bitset for `within_match_cache.cached_nodes`, rebuilt lazily
+///   at most once per `set_within_match_cache` call.
+#[derive(Default)]
+pub(crate) struct DomFastAux {
+    pub(crate) root_default_realms: FxHashMap<NodeId, u32>,
+    pub(crate) single_root_realm: Option<(NodeId, u32)>,
+    /// Dense slot-indexed per-node creation realm override (`REALM_OVERRIDE_NONE`
+    /// when absent). Kept empty whenever `node_realm_override_count == 0`,
+    /// cleared per freed slot on removal/bulk-free, and truncated alongside
+    /// `nodes` during trailing slot compaction.
+    pub(crate) node_realm_overrides: Vec<u32>,
+    pub(crate) node_realm_override_count: usize,
+    pub(crate) realm_ref_counts: FxHashMap<u32, u32>,
+    pub(crate) detached_orphan_attach_gen: u64,
+    pub(crate) within_cache_gen: u64,
+    pub(crate) within_bits_gen: u64,
+    pub(crate) within_bits_min_slot: usize,
+    pub(crate) within_bits: Vec<u64>,
+    pub(crate) within_slot_gens: Vec<u8>,
+    pub(crate) realm_gen: u64,
+    pub(crate) shadow_topo_gen: u64,
+    pub(crate) shadow_anc: RefCell<shadow::ShadowAncestorsCache>,
+    pub(crate) special_bits: Vec<u64>,
+    pub(crate) scratch_old_children: Vec<NodeId>,
+}
+
+impl DomFastAux {
+    #[inline]
+    pub(crate) fn invalidate_shadow_anc(&self) {
+        self.shadow_anc.borrow_mut().invalidate();
+    }
+
+    #[inline]
+    pub(super) fn inc_realm_ref_by(&mut self, rid: u32, delta: u32) {
+        if rid != 0 && delta != 0 {
+            let c = self.realm_ref_counts.entry(rid).or_insert(0);
+            *c = c.saturating_add(delta);
+        }
+    }
+
+    #[inline]
+    fn inc_realm_ref(&mut self, rid: u32) {
+        self.inc_realm_ref_by(rid, 1);
+    }
+
+    #[inline]
+    pub(super) fn dec_realm_ref_by(&mut self, rid: u32, delta: u32) {
+        if rid != 0
+            && delta != 0
+            && let Some(c) = self.realm_ref_counts.get_mut(&rid)
+        {
+            *c = c.saturating_sub(delta);
+            if *c == 0 {
+                self.realm_ref_counts.remove(&rid);
+            }
+        }
+    }
+
+    #[inline]
+    fn dec_realm_ref(&mut self, rid: u32) {
+        self.dec_realm_ref_by(rid, 1);
+    }
+
+    #[inline]
+    pub(super) fn refresh_single_root(&mut self) {
+        self.single_root_realm = if self.root_default_realms.len() == 1 {
+            self.root_default_realms
+                .iter()
+                .next()
+                .map(|(&k, &v)| (k, v))
+        } else {
+            None
+        };
+    }
+
+    #[inline]
+    pub(in super::super) fn set_root_realm(&mut self, root: NodeId, rid: u32) {
+        if rid == 0 {
+            self.remove_root_realm(root);
+            return;
+        }
+        if let Some((sr, srid)) = self.single_root_realm
+            && sr == root
+        {
+            if srid == rid {
+                return;
+            }
+            self.dec_realm_ref(srid);
+            self.inc_realm_ref(rid);
+            self.root_default_realms.insert(root, rid);
+            self.single_root_realm = Some((root, rid));
+            self.realm_gen = self.realm_gen.wrapping_add(1);
+            return;
+        }
+        let prev = self.root_default_realms.insert(root, rid);
+        if prev == Some(rid) {
+            return;
+        }
+        if let Some(old) = prev {
+            self.dec_realm_ref(old);
+        }
+        self.inc_realm_ref(rid);
+        self.realm_gen = self.realm_gen.wrapping_add(1);
+        if self.root_default_realms.len() == 1 {
+            self.single_root_realm = Some((root, rid));
+        } else {
+            self.single_root_realm = None;
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn remove_root_realm(&mut self, root: NodeId) -> u32 {
+        if self.root_default_realms.is_empty() {
+            return 0;
+        }
+        if let Some((sr, srid)) = self.single_root_realm {
+            if sr != root {
+                return 0;
+            }
+            self.root_default_realms.clear();
+            self.single_root_realm = None;
+            self.dec_realm_ref(srid);
+            self.realm_gen = self.realm_gen.wrapping_add(1);
+            return srid;
+        }
+        let Some(old) = self.root_default_realms.remove(&root) else {
+            return 0;
+        };
+        self.dec_realm_ref(old);
+        self.refresh_single_root();
+        self.realm_gen = self.realm_gen.wrapping_add(1);
+        old
+    }
+
+    #[inline(always)]
+    pub(super) fn get_node_override_slot(&self, idx: usize) -> Option<u32> {
+        if self.node_realm_override_count == 0 {
+            return None;
+        }
+        let v = *self.node_realm_overrides.get(idx)?;
+        (v != REALM_OVERRIDE_NONE).then_some(v)
+    }
+
+    #[inline]
+    pub(super) fn set_node_override(&mut self, id: NodeId, rid: u32) {
+        debug_assert_ne!(rid, REALM_OVERRIDE_NONE);
+        let idx = id.index();
+        if idx >= self.node_realm_overrides.len() {
+            self.node_realm_overrides
+                .resize(idx + 1, REALM_OVERRIDE_NONE);
+        }
+        let slot = &mut self.node_realm_overrides[idx];
+        let prev = *slot;
+        if prev == rid {
+            return;
+        }
+        *slot = rid;
+        if prev == REALM_OVERRIDE_NONE {
+            self.node_realm_override_count += 1;
+        } else {
+            self.dec_realm_ref(prev);
+        }
+        self.inc_realm_ref(rid);
+        self.realm_gen = self.realm_gen.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) fn remove_node_override(&mut self, id: NodeId) {
+        if self.node_realm_override_count == 0 {
+            return;
+        }
+        let idx = id.index();
+        if let Some(slot) = self.node_realm_overrides.get_mut(idx) {
+            let old = *slot;
+            if old != REALM_OVERRIDE_NONE {
+                *slot = REALM_OVERRIDE_NONE;
+                self.node_realm_override_count -= 1;
+                self.dec_realm_ref(old);
+                self.realm_gen = self.realm_gen.wrapping_add(1);
+                if self.node_realm_override_count == 0 {
+                    self.node_realm_overrides.clear();
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn remove_node_override_slot_no_ref(&mut self, idx: usize) -> Option<u32> {
+        let slot = self.node_realm_overrides.get_mut(idx)?;
+        let old = *slot;
+        if old == REALM_OVERRIDE_NONE {
+            return None;
+        }
+        *slot = REALM_OVERRIDE_NONE;
+        self.node_realm_override_count -= 1;
+        Some(old)
+    }
+
+    #[inline]
+    pub(super) fn finish_node_override_removals(&mut self) {
+        if self.node_realm_override_count == 0 {
+            self.node_realm_overrides.clear();
+        }
+        self.realm_gen = self.realm_gen.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn root_default_realm_fast(&self, root: NodeId) -> u32 {
+        if self.root_default_realms.is_empty() {
+            return 0;
+        }
+        if let Some((sr, rid)) = self.single_root_realm {
+            return if sr == root { rid } else { 0 };
+        }
+        self.root_default_realms.get(&root).copied().unwrap_or(0)
+    }
+}
+
+#[inline]
+pub(super) fn aux_root_of(inner: &DomTreeInner, id: NodeId) -> NodeId {
+    let has_shadow = !inner.shadow_roots.is_empty();
+    let has_tmpl = !inner.template_hosts_by_contents.is_empty();
+    let cap = inner.nodes.len();
+    let mut cur = id;
+    for _ in 0..=cap {
+        if let Some(p) = inner
+            .nodes
+            .get(cur.index())
+            .and_then(Option::as_ref)
+            .and_then(|n| n.parent)
+        {
+            cur = p;
+            continue;
+        }
+        if has_shadow && let Some(sr) = inner.shadow_roots.get(&cur) {
+            cur = sr.host;
+            continue;
+        }
+        if has_tmpl && let Some(&th) = inner.template_hosts_by_contents.get(&cur) {
+            cur = th;
+            continue;
+        }
+        break;
+    }
+    cur
+}
+
+#[inline]
+pub(in super::super) fn aux_root_of_pub(inner: &DomTreeInner, id: NodeId) -> NodeId {
+    aux_root_of(inner, id)
+}
+
+#[inline]
+pub(in super::super) fn root_default_realm_of(inner: &DomTreeInner, id: NodeId) -> u32 {
+    if inner.fast_aux.root_default_realms.is_empty() {
+        return 0;
+    }
+    let root = aux_root_of(inner, id);
+    inner.fast_aux.root_default_realm_fast(root)
+}
+
+pub(super) fn collect_owned_subtree_ids(
+    inner: &DomTreeInner,
+    root: NodeId,
+    include_root: bool,
+) -> Vec<NodeId> {
+    let has_shadow = !inner.shadow_roots_by_host.is_empty();
+    let has_tmpl = !inner.template_hosts_by_contents.is_empty();
+    let cap = inner.nodes.len().saturating_add(16);
+    let mut out = Vec::with_capacity(8);
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        if !dirty_bits::is_live_slot(inner, cur) {
+            continue;
+        }
+        let Some(node) = inner.nodes.get(cur.index()).and_then(Option::as_ref) else {
+            continue;
+        };
+        if include_root || cur != root {
+            out.push(cur);
+        }
+        if has_shadow && let Some(&sr) = inner.shadow_roots_by_host.get(&cur) {
+            stack.push(sr);
+        }
+        if has_tmpl
+            && let NodeData::Element {
+                template_contents: Some(tc),
+                ..
+            } = &node.data
+        {
+            stack.push(*tc);
+        }
+        let mut child = node.first_child;
+        while let Some(cid) = child {
+            stack.push(cid);
+            child = inner
+                .nodes
+                .get(cid.index())
+                .and_then(Option::as_ref)
+                .and_then(|c| c.next_sibling);
+        }
+    }
+    out
+}
+
+#[inline]
+pub(in super::super) fn materialize_cross_realm_subtree_pub(
+    inner: &mut DomTreeInner,
+    root: NodeId,
+    src_rid: u32,
+    dst_rid: u32,
+) {
+    materialize_cross_realm_subtree(inner, root, src_rid, dst_rid);
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn materialize_cross_realm_subtree(
+    inner: &mut DomTreeInner,
+    root: NodeId,
+    src_rid: u32,
+    dst_rid: u32,
+) {
+    let has_shadow = !inner.shadow_roots_by_host.is_empty();
+    let has_tmpl = !inner.template_hosts_by_contents.is_empty();
+    let slot_cap = inner.nodes.len().min(inner.generations.len());
+    if inner.fast_aux.node_realm_overrides.len() < slot_cap {
+        inner
+            .fast_aux
+            .node_realm_overrides
+            .resize(slot_cap, REALM_OVERRIDE_NONE);
+    }
+    let cap = inner.nodes.len().saturating_add(16);
+    let mut stack_buf = [NodeId::new(0); 64];
+    let mut sp = 1usize;
+    stack_buf[0] = root;
+    let mut overflow: Vec<NodeId> = Vec::new();
+    let mut steps = 0usize;
+    let mut added_src = 0u32;
+    let mut removed_dst = 0u32;
+    let mut any_changed = false;
+
+    while let Some(cur) = if let Some(n) = overflow.pop() {
+        Some(n)
+    } else if sp > 0 {
+        sp -= 1;
+        Some(stack_buf[sp])
+    } else {
+        None
+    } {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        let idx = cur.index();
+        if idx >= slot_cap || inner.generations[idx] != cur.generation() {
+            continue;
+        }
+        let (first_child, next_sib_push, tc_opt) = {
+            let Some(node) = inner.nodes[idx].as_ref() else {
+                continue;
+            };
+            let tc = if has_tmpl {
+                match &node.data {
+                    NodeData::Element {
+                        template_contents, ..
+                    } => *template_contents,
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (
+                node.first_child,
+                if cur == root { None } else { node.next_sibling },
+                tc,
+            )
+        };
+
+        let slot = &mut inner.fast_aux.node_realm_overrides[idx];
+        let existing = *slot;
+        if existing == REALM_OVERRIDE_NONE {
+            *slot = src_rid;
+            inner.fast_aux.node_realm_override_count += 1;
+            added_src = added_src.saturating_add(1);
+            any_changed = true;
+        } else if existing == dst_rid {
+            *slot = REALM_OVERRIDE_NONE;
+            inner.fast_aux.node_realm_override_count -= 1;
+            removed_dst = removed_dst.saturating_add(1);
+            any_changed = true;
+        }
+
+        if let Some(ns) = next_sib_push {
+            if sp < stack_buf.len() {
+                stack_buf[sp] = ns;
+                sp += 1;
+            } else {
+                overflow.push(ns);
+            }
+        }
+        if has_shadow && let Some(&sr) = inner.shadow_roots_by_host.get(&cur) {
+            if sp < stack_buf.len() {
+                stack_buf[sp] = sr;
+                sp += 1;
+            } else {
+                overflow.push(sr);
+            }
+        }
+        if let Some(tc) = tc_opt {
+            if sp < stack_buf.len() {
+                stack_buf[sp] = tc;
+                sp += 1;
+            } else {
+                overflow.push(tc);
+            }
+        }
+        if let Some(fc) = first_child {
+            if sp < stack_buf.len() {
+                stack_buf[sp] = fc;
+                sp += 1;
+            } else {
+                overflow.push(fc);
+            }
+        }
+    }
+
+    if added_src > 0 {
+        inner.fast_aux.inc_realm_ref_by(src_rid, added_src);
+    }
+    if removed_dst > 0 {
+        inner.fast_aux.dec_realm_ref_by(dst_rid, removed_dst);
+    }
+    if inner.fast_aux.node_realm_override_count == 0 {
+        inner.fast_aux.node_realm_overrides.clear();
+    }
+    if any_changed {
+        inner.fast_aux.realm_gen = inner.fast_aux.realm_gen.wrapping_add(1);
+    }
+}
+
+#[inline]
+pub(in super::super) fn note_orphan_attach_inner(inner: &mut DomTreeInner, parent_id: NodeId) {
+    let dst_root = aux_root_of(inner, parent_id);
+    if dst_root != inner.document && !inner.subdoc_roots.contains(&dst_root) {
+        inner.fast_aux.detached_orphan_attach_gen =
+            inner.fast_aux.detached_orphan_attach_gen.wrapping_add(1);
+    }
+}
+
+#[inline]
+pub(in super::super) fn on_node_detached(
+    inner: &mut DomTreeInner,
+    node_id: NodeId,
+    parent_id: NodeId,
+) {
+    shadow::on_shadow_anc_node_detached(inner, parent_id, node_id);
+    if inner.fast_aux.root_default_realms.is_empty() {
+        return;
+    }
+    let src_rid = root_default_realm_of(inner, parent_id);
+    if src_rid != 0 {
+        inner.fast_aux.set_root_realm(node_id, src_rid);
+    }
+}
+
+#[inline]
+pub(in super::super) fn on_template_detached(
+    inner: &mut DomTreeInner,
+    contents_id: NodeId,
+    host_id: NodeId,
+) {
+    if inner.fast_aux.root_default_realms.is_empty() {
+        return;
+    }
+    let src_rid = root_default_realm_of(inner, host_id);
+    if src_rid != 0 {
+        inner.fast_aux.set_root_realm(contents_id, src_rid);
+    }
+}
+
+#[inline]
+pub(in super::super) fn on_nodes_detached(
+    inner: &mut DomTreeInner,
+    nodes: &[NodeId],
+    parent_id: NodeId,
+) {
+    shadow::on_shadow_anc_nodes_detached(inner, parent_id, nodes);
+    if nodes.is_empty() || inner.fast_aux.root_default_realms.is_empty() {
+        return;
+    }
+    let src_rid = root_default_realm_of(inner, parent_id);
+    if src_rid != 0 {
+        for &id in nodes {
+            inner.fast_aux.set_root_realm(id, src_rid);
+        }
+    }
+}
+
+#[inline]
+pub(in super::super) fn on_node_attached(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    child_id: NodeId,
+    connected: bool,
+) {
+    shadow::on_shadow_anc_node_attached(inner, parent_id, child_id);
+    let has_realms = !inner.fast_aux.root_default_realms.is_empty();
+    if connected && !has_realms {
+        return;
+    }
+    let dst_root = if !connected || has_realms {
+        aux_root_of(inner, parent_id)
+    } else {
+        inner.document
+    };
+    if !connected && dst_root != inner.document && !inner.subdoc_roots.contains(&dst_root) {
+        inner.fast_aux.detached_orphan_attach_gen =
+            inner.fast_aux.detached_orphan_attach_gen.wrapping_add(1);
+    }
+    if has_realms {
+        let src_rid = inner.fast_aux.remove_root_realm(child_id);
+        let dst_rid = inner.fast_aux.root_default_realm_fast(dst_root);
+        if src_rid != dst_rid {
+            materialize_cross_realm_subtree(inner, child_id, src_rid, dst_rid);
+        }
+    }
+}
+
+#[inline]
+pub(in super::super) fn on_nodes_attached(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    children: &[NodeId],
+    connected: bool,
+) {
+    if children.is_empty() {
+        return;
+    }
+    shadow::on_shadow_anc_nodes_attached(inner, parent_id, children);
+    let has_realms = !inner.fast_aux.root_default_realms.is_empty();
+    if connected && !has_realms {
+        return;
+    }
+    let dst_root = aux_root_of(inner, parent_id);
+    if !connected && dst_root != inner.document && !inner.subdoc_roots.contains(&dst_root) {
+        inner.fast_aux.detached_orphan_attach_gen =
+            inner.fast_aux.detached_orphan_attach_gen.wrapping_add(1);
+    }
+    if has_realms {
+        let dst_rid = inner.fast_aux.root_default_realm_fast(dst_root);
+        for &cid in children {
+            let src_rid = inner.fast_aux.remove_root_realm(cid);
+            if src_rid != dst_rid {
+                materialize_cross_realm_subtree(inner, cid, src_rid, dst_rid);
+            }
+        }
+    }
+}
+
+#[inline]
+pub(in super::super) fn on_detached_fast_reparent(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    child_id: NodeId,
+    old_parent: Option<NodeId>,
+) {
+    if let Some(op) = old_parent {
+        on_node_detached(inner, child_id, op);
+    }
+    on_node_attached(inner, parent_id, child_id, false);
+}
+
+#[inline]
+pub(in super::super) fn on_fragment_spliced(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    frag_id: NodeId,
+    first_k: NodeId,
+    connected: bool,
+) {
+    shadow::on_shadow_anc_fragment_spliced(inner, parent_id, frag_id);
+    let has_realms = !inner.fast_aux.root_default_realms.is_empty();
+    if connected && !has_realms {
+        return;
+    }
+    let dst_root = aux_root_of(inner, parent_id);
+    if !connected && dst_root != inner.document && !inner.subdoc_roots.contains(&dst_root) {
+        inner.fast_aux.detached_orphan_attach_gen =
+            inner.fast_aux.detached_orphan_attach_gen.wrapping_add(1);
+    }
+    if has_realms {
+        let src_rid = root_default_realm_of(inner, frag_id);
+        let dst_rid = inner.fast_aux.root_default_realm_fast(dst_root);
+        if src_rid != dst_rid {
+            let mut kids = Vec::new();
+            let mut cur = Some(first_k);
+            let cap = inner.nodes.len();
+            while let Some(k) = cur {
+                if kids.len() >= cap {
+                    break;
+                }
+                kids.push(k);
+                cur = inner
+                    .nodes
+                    .get(k.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|n| n.next_sibling);
+            }
+            for k in kids {
+                materialize_cross_realm_subtree(inner, k, src_rid, dst_rid);
+            }
+        }
+    }
+}
+
+#[inline]
+pub(in super::super) fn on_text_replaced(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    detached: &[NodeId],
+    inserted: bool,
+    connected: bool,
+) {
+    if !detached.is_empty() && !inner.fast_aux.root_default_realms.is_empty() {
+        on_nodes_detached(inner, detached, parent_id);
+    }
+    if inserted && !connected {
+        note_orphan_attach_inner(inner, parent_id);
+    }
+}
+
+#[inline]
+pub(in super::super) fn on_node_freed_realm(inner: &mut DomTreeInner, id: NodeId) {
+    if !inner.fast_aux.root_default_realms.is_empty() {
+        inner.fast_aux.remove_root_realm(id);
+    }
+    if inner.fast_aux.node_realm_override_count != 0 {
+        inner.fast_aux.remove_node_override(id);
+    }
+}
+
+impl DomReadView<'_> {
+    #[inline(always)]
+    pub fn detached_orphan_attach_gen(&self) -> u64 {
+        self.0.fast_aux.detached_orphan_attach_gen
+    }
+
+    #[inline(always)]
+    pub fn shadow_host_single(&self) -> Option<NodeId> {
+        (self.0.shadow_roots_by_host.len() == 1)
+            .then(|| *self.0.shadow_roots_by_host.keys().next().unwrap())
+    }
+
+    #[inline(always)]
+    pub fn has_any_dom_realms(&self) -> bool {
+        !self.0.fast_aux.root_default_realms.is_empty()
+            || self.0.fast_aux.node_realm_override_count != 0
+    }
+
+    #[inline(always)]
+    pub fn has_node_realm_overrides(&self) -> bool {
+        self.0.fast_aux.node_realm_override_count != 0
+    }
+
+    #[inline(always)]
+    pub fn realm_ref_count(&self, rid: u32) -> u32 {
+        self.0
+            .fast_aux
+            .realm_ref_counts
+            .get(&rid)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline(always)]
+    pub fn root_default_realm(&self, root: NodeId) -> u32 {
+        self.0.fast_aux.root_default_realm_fast(root)
+    }
+
+    #[inline]
+    pub fn effective_node_realm_with_root(&self, id: NodeId, root: NodeId) -> u32 {
+        let idx = id.index();
+        if self.0.fast_aux.node_realm_override_count != 0
+            && self.0.generations.get(idx).copied() == Some(id.generation())
+            && let Some(rid) = self.0.fast_aux.get_node_override_slot(idx)
+        {
+            return rid;
+        }
+        self.0.fast_aux.root_default_realm_fast(root)
+    }
+
+    #[inline]
+    pub fn effective_node_realm(&self, id: NodeId) -> u32 {
+        if !self.has_any_dom_realms() {
+            return 0;
+        }
+        let idx = id.index();
+        if self.0.fast_aux.node_realm_override_count != 0
+            && self.0.generations.get(idx).copied() == Some(id.generation())
+            && let Some(rid) = self.0.fast_aux.get_node_override_slot(idx)
+        {
+            return rid;
+        }
+        if self.0.fast_aux.root_default_realms.is_empty() || self.get(id).is_none() {
+            return 0;
+        }
+        let root = aux_root_of(&self.0, id);
+        self.0.fast_aux.root_default_realm_fast(root)
+    }
+
+    #[inline]
+    pub fn has_parent_or_host(&self, id: NodeId) -> bool {
+        let Some(node) = self.get(id) else {
+            return false;
+        };
+        node.parent.is_some()
+            || (!self.0.shadow_roots.is_empty() && self.0.shadow_roots.contains_key(&id))
+            || (!self.0.template_hosts_by_contents.is_empty()
+                && self.0.template_hosts_by_contents.contains_key(&id))
+    }
+}
+
+impl DomTree {
+    /// Single-borrow stamp `(mutate_gen, realm_gen, has_node_realm_overrides)`
+    /// for live `HTMLCollection` Rust fast-cache validation.
+    #[inline]
+    pub fn hc_fast_stamp(&self) -> (u64, u64, bool) {
+        let inner = self.inner.borrow();
+        (
+            inner.mutate_gen,
+            inner.fast_aux.realm_gen,
+            inner.fast_aux.node_realm_override_count != 0,
+        )
+    }
+
+    /// Stamp creation realm `rid` onto `root_id`'s owned subtree in O(1) when
+    /// `root_id` is a tree root (with `include_root`) or sits under a tree root
+    /// whose default realm already equals `rid` and no sparse overrides exist.
+    pub fn stamp_subtree_realm(&self, root_id: NodeId, rid: u32, include_root: bool) {
+        if rid == 0 {
+            return;
+        }
+        let mut inner = self.inner.borrow_mut();
+        if !dirty_bits::is_live_slot(&inner, root_id) {
+            return;
+        }
+        let tree_root = aux_root_of(&inner, root_id);
+        if include_root && root_id == tree_root {
+            inner.fast_aux.set_root_realm(root_id, rid);
+            if inner.fast_aux.node_realm_override_count != 0 {
+                let ids = collect_owned_subtree_ids(&inner, root_id, true);
+                for id in ids {
+                    inner.fast_aux.remove_node_override(id);
+                }
+            }
+            return;
+        }
+        let root_rid = inner.fast_aux.root_default_realm_fast(tree_root);
+        if !include_root && root_rid == rid {
+            if inner.fast_aux.node_realm_override_count == 0 {
+                return;
+            }
+            let ids = collect_owned_subtree_ids(&inner, root_id, false);
+            for id in ids {
+                inner.fast_aux.remove_node_override(id);
+            }
+            return;
+        }
+        let ids = collect_owned_subtree_ids(&inner, root_id, include_root);
+        for id in ids {
+            if rid == root_rid {
+                inner.fast_aux.remove_node_override(id);
+            } else {
+                inner.fast_aux.set_node_override(id, rid);
+            }
+        }
+    }
+
+    /// Record creation realm `rid` for a single node `id` in `DomFastAux`.
+    pub fn set_node_realm(&self, id: NodeId, rid: u32) {
+        if rid == 0 {
+            return;
+        }
+        let mut inner = self.inner.borrow_mut();
+        if !dirty_bits::is_live_slot(&inner, id) {
+            return;
+        }
+        let tree_root = aux_root_of(&inner, id);
+        if id == tree_root {
+            let is_leaf = inner
+                .nodes
+                .get(id.index())
+                .and_then(Option::as_ref)
+                .is_some_and(|n| {
+                    n.first_child.is_none()
+                        && !matches!(
+                            n.data,
+                            NodeData::Element {
+                                template_contents: Some(_),
+                                ..
+                            }
+                        )
+                })
+                && !inner.shadow_roots_by_host.contains_key(&id);
+            if is_leaf {
+                inner.fast_aux.set_root_realm(id, rid);
+                inner.fast_aux.remove_node_override(id);
+                return;
+            }
+        }
+        let root_rid = inner.fast_aux.root_default_realm_fast(tree_root);
+        if rid == root_rid {
+            inner.fast_aux.remove_node_override(id);
+        } else {
+            inner.fast_aux.set_node_override(id, rid);
+        }
+    }
+
+    /// Bump `detached_orphan_attach_gen` when `parent_id` sits in an orphan
+    /// detached tree (neither main `document` nor an active `subdoc_roots` root).
+    pub fn note_orphan_attach_if_needed(&self, parent_id: NodeId) {
+        let mut inner = self.inner.borrow_mut();
+        if !Self::is_connected_inner(&inner, parent_id) {
+            note_orphan_attach_inner(&mut inner, parent_id);
+        }
+    }
+}

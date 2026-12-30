@@ -138,7 +138,11 @@ fn exec_fast_path_cmd_slow(
 }
 
 #[cfg(test)]
-static C2D_PATH_FAST_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static C2D_PATH_FAST_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static C2D_DRAW_FAST_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
 pub(super) fn exec_fast_path_cmd(
@@ -359,6 +363,8 @@ unsafe extern "C" fn fast_c2d_translate(
     y: f64,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if x.is_finite() && y.is_finite() {
             exec_fast_mat(recv, Some([1.0, 0.0, 0.0, 1.0, x, y]), unsafe { &*options });
@@ -372,6 +378,8 @@ unsafe extern "C" fn fast_c2d_scale(
     y: f64,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if x.is_finite() && y.is_finite() {
             exec_fast_mat(recv, Some([x, 0.0, 0.0, y, 0.0, 0.0]), unsafe { &*options });
@@ -384,6 +392,8 @@ unsafe extern "C" fn fast_c2d_rotate(
     a: f64,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if a.is_finite() {
             let (s, c) = a.sin_cos();
@@ -396,6 +406,8 @@ unsafe extern "C" fn fast_c2d_reset_transform(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         exec_fast_mat(recv, None, unsafe { &*options });
     });
@@ -412,6 +424,8 @@ unsafe extern "C" fn fast_c2d_set_transform(
     f: f64,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if !(a.is_finite()
             && b.is_finite()
@@ -762,6 +776,8 @@ unsafe extern "C" fn fast_c2d_fill_rect(
     rh: f64,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if !x.is_finite() || !y.is_finite() || !rw.is_finite() || !rh.is_finite() {
             return;
@@ -790,6 +806,8 @@ unsafe extern "C" fn fast_c2d_clear_rect(
     rh: f64,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if !x.is_finite() || !y.is_finite() || !rw.is_finite() || !rh.is_finite() {
             return;
@@ -861,6 +879,8 @@ unsafe extern "C" fn fast_c2d_fill(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if let Some(c2d_id) = c2d_id_fast(recv)
             && try_fast_fill_native(c2d_id)
@@ -875,6 +895,8 @@ unsafe extern "C" fn fast_c2d_stroke(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if let Some(c2d_id) = c2d_id_fast(recv)
             && try_fast_stroke_native(c2d_id)
@@ -889,6 +911,8 @@ unsafe extern "C" fn fast_c2d_clip(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if let Some(c2d_id) = c2d_id_fast(recv) {
             let _ = with_c2d_native_mut(c2d_id, |ns| {
@@ -907,6 +931,8 @@ unsafe extern "C" fn fast_c2d_save(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if let Some(c2d_id) = c2d_id_fast(recv)
             && try_fast_save_native(c2d_id)
@@ -921,6 +947,8 @@ unsafe extern "C" fn fast_c2d_restore(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         if let Some(c2d_id) = c2d_id_fast(recv)
             && let Some((fill_ch, stroke_ch)) = try_fast_restore_native(c2d_id)

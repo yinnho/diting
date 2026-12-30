@@ -1045,10 +1045,7 @@ impl DomTree {
         {
             return cached_val;
         }
-        let val = inner
-            .shadow_roots
-            .values()
-            .any(|sr| Self::is_connected_inner(&inner, sr.host));
+        let val = shadow::sac_subtree_has_shadow_roots(&inner, inner.document);
         inner.connected_shadow_cache.set(Some((sgen, val)));
         val
     }

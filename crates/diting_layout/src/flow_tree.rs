@@ -28,8 +28,8 @@ use diting_taffy::{
     LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput,
     LayoutPartialTree, Line, NodeId, Point, Rect, RunMode, Size, SizingMode, Style, TaffyError,
     TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
-    compute_flexbox_layout, compute_grid_layout, compute_hidden_layout, compute_leaf_layout,
-    compute_oof_layout, compute_root_layout,
+    compute_flexbox_layout, compute_grid_layout, compute_hidden_layout, compute_oof_layout,
+    compute_root_layout,
 };
 use rustc_hash::FxHashSet;
 
@@ -69,11 +69,11 @@ impl<T> Chunked<T> {
         self.len += 1;
         self.len - 1
     }
-    #[inline]
+    #[inline(always)]
     fn get(&self, i: usize) -> Option<&T> {
         self.chunks.get(i >> CHUNK_SHIFT)?.get(i & CHUNK_MASK)
     }
-    #[inline]
+    #[inline(always)]
     fn get_mut(&mut self, i: usize) -> Option<&mut T> {
         self.chunks
             .get_mut(i >> CHUNK_SHIFT)?
@@ -1047,7 +1047,7 @@ fn normalize_cache_input_node<C>(n: &Node<C>, input: &LayoutInput) -> LayoutInpu
 }
 
 impl<C, M> View<'_, C, M> {
-    #[inline]
+    #[inline(always)]
     fn n(&self, id: NodeId) -> &Node<C> {
         match self
             .tree
@@ -1059,7 +1059,7 @@ impl<C, M> View<'_, C, M> {
             None => missing_live_node(),
         }
     }
-    #[inline]
+    #[inline(always)]
     fn n_mut(&mut self, id: NodeId) -> &mut Node<C> {
         match self
             .tree
@@ -1071,17 +1071,17 @@ impl<C, M> View<'_, C, M> {
             None => missing_live_node(),
         }
     }
-    #[inline]
+    #[inline(always)]
     fn word(&self, id: NodeId) -> Option<&Word<C>> {
         self.tree.words.get(word_index(id)?)?.as_ref()
     }
-    #[inline]
+    #[inline(always)]
     fn word_mut(&mut self, id: NodeId) -> Option<&mut Word<C>> {
         self.tree.words.get_mut(word_index(id)?)?.as_mut()
     }
     /// A full node's style; the default for a word (item-style traits that
     /// have no use for a word's own).
-    #[inline]
+    #[inline(always)]
     fn style_or_default(&self, id: NodeId) -> &Style {
         if word_index(id).is_some() {
             &self.tree.blank
@@ -1109,12 +1109,11 @@ where
     ) -> LayoutOutput {
         // A word is a fixed-size leaf: no cache, no children, no hoisting.
         if let Some(w) = self.word(id) {
-            let (size, pinned) = (w.size, w.pinned);
+            let size = w.size;
             if inputs.run_mode == RunMode::PerformHiddenLayout {
                 return compute_hidden_layout(self, id);
             }
-            let style = StyleRef::word(&self.tree.blank, size, pinned);
-            return compute_leaf_layout(inputs, &style, |_, _| 0.0, |_, _| Size::ZERO);
+            return round::compute_word_leaf(inputs, size);
         }
         if inputs.available_space.width == AvailableSpace::MaxContent
             && !self.tree.min_as_max.is_empty()
@@ -1171,18 +1170,18 @@ where
 pub struct ChildIter<'a>(std::slice::Iter<'a, NodeId>);
 impl Iterator for ChildIter<'_> {
     type Item = NodeId;
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<NodeId> {
         self.0.next().copied()
     }
-    #[inline]
+    #[inline(always)]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.0.size_hint()
     }
 }
 impl ExactSizeIterator for ChildIter<'_> {}
 impl DoubleEndedIterator for ChildIter<'_> {
-    #[inline]
+    #[inline(always)]
     fn next_back(&mut self) -> Option<NodeId> {
         self.0.next_back().copied()
     }
@@ -1202,21 +1201,21 @@ where
         = ChildIter<'a>
     where
         Self: 'a;
-    #[inline]
+    #[inline(always)]
     fn child_ids(&self, parent: NodeId) -> ChildIter<'_> {
         if word_index(parent).is_some() {
             return ChildIter([].iter());
         }
         ChildIter(self.n(parent).children.iter())
     }
-    #[inline]
+    #[inline(always)]
     fn child_count(&self, parent: NodeId) -> usize {
         if word_index(parent).is_some() {
             return 0;
         }
         self.n(parent).children.len()
     }
-    #[inline]
+    #[inline(always)]
     fn get_child_id(&self, parent: NodeId, index: usize) -> NodeId {
         self.n(parent).children[index]
     }
@@ -1259,7 +1258,7 @@ where
     fn set_unrounded_layout(&mut self, id: NodeId, layout: &Layout) {
         let needs_mark = match self.word_mut(id) {
             Some(w) => {
-                if layout_bits_eq(&w.unrounded, layout) {
+                if !w.round_dirty && layout_bits_eq(&w.unrounded, layout) {
                     false
                 } else {
                     w.unrounded = *layout;
@@ -1268,11 +1267,14 @@ where
             }
             None => {
                 let n = self.n_mut(id);
-                if layout_bits_eq(&n.unrounded, layout) {
+                if n.round_subtree_dirty {
+                    n.unrounded = *layout;
+                    false
+                } else if layout_bits_eq(&n.unrounded, layout) {
                     false
                 } else {
                     n.unrounded = *layout;
-                    !n.round_subtree_dirty
+                    true
                 }
             }
         };

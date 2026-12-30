@@ -284,6 +284,7 @@ pub struct DomDetachedHtmlResult {
     pub dt: Option<[String; 3]>,
     pub quirks: bool,
     pub detached: Vec<i32>,
+    pub has_details: bool,
 }
 
 /// Typed result of `DOMParser` / iframe detached strict XML parsing.

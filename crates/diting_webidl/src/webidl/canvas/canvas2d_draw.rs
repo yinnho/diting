@@ -222,7 +222,16 @@ webidl_cb!(fn cb_c2d_resize(scope, global, args) {
     init_c2d_state(scope, global, args.this(), w, h, false);
 });
 
-webidl_cb!(fn cb_c2d_path_fwd(scope, args) -> Option<()> {
+#[cfg(test)]
+pub(super) static C2D_PATH_SLOW_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static C2D_DRAW_SLOW_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+webidl_cb!(pub(super) fn cb_c2d_path_fwd(scope, args) -> Option<()> {
+    #[cfg(test)]
+    C2D_PATH_SLOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let raw_op = args.data().int32_value(scope).unwrap_or(-1);
     let iface = if raw_op >= 0 && (raw_op & 32) != 0 {
         "OffscreenCanvasRenderingContext2D"
@@ -289,7 +298,9 @@ webidl_cb!(fn cb_c2d_path_fwd(scope, args) -> Option<()> {
     });
 });
 
-webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
+webidl_cb!(pub(super) fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
+    #[cfg(test)]
+    C2D_DRAW_SLOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let raw_op = args.data().int32_value(scope).unwrap_or(-1);
     let iface = if raw_op >= 0 && (raw_op & 32) != 0 {
         "OffscreenCanvasRenderingContext2D"

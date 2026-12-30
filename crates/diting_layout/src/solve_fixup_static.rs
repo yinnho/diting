@@ -1193,16 +1193,38 @@ pub(crate) fn collect_candidate_img_nodes(
                 };
                 if let Some(el) = node.as_element() {
                     let tag = el.local.as_str();
-                    if tag == "noscript" && &*el.ns == HTML_NS {
+                    if tag == "img" {
+                        out.push(id);
                         continue;
                     }
-                    if tag == "img"
-                        || (tag == "input"
-                            && node
-                                .get_attribute("type")
-                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")))
+                    if tag == "input" {
+                        if node
+                            .get_attribute("type")
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("image"))
+                        {
+                            out.push(id);
+                        }
+                        continue;
+                    }
+                    // Replaced/raw-text/void subtrees never build HTML `<img>`
+                    // children in `element_build` (skips thousands of `<svg>`
+                    // `<path>`/`<rect>`/`<defs>`/`<style>` nodes in Complex-DOM!).
+                    if matches!(
+                        tag,
+                        "svg"
+                            | "style"
+                            | "script"
+                            | "textarea"
+                            | "canvas"
+                            | "video"
+                            | "audio"
+                            | "iframe"
+                            | "select"
+                            | "br"
+                            | "hr"
+                    ) || (tag == "noscript" && &*el.ns == HTML_NS)
                     {
-                        out.push(id);
+                        continue;
                     }
                     if has_shadows && tag == "slot" && &*el.ns == HTML_NS {
                         pending_slots.push((id, depth));
@@ -1221,8 +1243,13 @@ pub(crate) fn collect_candidate_img_nodes(
                     if csteps > cap {
                         break;
                     }
-                    stack.push((cid, depth + 1));
-                    c = view.get(cid).and_then(|cn| cn.prev_sibling);
+                    let Some(cn) = view.get(cid) else {
+                        break;
+                    };
+                    c = cn.prev_sibling;
+                    if cn.is_element() {
+                        stack.push((cid, depth + 1));
+                    }
                 }
             }
         }

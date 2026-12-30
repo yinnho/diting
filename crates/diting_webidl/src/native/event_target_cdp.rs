@@ -9,7 +9,35 @@
 use v8::Local;
 
 use super::event_target::listeners::{self, EventTypeRef};
-use super::event_target::{current_incumbent, current_iso_world, receiver, s};
+use super::event_target::{current_iso_world, receiver, s};
+
+#[inline]
+fn fast_current_incumbent<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'a, v8::Value> {
+    let cont = scope.get_continuation_preserved_embedder_data();
+    if !crate::dom_wrapper::has_child_iframes(scope) && cont.is_null_or_undefined() {
+        return v8::undefined(scope).into();
+    }
+    let global = scope.get_current_context().global(scope);
+    if cont.is_object() && !cont.is_null() && !cont.strict_equals(global.into()) {
+        return cont;
+    }
+    let pk = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#g:incumbentWindow");
+    global
+        .get_private(scope, pk)
+        .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()))
+        .unwrap_or_else(|| v8::undefined(scope).into())
+}
+
+#[inline]
+fn map_legacy_webkit_on_name(ev_name: &str) -> &str {
+    match ev_name {
+        "webkitanimationend" => "webkitAnimationEnd",
+        "webkitanimationiteration" => "webkitAnimationIteration",
+        "webkitanimationstart" => "webkitAnimationStart",
+        "webkittransitionend" => "webkitTransitionEnd",
+        _ => ev_name,
+    }
+}
 
 pub(crate) fn has_any_listeners<'a>(
     scope: &mut v8::PinScope<'a, '_>,
@@ -65,7 +93,7 @@ pub(crate) fn sync_on_handler_listener<'a>(
         return;
     };
     let inc = if stored.is_function() {
-        current_incumbent(scope)
+        fast_current_incumbent(scope)
     } else {
         v8::undefined(scope).into()
     };
@@ -75,6 +103,58 @@ pub(crate) fn sync_on_handler_listener<'a>(
         0
     };
     listeners::sync_on_handler(scope, target, ev_name, stored, inc, iso_world);
+}
+
+/// Fused incumbent-stamping + Oilpan `F_ON_PROP` sync for `cb_on_set`:
+/// computes `current_incumbent` ONCE (instead of twice), stamps `diting#incumbent`
+/// on `stored` only when a non-undefined incumbent exists, and skips Oilpan work
+/// completely when re-assigning the exact same function with default incumbent
+/// and world 0.
+pub(crate) fn sync_on_handler_and_stamp<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    this: Local<'a, v8::Object>,
+    ev_name: &str,
+    stored: Local<'a, v8::Value>,
+    already_same_fn: bool,
+) {
+    let mapped = map_legacy_webkit_on_name(ev_name);
+    let inc = fast_current_incumbent(scope);
+    let has_inc = !inc.is_undefined();
+    let iso_world = current_iso_world(scope);
+    if already_same_fn && !has_inc && iso_world == 0 {
+        return;
+    }
+    if has_inc && let Ok(ho) = Local::<v8::Object>::try_from(stored) {
+        let pk = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#incumbent");
+        ho.set_private(scope, pk, inc);
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.has_stamped_incumbent.set(true);
+        });
+    }
+    let Some(target) = receiver(scope, this.into()) else {
+        return;
+    };
+    listeners::sync_on_handler(scope, target, mapped, stored, inc, iso_world);
+}
+
+/// Fast Oilpan `F_ON_PROP` clear for `cb_on_set` when assigning `null` /
+/// non-function: skips incumbent/iso-world lookups entirely and returns
+/// immediately when `target` has no Oilpan listener store attached.
+pub(crate) fn clear_on_handler_if_present<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    this: Local<'a, v8::Object>,
+    ev_name: &str,
+) {
+    let Some(target) = receiver(scope, this.into()) else {
+        return;
+    };
+    if listeners::get_store(scope, target).is_none() {
+        return;
+    }
+    let mapped = map_legacy_webkit_on_name(ev_name);
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    listeners::sync_on_handler(scope, target, mapped, nl, undef, 0);
 }
 
 fn is_internal_listener<'a>(scope: &mut v8::PinScope<'a, '_>, cb: Local<'a, v8::Value>) -> bool {

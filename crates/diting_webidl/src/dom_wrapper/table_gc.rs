@@ -5,7 +5,9 @@
 
 #[path = "table_gc_fast.rs"]
 mod fast;
-pub(super) use fast::HotIframeTmplCache;
+pub(super) use fast::{
+    FxIntMap, FxIntSet, HotIframeTmplCache, WatchRootBloom, wrapper_insert_fast,
+};
 pub(crate) use fast::{alloc_dom_node_from_template_ptr, resolve_fast_wrap_template};
 
 thread_local! {
@@ -48,35 +50,8 @@ impl Drop for PooledNodeIds {
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use v8::Local;
-
-/// Minimal non-cryptographic Fx-style hasher for internal `i32` node-ID sets
-/// (avoids SipHash-1-3 overhead during `drain_pending_gc_for_state` sweeps).
-#[derive(Default)]
-struct FxIntHasher(u64);
-
-impl Hasher for FxIntHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        self.0 = h;
-    }
-    #[inline]
-    fn write_i32(&mut self, i: i32) {
-        self.0 = (self.0.rotate_left(5) ^ (i as u32 as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-type FxIntSet = HashSet<i32, BuildHasherDefault<FxIntHasher>>;
 
 use super::table::iframe_fast::with_fast_realm_mut;
 use super::table::{
@@ -117,7 +92,7 @@ fn arm_weak_finalizer(
 }
 
 #[inline]
-fn single_id_after_remove(set: &HashSet<i32>) -> i32 {
+fn single_id_after_remove(set: &FxIntSet) -> i32 {
     match set.len() {
         0 => -1,
         1 => set.iter().next().copied().unwrap_or(-1),
@@ -819,11 +794,12 @@ fn drain_pending_gc_for_state_with_extra(
         };
     }
     let mut deferred_mo: Vec<i32> = Vec::new();
-    let mut checked_roots: FxIntSet = HashSet::with_capacity_and_hasher(
-        (pending.len() + watches.len()).min(4096),
-        BuildHasherDefault::default(),
-    );
-    let mut roots_to_free: Vec<diting_dom::NodeId> = Vec::new();
+    let mut checked_roots_pool =
+        fast::PooledCheckedRoots::take((pending.len() + watches.len()).min(4096));
+    let checked_roots = &mut checked_roots_pool.0;
+    let mut roots_to_free_pool = PooledNodeIds::take((pending.len() + watches.len()).min(2048));
+    let roots_to_free = &mut roots_to_free_pool.0;
+    let mut first_non_leaf_idx: Option<usize> = None;
     let mut cr_buf: Vec<i32> = Vec::new();
     {
         let view = dom_tree.read_view();
@@ -841,20 +817,18 @@ fn drain_pending_gc_for_state_with_extra(
         let cur_attach_epoch = view.detached_orphan_attach_gen();
         let watch_fast_ok = mo_pinned.is_none() && !has_cr;
         for w in watches {
-            if w.root < 0
-                || w.root == doc_nid
-                || tbl.is_iframe_root(w.root)
-                || !checked_roots.insert(w.root)
-            {
+            if w.root < 0 || w.root == doc_nid || tbl.is_iframe_root(w.root) {
                 continue;
             }
             let root_id = diting_dom::NodeId::new(w.root as u32);
             let start = w.start as usize;
             let end = start.saturating_add(w.len as usize).min(watch_nids.len());
             let Some(root_node) = view.get(root_id) else {
+                tbl.clear_dead_weak(w.root);
                 for &wnid in &watch_nids[start..end] {
                     tbl.clear_dead_weak(wnid);
                 }
+                checked_roots.insert(w.root);
                 continue;
             };
             let is_frag_or_doc = matches!(
@@ -868,6 +842,10 @@ fn drain_pending_gc_for_state_with_extra(
             {
                 continue;
             }
+            if !checked_roots.insert(w.root) {
+                continue;
+            }
+            let has_children = root_node.first_child.is_some();
             if watch_fast_ok && w.wrap_epoch == cur_wrap_epoch && w.attach_epoch == cur_attach_epoch
             {
                 // `watch_nids[start..end]` holds every wrapper that existed in
@@ -893,10 +871,14 @@ fn drain_pending_gc_for_state_with_extra(
                 }
                 if !any_live {
                     tbl.remove_doc_root_nid(w.root);
+                    if has_children && first_non_leaf_idx.is_none() {
+                        first_non_leaf_idx = Some(roots_to_free.len());
+                    }
                     roots_to_free.push(root_id);
                 }
                 continue;
             }
+            let before = roots_to_free.len();
             let _ = check_subtree_and_queue_free(
                 &mut tbl,
                 &view,
@@ -908,16 +890,22 @@ fn drain_pending_gc_for_state_with_extra(
                 true,
                 has_cr,
                 &mut cr_buf,
-                &mut roots_to_free,
+                roots_to_free,
                 &mut deferred_mo,
             );
+            if has_children && first_non_leaf_idx.is_none() && roots_to_free.len() > before {
+                first_non_leaf_idx = Some(before);
+            }
         }
         let effective_arm = arm_survivors || !tbl.pending_gc.sentinel_armed.get();
         let mut requeue_unarmed: Vec<i32> = Vec::new();
         let mut last_parent: i32 = -1;
         let mut last_root: i32 = -1;
         for nid in pending {
-            if nid < 0 {
+            if nid < 0
+                || tbl.is_strong_ref(nid)
+                || (!checked_roots.is_empty() && checked_roots.contains(&nid))
+            {
                 continue;
             }
             let id = diting_dom::NodeId::new(nid as u32);
@@ -986,6 +974,7 @@ fn drain_pending_gc_for_state_with_extra(
             if !checked_roots.insert(root) || root == doc_nid || tbl.is_iframe_root(root) {
                 continue;
             }
+            let before = roots_to_free.len();
             let handled = check_subtree_and_queue_free(
                 &mut tbl,
                 &view,
@@ -997,9 +986,17 @@ fn drain_pending_gc_for_state_with_extra(
                 effective_arm,
                 has_cr,
                 &mut cr_buf,
-                &mut roots_to_free,
+                roots_to_free,
                 &mut deferred_mo,
             );
+            if first_non_leaf_idx.is_none()
+                && roots_to_free.len() > before
+                && view
+                    .get(diting_dom::NodeId::new(root as u32))
+                    .is_some_and(|n| n.first_child.is_some())
+            {
+                first_non_leaf_idx = Some(before);
+            }
             if !handled && !effective_arm {
                 requeue_unarmed.push(root);
             }
@@ -1016,7 +1013,15 @@ fn drain_pending_gc_for_state_with_extra(
     if !extra_roots.is_empty() {
         roots_to_free.append(extra_roots);
     }
-    let freed_any = finish_bulk_free_and_cleanup(state, &dom_tree, &roots_to_free);
+    if roots_to_free.len() >= 2
+        && roots_to_free.len() < 4
+        && let Some(idx) = first_non_leaf_idx
+        && idx > 0
+        && idx < roots_to_free.len()
+    {
+        roots_to_free.swap(0, idx);
+    }
+    let freed_any = finish_bulk_free_and_cleanup(state, &dom_tree, roots_to_free);
     if !deferred_mo.is_empty() {
         let tbl = state.dom_wrappers.borrow();
         if let Ok(mut mo_q) = tbl.deferred_mo_gc.try_borrow_mut() {

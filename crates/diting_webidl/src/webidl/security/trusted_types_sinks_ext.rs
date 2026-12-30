@@ -228,13 +228,27 @@ fn tt_drop_script_trust_slow(
     val: Local<'_, v8::Value>,
 ) {
     let slot_v = unpack_tt_slot(scope, data_v);
-    let Some(orig) = read_patch_slot(scope, slot_v).and_then(as_fn) else {
+    let cur_g = scope.get_current_context().global(scope);
+    let top_g = if crate::dom_wrapper::has_child_iframes(scope) {
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur_g)
+            .unwrap_or(cur_g)
+    } else {
+        cur_g
+    };
+    let orig = if cur_g.strict_equals(top_g.into()) {
+        read_patch_slot(scope, slot_v).and_then(as_fn)
+    } else if let Some(top_ctx) = top_g.get_creation_context(scope) {
+        let tscope = &mut v8::ContextScope::new(scope, top_ctx);
+        read_patch_slot(tscope, slot_v).and_then(as_fn)
+    } else {
+        None
+    };
+    let Some(orig) = orig else {
         return;
     };
     let drop_trust = !is_skip_attr_tt_check() && is_script_element(scope, this);
     if drop_trust {
-        let global = scope.get_current_context().global(scope);
-        let _ = tt_sink_flags(scope, global);
+        let _ = tt_sink_flags(scope, top_g);
         let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
         let _ = this.delete_private(scope, pk);
         let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
@@ -278,6 +292,16 @@ fn fast_tt_node_text_content_set_slow(
     tt_drop_script_trust_slow(scope, recv, opts.data, val);
 }
 
+#[cfg(test)]
+pub(crate) static TT_TC_FAST_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static TT_TC_FAST_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static TT_TC_SLOW_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 // SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles and a
 // non-null `FastApiCallbackOptions` pointer for the duration of the call.
 unsafe extern "C" fn fast_tt_node_text_content_set(
@@ -285,6 +309,8 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    TT_TC_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
         let opts = unsafe { &*options };
@@ -302,7 +328,9 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
                 let isolate = unsafe { opts.isolate_unchecked() };
                 let mut buf = [0u8; 256];
                 let mut ibuf = [0u8; 16];
-                let text_opt: Option<&str> = if let Ok(s) = Local::<v8::String>::try_from(val) {
+                let text_opt: Option<&str> = if val.is_null_or_undefined() {
+                    Some("")
+                } else if let Ok(s) = Local::<v8::String>::try_from(val) {
                     crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
                 } else if let Ok(iv) = Local::<v8::Int32>::try_from(val) {
                     Some(crate::dom_core::mutate::fmt_i32_ascii(
@@ -333,15 +361,18 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
                         {
                             return false;
                         }
-                        c.set_element_text_fast_checked(
+                        crate::webidl::dom::domcore_node::try_set_element_text_or_noop(
+                            c,
                             dom,
                             h,
                             nid,
+                            tid,
                             text_str,
                             is_live,
                             false,
                             detached_text,
                         )
+                        .0
                     };
                     let ok = if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(isolate)
                         && !fp.realm_state.get().is_null()
@@ -386,6 +417,8 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
                 }
             }
         }
+        #[cfg(test)]
+        TT_TC_FAST_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         fast_tt_node_text_content_set_slow(recv, val, opts);
     });
 }
@@ -412,7 +445,18 @@ webidl_cb!(
     /// directly via `node_text_content_set_elem_packed` (zero `args.data()`,
     /// zero double wrapper unpack).
     pub(crate) fn cb_tt_node_text_content_set(scope, args) {
+        #[cfg(test)]
+        TT_TC_SLOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let this = args.this();
+        if crate::dom_wrapper::has_child_iframes(scope) {
+            crate::webidl::dom::domcore_elem_mut::maybe_install_child_node_tc_fast(
+                scope,
+                this,
+                args.data(),
+                cb_tt_node_text_content_set,
+                &FAST_TT_NODE_TEXT_CONTENT_SET,
+            );
+        }
         if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
             .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
             && (brand & DOM_BRAND_ELEMENT) != 0

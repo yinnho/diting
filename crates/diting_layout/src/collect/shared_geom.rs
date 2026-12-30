@@ -172,7 +172,9 @@ fn collect_geometry_shared_inner<'a>(
     }
 
     let (mut cur_offset, mut cur_raw_offset) = (offset, raw_offset);
-    let (mut t_lin, mut t_tr) = ((1.0f32, 0.0f32, 0.0f32, 1.0f32), (0.0f32, 0.0f32));
+    let mut t_lin = (1.0f32, 0.0f32, 0.0f32, 1.0f32);
+    let mut t_tr = (0.0f32, 0.0f32);
+    let mut has_xf = false;
     let dom_style = match prefetched {
         Some((_, s)) => s,
         None => dom_opt.and_then(|d| shared_style(cx.styles, &d)),
@@ -180,6 +182,7 @@ fn collect_geometry_shared_inner<'a>(
     if let Some(t) = dom_style.and_then(|s| s.effective_transform()) {
         t_tr = (resolve_t_len(t.tx, size.0), resolve_t_len(t.ty, size.1));
         t_lin = (t.a, t.b, t.c, t.d);
+        has_xf = t_lin != (1.0f32, 0.0, 0.0, 1.0) || t_tr != (0.0f32, 0.0);
     }
     if dy != 0.0 {
         cur_offset.1 += dy;
@@ -231,7 +234,7 @@ fn collect_geometry_shared_inner<'a>(
             width: size.0,
             height: size.1 - strut_pad,
         };
-        if t_lin != (1.0f32, 0.0, 0.0, 1.0) || t_tr != (0.0f32, 0.0) {
+        if has_xf {
             let origin = |l: diting_css::Length, basis: f32| match l {
                 diting_css::Length::Px(v) => v,
                 diting_css::Length::Percent(p) => p / 100.0 * basis,
@@ -324,7 +327,7 @@ fn collect_geometry_shared_inner<'a>(
         });
     }
 
-    if cx.compute_ink {
+    if cx.compute_ink && node_ctx.is_some() {
         let fold_ink = |out_ink: &mut (f32, f32), text: &str, fs: f32, lh: f32, wrap: f32| {
             let mapped = if xf.is_diagonal() {
                 let wrap_at = if wrap.is_finite() {
@@ -405,7 +408,9 @@ fn collect_geometry_shared_inner<'a>(
                     || s.clips_descendants()
                     || s.position == Some(PositionMode::Sticky)
             }
-        } || dom_opt.is_some_and(|d| is_table_row_group(cx.dom_view, d));
+        } || (cx.has_any_table
+            && dom_opt.is_some_and(|d| is_table_row_group(cx.dom_view, d)));
+
         // Fast path: scan for non-zero z-index, table-row-group, or out-of-order
         // paint levels (plain=0, floated=1, z=0 positioned=2). Cache the first
         // 16 scanned children's `(dom, style)` on the stack to eliminate duplicate
@@ -437,7 +442,8 @@ fn collect_geometry_shared_inner<'a>(
                 if i < prefetch_buf.len() {
                     prefetch_buf[i] = Some((child_dom, dom_style_pref));
                 }
-                if child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d)) {
+                if cx.has_any_table && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d))
+                {
                     first_special = Some((i, max_lvl));
                     break;
                 }
@@ -512,7 +518,10 @@ fn collect_geometry_shared_inner<'a>(
                     .or_else(|| pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child));
                 let mut positioned = child_style.is_some_and(is_positioned_style);
                 let mut member_z_override: Option<i32> = None;
-                if !positioned && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d)) {
+                if !positioned
+                    && cx.has_any_table
+                    && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d))
+                {
                     let (mut any_pos, mut max_z, mut min_z) = (false, 0i32, 0i32);
                     for &m in cx.taffy_tree.children_slice(child) {
                         if let Some(s) =

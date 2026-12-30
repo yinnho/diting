@@ -1,6 +1,9 @@
 //! Native WebIDL iframe `location`, `history`, and cross-origin Proxy.
 //! Split partner of `iframe_doc_d1n.rs` and `iframe_win_d1n.rs`.
 
+#[path = "iframe_loc_fast.rs"]
+mod iframe_loc_fast;
+
 pub(crate) use super::iframe_origin::{
     compute_iframe_coi, find_named_child_frame, is_ascii_digits, is_same_origin_domain_windows,
     is_same_origin_frame, is_same_origin_with_host, is_xo_allowed, parent_frame_el,
@@ -80,10 +83,7 @@ pub(crate) fn page_origin(
     let du = crate::document::document_url(scope)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "about:blank".to_string());
-    parse_url_obj(scope, global, &du, None)
-        .and_then(|u| get_prop(scope, u, "origin"))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| fallback.to_string())
+    iframe_loc_fast::parse_url_cached_origin(&du).unwrap_or_else(|| fallback.to_string())
 }
 
 fn unwrap_incumbent_obj<'s>(
@@ -441,40 +441,6 @@ pub(crate) fn parse_target_origin_arg(
     None
 }
 
-fn frame_loc_field(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    win: Local<'_, v8::Object>,
-    field: &str,
-) -> String {
-    let u = get_prop(scope, win, "_url")
-        .filter(|v| v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "about:blank".to_string());
-    if field == "origin"
-        && frame_el_of_win(scope, win).is_some_and(|fe| is_sandboxed_opaque(scope, fe))
-    {
-        return "null".to_string();
-    }
-    if u == "about:srcdoc" {
-        return match field {
-            "href" => "about:srcdoc".to_string(),
-            "origin" => page_origin(scope, global, ""),
-            "protocol" => "about:".to_string(),
-            "pathname" => "srcdoc".to_string(),
-            _ => String::new(),
-        };
-    }
-    if let Some(p) = parse_url_obj(scope, global, &u, None) {
-        return prop_str_lossy(scope, p, field).unwrap_or_default();
-    }
-    match field {
-        "href" => u,
-        "pathname" => "/".to_string(),
-        _ => String::new(),
-    }
-}
-
 pub(crate) fn frame_loc_navigate(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -604,15 +570,30 @@ pub(crate) fn frame_loc_navigate(
     set_prop_str(scope, win, "_url", &next);
 }
 
-// data: [win, iframeEl, op]
+// data: 2-internal-field (win, op) for getters 0..=8, or [win, iframeEl, op] for setters 9..=16 & 17
 // op: 0=href, 1=origin, 2=protocol, 3=host, 4=hostname, 5=port, 6=pathname, 7=search, 8=hash,
 //     9=set href, 10=set protocol, 11=set host, 12=set hostname, 13=set port,
-//     14=set pathname, 15=set search, 16=set hash
-webidl_cb!(fn cb_frame_loc_acc(scope, global, args, mut rv) -> Option<()> {
-    let cfg = read_patch_slot(scope, args.data()).and_then(as_arr)?;
+//     14=set pathname, 15=set search, 16=set hash, 17=ancestorOrigins
+webidl_cb!(fn cb_frame_loc_acc(scope, args, mut rv) -> Option<()> {
+    let data = args.data();
+    if let Some((win, op)) = iframe_loc_fast::read_loc_getter_slot(scope, data) {
+        rv.set(iframe_loc_fast::frame_loc_field_v8(scope, win, op).into());
+        return None;
+    }
+    let cfg = as_arr(data).or_else(|| read_patch_slot(scope, data).and_then(as_arr))?;
     let win = idx_obj(scope, cfg, 0)?;
-    let iframe_el = idx_obj(scope, cfg, 1);
     let op = idx_i32(scope, cfg, 2).unwrap_or(-1);
+    if (0..=8).contains(&op) {
+        rv.set(iframe_loc_fast::frame_loc_field_v8(scope, win, op).into());
+        return None;
+    }
+    let global = scope.get_current_context().global(scope);
+    if op == 17 {
+        let ao = super::iframe_xo_parity::build_frame_ancestor_origins_list(scope, global, win);
+        rv.set(ao.into());
+        return None;
+    }
+    let iframe_el = idx_obj(scope, cfg, 1);
     if op == 9 {
         let raw = args.get(0).to_rust_string_lossy(scope);
         frame_loc_navigate(scope, global, win, iframe_el, &raw);
@@ -639,7 +620,7 @@ webidl_cb!(fn cb_frame_loc_acc(scope, global, args, mut rv) -> Option<()> {
             );
             return None;
         }
-        let cur_href = frame_loc_field(scope, global, win, "href");
+        let cur_href = iframe_loc_fast::frame_loc_href_rust(scope, win);
         let next_href = if let Some(u) = parse_url_obj(scope, global, &cur_href, None) {
             let pk = v8_str(scope, part);
             let vv = if part == "hash" {
@@ -654,49 +635,30 @@ webidl_cb!(fn cb_frame_loc_acc(scope, global, args, mut rv) -> Option<()> {
             cur_href
         };
         frame_loc_navigate(scope, global, win, iframe_el, &next_href);
-        return None;
     }
-    if op == 17 {
-        let ao = super::iframe_xo_parity::build_frame_ancestor_origins_list(scope, global, win);
-        rv.set(ao.into());
-        return None;
-    }
-    let field = match op {
-        0 => "href",
-        1 => "origin",
-        2 => "protocol",
-        3 => "host",
-        4 => "hostname",
-        5 => "port",
-        6 => "pathname",
-        7 => "search",
-        8 => "hash",
-        _ => return None,
-    };
-    let val = frame_loc_field(scope, global, win, field);
-    rv.set(v8_str(scope, &val).into());
 });
 
 // data: [win, iframeEl, op] (0=toString, 1=assign, 2=replace, 3=reload)
 webidl_cb!(fn cb_frame_loc_method(scope, global, args, mut rv) -> Option<()> {
-    let cfg = read_patch_slot(scope, args.data()).and_then(as_arr)?;
+    let data = args.data();
+    let cfg = as_arr(data).or_else(|| read_patch_slot(scope, data).and_then(as_arr))?;
     let win = idx_obj(scope, cfg, 0)?;
-    let iframe_el = idx_obj(scope, cfg, 1);
     let op = idx_i32(scope, cfg, 2).unwrap_or(-1);
     match op {
         0 => {
-            let href = frame_loc_field(scope, global, win, "href");
-            rv.set(v8_str(scope, &href).into());
+            rv.set(iframe_loc_fast::frame_loc_field_v8(scope, win, 0).into());
         }
         1 | 2 => {
+            let iframe_el = idx_obj(scope, cfg, 1);
             let raw = args.get(0).to_rust_string_lossy(scope);
             frame_loc_navigate(scope, global, win, iframe_el, &raw);
         }
         3 => {
+            let iframe_el = idx_obj(scope, cfg, 1);
             if let Some(el) = iframe_el {
                 set_prop_bool(scope, el, "_ditingNavIsReload", true);
             }
-            let href = frame_loc_field(scope, global, win, "href");
+            let href = iframe_loc_fast::frame_loc_href_rust(scope, win);
             frame_loc_navigate(scope, global, win, iframe_el, &href);
         }
         _ => {}
@@ -728,6 +690,8 @@ pub(crate) fn make_frame_location<'s>(
     let Some(obj_ctor) = prop_obj(scope, global, "Object") else {
         return loc;
     };
+    let getter_tmpl = v8::ObjectTemplate::new(scope);
+    getter_tmpl.set_internal_field_count(iframe_loc_fast::LOC_GETTER_SLOT_FIELDS);
     let fields: [(&str, i32, Option<i32>); 10] = [
         ("ancestorOrigins", 17, None),
         ("href", 0, Some(9)),
@@ -741,7 +705,12 @@ pub(crate) fn make_frame_location<'s>(
         ("hash", 8, Some(16)),
     ];
     for (name, op, set_op) in fields {
-        let slot = mk_loc_cfg_slot(scope, global, win, iframe_el, op);
+        let slot = if (0..=8).contains(&op) {
+            iframe_loc_fast::mk_loc_getter_slot(scope, getter_tmpl, win, op)
+                .unwrap_or_else(|| mk_loc_cfg_slot(scope, global, win, iframe_el, op))
+        } else {
+            mk_loc_cfg_slot(scope, global, win, iframe_el, op)
+        };
         let gn = format!("get {name}");
         if let Some(gf) = make_native_fn(scope, cb_frame_loc_acc, &gn, 0, Some(slot)) {
             let desc = v8::Object::new(scope);

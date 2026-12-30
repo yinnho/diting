@@ -108,9 +108,6 @@ impl IdIndexFilter {
         if side_mask == 0 {
             return Self::Empty;
         }
-        if (side_mask & (1 << 13)) != 0 {
-            return Self::ScanAttrs;
-        }
         let total = side_table_entry_count(inner, side_mask);
         if total == 0 {
             return Self::Empty;
@@ -286,6 +283,12 @@ fn side_table_entry_count(inner: &DomTreeInner, sm: u16) -> usize {
     if (sm & (1 << 12)) != 0 {
         total += inner.shadow_root_flags.len();
     }
+    if (sm & (1 << 13)) != 0 {
+        total += inner.manual_slot_assignments.len();
+        for assigned in inner.manual_slot_assignments.values() {
+            total += assigned.len();
+        }
+    }
     if (sm & (1 << 14)) != 0 {
         total += inner.named_doc_item_nodes.len();
     }
@@ -362,6 +365,14 @@ fn for_each_side_table_node(inner: &DomTreeInner, sm: u16, mut f: impl FnMut(Nod
             f(id);
         }
     }
+    if (sm & (1 << 13)) != 0 {
+        for (&slot_id, assigned) in &inner.manual_slot_assignments {
+            f(slot_id);
+            for &nid in assigned {
+                f(nid);
+            }
+        }
+    }
     if (sm & (1 << 14)) != 0 {
         for &id in &inner.named_doc_item_nodes {
             f(id);
@@ -384,9 +395,6 @@ fn special_entry_count(inner: &DomTreeInner, st: &BulkFreeState) -> usize {
     }
     if st.has_tmpl {
         n += inner.template_hosts_by_contents.len();
-    }
-    if st.has_realm_overrides {
-        n += inner.fast_aux.node_realm_overrides.len();
     }
     if st.side_mask != 0 {
         n += side_table_entry_count(inner, st.side_mask);
@@ -425,11 +433,6 @@ fn for_each_special_node(inner: &DomTreeInner, st: &BulkFreeState, mut f: impl F
     }
     if st.has_tmpl {
         for &id in inner.template_hosts_by_contents.keys() {
-            f(id);
-        }
-    }
-    if st.has_realm_overrides {
-        for &id in inner.fast_aux.node_realm_overrides.keys() {
             f(id);
         }
     }
@@ -500,6 +503,7 @@ fn free_slot_plain_special_cold(
     stack_buf: &mut [NodeId; 32],
     sp: &mut usize,
     stack_overflow: &mut Vec<NodeId>,
+    track_sac: &mut bool,
 ) {
     if kind == FreedNodeKind::Element {
         if st.has_tmpl
@@ -507,6 +511,9 @@ fn free_slot_plain_special_cold(
             && inner.template_hosts_by_contents.get(&tc) == Some(&id)
         {
             inner.template_hosts_by_contents.remove(&tc);
+            if st.has_shadow && super::super::shadow::sac_contains_if_valid(inner, tc) {
+                *track_sac = true;
+            }
             push_dfs_node(tc, stack_buf, sp, stack_overflow);
             if inner.template_hosts_by_contents.is_empty() {
                 st.has_tmpl = false;
@@ -517,7 +524,8 @@ fn free_slot_plain_special_cold(
         {
             inner.shadow_roots.remove(&sr);
             inner.shadow_root_flags.remove(&sr);
-            super::super::shadow::invalidate_shadow_anc_all(inner);
+            super::super::shadow::sac_note_detached_shadow_root_removed(inner, id, sr);
+            st.sac_dirty = true;
             push_dfs_node(sr, stack_buf, sp, stack_overflow);
             if inner.shadow_roots.is_empty() && inner.shadow_roots_by_host.is_empty() {
                 st.has_shadow = false;
@@ -559,12 +567,6 @@ fn free_slot_plain_special_cold(
         inner.open_picker = None;
         st.open_picker = None;
     }
-    if st.has_realm_overrides {
-        inner.fast_aux.remove_node_override(id);
-        if inner.fast_aux.node_realm_overrides.is_empty() {
-            st.has_realm_overrides = false;
-        }
-    }
     if st.side_mask != 0 {
         free_taken_node_cold_side_tables(inner, st, id, kind);
     }
@@ -591,6 +593,10 @@ fn free_slot_plain_inline<const CHECK_WITHIN: bool>(
     stack_buf: &mut [NodeId; 32],
     sp: &mut usize,
     stack_overflow: &mut Vec<NodeId>,
+    track_sac: &mut bool,
+    ov_run_rid: &mut u32,
+    ov_run_cnt: &mut u32,
+    removed_any_override: &mut bool,
 ) -> (Option<NodeId>, Option<NodeId>) {
     let (first_child, next_sibling, kind, check_id, tc_opt) = {
         let Some(node) = inner.nodes[idx].as_ref() else {
@@ -654,10 +660,42 @@ fn free_slot_plain_inline<const CHECK_WITHIN: bool>(
             }
         }
     }
+    if st.has_realm_overrides
+        && let Some(old_rid) = inner.fast_aux.remove_node_override_slot_no_ref(idx)
+    {
+        *removed_any_override = true;
+        if old_rid != 0 {
+            if old_rid == *ov_run_rid {
+                *ov_run_cnt = ov_run_cnt.saturating_add(1);
+            } else {
+                if *ov_run_cnt > 0 {
+                    inner.fast_aux.dec_realm_ref_by(*ov_run_rid, *ov_run_cnt);
+                }
+                *ov_run_rid = old_rid;
+                *ov_run_cnt = 1;
+            }
+        }
+        if inner.fast_aux.node_realm_override_count == 0 {
+            st.has_realm_overrides = false;
+        }
+    }
     if (st.has_tmpl && tc_opt.is_some())
         || is_special_slot(idx, special_min, special_max, special_mask, special_bits)
     {
-        free_slot_plain_special_cold(inner, st, id, kind, tc_opt, stack_buf, sp, stack_overflow);
+        free_slot_plain_special_cold(
+            inner,
+            st,
+            id,
+            kind,
+            tc_opt,
+            stack_buf,
+            sp,
+            stack_overflow,
+            track_sac,
+        );
+    }
+    if *track_sac && super::super::shadow::sac_remove_freed_detached_node(inner, id) {
+        st.sac_dirty = true;
     }
     inner
         .free_list
@@ -700,6 +738,9 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool>(
     let mut run_rid = 0u32;
     let mut run_cnt = 0u32;
     let mut removed_any_realm = false;
+    let mut ov_run_rid = 0u32;
+    let mut ov_run_cnt = 0u32;
+    let mut removed_any_override = false;
 
     for &root in roots {
         if root == doc {
@@ -737,6 +778,8 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool>(
                 }
             }
         }
+        let mut track_sac =
+            st.has_shadow && super::super::shadow::sac_contains_if_valid(inner, root);
         let (first_child, _) = free_slot_plain_inline::<CHECK_WITHIN>(
             inner,
             st,
@@ -756,6 +799,10 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool>(
             &mut stack_buf,
             &mut sp,
             &mut stack_overflow,
+            &mut track_sac,
+            &mut ov_run_rid,
+            &mut ov_run_cnt,
+            &mut removed_any_override,
         );
         let mut cur = match first_child {
             Some(fc) => fc,
@@ -789,6 +836,10 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool>(
                     &mut stack_buf,
                     &mut sp,
                     &mut stack_overflow,
+                    &mut track_sac,
+                    &mut ov_run_rid,
+                    &mut ov_run_cnt,
+                    &mut removed_any_override,
                 );
                 if let Some(ch) = first_ch {
                     if let Some(ns) = next_sib {
@@ -815,8 +866,16 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool>(
     if run_cnt > 0 {
         inner.fast_aux.dec_realm_ref_by(run_rid, run_cnt);
     }
+    if ov_run_cnt > 0 {
+        inner.fast_aux.dec_realm_ref_by(ov_run_rid, ov_run_cnt);
+    }
     if removed_any_realm {
+        if removed_any_override && inner.fast_aux.node_realm_override_count == 0 {
+            inner.fast_aux.node_realm_overrides.clear();
+        }
         inner.fast_aux.finish_root_realm_removals();
+    } else if removed_any_override {
+        inner.fast_aux.finish_node_override_removals();
     }
 }
 
@@ -832,7 +891,7 @@ pub(super) fn try_free_detached_subtrees_plain_fast(
     let special_total = special_entry_count(inner, st);
     if special_total > 32 {
         let non_trivial = roots.len() >= 4
-            || roots.first().is_some_and(|r| {
+            || roots.iter().any(|r| {
                 inner
                     .nodes
                     .get(r.index())
@@ -932,6 +991,8 @@ pub(super) fn free_detached_subtrees_general(
     slot_cap: usize,
     has_root_realms: bool,
 ) {
+    let start_freed = st.freed_count;
+    let mut min_free_word = usize::MAX;
     let mut stack_buf = [NodeId::new(0); 32];
     let mut sp = 0usize;
     let mut stack_overflow: Vec<NodeId> = Vec::new();
@@ -973,8 +1034,18 @@ pub(super) fn free_detached_subtrees_general(
                 }
             }
         }
-        let (first_child, _) =
-            free_slot_in_place(inner, st, roots, root, r_idx, &mut stack_overflow);
+        let mut track_sac =
+            st.has_shadow && super::super::shadow::sac_contains_if_valid(inner, root);
+        let (first_child, _) = free_slot_in_place(
+            inner,
+            st,
+            roots,
+            root,
+            r_idx,
+            &mut min_free_word,
+            &mut stack_overflow,
+            &mut track_sac,
+        );
         let mut cur = match first_child {
             Some(fc) => fc,
             None => match pop_dfs_node(&stack_buf, &mut sp, &mut stack_overflow) {
@@ -988,8 +1059,16 @@ pub(super) fn free_detached_subtrees_general(
                 && inner.generations[c_idx] == cur.generation()
                 && inner.nodes[c_idx].is_some()
             {
-                let (first_ch, next_sib) =
-                    free_slot_in_place(inner, st, roots, cur, c_idx, &mut stack_overflow);
+                let (first_ch, next_sib) = free_slot_in_place(
+                    inner,
+                    st,
+                    roots,
+                    cur,
+                    c_idx,
+                    &mut min_free_word,
+                    &mut stack_overflow,
+                    &mut track_sac,
+                );
                 if let Some(ch) = first_ch {
                     if let Some(ns) = next_sib {
                         push_dfs_node(ns, &mut stack_buf, &mut sp, &mut stack_overflow);
@@ -1009,6 +1088,9 @@ pub(super) fn free_detached_subtrees_general(
         }
     }
 
+    inner
+        .free_list
+        .finish_batch_push(st.freed_count - start_freed, min_free_word);
     if run_cnt > 0 {
         inner.fast_aux.dec_realm_ref_by(run_rid, run_cnt);
     }
@@ -1211,5 +1293,334 @@ mod wave10b_bulk_free_tests {
         assert_eq!(s2.hits.get(&0).map(Vec::len), Some(5));
         assert_eq!(s2.hits.get(&1).map(Vec::len), Some(5));
         assert_eq!(s2.hits.get(&2).map(Vec::len), Some(5));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wave16d_t2_es5_replace_and_bulk_free() {
+        use super::super::super::fragment::{BATCH_NONE, BatchNode};
+        use diting_html5ever::{LocalName, QualName, local_name, ns};
+        use std::time::{Duration, Instant};
+
+        let mk_q = |ln: LocalName| QualName::new(None, ns!(html), ln);
+        let mk_attr = |ln: LocalName, val: &str| crate::tree::Attribute {
+            name: QualName::new(None, ns!(), ln),
+            value: val.into(),
+        };
+        let mk_el_data = |ln: LocalName, attrs: Vec<crate::tree::Attribute>| NodeData::Element {
+            name: mk_q(ln),
+            attrs,
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        };
+        let build_batch = |n_items: usize, nodes: &mut Vec<BatchNode>| {
+            nodes.clear();
+            let mut prev_li = BATCH_NONE;
+            for i in 0..n_items {
+                let base = nodes.len() as u32;
+                let li = base;
+                let div = base + 1;
+                let inp = base + 2;
+                let lbl = base + 3;
+                let txt = base + 4;
+                let btn = base + 5;
+                if prev_li != BATCH_NONE {
+                    nodes[prev_li as usize].next_sibling = li;
+                }
+                nodes.push(BatchNode {
+                    data: mk_el_data(
+                        local_name!("li"),
+                        vec![mk_attr(LocalName::from("data-id"), &i.to_string())],
+                    ),
+                    parent: BATCH_NONE,
+                    first_child: div,
+                    last_child: div,
+                    prev_sibling: prev_li,
+                    next_sibling: BATCH_NONE,
+                    child_count: 1,
+                });
+                nodes.push(BatchNode {
+                    data: mk_el_data(
+                        local_name!("div"),
+                        vec![mk_attr(local_name!("class"), "view")],
+                    ),
+                    parent: li,
+                    first_child: inp,
+                    last_child: btn,
+                    prev_sibling: BATCH_NONE,
+                    next_sibling: BATCH_NONE,
+                    child_count: 3,
+                });
+                nodes.push(BatchNode {
+                    data: mk_el_data(
+                        local_name!("input"),
+                        vec![
+                            mk_attr(local_name!("class"), "toggle"),
+                            mk_attr(local_name!("type"), "checkbox"),
+                        ],
+                    ),
+                    parent: div,
+                    first_child: BATCH_NONE,
+                    last_child: BATCH_NONE,
+                    prev_sibling: BATCH_NONE,
+                    next_sibling: lbl,
+                    child_count: 0,
+                });
+                nodes.push(BatchNode {
+                    data: mk_el_data(local_name!("label"), Vec::new()),
+                    parent: div,
+                    first_child: txt,
+                    last_child: txt,
+                    prev_sibling: inp,
+                    next_sibling: btn,
+                    child_count: 1,
+                });
+                nodes.push(BatchNode {
+                    data: NodeData::Text {
+                        contents: "Something to do".into(),
+                    },
+                    parent: lbl,
+                    first_child: BATCH_NONE,
+                    last_child: BATCH_NONE,
+                    prev_sibling: BATCH_NONE,
+                    next_sibling: BATCH_NONE,
+                    child_count: 0,
+                });
+                nodes.push(BatchNode {
+                    data: mk_el_data(
+                        local_name!("button"),
+                        vec![mk_attr(local_name!("class"), "destroy")],
+                    ),
+                    parent: div,
+                    first_child: BATCH_NONE,
+                    last_child: BATCH_NONE,
+                    prev_sibling: lbl,
+                    next_sibling: BATCH_NONE,
+                    child_count: 0,
+                });
+                prev_li = li;
+            }
+        };
+
+        let tree = DomTree::new();
+        let iframe_html = mk_el(&tree, "html");
+        let iframe_body = mk_el(&tree, "body");
+        let ul = mk_el(&tree, "ul");
+        tree.append_child(iframe_html, iframe_body);
+        tree.append_child(iframe_body, ul);
+        tree.set_subdoc_root(iframe_html, true);
+        tree.stamp_subtree_realm(iframe_html, 3, true);
+
+        // Also seed a prior suite's shadow root (like Speedometer running WebComponents earlier).
+        let other_host = mk_el(&tree, "div");
+        let _ = tree.attach_shadow_root(other_host, crate::ShadowRootMode::Open);
+
+        let mut replace_dur = Duration::ZERO;
+        let mut free_dur = Duration::ZERO;
+        let mut parse_attach_dur = Duration::ZERO;
+        let mut batch = Vec::with_capacity(600);
+        let mut ids = Vec::with_capacity(600);
+        let mut top_roots = Vec::with_capacity(100);
+        let mut pending_free: Vec<super::NodeId> = Vec::with_capacity(2048);
+
+        for round in 0..5 {
+            for n in 1..=100usize {
+                // Exact `DOMParser.parseFromString` inside iframe (rid=3):
+                let dp_html = mk_el(&tree, "html");
+                tree.set_node_realm(dp_html, 3);
+                let dp_head = mk_el(&tree, "head");
+                let dp_body = mk_el(&tree, "body");
+                build_batch(n, &mut batch);
+                assert!(tree.materialize_and_replace_children_fast(
+                    dp_body,
+                    &mut batch,
+                    &mut ids,
+                    &mut top_roots,
+                    0,
+                    false,
+                    false,
+                    false,
+                    Some((0, 0, false)),
+                ));
+                let tp = Instant::now();
+                tree.append_child(dp_html, dp_head);
+                tree.append_child(dp_html, dp_body);
+                parse_attach_dur += tp.elapsed();
+
+                // Exact `ul.replaceChildren(...parsedDocument.body.childNodes)`:
+                let tr = Instant::now();
+                let (old, _) = tree.replace_children_fast(ul, &top_roots).expect("fast");
+                replace_dur += tr.elapsed();
+                pending_free.push(dp_html);
+                pending_free.extend(old);
+
+                // Periodic GC drain (every 20 parses, matching real V8 nursery GC):
+                if n % 20 == 0 {
+                    let tf = Instant::now();
+                    let _ = tree.free_detached_subtrees_bulk_stats(&pending_free);
+                    free_dur += tf.elapsed();
+                    pending_free.clear();
+                }
+            }
+            if round < 4 {
+                let (old, _) = tree.replace_children_fast(ul, &[]).unwrap();
+                pending_free.extend(old);
+                let tf = Instant::now();
+                let _ = tree.free_detached_subtrees_bulk_stats(&pending_free);
+                free_dur += tf.elapsed();
+                pending_free.clear();
+            }
+        }
+        let overrides_left = tree.inner.borrow().fast_aux.node_realm_override_count;
+        eprintln!(
+            "=== WAVE16D T2 ES5 (5x100 items, iframe rid=3) === replace={replace_dur:?} free={free_dur:?} parse_attach={parse_attach_dur:?} overrides_left={overrides_left}"
+        );
+    }
+
+    #[test]
+    fn wave16d_plain_fast_handles_5000_realm_overrides_and_manual_slots_without_fallback() {
+        let tree = DomTree::new();
+        let iframe_root = mk_el(&tree, "html");
+        tree.set_node_realm(iframe_root, 9);
+        let host = mk_el(&tree, "div");
+        let sr = tree
+            .attach_shadow_root(host, crate::ShadowRootMode::Open)
+            .unwrap();
+        tree.set_shadow_root_flags(
+            sr,
+            crate::ShadowRootFlags {
+                manual_slots: true,
+                ..Default::default()
+            },
+        );
+        let slot = mk_el(&tree, "slot");
+        tree.append_child(sr, slot);
+        let slotted = mk_el(&tree, "span");
+        tree.append_child(host, slotted);
+        tree.assign_manual_slot(slot, &[slotted]);
+        tree.append_child(iframe_root, host);
+
+        // Create > 5,000 nodes with `node_realm_overrides` (exceeding old 4,096 cap!).
+        let mut dead_roots = Vec::with_capacity(600);
+        for i in 0..600 {
+            let dp_html = mk_el(&tree, "html");
+            tree.set_node_realm(dp_html, 9);
+            let dp_body = mk_el(&tree, "body");
+            for _ in 0..9 {
+                let li = mk_el(&tree, "li");
+                tree.append_child(dp_body, li);
+            }
+            // Cross-realm attach (`0 -> 9`) puts `dp_body` + 9 `<li>` into `node_realm_overrides`!
+            tree.append_child(dp_html, dp_body);
+            if i < 550 {
+                dead_roots.push(dp_html);
+            }
+        }
+        assert!(
+            tree.inner.borrow().fast_aux.node_realm_override_count >= 5500,
+            "expected > 5,000 realm overrides"
+        );
+        // Verify `special_entry_count` excludes `node_realm_overrides` so `plain_fast` stays active!
+        {
+            let inner = tree.inner.borrow();
+            assert!(inner.fast_aux.node_realm_override_count >= 5500);
+            let live_slots = inner
+                .fast_aux
+                .node_realm_overrides
+                .iter()
+                .filter(|&&v| v != super::super::realms::REALM_OVERRIDE_NONE)
+                .count();
+            assert_eq!(live_slots, inner.fast_aux.node_realm_override_count);
+        }
+
+        // Also include a detached manual-assigned node in `dead_roots`.
+        tree.detach(slotted);
+        dead_roots.push(slotted);
+        assert!(tree.free_detached_subtrees_bulk(&dead_roots));
+
+        // Check exact remaining counts (50 live docs x 10 + `host`, `sr`, `slot` = 503),
+        // dense slot table parity, and manual slot cleanup.
+        let inner = tree.inner.borrow();
+        assert_eq!(inner.fast_aux.node_realm_override_count, 50 * 10 + 3);
+        let live_slots = inner
+            .fast_aux
+            .node_realm_overrides
+            .iter()
+            .filter(|&&v| v != super::super::realms::REALM_OVERRIDE_NONE)
+            .count();
+        assert_eq!(live_slots, inner.fast_aux.node_realm_override_count);
+        assert!(
+            inner
+                .manual_slot_assignments
+                .get(&slot)
+                .is_none_or(|v| !v.contains(&slotted))
+        );
+    }
+
+    #[test]
+    fn wave16d_replace_children_fast_contiguous_cross_realm_and_partial_slice_parity() {
+        let tree = DomTree::new();
+        let iframe = mk_el(&tree, "html");
+        let ul = mk_el(&tree, "ul");
+        tree.append_child(iframe, ul);
+        tree.stamp_subtree_realm(iframe, 4, true);
+
+        // Source body in SAME realm (4) with 6 children; move middle 4 `[1..5]`.
+        let dp1 = mk_el(&tree, "html");
+        let body1 = mk_el(&tree, "body");
+        tree.append_child(dp1, body1);
+        tree.stamp_subtree_realm(dp1, 4, true);
+        let kids1: Vec<_> = (0..6)
+            .map(|_| {
+                let li = mk_el(&tree, "li");
+                tree.append_child(body1, li);
+                li
+            })
+            .collect();
+        // Stamp all kids1 to realm 4 cleanly.
+        tree.stamp_subtree_realm(dp1, 4, true);
+        assert!(!tree.read_view().has_node_realm_overrides());
+
+        let (old1, conn1) = tree.replace_children_fast(ul, &kids1[1..5]).unwrap();
+        assert!(old1.is_empty());
+        assert!(!conn1);
+        assert_eq!(tree.children(ul), kids1[1..5]);
+        assert_eq!(tree.children(body1), vec![kids1[0], kids1[5]]);
+        assert!(!tree.read_view().has_node_realm_overrides());
+        for &k in &kids1[1..5] {
+            assert_eq!(tree.read_view().effective_node_realm(k), 4);
+        }
+
+        // Source body in DIFFERENT realm (7); moving replaces `kids1[1..5]` (which keep realm 4!)
+        // and cross-realm-materializes `kids2` (keeping realm 7 under realm-4 `ul`).
+        let dp2 = mk_el(&tree, "html");
+        let body2 = mk_el(&tree, "body");
+        tree.append_child(dp2, body2);
+        let kids2: Vec<_> = (0..5)
+            .map(|_| {
+                let li = mk_el(&tree, "li");
+                tree.append_child(body2, li);
+                li
+            })
+            .collect();
+        tree.stamp_subtree_realm(dp2, 7, true);
+        let (old2, _) = tree.replace_children_fast(ul, &kids2).unwrap();
+        assert_eq!(old2, kids1[1..5]);
+        assert_eq!(tree.children(ul), kids2);
+        assert!(tree.children(body2).is_empty());
+        for &o in &old2 {
+            assert_eq!(tree.read_view().effective_node_realm(o), 4);
+        }
+        for &k in &kids2 {
+            assert_eq!(tree.read_view().effective_node_realm(k), 7);
+        }
+        // Replacing a parent containing a shadow host must bail via O(1) SAC check!
+        let sh = mk_el(&tree, "div");
+        let _ = tree.attach_shadow_root(sh, crate::ShadowRootMode::Open);
+        tree.append_child(ul, sh);
+        assert!(tree.replace_children_fast(ul, &[]).is_none());
     }
 }

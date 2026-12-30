@@ -432,7 +432,7 @@ impl DomTree {
                 );
                 inner.shadow_roots_by_host.insert(new_id, dest_sr);
                 inner.shadow_root_flags.insert(dest_sr, flags);
-                super::shadow::invalidate_shadow_anc_all(&mut inner);
+                super::shadow::on_shadow_root_added(&mut inner, new_id, dest_sr);
                 push_children_rev_clone(&inner, src_sr, dest_sr, &mut stack, orig_cap);
             }
         }
@@ -619,7 +619,7 @@ impl DomTree {
                 if let Some(&flags) = src.shadow_root_flags.get(&src_sr) {
                     dest.shadow_root_flags.insert(dest_sr, flags);
                 }
-                super::shadow::invalidate_shadow_anc_all(&mut dest);
+                super::shadow::on_shadow_root_added(&mut dest, new_id, dest_sr);
                 attached_shadow_roots = true;
                 push_source_children_rev(&src, src_sr, Some(dest_sr), in_template, &mut stack);
             }

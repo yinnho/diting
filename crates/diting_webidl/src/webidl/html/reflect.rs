@@ -148,34 +148,100 @@ pub(crate) fn probe_dom_pre_insert(
     })?
 }
 
-fn dom_read_tag_and_attr(
+fn dom_read_attr_if_html_tag_matches(
     scope: &v8::PinScope<'_, '_>,
     nid: u32,
+    brand: i32,
+    tags: &[&str],
     attr: &str,
-) -> Option<(String, Option<String>)> {
-    crate::dom_direct::with_dom_tree_ref(scope, |dom| {
-        dom.0.with_node(diting_dom::NodeId::new(nid), |n| {
+) -> Option<Option<String>> {
+    let tag_checked = (brand & crate::dom_wrapper::DOM_BRAND_HTML) != 0
+        && crate::dom_wrapper::dom_brand_tag_id(brand) != 0;
+    if tag_checked {
+        let tid = crate::dom_wrapper::dom_brand_tag_id(brand);
+        let (lo, _) = crate::dom_wrapper::html_tag_pair(tid)?;
+        if !tags.contains(&lo) {
+            return None;
+        }
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |dom| {
+        let view = dom.0.read_view();
+        let n = view.get(diting_dom::NodeId::new(nid))?;
+        if !tag_checked {
             let name = n.as_element()?;
-            if name.ns != diting_dom::diting_html5ever::ns!(html) {
+            if name.ns != diting_dom::diting_html5ever::ns!(html)
+                || !tags
+                    .iter()
+                    .any(|&t| name.local.as_str().eq_ignore_ascii_case(t))
+            {
                 return None;
             }
-            let tag = (*name.local).to_ascii_lowercase();
-            let val = n.get_attribute_ns("", attr).map(str::to_string);
-            Some((tag, val))
-        })?
+        }
+        Some(n.get_attribute_ns("", attr).map(str::to_string))
     })?
 }
 
-fn dom_read_tag(scope: &v8::PinScope<'_, '_>, nid: u32) -> Option<String> {
-    crate::dom_direct::with_dom_tree_ref(scope, |dom| {
-        dom.0.with_node(diting_dom::NodeId::new(nid), |n| {
+fn dom_has_attr_if_html_tag_matches(
+    scope: &v8::PinScope<'_, '_>,
+    nid: u32,
+    brand: i32,
+    tags: &[&str],
+    attr: &str,
+) -> Option<bool> {
+    let tag_checked = (brand & crate::dom_wrapper::DOM_BRAND_HTML) != 0
+        && crate::dom_wrapper::dom_brand_tag_id(brand) != 0;
+    if tag_checked {
+        let tid = crate::dom_wrapper::dom_brand_tag_id(brand);
+        let (lo, _) = crate::dom_wrapper::html_tag_pair(tid)?;
+        if !tags.contains(&lo) {
+            return None;
+        }
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |dom| {
+        let view = dom.0.read_view();
+        let n = view.get(diting_dom::NodeId::new(nid))?;
+        if !tag_checked {
             let name = n.as_element()?;
-            if name.ns != diting_dom::diting_html5ever::ns!(html) {
+            if name.ns != diting_dom::diting_html5ever::ns!(html)
+                || !tags
+                    .iter()
+                    .any(|&t| name.local.as_str().eq_ignore_ascii_case(t))
+            {
                 return None;
             }
-            Some((*name.local).to_ascii_lowercase())
-        })?
+        }
+        Some(n.get_attribute_ns("", attr).is_some())
     })?
+}
+
+#[inline]
+fn check_html_tag_matches(
+    scope: &v8::PinScope<'_, '_>,
+    nid: u32,
+    brand: i32,
+    tags: &[&str],
+) -> bool {
+    if (brand & crate::dom_wrapper::DOM_BRAND_HTML) != 0 {
+        let tid = crate::dom_wrapper::dom_brand_tag_id(brand);
+        if tid != 0 {
+            return crate::dom_wrapper::html_tag_pair(tid)
+                .is_some_and(|(lo, _)| tags.contains(&lo));
+        }
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |dom| {
+        let view = dom.0.read_view();
+        let Some(n) = view.get(diting_dom::NodeId::new(nid)) else {
+            return false;
+        };
+        let Some(name) = n.as_element() else {
+            return false;
+        };
+        name.ns == diting_dom::diting_html5ever::ns!(html)
+            && tags
+                .iter()
+                .any(|&t| name.local.as_str().eq_ignore_ascii_case(t))
+    })
+    .unwrap_or(false)
 }
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -186,16 +252,91 @@ fn illegal(scope: &mut v8::PinScope<'_, '_>) {
     throw_decorated_type_error(scope, "Illegal invocation", Some(""));
 }
 
+#[inline]
+fn read_nid_and_brand(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
+) -> Option<(u32, i32)> {
+    if let Some((n, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+        return u32::try_from(n).ok().map(|u| (u, b));
+    }
+    crate::dom_wrapper::dom_node_nid(scope, this)
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|u| (u, 0))
+}
+
+#[inline]
 fn read_nid(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> Option<u32> {
-    crate::dom_wrapper::dom_node_nid(scope, this).and_then(|n| u32::try_from(n).ok())
+    read_nid_and_brand(scope, this).map(|(n, _)| n)
+}
+
+#[inline]
+fn is_side_effect_set_attr(attr: &str) -> bool {
+    matches!(
+        attr,
+        "src"
+            | "srcdoc"
+            | "href"
+            | "srcset"
+            | "style"
+            | "rel"
+            | "open"
+            | "selected"
+            | "type"
+            | "data"
+            | "popover"
+            | "nonce"
+            | "form"
+            | "name"
+    )
+}
+
+#[inline]
+fn is_attr_unchanged_and_skippable(
+    scope: &v8::PinScope<'_, '_>,
+    nid: u32,
+    attr: &str,
+    value: &str,
+) -> bool {
+    if is_side_effect_set_attr(attr)
+        || crate::webidl::dom::domcore_elem_attr::any_surrogate_attr_ever()
+    {
+        return false;
+    }
+    crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
+        if c.has_ce.get() && c.ce_query(nid as i32).0 {
+            return false;
+        }
+        if c.has_mo.get() && crate::dom_core::mo::mo_has_attribute_observer(c) {
+            return false;
+        }
+        dom.read_view()
+            .get(diting_dom::NodeId::new(nid))
+            .and_then(|n| n.get_attribute_ns("", attr))
+            == Some(value)
+    })
+    .unwrap_or(false)
 }
 
 use crate::webidl::fetch::blob_form::call_method;
 
-fn set_attr(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, attr: &str, value: &str) {
-    let k = v8::String::new(scope, attr).unwrap();
-    let val = v8::String::new(scope, value).unwrap();
-    if read_nid(scope, this).is_some() {
+fn set_attr_with_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
+    nid_opt: Option<u32>,
+    attr: &str,
+    value: &str,
+) {
+    if let Some(nid) = nid_opt {
+        if is_attr_unchanged_and_skippable(scope, nid, attr, value) {
+            return;
+        }
+        let k = istr(scope, attr.as_bytes());
+        let val = if value.is_empty() {
+            v8::String::empty(scope)
+        } else {
+            v8::String::new(scope, value).unwrap()
+        };
         let global = scope.get_current_context().global(scope);
         crate::webidl::dom::domcore_elem::set_element_attr_native(
             scope,
@@ -205,16 +346,83 @@ fn set_attr(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, attr: &st
             val.into(),
         );
     } else {
+        let k = istr(scope, attr.as_bytes());
+        let val = v8::String::new(scope, value).unwrap();
         call_method(scope, this, "setAttribute", &[k.into(), val.into()]);
     }
 }
 
-fn remove_attr(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, attr: &str) {
-    let k = v8::String::new(scope, attr).unwrap();
-    if read_nid(scope, this).is_some() {
+fn set_attr_v8_with_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
+    nid_opt: Option<u32>,
+    attr: &str,
+    js_s: Local<v8::String>,
+) {
+    if let Some(nid) = nid_opt {
+        if !is_side_effect_set_attr(attr)
+            && !crate::webidl::dom::domcore_elem_attr::any_surrogate_attr_ever()
+        {
+            if js_s.length() == 0 {
+                if is_attr_unchanged_and_skippable(scope, nid, attr, "") {
+                    return;
+                }
+            } else if js_s.is_onebyte() {
+                let mut buf = [0u8; 256];
+                if let Some(val_str) = crate::dom_wrapper::v8_str_ascii_fast(scope, js_s, &mut buf)
+                    && is_attr_unchanged_and_skippable(scope, nid, attr, val_str)
+                {
+                    return;
+                }
+            }
+        }
+        let k = istr(scope, attr.as_bytes());
+        let global = scope.get_current_context().global(scope);
+        crate::webidl::dom::domcore_elem::set_element_attr_native(
+            scope,
+            global,
+            this,
+            k.into(),
+            js_s.into(),
+        );
+    } else {
+        crate::webidl::dom::domcore_elem_attr::sync_raw_attr_surrogate(scope, this, attr, js_s);
+        let k = istr(scope, attr.as_bytes());
+        call_method(scope, this, "setAttribute", &[k.into(), js_s.into()]);
+    }
+}
+
+fn remove_attr_with_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
+    nid_opt: Option<u32>,
+    attr: &str,
+) {
+    if let Some(nid) = nid_opt {
+        // Per DOM §4.9 ("remove an attribute by name"), removing a non-existent
+        // attribute is a complete no-op: zero MutationObserver record, zero CE
+        // attributeChangedCallback, zero style/layout invalidation.
+        if attr != "selected" {
+            let present = crate::dom_wrapper::with_fast_dom_tree(scope, |dom| {
+                dom.0
+                    .read_view()
+                    .get(diting_dom::NodeId::new(nid))
+                    .is_some_and(|n| n.get_attribute_ns("", attr).is_some())
+            });
+            if present == Some(false) {
+                if crate::webidl::dom::domcore_elem_attr::any_surrogate_attr_ever() {
+                    crate::webidl::dom::domcore_elem_attr::clear_raw_attr_surrogate(
+                        scope, this, attr,
+                    );
+                }
+                return;
+            }
+        }
+        let k = istr(scope, attr.as_bytes());
         let global = scope.get_current_context().global(scope);
         crate::webidl::dom::domcore_elem::remove_element_attr_native(scope, global, this, k.into());
     } else {
+        let k = istr(scope, attr.as_bytes());
         call_method(scope, this, "removeAttribute", &[k.into()]);
     }
 }
@@ -472,32 +680,22 @@ fn reflect_eval_get<'s>(
 fn reflect_eval_set(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<v8::Object>,
+    nid_opt: Option<u32>,
     spec: &ReflectSpec,
     v: Local<v8::Value>,
 ) {
-    let prefix = format!(
-        "Failed to set the '{}' property on '{}'",
-        spec.member, spec.iface
-    );
-    macro_rules! dom_string {
-        () => {{
-            if v.is_symbol() {
-                throw_decorated_type_error(
-                    scope,
-                    "Cannot convert a Symbol value to a string",
-                    Some(&prefix),
-                );
-                return;
-            }
-            let Some(s) = v.to_string(scope) else {
-                return;
-            };
-            s.to_rust_string_lossy(scope)
-        }};
+    macro_rules! symbol_prefix {
+        () => {
+            format!(
+                "Failed to set the '{}' property on '{}'",
+                spec.member, spec.iface
+            )
+        };
     }
     macro_rules! number {
         () => {{
             if v.is_symbol() {
+                let prefix = symbol_prefix!();
                 throw_decorated_type_error(
                     scope,
                     "Cannot convert a Symbol value to a number",
@@ -514,9 +712,9 @@ fn reflect_eval_set(
     match spec.kind {
         ReflectKind::BoolPresence => {
             if v.boolean_value(scope) {
-                set_attr(scope, this, spec.attr, "");
+                set_attr_with_nid(scope, this, nid_opt, spec.attr, "");
             } else {
-                remove_attr(scope, this, spec.attr);
+                remove_attr_with_nid(scope, this, nid_opt, spec.attr);
             }
         }
         ReflectKind::BoolTrueFalse => {
@@ -525,13 +723,13 @@ fn reflect_eval_set(
             } else {
                 "false"
             };
-            set_attr(scope, this, spec.attr, out);
+            set_attr_with_nid(scope, this, nid_opt, spec.attr, out);
         }
         ReflectKind::UnsignedLong | ReflectKind::UnsignedLongDim => {
             let n = number!();
             let u = to_uint32(n);
             let out = if u > 2147483647 { 0 } else { u };
-            set_attr(scope, this, spec.attr, &out.to_string());
+            set_attr_with_nid(scope, this, nid_opt, spec.attr, &out.to_string());
         }
         ReflectKind::UlongDef => {
             let n = number!();
@@ -541,53 +739,69 @@ fn reflect_eval_set(
             } else {
                 u
             };
-            set_attr(scope, this, spec.attr, &out.to_string());
+            set_attr_with_nid(scope, this, nid_opt, spec.attr, &out.to_string());
         }
         ReflectKind::Long => {
             let n = number!();
-            set_attr(scope, this, spec.attr, &to_int32(n).to_string());
+            set_attr_with_nid(scope, this, nid_opt, spec.attr, &to_int32(n).to_string());
         }
         ReflectKind::Crossorigin => {
             if v.is_null() || v.is_undefined() {
-                remove_attr(scope, this, spec.attr);
+                remove_attr_with_nid(scope, this, nid_opt, spec.attr);
                 return;
             }
-            let s = dom_string!();
-            set_attr(scope, this, spec.attr, &s);
+            if v.is_symbol() {
+                let prefix = symbol_prefix!();
+                throw_decorated_type_error(
+                    scope,
+                    "Cannot convert a Symbol value to a string",
+                    Some(&prefix),
+                );
+                return;
+            }
+            let Some(js_s) = Local::<v8::String>::try_from(v)
+                .ok()
+                .or_else(|| v.to_string(scope))
+            else {
+                return;
+            };
+            set_attr_v8_with_nid(scope, this, nid_opt, spec.attr, js_s);
         }
         ReflectKind::StringNte => {
             if v.is_null() {
-                crate::webidl::dom::domcore_elem_attr::clear_raw_attr_surrogate(
-                    scope, this, spec.attr,
-                );
-                set_attr(scope, this, spec.attr, "");
+                if crate::webidl::dom::domcore_elem_attr::any_surrogate_attr_ever() {
+                    crate::webidl::dom::domcore_elem_attr::clear_raw_attr_surrogate(
+                        scope, this, spec.attr,
+                    );
+                }
+                set_attr_with_nid(scope, this, nid_opt, spec.attr, "");
             } else {
-                let Some(js_s) = v.to_string(scope) else {
+                let Some(js_s) = Local::<v8::String>::try_from(v)
+                    .ok()
+                    .or_else(|| v.to_string(scope))
+                else {
                     return;
                 };
-                crate::webidl::dom::domcore_elem_attr::sync_raw_attr_surrogate(
-                    scope, this, spec.attr, js_s,
-                );
-                let s = js_s.to_rust_string_lossy(scope);
-                set_attr(scope, this, spec.attr, &s);
+                set_attr_v8_with_nid(scope, this, nid_opt, spec.attr, js_s);
             }
         }
         _ => {
             if spec.null_removes && (v.is_null() || v.is_undefined()) {
-                crate::webidl::dom::domcore_elem_attr::clear_raw_attr_surrogate(
-                    scope, this, spec.attr,
-                );
-                remove_attr(scope, this, spec.attr);
+                if crate::webidl::dom::domcore_elem_attr::any_surrogate_attr_ever() {
+                    crate::webidl::dom::domcore_elem_attr::clear_raw_attr_surrogate(
+                        scope, this, spec.attr,
+                    );
+                }
+                remove_attr_with_nid(scope, this, nid_opt, spec.attr);
                 return;
             }
-            let Some(js_s) = v.to_string(scope) else {
+            let Some(js_s) = Local::<v8::String>::try_from(v)
+                .ok()
+                .or_else(|| v.to_string(scope))
+            else {
                 return;
             };
-            crate::webidl::dom::domcore_elem_attr::sync_raw_attr_surrogate(
-                scope, this, spec.attr, js_s,
-            );
-            let s = js_s.to_rust_string_lossy(scope);
-            set_attr(scope, this, spec.attr, &s);
+            set_attr_v8_with_nid(scope, this, nid_opt, spec.attr, js_s);
         }
     }
 }
@@ -599,18 +813,24 @@ webidl_cb!(fn cb_reflect_get(scope, args, mut rv) {
         return;
     };
     let this = args.this();
-    let Some(nid) = read_nid(scope, this) else {
+    let Some((nid, brand)) = read_nid_and_brand(scope, this) else {
         illegal(scope);
         return;
     };
-    let Some((tag, attr)) = dom_read_tag_and_attr(scope, nid, spec.attr) else {
-        illegal(scope);
-        return;
-    };
-    if !spec.tags.iter().any(|&t| t == tag) {
-        illegal(scope);
+    if matches!(spec.kind, ReflectKind::BoolPresence) {
+        let Some(has) = dom_has_attr_if_html_tag_matches(scope, nid, brand, spec.tags, spec.attr)
+        else {
+            illegal(scope);
+            return;
+        };
+        rv.set_bool(has);
         return;
     }
+    let Some(attr) = dom_read_attr_if_html_tag_matches(scope, nid, brand, spec.tags, spec.attr)
+    else {
+        illegal(scope);
+        return;
+    };
     let val = reflect_eval_get(scope, this, spec, attr);
     rv.set(val);
 });
@@ -622,41 +842,47 @@ webidl_cb!(fn cb_reflect_set(scope, args) {
         return;
     };
     let this = args.this();
-    let Some(nid) = read_nid(scope, this) else {
+    let Some((nid, brand)) = read_nid_and_brand(scope, this) else {
         illegal(scope);
         return;
     };
-    let Some(tag) = dom_read_tag(scope, nid) else {
-        illegal(scope);
-        return;
-    };
-    if !spec.tags.iter().any(|&t| t == tag) {
+    if !check_html_tag_matches(scope, nid, brand, spec.tags) {
         illegal(scope);
         return;
     }
-    reflect_eval_set(scope, this, spec, args.get(0));
+    reflect_eval_set(scope, this, Some(nid), spec, args.get(0));
 });
 
 webidl_cb!(fn cb_elem_reflect_get(scope, args, mut rv) -> Option<()> {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let spec = ELEM_REFLECT_SPECS.get(idx)?;
     let this = args.this();
-    let ak = v8::String::new(scope, spec.attr).unwrap();
-    let attr = if read_nid(scope, this).is_some() {
-        let global = scope.get_current_context().global(scope);
-        if matches!(spec.kind, ReflectKind::BoolPresence) {
-            crate::webidl::dom::domcore_elem::has_element_attr_native(scope, global, this, ak.into())
-                .then(String::new)
-        } else {
-            crate::webidl::dom::domcore_elem::get_element_attr_native(scope, global, this, ak.into())
-                .filter(|v| !v.is_null_or_undefined())
-                .map(|v| v.to_rust_string_lossy(scope))
+    let nid_opt = read_nid(scope, this);
+    if matches!(spec.kind, ReflectKind::BoolPresence) {
+        if let Some(nid) = nid_opt {
+            let has = crate::dom_wrapper::with_fast_dom_tree(scope, |dom| {
+                dom.0
+                    .read_view()
+                    .get(diting_dom::NodeId::new(nid))
+                    .is_some_and(|n| n.get_attribute_ns("", spec.attr).is_some())
+            })
+            .unwrap_or(false);
+            rv.set_bool(has);
+            return None;
         }
-    } else if matches!(spec.kind, ReflectKind::BoolPresence) {
+        let ak = istr(scope, spec.attr.as_bytes());
         let has = call_method(scope, this, "hasAttribute", &[ak.into()])
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false);
-        has.then(String::new)
+        rv.set_bool(has);
+        return None;
+    }
+    let ak = istr(scope, spec.attr.as_bytes());
+    let attr = if nid_opt.is_some() {
+        let global = scope.get_current_context().global(scope);
+        crate::webidl::dom::domcore_elem::get_element_attr_native(scope, global, this, ak.into())
+            .filter(|v| !v.is_null_or_undefined())
+            .map(|v| v.to_rust_string_lossy(scope))
     } else {
         let v = call_method(scope, this, "getAttribute", &[ak.into()])?;
         if v.is_null_or_undefined() {
@@ -672,7 +898,9 @@ webidl_cb!(fn cb_elem_reflect_get(scope, args, mut rv) -> Option<()> {
 webidl_cb!(fn cb_elem_reflect_set(scope, args) -> Option<()> {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let spec = ELEM_REFLECT_SPECS.get(idx)?;
-    reflect_eval_set(scope, args.this(), spec, args.get(0));
+    let this = args.this();
+    let nid_opt = read_nid(scope, this);
+    reflect_eval_set(scope, this, nid_opt, spec, args.get(0));
 });
 
 pub(crate) fn install_host_reflector(
