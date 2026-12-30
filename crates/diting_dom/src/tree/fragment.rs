@@ -981,6 +981,12 @@ impl DomTree {
         }
 
         // Collect and unlink existing direct children of `target` (if any).
+        // Because `target` is not itself a shadow host (guarded above), any
+        // detached old child contains a shadow root iff `target` is in
+        // `ShadowAncestorsCache::ancestors`, so one O(1) check is exact.
+        if target_first_child.is_some() && !inner.shadow_roots.is_empty() {
+            super::shadow::on_shadow_anc_node_moved(&mut inner, target);
+        }
         let target_root_rid = if !anc.connected
             && target_first_child.is_some()
             && !inner.fast_aux.root_default_realms.is_empty()
@@ -999,7 +1005,8 @@ impl DomTree {
         } else {
             inner.within_match_cache.is_some() && !inner.within_match_dirty.full
         };
-        let mut old_children: Vec<NodeId> = Vec::new();
+        let mut old_children = std::mem::take(&mut inner.fast_aux.scratch_old_children);
+        old_children.clear();
         let mut within_id_state = super::id_index::WithinIdReplaceState::NoOp;
         let (old_inline_styles, old_stylesheet_elems) = if target_first_child.is_some() {
             let cap = inner.nodes.len();
@@ -1060,6 +1067,8 @@ impl DomTree {
                 let mut cur = target_first_child;
                 while let Some(oid) = cur {
                     if old_children.len() >= cap {
+                        old_children.clear();
+                        inner.fast_aux.scratch_old_children = old_children;
                         return false;
                     }
                     let next = match inner.nodes.get(oid.index()).and_then(Option::as_ref) {
@@ -1470,6 +1479,11 @@ impl DomTree {
         if n > 0 {
             super::id_index::maybe_invalidate_exact_attr_on_flat_nodes(&mut inner, ids_out);
         }
+        old_children.clear();
+        if old_children.capacity() > 4096 {
+            old_children.shrink_to(512);
+        }
+        inner.fast_aux.scratch_old_children = old_children;
         true
     }
 }

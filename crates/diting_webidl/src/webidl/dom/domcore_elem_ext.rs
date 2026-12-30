@@ -290,9 +290,11 @@ webidl_cb!(fn cb_el_click(scope, args) {
 
 struct FocusPreflight {
     connected: bool,
+    inert: bool,
     disabled: bool,
     has_shadow_root: bool,
     is_label: bool,
+    has_tabindex_attr: bool,
     focusable: bool,
     needs_ce_check: bool,
     is_text_entry: bool,
@@ -300,9 +302,9 @@ struct FocusPreflight {
 
 fn focus_dom_preflight_fast(scope: &mut v8::PinScope<'_, '_>, nid: i32) -> Option<FocusPreflight> {
     let mut pf = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-        let connected = h.is_connected(nid);
         let has_any_sr = h.0.has_shadow_roots();
         let rv = h.0.read_view();
+        let doc_id = rv.document();
         let id = diting_dom::NodeId::new(nid as u32);
         let node = rv.get(id)?;
         let diting_dom::NodeData::Element { name, attrs, .. } = &node.data else {
@@ -325,22 +327,55 @@ fn focus_dom_preflight_fast(scope: &mut v8::PinScope<'_, '_>, nid: i32) -> Optio
             || loc.eq_ignore_ascii_case("button")
             || loc.eq_ignore_ascii_case("select")
             || loc.eq_ignore_ascii_case("textarea");
+        // Single fused upward walk computing `connected`, `[inert]` ancestry, and
+        // `<fieldset disabled>` ancestry in one `DomReadView` pass.
+        let mut connected = false;
+        let mut inert = has_attr("inert");
         let mut disabled = has_disabled;
-        if !disabled && is_ctrl {
-            let mut child_id = id;
-            let mut cur = node.parent;
-            for _ in 0..256 {
-                let Some(pid) = cur else {
-                    break;
-                };
-                let Some(pnode) = rv.get(pid) else {
-                    break;
-                };
-                if let diting_dom::NodeData::Element {
-                    name: pname,
-                    attrs: pattrs,
-                    ..
-                } = &pnode.data
+        let mut crossed_shadow = false;
+        let mut child_id = id;
+        let mut cur = node.parent;
+        let mut hops = 0usize;
+        loop {
+            let pid = match cur {
+                Some(p) => p,
+                None if has_any_sr => match rv.shadow_host(child_id) {
+                    Some(host) => {
+                        crossed_shadow = true;
+                        host
+                    }
+                    None => break,
+                },
+                None => break,
+            };
+            if pid == doc_id {
+                connected = true;
+                break;
+            }
+            hops += 1;
+            if hops > 512 {
+                connected = h.is_connected(nid);
+                break;
+            }
+            let Some(pnode) = rv.get(pid) else {
+                break;
+            };
+            if let diting_dom::NodeData::Element {
+                name: pname,
+                attrs: pattrs,
+                ..
+            } = &pnode.data
+            {
+                if !inert
+                    && pattrs
+                        .iter()
+                        .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "inert")
+                {
+                    inert = true;
+                }
+                if !crossed_shadow
+                    && !disabled
+                    && is_ctrl
                     && pname.local.as_str().eq_ignore_ascii_case("fieldset")
                     && pattrs
                         .iter()
@@ -360,15 +395,15 @@ fn focus_dom_preflight_fast(scope: &mut v8::PinScope<'_, '_>, nid: i32) -> Optio
                     }
                     if first_legend != Some(child_id) {
                         disabled = true;
-                        break;
                     }
                 }
-                child_id = pid;
-                cur = pnode.parent;
             }
+            child_id = pid;
+            cur = pnode.parent;
         }
         let has_shadow_root = has_any_sr && rv.shadow_root(id).is_some();
         let is_label = loc == "label";
+        let has_tabindex_attr = has_attr("tabindex");
         let (focusable, needs_ce_check) = if disabled
             || (loc == "input"
                 && get_attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden")))
@@ -420,9 +455,11 @@ fn focus_dom_preflight_fast(scope: &mut v8::PinScope<'_, '_>, nid: i32) -> Optio
         };
         Some(FocusPreflight {
             connected,
+            inert,
             disabled,
             has_shadow_root,
             is_label,
+            has_tabindex_attr,
             focusable,
             needs_ce_check,
             is_text_entry,
@@ -463,12 +500,30 @@ fn dispatch_focus_family_direct<'a>(
 webidl_cb!(fn cb_el_focus(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    // fast-path: non-packed / proxy elements fall through to the JS fallback branch below.
+    // fast-path: non-packed / custom objects fall through to the JS fallback branch below.
     let fast_nid = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
         .filter(|&(nid, brand)| nid >= 0 && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0)
         .map(|(nid, _)| nid);
     let fast_pf = fast_nid.and_then(|nid| focus_dom_preflight_fast(scope, nid));
     if let Some(ref pf) = fast_pf {
+        let is_inert = pf.inert
+            || (crate::webidl::html::html_dialog::has_any_modal_dialog_ever()
+                && crate::webidl::html::html_dialog::is_element_inert_by_modal_dialog(
+                    scope, global, this,
+                ));
+        if is_inert {
+            // HTML §4.10.4: `label.focus()` forwards focus to its labeled control
+            // even when the `<label>` itself is inert, provided the control is not inert.
+            if pf.is_label
+                && !pf.has_tabindex_attr
+                && let Some(ctrl) = prop_obj(scope, this, "control")
+                && !crate::webidl::html::html_dialog::is_element_inert(scope, global, ctrl)
+            {
+                let _ = call_method(scope, ctrl, "focus", &[]);
+            }
+            return;
+        }
         if !pf.connected || pf.disabled {
             return;
         }
@@ -499,6 +554,17 @@ webidl_cb!(fn cb_el_focus(scope, args) {
             return;
         }
     } else {
+        if crate::webidl::html::html_dialog::is_element_inert(scope, global, this) {
+            let is_label = prop_str_lossy(scope, this, "localName").as_deref() == Some("label");
+            if is_label
+                && !crate::webidl::svg::svg_values::el_has_attr(scope, this, "tabindex")
+                && let Some(ctrl) = prop_obj(scope, this, "control")
+                && !crate::webidl::html::html_dialog::is_element_inert(scope, global, ctrl)
+            {
+                let _ = call_method(scope, ctrl, "focus", &[]);
+            }
+            return;
+        }
         if !prop_bool(scope, this, "isConnected") {
             return;
         }
@@ -1378,4 +1444,100 @@ pub(crate) fn install_element_ext(
 
     install_element_box_and_mutators(scope, global, ep);
     install_element_aria_and_shadow(scope, global, ep);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::focus_dom_preflight_fast;
+    use diting_dom::DomTree;
+    use diting_runtime::vm::Vm;
+
+    #[test]
+    fn focus_preflight_fuses_connected_inert_shadow_and_fieldset_disabled() {
+        let mut vm = Vm::new();
+        let _realm = crate::attach_realm_state(&mut vm);
+        let dom = DomTree::new();
+        let dh = crate::dom_direct::DirectDom(&dom);
+        let html_ns = "http://www.w3.org/1999/xhtml";
+        let id = |n: i32| diting_dom::NodeId::new(n as u32);
+
+        let doc = dom.document();
+        let html = dh.create_element("html", html_ns);
+        let body = dh.create_element("body", html_ns);
+        let detached = dh.create_element("button", html_ns);
+        let plain_btn = dh.create_element("button", html_ns);
+        let div_tab = dh.create_element("div", html_ns);
+        let inert_wrap = dh.create_element("div", html_ns);
+        let inert_child = dh.create_element("input", html_ns);
+        let inert_host = dh.create_element("div", html_ns);
+        let shadow_btn = dh.create_element("button", html_ns);
+        let fs = dh.create_element("fieldset", html_ns);
+        let legend = dh.create_element("legend", html_ns);
+        let legend_input = dh.create_element("input", html_ns);
+        let fs_input = dh.create_element("input", html_ns);
+        let fs_shadow_host = dh.create_element("fieldset", html_ns);
+        let fs_shadow_input = dh.create_element("input", html_ns);
+
+        dom.set_attribute_noted(id(div_tab), "tabindex", "0");
+        dom.set_attribute_noted(id(inert_wrap), "inert", "");
+        dom.set_attribute_noted(id(inert_host), "inert", "");
+        dom.set_attribute_noted(id(fs), "disabled", "");
+        dom.set_attribute_noted(id(fs_shadow_host), "disabled", "");
+
+        dom.append_child(doc, id(html));
+        dom.append_child(id(html), id(body));
+        dom.append_child(id(body), id(plain_btn));
+        dom.append_child(id(body), id(div_tab));
+        dom.append_child(id(body), id(inert_wrap));
+        dom.append_child(id(inert_wrap), id(inert_child));
+        dom.append_child(id(body), id(inert_host));
+        let sr1 = dh.shadow_attach(inert_host as u32, "open");
+        assert!(sr1 >= 0);
+        dom.append_child(id(sr1), id(shadow_btn));
+
+        dom.append_child(id(body), id(fs));
+        dom.append_child(id(fs), id(legend));
+        dom.append_child(id(legend), id(legend_input));
+        dom.append_child(id(fs), id(fs_input));
+
+        dom.append_child(id(body), id(fs_shadow_host));
+        let sr2 = dh.shadow_attach(fs_shadow_host as u32, "open");
+        assert!(sr2 >= 0);
+        dom.append_child(id(sr2), id(fs_shadow_input));
+
+        crate::set_dom_tree(&mut vm, Some(dom));
+
+        vm.with_scope(|scope| {
+            crate::dom_wrapper::sync_isolate_fast_ptrs(scope);
+
+            let pf_det = focus_dom_preflight_fast(scope, detached).unwrap();
+            assert!(!pf_det.connected);
+            assert!(!pf_det.inert);
+
+            let pf_btn = focus_dom_preflight_fast(scope, plain_btn).unwrap();
+            assert!(pf_btn.connected && pf_btn.focusable && !pf_btn.inert && !pf_btn.disabled);
+            assert!(!pf_btn.has_tabindex_attr);
+
+            let pf_tab = focus_dom_preflight_fast(scope, div_tab).unwrap();
+            assert!(pf_tab.connected && pf_tab.focusable && pf_tab.has_tabindex_attr);
+
+            let pf_inert = focus_dom_preflight_fast(scope, inert_child).unwrap();
+            assert!(pf_inert.connected && pf_inert.inert);
+
+            // `[inert]` propagates across shadow-host boundaries.
+            let pf_sh_inert = focus_dom_preflight_fast(scope, shadow_btn).unwrap();
+            assert!(pf_sh_inert.connected && pf_sh_inert.inert);
+
+            // `<fieldset disabled>` disables non-legend controls, exempts first `<legend>`,
+            // and does NOT cross shadow boundaries.
+            let pf_leg = focus_dom_preflight_fast(scope, legend_input).unwrap();
+            assert!(pf_leg.connected && !pf_leg.disabled && pf_leg.focusable);
+
+            let pf_fs = focus_dom_preflight_fast(scope, fs_input).unwrap();
+            assert!(pf_fs.connected && pf_fs.disabled && !pf_fs.focusable);
+
+            let pf_fs_sh = focus_dom_preflight_fast(scope, fs_shadow_input).unwrap();
+            assert!(pf_fs_sh.connected && !pf_fs_sh.disabled && pf_fs_sh.focusable);
+        });
+    }
 }

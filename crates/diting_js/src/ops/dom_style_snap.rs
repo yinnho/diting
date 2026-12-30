@@ -4,6 +4,8 @@
 //! `perspective-origin`, shorthands, etc.).
 
 #[cfg(feature = "screenshot")]
+pub(super) mod trans_snap;
+#[cfg(feature = "screenshot")]
 mod unmodeled_var;
 
 #[cfg(feature = "screenshot")]

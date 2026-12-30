@@ -515,7 +515,7 @@ fn prepare_iframe_inserted_scripts(
     }
 }
 
-fn handle_foreign_doc_ce_insert(
+pub(crate) fn handle_foreign_doc_ce_insert(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     no: Local<'_, v8::Object>,
@@ -523,15 +523,8 @@ fn handle_foreign_doc_ce_insert(
     let Some(doc) = crate::webidl::window::face::foreign_connected_doc(scope, global, no) else {
         return;
     };
-    if get_prop(scope, doc, "_customElementRegistry").is_some_and(|v| v.is_object() && !v.is_null())
-    {
-        let bt = v8::Boolean::new(scope, true);
-        let _ = call_global(
-            scope,
-            global,
-            "__upgradeCustomElementsIn",
-            &[no.into(), bt.into()],
-        );
+    if let Some(cer_obj) = get_prop(scope, doc, "_customElementRegistry").and_then(as_obj) {
+        super::custom_elements::upgrade_or_connect_foreign_ce_subtree(scope, global, no, cer_obj);
     } else {
         crate::webidl::window::face::connect_upgraded_ces_in_foreign_doc(scope, global, no);
     }
@@ -854,63 +847,86 @@ fn subtree_has_frame_or_ce_by_nid(scope: &mut v8::PinScope<'_, '_>, nid: i32) ->
     .unwrap_or((true, true))
 }
 
-/// Fast pure-Rust skip check for non-connected single-node inserts inside
-/// iframes (`finish_single_insert_native`): returns `true` when `c` needs zero
-/// iframe-insert scanning and zero foreign-doc CE hooks, letting the caller
+/// Pure-Rust classification for non-connected single-node inserts inside
+/// iframes (`finish_single_insert_native`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IframeInsertClass {
+    /// Zero special iframe elements and zero custom-element candidates.
+    Plain,
+    /// Zero special iframe elements (even inside shadow roots), only CE hooks.
+    CeOnly,
+    /// Contains `iframe|frame|script|link|style|object|embed` or exceeded cap.
+    NeedsFullScan,
+}
+
+/// Fast pure-Rust classification for non-connected single-node inserts inside
+/// iframes (`finish_single_insert_native`), traversing light children and
+/// shadow roots in a single `DomReadView` pass so plain and CE-only subtrees
 /// skip `encode_dom_scan_payload` and `post_insert_scan_reactions_ex`.
-pub(crate) fn iframe_plain_insert_fast_skip(
+pub(crate) fn classify_iframe_insert(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     c: Local<'_, v8::Object>,
-) -> bool {
+) -> IframeInsertClass {
+    // fast-path: falls back to proxy-aware `dom_node_nid_and_brand` on proxies/2-field wrappers.
     let Some((cnid, cbrand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(c)
         .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, c))
     else {
-        return false;
+        return IframeInsertClass::NeedsFullScan;
     };
     if cnid < 0 {
-        return false;
+        return IframeInsertClass::NeedsFullScan;
     }
     let check_frames = has_iframe_docs_fast(scope, global);
     let check_ce = ce_ever_fast(scope, global);
     if !check_frames && !check_ce {
-        return true;
+        return IframeInsertClass::Plain;
     }
-    // Ultra-fast O(1) leaf check for Text / Comment or plain known HTML tags.
-    let is_text_or_comment = (cbrand
-        & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
-        != 0;
-    if is_text_or_comment {
-        return true;
+    if (cbrand & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT)) != 0
+    {
+        return IframeInsertClass::Plain;
     }
-    let needs_any = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+    let check_is = check_ce && super::custom_elements_core::ce_extends_ever(scope, global);
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
         let rv = h.0.read_view();
         let has_shadow = rv.has_shadow_roots();
         let root = diting_dom::NodeId::new(cnid as u32);
         let Some(rn) = rv.get(root) else {
-            return false;
+            return IframeInsertClass::Plain;
         };
-        let check_node = |node: &diting_dom::tree::Node| -> bool {
+        let mut saw_ce = false;
+        let check_node = |node: &diting_dom::tree::Node, saw_ce: &mut bool| -> bool {
             if let diting_dom::NodeData::Element { name, attrs, .. } = &node.data {
                 let loc = name.local.as_str();
                 if check_frames
-                    && matches!(
-                        loc,
-                        "iframe" | "frame" | "script" | "link" | "style" | "object" | "embed"
-                    )
+                    && (loc.eq_ignore_ascii_case("iframe")
+                        || loc.eq_ignore_ascii_case("frame")
+                        || loc.eq_ignore_ascii_case("script")
+                        || loc.eq_ignore_ascii_case("link")
+                        || loc.eq_ignore_ascii_case("style")
+                        || loc.eq_ignore_ascii_case("object")
+                        || loc.eq_ignore_ascii_case("embed"))
                 {
                     return true;
                 }
                 if check_ce
-                    && (loc.contains('-') || attrs.iter().any(|a| a.name.local.as_str() == "is"))
+                    && (loc.contains('-')
+                        || (check_is && attrs.iter().any(|a| a.name.local.as_str() == "is")))
                 {
-                    return true;
+                    *saw_ce = true;
                 }
             }
             false
         };
         if rn.first_child.is_none() && !(has_shadow && rv.shadow_root(root).is_some()) {
-            return check_node(rn);
+            if check_node(rn, &mut saw_ce) {
+                return IframeInsertClass::NeedsFullScan;
+            }
+            return if saw_ce {
+                IframeInsertClass::CeOnly
+            } else {
+                IframeInsertClass::Plain
+            };
         }
         let cap = rv.node_slot_count().min(65_536);
         let mut stack = Vec::with_capacity(16);
@@ -919,14 +935,11 @@ pub(crate) fn iframe_plain_insert_fast_skip(
         while let Some(id) = stack.pop() {
             steps += 1;
             if steps > cap {
-                return true;
-            }
-            if has_shadow && rv.shadow_root(id).is_some() {
-                return true;
+                return IframeInsertClass::NeedsFullScan;
             }
             if let Some(node) = rv.get(id) {
-                if check_node(node) {
-                    return true;
+                if check_node(node, &mut saw_ce) {
+                    return IframeInsertClass::NeedsFullScan;
                 }
                 let mut ch = node.first_child;
                 while let Some(cid) = ch {
@@ -937,11 +950,112 @@ pub(crate) fn iframe_plain_insert_fast_skip(
                     ch = rv.get(cid).and_then(|n| n.next_sibling);
                 }
             }
+            if has_shadow && let Some(sr) = rv.shadow_root(id) {
+                stack.push(sr);
+            }
         }
-        false
+        if saw_ce {
+            IframeInsertClass::CeOnly
+        } else {
+            IframeInsertClass::Plain
+        }
     })
-    .unwrap_or(true);
-    !needs_any
+    .unwrap_or(IframeInsertClass::NeedsFullScan)
+}
+
+/// True iff at least one live `Range` is registered in `sr_arr[6]`.
+/// Unlike `selection_text::has_live_ranges`, this ignores `diting#g:focused`
+/// and pointer capture, so inserting detached nodes or appending fragments
+/// stays on fast paths even when an `<input>` is focused.
+#[inline]
+pub(crate) fn has_live_range_entries(
+    scope: &mut v8::PinScope<'_, '_>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+) -> bool {
+    sr_arr
+        .and_then(|arr| arr.get_index(scope, 6))
+        .and_then(crate::webidl::core::v8_util::as_map)
+        .is_some_and(|m| m.size() > 0)
+}
+
+/// True iff removing/reparenting `c_nid` actually needs `adjust_ranges_for_pre_remove`:
+/// live `Range`s exist, `diting#g:focused` lies inside `c_nid`'s shadow-including
+/// subtree (checked in pure Rust via upward parent/shadow-host hops), or pointer
+/// captures are active.
+#[inline]
+pub(crate) fn needs_pre_remove_for_child_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    c_nid: i32,
+) -> bool {
+    if has_live_range_entries(scope, sr_arr) {
+        return true;
+    }
+    if let Some(focused) =
+        crate::webidl::core::v8_util::priv_get_obj(scope, global, b"diting#g:focused")
+    {
+        let Some(fnid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(focused)
+            .map(|(n, _)| n)
+            .or_else(|| crate::dom_wrapper::dom_node_nid(scope, focused))
+            .filter(|&n| n >= 0)
+        else {
+            return true;
+        };
+        let in_sub = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            let target = diting_dom::NodeId::new(c_nid as u32);
+            let mut cur = diting_dom::NodeId::new(fnid as u32);
+            let has_shadow = rv.has_shadow_roots();
+            for _ in 0..4096 {
+                if cur == target {
+                    return true;
+                }
+                let next = rv
+                    .get(cur)
+                    .and_then(|n| n.parent)
+                    .or_else(|| has_shadow.then(|| rv.shadow_host(cur)).flatten());
+                match next {
+                    Some(p) if p != cur => cur = p,
+                    _ => return false,
+                }
+            }
+            true
+        })
+        .unwrap_or(true);
+        if in_sub {
+            return true;
+        }
+    }
+    super::events_handlers::has_active_pointer_captures(scope, global)
+}
+
+#[inline]
+pub(crate) fn maybe_on_dialog_removed_subtree(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let has_fs = crate::dom_wrapper::cached_main_doc_fast(scope).is_none_or(|d| {
+        crate::webidl::core::v8_util::priv_get(scope, d, b"diting#d:fullscreenEl")
+            .is_some_and(|v| v.is_object())
+    });
+    if has_fs
+        || (crate::webidl::html::html_dialog::has_any_open_closeable_or_modal_ever()
+            && (crate::webidl::core::v8_util::priv_get_arr(
+                scope,
+                global,
+                b"diting#g:openCloseables",
+            )
+            .is_some_and(|a| a.length() > 0)
+                || crate::webidl::core::v8_util::priv_get_arr(
+                    scope,
+                    global,
+                    b"diting#g:modalDialogs",
+                )
+                .is_some_and(|a| a.length() > 0)))
+    {
+        crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
+    }
 }
 
 /// Fast-path cross-document check before reparenting: skips `node_owning_doc`
@@ -1002,7 +1116,6 @@ pub(crate) fn finish_text_content_remove_native(
         let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
         let need_anim = has_active_anims_or_transitions(scope, anim_st);
         let has_frame = !payload.e.is_empty()
-            && crate::webidl::iframe::iframe_context::has_registered_frames_fast(scope)
             && crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
                 scope,
                 Some(cid),
@@ -1010,7 +1123,10 @@ pub(crate) fn finish_text_content_remove_native(
             );
         if !need_anim && !has_frame {
             let need_ce = ce_ever_fast(scope, global);
-            let has_ce = if need_ce && !payload.e.is_empty() {
+            let has_ce = if need_ce
+                && !payload.e.is_empty()
+                && super::custom_elements_core::ce_extends_ever(scope, global)
+            {
                 subtree_has_frame_or_ce_by_nid(scope, cid).1
             } else {
                 false
@@ -1070,7 +1186,6 @@ pub(crate) fn finish_remove_child_native(
         let _ = call_global(scope, global, "__moArm", &[]);
     }
     let has_frame = !payload.e.is_empty()
-        && crate::webidl::iframe::iframe_context::has_registered_frames_fast(scope)
         && crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
             scope,
             Some(c_nid),
@@ -1082,14 +1197,18 @@ pub(crate) fn finish_remove_child_native(
         None
     };
     let need_anim = c_is_elem && has_active_anims_or_transitions(scope, anim_st);
-    let min_e_scan = if has_frame || (need_anim && (bits & 0x400) != 0) {
+    let min_e_scan = if need_anim && (bits & 0x400) != 0 {
         Some(build_minimal_e_scan(scope, &payload.e))
     } else {
         None
     };
-    if has_frame && let Some(sc) = min_e_scan {
-        crate::webidl::iframe::iframe_registry::prune_removed_frames_direct(
-            scope, global, sr_arr, sc,
+    if has_frame {
+        crate::webidl::iframe::iframe_registry::prune_removed_frames_nids(
+            scope,
+            global,
+            sr_arr,
+            Some(c_nid),
+            &payload.e,
         );
     }
     let has_ce_bits = (bits & 0x080) != 0;
@@ -1099,24 +1218,16 @@ pub(crate) fn finish_remove_child_native(
         false
     };
     if has_ce_bits {
-        let ce_arr = v8::Array::new(scope, payload.ce.len() as i32);
-        for (i, &(nid, _)) in payload.ce.iter().enumerate() {
-            let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
-            ce_arr.set_index(scope, i as u32, nv);
+        for &(nid_i, _) in &payload.ce {
+            if nid_i >= 0 {
+                super::custom_elements_core::fire_disconnected_nid(scope, global, nid_i);
+            }
         }
-        let null_p: Local<v8::Value> = v8::null(scope).into();
-        let names: [Local<v8::Name>; 1] = [istr(scope, b"ce").into()];
-        let vals: [Local<v8::Value>; 1] = [ce_arr.into()];
-        let ce_scan = v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals);
-        let _ = call_global(
-            scope,
-            global,
-            "__disconnectCustomElementsIn",
-            &[c_v, ce_scan.into()],
-        );
-    } else if ce_ever && !payload.e.is_empty() && subtree_has_frame_or_ce_by_nid(scope, c_nid).1 {
-        let nv: Local<v8::Value> = v8::null(scope).into();
-        let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[c_v, nv]);
+    } else if ce_ever
+        && !payload.e.is_empty()
+        && super::custom_elements_core::ce_extends_ever(scope, global)
+    {
+        let _ = super::custom_elements::disconnect_custom_elements_in_nid(scope, global, c_nid);
     }
     if !payload.nd.is_empty() {
         let nd_arr = v8::Array::new(scope, payload.nd.len() as i32);
@@ -1153,18 +1264,7 @@ pub(crate) fn finish_remove_child_native(
         crate::webidl::html::forms_act::enforce_radio_group_on_subtree_remove(scope, c);
     }
     if c_is_elem {
-        let has_fs = crate::dom_wrapper::cached_main_doc_fast(scope).is_none_or(|d| {
-            crate::webidl::core::v8_util::priv_get(scope, d, b"diting#d:fullscreenEl")
-                .is_some_and(|v| v.is_object())
-        });
-        if has_fs
-            || crate::webidl::core::v8_util::priv_get_arr(scope, global, b"diting#g:openCloseables")
-                .is_some_and(|a| a.length() > 0)
-            || crate::webidl::core::v8_util::priv_get_arr(scope, global, b"diting#g:modalDialogs")
-                .is_some_and(|a| a.length() > 0)
-        {
-            crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
-        }
+        maybe_on_dialog_removed_subtree(scope, global);
     }
     if (bits & 0x800) != 0 {
         crate::webidl::html::html_controls_sel::maybe_ask_select_reset(scope, global, this, None);
@@ -1229,7 +1329,7 @@ pub(crate) fn try_append_fragment_bulk_impl(
     if !matches!(
         fstate,
         Some(super::domcore_node::FOREIGN_DOC_NONE | super::domcore_node::FOREIGN_DOC_DETACHED)
-    ) || super::selection_text::has_live_ranges(scope, global)
+    ) || has_live_range_entries(scope, sr_arr)
     {
         return false;
     }

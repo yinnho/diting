@@ -655,26 +655,33 @@ fn class_val_contains(class_val: &str, want: &str, quirks: bool) -> bool {
         return eq && !wb.iter().any(|&b| is_html_ascii_ws(b));
     }
     if !quirks {
-        // Boundary-checked substring search: skips non-matching bytes without
-        // per-byte whitespace branching on unrelated class tokens.
-        // Because any valid HTML class token contains no HTML ASCII whitespace,
-        // no whole-token match can overlap a failed `[start..end)` span, so
-        // jumping to `end` (always a UTF-8 char boundary) is exact.
-        let mut off = 0usize;
-        while let Some(rel) = class_val[off..].find(want) {
-            let start = off + rel;
-            let end = start + wlen;
-            let left_ok = start == 0 || is_html_ascii_ws(vb[start - 1]);
-            let right_ok = end == vlen || is_html_ascii_ws(vb[end]);
-            if left_ok && right_ok {
-                return !wb.iter().any(|&b| is_html_ascii_ws(b));
+        // Zero-setup byte-slice HTML-ASCII-whitespace token scan (avoids
+        // constructing a Two-Way `StrSearcher` per selector probe). Every
+        // scanned token `[start..i)` is guaranteed whitespace-free, so a byte
+        // match implies `want` contains no HTML ASCII whitespace.
+        let mut i = 0usize;
+        let w0 = wb[0];
+        let wlast = wb[wlen - 1];
+        while i < vlen {
+            while i < vlen && is_html_ascii_ws(vb[i]) {
+                i += 1;
             }
-            off = end;
+            let start = i;
+            if start + wlen > vlen {
+                return false;
+            }
+            while i < vlen && !is_html_ascii_ws(vb[i]) {
+                i += 1;
+            }
+            if i - start == wlen && vb[start] == w0 && vb[i - 1] == wlast && &vb[start..i] == wb {
+                return true;
+            }
         }
         false
     } else {
         let mut i = 0usize;
         let w0 = wb[0].to_ascii_lowercase();
+        let wlast = wb[wlen - 1].to_ascii_lowercase();
         while i < vlen {
             while i < vlen && is_html_ascii_ws(vb[i]) {
                 i += 1;
@@ -688,6 +695,7 @@ fn class_val_contains(class_val: &str, want: &str, quirks: bool) -> bool {
             }
             if i - start == wlen
                 && vb[start].to_ascii_lowercase() == w0
+                && vb[i - 1].to_ascii_lowercase() == wlast
                 && vb[start..i].eq_ignore_ascii_case(wb)
             {
                 return true;
@@ -981,5 +989,139 @@ impl FastCompoundRule {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod class_val_contains_tests {
+    use super::class_val_contains;
+
+    #[test]
+    fn class_val_contains_exact_and_edge_cases() {
+        // Basic single and multi-token matches.
+        assert!(class_val_contains("foo", "foo", false));
+        assert!(!class_val_contains("foo", "FOO", false));
+        assert!(class_val_contains("foo", "FOO", true));
+        assert!(class_val_contains(
+            "  foo\tbar\nbaz\r\x0Cqux  ",
+            "foo",
+            false
+        ));
+        assert!(class_val_contains(
+            "  foo\tbar\nbaz\r\x0Cqux  ",
+            "bar",
+            false
+        ));
+        assert!(class_val_contains(
+            "  foo\tbar\nbaz\r\x0Cqux  ",
+            "baz",
+            false
+        ));
+        assert!(class_val_contains(
+            "  foo\tbar\nbaz\r\x0Cqux  ",
+            "qux",
+            false
+        ));
+        assert!(class_val_contains(
+            "  foo\tbar\nbaz\r\x0Cqux  ",
+            "QUX",
+            true
+        ));
+
+        // Substring / prefix / suffix non-matches.
+        assert!(!class_val_contains("foobar foo-bar barfoo", "foo", false));
+        assert!(!class_val_contains("foobar foo-bar barfoo", "bar", false));
+        assert!(class_val_contains("foobar foo-bar bar", "bar", false));
+
+        // Single-byte tokens and empty inputs.
+        assert!(class_val_contains("a", "a", false));
+        assert!(class_val_contains("x a y", "a", false));
+        assert!(class_val_contains("x A y", "a", true));
+        assert!(!class_val_contains("x A y", "a", false));
+        assert!(!class_val_contains("", "a", false));
+        assert!(!class_val_contains("a", "", false));
+        assert!(!class_val_contains("   \t\n  ", "a", false));
+
+        // Escaped whitespace inside `want` MUST NEVER match an HTML class list.
+        assert!(!class_val_contains("a b", "a b", false));
+        assert!(!class_val_contains("a b", "a b", true));
+        assert!(!class_val_contains("x a b y", "a b", false));
+        assert!(!class_val_contains("x a b y", "a b", true));
+        assert!(!class_val_contains(" ", " ", false));
+        assert!(!class_val_contains("a\tb", "a\tb", false));
+
+        // Non-HTML whitespace (e.g. vertical tab 0x0B, NBSP U+00A0) is NOT a delimiter.
+        assert!(class_val_contains("a\u{000B}b", "a\u{000B}b", false));
+        assert!(!class_val_contains("a\u{000B}b", "a", false));
+        assert!(class_val_contains("a\u{00A0}b c", "a\u{00A0}b", false));
+        assert!(!class_val_contains("a\u{00A0}b c", "a", false));
+    }
+
+    #[test]
+    #[ignore = "Wave 14D Target 3 microbench: class_val_contains byte scan vs str::find"]
+    fn bench_wave14d_class_val_contains() {
+        fn legacy_find(class_val: &str, want: &str) -> bool {
+            let wb = want.as_bytes();
+            let vb = class_val.as_bytes();
+            let wlen = wb.len();
+            let vlen = vb.len();
+            if wlen == 0 || vlen < wlen {
+                return false;
+            }
+            if vlen == wlen {
+                return vb == wb && !wb.iter().any(|&b| super::is_html_ascii_ws(b));
+            }
+            let mut off = 0usize;
+            while let Some(rel) = class_val[off..].find(want) {
+                let start = off + rel;
+                let end = start + wlen;
+                let left_ok = start == 0 || super::is_html_ascii_ws(vb[start - 1]);
+                let right_ok = end == vlen || super::is_html_ascii_ws(vb[end]);
+                if left_ok && right_ok {
+                    return !wb.iter().any(|&b| super::is_html_ascii_ws(b));
+                }
+                off = end;
+            }
+            false
+        }
+        let samples = [
+            ("todo-item completed editing", "completed"),
+            ("todo-item completed editing", "selected"),
+            ("btn btn-primary btn-lg active focus-ring", "focus-ring"),
+            ("btn btn-primary btn-lg active focus-ring", "btn-danger"),
+            ("lit-row-wrapper lit-cell-inner", "lit-cell-inner"),
+            ("lit-row-wrapper lit-cell-inner", "lit-cell"),
+        ];
+        let mut acc1 = 0usize;
+        let t1 = std::time::Instant::now();
+        for _ in 0..200_000 {
+            for &(cv, w) in &samples {
+                acc1 += usize::from(legacy_find(
+                    std::hint::black_box(cv),
+                    std::hint::black_box(w),
+                ));
+            }
+        }
+        let dt_legacy = t1.elapsed();
+
+        let mut acc2 = 0usize;
+        let t2 = std::time::Instant::now();
+        for _ in 0..200_000 {
+            for &(cv, w) in &samples {
+                acc2 += usize::from(class_val_contains(
+                    std::hint::black_box(cv),
+                    std::hint::black_box(w),
+                    false,
+                ));
+            }
+        }
+        let dt_new = t2.elapsed();
+        assert_eq!(acc1, acc2);
+        eprintln!(
+            "=== WAVE14D T3 CLASS_VAL_CONTAINS (1.2M probes) === legacy_str_find={:?} new_byte_scan={:?} speedup={:.2}x",
+            dt_legacy,
+            dt_new,
+            dt_legacy.as_secs_f64() / dt_new.as_secs_f64()
+        );
     }
 }

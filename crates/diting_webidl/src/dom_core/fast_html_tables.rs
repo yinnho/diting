@@ -2,7 +2,8 @@
 
 use std::sync::OnceLock;
 
-use diting_dom::diting_html5ever::{LocalName, local_name};
+use diting_dom::diting_html5ever::{LocalName, Namespace, local_name, ns};
+use diting_dom::tree::Attribute;
 
 pub(super) const TAG_FLAG_P: u16 = 1 << 0;
 pub(super) const TAG_FLAG_A: u16 = 1 << 1;
@@ -11,6 +12,7 @@ pub(super) const TAG_FLAG_HEADING: u16 = 1 << 3;
 pub(super) const TAG_FLAG_CLOSES_P: u16 = 1 << 4;
 pub(super) const TAG_FLAG_LI: u16 = 1 << 5;
 pub(super) const TAG_FLAG_DD_DT: u16 = 1 << 6;
+pub(super) const TAG_FLAG_FORM: u16 = 1 << 7;
 pub(super) const TAG_FLAG_IMG: u16 = 1 << 8;
 pub(super) const TAG_FLAG_INPUT: u16 = 1 << 9;
 pub(super) const TAG_FLAG_DETAILS: u16 = 1 << 10;
@@ -80,6 +82,19 @@ pub(super) const ATTR_NAME_TABLE: [u8; 256] = {
 pub(super) enum TagClass {
     Normal,
     Void,
+    SvgRoot,
+    Table,
+    TableSection,
+    TableRow,
+    TableCell,
+    Reject,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SvgTagKind {
+    Normal,
+    Style,
+    Svg,
     Reject,
 }
 
@@ -113,8 +128,165 @@ pub(super) fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u16) {
             local_name!("p"),
             TAG_FLAG_P | TAG_FLAG_CLOSES_P,
         ),
+        "svg" => (TagClass::SvgRoot, local_name!("svg"), 0),
         "strong" => (TagClass::Normal, local_name!("strong"), 0),
         _ => lookup_start_tag_cold(tag),
+    }
+}
+
+/// Fused SVG foreign-content start-tag classifier + compile-time `LocalName`.
+/// Only allows pure SVG tags that never trigger HTML breakout or HTML
+/// integration points (`foreignObject`, `desc`, `title`, `script` all reject).
+#[inline(always)]
+pub(super) fn lookup_svg_start_tag(tag: &str) -> (SvgTagKind, LocalName) {
+    match tag {
+        "path" => (SvgTagKind::Normal, local_name!("path")),
+        "rect" => (SvgTagKind::Normal, local_name!("rect")),
+        "defs" => (SvgTagKind::Normal, local_name!("defs")),
+        "style" => (SvgTagKind::Style, local_name!("style")),
+        "svg" => (SvgTagKind::Svg, local_name!("svg")),
+        "g" => (SvgTagKind::Normal, local_name!("g")),
+        "circle" => (SvgTagKind::Normal, local_name!("circle")),
+        "line" => (SvgTagKind::Normal, local_name!("line")),
+        "polygon" => (SvgTagKind::Normal, local_name!("polygon")),
+        "polyline" => (SvgTagKind::Normal, local_name!("polyline")),
+        "ellipse" => (SvgTagKind::Normal, local_name!("ellipse")),
+        _ => lookup_svg_start_tag_cold(tag),
+    }
+}
+
+#[inline(never)]
+fn lookup_svg_start_tag_cold(tag: &str) -> (SvgTagKind, LocalName) {
+    match tag {
+        "use" => (SvgTagKind::Normal, local_name!("use")),
+        "symbol" => (SvgTagKind::Normal, local_name!("symbol")),
+        "mask" => (SvgTagKind::Normal, local_name!("mask")),
+        "stop" => (SvgTagKind::Normal, local_name!("stop")),
+        "pattern" => (SvgTagKind::Normal, local_name!("pattern")),
+        "marker" => (SvgTagKind::Normal, local_name!("marker")),
+        "text" => (SvgTagKind::Normal, local_name!("text")),
+        "tspan" => (SvgTagKind::Normal, local_name!("tspan")),
+        "clippath" => (SvgTagKind::Normal, local_name!("clipPath")),
+        "lineargradient" => (SvgTagKind::Normal, local_name!("linearGradient")),
+        "radialgradient" => (SvgTagKind::Normal, local_name!("radialGradient")),
+        _ => (SvgTagKind::Reject, local_name!("")),
+    }
+}
+
+/// Fused SVG foreign-content attribute lookup (including `xmlns` namespace
+/// normalization and SVG camelCase attribute adjustments). Returns `None` on
+/// rare SVG filter/animation attributes that need HTML5 case adjustment so the
+/// caller falls back cleanly to `html5ever`.
+#[inline(always)]
+pub(super) fn lookup_svg_attr_name(
+    s: &str,
+    atom_focusable: &LocalName,
+) -> Option<(Namespace, LocalName, u8)> {
+    match s {
+        "d" => Some((ns!(), local_name!("d"), 0)),
+        "class" => Some((ns!(), local_name!("class"), 0)),
+        "width" => Some((ns!(), local_name!("width"), 0)),
+        "height" => Some((ns!(), local_name!("height"), 0)),
+        "x" => Some((ns!(), local_name!("x"), 0)),
+        "y" => Some((ns!(), local_name!("y"), 0)),
+        "rx" => Some((ns!(), local_name!("rx"), 0)),
+        "xmlns" => Some((ns!(xmlns), local_name!("xmlns"), 0)),
+        "style" => Some((ns!(), local_name!("style"), ATTR_FLAG_STYLE)),
+        "focusable" => Some((ns!(), atom_focusable.clone(), 0)),
+        "aria-hidden" => Some((ns!(), local_name!("aria-hidden"), 0)),
+        "id" => Some((ns!(), local_name!("id"), ATTR_FLAG_NAMED | ATTR_FLAG_ID)),
+        "viewbox" => Some((ns!(), local_name!("viewBox"), 0)),
+        _ => lookup_svg_attr_name_cold(s),
+    }
+}
+
+#[inline(never)]
+fn lookup_svg_attr_name_cold(s: &str) -> Option<(Namespace, LocalName, u8)> {
+    match s {
+        "ry" => Some((ns!(), local_name!("ry"), 0)),
+        "cx" => Some((ns!(), local_name!("cx"), 0)),
+        "cy" => Some((ns!(), local_name!("cy"), 0)),
+        "r" => Some((ns!(), local_name!("r"), 0)),
+        "fill" => Some((ns!(), local_name!("fill"), 0)),
+        "stroke" => Some((ns!(), local_name!("stroke"), 0)),
+        "stroke-width" => Some((ns!(), local_name!("stroke-width"), 0)),
+        "stroke-linecap" => Some((ns!(), local_name!("stroke-linecap"), 0)),
+        "stroke-linejoin" => Some((ns!(), local_name!("stroke-linejoin"), 0)),
+        "fill-rule" => Some((ns!(), local_name!("fill-rule"), 0)),
+        "clip-rule" => Some((ns!(), local_name!("clip-rule"), 0)),
+        "clip-path" => Some((ns!(), local_name!("clip-path"), 0)),
+        "transform" => Some((ns!(), local_name!("transform"), 0)),
+        "opacity" => Some((ns!(), local_name!("opacity"), 0)),
+        "points" => Some((ns!(), local_name!("points"), 0)),
+        "offset" => Some((ns!(), local_name!("offset"), 0)),
+        "stop-color" => Some((ns!(), local_name!("stop-color"), 0)),
+        "stop-opacity" => Some((ns!(), local_name!("stop-opacity"), 0)),
+        "role" => Some((ns!(), local_name!("role"), 0)),
+        "aria-label" => Some((ns!(), local_name!("aria-label"), 0)),
+        "aria-labelledby" => Some((ns!(), local_name!("aria-labelledby"), 0)),
+        "aria-describedby" => Some((ns!(), local_name!("aria-describedby"), 0)),
+        "tabindex" => Some((ns!(), local_name!("tabindex"), 0)),
+        "name" => Some((ns!(), local_name!("name"), ATTR_FLAG_NAMED)),
+        "is" => Some((ns!(), dyn_atom!("is"), ATTR_FLAG_IS)),
+        "preserveaspectratio" => Some((ns!(), local_name!("preserveAspectRatio"), 0)),
+        // Defer all other HTML5 `adjust_svg_attributes` camelCase names to html5ever.
+        "attributename"
+        | "attributetype"
+        | "basefrequency"
+        | "baseprofile"
+        | "calcmode"
+        | "clippathunits"
+        | "diffuseconstant"
+        | "edgemode"
+        | "filterunits"
+        | "glyphref"
+        | "gradienttransform"
+        | "gradientunits"
+        | "kernelmatrix"
+        | "kernelunitlength"
+        | "keypoints"
+        | "keysplines"
+        | "keytimes"
+        | "lengthadjust"
+        | "limitingconeangle"
+        | "markerheight"
+        | "markerunits"
+        | "markerwidth"
+        | "maskcontentunits"
+        | "maskunits"
+        | "numoctaves"
+        | "pathlength"
+        | "patterncontentunits"
+        | "patterntransform"
+        | "patternunits"
+        | "pointsatx"
+        | "pointsaty"
+        | "pointsatz"
+        | "preservealpha"
+        | "primitiveunits"
+        | "refx"
+        | "refy"
+        | "repeatcount"
+        | "repeatdur"
+        | "requiredextensions"
+        | "requiredfeatures"
+        | "specularconstant"
+        | "specularexponent"
+        | "spreadmethod"
+        | "startoffset"
+        | "stddeviation"
+        | "stitchtiles"
+        | "surfacescale"
+        | "systemlanguage"
+        | "tablevalues"
+        | "targetx"
+        | "targety"
+        | "textlength"
+        | "viewtarget"
+        | "xchannelselector"
+        | "ychannelselector"
+        | "zoomandpan" => None,
+        _ => Some((ns!(), LocalName::from(s), 0)),
     }
 }
 
@@ -219,6 +391,19 @@ fn lookup_start_tag_cold(tag: &str) -> (TagClass, LocalName, u16) {
         "picture" => (TagClass::Normal, local_name!("picture"), 0),
         "video" => (TagClass::Normal, local_name!("video"), 0),
         "audio" => (TagClass::Normal, local_name!("audio"), 0),
+        "abbr" => (TagClass::Normal, local_name!("abbr"), 0),
+        "form" => (
+            TagClass::Normal,
+            local_name!("form"),
+            TAG_FLAG_FORM | TAG_FLAG_CLOSES_P,
+        ),
+        "table" => (TagClass::Table, local_name!("table"), TAG_FLAG_CLOSES_P),
+        "thead" => (TagClass::TableSection, local_name!("thead"), 0),
+        "tbody" => (TagClass::TableSection, local_name!("tbody"), 0),
+        "tfoot" => (TagClass::TableSection, local_name!("tfoot"), 0),
+        "tr" => (TagClass::TableRow, local_name!("tr"), 0),
+        "td" => (TagClass::TableCell, local_name!("td"), 0),
+        "th" => (TagClass::TableCell, local_name!("th"), 0),
         "selectedcontent" => (
             TagClass::Normal,
             dyn_atom!("selectedcontent"),
@@ -226,12 +411,13 @@ fn lookup_start_tag_cold(tag: &str) -> (TagClass, LocalName, u16) {
         ),
         // Special HTML5 tree-builder / rawtext / foreign / active tags: defer to html5ever.
         "html" | "head" | "body" | "frameset" | "frame" | "noframes" | "iframe" | "script"
-        | "style" | "template" | "svg" | "math" | "table" | "caption" | "colgroup" | "col"
-        | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "form" | "select" | "optgroup"
-        | "option" | "textarea" | "title" | "noscript" | "noembed" | "plaintext" | "xmp"
-        | "listing" | "pre" | "base" | "basefont" | "bgsound" | "link" | "meta" | "object"
-        | "embed" | "applet" | "marquee" | "isindex" | "keygen" | "image" | "nobr" | "ruby"
-        | "rt" | "rp" | "rb" | "rtc" | "menuitem" => (TagClass::Reject, local_name!(""), 0),
+        | "style" | "template" | "math" | "caption" | "colgroup" | "col" | "select"
+        | "optgroup" | "option" | "textarea" | "title" | "noscript" | "noembed" | "plaintext"
+        | "xmp" | "listing" | "pre" | "base" | "basefont" | "bgsound" | "link" | "meta"
+        | "object" | "embed" | "applet" | "marquee" | "isindex" | "keygen" | "image" | "nobr"
+        | "ruby" | "rt" | "rp" | "rb" | "rtc" | "menuitem" => {
+            (TagClass::Reject, local_name!(""), 0)
+        }
         _ => (TagClass::Normal, LocalName::from(tag), 0),
     }
 }
@@ -295,18 +481,20 @@ fn lookup_attr_name_cold(s: &str) -> (LocalName, u8) {
         "data-key" => (dyn_atom!("data-key"), 0),
         "data-item" => (dyn_atom!("data-item"), 0),
         "data-testid" => (dyn_atom!("data-testid"), 0),
-        "aria-label" => (dyn_atom!("aria-label"), 0),
-        "aria-hidden" => (dyn_atom!("aria-hidden"), 0),
-        "aria-checked" => (dyn_atom!("aria-checked"), 0),
-        "aria-expanded" => (dyn_atom!("aria-expanded"), 0),
-        "aria-selected" => (dyn_atom!("aria-selected"), 0),
-        "aria-disabled" => (dyn_atom!("aria-disabled"), 0),
-        "aria-controls" => (dyn_atom!("aria-controls"), 0),
-        "aria-describedby" => (dyn_atom!("aria-describedby"), 0),
-        "aria-labelledby" => (dyn_atom!("aria-labelledby"), 0),
-        "aria-current" => (dyn_atom!("aria-current"), 0),
-        "autocomplete" => (dyn_atom!("autocomplete"), 0),
-        "autofocus" => (dyn_atom!("autofocus"), 0),
+        "aria-label" => (local_name!("aria-label"), 0),
+        "aria-hidden" => (local_name!("aria-hidden"), 0),
+        "aria-checked" => (local_name!("aria-checked"), 0),
+        "aria-expanded" => (local_name!("aria-expanded"), 0),
+        "aria-selected" => (local_name!("aria-selected"), 0),
+        "aria-disabled" => (local_name!("aria-disabled"), 0),
+        "aria-controls" => (local_name!("aria-controls"), 0),
+        "aria-describedby" => (local_name!("aria-describedby"), 0),
+        "aria-labelledby" => (local_name!("aria-labelledby"), 0),
+        "aria-current" => (local_name!("aria-current"), 0),
+        "aria-invalid" => (local_name!("aria-invalid"), 0),
+        "scope" => (local_name!("scope"), 0),
+        "autocomplete" => (local_name!("autocomplete"), 0),
+        "autofocus" => (local_name!("autofocus"), 0),
         _ => (LocalName::from(s), 0),
     }
 }
@@ -690,4 +878,272 @@ pub(super) fn find_stop_or_nul(bytes: &[u8], start: usize, stop: u8) -> usize {
         i += 1;
     }
     len
+}
+
+/// Fast `String` clone bypassing external `_platform_memmove` dylib calls for
+/// short HTML attribute values & indentation text nodes (`len <= 32`).
+#[inline(always)]
+pub(super) fn copy_str_fast(s: &str) -> String {
+    let len = s.len();
+    if len == 0 {
+        return String::new();
+    }
+    let mut buf: Vec<u8> = Vec::with_capacity(len);
+    let src = s.as_ptr();
+    let dst = buf.as_mut_ptr();
+    // SAFETY: `src` is valid for `len` bytes (`s: &str`), `dst` is a fresh
+    // non-overlapping allocation of capacity >= `len`, and every branch covers
+    // `[0..len)` without reading or writing out of bounds.
+    unsafe {
+        if len <= 32 {
+            if len >= 16 {
+                let a = std::ptr::read_unaligned(src as *const u128);
+                let b = std::ptr::read_unaligned(src.add(len - 16) as *const u128);
+                std::ptr::write_unaligned(dst as *mut u128, a);
+                std::ptr::write_unaligned(dst.add(len - 16) as *mut u128, b);
+            } else if len >= 8 {
+                let a = std::ptr::read_unaligned(src as *const u64);
+                let b = std::ptr::read_unaligned(src.add(len - 8) as *const u64);
+                std::ptr::write_unaligned(dst as *mut u64, a);
+                std::ptr::write_unaligned(dst.add(len - 8) as *mut u64, b);
+            } else if len >= 4 {
+                let a = std::ptr::read_unaligned(src as *const u32);
+                let b = std::ptr::read_unaligned(src.add(len - 4) as *const u32);
+                std::ptr::write_unaligned(dst as *mut u32, a);
+                std::ptr::write_unaligned(dst.add(len - 4) as *mut u32, b);
+            } else {
+                *dst = *src;
+                *dst.add(len >> 1) = *src.add(len >> 1);
+                *dst.add(len - 1) = *src.add(len - 1);
+            }
+        } else {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+        }
+        buf.set_len(len);
+        String::from_utf8_unchecked(buf)
+    }
+}
+
+const SMALL_ATTRS_CAP: usize = 8;
+
+/// Stack-buffered attribute accumulator for `<= 8` attributes (99.99% of HTML
+/// & SVG tags), spilling to `scratch.attrs_buf` only for wider elements.
+pub(super) struct SmallAttrs<'a> {
+    inline: [std::mem::MaybeUninit<Attribute>; SMALL_ATTRS_CAP],
+    len: usize,
+    spill: &'a mut Vec<Attribute>,
+    spilled: bool,
+}
+
+impl<'a> SmallAttrs<'a> {
+    #[inline(always)]
+    pub(super) fn new(spill: &'a mut Vec<Attribute>) -> Self {
+        debug_assert!(spill.is_empty());
+        Self {
+            inline: [const { std::mem::MaybeUninit::uninit() }; SMALL_ATTRS_CAP],
+            len: 0,
+            spill,
+            spilled: false,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub(super) fn has_dup(&self, local: &LocalName) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        if !self.spilled {
+            for j in 0..self.len {
+                // SAFETY: slots `0..self.len` are initialized while `!self.spilled`.
+                if unsafe { self.inline.get_unchecked(j).assume_init_ref() }
+                    .name
+                    .local
+                    == *local
+                {
+                    return true;
+                }
+            }
+            false
+        } else {
+            self.spill.iter().any(|a| a.name.local == *local)
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn push(&mut self, attr: Attribute) {
+        if !self.spilled && self.len < SMALL_ATTRS_CAP {
+            self.inline[self.len].write(attr);
+            self.len += 1;
+        } else {
+            self.push_spill(attr);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_spill(&mut self, attr: Attribute) {
+        if !self.spilled {
+            self.spill.reserve(SMALL_ATTRS_CAP + 4);
+            for j in 0..self.len {
+                // SAFETY: slots `0..self.len` are initialized; ownership moves into `self.spill`.
+                let a = unsafe { self.inline[j].assume_init_read() };
+                self.spill.push(a);
+            }
+            self.spilled = true;
+        }
+        self.spill.push(attr);
+    }
+
+    #[inline(always)]
+    pub(super) fn into_vec(mut self) -> Vec<Attribute> {
+        let n = self.len;
+        if n == 0 {
+            return Vec::new();
+        }
+        self.len = 0;
+        if !self.spilled {
+            let mut v = Vec::with_capacity(n);
+            // SAFETY: `self.inline[..n]` are initialized; ownership moves into `v`
+            // and `self.len = 0` prevents `Drop` from double-dropping them.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.inline.as_ptr() as *const Attribute,
+                    v.as_mut_ptr(),
+                    n,
+                );
+                v.set_len(n);
+            }
+            v
+        } else {
+            self.spilled = false;
+            let k = self.spill.len();
+            let mut v = Vec::with_capacity(k);
+            // SAFETY: moves `k` initialized elements from `self.spill` into `v`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.spill.as_ptr(), v.as_mut_ptr(), k);
+                v.set_len(k);
+                self.spill.set_len(0);
+            }
+            v
+        }
+    }
+}
+
+impl Drop for SmallAttrs<'_> {
+    fn drop(&mut self) {
+        if self.spilled {
+            self.spill.clear();
+        } else if self.len > 0 {
+            for j in 0..self.len {
+                // SAFETY: slots `0..self.len` remain initialized on early bailout.
+                unsafe {
+                    self.inline[j].assume_init_drop();
+                }
+            }
+        }
+    }
+}
+
+/// Decode common HTML5 character references and normalize `\r\n`/`\r` -> `\n`.
+/// Caller guarantees `raw` contains no NUL bytes and at least one `&` or `\r`.
+/// Returns `None` on any entity outside the exact fast table so callers fall
+/// back cleanly to `html5ever`.
+pub(super) fn decode_html_text_known_special(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' {
+            out.push_str(&raw[seg_start..i]);
+            out.push('\n');
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+            seg_start = i;
+            continue;
+        }
+        if b != b'&' {
+            i += 1;
+            continue;
+        }
+        let next = bytes.get(i + 1).copied();
+        let Some(nb) = next else {
+            i += 1;
+            continue;
+        };
+        if nb != b'#' && !nb.is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let scan_end = (i + 16).min(bytes.len());
+        let semi_rel = bytes[i + 1..scan_end].iter().position(|&c| c == b';')?;
+        let semi = i + 1 + semi_rel;
+        let ent = &raw[i + 1..semi];
+        let ch: char = if nb == b'#' {
+            let num = &bytes[i + 2..semi];
+            let cp = if let Some(&first) = num.first()
+                && (first == b'x' || first == b'X')
+            {
+                let hex = &num[1..];
+                if hex.is_empty() || hex.len() > 6 {
+                    return None;
+                }
+                let mut acc = 0u32;
+                for &c in hex {
+                    let d = match c {
+                        b'0'..=b'9' => (c - b'0') as u32,
+                        b'a'..=b'f' => (c - b'a' + 10) as u32,
+                        b'A'..=b'F' => (c - b'A' + 10) as u32,
+                        _ => return None,
+                    };
+                    acc = (acc << 4) | d;
+                }
+                acc
+            } else {
+                if num.is_empty() || num.len() > 7 {
+                    return None;
+                }
+                let mut acc = 0u32;
+                for &c in num {
+                    if !c.is_ascii_digit() {
+                        return None;
+                    }
+                    acc = acc * 10 + (c - b'0') as u32;
+                }
+                acc
+            };
+            if cp == 0
+                || (0x80..=0x9F).contains(&cp)
+                || (0xD800..=0xDFFF).contains(&cp)
+                || cp > 0x10_FFFF
+            {
+                return None;
+            }
+            char::from_u32(cp)?
+        } else {
+            match ent {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                "nbsp" => '\u{00A0}',
+                _ => return None,
+            }
+        };
+        out.push_str(&raw[seg_start..i]);
+        out.push(ch);
+        i = semi + 1;
+        seg_start = i;
+    }
+    out.push_str(&raw[seg_start..]);
+    Some(out)
 }

@@ -54,6 +54,34 @@ impl FreeSlotBitmap {
         }
     }
 
+    /// Push a slot known to lie within the pre-reserved `words` range and not
+    /// already present in the bitmap (just cleared from `Some(node)` -> `None`).
+    /// Caller MUST call [`Self::finish_batch_push`] once after the loop.
+    #[inline(always)]
+    pub(crate) fn push_reserved_unique(&mut self, slot: u32, min_word: &mut usize) {
+        let s = slot as usize;
+        let w = s >> 6;
+        let bit = 1u64 << (s & 63);
+        debug_assert!(w < self.words.len());
+        debug_assert_eq!(self.words[w] & bit, 0);
+        self.words[w] |= bit;
+        if w < *min_word {
+            *min_word = w;
+        }
+    }
+
+    /// Commit `added` slots recorded via [`Self::push_reserved_unique`].
+    #[inline]
+    pub(crate) fn finish_batch_push(&mut self, added: usize, min_word: usize) {
+        if added == 0 {
+            return;
+        }
+        if self.len == 0 || min_word < self.min_word {
+            self.min_word = min_word;
+        }
+        self.len += added;
+    }
+
     #[inline(always)]
     pub(crate) fn pop(&mut self) -> Option<u32> {
         if self.len == 0 {

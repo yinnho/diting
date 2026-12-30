@@ -296,13 +296,30 @@ fn collect_direct_roots_and_stats_view(
                 break;
             };
             top = root_node.next_sibling;
-            if done_stats || (root_node.first_child.is_none() && !root_node.is_element()) {
+            if done_stats {
                 continue;
             }
+            steps += 1;
+            if steps > cap {
+                truncated = true;
+                done_stats = true;
+                continue;
+            }
+            if let NodeData::Element { name, .. } = &root_node.data
+                && is_style_or_link_local(&name.local)
+            {
+                old_ss += 1;
+                if stop_on_first_ss {
+                    done_stats = true;
+                    continue;
+                }
+            }
+            let Some(first_ch) = root_node.first_child.filter(|&c| c != root) else {
+                continue;
+            };
             let mut sp = 0usize;
             spill.clear();
-            let mut cur = root;
-            let mut cur_node_opt = Some(root_node);
+            let mut cur = first_ch;
             loop {
                 steps += 1;
                 if steps > cap {
@@ -310,7 +327,7 @@ fn collect_direct_roots_and_stats_view(
                     done_stats = true;
                     break;
                 }
-                let Some(cur_node) = cur_node_opt.take().or_else(|| view.get(cur)) else {
+                let Some(cur_node) = view.get(cur) else {
                     break;
                 };
                 if let NodeData::Element { name, .. } = &cur_node.data
@@ -323,11 +340,7 @@ fn collect_direct_roots_and_stats_view(
                     }
                 }
                 let fc = cur_node.first_child.filter(|&c| c != cur);
-                let ns = if cur == root {
-                    None
-                } else {
-                    cur_node.next_sibling.filter(|&s| s != cur)
-                };
+                let ns = cur_node.next_sibling.filter(|&s| s != cur);
                 if let Some(child) = fc {
                     if let Some(sib) = ns {
                         if sp < stack.len() {

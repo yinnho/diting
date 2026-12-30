@@ -782,3 +782,79 @@ pub(super) fn is_positioned_style(s: &diting_css::ComputedStyle) -> bool {
         )
     )
 }
+
+/// Fast leaf path for [`FlowTree`] word nodes inside `collect_geometry_shared`:
+/// word leaves never have a `dom_opt`, children, `static_pos`, or `Pseudo`
+/// context, so we skip `node_map.get` and `SubtreeCollectCache::entries` bloat
+/// completely while preserving exact `abs_by_node` and `text_ink_extent`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_word_leaf_shared(
+    cx: &crate::layout_collect::SharedGeomCtx<'_>,
+    out: &mut crate::layout_collect::SharedGeomOut<'_>,
+    node: diting_taffy::tree::NodeId,
+    loc: (f32, f32),
+    size: (f32, f32),
+    ul_loc: (f32, f32),
+    ul_size: (f32, f32),
+    node_ctx: Option<&TextLeaf>,
+    offset: (f32, f32),
+    raw_offset: (f32, f32),
+    xf: Xf,
+) {
+    let dy = if cx.baseline_shifts.is_empty() {
+        0.0
+    } else {
+        cx.baseline_shifts.get(&node).copied().unwrap_or(0.0)
+    };
+    let abs = (offset.0 + loc.0, offset.1 + dy + loc.1);
+    let raw_abs = (raw_offset.0 + ul_loc.0, raw_offset.1 + dy + ul_loc.1);
+    if cx.record_abs_by_node && out.cache.kid_to_flattened.contains_key(&node) {
+        let mapped_abs = xf.map_rect(Rect {
+            x: raw_abs.0,
+            y: raw_abs.1,
+            width: ul_size.0,
+            height: ul_size.1,
+        });
+        out.cache.abs_by_node.insert(node, mapped_abs);
+        if let Some(ref mut touched) = out.touched_abs_nodes {
+            touched.push(node);
+        }
+    }
+    if cx.compute_ink
+        && let Some(TextLeaf::Word {
+            text,
+            font_size,
+            line_height,
+            ..
+        }) = node_ctx
+    {
+        let mapped = if xf.is_diagonal() {
+            let wrap_at = if size.0.is_finite() {
+                (size.0 * xf.a).max(1.0)
+            } else {
+                f32::INFINITY
+            };
+            let est = crate::paint::est_width(text, *font_size * xf.d);
+            let lines = (est / wrap_at).ceil().max(1.0);
+            Rect {
+                x: abs.0 * xf.a + xf.e,
+                y: abs.1 * xf.d + xf.f,
+                width: est.min(wrap_at),
+                height: lines * (*line_height * xf.d),
+            }
+        } else {
+            let wrap_at = size.0.max(1.0);
+            let est = crate::paint::est_width(text, *font_size);
+            let lines = (est / wrap_at).ceil().max(1.0);
+            xf.map_rect(Rect {
+                x: abs.0,
+                y: abs.1,
+                width: est.min(wrap_at),
+                height: lines * *line_height,
+            })
+        };
+        out.text_ink_extent.0 = out.text_ink_extent.0.max(mapped.x + mapped.width);
+        out.text_ink_extent.1 = out.text_ink_extent.1.max(mapped.y + mapped.height);
+    }
+}

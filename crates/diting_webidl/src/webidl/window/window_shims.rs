@@ -536,6 +536,44 @@ fn scroll_doc_to_top(
     }
 }
 
+/// Pure-Rust `decodeURIComponent` for fragment strings: returns `Cow::Borrowed`
+/// with zero allocations when `raw` has no `'%'`, decodes valid UTF-8 percent
+/// escapes cleanly, and falls back to `Cow::Borrowed(raw)` on malformed `%`
+/// sequences or invalid UTF-8 (matching `try { decodeURIComponent(raw) } catch { raw }`).
+fn decode_fragment_fast(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.as_bytes().contains(&b'%') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return std::borrow::Cow::Borrowed(raw);
+            }
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) else {
+                return std::borrow::Cow::Borrowed(raw);
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(s) => std::borrow::Cow::Owned(s),
+        Err(_) => std::borrow::Cow::Borrowed(raw),
+    }
+}
+
 /// HTML §7.4.6.2 "scroll to the fragment" for any document (top-level or iframe).
 /// When `scroll_top_if_empty` is true (e.g., history traversal back to a URL
 /// without `#frag`), scrolls the document's viewport to `(0, 0)` with
@@ -548,23 +586,57 @@ pub(crate) fn loc_scroll_to_fragment_on(
     scroll_top_if_empty: bool,
 ) {
     let raw_frag_opt = href.split_once('#').map(|(_, f)| f);
-    v8::tc_scope!(let tc, scope);
     let Some(raw_frag) = raw_frag_opt else {
-        if scroll_top_if_empty {
-            scroll_doc_to_top(tc, global, doc);
+        if !scroll_top_if_empty {
+            return;
         }
+        v8::tc_scope!(let tc, scope);
+        scroll_doc_to_top(tc, global, doc);
         if tc.has_caught() {
             diting_runtime::tc_reset_safe!(tc);
         }
         return;
     };
     if raw_frag.is_empty() {
+        v8::tc_scope!(let tc, scope);
         scroll_doc_to_top(tc, global, doc);
         if tc.has_caught() {
             diting_runtime::tc_reset_safe!(tc);
         }
         return;
     }
+    let decoded = decode_fragment_fast(raw_frag);
+    if let Some(fast_res) = crate::webidl::dom::live_collections_html::find_fragment_target_nid_fast(
+        scope, doc, &decoded,
+    ) {
+        match fast_res {
+            Ok(target_nid) => {
+                v8::tc_scope!(let tc, scope);
+                let target_v =
+                    crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(tc, global, target_nid);
+                if let Some(e) = as_obj(target_v) {
+                    let siv = istr(tc, b"scrollIntoView");
+                    if let Some(sf) = e.get(tc, siv.into()).and_then(as_fn) {
+                        let _ = sf.call(tc, e.into(), &[]);
+                    }
+                }
+                if tc.has_caught() {
+                    diting_runtime::tc_reset_safe!(tc);
+                }
+            }
+            Err(()) => {
+                if raw_frag.eq_ignore_ascii_case("top") {
+                    v8::tc_scope!(let tc, scope);
+                    scroll_doc_to_top(tc, global, doc);
+                    if tc.has_caught() {
+                        diting_runtime::tc_reset_safe!(tc);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    v8::tc_scope!(let tc, scope);
     let frag = {
         let dck = istr(tc, b"decodeURIComponent");
         let rs = v8::String::new(tc, raw_frag).unwrap();

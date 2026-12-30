@@ -1080,6 +1080,8 @@ pub(crate) fn layout_solve_rooted_core<S: StyleLookup>(
             dom_of.clear();
             break;
         }
+        // Return previous pass's FlowTree to the pool before allocating the retry pass.
+        std::mem::take(&mut solved.taffy_tree).recycle_pooled();
         let next = solve_pass(
             tree,
             styles,
@@ -1133,7 +1135,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     text_src::reset();
     float_lines::reset();
     crate::style_map::reset_track_exprs();
-    let mut taffy_tree = TaffyTree::with_capacity(styles.style_len());
+    let mut taffy_tree = TaffyTree::acquire_pooled(styles.style_len());
     let mut node_map: FxHashMap<diting_taffy::tree::NodeId, NodeId> =
         FxHashMap::with_capacity_and_hasher(styles.style_len(), Default::default());
 

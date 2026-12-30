@@ -154,12 +154,10 @@ impl PersistentLayoutSession {
         }
     }
 
-    /// Release all persisted style, Taffy tree, cache, and geometry state.
+    /// Release all persisted style, Taffy tree, cache, and geometry state,
+    /// recycling bounded backing storage to avoid repeated `madvise` churn.
     pub fn clear(&mut self) {
-        if let Some(mut s) = self.solved.take() {
-            s.taffy_tree.drop_caches();
-        }
-        *self = Self::new(self.within_root);
+        self.clear_keep_capacity();
     }
 
     pub fn within_root(&self) -> Option<NodeId> {
@@ -1460,6 +1458,10 @@ impl PersistentLayoutSession {
         base_url: Option<&str>,
         root_id: Option<NodeId>,
     ) {
+        // Drop previous `SolvedGeometry` BEFORE `layout_solve_rooted_core` so
+        // its warm `FlowTree` chunks & cache buffer recycle straight into the
+        // new pass without triggering `madvise` or doubling peak RSS.
+        drop(self.solved.take());
         let (solved, vp, dom_of) = layout_solve_rooted_core(
             tree,
             self.style_tree.styles(),

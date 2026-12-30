@@ -149,8 +149,9 @@ pub(super) fn write_plain_attr_str_with_realm(
     let (existed, root_info, w) = with_dom_core_tree_host_fast(scope, |c, dom, h| {
         let has_mo = c.has_mo.get();
         let has_ce = c.has_ce.get();
+        let is_ce_node = has_ce && c.ce_query(nid).0;
         let can_noop = allow_same_val_noop
-            && !has_ce
+            && !is_ce_node
             && n_s != "rel"
             && (!has_mo || !crate::dom_core::mo::mo_has_attribute_observer(c));
         let is_core_special = matches!(n_s, "id" | "name" | "slot" | "href" | "rel" | "style")
@@ -412,6 +413,24 @@ fn finish_fast_set_attr_cold(
             finish_class_name_write(scope, recv, w);
         }
     } else if w.has_reactions() || w.sh {
+        if let Some(ce) = &w.ce
+            && w.nd.is_none()
+            && !w.mo
+            && w.sc.is_empty()
+            && !w.sh
+        {
+            crate::webidl::dom::dom_patches_api::invoke_ce_attr_changed_direct(
+                scope,
+                None,
+                recv,
+                &ce.local,
+                ce.old.as_deref(),
+                ce.new.as_deref(),
+                ce.ns.as_deref(),
+                true,
+            );
+            return;
+        }
         let global = resolve_elem_global_opt(scope, None, recv);
         finish_attr_write_and_sheet(scope, global, recv, w);
     }

@@ -53,17 +53,6 @@ fn read_nl_packed_field(obj: Local<'_, v8::Object>) -> Option<usize> {
     ((packed >> 45) == NL_PACKED_MAGIC).then_some(packed)
 }
 
-/// Zero-`PinScope` 2-FFI fast path returning `owner_nid` directly from a native
-/// 4-field `childNodes` `NodeList` without unpacking `owner`'s internal fields.
-#[inline(always)]
-pub(crate) fn native_child_nodes_owner_nid_fast(obj: Local<'_, v8::Object>) -> Option<i32> {
-    let packed = read_nl_packed_field(obj)?;
-    if (packed & NL_HAS_FAST_NID_BIT) == 0 {
-        return None;
-    }
-    Some(((packed as u32) >> 1) as i32)
-}
-
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_nl_proxy_get, cb_nl_proxy_has, cb_nl_proxy_ownkeys, cb_nl_proxy_gopd, cb_nl_proxy_set,
     cb_nl_proxy_defprop, cb_nl_proxy_delprop,
@@ -194,6 +183,11 @@ fn collect_elements_by_name<'s>(
     owner: Local<'_, v8::Object>,
     want_name: &str,
 ) -> Vec<Local<'s, v8::Value>> {
+    if let Some(fast) =
+        super::live_collections_html::collect_elements_by_name_fast(scope, global, owner, want_name)
+    {
+        return fast;
+    }
     let elems = collect_descendant_elements_sel(scope, global, owner, "[name]");
     let nk = v8_str(scope, "name");
     let mut out = Vec::new();
@@ -504,6 +498,61 @@ fn native_nl_read_cache<'s>(
 }
 
 #[inline]
+fn native_nl_read_cached_len(
+    scope: &mut v8::PinScope<'_, '_>,
+    holder: Local<'_, v8::Object>,
+    stamp: (u64, u64, i32),
+) -> Option<u32> {
+    // SAFETY: `holder` has verified `NL_PACKED_FIELD_COUNT` (7); slots 4..=6
+    // hold either `0` (initial uncached nullptr) or aligned-pointer stamps.
+    let s_dom = unsafe { holder.get_aligned_pointer_from_internal_field(4, DOM_PTR_TAG) } as usize;
+    if s_dom != pack_nl_cache_ep(stamp.0) {
+        return None;
+    }
+    let s_js = unsafe { holder.get_aligned_pointer_from_internal_field(5, DOM_PTR_TAG) } as usize;
+    if s_js != pack_nl_cache_ep(stamp.1) {
+        return None;
+    }
+    let s_ceil = unsafe { holder.get_aligned_pointer_from_internal_field(6, DOM_PTR_TAG) } as usize;
+    if s_ceil != pack_nl_cache_ceil(stamp.2) {
+        return None;
+    }
+    let raw = holder.get_internal_field(scope, 3)?;
+    let val: Local<v8::Value> = raw.try_into().ok()?;
+    if let Ok(arr) = Local::<v8::Array>::try_from(val) {
+        return Some(arr.length());
+    }
+    Local::<v8::Int32>::try_from(val)
+        .ok()
+        .map(|i| i.value().max(0) as u32)
+}
+
+#[inline]
+fn native_nl_store_cached_len(
+    scope: &mut v8::PinScope<'_, '_>,
+    holder: Local<'_, v8::Object>,
+    stamp: (u64, u64, i32),
+    len: u32,
+) {
+    holder.set_internal_field(3, v8::Integer::new_from_unsigned(scope, len).into());
+    holder.set_aligned_pointer_in_internal_field(
+        4,
+        pack_nl_cache_ep(stamp.0) as *const std::ffi::c_void,
+        DOM_PTR_TAG,
+    );
+    holder.set_aligned_pointer_in_internal_field(
+        5,
+        pack_nl_cache_ep(stamp.1) as *const std::ffi::c_void,
+        DOM_PTR_TAG,
+    );
+    holder.set_aligned_pointer_in_internal_field(
+        6,
+        pack_nl_cache_ceil(stamp.2) as *const std::ffi::c_void,
+        DOM_PTR_TAG,
+    );
+}
+
+#[inline]
 fn native_nl_store_cache(
     holder: Local<'_, v8::Object>,
     stamp: (u64, u64, i32),
@@ -600,16 +649,93 @@ fn native_child_nodes_len_fast(
     scope: &mut v8::PinScope<'_, '_>,
     owner: Local<'_, v8::Object>,
 ) -> Option<u32> {
-    let (nid, brand) = dom_node_nid_and_brand(scope, owner)?;
-    if nid < 0 {
-        return None;
-    }
-    if (brand & DOM_BRAND_DOCUMENT) != 0
-        && get_prop(scope, owner, "_root").is_some_and(|v| !v.is_undefined())
+    if let Some((nid, brand)) = dom_node_nid_and_brand(scope, owner)
+        && nid >= 0
     {
-        return None;
+        if (brand & DOM_BRAND_DOCUMENT) == 0
+            || get_prop(scope, owner, "_root").is_none_or(|v| v.is_undefined())
+        {
+            return crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                h.child_count(nid).max(0) as u32
+            });
+        }
+        // JS-backed `_IframeDocument` / `DOMParser` Document: count without allocating a V8 Array.
+        if let Some(arr) = prop_arr(scope, owner, "_children") {
+            let mut n = 0u32;
+            for i in 0..arr.length() {
+                if arr
+                    .get_index(scope, i)
+                    .is_some_and(|v| !v.is_null_or_undefined())
+                {
+                    n += 1;
+                }
+            }
+            return Some(n);
+        }
+        let has_dt = u32::from(get_prop(scope, owner, "doctype").is_some_and(|v| v.is_object()));
+        let has_de =
+            u32::from(get_prop(scope, owner, "documentElement").is_some_and(|v| v.is_object()));
+        return Some(has_dt + has_de);
     }
-    crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.child_count(nid).max(0) as u32)
+    None
+}
+
+fn native_nl_len_no_array(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    holder: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+    kind: i32,
+) -> Option<u32> {
+    match kind {
+        NL_KIND_CHILD_NODES => native_child_nodes_len_fast(scope, owner),
+        NL_KIND_BY_NAME => {
+            let stamp = live_cache_stamp_raw(scope, global);
+            if let Some(st) = stamp
+                && let Some(cached_len) = native_nl_read_cached_len(scope, holder, st)
+            {
+                return Some(cached_len);
+            }
+            let slot2 = holder
+                .get_internal_field(scope, 2)
+                .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+                .filter(|v| v.is_string());
+            let mut stack_buf = [0u8; 64];
+            let owned: String;
+            let want_name: &str = if let Some(s) =
+                slot2.and_then(|v| Local::<v8::String>::try_from(v).ok())
+                && let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut stack_buf)
+            {
+                a
+            } else {
+                owned = slot2
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                &owned
+            };
+            let len = super::live_collections_html::count_elements_by_name_fast(
+                scope, global, owner, want_name,
+            )?;
+            if let Some(st) = stamp {
+                native_nl_store_cached_len(scope, holder, st, len);
+            }
+            Some(len)
+        }
+        NL_KIND_LABELS => {
+            let stamp = live_cache_stamp_epochs(scope).map(|(d, j)| (d, j, -1));
+            if let Some(st) = stamp
+                && let Some(cached_len) = native_nl_read_cached_len(scope, holder, st)
+            {
+                return Some(cached_len);
+            }
+            let len = super::live_collections_html::count_ctrl_labels_fast(scope, owner)?;
+            if let Some(st) = stamp {
+                native_nl_store_cached_len(scope, holder, st, len);
+            }
+            Some(len)
+        }
+        _ => None,
+    }
 }
 
 fn nl_native_alloc_cb(
@@ -703,6 +829,9 @@ fn native_nl_len(
         return n;
     }
     with_nl_holder_realm(scope, holder, |rscope, global| {
+        if let Some(n) = native_nl_len_no_array(rscope, global, holder, owner, kind) {
+            return n;
+        }
         native_nl_array(rscope, global, holder, owner, kind).length()
     })
 }
@@ -945,27 +1074,80 @@ fn alloc_native_nl<'s>(
     init_native_nl(scope, tmpl, owner, kind, fast_nid, name)
 }
 
+/// O(1) brand check for live `NodeList` instances without computing `.length`.
+#[inline]
+pub(crate) fn is_live_nodelist(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+) -> bool {
+    read_nl_packed_field(this).is_some() || nl_owner(scope, this).is_some()
+}
+
+/// Fast `.length` for a `NodeList` whose `internal_field_count()` is already
+/// verified equal to `NL_PACKED_FIELD_COUNT` (7).
+#[inline]
+pub(crate) fn live_nodelist_len_packed(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+) -> Option<u32> {
+    // SAFETY: Caller verified `this.internal_field_count() == NL_PACKED_FIELD_COUNT` (7).
+    let packed = unsafe { this.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
+    if (packed >> 45) != NL_PACKED_MAGIC {
+        return None;
+    }
+    if (packed & NL_HAS_FAST_NID_BIT) != 0 {
+        let nid = ((packed as u32) >> 1) as i32;
+        if let Some(len) =
+            crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.child_count(nid).max(0) as u32)
+        {
+            return Some(len);
+        }
+    }
+    let kind = ((packed >> 32) & 0x7) as i32;
+    let raw_o = this.get_internal_field(scope, 0)?;
+    let val_o: Local<v8::Value> = raw_o.try_into().ok()?;
+    let owner = Local::<v8::Object>::try_from(val_o).ok()?;
+    if kind == NL_KIND_CHILD_NODES
+        && let Some(len) = native_child_nodes_len_fast(scope, owner)
+    {
+        return Some(len);
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(len) = native_nl_len_no_array(scope, global, this, owner, kind) {
+        return Some(len);
+    }
+    Some(native_nl_array_packed(scope, global, this, owner, kind, packed).length())
+}
+
 pub(crate) fn live_nodelist_len(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<u32> {
-    if let Some(nid) = native_child_nodes_owner_nid_fast(this)
-        && let Some(len) =
-            crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.child_count(nid).max(0) as u32)
+    if this.internal_field_count() == crate::dom_wrapper::NL_PACKED_FIELD_COUNT
+        && let Some(len) = live_nodelist_len_packed(scope, this)
     {
         return Some(len);
     }
-    if let Some((owner, kind)) = native_nl_parts(scope, this) {
-        if kind == NL_KIND_CHILD_NODES
-            && let Some(len) = native_child_nodes_len_fast(scope, owner)
-        {
-            return Some(len);
-        }
-        let global = scope.get_current_context().global(scope);
-        return Some(native_nl_array(scope, global, this, owner, kind).length());
-    }
     let owner = nl_owner(scope, this)?;
     let global = scope.get_current_context().global(scope);
+    if let Some(want_name) = nl_by_name(scope, this)
+        && let Some(len) = super::live_collections_html::count_elements_by_name_fast(
+            scope, global, owner, &want_name,
+        )
+    {
+        return Some(len);
+    }
+    if nl_is_labels(scope, this)
+        && let Some(len) = super::live_collections_html::count_ctrl_labels_fast(scope, owner)
+    {
+        return Some(len);
+    }
+    if !nl_is_labels(scope, this)
+        && nl_by_name(scope, this).is_none()
+        && let Some(len) = native_child_nodes_len_fast(scope, owner)
+    {
+        return Some(len);
+    }
     Some(live_nl_array(scope, global, this, owner).length())
 }
 

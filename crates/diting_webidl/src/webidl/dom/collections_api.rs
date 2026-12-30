@@ -988,16 +988,24 @@ const STATIC_NL_LEN_MASK: i32 = 0x00FF_FFFF;
 const PRIV_STATIC_NL_ALLOC_FN: &[u8] = b"diting#g:staticNlAllocFn";
 
 #[inline]
-fn read_static_nl_len(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<u32> {
-    if obj.internal_field_count() != STATIC_NL_FIELDS {
-        return None;
-    }
+fn read_static_nl_len_unchecked(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<u32> {
     let raw: Local<v8::Value> = obj.get_internal_field(scope, 1)?.try_into().ok()?;
     let tag = Local::<v8::Int32>::try_from(raw).ok()?.value();
     if (tag & STATIC_NL_MAGIC_MASK) != STATIC_NL_MAGIC {
         return None;
     }
     Some((tag & STATIC_NL_LEN_MASK) as u32)
+}
+
+#[inline]
+fn read_static_nl_len(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<u32> {
+    if obj.internal_field_count() != STATIC_NL_FIELDS {
+        return None;
+    }
+    read_static_nl_len_unchecked(scope, obj)
 }
 
 #[inline]
@@ -1273,9 +1281,20 @@ fn radio_list_arr_fast<'s>(
 
 webidl_cb!(fn cb_nl_len_fast(scope, args, mut rv) {
     let this = args.this();
-    if let Some(len) = read_static_nl_len(scope, this) {
-        rv.set_uint32(len);
-        return;
+    match this.internal_field_count() {
+        STATIC_NL_FIELDS => {
+            if let Some(len) = read_static_nl_len_unchecked(scope, this) {
+                rv.set_uint32(len);
+                return;
+            }
+        }
+        crate::dom_wrapper::NL_PACKED_FIELD_COUNT => {
+            if let Some(len) = super::live_collections::live_nodelist_len_packed(scope, this) {
+                rv.set_uint32(len);
+                return;
+            }
+        }
+        _ => {}
     }
     if this.is_proxy()
         && let Some(raw) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this)
@@ -1328,7 +1347,7 @@ webidl_cb!(fn cb_nl_item_fast(scope, args, mut rv) -> Option<()> {
         rv.set_null();
         return None;
     }
-    let is_live = super::live_collections::live_nodelist_len(scope, this).is_some();
+    let is_live = super::live_collections::is_live_nodelist(scope, this);
     let items_pk = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#static-nl-items");
     let items_opt = this.get_private(scope, items_pk).and_then(as_arr);
     let radio_opt = if !is_live && items_opt.is_none() {

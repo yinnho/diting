@@ -4,7 +4,7 @@
 //! layering audit's god-file cap while keeping all dirty-tracking logic in one
 //! cohesive place.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use diting_selectors::parser::{Combinator, Component, Selector, SelectorList};
 use rustc_hash::FxHashSet;
@@ -90,8 +90,8 @@ pub(crate) struct MatchDirty {
     ///
     /// Each set is capped independently; an overflow degrades only its own
     /// rules' re-match to document-wide.
-    pub(crate) elem_zones: HashSet<NodeId>,
-    pub(crate) parent_zones: HashSet<NodeId>,
+    pub(crate) elem_zones: FxHashSet<NodeId>,
+    pub(crate) parent_zones: FxHashSet<NodeId>,
     pub(crate) elem_zone_full: bool,
     pub(crate) parent_zone_full: bool,
     /// Set when a mutation path the registry cannot describe ran — the
@@ -127,7 +127,35 @@ impl MatchDirty {
     }
 
     pub(crate) fn clear(&mut self) {
-        *self = Self::default();
+        self.roots.clear();
+        if self.roots.capacity() > 4096 {
+            self.roots.shrink_to(512);
+        }
+        self.purge_roots.clear();
+        if self.purge_roots.capacity() > 4096 {
+            self.purge_roots.shrink_to(512);
+        }
+        self.freed = false;
+        self.structure = false;
+        self.state = false;
+        self.state_nodes.clear();
+        self.state_kinds = 0;
+        self.state_ancestors = false;
+        self.live = false;
+        self.classes.clear();
+        self.ids.clear();
+        self.attrs.clear();
+        self.elem_zones.clear();
+        if self.elem_zones.capacity() > 512 {
+            self.elem_zones.shrink_to(64);
+        }
+        self.parent_zones.clear();
+        if self.parent_zones.capacity() > 512 {
+            self.parent_zones.shrink_to(64);
+        }
+        self.elem_zone_full = false;
+        self.parent_zone_full = false;
+        self.full = false;
     }
 
     #[inline]
@@ -360,8 +388,8 @@ impl MatchDirty {
                         self.classes.push(new_s.to_ascii_lowercase());
                     }
                 } else {
-                    let a: HashSet<&str> = old_s.split_ascii_whitespace().collect();
-                    let b: HashSet<&str> = new_s.split_ascii_whitespace().collect();
+                    let a: FxHashSet<&str> = old_s.split_ascii_whitespace().collect();
+                    let b: FxHashSet<&str> = new_s.split_ascii_whitespace().collect();
                     self.classes
                         .extend(a.symmetric_difference(&b).map(|t| t.to_ascii_lowercase()));
                 }

@@ -2,8 +2,9 @@
 //! Values 1 §4.3) and scoped document base-URL tracking for inline styles.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cascade::CascadeCandidate;
 use crate::geom::{Color, LineHeightSpec};
@@ -65,13 +66,13 @@ const LH_UNITS_NON_ROOT: &[&str] = &["lh"];
 const LH_UNITS_ROOT: &[&str] = &["lh", "rlh"];
 
 pub(crate) type RawCustomEntry = (u64, String, Option<Arc<str>>);
-pub(crate) type RawCustomMap = HashMap<String, Vec<RawCustomEntry>>;
+pub(crate) type RawCustomMap = FxHashMap<String, Vec<RawCustomEntry>>;
 
 #[derive(Default)]
 pub(crate) struct UnitCycleResult {
     pub font_size_cyclic: bool,
     pub line_height_cyclic: bool,
-    pub cyclic_custom_props: HashSet<String>,
+    pub cyclic_custom_props: FxHashSet<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,7 +102,7 @@ pub(crate) fn collect_cascaded_custom(
     if !candidates.iter().any(|c| c.block.has_custom_prop_decl())
         && !inline_block.is_some_and(|b| b.has_custom_prop_decl())
     {
-        return HashMap::new();
+        return FxHashMap::default();
     }
     let mut seq: Vec<(CustomLayerKey, String, String, Option<Arc<str>>)> = Vec::new();
     let mut push_block =
@@ -184,7 +185,7 @@ pub(crate) fn collect_cascaded_custom(
             }
         }
     }
-    let mut out: RawCustomMap = HashMap::new();
+    let mut out: RawCustomMap = FxHashMap::with_capacity_and_hasher(seq.len(), Default::default());
     for (i, (lk, name, val, base)) in seq.into_iter().enumerate() {
         if !killed[i] {
             let lid = custom_layer_key_id(lk);
@@ -323,7 +324,7 @@ fn raw_or_unregistered_tokens_use_units(
     raw_custom: &RawCustomMap,
     parent_custom: &CustomProps,
     visiting: &mut Vec<String>,
-    memo: &mut HashMap<String, bool>,
+    memo: &mut FxHashMap<String, bool>,
     depth: usize,
     steps: &mut usize,
     saw_cycle: &mut bool,
@@ -397,9 +398,9 @@ fn trace_prop_unit_cycle(
     raw_custom: &RawCustomMap,
     parent_custom: &CustomProps,
     visiting: &mut Vec<String>,
-    cycle_memo: &mut HashMap<String, bool>,
-    token_memo: &mut HashMap<String, bool>,
-    cycle_out: &mut HashSet<String>,
+    cycle_memo: &mut FxHashMap<String, bool>,
+    token_memo: &mut FxHashMap<String, bool>,
+    cycle_out: &mut FxHashSet<String>,
     depth: usize,
     steps: &mut usize,
     saw_cycle: &mut bool,
@@ -505,8 +506,8 @@ pub(crate) fn detect_unit_cycles(
         } else {
             FONT_UNITS_NON_ROOT
         };
-        let mut cycle_memo = HashMap::new();
-        let mut token_memo = HashMap::new();
+        let mut cycle_memo = FxHashMap::default();
+        let mut token_memo = FxHashMap::default();
         let mut steps = 0usize;
         for dep in extract_var_refs(&d.value) {
             let mut visiting = Vec::new();
@@ -536,8 +537,8 @@ pub(crate) fn detect_unit_cycles(
         } else {
             LH_UNITS_NON_ROOT
         };
-        let mut cycle_memo = HashMap::new();
-        let mut token_memo = HashMap::new();
+        let mut cycle_memo = FxHashMap::default();
+        let mut token_memo = FxHashMap::default();
         let mut steps = 0usize;
         for dep in extract_var_refs(&d.value) {
             let mut visiting = Vec::new();
@@ -670,7 +671,7 @@ mod tests {
     #[test]
     fn detect_unit_cycles_handles_diamond_dag_and_deep_chain_without_explosion() {
         // 30-level diamond DAG would take 2^30 calls without memoization.
-        let mut raw_custom: RawCustomMap = HashMap::new();
+        let mut raw_custom: RawCustomMap = FxHashMap::default();
         for i in 0..30 {
             let name = format!("--d{i}");
             let next = format!("--d{}", i + 1);
@@ -688,7 +689,7 @@ mod tests {
         );
 
         // 2,000-level linear chain must not overflow the stack.
-        let mut chain: RawCustomMap = HashMap::new();
+        let mut chain: RawCustomMap = FxHashMap::default();
         for i in 0..2000 {
             chain.insert(
                 format!("--c{i}"),

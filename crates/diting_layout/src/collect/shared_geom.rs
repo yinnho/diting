@@ -1,0 +1,663 @@
+//! Incremental & cold shared-style geometry collect walk
+//! (`collect_geometry_shared`), split from `collect/mod.rs` to keep both files
+//! focused and well below the layering god-file cap.
+
+use diting_css::PositionMode;
+use diting_dom::tree::NodeId;
+
+use super::element_box::{
+    collect_word_leaf_shared, f32_pair_eq, is_positioned_style, is_table_row_group,
+    opt_f32_pair_eq, pseudo_leaf_style_shared, resolve_t_len, shared_style, xf_arr_eq,
+};
+use super::{MAX_COLLECT_DEPTH, Xf};
+use crate::Rect;
+use crate::layout_collect::{SharedGeomCtx, SharedGeomOut, SharedZEscape, SubtreeCollectEntry};
+use crate::sticky::{PseudoHit, establishes_stacking_context};
+use crate::text_run::TextLeaf;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_geometry_shared(
+    cx: &SharedGeomCtx<'_>,
+    out: &mut SharedGeomOut<'_>,
+    escaped: &mut Vec<SharedZEscape>,
+    node: diting_taffy::tree::NodeId,
+    offset: (f32, f32),
+    raw_offset: (f32, f32),
+    xf: Xf,
+    in_order_delta: i32,
+    in_pseudo_delta: i32,
+    depth: usize,
+) {
+    collect_geometry_shared_inner(
+        cx,
+        out,
+        escaped,
+        node,
+        offset,
+        raw_offset,
+        xf,
+        in_order_delta,
+        in_pseudo_delta,
+        depth,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_geometry_shared_inner<'a>(
+    cx: &SharedGeomCtx<'a>,
+    out: &mut SharedGeomOut<'_>,
+    escaped: &mut Vec<SharedZEscape>,
+    node: diting_taffy::tree::NodeId,
+    offset: (f32, f32),
+    raw_offset: (f32, f32),
+    xf: Xf,
+    in_order_delta: i32,
+    in_pseudo_delta: i32,
+    depth: usize,
+    prefetched: Option<(Option<NodeId>, Option<&'a diting_css::ComputedStyle>)>,
+) {
+    if depth >= MAX_COLLECT_DEPTH {
+        return;
+    }
+    let Some(snap) = cx.taffy_tree.collect_node_snapshot(node) else {
+        return;
+    };
+    let (layout, ul, node_ctx, children, is_word) = (
+        snap.layout,
+        snap.unrounded,
+        snap.ctx,
+        snap.children,
+        snap.is_word,
+    );
+    let (loc, size) = (
+        (layout.location.x, layout.location.y),
+        (layout.size.width, layout.size.height),
+    );
+    let (ul_loc, ul_size) = (
+        (ul.location.x, ul.location.y),
+        (ul.size.width, ul.size.height),
+    );
+    if is_word {
+        collect_word_leaf_shared(
+            cx, out, node, loc, size, ul_loc, ul_size, node_ctx, offset, raw_offset, xf,
+        );
+        return;
+    }
+    let xf_arr = xf.to_array();
+
+    let dy = if cx.baseline_shifts.is_empty() {
+        0.0
+    } else {
+        cx.baseline_shifts.get(&node).copied().unwrap_or(0.0)
+    };
+    let mut dom_opt_cache: Option<Option<NodeId>> = prefetched.map(|(d, _)| d);
+    let spos = if cx.static_pos.is_empty() {
+        None
+    } else {
+        let d = dom_opt_cache.unwrap_or_else(|| {
+            let found = cx.node_map.get(&node).copied();
+            dom_opt_cache = Some(found);
+            found
+        });
+        d.and_then(|id| cx.static_pos.get(&id).copied())
+    };
+
+    if let Some(dirty_set) = cx.dirty_taffy
+        && !dirty_set.contains(&node)
+        && let Some(e) = out.cache.entries.get_mut(&node)
+        && e.can_skip
+        && e.baseline_shift.to_bits() == dy.to_bits()
+        && opt_f32_pair_eq(e.static_pos, spos)
+        && f32_pair_eq(e.in_offset, offset)
+        && f32_pair_eq(e.in_raw_offset, raw_offset)
+        && xf_arr_eq(e.in_xf, xf_arr)
+        && f32_pair_eq(e.loc, loc)
+        && f32_pair_eq(e.size, size)
+        && f32_pair_eq(e.ul_loc, ul_loc)
+        && f32_pair_eq(e.ul_size, ul_size)
+    {
+        let prev_order_start = (e.order_start as isize + in_order_delta as isize) as usize;
+        let order_len = e.order_len as usize;
+        let new_order_start = out.paint_order.len();
+        out.paint_order.extend_from_slice(
+            &out.cache.prev_paint_order[prev_order_start..prev_order_start + order_len],
+        );
+        let new_pseudo_start = out.pseudo_hits.len();
+        let pseudo_len = e.pseudo_len as usize;
+        if pseudo_len > 0 {
+            let prev_pseudo_start = (e.pseudo_start as isize + in_pseudo_delta as isize) as usize;
+            let rank_shift = new_order_start as isize - prev_order_start as isize;
+            out.pseudo_hits.reserve(pseudo_len);
+            for h in &out.cache.prev_pseudo_hits[prev_pseudo_start..prev_pseudo_start + pseudo_len]
+            {
+                out.pseudo_hits.push(PseudoHit {
+                    host: h.host,
+                    before: h.before,
+                    rect: h.rect,
+                    paint_rank: (h.paint_rank as isize + rank_shift) as usize,
+                });
+            }
+        }
+        let old_stored_order = e.order_start as i32;
+        e.order_start = new_order_start as u32;
+        e.pending_order_delta += new_order_start as i32 - old_stored_order;
+        let old_stored_pseudo = e.pseudo_start as i32;
+        e.pseudo_start = new_pseudo_start as u32;
+        e.pending_pseudo_delta += new_pseudo_start as i32 - old_stored_pseudo;
+        out.text_ink_extent.0 = out.text_ink_extent.0.max(e.ink_extent.0);
+        out.text_ink_extent.1 = out.text_ink_extent.1.max(e.ink_extent.1);
+        return;
+    }
+
+    let dom_opt = dom_opt_cache.unwrap_or_else(|| cx.node_map.get(&node).copied());
+    let (child_order_delta, child_pseudo_delta) = if cx.dirty_taffy.is_some()
+        && let Some(prev_e) = out.cache.entries.get(&node)
+    {
+        (
+            in_order_delta + prev_e.pending_order_delta,
+            in_pseudo_delta + prev_e.pending_pseudo_delta,
+        )
+    } else {
+        (in_order_delta, in_pseudo_delta)
+    };
+
+    let (order_start, esc_start, pseudo_start) =
+        (out.paint_order.len(), escaped.len(), out.pseudo_hits.len());
+    let saved_ink = out.text_ink_extent;
+    out.text_ink_extent = (0.0, 0.0);
+
+    if let Some(dom_id) = dom_opt {
+        out.paint_order.push(dom_id);
+    }
+
+    let (mut cur_offset, mut cur_raw_offset) = (offset, raw_offset);
+    let (mut t_lin, mut t_tr) = ((1.0f32, 0.0f32, 0.0f32, 1.0f32), (0.0f32, 0.0f32));
+    let dom_style = match prefetched {
+        Some((_, s)) => s,
+        None => dom_opt.and_then(|d| shared_style(cx.styles, &d)),
+    };
+    if let Some(t) = dom_style.and_then(|s| s.effective_transform()) {
+        t_tr = (resolve_t_len(t.tx, size.0), resolve_t_len(t.ty, size.1));
+        t_lin = (t.a, t.b, t.c, t.d);
+    }
+    if dy != 0.0 {
+        cur_offset.1 += dy;
+        cur_raw_offset.1 += dy;
+    }
+    let strut_pad = match node_ctx {
+        Some(TextLeaf::Replaced { strut_descent }) => *strut_descent,
+        _ => 0.0,
+    };
+    let mut abs = (cur_offset.0 + loc.0, cur_offset.1 + loc.1);
+    let mut raw_abs = (cur_raw_offset.0 + ul_loc.0, cur_raw_offset.1 + ul_loc.1);
+    if let Some((sx, sy)) = spos {
+        if dom_style.is_none_or(|s| s.left.is_none() && s.right.is_none()) {
+            abs.0 = cur_offset.0 + sx;
+            raw_abs.0 = cur_raw_offset.0 + sx;
+        }
+        if dom_style.is_none_or(|s| s.top.is_none() && s.bottom.is_none()) {
+            abs.1 = cur_offset.1 + sy;
+            raw_abs.1 = cur_raw_offset.1 + sy;
+        }
+    }
+
+    let mut child_xf = xf;
+    if cx.record_abs_by_node && out.cache.kid_to_flattened.contains_key(&node) {
+        let h_raw = match node_ctx {
+            Some(TextLeaf::EmptyInline { content_h, .. })
+                if !cx.baseline_shifts.is_empty() && cx.baseline_shifts.contains_key(&node) =>
+            {
+                *content_h
+            }
+            _ => ul_size.1 - strut_pad,
+        };
+        let mapped_abs = xf.map_rect(Rect {
+            x: raw_abs.0,
+            y: raw_abs.1,
+            width: ul_size.0,
+            height: h_raw,
+        });
+        out.cache.abs_by_node.insert(node, mapped_abs);
+        if let Some(ref mut touched) = out.touched_abs_nodes {
+            touched.push(node);
+        }
+    }
+
+    if let Some(dom_id) = dom_opt {
+        let rect = Rect {
+            x: abs.0,
+            y: abs.1,
+            width: size.0,
+            height: size.1 - strut_pad,
+        };
+        if t_lin != (1.0f32, 0.0, 0.0, 1.0) || t_tr != (0.0f32, 0.0) {
+            let origin = |l: diting_css::Length, basis: f32| match l {
+                diting_css::Length::Px(v) => v,
+                diting_css::Length::Percent(p) => p / 100.0 * basis,
+                diting_css::Length::Calc { percent, .. } => percent / 100.0 * basis,
+                _ => 0.0,
+            };
+            let (ox, oy) = match dom_style.and_then(|s| s.transform_origin) {
+                Some((lx, ly, _)) => (origin(lx, rect.width), origin(ly, rect.height)),
+                None => (rect.width / 2.0, rect.height / 2.0),
+            };
+            let (rcx, rcy) = (rect.x + ox, rect.y + oy);
+            child_xf = Xf::compose(
+                xf,
+                Xf {
+                    a: t_lin.0,
+                    b: t_lin.1,
+                    c: t_lin.2,
+                    d: t_lin.3,
+                    e: rcx - (t_lin.0 * rcx + t_lin.2 * rcy) + t_tr.0,
+                    f: rcy - (t_lin.1 * rcx + t_lin.3 * rcy) + t_tr.1,
+                },
+            );
+        }
+        let raw_rect = Rect {
+            x: raw_abs.0,
+            y: raw_abs.1,
+            width: ul_size.0,
+            height: ul_size.1 - strut_pad,
+        };
+        let mapped = child_xf.map_rect(raw_rect);
+        let prev = out.rects.insert(dom_id, mapped);
+        if prev != Some(mapped)
+            || (!cx.dirty_paint_dom.is_empty() && cx.dirty_paint_dom.contains(&dom_id))
+        {
+            if let Some(old_r) = prev
+                && old_r != mapped
+                && (old_r.width > 0.0 || old_r.height > 0.0)
+            {
+                out.dirty_visual_rects.push(old_r);
+            }
+            if mapped.width > 0.0 || mapped.height > 0.0 {
+                out.dirty_visual_rects.push(mapped);
+            }
+        }
+        out.local_geom
+            .insert(dom_id, (raw_rect, child_xf.to_array()));
+    } else if let Some(&TextLeaf::Pseudo { host, before }) = node_ctx
+        && let Some(ps) = pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, node)
+    {
+        let raw_rect = Rect {
+            x: raw_abs.0,
+            y: raw_abs.1,
+            width: ul_size.0,
+            height: ul_size.1,
+        };
+        let mut p_xf = xf;
+        if let Some(t) = ps.effective_transform() {
+            let (tx, ty) = (
+                resolve_t_len(t.tx, raw_rect.width),
+                resolve_t_len(t.ty, raw_rect.height),
+            );
+            let (rcx, rcy) = (
+                raw_rect.x + raw_rect.width / 2.0,
+                raw_rect.y + raw_rect.height / 2.0,
+            );
+            p_xf = Xf::compose(
+                xf,
+                Xf {
+                    a: t.a,
+                    b: t.b,
+                    c: t.c,
+                    d: t.d,
+                    e: rcx - (t.a * rcx + t.c * rcy) + tx,
+                    f: rcy - (t.b * rcx + t.d * rcy) + ty,
+                },
+            );
+        }
+        let mapped = p_xf.map_rect(raw_rect);
+        if !cx.dirty_paint_dom.is_empty()
+            && cx.dirty_paint_dom.contains(&host)
+            && (mapped.width > 0.0 || mapped.height > 0.0)
+        {
+            out.dirty_visual_rects.push(mapped);
+        }
+        out.pseudo_hits.push(PseudoHit {
+            host,
+            before,
+            rect: mapped,
+            paint_rank: out.paint_order.len(),
+        });
+    }
+
+    if cx.compute_ink {
+        let fold_ink = |out_ink: &mut (f32, f32), text: &str, fs: f32, lh: f32, wrap: f32| {
+            let mapped = if xf.is_diagonal() {
+                let wrap_at = if wrap.is_finite() {
+                    (wrap * xf.a).max(1.0)
+                } else {
+                    f32::INFINITY
+                };
+                let est = crate::paint::est_width(text, fs * xf.d);
+                let lines = (est / wrap_at).ceil().max(1.0);
+                Rect {
+                    x: abs.0 * xf.a + xf.e,
+                    y: abs.1 * xf.d + xf.f,
+                    width: est.min(wrap_at),
+                    height: lines * (lh * xf.d),
+                }
+            } else {
+                let wrap_at = wrap.max(1.0);
+                let est = crate::paint::est_width(text, fs);
+                let lines = (est / wrap_at).ceil().max(1.0);
+                xf.map_rect(Rect {
+                    x: abs.0,
+                    y: abs.1,
+                    width: est.min(wrap_at),
+                    height: lines * lh,
+                })
+            };
+            out_ink.0 = out_ink.0.max(mapped.x + mapped.width);
+            out_ink.1 = out_ink.1.max(mapped.y + mapped.height);
+        };
+        match node_ctx {
+            Some(TextLeaf::Run {
+                text,
+                font_size,
+                line_height,
+                ws,
+                ..
+            }) => {
+                let wrap = if ws.no_soft_wrap() {
+                    f32::INFINITY
+                } else {
+                    cx.taffy_tree
+                        .parent(node)
+                        .and_then(|p| cx.taffy_tree.layout(p).ok())
+                        .map(|l| l.content_box_width())
+                        .unwrap_or(cx.viewport_width)
+                };
+                fold_ink(
+                    &mut out.text_ink_extent,
+                    text,
+                    *font_size,
+                    *line_height,
+                    wrap,
+                );
+            }
+            Some(TextLeaf::Word {
+                text,
+                font_size,
+                line_height,
+                ..
+            }) => {
+                fold_ink(
+                    &mut out.text_ink_extent,
+                    text,
+                    *font_size,
+                    *line_height,
+                    size.0,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if !children.is_empty() {
+        let barrier = match dom_style {
+            None => true,
+            Some(s) => {
+                establishes_stacking_context(s)
+                    || s.clips_descendants()
+                    || s.position == Some(PositionMode::Sticky)
+            }
+        } || dom_opt.is_some_and(|d| is_table_row_group(cx.dom_view, d));
+        // Fast path: scan for non-zero z-index, table-row-group, or out-of-order
+        // paint levels (plain=0, floated=1, z=0 positioned=2). Cache the first
+        // 16 scanned children's `(dom, style)` on the stack to eliminate duplicate
+        // `node_map` + `styles` FxHashMap lookups on recursion.
+        let mut first_special: Option<(usize, u8)> = None;
+        let mut prefetch_buf: [Option<(Option<NodeId>, Option<&'a diting_css::ComputedStyle>)>;
+            16] = [None; 16];
+        if !(children.len() == 1 && barrier) {
+            let mut max_lvl = 0u8;
+            for (i, &child) in children.iter().enumerate() {
+                if cx.taffy_tree.is_word(child) {
+                    if max_lvl > 0 {
+                        first_special = Some((i, max_lvl));
+                        break;
+                    }
+                    continue;
+                }
+                let child_dom = cx.node_map.get(&child).copied();
+                let (child_style, dom_style_pref) = match child_dom {
+                    Some(d) => {
+                        let s = shared_style(cx.styles, &d);
+                        (s, s)
+                    }
+                    None => (
+                        pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child),
+                        None,
+                    ),
+                };
+                if i < prefetch_buf.len() {
+                    prefetch_buf[i] = Some((child_dom, dom_style_pref));
+                }
+                if child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d)) {
+                    first_special = Some((i, max_lvl));
+                    break;
+                }
+                let positioned = child_style.is_some_and(is_positioned_style);
+                if positioned && child_style.and_then(|s| s.z_index).unwrap_or(0) != 0 {
+                    first_special = Some((i, max_lvl));
+                    break;
+                }
+                let lvl = if positioned {
+                    2
+                } else if child_style.is_some_and(|s| s.float_side.is_some()) {
+                    1
+                } else {
+                    0
+                };
+                if lvl < max_lvl {
+                    first_special = Some((i, max_lvl));
+                    break;
+                }
+                max_lvl = lvl;
+            }
+        }
+        let visit_child_pre =
+            |out: &mut SharedGeomOut<'_>,
+             esc: &mut Vec<SharedZEscape>,
+             ch,
+             pre: Option<(Option<NodeId>, Option<&'a diting_css::ComputedStyle>)>| {
+                collect_geometry_shared_inner(
+                    cx,
+                    out,
+                    esc,
+                    ch,
+                    abs,
+                    raw_abs,
+                    child_xf,
+                    child_order_delta,
+                    child_pseudo_delta,
+                    depth + 1,
+                    pre,
+                );
+            };
+        let visit_esc =
+            |out: &mut SharedGeomOut<'_>, esc: &mut Vec<SharedZEscape>, e: SharedZEscape| {
+                collect_geometry_shared_inner(
+                    cx,
+                    out,
+                    esc,
+                    e.child,
+                    e.offset,
+                    e.raw_offset,
+                    e.xf,
+                    e.order_delta,
+                    e.pseudo_delta,
+                    depth + 1,
+                    None,
+                );
+            };
+        if let Some((split_at, prev_max)) = first_special {
+            let (mut pos, mut neg) = (Vec::new(), Vec::new());
+            let (mut pending, mut below) = (Vec::new(), Vec::new());
+            let mut mid: Vec<(i32, usize)> = Vec::with_capacity(children.len());
+            let scan_from = if prev_max == 0 {
+                mid.extend((0..split_at).map(|i| (0, i)));
+                split_at
+            } else {
+                0
+            };
+            for (i, &child) in children.iter().enumerate().skip(scan_from) {
+                let child_dom = cx.node_map.get(&child).copied();
+                let child_style = child_dom
+                    .and_then(|d| shared_style(cx.styles, &d))
+                    .or_else(|| pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child));
+                let mut positioned = child_style.is_some_and(is_positioned_style);
+                let mut member_z_override: Option<i32> = None;
+                if !positioned && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d)) {
+                    let (mut any_pos, mut max_z, mut min_z) = (false, 0i32, 0i32);
+                    for &m in cx.taffy_tree.children_slice(child) {
+                        if let Some(s) =
+                            cx.node_map.get(&m).and_then(|d| shared_style(cx.styles, d))
+                            && is_positioned_style(s)
+                        {
+                            any_pos = true;
+                            let mz = s.z_index.unwrap_or(0);
+                            max_z = max_z.max(mz);
+                            min_z = min_z.min(mz);
+                        }
+                    }
+                    if any_pos {
+                        positioned = true;
+                        member_z_override = (max_z > 0)
+                            .then_some(max_z)
+                            .or((min_z < 0).then_some(min_z));
+                    }
+                }
+                let floated = child_style.is_some_and(|s| s.float_side.is_some());
+                let z = member_z_override
+                    .unwrap_or_else(|| child_style.and_then(|s| s.z_index).unwrap_or(0));
+                if z != 0 && positioned {
+                    if z < 0 {
+                        neg.push((z, i));
+                    } else if barrier {
+                        pos.push((z, i));
+                    } else {
+                        pending.push(SharedZEscape {
+                            z,
+                            child,
+                            offset: abs,
+                            raw_offset: raw_abs,
+                            xf: child_xf,
+                            order_delta: child_order_delta,
+                            pseudo_delta: child_pseudo_delta,
+                        });
+                    }
+                } else {
+                    mid.push((
+                        if positioned {
+                            2
+                        } else if floated {
+                            1
+                        } else {
+                            0
+                        },
+                        i,
+                    ));
+                }
+            }
+            if neg.len() > 1 {
+                neg.sort_by_key(|(z, _)| *z);
+            }
+            if mid.len() > 1 && mid.iter().any(|(lvl, _)| *lvl != mid[0].0) {
+                mid.sort_by_key(|(lvl, _)| *lvl);
+            }
+            if pos.len() > 1 {
+                pos.sort_by_key(|(z, _)| *z);
+            }
+            for (_, i) in neg.into_iter().chain(mid) {
+                let pre = prefetch_buf.get(i).copied().flatten();
+                visit_child_pre(out, &mut below, children[i], pre);
+            }
+            if !pos.is_empty() || (barrier && !below.is_empty()) {
+                enum PosSlot {
+                    Own(usize),
+                    Up(SharedZEscape),
+                }
+                let mut seq: Vec<(i32, PosSlot)> =
+                    Vec::with_capacity(pos.len() + if barrier { below.len() } else { 0 });
+                seq.extend(pos.into_iter().map(|(z, i)| (z, PosSlot::Own(i))));
+                if barrier {
+                    seq.extend(below.drain(..).map(|e| (e.z, PosSlot::Up(e))));
+                }
+                if seq.len() > 1 {
+                    seq.sort_by_key(|(z, _)| *z);
+                }
+                for (_, slot) in seq {
+                    match slot {
+                        PosSlot::Own(i) => {
+                            let pre = prefetch_buf.get(i).copied().flatten();
+                            visit_child_pre(out, &mut below, children[i], pre);
+                        }
+                        PosSlot::Up(e) => visit_esc(out, &mut below, e),
+                    }
+                }
+            }
+            if !barrier {
+                escaped.append(&mut pending);
+                escaped.append(&mut below);
+            }
+        } else if !barrier {
+            for (i, &child) in children.iter().enumerate() {
+                let pre = prefetch_buf.get(i).copied().flatten();
+                visit_child_pre(out, escaped, child, pre);
+            }
+        } else {
+            let mut below: Vec<SharedZEscape> = Vec::new();
+            for (i, &child) in children.iter().enumerate() {
+                let pre = prefetch_buf.get(i).copied().flatten();
+                visit_child_pre(out, &mut below, child, pre);
+            }
+            if !below.is_empty() {
+                let mut esc_items = std::mem::take(&mut below);
+                if esc_items.len() > 1 {
+                    esc_items.sort_by_key(|e| e.z);
+                }
+                for e in esc_items {
+                    visit_esc(out, &mut below, e);
+                }
+            }
+        }
+    }
+
+    let subtree_ink = out.text_ink_extent;
+    out.text_ink_extent = (
+        saved_ink.0.max(subtree_ink.0),
+        saved_ink.1.max(subtree_ink.1),
+    );
+    let can_skip = escaped.len() == esc_start;
+    if can_skip {
+        out.cache.entries.insert(
+            node,
+            SubtreeCollectEntry {
+                in_offset: offset,
+                in_raw_offset: raw_offset,
+                in_xf: xf_arr,
+                loc,
+                size,
+                ul_loc,
+                ul_size,
+                baseline_shift: dy,
+                static_pos: spos,
+                order_start: order_start as u32,
+                order_len: (out.paint_order.len() - order_start) as u32,
+                pending_order_delta: 0,
+                pseudo_start: pseudo_start as u32,
+                pseudo_len: (out.pseudo_hits.len() - pseudo_start) as u32,
+                pending_pseudo_delta: 0,
+                ink_extent: subtree_ink,
+                can_skip: true,
+            },
+        );
+    } else {
+        out.cache.entries.remove(&node);
+    }
+}

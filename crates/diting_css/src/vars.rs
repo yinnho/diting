@@ -2,7 +2,7 @@
 //! (CSS Custom Properties for Cascading Variables Level 1).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -799,7 +799,7 @@ struct ResolveCtx<'a> {
     raw_custom: &'a crate::unit_cycles::RawCustomMap,
     base_custom: &'a CustomProps,
     prop_ctx: &'a super::props_compute::PropComputeCtx<'a>,
-    forced_cyclic: &'a HashSet<String>,
+    forced_cyclic: &'a FxHashSet<String>,
     parent: Option<&'a super::ComputedStyle>,
     memo: FxHashMap<&'a str, RState>,
     visiting: Vec<&'a str>,
@@ -1022,7 +1022,9 @@ fn resolve_one_custom<'a>(
             }
         }
     }
-    if let Some(fc_key) = ctx.forced_cyclic.get(name) {
+    if !ctx.forced_cyclic.is_empty()
+        && let Some(fc_key) = ctx.forced_cyclic.get(name)
+    {
         let fc_str = fc_key.as_str();
         let val = if super::props::is_universal_registered(fc_str) {
             Some(String::new())
@@ -1241,7 +1243,7 @@ pub(crate) fn resolve_custom_properties_layered(
     custom: &mut CustomProps,
     raw_custom: &crate::unit_cycles::RawCustomMap,
     prop_ctx: &super::props_compute::PropComputeCtx<'_>,
-    forced_cyclic: &HashSet<String>,
+    forced_cyclic: &FxHashSet<String>,
     parent: Option<&super::ComputedStyle>,
 ) {
     if raw_custom.is_empty() {
@@ -1301,7 +1303,7 @@ pub(crate) fn resolve_custom_properties(
         color: style.color.unwrap_or(super::Color(0, 0, 0, 255)),
         ..super::props_compute::PropComputeCtx::from_fonts(fonts)
     };
-    let empty_cycles = HashSet::new();
+    let empty_cycles = FxHashSet::default();
     resolve_custom_properties_layered(
         &mut style.custom,
         &layered,

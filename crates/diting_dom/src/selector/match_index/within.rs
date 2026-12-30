@@ -7,7 +7,7 @@
 //! sized O(iframe subtree) using sparse `FxHashSet<usize>` tracking instead of
 //! O(total arena slots) dense `Vec<bool>` tables.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use rustc_hash::FxHashSet;
@@ -248,8 +248,8 @@ enum ZoneReach {
 #[allow(clippy::too_many_arguments)]
 fn build_zone_within(
     tree: &DomTree,
-    anchors: &HashSet<NodeId>,
-    always_include: &HashSet<NodeId>,
+    anchors: &FxHashSet<NodeId>,
+    always_include: &FxHashSet<NodeId>,
     inv_filter: Option<&InvalidationSet>,
     root: NodeId,
     root_is_detached: bool,
@@ -1071,6 +1071,7 @@ impl DomTree {
             // without falling back to `WITHIN-REBUILD(pass1-gate)`.
             let pass1_elem_budget = cached.subtree_count.max(64).saturating_mul(3) / 4;
             let desc_cap = cached.subtree_count.max(64).saturating_mul(2);
+            let mut sub_nodes = Vec::new();
             for &nid in dirty.roots.iter().chain(dirty.purge_roots.iter()) {
                 if probe_seen.contains(&nid) {
                     continue;
@@ -1125,13 +1126,13 @@ impl DomTree {
                         need_rebuild = true;
                         break;
                     }
-                    let mut sub_nodes = Vec::new();
+                    sub_nodes.clear();
                     collect_descendants_inclusive_inner(&inner, nid, desc_cap, &mut sub_nodes);
                     if sub_nodes.len() > desc_cap {
                         need_rebuild = true;
                         break;
                     }
-                    for d in sub_nodes {
+                    for &d in &sub_nodes {
                         let d_elem = inner
                             .nodes
                             .get(d.index())
@@ -1226,7 +1227,7 @@ impl DomTree {
         let elem_forced_wide = dirty.elem_zone_full;
         let parent_forced_wide = dirty.parent_zone_full;
         let demote = |want_wide: bool,
-                      anchors: &HashSet<NodeId>,
+                      anchors: &FxHashSet<NodeId>,
                       rules: &[usize],
                       reach: ZoneReach|
          -> (bool, FxHashSet<usize>, Vec<NodeId>) {

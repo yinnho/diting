@@ -19,6 +19,9 @@ use crate::webidl::dom::dom_wrap_sel::wrap_nid_fast;
 use crate::webidl::dom::domcore_move_before::finish_single_insert_native;
 use crate::webidl::dom::domcore_node::{ops_obj, sr_slot_arr};
 use crate::webidl::dom::domcore_node_tree::{node_append_child_packed, node_insert_before_direct};
+use crate::webidl::dom::domcore_scan::{
+    has_live_range_entries, needs_pre_remove_for_child_fast, note_cross_doc_move_fast,
+};
 use crate::webidl::dom::named_access::sync_node_non_main_doc_for_children;
 use crate::webidl::dom::selection_text::has_live_ranges;
 use crate::webidl::fetch::blob_form::v8_str;
@@ -95,6 +98,45 @@ pub(super) fn is_non_script_zero_tid_elem(scope: &v8::PinScope<'_, '_>, nid: i32
                 })
         })
         .unwrap_or(false)
+}
+
+/// Fast O(1) brand filter for `tt_head_insert_slow`: returns `false` when
+/// `item_obj` is provably not `<script>` / `<svg:script>` / `<iframe>` / `<link>`,
+/// skipping `get_prototype` and 4x `proto_matches` walks.
+#[inline]
+pub(super) fn tt_slow_item_may_be_subresource(
+    scope: &mut v8::PinScope<'_, '_>,
+    item_obj: Local<'_, v8::Object>,
+) -> bool {
+    let Some((_, brand)) =
+        dom_node_nid_and_brand_fast(item_obj).or_else(|| dom_node_nid_and_brand(scope, item_obj))
+    else {
+        return true;
+    };
+    if (brand & DOM_BRAND_ELEMENT) == 0 {
+        return false;
+    }
+    let tid = dom_brand_tag_id(brand);
+    tid == 0 || matches!(tid, HTML_TAG_SCRIPT | HTML_TAG_IFRAME | HTML_TAG_LINK)
+}
+
+/// Fast O(1) brand filter for `tt_head_insert_slow`: returns `false` when
+/// `this` is provably not `<head>`, skipping `is_doc_head` and `prop_str("tagName")`.
+#[inline]
+pub(super) fn tt_slow_parent_may_be_head(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+) -> bool {
+    let Some((_, brand)) =
+        dom_node_nid_and_brand_fast(this).or_else(|| dom_node_nid_and_brand(scope, this))
+    else {
+        return true;
+    };
+    if (brand & DOM_BRAND_ELEMENT) == 0 {
+        return false;
+    }
+    let tid = dom_brand_tag_id(brand);
+    tid == 0 || tid == HTML_TAG_HEAD
 }
 
 #[inline]
@@ -418,6 +460,78 @@ fn zero_tid_child_clean(rv: &diting_dom::DomReadView<'_>, cnid: i32) -> bool {
         })
 }
 
+/// Fast path for `Node.prototype.appendChild(child)`: handles packed nodes,
+/// platform proxies (`<form>`, `<select>`), and `<link>` inserted into a clean
+/// non-`<head>`/`<script>` parent (e.g. ShadowRoot stylesheet) without bouncing
+/// through `tt_head_insert_slow` (`orig.call` + 4x `proto_matches`).
+pub(super) fn try_fast_tt_node_append_child<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> bool {
+    let this = args.this();
+    let nargs = args.length();
+    if !(nargs == 1 || (nargs == 2 && !args.get(1).is_object())) {
+        return false;
+    }
+    let arg0 = args.get(0);
+    let Ok(child_obj) = Local::<v8::Object>::try_from(arg0) else {
+        return false;
+    };
+    let (Some((pnid, pbrand)), Some((cnid, cbrand))) = (
+        dom_node_nid_and_brand_fast(this).or_else(|| dom_node_nid_and_brand(scope, this)),
+        dom_node_nid_and_brand_fast(child_obj).or_else(|| dom_node_nid_and_brand(scope, child_obj)),
+    ) else {
+        return false;
+    };
+    let Some(p_zero_nid) = classify_tt_clean_parent(pnid, pbrand) else {
+        return false;
+    };
+    let mut c_zero_nid = None;
+    let mut c_is_link = false;
+    let clean_child = if cnid < 0 || (cbrand & DOM_BRAND_SHADOW_ROOT) != 0 {
+        false
+    } else if (cbrand & DOM_BRAND_ELEMENT) != 0 {
+        let tid = dom_brand_tag_id(cbrand);
+        if tid != 0 {
+            if tid == HTML_TAG_LINK {
+                c_is_link = true;
+                true
+            } else {
+                tid != HTML_TAG_SCRIPT && tid != HTML_TAG_IFRAME
+            }
+        } else {
+            c_zero_nid = Some(cnid);
+            true
+        }
+    } else {
+        (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT | DOM_BRAND_FRAGMENT)) != 0
+    };
+    if !clean_child
+        || ((p_zero_nid.is_some() || c_zero_nid.is_some())
+            && !tt_zero_tid_pair_clean(scope, p_zero_nid, c_zero_nid))
+    {
+        return false;
+    }
+    if c_is_link {
+        let global = scope.get_current_context().global(scope);
+        crate::webidl::security::csp_report::record_inserted_subresource_meta(scope, global, arg0);
+    } else {
+        if try_append_child_detached_packed(scope, this, pnid, pbrand, child_obj, cnid, cbrand) {
+            rv.set(arg0);
+            return true;
+        }
+        if (p_zero_nid.is_some() || c_zero_nid.is_some())
+            && try_append_child_detached_svg_packed(scope, pnid, pbrand, cnid, cbrand)
+        {
+            rv.set(arg0);
+            return true;
+        }
+    }
+    node_append_child_packed(scope, args, this, pnid, pbrand, child_obj, cnid, cbrand, rv);
+    true
+}
+
 /// Fast path for `Node.prototype.insertBefore(newNode, refNode)` (`cb_tt_head_insert_wrap` tag 2):
 /// - Unpacks `(pnid, pbrand)` and `(cnid, cbrand)` once via `dom_node_nid_and_brand_fast`.
 /// - Does NOT reject `refNode` when `refNode` is an existing `<script>`/`<iframe>`/`<link>`
@@ -495,25 +609,30 @@ pub(super) fn try_fast_tt_node_insert_before<'s>(
         return true;
     }
 
+    let doc_flags_opt = match cached_realm_doc_flags(scope) {
+        Some((f @ (0 | 1), _)) => Some(f),
+        _ => None,
+    };
     if (cbrand & DOM_BRAND_FRAGMENT) == 0
         && pnid != cnid
-        && matches!(cached_realm_doc_flags(scope), Some((0, _)))
+        && let Some(doc_flags) = doc_flags_opt
         && let Ok(ref_obj) = Local::<v8::Object>::try_from(ref_arg)
-        && let Some((rnid, _)) = dom_node_nid_and_brand_fast(ref_obj)
+        && let Some((rnid, _)) =
+            dom_node_nid_and_brand_fast(ref_obj).or_else(|| dom_node_nid_and_brand(scope, ref_obj))
         && rnid >= 0
         && cnid != rnid
     {
         let c_is_elem = (cbrand & DOM_BRAND_ELEMENT) != 0;
         let known_style =
             (pbrand & DOM_BRAND_ELEMENT) != 0 && dom_brand_tag_id(pbrand) == HTML_TAG_STYLE;
-        // Single `DomTree` borrow: TT zero-tid safety + ref child check + acyclicity.
+        // Single `DomTree` borrow: TT zero-tid safety + ref child check + acyclicity + old parent.
         let probe = with_fast_dom_tree(scope, |h| {
             let view = h.0.read_view();
             let mut parent_not_style = !known_style;
             if let Some(pn) = p_zero_nid {
                 let (tt_ok, plain) = zero_tid_parent_clean_and_not_style(&view, pn);
                 if !tt_ok {
-                    return 0u8; // TT slow fallback
+                    return (0u8, -1i32); // TT slow fallback
                 }
                 if !plain {
                     parent_not_style = false;
@@ -522,13 +641,13 @@ pub(super) fn try_fast_tt_node_insert_before<'s>(
             if let Some(cn) = c_zero_nid
                 && !zero_tid_child_clean(&view, cn)
             {
-                return 0u8; // TT slow fallback
+                return (0u8, -1i32); // TT slow fallback
             }
             if !parent_not_style {
-                return 1u8; // clean for TT, delegate to node_insert_before_direct
+                return (1u8, -1i32); // clean for TT, delegate to node_insert_before_direct
             }
             if h.parent_node(rnid) != pnid {
-                return 1u8; // NotFoundError handled by node_insert_before_direct
+                return (1u8, -1i32); // NotFoundError handled by node_insert_before_direct
             }
             if c_is_elem
                 && h.0.is_host_including_inclusive_ancestor(
@@ -536,16 +655,24 @@ pub(super) fn try_fast_tt_node_insert_before<'s>(
                     diting_dom::NodeId::new(cnid as u32),
                 )
             {
-                return 1u8; // HierarchyRequestError handled by node_insert_before_direct
+                return (1u8, -1i32); // HierarchyRequestError handled by node_insert_before_direct
             }
-            2u8 // packed fast path ready
+            (2u8, h.parent_node(cnid)) // packed fast path ready
         });
         match probe {
-            Some(0) => return false,
-            Some(2) => {
+            Some((0, _)) => return false,
+            Some((2, old_pid)) => {
                 let global = scope.get_current_context().global(scope);
-                if !has_live_ranges(scope, global) {
-                    let sr_arr = sr_slot_arr(scope, global);
+                let sr_arr = sr_slot_arr(scope, global);
+                let ranges_clear = if old_pid < 0 {
+                    !has_live_range_entries(scope, sr_arr)
+                } else {
+                    !needs_pre_remove_for_child_fast(scope, global, sr_arr, cnid)
+                };
+                if ranges_clear {
+                    if doc_flags != 0 {
+                        note_cross_doc_move_fast(scope, global, this, child_obj);
+                    }
                     let is_batch = nargs >= 3 && args.get(2).boolean_value(scope);
                     let Some(Some(payload)) = run_scan_op_native(
                         scope,
@@ -561,7 +688,7 @@ pub(super) fn try_fast_tt_node_insert_before<'s>(
                     finish_single_insert_native(
                         scope, global, sr_arr, this, child_obj, c_is_elem, &payload, 1,
                     );
-                    if c_is_elem {
+                    if doc_flags != 0 || c_is_elem {
                         sync_node_non_main_doc_for_children(scope, this, &[child_obj]);
                     }
                     rv.set(arg0);
@@ -570,7 +697,7 @@ pub(super) fn try_fast_tt_node_insert_before<'s>(
                 node_insert_before_direct(scope, args, rv);
                 return true;
             }
-            Some(1) => {
+            Some((1, _)) => {
                 node_insert_before_direct(scope, args, rv);
                 return true;
             }
@@ -652,7 +779,8 @@ fn try_insert_prim_text_direct(
     }
 
     let global = scope.get_current_context().global(scope);
-    if has_live_ranges(scope, global) {
+    let sr_arr = sr_slot_arr(scope, global);
+    if has_live_range_entries(scope, sr_arr) {
         return false;
     }
     let Some(cnid) = with_dom_tree_fast(scope, |h| h.create_text_node(&s_cow)) else {
@@ -666,11 +794,10 @@ fn try_insert_prim_text_direct(
     let Some(Some(payload)) = run_scan_op_native(scope, global, kind, n0, n1, false, None) else {
         return true;
     };
-    if payload.has_post_reactions() {
-        let sr_arr = sr_slot_arr(scope, global);
-        if let Ok(c_obj) = Local::<v8::Object>::try_from(wrap_nid_fast(scope, global, cnid)) {
-            finish_single_insert_native(scope, global, sr_arr, this, c_obj, false, &payload, kind);
-        }
+    if payload.has_post_reactions()
+        && let Ok(c_obj) = Local::<v8::Object>::try_from(wrap_nid_fast(scope, global, cnid))
+    {
+        finish_single_insert_native(scope, global, sr_arr, this, c_obj, false, &payload, kind);
     }
     true
 }
@@ -697,8 +824,10 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
     is_prepend: bool,
 ) -> bool {
     let this = args.this();
-    // fast-path: non-packed / proxy / <script> / <head> returns false so caller runs tt_head_insert_slow.
-    let Some((pnid, pbrand)) = dom_node_nid_and_brand_fast(this) else {
+    // fast-path: non-node / <script> / <head> returns false so caller runs tt_head_insert_slow.
+    let Some((pnid, pbrand)) =
+        dom_node_nid_and_brand_fast(this).or_else(|| dom_node_nid_and_brand(scope, this))
+    else {
         return false;
     };
     let Some(p_zero_nid) = classify_tt_clean_parent(pnid, pbrand) else {
@@ -711,7 +840,9 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
     if nargs == 1 {
         let arg0 = args.get(0);
         if let Ok(child_obj) = Local::<v8::Object>::try_from(arg0) {
-            let Some((cnid, cbrand)) = dom_node_nid_and_brand_fast(child_obj) else {
+            let Some((cnid, cbrand)) = dom_node_nid_and_brand_fast(child_obj)
+                .or_else(|| dom_node_nid_and_brand(scope, child_obj))
+            else {
                 return false;
             };
             let Some(c_zero_nid) = classify_tt_clean_child(cnid, cbrand) else {
@@ -748,29 +879,44 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                 && (cbrand & DOM_BRAND_FRAGMENT) == 0
                 && cnid != pnid
                 && cnid != fc
-                && matches!(cached_realm_doc_flags(scope), Some((0, _)))
+                && let Some((doc_flags @ (0 | 1), _)) = cached_realm_doc_flags(scope)
             {
                 let c_is_elem = (cbrand & DOM_BRAND_ELEMENT) != 0;
                 let known_style =
                     (pbrand & DOM_BRAND_ELEMENT) != 0 && dom_brand_tag_id(pbrand) == HTML_TAG_STYLE;
-                let ok_prepend = !known_style
-                    && with_fast_dom_tree(scope, |h| {
+                let prepend_probe = if known_style {
+                    None
+                } else {
+                    with_fast_dom_tree(scope, |h| {
                         if let Some(pn) = p_zero_nid {
                             let view = h.0.read_view();
                             if !zero_tid_parent_clean_and_not_style(&view, pn).1 {
-                                return false;
+                                return (false, -1i32);
                             }
                         }
-                        !(c_is_elem
+                        if c_is_elem
                             && h.0.is_host_including_inclusive_ancestor(
                                 diting_dom::NodeId::new(pnid as u32),
                                 diting_dom::NodeId::new(cnid as u32),
-                            ))
-                    }) == Some(true);
-                if ok_prepend {
+                            )
+                        {
+                            return (false, -1i32);
+                        }
+                        (true, h.parent_node(cnid))
+                    })
+                };
+                if let Some((true, old_pid)) = prepend_probe {
                     let global = scope.get_current_context().global(scope);
-                    if !has_live_ranges(scope, global) {
-                        let sr_arr = sr_slot_arr(scope, global);
+                    let sr_arr = sr_slot_arr(scope, global);
+                    let ranges_clear = if old_pid < 0 {
+                        !has_live_range_entries(scope, sr_arr)
+                    } else {
+                        !needs_pre_remove_for_child_fast(scope, global, sr_arr, cnid)
+                    };
+                    if ranges_clear {
+                        if doc_flags != 0 {
+                            note_cross_doc_move_fast(scope, global, this, child_obj);
+                        }
                         let Some(Some(payload)) = run_scan_op_native(
                             scope,
                             global,
@@ -785,7 +931,7 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                         finish_single_insert_native(
                             scope, global, sr_arr, this, child_obj, c_is_elem, &payload, 1,
                         );
-                        if c_is_elem {
+                        if doc_flags != 0 || c_is_elem {
                             sync_node_non_main_doc_for_children(scope, this, &[child_obj]);
                         }
                         return true;
@@ -818,15 +964,15 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
     }
 
     let n = nargs as usize;
-    if n > 64 {
+    if n > 4096 {
         return false;
     }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let mut stack_items = [FastAppendItem::Prim(undef); 16];
     let mut heap_items: Vec<FastAppendItem<'s>> = Vec::new();
-    let mut zero_cnids = [0i32; 64];
-    let mut zero_cnid_len = 0usize;
+    let mut zero_cnids: Vec<i32> = Vec::new();
     let mut any_frag = false;
+    let mut any_prim = false;
 
     if n > 16 {
         heap_items.reserve(n);
@@ -835,7 +981,9 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
     for i in 0..n {
         let a = args.get(i as i32);
         let item = if let Ok(obj) = Local::<v8::Object>::try_from(a) {
-            let Some((cnid, cbrand)) = dom_node_nid_and_brand_fast(obj) else {
+            let Some((cnid, cbrand)) =
+                dom_node_nid_and_brand_fast(obj).or_else(|| dom_node_nid_and_brand(scope, obj))
+            else {
                 return false;
             };
             let Some(c_zero_nid) = classify_tt_clean_child(cnid, cbrand) else {
@@ -845,11 +993,11 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                 any_frag = true;
             }
             if let Some(zn) = c_zero_nid {
-                zero_cnids[zero_cnid_len] = zn;
-                zero_cnid_len += 1;
+                zero_cnids.push(zn);
             }
             FastAppendItem::Node(obj, cnid, cbrand)
         } else if !a.is_symbol() {
+            any_prim = true;
             FastAppendItem::Prim(a)
         } else {
             return false;
@@ -871,8 +1019,15 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
     // connectivity, `first_child`, acyclicity, and `prepend` uniqueness.
     let known_parent_plain = is_plain_parent_for_fast_insert(pbrand)
         || ((pbrand & DOM_BRAND_ELEMENT) != 0 && dom_brand_tag_id(pbrand) == 0);
+    let doc_flags = match cached_realm_doc_flags(scope) {
+        Some((f @ (0 | 1), _)) => f,
+        _ => 2i8,
+    };
     let check_direct =
-        !any_frag && known_parent_plain && matches!(cached_realm_doc_flags(scope), Some((0, _)));
+        !any_frag && known_parent_plain && (doc_flags == 0 || (doc_flags == 1 && !any_prim));
+    let parent_live_iframe = check_direct
+        && doc_flags == 1
+        && crate::dom_wrapper::wrapper_is_in_live_iframe(scope, pnid);
 
     let probe = with_dom_core_tree_host_fast(scope, |c, dom, _h| {
         let view = dom.read_view();
@@ -880,62 +1035,77 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
         if let Some(pn) = p_zero_nid {
             let (tt_ok, plain) = zero_tid_parent_clean_and_not_style(&view, pn);
             if !tt_ok {
-                return (0u8, false, -1i32); // TT slow fallback
+                return (0u8, false, -1i32, false); // TT slow fallback
             }
             parent_plain &= plain;
         }
-        for &zn in &zero_cnids[..zero_cnid_len] {
+        for &zn in &zero_cnids {
             if !zero_tid_child_clean(&view, zn) {
-                return (0u8, false, -1i32); // TT slow fallback
+                return (0u8, false, -1i32, false); // TT slow fallback
             }
         }
         if !check_direct || !parent_plain || c.has_mo.get() {
-            return (1u8, false, -1i32); // clean for TT, use orig.call
+            return (1u8, false, -1i32, false); // clean for TT, use orig.call
         }
         let dh = crate::dom_direct::DirectDom(dom);
         let parent_conn = dh.is_connected(pnid);
+        let in_live_tree = parent_conn || parent_live_iframe;
         let fc = if is_prepend { dh.first_child(pnid) } else { -1 };
         let use_ib = is_prepend && fc >= 0;
         let p_node_id = diting_dom::NodeId::new(pnid as u32);
         // For connected multi-arg insertion, stay 100% WPT-exact on multi-script
         // pending link/iframe flags by requiring leaf or SVG elements when connected.
-        let mut seen_nids = [0i32; 64];
+        let mut seen_stack = [0i32; 64];
         let mut seen_len = 0usize;
+        let mut seen_heap: Vec<i32> = Vec::new();
+        let mut any_reparent = false;
         for item in items {
             if let FastAppendItem::Node(_, cnid, cbrand) = *item {
                 if cnid == pnid || (use_ib && cnid == fc) {
-                    return (1u8, parent_conn, fc);
+                    return (1u8, parent_conn, fc, any_reparent);
                 }
                 if use_ib {
-                    if seen_nids[..seen_len].contains(&cnid) {
-                        return (1u8, parent_conn, fc);
+                    if seen_stack[..seen_len].contains(&cnid) || seen_heap.contains(&cnid) {
+                        return (1u8, parent_conn, fc, any_reparent);
                     }
-                    seen_nids[seen_len] = cnid;
-                    seen_len += 1;
+                    if seen_len < seen_stack.len() {
+                        seen_stack[seen_len] = cnid;
+                        seen_len += 1;
+                    } else {
+                        seen_heap.push(cnid);
+                    }
+                }
+                if dh.parent_node(cnid) >= 0 {
+                    any_reparent = true;
                 }
                 let c_id = diting_dom::NodeId::new(cnid as u32);
                 if (cbrand & DOM_BRAND_ELEMENT) != 0 {
                     if dom.is_host_including_inclusive_ancestor(p_node_id, c_id) {
-                        return (1u8, parent_conn, fc);
+                        return (1u8, parent_conn, fc, any_reparent);
                     }
-                    if parent_conn
+                    if in_live_tree
                         && (cbrand & DOM_BRAND_SVG) == 0
                         && view.get(c_id).is_some_and(|nd| nd.first_child.is_some())
                     {
-                        return (1u8, parent_conn, fc);
+                        return (1u8, parent_conn, fc, any_reparent);
                     }
                 }
             }
         }
-        (2u8, parent_conn, fc)
+        (2u8, parent_conn, fc, any_reparent)
     });
 
     match probe {
-        Some((0, _, _)) | None => return false,
-        Some((2, parent_conn, fc)) => {
+        Some((0, _, _, _)) | None => return false,
+        Some((2, parent_conn, fc, any_reparent)) => {
             let global = scope.get_current_context().global(scope);
-            if !has_live_ranges(scope, global) {
-                let sr_arr = sr_slot_arr(scope, global);
+            let sr_arr = sr_slot_arr(scope, global);
+            let ranges_clear = if any_reparent {
+                !has_live_ranges(scope, global)
+            } else {
+                !has_live_range_entries(scope, sr_arr)
+            };
+            if ranges_clear {
                 let use_ib = is_prepend && fc >= 0;
                 let kind = i32::from(use_ib);
                 let mut post: Vec<(
@@ -947,7 +1117,7 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                 for item in items {
                     match *item {
                         FastAppendItem::Node(child_obj, cnid, cbrand) => {
-                            if !use_ib && !parent_conn {
+                            if !use_ib && !parent_conn && !parent_live_iframe {
                                 if try_append_child_detached_packed(
                                     scope, this, pnid, pbrand, child_obj, cnid, cbrand,
                                 ) {
@@ -960,6 +1130,9 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                                 {
                                     continue;
                                 }
+                            }
+                            if doc_flags != 0 {
+                                note_cross_doc_move_fast(scope, global, this, child_obj);
                             }
                             let (n0, n1) = if use_ib { (cnid, fc) } else { (pnid, cnid) };
                             let Some(Some(payload)) = run_scan_op_native(
@@ -974,7 +1147,11 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                                 return true;
                             };
                             let c_is_elem = (cbrand & DOM_BRAND_ELEMENT) != 0;
-                            if payload.conn || payload.has_post_reactions() || c_is_elem {
+                            if doc_flags != 0
+                                || payload.conn
+                                || payload.has_post_reactions()
+                                || c_is_elem
+                            {
                                 post.push((child_obj, c_is_elem, payload));
                             }
                         }
@@ -1022,14 +1199,14 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                     finish_single_insert_native(
                         scope, global, sr_arr, this, *child_obj, *c_is_elem, payload, kind,
                     );
-                    if *c_is_elem {
+                    if doc_flags != 0 || *c_is_elem {
                         sync_node_non_main_doc_for_children(scope, this, &[*child_obj]);
                     }
                 }
                 return true;
             }
         }
-        Some((1, _, _)) => {}
+        Some((1, _, _, _)) => {}
         _ => return false,
     }
 
@@ -1274,6 +1451,79 @@ mod tests {
             })
             .unwrap();
             assert_eq!(style_res, ((true, true), (true, false), (false, false)));
+        });
+    }
+
+    #[test]
+    fn tt_slow_filters_skip_plain_nodes_and_flag_special_tags() {
+        use crate::dom_wrapper::{DOM_BRAND_HTML, DOM_TAG_ID_SHIFT, write_dom_fields_unchecked};
+
+        let mut vm = Vm::new();
+        let _realm = crate::attach_realm_state(&mut vm);
+        vm.with_scope(|scope| {
+            fn make_node<'s>(
+                sc: &mut v8::PinScope<'s, '_>,
+                nid: i32,
+                brand: i32,
+            ) -> Local<'s, v8::Object> {
+                let ot = v8::ObjectTemplate::new(sc);
+                ot.set_internal_field_count(2);
+                let obj = ot.new_instance(sc).unwrap();
+                write_dom_fields_unchecked(sc, obj, nid, brand);
+                obj
+            }
+            let pack = |brand: i32, tid: u8| brand | ((tid as i32) << DOM_TAG_ID_SHIFT);
+
+            let div = make_node(scope, 1, pack(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, 1));
+            let text = make_node(scope, 2, DOM_BRAND_TEXT);
+            let frag = make_node(scope, 3, DOM_BRAND_FRAGMENT);
+            let head = make_node(
+                scope,
+                4,
+                pack(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, HTML_TAG_HEAD),
+            );
+            let script = make_node(
+                scope,
+                5,
+                pack(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, HTML_TAG_SCRIPT),
+            );
+            let iframe = make_node(
+                scope,
+                6,
+                pack(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, HTML_TAG_IFRAME),
+            );
+            let link = make_node(
+                scope,
+                7,
+                pack(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, HTML_TAG_LINK),
+            );
+            let form = make_node(
+                scope,
+                8,
+                pack(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, HTML_TAG_FORM),
+            );
+
+            // Plain elements, Text, DocumentFragment, and Form never trigger subresource or head checks.
+            assert!(!tt_slow_item_may_be_subresource(scope, div));
+            assert!(!tt_slow_item_may_be_subresource(scope, text));
+            assert!(!tt_slow_item_may_be_subresource(scope, frag));
+            assert!(!tt_slow_item_may_be_subresource(scope, form));
+            assert!(!tt_slow_parent_may_be_head(scope, div));
+            assert!(!tt_slow_parent_may_be_head(scope, frag));
+            assert!(!tt_slow_parent_may_be_head(scope, form));
+
+            // Subresource elements and <head> are accurately preserved.
+            assert!(tt_slow_item_may_be_subresource(scope, script));
+            assert!(tt_slow_item_may_be_subresource(scope, iframe));
+            assert!(tt_slow_item_may_be_subresource(scope, link));
+            assert!(tt_slow_parent_may_be_head(scope, head));
+
+            // Platform-proxied <form> unwraps via dom_node_nid_and_brand and stays clean.
+            let handler = v8::Object::new(scope);
+            let form_proxy =
+                crate::webidl::core::dispatch::new_platform_proxy(scope, form, handler).unwrap();
+            assert!(!tt_slow_item_may_be_subresource(scope, form_proxy.into()));
+            assert!(!tt_slow_parent_may_be_head(scope, form_proxy.into()));
         });
     }
 }

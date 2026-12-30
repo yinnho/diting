@@ -2,8 +2,8 @@
 
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_obj, istr, priv_call, priv_get_arr, priv_get_bool,
-    priv_get_fn, priv_set_bool, prop_bool, prop_obj,
+    as_arr, as_fn, as_map, as_obj, idx_obj, istr, priv_get_arr, priv_get_bool, priv_set_bool,
+    prop_bool, prop_obj,
 };
 pub(crate) use crate::webidl::core::v8_util::{pack_data, unpack_op, unpack_slot};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, v8_str};
@@ -97,7 +97,10 @@ pub(crate) fn fast_nid(
 }
 
 #[inline]
-fn ascii_or_v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
+pub(crate) fn ascii_or_v8_str<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    s: &str,
+) -> Local<'s, v8::String> {
     if s.len() <= 32 && s.is_ascii() {
         istr(scope, s.as_bytes())
     } else {
@@ -622,7 +625,10 @@ pub(crate) fn ce_name_registered(
 }
 
 #[inline]
-fn invoke_connected_cb(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+pub(crate) fn invoke_connected_cb(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
     let Some(cb) = fast_prop(scope, el, b"connectedCallback").and_then(as_fn) else {
         return true;
     };
@@ -1158,8 +1164,7 @@ pub(crate) fn upgrade_element_inner<'s>(
         if attrs.is_empty() {
             dom_connected_known = conn_opt;
             dom_connected_and_marked = marked_conn;
-        } else if priv_get_fn(tc, global, b"diting#g:ceAttrInvoke").is_some() {
-            let nl: Local<v8::Value> = v8::null(tc).into();
+        } else {
             for (local, mut val, ns) in attrs {
                 if local == "nonce"
                     && ns.is_none()
@@ -1169,15 +1174,15 @@ pub(crate) fn upgrade_element_inner<'s>(
                     val = orig.clone();
                     deferred_nonce_hide = Some(orig.clone());
                 }
-                let a0: Local<v8::Value> = ascii_or_v8_str(tc, &local).into();
-                let a2: Local<v8::Value> = v8_str(tc, &val).into();
-                let a3: Local<v8::Value> =
-                    ns.as_deref().map(|s| v8_str(tc, s).into()).unwrap_or(nl);
-                let _ = priv_call(
+                super::dom_patches_api::invoke_ce_attr_changed_direct(
                     tc,
-                    global,
-                    b"diting#g:ceAttrInvoke",
-                    &[el.into(), a0, nl, a2, a3],
+                    Some(global),
+                    el,
+                    &local,
+                    None,
+                    Some(&val),
+                    ns.as_deref(),
+                    true,
                 );
             }
         }
@@ -1192,15 +1197,15 @@ pub(crate) fn upgrade_element_inner<'s>(
         }
         let _ = invoke_connected_cb(tc, el);
         if let Some(orig) = deferred_nonce_hide {
-            let nl: Local<v8::Value> = v8::null(tc).into();
-            let a0: Local<v8::Value> = istr(tc, b"nonce").into();
-            let a1: Local<v8::Value> = v8_str(tc, &orig).into();
-            let a2: Local<v8::Value> = v8_str(tc, "").into();
-            let _ = priv_call(
+            super::dom_patches_api::invoke_ce_attr_changed_direct(
                 tc,
-                global,
-                b"diting#g:ceAttrInvoke",
-                &[el.into(), a0, a1, a2, nl],
+                Some(global),
+                el,
+                "nonce",
+                Some(&orig),
+                Some(""),
+                None,
+                true,
             );
         }
     }

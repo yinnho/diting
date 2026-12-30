@@ -1382,31 +1382,37 @@ pub(crate) fn finish_single_insert_native(
     kind: i32,
 ) {
     let c_v: Local<v8::Value> = c.into();
-    if !payload.has_post_reactions()
-        && (payload.conn
-            || foreign_doc_state(scope, global) == Some(FOREIGN_DOC_NONE)
-            || super::domcore_scan::iframe_plain_insert_fast_skip(scope, global, c))
-    {
-        if payload.conn {
-            super::domhit_subres::on_connected_fast_insert(scope, global, c, c_is_elem);
-            if c_is_elem && payload.has_sc_opt {
-                crate::webidl::html::html_selectedcontent::run_post_connect_subtree_sc(
-                    scope, global, c,
+    if !payload.has_post_reactions() {
+        let iframe_cls =
+            if payload.conn || foreign_doc_state(scope, global) == Some(FOREIGN_DOC_NONE) {
+                super::domcore_scan::IframeInsertClass::Plain
+            } else {
+                super::domcore_scan::classify_iframe_insert(scope, global, c)
+            };
+        if iframe_cls != super::domcore_scan::IframeInsertClass::NeedsFullScan {
+            if payload.conn {
+                super::domhit_subres::on_connected_fast_insert(scope, global, c, c_is_elem);
+                if c_is_elem && payload.has_sc_opt {
+                    crate::webidl::html::html_selectedcontent::run_post_connect_subtree_sc(
+                        scope, global, c,
+                    );
+                }
+                let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
+                crate::webidl::anim::anim_lifecycle::schedule_anim_insert_direct(
+                    scope, global, anim_st, c_v, c_is_elem,
                 );
+            } else if iframe_cls == super::domcore_scan::IframeInsertClass::CeOnly {
+                super::domcore_scan::handle_foreign_doc_ce_insert(scope, global, c);
             }
-            let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
-            crate::webidl::anim::anim_lifecycle::schedule_anim_insert_direct(
-                scope, global, anim_st, c_v, c_is_elem,
-            );
+            crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, c_v);
+            if c_is_elem
+                && super::domcore_node::elem_special_kind(scope, global, sr_arr, c)
+                    == super::domcore_node::ELEM_KIND_INPUT
+            {
+                crate::webidl::html::forms_act::enforce_radio_group_exclusivity_on_insert(scope, c);
+            }
+            return;
         }
-        crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, c_v);
-        if c_is_elem
-            && super::domcore_node::elem_special_kind(scope, global, sr_arr, c)
-                == super::domcore_node::ELEM_KIND_INPUT
-        {
-            crate::webidl::html::forms_act::enforce_radio_group_exclusivity_on_insert(scope, c);
-        }
-        return;
     }
     let scan_v = super::dom_tokens_life::encode_dom_scan_payload(scope, payload, kind);
     let bits = payload.bits();

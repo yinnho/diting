@@ -209,3 +209,240 @@ pub(super) fn layout_bits_eq(a: &Layout, b: &Layout) -> bool {
         && eq_r(a.padding, b.padding)
         && eq_r(a.margin, b.margin)
 }
+
+const FLOW_TREE_POOL_CAP: usize = 2;
+const FLOW_TREE_POOL_MAX_NODE_CHUNKS: usize = 8;
+const FLOW_TREE_POOL_MAX_WORD_CHUNKS: usize = 8;
+const FLOW_TREE_POOL_MAX_CACHE_CAP: usize = 8192;
+
+thread_local! {
+    /// Bounded pool of cleared [`FlowTree<TextLeaf>`] instances retaining warm
+    /// chunk (`Vec<Option<Node>>`) and `Vec<Cache>` allocations across cold
+    /// solves and session clears, eliminating repeated large `mmap`/`madvise`
+    /// churn while strictly bounding retained RSS.
+    static FLOW_TREE_POOL: std::cell::RefCell<Vec<FlowTree<crate::text_run::TextLeaf>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct CollectNodeSnapshot<'a, C> {
+    pub(crate) layout: &'a Layout,
+    pub(crate) unrounded: &'a Layout,
+    pub(crate) ctx: Option<&'a C>,
+    pub(crate) children: &'a [NodeId],
+    pub(crate) is_word: bool,
+}
+
+impl<C> FlowTree<C> {
+    /// Layout is done: free every node's result cache.
+    pub fn drop_caches(&mut self) {
+        if !self.caches.is_empty() {
+            for chunk in &mut self.nodes.chunks {
+                for n in chunk.iter_mut().flatten() {
+                    n.cache_idx = NO_CACHE;
+                }
+            }
+            self.caches = Vec::new();
+            self.free_caches.clear();
+        }
+    }
+
+    /// Number of currently allocated live Taffy layout cache entries.
+    #[inline]
+    pub fn live_cache_count(&self) -> usize {
+        self.caches.len().saturating_sub(self.free_caches.len())
+    }
+
+    /// Single-lookup geometry-collect snapshot: returns layout, unrounded
+    /// layout, context, children, and `is_word` in one chunk index instead of
+    /// 4 separate `FlowTree` lookups.
+    #[inline(always)]
+    pub(crate) fn collect_node_snapshot(&self, id: NodeId) -> Option<CollectNodeSnapshot<'_, C>> {
+        if let Some(i) = word_index(id) {
+            let w = self.words.get(i)?.as_ref()?;
+            Some(CollectNodeSnapshot {
+                layout: &w.final_layout,
+                unrounded: &w.unrounded,
+                ctx: Some(&w.ctx),
+                children: &[],
+                is_word: true,
+            })
+        } else {
+            let n = self.nodes.get(usize::from(id))?.as_ref()?;
+            Some(CollectNodeSnapshot {
+                layout: &n.final_layout,
+                unrounded: &n.unrounded,
+                ctx: n.ctx.as_ref(),
+                children: &n.children,
+                is_word: false,
+            })
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_retained_storage(&self) -> bool {
+        !self.nodes.chunks.is_empty() || !self.words.chunks.is_empty() || self.caches.capacity() > 0
+    }
+
+    /// Clear all live nodes, words, and caches in place while keeping bounded
+    /// chunk & cache capacities warm for reuse (zero `madvise` on typical pages).
+    pub(crate) fn reset_for_reuse(
+        &mut self,
+        max_node_chunks: usize,
+        max_word_chunks: usize,
+        max_cache_cap: usize,
+    ) {
+        if self.nodes.chunks.len() > max_node_chunks {
+            self.nodes.chunks.truncate(max_node_chunks);
+            self.nodes.chunks.shrink_to(max_node_chunks);
+        }
+        for chunk in &mut self.nodes.chunks {
+            chunk.clear();
+        }
+        self.nodes.len = 0;
+
+        if self.words.chunks.len() > max_word_chunks {
+            self.words.chunks.truncate(max_word_chunks);
+            self.words.chunks.shrink_to(max_word_chunks);
+        }
+        for chunk in &mut self.words.chunks {
+            chunk.clear();
+        }
+        self.words.len = 0;
+
+        self.caches.clear();
+        if self.caches.capacity() > max_cache_cap {
+            self.caches.shrink_to(max_cache_cap);
+        }
+        self.free_nodes.clear();
+        if self.free_nodes.capacity() > max_cache_cap {
+            self.free_nodes.shrink_to(1024);
+        }
+        self.free_words.clear();
+        if self.free_words.capacity() > max_cache_cap {
+            self.free_words.shrink_to(1024);
+        }
+        self.free_caches.clear();
+        if self.free_caches.capacity() > max_cache_cap {
+            self.free_caches.shrink_to(1024);
+        }
+        self.min_as_max.clear();
+        if self.min_as_max.capacity() > 256 {
+            self.min_as_max.shrink_to(64);
+        }
+        self.rounding = true;
+    }
+}
+
+impl FlowTree<crate::text_run::TextLeaf> {
+    /// Acquire a warm [`FlowTree`] from the thread-local pool if available,
+    /// falling back to [`FlowTree::with_capacity`].
+    pub(crate) fn acquire_pooled(node_cap: usize) -> Self {
+        let pooled = FLOW_TREE_POOL
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+            .ok()
+            .flatten();
+        if let Some(mut tree) = pooled {
+            if tree.caches.capacity() < node_cap {
+                tree.caches.reserve(node_cap);
+            }
+            return tree;
+        }
+        Self::with_capacity(node_cap)
+    }
+
+    /// Return a cleared [`FlowTree`] to the bounded thread-local pool so its
+    /// chunk and cache buffers stay warm without triggering `madvise`.
+    pub(crate) fn recycle_pooled(mut self) {
+        if !self.has_retained_storage() {
+            return;
+        }
+        let _ = FLOW_TREE_POOL.try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut()
+                && pool.len() < FLOW_TREE_POOL_CAP
+            {
+                self.reset_for_reuse(
+                    FLOW_TREE_POOL_MAX_NODE_CHUNKS,
+                    FLOW_TREE_POOL_MAX_WORD_CHUNKS,
+                    FLOW_TREE_POOL_MAX_CACHE_CAP,
+                );
+                pool.push(self);
+            }
+        });
+    }
+}
+
+impl Drop for crate::layout_solve::SolvedGeometry {
+    fn drop(&mut self) {
+        let tree = std::mem::take(&mut self.taffy_tree);
+        tree.recycle_pooled();
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn flow_tree_reset_for_reuse_preserves_chunk_capacity_and_reuses_from_slot_zero() {
+        let mut tree: FlowTree<u32> = FlowTree::with_capacity(128);
+        let mut ids = Vec::new();
+        for i in 0..1100u32 {
+            ids.push(tree.new_leaf_with_context(Style::default(), i).unwrap());
+        }
+        assert_eq!(tree.nodes.chunks.len(), 2);
+        let chunk0_ptr = tree.nodes.chunks[0].as_ptr();
+        let cache_cap = tree.caches.capacity();
+
+        tree.reset_for_reuse(8, 8, 8192);
+        assert_eq!(tree.nodes.len, 0);
+        assert_eq!(tree.nodes.chunks.len(), 2);
+        assert_eq!(tree.nodes.chunks[0].len(), 0);
+        assert_eq!(tree.nodes.chunks[0].as_ptr(), chunk0_ptr);
+        assert_eq!(tree.caches.capacity(), cache_cap);
+
+        // Re-populating must start at slot 0 inside the reused chunk 0 allocation.
+        let n0 = tree.new_leaf_with_context(Style::default(), 42).unwrap();
+        assert_eq!(usize::from(n0), 0);
+        assert_eq!(tree.nodes.chunks[0].len(), 1);
+        assert_eq!(tree.nodes.chunks[0].as_ptr(), chunk0_ptr);
+        assert_eq!(tree.get_node_context(n0), Some(&42));
+        let snap = tree.collect_node_snapshot(n0).unwrap();
+        assert!(!snap.is_word);
+        assert_eq!(snap.ctx, Some(&42));
+    }
+
+    #[test]
+    #[ignore = "Wave 14D Target 5 microbench: FlowTree pooled reuse vs cold alloc+drop"]
+    fn bench_wave14d_flow_tree_pool_vs_cold() {
+        use crate::text_run::TextLeaf;
+        let t_cold = std::time::Instant::now();
+        let mut sum = 0usize;
+        for _ in 0..100 {
+            let mut ft: FlowTree<TextLeaf> = FlowTree::with_capacity(2048);
+            for _ in 0..2000 {
+                let id = ft.new_leaf(Style::default()).unwrap();
+                sum += usize::from(id);
+            }
+            drop(ft);
+        }
+        let dt_cold = t_cold.elapsed();
+
+        let t_pool = std::time::Instant::now();
+        for _ in 0..100 {
+            let mut ft = FlowTree::<TextLeaf>::acquire_pooled(2048);
+            for _ in 0..2000 {
+                let id = ft.new_leaf(Style::default()).unwrap();
+                sum += usize::from(id);
+            }
+            ft.recycle_pooled();
+        }
+        let dt_pool = t_pool.elapsed();
+        std::hint::black_box(sum);
+        eprintln!(
+            "=== WAVE14D T5 FLOW_TREE POOL (100x 2000-node alloc+drop) === cold={:?} pooled={:?} speedup={:.2}x",
+            dt_cold,
+            dt_pool,
+            dt_cold.as_secs_f64() / dt_pool.as_secs_f64()
+        );
+    }
+}

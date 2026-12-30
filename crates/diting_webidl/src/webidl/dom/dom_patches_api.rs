@@ -10,13 +10,15 @@ pub(crate) mod nodelevel;
 
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_map, as_obj, as_set, idx_fn, idx_set, istr, priv_get_obj, priv_set, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, as_set, idx_fn, idx_set, istr, priv_get, priv_get_arr,
+    priv_get_obj, priv_set, webidl_cb,
 };
 use crate::webidl::finalize::finalize_core::{get_own_desc, get_proto, obj_helpers};
 use crate::webidl::finalize::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use nodelevel::{
     cb_nodelevel_get, cb_nodelevel_method, cb_nodelevel_set, install_owner_docs_hook_and_nodelevel,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -80,9 +82,15 @@ webidl_cb!(fn cb_reflect_url_set(scope, args) {
 // 1. Custom-element attribute reactions (ce_attr)
 // ---------------------------------------------------------------------------
 
-webidl_cb!(fn cb_ce_capture(scope, args, mut rv) -> Option<()> {
-    let defs_map = read_patch_slot(scope, args.data()).and_then(as_map)?;
-    let cls = as_obj(args.get(0))?;
+const PRIV_CE_PROTO_ENTRY: &[u8] = b"diting#ceProtoAttrEntry";
+static ANY_WRITABLE_CE_PROTO_EVER: AtomicBool = AtomicBool::new(false);
+
+fn ce_capture_into_map(
+    scope: &mut v8::PinScope<'_, '_>,
+    defs_map: Local<'_, v8::Map>,
+    cls_v: Local<'_, v8::Value>,
+) -> Option<Vec<String>> {
+    let cls = as_obj(cls_v)?;
     let pk = istr(scope, b"prototype");
     let proto = cls.get(scope, pk.into()).and_then(as_obj)?;
     let ack = istr(scope, b"attributeChangedCallback");
@@ -95,54 +103,84 @@ webidl_cb!(fn cb_ce_capture(scope, args, mut rv) -> Option<()> {
         return None;
     }
 
-    let out = v8::Array::new(scope, 0);
+    let mut obs_vec = Vec::new();
     if !acc.is_undefined() {
         let oak = istr(scope, b"observedAttributes");
         let oa = cls.get(scope, oak.into())?;
         if !oa.is_undefined() {
             let items = crate::webidl::fetch::blob_form::collect_iterable(scope, oa)?;
             let obs_set = v8::Set::new(scope);
+            obs_vec.reserve(items.len());
             for item in items {
                 let s = item.to_string(scope)?;
                 let _ = obs_set.add(scope, s.into());
+                obs_vec.push(s.to_rust_string_lossy(scope));
             }
             if obs_set.size() > 0 {
                 let entry = v8::Array::new(scope, 2);
                 entry.set_index(scope, 0, acc);
                 entry.set_index(scope, 1, obs_set.into());
                 let _ = defs_map.set(scope, cls.into(), entry.into());
-                rv.set(obs_set.as_array(scope).into());
-                return None;
+                if priv_get(scope, proto, PRIV_CE_PROTO_ENTRY).is_none() {
+                    priv_set(scope, proto, PRIV_CE_PROTO_ENTRY, entry.into());
+                }
+                if cls
+                    .get_property_attributes(scope, pk.into())
+                    .is_none_or(|a| !a.is_read_only())
+                {
+                    ANY_WRITABLE_CE_PROTO_EVER.store(true, Ordering::Relaxed);
+                }
             }
         }
+    }
+    Some(obs_vec)
+}
+
+/// Direct Rust entry point for `CustomElementRegistry.prototype.define` to
+/// capture `attributeChangedCallback` + `observedAttributes` without bouncing
+/// through `priv_call("diting#g:ceCapture")`.
+pub(crate) fn ce_capture_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    cls_v: Local<'_, v8::Value>,
+) -> Option<Vec<String>> {
+    let defs_map = priv_get(scope, global, b"diting#g:ceDefsMap").and_then(as_map)?;
+    ce_capture_into_map(scope, defs_map, cls_v)
+}
+
+webidl_cb!(fn cb_ce_capture(scope, args, mut rv) -> Option<()> {
+    let defs_map = read_patch_slot(scope, args.data()).and_then(as_map)?;
+    let obs_vec = ce_capture_into_map(scope, defs_map, args.get(0))?;
+    let out = v8::Array::new(scope, obs_vec.len() as i32);
+    for (i, name) in obs_vec.iter().enumerate() {
+        let s = v8::String::new(scope, name).unwrap_or_else(|| v8::String::empty(scope));
+        out.set_index(scope, i as u32, s.into());
     }
     rv.set(out.into());
 });
 
-webidl_cb!(fn cb_ce_attr_invoke(scope, args) -> Option<()> {
-    let defs_map = read_patch_slot(scope, args.data()).and_then(as_map)?;
+#[inline]
+fn ce_el_is_upgraded_fast(scope: &mut v8::PinScope<'_, '_>, el_obj: Local<'_, v8::Object>) -> bool {
+    crate::dom_wrapper::dom_node_nid_and_brand_fast(el_obj)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el_obj))
+        .filter(|&n| n >= 0)
+        .and_then(|nid_i| {
+            crate::dom_wrapper::with_fast_realm(scope, |st| st.dom_core.borrow().ce_query(nid_i).0)
+        })
+        .unwrap_or(false)
+}
+
+#[cold]
+#[inline(never)]
+fn lookup_ce_proto_entry_slow<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    defs_map: Local<'_, v8::Map>,
+    proto: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Array>> {
     if defs_map.size() == 0 {
         return None;
     }
-    let el = args.get(0);
-    let global = scope.get_current_context().global(scope);
-    let uk = istr(scope, b"_ceUpgraded");
-    let upgraded = global
-        .get(scope, uk.into())
-        .and_then(as_fn)
-        .and_then(|f| f.call(scope, global.into(), &[el]))
-        .is_some_and(|v| v.boolean_value(scope));
-    if !upgraded {
-        return None;
-    }
-    let raw_el = as_obj(el)?;
-    let el_obj = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, raw_el)?;
-    let proto = el_obj.get_prototype(scope)?;
-    let name = args.get(1);
-    let old_val = args.get(2);
-    let new_val = args.get(3);
-    let ns_raw = args.get(4);
-
     let kv = defs_map.as_array(scope);
     let pk = istr(scope, b"prototype");
     let mut i = 0;
@@ -153,40 +191,157 @@ webidl_cb!(fn cb_ce_attr_invoke(scope, args) -> Option<()> {
             continue;
         };
         i += 2;
-        let Some(cls) = as_obj(cls_v) else {
-            continue;
-        };
-        let Some(cls_proto) = cls.get(scope, pk.into()) else {
-            continue;
-        };
-        if !cls_proto.strict_equals(proto) {
-            continue;
+        if let Some(cls) = as_obj(cls_v)
+            && let Some(cls_proto) = cls.get(scope, pk.into())
+            && cls_proto.strict_equals(proto)
+            && let Some(entry) = as_arr(entry_v)
+        {
+            return Some(entry);
         }
-        let Some(entry) = as_arr(entry_v) else {
-            continue;
-        };
-        let (Some(acc), Some(obs_set)) = (idx_fn(scope, entry, 0), idx_set(scope, entry, 1)) else {
-            continue;
-        };
-        if !obs_set.has(scope, name).unwrap_or(false) {
-            continue;
-        }
-        let ns_v: Local<v8::Value> = if ns_raw.is_null_or_undefined() {
-            v8::null(scope).into()
-        } else {
-            let s = ns_raw.to_rust_string_lossy(scope);
-            if s.is_empty() {
-                v8::null(scope).into()
-            } else {
-                v8::String::new(scope, &s)
-                    .map(Into::into)
-                    .unwrap_or_else(|| v8::String::empty(scope).into())
-            }
-        };
-        v8::tc_scope!(let tc, scope);
-        let _ = acc.call(tc, el, &[name, old_val, new_val, ns_v]);
+    }
+    None
+}
+
+#[inline]
+fn resolve_ce_attr_entry<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proto_v: Local<'_, v8::Value>,
+    defs_map_opt: Option<Local<'_, v8::Map>>,
+    global_opt: Option<Local<'_, v8::Object>>,
+) -> Option<Local<'s, v8::Array>> {
+    let proto_obj = as_obj(proto_v)?;
+    if let Some(entry) = priv_get_arr(scope, proto_obj, PRIV_CE_PROTO_ENTRY) {
+        return Some(entry);
+    }
+    if !ANY_WRITABLE_CE_PROTO_EVER.load(Ordering::Relaxed) {
         return None;
     }
+    let defs_map = defs_map_opt.or_else(|| {
+        let g = global_opt
+            .map(|g| Local::new(scope, g))
+            .unwrap_or_else(|| scope.get_current_context().global(scope));
+        priv_get(scope, g, b"diting#g:ceDefsMap").and_then(as_map)
+    })?;
+    lookup_ce_proto_entry_slow(scope, defs_map, proto_v)
+}
+
+#[inline]
+fn ce_opt_str_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Option<&str>,
+) -> Local<'s, v8::Value> {
+    match val {
+        None => v8::null(scope).into(),
+        Some("") => v8::String::empty(scope).into(),
+        Some(s) => v8::String::new(scope, s)
+            .map(Into::into)
+            .unwrap_or_else(|| v8::String::empty(scope).into()),
+    }
+}
+
+/// Direct O(1) Rust invocation of a custom element's `attributeChangedCallback`.
+/// Bypasses `priv_call("diting#g:ceAttrInvoke")`, `global.get("_ceUpgraded")`,
+/// `defs_map.as_array()`, and linear `cls.get("prototype")` scans.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn invoke_ce_attr_changed_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global_opt: Option<Local<'_, v8::Object>>,
+    el: Local<'_, v8::Object>,
+    local: &str,
+    old_val: Option<&str>,
+    new_val: Option<&str>,
+    ns: Option<&str>,
+    known_upgraded: bool,
+) {
+    let el_obj = if el.internal_field_count() == 0 && el.is_proxy() {
+        let Some(u) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, el) else {
+            return;
+        };
+        u
+    } else {
+        el
+    };
+    if !known_upgraded && !ce_el_is_upgraded_fast(scope, el_obj) {
+        return;
+    }
+    let Some(proto_v) = el_obj.get_prototype(scope) else {
+        return;
+    };
+    let Some(entry) = resolve_ce_attr_entry(scope, proto_v, None, global_opt) else {
+        return;
+    };
+    let (Some(acc), Some(obs_set)) = (idx_fn(scope, entry, 0), idx_set(scope, entry, 1)) else {
+        return;
+    };
+    let name_v: Local<v8::Value> = if local.len() <= 32 && local.is_ascii() {
+        istr(scope, local.as_bytes()).into()
+    } else {
+        v8::String::new(scope, local)
+            .map(Into::into)
+            .unwrap_or_else(|| v8::String::empty(scope).into())
+    };
+    if !obs_set.has(scope, name_v).unwrap_or(false) {
+        return;
+    }
+    let old_v = ce_opt_str_to_v8(scope, old_val);
+    let new_v = ce_opt_str_to_v8(scope, new_val);
+    let ns_v: Local<v8::Value> = match ns {
+        None | Some("") => v8::null(scope).into(),
+        Some(s) => v8::String::new(scope, s)
+            .map(Into::into)
+            .unwrap_or_else(|| v8::String::empty(scope).into()),
+    };
+    v8::tc_scope!(let tc, scope);
+    let _ = acc.call(tc, el.into(), &[name_v, old_v, new_v, ns_v]);
+}
+
+webidl_cb!(fn cb_ce_attr_invoke(scope, args) -> Option<()> {
+    let defs_map = read_patch_slot(scope, args.data()).and_then(as_map)?;
+    if defs_map.size() == 0 {
+        return None;
+    }
+    let el = args.get(0);
+    let raw_el = as_obj(el)?;
+    let el_obj = if raw_el.internal_field_count() == 0 && raw_el.is_proxy() {
+        crate::webidl::core::dispatch::unwrap_platform_proxy(scope, raw_el)?
+    } else {
+        raw_el
+    };
+    if !ce_el_is_upgraded_fast(scope, el_obj) {
+        return None;
+    }
+    let proto_v = el_obj.get_prototype(scope)?;
+    let entry = resolve_ce_attr_entry(scope, proto_v, Some(defs_map), None)?;
+    let (Some(acc), Some(obs_set)) = (idx_fn(scope, entry, 0), idx_set(scope, entry, 1)) else {
+        return None;
+    };
+    let name = args.get(1);
+    if !obs_set.has(scope, name).unwrap_or(false) {
+        return None;
+    }
+    let old_val = args.get(2);
+    let new_val = args.get(3);
+    let ns_raw = args.get(4);
+    let ns_v: Local<v8::Value> = if ns_raw.is_null_or_undefined() {
+        v8::null(scope).into()
+    } else if let Ok(s) = Local::<v8::String>::try_from(ns_raw) {
+        if s.length() == 0 {
+            v8::null(scope).into()
+        } else {
+            s.into()
+        }
+    } else {
+        let s = ns_raw.to_rust_string_lossy(scope);
+        if s.is_empty() {
+            v8::null(scope).into()
+        } else {
+            v8::String::new(scope, &s)
+                .map(Into::into)
+                .unwrap_or_else(|| v8::String::empty(scope).into())
+        }
+    };
+    v8::tc_scope!(let tc, scope);
+    let _ = acc.call(tc, el, &[name, old_val, new_val, ns_v]);
 });
 
 // ---------------------------------------------------------------------------
@@ -547,5 +702,143 @@ pub fn install_dom_patches_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
                 let _ = set.add(scope, ns);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diting_runtime::vm::Vm;
+
+    #[test]
+    fn ce_attr_direct_o1_proto_lookup_and_writable_proto_fallback() {
+        let mut vm = Vm::new();
+        let _realm = crate::attach_realm_state(&mut vm);
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let defs_map = v8::Map::new(scope);
+            priv_set(scope, global, b"diting#g:ceDefsMap", defs_map.into());
+
+            let src = v8::String::new(
+                scope,
+                r#"
+                globalThis.__calls = [];
+                class FastEl {
+                    static get observedAttributes() { return ['data-x', 'title']; }
+                    attributeChangedCallback(name, oldVal, newVal, ns) {
+                        globalThis.__calls.push([name, oldVal, newVal, ns]);
+                    }
+                }
+                function DynEl() {}
+                DynEl.prototype.attributeChangedCallback = function(name, oldVal, newVal, ns) {
+                    globalThis.__calls.push(['dyn:' + name, oldVal, newVal, ns]);
+                };
+                DynEl.observedAttributes = ['role'];
+                globalThis.__FastEl = FastEl;
+                globalThis.__fastInst = new FastEl();
+                globalThis.__DynEl = DynEl;
+                "#,
+            )
+            .unwrap();
+            let script = v8::Script::compile(scope, src, None).unwrap();
+            script.run(scope).unwrap();
+
+            let fast_cls = global
+                .get(scope, istr(scope, b"__FastEl").into())
+                .unwrap();
+            let obs = ce_capture_direct(scope, global, fast_cls).unwrap();
+            assert_eq!(obs, vec!["data-x".to_string(), "title".to_string()]);
+            // ES6 class `prototype` is non-writable, so fast O(1) private slot is installed directly.
+            let fast_proto = as_obj(fast_cls)
+                .unwrap()
+                .get(scope, istr(scope, b"prototype").into())
+                .and_then(as_obj)
+                .unwrap();
+            assert!(priv_get_arr(scope, fast_proto, PRIV_CE_PROTO_ENTRY).is_some());
+
+            let inst = global
+                .get(scope, istr(scope, b"__fastInst").into())
+                .and_then(as_obj)
+                .unwrap();
+            // Observed attr fires with exact args; empty ns becomes null.
+            invoke_ce_attr_changed_direct(
+                scope,
+                Some(global),
+                inst,
+                "data-x",
+                None,
+                Some("42"),
+                Some(""),
+                true,
+            );
+            // Non-observed attr is skipped.
+            invoke_ce_attr_changed_direct(
+                scope,
+                Some(global),
+                inst,
+                "id",
+                None,
+                Some("ignored"),
+                None,
+                true,
+            );
+            // Observed attr with non-empty ns preserves ns.
+            invoke_ce_attr_changed_direct(
+                scope,
+                Some(global),
+                inst,
+                "title",
+                Some("old"),
+                Some("new"),
+                Some("urn:test"),
+                true,
+            );
+
+            // Writable-prototype function constructor replaced after capture falls back cleanly.
+            let dyn_cls = global
+                .get(scope, istr(scope, b"__DynEl").into())
+                .unwrap();
+            let dyn_obs = ce_capture_direct(scope, global, dyn_cls).unwrap();
+            assert_eq!(dyn_obs, vec!["role".to_string()]);
+            assert!(ANY_WRITABLE_CE_PROTO_EVER.load(Ordering::Relaxed));
+            let swap_src = v8::String::new(
+                scope,
+                r#"
+                const freshProto = {};
+                globalThis.__DynEl.prototype = freshProto;
+                globalThis.__dynInst = Object.create(freshProto);
+                "#,
+            )
+            .unwrap();
+            v8::Script::compile(scope, swap_src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+            let dyn_inst = global
+                .get(scope, istr(scope, b"__dynInst").into())
+                .and_then(as_obj)
+                .unwrap();
+            invoke_ce_attr_changed_direct(
+                scope,
+                Some(global),
+                dyn_inst,
+                "role",
+                None,
+                Some("button"),
+                None,
+                true,
+            );
+
+            let check_src = v8::String::new(scope, "JSON.stringify(globalThis.__calls)").unwrap();
+            let json = v8::Script::compile(scope, check_src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .to_rust_string_lossy(scope);
+            assert_eq!(
+                json,
+                r#"[["data-x",null,"42",null],["title","old","new","urn:test"],["dyn:role",null,"button",null]]"#
+            );
+        });
     }
 }

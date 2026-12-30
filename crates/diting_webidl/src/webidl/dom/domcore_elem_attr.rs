@@ -307,23 +307,15 @@ pub(crate) fn handle_dom_attr_write(
         let _ = call_global(scope, global, "_namedDelta", &[arr.into()]);
     }
     if let Some(ce) = &w.ce {
-        fn opt_v<'s>(s: &mut v8::PinScope<'s, '_>, o: Option<&str>) -> Local<'s, v8::Value> {
-            match o {
-                Some(x) => v8_str(s, x).into(),
-                None => v8::null(s).into(),
-            }
-        }
-        let a1: Local<v8::Value> = v8_str(scope, &ce.local).into();
-        let (a2, a3, a4) = (
-            opt_v(scope, ce.old.as_deref()),
-            opt_v(scope, ce.new.as_deref()),
-            opt_v(scope, ce.ns.as_deref()),
-        );
-        let _ = priv_call(
+        super::dom_patches_api::invoke_ce_attr_changed_direct(
             scope,
-            global,
-            b"diting#g:ceAttrInvoke",
-            &[this.into(), a1, a2, a3, a4],
+            Some(global),
+            this,
+            &ce.local,
+            ce.old.as_deref(),
+            ce.new.as_deref(),
+            ce.ns.as_deref(),
+            true,
         );
     }
     if w.mo {
@@ -898,8 +890,26 @@ pub(super) fn set_element_attr_impl(
                 super::named_access::on_elem_attr_mutated(scope, this, n_s);
             }
             if w.has_reactions() || w.sh {
-                let global = resolve_elem_global_opt(scope, global_opt, this);
-                finish_attr_write_and_sheet(scope, global, this, &w);
+                if let Some(ce) = &w.ce
+                    && w.nd.is_none()
+                    && !w.mo
+                    && w.sc.is_empty()
+                    && !w.sh
+                {
+                    super::dom_patches_api::invoke_ce_attr_changed_direct(
+                        scope,
+                        global_opt,
+                        this,
+                        &ce.local,
+                        ce.old.as_deref(),
+                        ce.new.as_deref(),
+                        ce.ns.as_deref(),
+                        true,
+                    );
+                } else {
+                    let global = resolve_elem_global_opt(scope, global_opt, this);
+                    finish_attr_write_and_sheet(scope, global, this, &w);
+                }
             }
         }
         return;

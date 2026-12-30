@@ -624,7 +624,7 @@ fn cascade_element_with_candidates(
             doc_base.as_ref(),
         )
     } else {
-        std::collections::HashMap::new()
+        rustc_hash::FxHashMap::default()
     };
     let fs_win = if any_fs {
         crate::unit_cycles::winning_prop_decl(

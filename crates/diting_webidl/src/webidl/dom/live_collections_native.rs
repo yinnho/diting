@@ -28,9 +28,10 @@ use super::live_collections::{
     live_children_of, owner_node_doc, vec_to_v8_array,
 };
 use super::live_collections_html::{
-    collect_descendant_elements, collect_descendant_elements_sel, direct_dom_root_nid,
-    elem_qualified_name, is_simple_css_class_token, is_simple_html_tag_selector, qualname_eq_str,
-    split_ascii_ws, wrap_nids_to_v8_array,
+    DomQueryRoot, collect_descendant_elements, collect_descendant_elements_sel,
+    collect_nids_opt_root_stackless, direct_dom_root_nid, elem_qualified_name,
+    is_simple_css_class_token, is_simple_html_tag_selector, qualname_eq_str,
+    resolve_dom_query_root, split_ascii_ws, wrap_nids_to_v8_array,
 };
 use crate::dom_wrapper::{
     DOM_PTR_TAG, HC_PACKED_FIELD_COUNT, cached_live_hc_template, store_live_hc_template,
@@ -203,9 +204,16 @@ fn try_eval_hc_lazy_nids(
             crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.element_children(nid_i))
         }
         HC_KIND_TAG_NAME => {
-            let rnid = fast_nid.or_else(|| direct_dom_root_nid(scope, owner))?;
+            let (rnid, inc_root) = match fast_nid {
+                Some(n) => (n, false),
+                None => match resolve_dom_query_root(scope, owner) {
+                    DomQueryRoot::Direct { nid, include_root } => (nid, include_root),
+                    DomQueryRoot::Empty => return Some(Vec::new()),
+                    DomQueryRoot::Fallback => return None,
+                },
+            };
             if (packed & HC_STAR_TAG_BIT) != 0 {
-                return collect_descendant_nids_stackless(scope, rnid, |_, _| true);
+                return collect_nids_opt_root_stackless(scope, rnid, inc_root, |_, _| true);
             }
             let slot2 = hc_slot_val(scope, holder, 2).filter(|v| !v.is_undefined());
             let mut qn_buf = [0u8; 64];
@@ -222,14 +230,14 @@ fn try_eval_hc_lazy_nids(
                 &qn_owned
             };
             if qn == "*" {
-                return collect_descendant_nids_stackless(scope, rnid, |_, _| true);
+                return collect_nids_opt_root_stackless(scope, rnid, inc_root, |_, _| true);
             }
             let is_html_doc = (packed & HC_HTML_DOC_BIT) != 0;
             let has_upper = qn.bytes().any(|b| b.is_ascii_uppercase());
             if !qn.contains(':') {
                 let want_exact = diting_dom::diting_html5ever::LocalName::from(qn);
                 if !has_upper || !is_html_doc {
-                    return collect_descendant_nids_stackless(scope, rnid, |_, el| {
+                    return collect_nids_opt_root_stackless(scope, rnid, inc_root, |_, el| {
                         el.prefix.as_deref().is_none_or(str::is_empty) && el.local == want_exact
                     });
                 }
@@ -245,7 +253,7 @@ fn try_eval_hc_lazy_nids(
                     &low_owned
                 };
                 let want_lower = diting_dom::diting_html5ever::LocalName::from(qn_ascii_lower);
-                return collect_descendant_nids_stackless(scope, rnid, |_, el| {
+                return collect_nids_opt_root_stackless(scope, rnid, inc_root, |_, el| {
                     el.prefix.as_deref().is_none_or(str::is_empty)
                         && if el.ns == diting_dom::diting_html5ever::ns!(html) {
                             el.local == want_lower
@@ -265,7 +273,7 @@ fn try_eval_hc_lazy_nids(
                 low_owned = qn.to_ascii_lowercase();
                 &low_owned
             };
-            collect_descendant_nids_stackless(scope, rnid, |_, el| {
+            collect_nids_opt_root_stackless(scope, rnid, inc_root, |_, el| {
                 if is_html_doc && el.ns == diting_dom::diting_html5ever::ns!(html) {
                     qualname_eq_str(el, qn_ascii_lower)
                 } else {
@@ -274,7 +282,14 @@ fn try_eval_hc_lazy_nids(
             })
         }
         HC_KIND_CLASS_NAME if !crate::dom_wrapper::has_surrogate_attrs(scope) => {
-            let rnid = fast_nid.or_else(|| direct_dom_root_nid(scope, owner))?;
+            let (rnid, inc_root) = match fast_nid {
+                Some(n) => (n, false),
+                None => match resolve_dom_query_root(scope, owner) {
+                    DomQueryRoot::Direct { nid, include_root } => (nid, include_root),
+                    DomQueryRoot::Empty => return Some(Vec::new()),
+                    DomQueryRoot::Fallback => return None,
+                },
+            };
             let slot2 = hc_slot_val(scope, holder, 2).filter(|v| !v.is_undefined());
             let mut cls_buf = [0u8; 64];
             let cls_owned: String;
@@ -309,7 +324,7 @@ fn try_eval_hc_lazy_nids(
             if tokens.len() == 1 && !quirks {
                 let want = tokens[0];
                 let want_len = want.len();
-                return collect_descendant_nids_stackless(scope, rnid, |node, _| {
+                return collect_nids_opt_root_stackless(scope, rnid, inc_root, |node, _| {
                     let Some(cls_str) = node.get_attribute("class") else {
                         return false;
                     };
@@ -324,7 +339,7 @@ fn try_eval_hc_lazy_nids(
                         .any(|et| et == want)
                 });
             }
-            collect_descendant_nids_stackless(scope, rnid, |node, _| {
+            collect_nids_opt_root_stackless(scope, rnid, inc_root, |node, _| {
                 let Some(cls_str) = node.get_attribute("class") else {
                     return false;
                 };
@@ -669,13 +684,19 @@ fn native_hc_cached<'s>(
     {
         return cached;
     }
-    let cached = if stamp.is_some_and(|st| st.2 < 0)
-        && let Some(ids) = try_eval_hc_lazy_nids(scope, global, holder, owner, packed)
-    {
-        HcCached::LazyNids(nids_to_array_buffer(scope, &ids))
-    } else {
-        HcCached::Array(eval_hc_uncached(scope, global, holder, owner, packed))
-    };
+    let no_ceil = stamp.map_or_else(
+        || {
+            !owner.is_proxy()
+                && owner.has_own_property(scope, istr(scope, b"_root").into()) == Some(true)
+        },
+        |st| st.2 < 0,
+    );
+    let cached =
+        if no_ceil && let Some(ids) = try_eval_hc_lazy_nids(scope, global, holder, owner, packed) {
+            HcCached::LazyNids(nids_to_array_buffer(scope, &ids))
+        } else {
+            HcCached::Array(eval_hc_uncached(scope, global, holder, owner, packed))
+        };
     if let Some(st) = stamp
         && !scope.is_execution_terminating()
     {

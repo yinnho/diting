@@ -16,21 +16,25 @@ use super::dom_shims_core::install_hidden_val;
 use crate::webidl::core::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_bool, idx_i32, idx_obj, istr, priv_call, priv_get_arr,
-    priv_get_fn, priv_set, priv_set_bool, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj,
-    prop_str_lossy, prop_u32, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, idx_bool, idx_i32, idx_obj, istr, priv_get_arr, priv_set,
+    priv_set_bool, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32,
+    webidl_cb,
 };
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use v8::Local;
 
+#[path = "custom_elements_fast.rs"]
+mod fast;
+pub(crate) use fast::{disconnect_custom_elements_in_nid, upgrade_or_connect_foreign_ce_subtree};
+
 use super::custom_elements_core::{
     PRIV_CER_HAS_DEFS, PRIV_CER_HAS_EXTENDS, PRIV_CLS_NOT_FACE, ST_BINDS_EVER, ST_ORIG_CREATE,
     ST_ORIG_NS, ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET, alloc_slot, ce_bind,
-    ce_binds_active_fast, ce_collect_candidate_nids_in_dom, ce_collect_connected_nids_in_dom,
-    ce_ever, ce_extends_ever, ce_get_binding, ce_manual_target_set, ce_name_registered, ce_option,
-    ce_process_el, ce_process_nid_fast_with_foreign, ce_registry_id, ce_set_upgraded_fast,
+    ce_binds_active_fast, ce_collect_candidate_nids_in_dom, ce_ever, ce_extends_ever,
+    ce_get_binding, ce_manual_target_set, ce_name_registered, ce_option, ce_process_el,
+    ce_process_nid_fast_with_foreign, ce_registry_id, ce_set_upgraded_fast,
     ce_set_upgraded_with_rid, ce_upgrade_from, ce_upgrade_from_with_state,
     ce_upgrade_target_definitely_null, cer_has_defs, fast_nid, fast_prop, fire_disconnected,
     fire_disconnected_nid, get_state, iframe_doc_has_no_ce_definitions, is_constructor_ce,
@@ -74,10 +78,17 @@ webidl_cb!(fn cb_cer_ctor(scope, global, args, mut rv) -> Option<()> {
 // 7: initialize(root)
 webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let slot = unpack_slot(packed);
     let op = unpack_op(packed);
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
+    // Hot-path `customElements.get(name)`: zero `global` lookup.
+    if op == 3 {
+        if let Some(reg) = fast_prop(scope, this, b"_registry").and_then(as_map) {
+            rv_opt(&mut rv, reg.get(scope, args.get(0)));
+        }
+        return;
+    }
+    let slot = unpack_slot(packed);
+    let global = scope.get_current_context().global(scope);
 
     match op {
         0 => {
@@ -137,30 +148,17 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
             let t = v8::Boolean::new(scope, true);
             let f = v8::Boolean::new(scope, false);
             set_prop(scope, this, "_defining", t.into());
-            let mut obs_vec = Vec::new();
-            let caught_exc = if priv_get_fn(scope, global, b"diting#g:ceCapture")
-                .is_some()
-            {
+            let (obs_vec, caught_exc) = {
                 v8::tc_scope!(let tc, scope);
-                match priv_call(tc, global, b"diting#g:ceCapture", &[cls]) {
-                    Some(arr_v) if !tc.has_caught() => {
-                        if let Some(arr) = as_arr(arr_v) {
-                            for i in 0..arr.length() {
-                                if let Some(v) = arr.get_index(tc, i) {
-                                    obs_vec.push(v.to_rust_string_lossy(tc));
-                                }
-                            }
-                        }
-                        None
-                    }
-                    _ => {
+                match super::dom_patches_api::ce_capture_direct(tc, global, cls) {
+                    Some(v) if !tc.has_caught() => (v, None),
+                    _ if tc.has_caught() => {
                         let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
                         diting_runtime::tc_reset_safe!(tc);
-                        Some(ex)
+                        (Vec::new(), Some(ex))
                     }
+                    _ => (Vec::new(), None),
                 }
-            } else {
-                None
             };
             if let Some(ex) = caught_exc {
                 set_prop(scope, this, "_defining", f.into());
@@ -338,64 +336,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     rv_opt(&mut rv, pfn.new_instance(scope, &[exec.into()]));
                 }
         }
-        6 => {
-            let root_v = args.get(0);
-            let root_obj = as_obj(root_v)
-                .filter(|o| fast_prop(scope, *o, b"nodeType").is_some_and(|v| v.is_number()));
-            let Some(root) = root_obj else {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'upgrade' on 'CustomElementRegistry': parameter 1 is not of type 'Node'.",
-                );
-                return;
-            };
-            let Some(reg) = fast_prop(scope, this, b"_registry").and_then(as_map) else {
-                return;
-            };
-            let Some(root_nid_i) = fast_nid(scope, root) else {
-                return;
-            };
-            let check_is = ce_extends_ever(scope, global);
-            let nids = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
-                ce_collect_candidate_nids_in_dom(
-                    dom,
-                    c,
-                    diting_dom::NodeId::new(root_nid_i as u32),
-                    true,
-                    check_is,
-                    false,
-                )
-            })
-            .unwrap_or_default();
-            let st_opt = (!nids.is_empty()).then(|| get_state(scope, slot)).flatten();
-            for nid_i in nids {
-                let el_v = crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i);
-                let Some(el) = as_obj(el_v) else {
-                    continue;
-                };
-                let ns_ok = fast_prop(scope, el, b"namespaceURI")
-                    .map(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml")
-                    .unwrap_or(false);
-                if !ns_ok {
-                    continue;
-                }
-                let Some(ln_v) = fast_prop(scope, el, b"localName").filter(|v| v.is_string()) else {
-                    continue;
-                };
-                let Some(cls) = reg
-                    .get(scope, ln_v)
-                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                else {
-                    continue;
-                };
-                let reg_ok = fast_prop(scope, el, b"customElementRegistry")
-                    .map(|v| v.strict_equals(this.into()))
-                    .unwrap_or(true);
-                if reg_ok {
-                    upgrade_element_with_state(scope, global, st_opt, slot, this, el, cls);
-                }
-            }
-        }
+        6 => fast::cer_upgrade_op(scope, global, this, slot, args.get(0)),
         7 => {
             let root_v = args.get(0);
             let valid = as_obj(root_v)
@@ -713,20 +654,10 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                 }
                 return None;
             }
-            if let Some(root_nid_i) = fast_nid(scope, root) {
-                let nids_opt = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
-                    ce_collect_connected_nids_in_dom(
-                        dom,
-                        c,
-                        diting_dom::NodeId::new(root_nid_i as u32),
-                    )
-                });
-                if let Some(nids) = nids_opt {
-                    for nid_i in nids {
-                        fire_disconnected_nid(scope, global, nid_i);
-                    }
-                    return None;
-                }
+            if let Some(root_nid_i) = fast_nid(scope, root)
+                && disconnect_custom_elements_in_nid(scope, global, root_nid_i)
+            {
+                return None;
             }
             let mut queue = vec![root];
             let mut idx = 0;

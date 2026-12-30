@@ -32,9 +32,12 @@ pub(crate) struct DomFastAux {
     pub(crate) within_bits_gen: u64,
     pub(crate) within_bits_min_slot: usize,
     pub(crate) within_bits: Vec<u64>,
+    pub(crate) within_slot_gens: Vec<u8>,
     pub(crate) realm_gen: u64,
+    pub(crate) shadow_topo_gen: u64,
     pub(crate) shadow_anc: RefCell<super::shadow::ShadowAncestorsCache>,
     pub(crate) special_bits: Vec<u64>,
+    pub(crate) scratch_old_children: Vec<NodeId>,
 }
 
 impl DomFastAux {
@@ -299,13 +302,7 @@ pub(super) fn note_orphan_attach_inner(inner: &mut DomTreeInner, parent_id: Node
 
 #[inline]
 pub(super) fn on_node_detached(inner: &mut DomTreeInner, node_id: NodeId, parent_id: NodeId) {
-    if !inner.shadow_roots.is_empty() {
-        inner
-            .fast_aux
-            .shadow_anc
-            .borrow_mut()
-            .on_node_detached(node_id);
-    }
+    super::shadow::on_shadow_anc_node_moved(inner, node_id);
     if inner.fast_aux.root_default_realms.is_empty() {
         return;
     }
@@ -317,13 +314,7 @@ pub(super) fn on_node_detached(inner: &mut DomTreeInner, node_id: NodeId, parent
 
 #[inline]
 pub(super) fn on_nodes_detached(inner: &mut DomTreeInner, nodes: &[NodeId], parent_id: NodeId) {
-    if !nodes.is_empty() && !inner.shadow_roots.is_empty() {
-        inner
-            .fast_aux
-            .shadow_anc
-            .borrow_mut()
-            .on_nodes_detached(nodes);
-    }
+    super::shadow::on_shadow_anc_nodes_moved(inner, nodes);
     if nodes.is_empty() || inner.fast_aux.root_default_realms.is_empty() {
         return;
     }
@@ -342,7 +333,7 @@ pub(super) fn on_node_attached(
     child_id: NodeId,
     connected: bool,
 ) {
-    super::shadow::on_post_bump_attach_unchanged(inner, parent_id, child_id);
+    super::shadow::on_shadow_anc_node_moved(inner, child_id);
     let has_realms = !inner.fast_aux.root_default_realms.is_empty();
     if connected && !has_realms {
         return;
@@ -375,6 +366,7 @@ pub(super) fn on_nodes_attached(
     if children.is_empty() {
         return;
     }
+    super::shadow::on_shadow_anc_nodes_moved(inner, children);
     let has_realms = !inner.fast_aux.root_default_realms.is_empty();
     if connected && !has_realms {
         return;
@@ -416,7 +408,7 @@ pub(super) fn on_fragment_spliced(
     first_k: NodeId,
     connected: bool,
 ) {
-    super::shadow::on_post_bump_fragment_spliced(inner, frag_id);
+    super::shadow::on_shadow_anc_node_moved(inner, frag_id);
     let has_realms = !inner.fast_aux.root_default_realms.is_empty();
     if connected && !has_realms {
         return;
@@ -459,7 +451,6 @@ pub(super) fn on_text_replaced(
     inserted: bool,
     connected: bool,
 ) {
-    super::shadow::on_post_bump_text_replaced(inner);
     if !detached.is_empty() && !inner.fast_aux.root_default_realms.is_empty() {
         on_nodes_detached(inner, detached, parent_id);
     }
@@ -470,11 +461,7 @@ pub(super) fn on_text_replaced(
 
 #[inline]
 pub(super) fn on_node_freed_realm(inner: &mut DomTreeInner, id: NodeId) {
-    inner
-        .fast_aux
-        .shadow_anc
-        .borrow_mut()
-        .on_node_freed(id, inner.shadow_roots.len());
+    super::shadow::on_shadow_anc_node_moved(inner, id);
     if !inner.fast_aux.root_default_realms.is_empty() {
         inner.fast_aux.remove_root_realm(id);
     }
@@ -601,17 +588,23 @@ struct BulkFreeState {
     rev_len: usize,
 }
 
+pub(super) const WITHIN_GEN_ABSENT: u8 = 0xFF;
+pub(super) const WITHIN_GEN_MULTI: u8 = 0xFE;
+const WITHIN_GENS_MAX_SPAN: usize = 262_144;
+
 #[cold]
 #[inline(never)]
 fn rebuild_within_bits_cold(inner: &mut DomTreeInner) {
     let Some(cache) = inner.within_match_cache.as_ref() else {
         inner.fast_aux.within_bits.clear();
+        inner.fast_aux.within_slot_gens.clear();
         inner.fast_aux.within_bits_min_slot = 0;
         inner.fast_aux.within_bits_gen = inner.fast_aux.within_cache_gen;
         return;
     };
     if cache.cached_nodes.is_empty() {
         inner.fast_aux.within_bits.clear();
+        inner.fast_aux.within_slot_gens.clear();
         inner.fast_aux.within_bits_min_slot = 0;
         inner.fast_aux.within_bits_gen = inner.fast_aux.within_cache_gen;
         return;
@@ -623,13 +616,32 @@ fn rebuild_within_bits_cold(inner: &mut DomTreeInner) {
         min_slot = min_slot.min(s);
         max_slot = max_slot.max(s);
     }
-    let words = ((max_slot - min_slot) >> 6) + 1;
-    let bits = &mut inner.fast_aux.within_bits;
-    bits.clear();
-    bits.resize(words, 0);
-    for &nid in &cache.cached_nodes {
-        let rel = nid.index() - min_slot;
-        bits[rel >> 6] |= 1u64 << (rel & 63);
+    let span = (max_slot - min_slot) + 1;
+    if span <= WITHIN_GENS_MAX_SPAN {
+        let gens = &mut inner.fast_aux.within_slot_gens;
+        gens.clear();
+        gens.resize(span, WITHIN_GEN_ABSENT);
+        for &nid in &cache.cached_nodes {
+            let rel = nid.index() - min_slot;
+            let g = nid.generation();
+            let slot = &mut gens[rel];
+            if *slot == WITHIN_GEN_ABSENT {
+                *slot = g;
+            } else if *slot != g {
+                *slot = WITHIN_GEN_MULTI;
+            }
+        }
+        inner.fast_aux.within_bits.clear();
+    } else {
+        inner.fast_aux.within_slot_gens.clear();
+        let words = ((max_slot - min_slot) >> 6) + 1;
+        let bits = &mut inner.fast_aux.within_bits;
+        bits.clear();
+        bits.resize(words, 0);
+        for &nid in &cache.cached_nodes {
+            let rel = nid.index() - min_slot;
+            bits[rel >> 6] |= 1u64 << (rel & 63);
+        }
     }
     inner.fast_aux.within_bits_min_slot = min_slot;
     inner.fast_aux.within_bits_gen = inner.fast_aux.within_cache_gen;
@@ -872,9 +884,7 @@ fn detach_owned_shadow_or_tmpl_cold(
     {
         inner.shadow_roots.remove(&sr);
         inner.shadow_root_flags.remove(&sr);
-        inner.connected_shadow_cache.set(None);
-        inner.subtree_shadow_cache.set([None, None]);
-        inner.fast_aux.invalidate_shadow_anc();
+        super::shadow::invalidate_shadow_anc_all(inner);
         stack.push(sr);
         if inner.shadow_roots.is_empty() && inner.shadow_roots_by_host.is_empty() {
             st.has_shadow = false;
@@ -973,13 +983,24 @@ fn free_slot_in_place(
     }
     let was_cached_within = if st.check_within_match_nodes {
         let rel = idx.wrapping_sub(st.within_min_slot);
-        let w = rel >> 6;
-        w < inner.fast_aux.within_bits.len()
-            && ((inner.fast_aux.within_bits[w] >> (rel & 63)) & 1) != 0
-            && inner
-                .within_match_cache
-                .as_ref()
-                .is_some_and(|c| c.cached_nodes.contains(&id))
+        if !inner.fast_aux.within_slot_gens.is_empty() {
+            match inner.fast_aux.within_slot_gens.get(rel).copied() {
+                Some(g) if g == id.generation() => true,
+                Some(WITHIN_GEN_MULTI) => inner
+                    .within_match_cache
+                    .as_ref()
+                    .is_some_and(|c| c.cached_nodes.contains(&id)),
+                _ => false,
+            }
+        } else {
+            let w = rel >> 6;
+            w < inner.fast_aux.within_bits.len()
+                && ((inner.fast_aux.within_bits[w] >> (rel & 63)) & 1) != 0
+                && inner
+                    .within_match_cache
+                    .as_ref()
+                    .is_some_and(|c| c.cached_nodes.contains(&id))
+        }
     } else {
         false
     };
@@ -1218,7 +1239,7 @@ impl DomTree {
         };
         let slot_cap = inner.nodes.len().min(inner.generations.len());
         inner.free_list.reserve_slots(slot_cap);
-        let ran_plain = if !st.check_within_match_nodes && (st.side_mask & (1 << 13)) == 0 {
+        let ran_plain = if (st.side_mask & (1 << 13)) == 0 {
             fast::try_free_detached_subtrees_plain_fast(
                 &mut inner,
                 &mut st,
@@ -1247,7 +1268,7 @@ impl DomTree {
             inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
             if st.was_subdoc_root || st.cleared_within_cache || st.had_live_state {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                super::shadow::bump_wgen_keep_shadow_anc(&mut inner);
+                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
                 inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
                 if st.was_subdoc_root {
                     inner.within_stylesheet_epoch_gen =
@@ -1291,6 +1312,14 @@ impl DomTree {
             inner.nodes.shrink_to(cap);
             inner.dirty_bits.shrink_to(cap);
             inner.attr_revs.shrink_to(cap);
+        }
+        if shrink_cap {
+            inner.fast_aux.within_slot_gens.clear();
+            inner.fast_aux.within_slot_gens.shrink_to_fit();
+            inner.fast_aux.within_bits.clear();
+            inner.fast_aux.within_bits.shrink_to_fit();
+            inner.fast_aux.scratch_old_children.clear();
+            inner.fast_aux.scratch_old_children.shrink_to_fit();
         }
     }
 }

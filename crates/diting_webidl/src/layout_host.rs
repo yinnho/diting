@@ -450,6 +450,16 @@ pub struct ScrollIntoViewPlan {
     pub scroll_ancestors: Vec<ScrollAncestorInfo>,
 }
 
+/// Result of [`LayoutStyleHost::computed_style_transition_snap`]: single-borrow
+/// transition duration check + optional 10-property before-change snapshot
+/// (`opacity`, `color`, `background-color`, `transform`, `left`, `top`,
+/// `right`, `bottom`, `width`, `height`) with `Cow::Borrowed` defaults.
+#[derive(Clone, Debug)]
+pub struct TransitionStyleSnap {
+    pub has_positive_duration: bool,
+    pub values: Option<[std::borrow::Cow<'static, str>; 10]>,
+}
+
 /// Result of [`LayoutStyleHost::hit_test_point`].
 #[derive(Clone, Debug)]
 pub enum HitTestPointResult {
@@ -495,6 +505,21 @@ pub trait LayoutStyleHost {
 
     // --- CSS computed style, custom/registered properties & animations ---
     fn computed_style_prop(&self, nid: i32, arg2: &str) -> String;
+    /// Single-borrow transition probe + 10-property before-change snapshot for
+    /// `on_computed_style_flush` and `ensure_before_change_snapshot` (eliminates
+    /// 10× `computed_style_prop` calls, string formatting, and ancestor-map clones).
+    /// - `need_snap == false`: checks only `has_positive_duration` (zero allocs).
+    /// - `need_snap == true && require_duration == true`: skips snapshot when
+    ///   `!has_positive_duration`.
+    fn computed_style_transition_snap(
+        &self,
+        _nid: i32,
+        _iframe_vp: Option<(f32, f32, bool)>,
+        _need_snap: bool,
+        _require_duration: bool,
+    ) -> Option<TransitionStyleSnap> {
+        None
+    }
     fn computed_style_entries(&self, nid: i32, arg2: &str) -> Option<Vec<(String, String)>>;
     fn io_style_props(&self, nid: i32) -> Option<DomIoStyleProps>;
     fn dom_custom_prop_for(&self, nid: i32, arg2: &str, name: &str) -> String;

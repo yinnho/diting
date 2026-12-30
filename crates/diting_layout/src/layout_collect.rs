@@ -335,7 +335,7 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
             if !had_prev_rects {
                 dirty_visual_rects.reserve(est);
             }
-            cache.entries.reserve(est.saturating_mul(2));
+            cache.entries.reserve(est.saturating_add(est / 4));
         }
     } else {
         std::mem::swap(&mut cache.prev_paint_order, paint_order);

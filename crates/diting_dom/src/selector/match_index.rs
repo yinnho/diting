@@ -6,8 +6,7 @@
 //! batch 202 to ride under the layering audit's god-file cap — pure index
 //! and sync logic; the parse/adapter face stays in the parent module.
 
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hasher as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,7 +31,7 @@ pub use probe::RuleMatchSets;
 pub(super) use probe::{RuleBuckets, matched_selector_specificity};
 pub use rule_cache::clear_thread_rule_index_cache;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashSet, FxHasher};
 
 use super::dirty::{
     MatchDirty, StateRuleReach, emit_scoped_hit_adds, extend_rule_match_sets,
@@ -157,41 +156,49 @@ pub(super) fn collect_affected_rules(
     (affected, fired_subj, fired_desc, fired_sib)
 }
 
-/// Independent 128-bit hash of one selector string using std's pre-optimized
-/// SipHash-1-3 (`DefaultHasher`) over two domain-separated lanes (so debug-mode
-/// builds avoid byte-by-byte unoptimized Rust loops).
+#[inline(always)]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Independent 128-bit hash of one selector string using two domain-separated
+/// `FxHasher` lanes (avoids SipHash-1-3 overhead on hot stylesheet checks).
 fn hash_selector_pair(sel: &str) -> (u64, u64) {
     let bytes = sel.as_bytes();
-    let mut h1 = DefaultHasher::new();
+    let mut h1 = FxHasher::default();
     h1.write_u8(0x01);
     h1.write_usize(bytes.len());
     h1.write(bytes);
-    let mut h2 = DefaultHasher::new();
+    let mut h2 = FxHasher::default();
     h2.write_u64(0x243f_6a88_85a3_08d3);
-    h2.write_usize(bytes.len());
     h2.write(bytes);
+    h2.write_usize(bytes.len());
     h2.write_u8(0xff);
-    (h1.finish(), h2.finish())
+    (mix64(h1.finish()), mix64(h2.finish()))
 }
 
 /// Deterministic 128-bit fingerprint `(count, h1, h2)` of an ordered selector
 /// slice, with a per-selector length separator so `["ab", "c"] != ["a", "bc"]`.
 fn selectors_fingerprint(rule_selectors: &[&str]) -> (usize, u64, u64) {
-    let mut h1 = DefaultHasher::new();
-    let mut h2 = DefaultHasher::new();
+    let mut h1 = FxHasher::default();
+    let mut h2 = FxHasher::default();
     h1.write_usize(rule_selectors.len());
     h2.write_u64(0x9e37_79b9_7f4a_7c15);
     h2.write_usize(rule_selectors.len());
-    for &sel in rule_selectors {
+    for (idx, &sel) in rule_selectors.iter().enumerate() {
         let bytes = sel.as_bytes();
         h1.write_usize(bytes.len());
         h1.write(bytes);
         h1.write_u8(0xff);
-        h2.write_u8(0xa5);
-        h2.write_usize(bytes.len());
+        h2.write_u64((idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95) ^ 0xa5a5_a5a5);
         h2.write(bytes);
+        h2.write_usize(bytes.len());
     }
-    (rule_selectors.len(), h1.finish(), h2.finish())
+    (rule_selectors.len(), mix64(h1.finish()), mix64(h2.finish()))
 }
 
 fn selector_hashes_box(rule_selectors: &[&str]) -> Box<[(u64, u64)]> {
@@ -959,8 +966,8 @@ impl DomTree {
             }
             fn build_zone(
                 tree: &DomTree,
-                anchors: &HashSet<NodeId>,
-                always_include: &HashSet<NodeId>,
+                anchors: &FxHashSet<NodeId>,
+                always_include: &FxHashSet<NodeId>,
                 inv_filter: Option<&invalidation::InvalidationSet>,
                 slots: usize,
                 reach: ZoneReach,
@@ -1116,7 +1123,7 @@ impl DomTree {
             let elem_forced_wide = dirty.elem_zone_full;
             let parent_forced_wide = dirty.parent_zone_full;
             let demote = |want_wide: bool,
-                          anchors: &HashSet<NodeId>,
+                          anchors: &FxHashSet<NodeId>,
                           rules: &[usize],
                           reach: ZoneReach|
              -> (bool, Vec<bool>, Vec<NodeId>) {

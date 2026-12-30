@@ -10,7 +10,7 @@
 
 use super::{
     BulkFreeState, DomFastAux, DomReadView, DomTreeInner, FreedNodeKind, NodeData, NodeId,
-    free_slot_in_place, free_taken_node_cold_id, free_taken_node_cold_purge,
+    WITHIN_GEN_MULTI, free_slot_in_place, free_taken_node_cold_id, free_taken_node_cold_purge,
     free_taken_node_cold_side_tables, free_taken_node_cold_state, free_taken_node_cold_subdoc,
     free_taken_node_cold_within_roots,
 };
@@ -517,9 +517,7 @@ fn free_slot_plain_special_cold(
         {
             inner.shadow_roots.remove(&sr);
             inner.shadow_root_flags.remove(&sr);
-            inner.connected_shadow_cache.set(None);
-            inner.subtree_shadow_cache.set([None, None]);
-            inner.fast_aux.invalidate_shadow_anc();
+            super::super::shadow::invalidate_shadow_anc_all(inner);
             push_dfs_node(sr, stack_buf, sp, stack_overflow);
             if inner.shadow_roots.is_empty() && inner.shadow_roots_by_host.is_empty() {
                 st.has_shadow = false;
@@ -574,7 +572,7 @@ fn free_slot_plain_special_cold(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn free_slot_plain_inline(
+fn free_slot_plain_inline<const CHECK_WITHIN: bool>(
     inner: &mut DomTreeInner,
     st: &mut BulkFreeState,
     id_filter: &mut IdIndexFilter,
@@ -584,8 +582,12 @@ fn free_slot_plain_inline(
     special_max: usize,
     special_mask: u64,
     special_bits: &[u64],
+    within_min: usize,
+    within_gens: &[u8],
+    within_bits: &[u64],
     dirty_len: usize,
     rev_len: usize,
+    min_free_word: &mut usize,
     stack_buf: &mut [NodeId; 32],
     sp: &mut usize,
     stack_overflow: &mut Vec<NodeId>,
@@ -625,12 +627,41 @@ fn free_slot_plain_inline(
     if idx < dirty_len {
         inner.dirty_bits[idx] = 0;
     }
+    if CHECK_WITHIN && st.check_within_match_nodes {
+        let rel = idx.wrapping_sub(within_min);
+        let hit = if !within_gens.is_empty() {
+            match within_gens.get(rel).copied() {
+                Some(g) if g == id.generation() => true,
+                Some(WITHIN_GEN_MULTI) => inner
+                    .within_match_cache
+                    .as_ref()
+                    .is_some_and(|c| c.cached_nodes.contains(&id)),
+                _ => false,
+            }
+        } else {
+            let w = rel >> 6;
+            w < within_bits.len()
+                && ((within_bits[w] >> (rel & 63)) & 1) != 0
+                && inner
+                    .within_match_cache
+                    .as_ref()
+                    .is_some_and(|c| c.cached_nodes.contains(&id))
+        };
+        if hit {
+            inner.within_match_dirty.note_purge(id);
+            if inner.within_match_dirty.full {
+                st.check_within_match_nodes = false;
+            }
+        }
+    }
     if (st.has_tmpl && tc_opt.is_some())
         || is_special_slot(idx, special_min, special_max, special_mask, special_bits)
     {
         free_slot_plain_special_cold(inner, st, id, kind, tc_opt, stack_buf, sp, stack_overflow);
     }
-    inner.free_list.push(idx as u32);
+    inner
+        .free_list
+        .push_reserved_unique(idx as u32, min_free_word);
     let g = &mut inner.generations[idx];
     *g = g.wrapping_add(1) & crate::tree::GEN_MASK_U8;
     if idx < rev_len {
@@ -638,6 +669,155 @@ fn free_slot_plain_inline(
     }
     st.freed_count += 1;
     (first_child, next_sibling)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool>(
+    inner: &mut DomTreeInner,
+    st: &mut BulkFreeState,
+    roots: &[NodeId],
+    doc: NodeId,
+    slot_cap: usize,
+    has_root_realms: bool,
+    special_min: usize,
+    special_max: usize,
+    special_mask: u64,
+    special_bits: &[u64],
+    within_min: usize,
+    within_gens: &[u8],
+    within_bits: &[u64],
+) {
+    let mut id_filter = st.id_filter;
+    let dirty_len = st.dirty_len;
+    let rev_len = st.rev_len;
+    let start_freed = st.freed_count;
+    let mut min_free_word = usize::MAX;
+
+    let mut stack_buf = [NodeId::new(0); 32];
+    let mut sp = 0usize;
+    let mut stack_overflow: Vec<NodeId> = Vec::new();
+    let mut run_rid = 0u32;
+    let mut run_cnt = 0u32;
+    let mut removed_any_realm = false;
+
+    for &root in roots {
+        if root == doc {
+            continue;
+        }
+        let r_idx = root.index();
+        if r_idx >= slot_cap || inner.generations[r_idx] != root.generation() {
+            continue;
+        }
+        if inner.nodes[r_idx]
+            .as_ref()
+            .is_none_or(|n| n.parent.is_some())
+        {
+            continue;
+        }
+        if (st.has_shadow || st.has_tmpl)
+            && is_special_slot(r_idx, special_min, special_max, special_mask, special_bits)
+            && ((st.has_shadow && inner.shadow_roots.contains_key(&root))
+                || (st.has_tmpl && inner.template_hosts_by_contents.contains_key(&root)))
+        {
+            continue;
+        }
+        if has_root_realms {
+            let old_rid = inner.fast_aux.remove_root_realm_no_ref(root);
+            if old_rid != 0 {
+                removed_any_realm = true;
+                if old_rid == run_rid {
+                    run_cnt = run_cnt.saturating_add(1);
+                } else {
+                    if run_cnt > 0 {
+                        inner.fast_aux.dec_realm_ref_by(run_rid, run_cnt);
+                    }
+                    run_rid = old_rid;
+                    run_cnt = 1;
+                }
+            }
+        }
+        let (first_child, _) = free_slot_plain_inline::<CHECK_WITHIN>(
+            inner,
+            st,
+            &mut id_filter,
+            root,
+            r_idx,
+            special_min,
+            special_max,
+            special_mask,
+            special_bits,
+            within_min,
+            within_gens,
+            within_bits,
+            dirty_len,
+            rev_len,
+            &mut min_free_word,
+            &mut stack_buf,
+            &mut sp,
+            &mut stack_overflow,
+        );
+        let mut cur = match first_child {
+            Some(fc) => fc,
+            None => match pop_dfs_node(&stack_buf, &mut sp, &mut stack_overflow) {
+                Some(extra) => extra,
+                None => continue,
+            },
+        };
+        loop {
+            let c_idx = cur.index();
+            if c_idx < slot_cap
+                && inner.generations[c_idx] == cur.generation()
+                && inner.nodes[c_idx].is_some()
+            {
+                let (first_ch, next_sib) = free_slot_plain_inline::<CHECK_WITHIN>(
+                    inner,
+                    st,
+                    &mut id_filter,
+                    cur,
+                    c_idx,
+                    special_min,
+                    special_max,
+                    special_mask,
+                    special_bits,
+                    within_min,
+                    within_gens,
+                    within_bits,
+                    dirty_len,
+                    rev_len,
+                    &mut min_free_word,
+                    &mut stack_buf,
+                    &mut sp,
+                    &mut stack_overflow,
+                );
+                if let Some(ch) = first_ch {
+                    if let Some(ns) = next_sib {
+                        push_dfs_node(ns, &mut stack_buf, &mut sp, &mut stack_overflow);
+                    }
+                    cur = ch;
+                    continue;
+                }
+                if let Some(ns) = next_sib {
+                    cur = ns;
+                    continue;
+                }
+            }
+            let Some(next) = pop_dfs_node(&stack_buf, &mut sp, &mut stack_overflow) else {
+                break;
+            };
+            cur = next;
+        }
+    }
+
+    inner
+        .free_list
+        .finish_batch_push(st.freed_count - start_freed, min_free_word);
+    if run_cnt > 0 {
+        inner.fast_aux.dec_realm_ref_by(run_rid, run_cnt);
+    }
+    if removed_any_realm {
+        inner.fast_aux.finish_root_realm_removals();
+    }
 }
 
 #[inline]
@@ -698,125 +878,48 @@ pub(super) fn try_free_detached_subtrees_plain_fast(
         st.id_filter = IdIndexFilter::build_id_index(inner, roots);
         st.id_filter_built = true;
     }
-    let mut id_filter = st.id_filter;
-    let dirty_len = st.dirty_len;
-    let rev_len = st.rev_len;
 
-    let mut stack_buf = [NodeId::new(0); 32];
-    let mut sp = 0usize;
-    let mut stack_overflow: Vec<NodeId> = Vec::new();
-    let mut run_rid = 0u32;
-    let mut run_cnt = 0u32;
-    let mut removed_any_realm = false;
-
-    for &root in roots {
-        if root == doc {
-            continue;
-        }
-        let r_idx = root.index();
-        if r_idx >= slot_cap || inner.generations[r_idx] != root.generation() {
-            continue;
-        }
-        if inner.nodes[r_idx]
-            .as_ref()
-            .is_none_or(|n| n.parent.is_some())
-        {
-            continue;
-        }
-        if (st.has_shadow || st.has_tmpl)
-            && is_special_slot(r_idx, special_min, special_max, special_mask, &special_bits)
-            && ((st.has_shadow && inner.shadow_roots.contains_key(&root))
-                || (st.has_tmpl && inner.template_hosts_by_contents.contains_key(&root)))
-        {
-            continue;
-        }
-        if has_root_realms {
-            let old_rid = inner.fast_aux.remove_root_realm_no_ref(root);
-            if old_rid != 0 {
-                removed_any_realm = true;
-                if old_rid == run_rid {
-                    run_cnt = run_cnt.saturating_add(1);
-                } else {
-                    if run_cnt > 0 {
-                        inner.fast_aux.dec_realm_ref_by(run_rid, run_cnt);
-                    }
-                    run_rid = old_rid;
-                    run_cnt = 1;
-                }
-            }
-        }
-        let (first_child, _) = free_slot_plain_inline(
+    if st.check_within_match_nodes {
+        let within_min = st.within_min_slot;
+        let within_gens = std::mem::take(&mut inner.fast_aux.within_slot_gens);
+        let within_bits = std::mem::take(&mut inner.fast_aux.within_bits);
+        free_detached_subtrees_plain_loop::<true>(
             inner,
             st,
-            &mut id_filter,
-            root,
-            r_idx,
+            roots,
+            doc,
+            slot_cap,
+            has_root_realms,
             special_min,
             special_max,
             special_mask,
             &special_bits,
-            dirty_len,
-            rev_len,
-            &mut stack_buf,
-            &mut sp,
-            &mut stack_overflow,
+            within_min,
+            &within_gens,
+            &within_bits,
         );
-        let mut cur = match first_child {
-            Some(fc) => fc,
-            None => match pop_dfs_node(&stack_buf, &mut sp, &mut stack_overflow) {
-                Some(extra) => extra,
-                None => continue,
-            },
-        };
-        loop {
-            let c_idx = cur.index();
-            if c_idx < slot_cap
-                && inner.generations[c_idx] == cur.generation()
-                && inner.nodes[c_idx].is_some()
-            {
-                let (first_ch, next_sib) = free_slot_plain_inline(
-                    inner,
-                    st,
-                    &mut id_filter,
-                    cur,
-                    c_idx,
-                    special_min,
-                    special_max,
-                    special_mask,
-                    &special_bits,
-                    dirty_len,
-                    rev_len,
-                    &mut stack_buf,
-                    &mut sp,
-                    &mut stack_overflow,
-                );
-                if let Some(ch) = first_ch {
-                    if let Some(ns) = next_sib {
-                        push_dfs_node(ns, &mut stack_buf, &mut sp, &mut stack_overflow);
-                    }
-                    cur = ch;
-                    continue;
-                }
-                if let Some(ns) = next_sib {
-                    cur = ns;
-                    continue;
-                }
-            }
-            let Some(next) = pop_dfs_node(&stack_buf, &mut sp, &mut stack_overflow) else {
-                break;
-            };
-            cur = next;
-        }
+        inner.fast_aux.within_slot_gens = within_gens;
+        inner.fast_aux.within_bits = within_bits;
+    } else {
+        free_detached_subtrees_plain_loop::<false>(
+            inner,
+            st,
+            roots,
+            doc,
+            slot_cap,
+            has_root_realms,
+            special_min,
+            special_max,
+            special_mask,
+            &special_bits,
+            0,
+            &[],
+            &[],
+        );
     }
 
     if took_bits {
         inner.fast_aux.special_bits = special_bits;
-    }
-    if run_cnt > 0 {
-        inner.fast_aux.dec_realm_ref_by(run_rid, run_cnt);
-    }
-    if removed_any_realm {
-        inner.fast_aux.finish_root_realm_removals();
     }
     true
 }
@@ -1044,5 +1147,69 @@ mod wave10b_bulk_free_tests {
         assert!(!tree.is_custom_element_defined(overridden));
         assert!(!tree.read_view().has_node_realm_overrides());
         assert_eq!(tree.shadow_root_count(), 1);
+    }
+
+    #[test]
+    fn plain_fast_with_active_within_match_cache_purges_exact_and_skips_recycled_gens() {
+        let tree = DomTree::new();
+        let iframe_html = mk_el(&tree, "html");
+        let body = mk_el(&tree, "body");
+        let ul = mk_el(&tree, "ul");
+        tree.append_child(iframe_html, body);
+        tree.append_child(body, ul);
+        tree.set_subdoc_root(iframe_html, true);
+
+        // Step 1: populate 30 `<li><span>todo</span></li>` items and prime `within_match_cache`.
+        let mut first_lis = Vec::new();
+        let mut first_spans = Vec::new();
+        for _ in 0..30 {
+            let li = mk_el(&tree, "li");
+            let sp = mk_el(&tree, "span");
+            tree.append_child(li, sp);
+            tree.append_child(ul, li);
+            first_lis.push(li);
+            first_spans.push(sp);
+        }
+        let rules = ["li", "li span", "ul > li"];
+        let s1 = tree.rule_match_sets_within_incremental(&rules, iframe_html, 77);
+        assert_eq!(s1.hits.get(&0).map(Vec::len), Some(30));
+        assert_eq!(s1.hits.get(&1).map(Vec::len), Some(30));
+
+        // Step 2: detach the 30 `<li>` items and immediately free them BEFORE next sync.
+        for &li in &first_lis {
+            tree.detach(li);
+        }
+        let (freed, _) = tree.free_detached_subtrees_bulk_stats(&first_lis);
+        assert!(freed);
+        // `within_slot_gens` must have been populated and kept exact.
+        assert!(!tree.inner.borrow().fast_aux.within_slot_gens.is_empty());
+
+        // Step 3: create + detach + free 30 NEW `<li>` items recycling the SAME slots
+        // (higher generation!) BEFORE sync — they were never in `cached_nodes` and must
+        // not corrupt the pending purge of the first 30.
+        let mut second_lis = Vec::new();
+        for _ in 0..30 {
+            let li = mk_el(&tree, "li");
+            let sp = mk_el(&tree, "span");
+            tree.append_child(li, sp);
+            tree.append_child(ul, li);
+            second_lis.push(li);
+        }
+        for &li in &second_lis {
+            tree.detach(li);
+        }
+        assert!(tree.free_detached_subtrees_bulk_stats(&second_lis).0);
+
+        // Step 4: attach 5 final `<li>` items and sync incrementally — hits must be exact (5)!
+        for _ in 0..5 {
+            let li = mk_el(&tree, "li");
+            let sp = mk_el(&tree, "span");
+            tree.append_child(li, sp);
+            tree.append_child(ul, li);
+        }
+        let s2 = tree.rule_match_sets_within_incremental(&rules, iframe_html, 77);
+        assert_eq!(s2.hits.get(&0).map(Vec::len), Some(5));
+        assert_eq!(s2.hits.get(&1).map(Vec::len), Some(5));
+        assert_eq!(s2.hits.get(&2).map(Vec::len), Some(5));
     }
 }

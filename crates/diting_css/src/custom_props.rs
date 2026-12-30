@@ -443,65 +443,228 @@ impl CustomProps {
         out
     }
 
+    #[inline]
+    fn scope_pair_key(a: &CustomScope, b: &CustomScope) -> (usize, usize) {
+        let pa = std::ptr::from_ref(a) as usize;
+        let pb = std::ptr::from_ref(b) as usize;
+        if pa <= pb { (pa, pb) } else { (pb, pa) }
+    }
+
     /// Compare two non-empty, equal-digest chains without `O(N * depth)`
-    /// SipHash probing:
-    /// 1. Peel any shared `Arc` ancestor tail (zero heap allocation, checks
-    ///    only local delta keys above the lowest common ancestor).
-    /// 2. If chains share no `Arc` ancestor, flatten `b` once into an
-    ///    `FxHashMap<&str, &str>` and verify `a` in a single `O(N)` pass.
-    fn chains_eq(a: &CustomScope, b: &CustomScope) -> bool {
+    /// probing or repeated full-chain flattening:
+    /// 0. Parallel top-down peel while local overlay maps match and parents
+    ///    share identical digests — hits `Arc::ptr_eq`, `EQ_MEMO` ancestor
+    ///    pairs, or direct root-scope equality with ZERO heap allocations.
+    /// 1. Peel any shared `Arc` ancestor OR memoized/root equal ancestor pair
+    ///    even across different chain depths (zero heap allocations, verifies
+    ///    only local delta keys above the proven-equal ancestor pair).
+    /// 2. If one side is a flat root scope, probe it directly (1 alloc instead
+    ///    of 2); otherwise flatten `b` once in O(N) FxHash and verify `a`.
+    fn chains_eq_inner(
+        a: &CustomScope,
+        b: &CustomScope,
+        mut memo: Option<&mut FxHashMap<(usize, usize), bool>>,
+    ) -> bool {
         debug_assert_eq!(a.effective_len, b.effective_len);
-        // Step 1: check for a shared ancestor pointer on the stack (depth <= 24).
-        let mut a_ptrs = [0usize; (MAX_CHAIN_DEPTH as usize) + 2];
+
+        // Step 0: parallel top-down peel when local overlays match (the
+        // common case when `:root` is recreated on recalc and every descendant
+        // overrides 1-2 local properties on top of the new `:root`).
+        let mut ca = a;
+        let mut cb = b;
+        let mut peeled_keys = [(0usize, 0usize); (MAX_CHAIN_DEPTH as usize) + 2];
+        let mut peeled_len = 0usize;
+        loop {
+            if std::ptr::eq(ca, cb) {
+                if let Some(map) = memo.as_deref_mut() {
+                    for &k in &peeled_keys[..peeled_len] {
+                        map.insert(k, true);
+                    }
+                }
+                return true;
+            }
+            if let Some(map) = memo.as_deref()
+                && !(std::ptr::eq(ca, a) && std::ptr::eq(cb, b))
+            {
+                let k = Self::scope_pair_key(ca, cb);
+                if let Some(&hit) = map.get(&k) {
+                    if hit {
+                        if let Some(map_mut) = memo.as_deref_mut() {
+                            for &pk in &peeled_keys[..peeled_len] {
+                                map_mut.insert(pk, true);
+                            }
+                        }
+                        return true;
+                    }
+                    break;
+                }
+            }
+            match (ca.parent.as_deref(), cb.parent.as_deref()) {
+                (None, None) => {
+                    let eq = ca.local.len() == cb.local.len() && ca.local == cb.local;
+                    if let Some(map) = memo.as_deref_mut() {
+                        if ca.local.len() > 8 {
+                            map.insert(Self::scope_pair_key(ca, cb), eq);
+                        }
+                        if eq {
+                            for &pk in &peeled_keys[..peeled_len] {
+                                map.insert(pk, true);
+                            }
+                        }
+                    }
+                    if eq {
+                        return true;
+                    }
+                    break;
+                }
+                (Some(pa), Some(pb))
+                    if pa.effective_len == pb.effective_len
+                        && pa.hash_sum == pb.hash_sum
+                        && pa.hash_xor == pb.hash_xor
+                        && ca.local.len() == cb.local.len()
+                        && ca.local == cb.local =>
+                {
+                    if memo.is_some()
+                        && !(std::ptr::eq(ca, a) && std::ptr::eq(cb, b))
+                        && peeled_len < peeled_keys.len()
+                    {
+                        peeled_keys[peeled_len] = Self::scope_pair_key(ca, cb);
+                        peeled_len += 1;
+                    }
+                    ca = pa;
+                    cb = pb;
+                }
+                _ => break,
+            }
+        }
+
+        // Step 1: collect both ancestor chains on the stack (depth <= 24) and
+        // look for either a shared `Arc` pointer OR a proven-equal ancestor
+        // pair (from `EQ_MEMO` or direct zero-alloc root-scope comparison).
+        const STACK_CAP: usize = (MAX_CHAIN_DEPTH as usize) + 2;
+        let mut a_chain: [Option<&CustomScope>; STACK_CAP] = [None; STACK_CAP];
         let mut a_len = 0usize;
-        let mut cur = Some(a);
-        while let Some(s) = cur {
-            if a_len < a_ptrs.len() {
-                a_ptrs[a_len] = std::ptr::from_ref(s) as usize;
+        let mut cur_a = Some(a);
+        while let Some(s) = cur_a {
+            if a_len < STACK_CAP {
+                a_chain[a_len] = Some(s);
                 a_len += 1;
             }
-            cur = s.parent.as_deref();
+            cur_a = s.parent.as_deref();
         }
-        let mut common_ptr = 0usize;
+        let mut b_chain: [Option<&CustomScope>; STACK_CAP] = [None; STACK_CAP];
+        let mut b_len = 0usize;
         let mut cur_b = Some(b);
         while let Some(s) = cur_b {
-            let p = std::ptr::from_ref(s) as usize;
-            if a_ptrs[..a_len].contains(&p) {
-                common_ptr = p;
-                break;
+            if b_len < STACK_CAP {
+                b_chain[b_len] = Some(s);
+                b_len += 1;
             }
             cur_b = s.parent.as_deref();
         }
-        if common_ptr != 0 {
-            let mut sa = Some(a);
-            while let Some(s) = sa {
-                if std::ptr::from_ref(s) as usize == common_ptr {
-                    break;
+
+        let mut stop_pair: Option<(usize, usize)> = None;
+        'ptr_scan: for (bi, sb_opt) in b_chain[..b_len].iter().enumerate() {
+            let sb = sb_opt.unwrap();
+            for (ai, sa_opt) in a_chain[..a_len].iter().enumerate() {
+                if std::ptr::eq(sa_opt.unwrap(), sb) {
+                    stop_pair = Some((ai, bi));
+                    break 'ptr_scan;
                 }
-                for k in s.local.keys() {
-                    if Self::scope_get(a, k) != Self::scope_get(b, k) {
-                        return false;
-                    }
-                }
-                sa = s.parent.as_deref();
             }
-            let mut sb = Some(b);
-            while let Some(s) = sb {
-                if std::ptr::from_ref(s) as usize == common_ptr {
-                    break;
+        }
+
+        if stop_pair.is_none() {
+            // Check memoized-equal ancestor pairs first, then direct root-scope
+            // equality (zero heap allocation, caches `(root_a, root_b)` in memo).
+            'memo_scan: for (ai, sa_opt) in a_chain[..a_len].iter().enumerate() {
+                let sa = sa_opt.unwrap();
+                if sa.effective_len == 0 {
+                    continue;
                 }
-                for k in s.local.keys() {
+                for (bi, sb_opt) in b_chain[..b_len].iter().enumerate() {
+                    if ai == 0 && bi == 0 {
+                        continue;
+                    }
+                    let sb = sb_opt.unwrap();
+                    if sa.effective_len != sb.effective_len
+                        || sa.hash_sum != sb.hash_sum
+                        || sa.hash_xor != sb.hash_xor
+                    {
+                        continue;
+                    }
+                    let k = Self::scope_pair_key(sa, sb);
+                    if let Some(map) = memo.as_deref()
+                        && let Some(&hit) = map.get(&k)
+                    {
+                        if hit {
+                            stop_pair = Some((ai, bi));
+                            break 'memo_scan;
+                        }
+                        continue;
+                    }
+                    if sa.parent.is_none() && sb.parent.is_none() {
+                        let eq = sa.local.len() == sb.local.len() && sa.local == sb.local;
+                        if let Some(map) = memo.as_deref_mut()
+                            && sa.local.len() > 8
+                        {
+                            map.insert(k, eq);
+                        }
+                        if eq {
+                            stop_pair = Some((ai, bi));
+                            break 'memo_scan;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((stop_a, stop_b)) = stop_pair {
+            for sa_opt in &a_chain[..stop_a] {
+                for k in sa_opt.unwrap().local.keys() {
                     if Self::scope_get(a, k) != Self::scope_get(b, k) {
                         return false;
                     }
                 }
-                sb = s.parent.as_deref();
+            }
+            for sb_opt in &b_chain[..stop_b] {
+                for k in sb_opt.unwrap().local.keys() {
+                    if Self::scope_get(a, k) != Self::scope_get(b, k) {
+                        return false;
+                    }
+                }
             }
             return true;
         }
 
-        // Step 2: disjoint chains (e.g. cold `:root` recreated during full
-        // recalc). Flatten `b` once in O(N) FxHash, then verify `a` in O(N).
+        // Step 2: truly disjoint chains with no equal ancestor pair.
+        // If either side is already a flat root scope (invariant: no tombstones),
+        // probe its `local` map directly without allocating `flat_b`.
+        if a.parent.is_none() || b.parent.is_none() {
+            let (chained, root) = if b.parent.is_none() { (a, b) } else { (b, a) };
+            let cap = chained.effective_len.max(chained.local.len());
+            let mut seen: FxHashSet<&str> =
+                FxHashSet::with_capacity_and_hasher(cap, Default::default());
+            let mut matched = 0usize;
+            let mut cur = Some(chained);
+            while let Some(scope) = cur {
+                for (k, v) in &scope.local {
+                    if seen.insert(k.as_str())
+                        && let Some(val) = v.as_deref()
+                    {
+                        if root.local.get(k.as_str()).and_then(Option::as_deref) != Some(val) {
+                            return false;
+                        }
+                        matched += 1;
+                    }
+                }
+                cur = scope.parent.as_deref();
+            }
+            return matched == root.effective_len;
+        }
+
+        // Both sides are multi-level chains with no equal ancestor pair:
+        // flatten `b` once in O(N) FxHash, then verify `a` in O(N).
         let cap_b = b.effective_len.max(b.local.len());
         let mut flat_b: FxHashMap<&str, Option<&str>> =
             FxHashMap::with_capacity_and_hasher(cap_b, Default::default());
@@ -655,14 +818,13 @@ impl PartialEq for CustomProps {
                 } else {
                     if let (Some(pa), Some(pb)) = (&a.parent, &b.parent)
                         && Arc::ptr_eq(pa, pb)
-                        && a.local.len() <= 8
-                        && b.local.len() <= 8
+                        && a.local.len() == b.local.len()
                         && a.local == b.local
                     {
                         return true;
                     }
                     if EQ_MEMO_DEPTH.load(Ordering::Relaxed) == 0 {
-                        return Self::chains_eq(a, b);
+                        return Self::chains_eq_inner(a, b, None);
                     }
                 }
                 let pa = Arc::as_ptr(a) as usize;
@@ -677,14 +839,14 @@ impl PartialEq for CustomProps {
                         let res = if both_root {
                             a.local == b.local
                         } else {
-                            Self::chains_eq(a, b)
+                            Self::chains_eq_inner(a, b, Some(map))
                         };
                         map.insert(key, res);
                         res
                     } else if both_root {
                         a.local == b.local
                     } else {
-                        Self::chains_eq(a, b)
+                        Self::chains_eq_inner(a, b, None)
                     }
                 })
             }
@@ -1007,5 +1169,149 @@ mod tests {
             assert!(EQ_MEMO_DEPTH.load(Ordering::Relaxed) > before);
         });
         assert_eq!(EQ_MEMO_DEPTH.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn chains_eq_peels_memoized_disjoint_root_across_many_distinct_children() {
+        let mut root1 = CustomProps::new();
+        let mut root2 = CustomProps::new();
+        for i in 0..80 {
+            root1.insert(format!("--tok-{i}"), format!("v{i}"));
+            root2.insert(format!("--tok-{i}"), format!("v{i}"));
+        }
+        // Build 200 distinct child pairs over disjoint equal `:root` scopes,
+        // including mismatched-depth pairs (`d1 + d2` vs `d_both`).
+        let mut pairs = Vec::with_capacity(200);
+        for i in 0..200 {
+            let mut da = HashMap::new();
+            da.insert("--item-id".into(), Some(format!("{i}")));
+            let mut db = HashMap::new();
+            db.insert("--item-id".into(), Some(format!("{i}")));
+            let c1 = root1.with_overlay(da);
+            let c2 = root2.with_overlay(db);
+            pairs.push((c1, c2));
+        }
+        let mut d1 = HashMap::new();
+        d1.insert("--a".into(), Some("1".into()));
+        let mut d2 = HashMap::new();
+        d2.insert("--b".into(), Some("2".into()));
+        let mut dboth = HashMap::new();
+        dboth.insert("--a".into(), Some("1".into()));
+        dboth.insert("--b".into(), Some("2".into()));
+        let deep_a = root1.with_overlay(d1).with_overlay(d2);
+        let shallow_b = root2.with_overlay(dboth);
+
+        with_custom_props_eq_memo(|| {
+            // Comparing the first pair caches `(root1, root2) -> true` in EQ_MEMO.
+            for (c1, c2) in &pairs {
+                assert_eq!(c1, c2);
+            }
+            assert_eq!(deep_a, shallow_b);
+            let r1_ptr = Arc::as_ptr(root1.0.as_ref().unwrap()) as usize;
+            let r2_ptr = Arc::as_ptr(root2.0.as_ref().unwrap()) as usize;
+            let rkey = if r1_ptr <= r2_ptr {
+                (r1_ptr, r2_ptr)
+            } else {
+                (r2_ptr, r1_ptr)
+            };
+            EQ_MEMO.with(|m| {
+                let guard = m.borrow();
+                assert_eq!(guard.as_ref().unwrap().get(&rkey), Some(&true));
+            });
+        });
+
+        // Also verify without EQ_MEMO (zero-alloc top-down peel + root compare).
+        assert_eq!(deep_a, shallow_b);
+        assert_eq!(pairs[0].0, pairs[0].1);
+        assert_ne!(pairs[0].0, pairs[1].1);
+    }
+
+    #[test]
+    #[ignore = "Wave 14D Target 2 microbench: CustomProps::eq over 2000 disjoint-root children"]
+    fn bench_wave14d_custom_props_chains_eq() {
+        let mut root1 = CustomProps::new();
+        let mut root2 = CustomProps::new();
+        for i in 0..64 {
+            root1.insert(format!("--var-{i:02}"), format!("value-{i}"));
+            root2.insert(format!("--var-{i:02}"), format!("value-{i}"));
+        }
+        let mut pairs = Vec::with_capacity(2000);
+        for i in 0..2000 {
+            let mut da = HashMap::new();
+            da.insert("--row".into(), Some(format!("{i}")));
+            let mut db = HashMap::new();
+            db.insert("--row".into(), Some(format!("{i}")));
+            pairs.push((root1.with_overlay(da), root2.with_overlay(db)));
+        }
+
+        // Measure new memoized-peel path (as in StyleTree::recalc_incremental).
+        let t_memo = std::time::Instant::now();
+        let mut eq_cnt = 0usize;
+        for _ in 0..20 {
+            with_custom_props_eq_memo(|| {
+                for (a, b) in &pairs {
+                    if a == b {
+                        eq_cnt += 1;
+                    }
+                }
+            });
+        }
+        let dt_memo = t_memo.elapsed();
+
+        // Measure new zero-alloc top-down peel WITHOUT EQ_MEMO.
+        let t_nomemo = std::time::Instant::now();
+        for _ in 0..20 {
+            for (a, b) in &pairs {
+                if a == b {
+                    eq_cnt += 1;
+                }
+            }
+        }
+        let dt_nomemo = t_nomemo.elapsed();
+
+        // Simulate legacy flatten-both-chains baseline on the exact same 2000 pairs.
+        let t_legacy = std::time::Instant::now();
+        for _ in 0..20 {
+            for (a, b) in &pairs {
+                let sa = a.0.as_deref().unwrap();
+                let sb = b.0.as_deref().unwrap();
+                let mut flat_b: FxHashMap<&str, Option<&str>> =
+                    FxHashMap::with_capacity_and_hasher(sb.effective_len, Default::default());
+                let mut cb = Some(sb);
+                while let Some(sc) = cb {
+                    for (k, v) in &sc.local {
+                        flat_b.entry(k.as_str()).or_insert_with(|| v.as_deref());
+                    }
+                    cb = sc.parent.as_deref();
+                }
+                let mut seen_a: FxHashSet<&str> =
+                    FxHashSet::with_capacity_and_hasher(sa.effective_len, Default::default());
+                let mut matched = 0usize;
+                let mut ca = Some(sa);
+                while let Some(sc) = ca {
+                    for (k, v) in &sc.local {
+                        if seen_a.insert(k.as_str())
+                            && let Some(val) = v.as_deref()
+                            && flat_b.get(k.as_str()).copied().flatten() == Some(val)
+                        {
+                            matched += 1;
+                        }
+                    }
+                    ca = sc.parent.as_deref();
+                }
+                if matched == sb.effective_len {
+                    eq_cnt += 1;
+                }
+            }
+        }
+        let dt_legacy = t_legacy.elapsed();
+        assert_eq!(eq_cnt, 2000 * 20 * 3);
+        eprintln!(
+            "=== WAVE14D T2 CUSTOM_PROPS (20x2000 64-var chains) === legacy_flatten={:?} new_nomemo={:?} new_memo={:?} speedup_memo={:.1}x",
+            dt_legacy,
+            dt_nomemo,
+            dt_memo,
+            dt_legacy.as_secs_f64() / dt_memo.as_secs_f64()
+        );
     }
 }

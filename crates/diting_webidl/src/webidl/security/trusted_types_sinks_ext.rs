@@ -10,8 +10,8 @@ mod fast;
 use super::{get_proto_obj, wrap_accessor_getter, wrap_accessor_setter, wrap_method};
 use fast::{
     is_clean_tt_insert_arg, is_clean_tt_insert_parent, is_non_script_zero_tid_elem,
-    scan_iframe_head_meta_csp, try_append_child_detached_svg_packed, try_fast_tt_el_append_prepend,
-    try_fast_tt_node_insert_before,
+    scan_iframe_head_meta_csp, try_fast_tt_el_append_prepend, try_fast_tt_node_append_child,
+    try_fast_tt_node_insert_before, tt_slow_item_may_be_subresource, tt_slow_parent_may_be_head,
 };
 pub(super) use fast::{
     is_tt_el_inner_html_unrestricted, scan_head_meta_csp, tt_zero_tid_pair_clean,
@@ -39,11 +39,7 @@ fn with_script_tt_rewrite<R>(f: impl FnOnce() -> R) -> R {
     let _guard = ScriptTtRewriteGuard(prev);
     f()
 }
-use crate::dom_wrapper::{
-    DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
-    DOM_BRAND_TEXT, HTML_TAG_HEAD, HTML_TAG_IFRAME, HTML_TAG_LINK, HTML_TAG_SCRIPT,
-    dom_brand_tag_id,
-};
+use crate::dom_wrapper::{DOM_BRAND_ELEMENT, HTML_TAG_SCRIPT, dom_brand_tag_id};
 use crate::webidl::core::convert::{illegal_invocation, new_dom_exception};
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, as_set, idx_bool, idx_fn, idx_obj, priv_get_obj, priv_key_bytes,
@@ -418,6 +414,7 @@ webidl_cb!(
     pub(crate) fn cb_tt_node_text_content_set(scope, args) {
         let this = args.this();
         if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+            .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
             && (brand & DOM_BRAND_ELEMENT) != 0
         {
             let tid = dom_brand_tag_id(brand);
@@ -907,6 +904,9 @@ fn tt_head_insert_slow(
         let Some(item_obj) = as_obj(item) else {
             return;
         };
+        if !tt_slow_item_may_be_subresource(scope, item_obj) {
+            return;
+        }
         let Some(ip) = item_obj.get_prototype(scope) else {
             return;
         };
@@ -945,13 +945,15 @@ fn tt_head_insert_slow(
     let Some(res) = res else {
         return;
     };
-    if is_doc_head(scope, global, this) {
-        scan_head_meta_csp(scope, global, this);
-    } else if prop_str(scope, this, "tagName").is_some_and(|t| t.eq_ignore_ascii_case("head"))
-        && let Some(od) = prop_obj(scope, this, "ownerDocument")
-            .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
-    {
-        scan_iframe_head_meta_csp(scope, global, od, this);
+    if tt_slow_parent_may_be_head(scope, this) {
+        if is_doc_head(scope, global, this) {
+            scan_head_meta_csp(scope, global, this);
+        } else if prop_str(scope, this, "tagName").is_some_and(|t| t.eq_ignore_ascii_case("head"))
+            && let Some(od) = prop_obj(scope, this, "ownerDocument")
+                .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
+        {
+            scan_iframe_head_meta_csp(scope, global, od, this);
+        }
     }
     rv.set(res);
 }
@@ -961,66 +963,8 @@ webidl_cb!(
     /// `(pnid, pbrand)` and `(cnid, cbrand)` ONCE via 2-FFI aligned pointers,
     /// completing detached `frag.appendChild(div)` inline with zero re-unpack.
     pub(crate) fn cb_tt_node_append_child(scope, args, mut rv) {
-        let this = args.this();
-        let nargs = args.length();
-        if nargs == 1 || (nargs == 2 && !args.get(1).is_object()) {
-            let arg0 = args.get(0);
-            // fast-path: non-packed / proxy / script / head / iframe / link falls through to tt_head_insert_slow.
-            if let Ok(child_obj) = Local::<v8::Object>::try_from(arg0)
-                && let (Some((pnid, pbrand)), Some((cnid, cbrand))) = (
-                    crate::dom_wrapper::dom_node_nid_and_brand_fast(this),
-                    crate::dom_wrapper::dom_node_nid_and_brand_fast(child_obj),
-                ) {
-                    let mut p_zero_nid = None;
-                    let clean_parent = (pbrand & DOM_BRAND_FRAGMENT) != 0
-                        || ((pbrand & DOM_BRAND_ELEMENT) != 0 && {
-                            let tid = dom_brand_tag_id(pbrand);
-                            if tid != 0 {
-                                tid != HTML_TAG_SCRIPT && tid != HTML_TAG_HEAD
-                            } else {
-                                p_zero_nid = Some(pnid);
-                                true
-                            }
-                        });
-                    let mut c_zero_nid = None;
-                    let clean_child = if (cbrand & DOM_BRAND_ELEMENT) != 0 {
-                        let tid = dom_brand_tag_id(cbrand);
-                        if tid != 0 {
-                            tid != HTML_TAG_SCRIPT && tid != HTML_TAG_IFRAME && tid != HTML_TAG_LINK
-                        } else {
-                            c_zero_nid = Some(cnid);
-                            true
-                        }
-                    } else {
-                        (cbrand & DOM_BRAND_SHADOW_ROOT) == 0
-                            && (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT | DOM_BRAND_FRAGMENT))
-                                != 0
-                    };
-                    if clean_parent
-                        && clean_child
-                        && ((p_zero_nid.is_none() && c_zero_nid.is_none())
-                            || tt_zero_tid_pair_clean(scope, p_zero_nid, c_zero_nid))
-                    {
-                        if crate::webidl::dom::dom_tokens_life::try_append_child_detached_packed(
-                            scope, this, pnid, pbrand, child_obj, cnid, cbrand,
-                        ) {
-                            rv.set(arg0);
-                            return;
-                        }
-                        if (p_zero_nid.is_some() || c_zero_nid.is_some())
-                            && try_append_child_detached_svg_packed(
-                                scope, pnid, pbrand, cnid, cbrand,
-                            )
-                        {
-                            rv.set(arg0);
-                            return;
-                        }
-                        crate::webidl::dom::domcore_node_tree::node_append_child_packed(
-                            scope, &args, this, pnid, pbrand, child_obj, cnid, cbrand, &mut rv,
-                        );
-                        return;
-                    }
-                }
+        if try_fast_tt_node_append_child(scope, &args, &mut rv) {
+            return;
         }
         tt_head_insert_slow(scope, &args, &mut rv);
     }

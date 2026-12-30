@@ -12,7 +12,7 @@ use diting_dom::NodeId;
 use diting_webidl::layout_host::{
     DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle, DomIoStyleProps, HitTestPointResult,
     IframeVpLookup, IoBatchRequest, IoBatchTargetResult, LayoutStyleHost, RegisteredPropReply,
-    ScrollIntoViewPlan,
+    ScrollIntoViewPlan, TransitionStyleSnap,
 };
 #[cfg(feature = "screenshot")]
 use diting_webidl::layout_host::{DomFallbackFloat, DomFallbackWidth};
@@ -365,6 +365,33 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         {
             let _ = (nid, arg2);
             String::new()
+        }
+    }
+
+    fn computed_style_transition_snap(
+        &self,
+        nid: i32,
+        iframe_vp: Option<(f32, f32, bool)>,
+        need_snap: bool,
+        require_duration: bool,
+    ) -> Option<TransitionStyleSnap> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                super::dom_style_snap::trans_snap::computed_style_transition_snap_impl(
+                    gs,
+                    dom,
+                    id,
+                    iframe_vp,
+                    need_snap,
+                    require_duration,
+                )
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, iframe_vp, need_snap, require_duration);
+            None
         }
     }
 

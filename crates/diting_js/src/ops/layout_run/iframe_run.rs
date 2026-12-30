@@ -47,8 +47,40 @@ pub(super) use super::session_slot::{
     lazy_upgrade_main_paint, run_main_inc_solve, run_main_inc_styles,
 };
 
+/// Revision token for `iframe_vp_cache`:
+/// - `drop_layout()`, `release_layout_run_quiet()`, and `purge_iframe_caches()`
+///   all clear `iframe_vp_cache` directly whenever main-document geometry, fonts,
+///   stylesheets, media env, or viewport change, and `dom.main_doc_layout_epoch()`
+///   bumps on every main-doc DOM/attribute/stylesheet mutation.
+/// - `drop_canvas_paint` only bumps `layout_rev` (never `css_style_rev`), and
+///   `drop_iframe_layout` touches neither. Keying on `layout_rev` thrashed
+///   `iframe_vp_cache` on every `<canvas>` draw inside an iframe (Perf-Dashboard,
+///   Charts) and on every paint-only tick.
+/// - Track `css_style_rev` only while a main-document CSS animation/transition
+///   clock is active; otherwise return `0` so canvas draws and iframe-internal
+///   mutations never evict a valid host `<iframe>` viewport measurement.
+#[cfg(feature = "screenshot")]
+#[inline]
+fn iframe_vp_host_rev(gs: &JsState, dom: &DomTree) -> u64 {
+    let main_anim_active = (gs.effective_css_time().is_some()
+        && gs.layout_cache.borrow().as_ref().is_none_or(|(_, run)| {
+            run.2.len() > 256 || run.2.values().any(|s| s.animation.is_some())
+        }))
+        || (gs.has_css_transitions.get()
+            && gs
+                .css_transitions
+                .borrow()
+                .iter()
+                .any(|tr| dom.is_connected(NodeId::new(tr.nid as u32))));
+    if main_anim_active {
+        gs.css_style_rev.get() | (1u64 << 63)
+    } else {
+        0
+    }
+}
+
 /// Pure-Rust iframe viewport lookup keyed on `(iframe_root, host_layout_epoch,
-/// host_layout_rev, host_viewport)`.
+/// host_main_anim_rev, host_viewport)`.
 #[cfg(feature = "screenshot")]
 pub(crate) fn lookup_iframe_viewport(gs: &JsState, dom: &DomTree, nid: NodeId) -> IframeVpLookup {
     if dom.is_connected(nid) {
@@ -60,7 +92,7 @@ pub(crate) fn lookup_iframe_viewport(gs: &JsState, dom: &DomTree, nid: NodeId) -
     }
     if dom.is_subdoc_root(root) {
         let host_epoch = dom.main_doc_layout_epoch();
-        let host_rev = gs.layout_rev.get();
+        let host_rev = iframe_vp_host_rev(gs, dom);
         let (vwb, vhb) = (gs.viewport.0.to_bits(), gs.viewport.1.to_bits());
         let cache = gs.iframe_vp_cache.borrow();
         if let Some(&(w, h, no_scroll, ep, rev, cvw, cvh)) = cache.get(&root)
@@ -101,7 +133,7 @@ pub(crate) fn store_iframe_viewport(
         return;
     }
     let host_epoch = dom.main_doc_layout_epoch();
-    let host_rev = gs.layout_rev.get();
+    let host_rev = iframe_vp_host_rev(gs, dom);
     let (vwb, vhb) = (gs.viewport.0.to_bits(), gs.viewport.1.to_bits());
     let mut cache = gs.iframe_vp_cache.borrow_mut();
     if cache.len() >= MAX_IFRAME_VP_CACHE && !cache.contains_key(&root) {

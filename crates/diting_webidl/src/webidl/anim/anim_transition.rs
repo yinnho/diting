@@ -12,12 +12,13 @@ use super::anim_lifecycle::{
     date_now, mutation_epoch, node_in_document, read_state, st_bool, st_f64, st_i32, st_map,
     st_set, st_set_bool, st_set_f64, st_set_i32,
 };
-use crate::layout_host::with_layout_host;
+use crate::layout_host::{IframeVpLookup, with_layout_host, with_layout_host_ref};
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_arr, idx_f64, idx_map, idx_obj, idx_str_lossy, priv_get_obj, priv_set,
-    prop_arr, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_str_lossy, prop_u32,
+    as_arr, as_obj, idx_arr, idx_f64, idx_map, idx_obj, idx_str_lossy, istr, priv_get_obj,
+    priv_set, prop_arr, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_str_lossy, prop_u32,
     set_prop_f64, set_prop_str, webidl_cb,
 };
+use crate::webidl::cssom::font_presence::is_iframe_doc_fast;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use v8::Local;
@@ -35,6 +36,19 @@ const TRANS_WATCHED: [&str; 10] = [
     "height",
 ];
 
+const TRANS_DEFAULTS: [&[u8]; 10] = [
+    b"1",
+    b"rgb(0, 0, 0)",
+    b"rgba(0, 0, 0, 0)",
+    b"none",
+    b"auto",
+    b"auto",
+    b"auto",
+    b"auto",
+    b"auto",
+    b"auto",
+];
+
 thread_local! {
     static IN_TRANS_STYLE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -43,6 +57,119 @@ struct TransProbeGuard;
 impl Drop for TransProbeGuard {
     fn drop(&mut self) {
         IN_TRANS_STYLE_PROBE.with(|c| c.set(false));
+    }
+}
+
+#[inline]
+fn trans_str_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: &str,
+    default_bytes: &'static [u8],
+) -> Local<'s, v8::Value> {
+    if val.is_empty() {
+        return istr(scope, default_bytes).into();
+    }
+    match val {
+        "auto" => istr(scope, b"auto").into(),
+        "none" => istr(scope, b"none").into(),
+        "1" => istr(scope, b"1").into(),
+        "0" => istr(scope, b"0").into(),
+        "0px" => istr(scope, b"0px").into(),
+        "rgb(0, 0, 0)" => istr(scope, b"rgb(0, 0, 0)").into(),
+        "rgba(0, 0, 0, 0)" => istr(scope, b"rgba(0, 0, 0, 0)").into(),
+        "rgb(255, 255, 255)" => istr(scope, b"rgb(255, 255, 255)").into(),
+        _ => v8_str(scope, val).into(),
+    }
+}
+
+#[inline]
+fn build_trans_snap_array<'s, S: AsRef<str>>(
+    scope: &mut v8::PinScope<'s, '_>,
+    vals: &[S; 10],
+) -> Local<'s, v8::Array> {
+    let elems: [Local<'s, v8::Value>; 10] =
+        std::array::from_fn(|i| trans_str_val(scope, vals[i].as_ref(), TRANS_DEFAULTS[i]));
+    v8::Array::new_with_elements(scope, &elems)
+}
+
+enum TransElTarget {
+    Fast {
+        nid: i32,
+        ivp: Option<(f32, f32, bool)>,
+    },
+    Fallback,
+}
+
+fn resolve_trans_el_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<TransElTarget> {
+    let nid_and_brand = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, el));
+    let Some((nid, brand)) = nid_and_brand else {
+        return (prop_i32(scope, el, "nodeType") == Some(1)
+            && node_in_document(scope, global, el.into()))
+        .then_some(TransElTarget::Fallback);
+    };
+    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+        return None;
+    }
+    if nid < 0 {
+        return node_in_document(scope, global, el.into()).then_some(TransElTarget::Fallback);
+    }
+    match with_layout_host_ref(scope, |h| h.cached_iframe_viewport(nid)).flatten() {
+        Some(IframeVpLookup::MainDoc) => Some(TransElTarget::Fast { nid, ivp: None }),
+        Some(IframeVpLookup::CachedIframe {
+            w, h, no_scroll, ..
+        }) => Some(TransElTarget::Fast {
+            nid,
+            ivp: Some((w, h, no_scroll)),
+        }),
+        Some(IframeVpLookup::UncachedSubtree { root_nid }) => {
+            if crate::dom_wrapper::fast_ptrs_from_iso(scope)
+                .is_some_and(|fp| fp.foreign_doc_state.get() == 0)
+            {
+                return None;
+            }
+            if !node_in_document(scope, global, el.into()) {
+                return None;
+            }
+            if !is_iframe_doc_fast(scope, global, el) {
+                return Some(TransElTarget::Fallback);
+            }
+            let Some(ivp) =
+                call_global(scope, global, "_ditingIframeViewport", &[el.into()]).and_then(as_obj)
+            else {
+                return Some(TransElTarget::Fallback);
+            };
+            let iw = get_prop(scope, ivp, "w")
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(300.0) as f32;
+            let ih = get_prop(scope, ivp, "h")
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(150.0) as f32;
+            let no_scroll = prop_bool(scope, ivp, "noScroll");
+            let host_is_main_connected = get_prop(scope, el, "ownerDocument")
+                .and_then(as_obj)
+                .and_then(|d| get_prop(scope, d, "_iframeEl"))
+                .and_then(as_obj)
+                .and_then(|fe| crate::dom_wrapper::dom_node_nid(scope, fe))
+                .and_then(|fnid| crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(fnid)))
+                == Some(true);
+            if host_is_main_connected {
+                let _ = with_layout_host_ref(scope, |h| {
+                    h.store_iframe_viewport(root_nid, iw, ih, no_scroll);
+                });
+            }
+            Some(TransElTarget::Fast {
+                nid,
+                ivp: Some((iw, ih, no_scroll)),
+            })
+        }
+        None => node_in_document(scope, global, el.into()).then_some(TransElTarget::Fallback),
     }
 }
 
@@ -62,57 +189,18 @@ pub(crate) fn ensure_before_change_snapshot(
     if priv_get_obj(scope, el, PRIV_TRANS_LAST).is_some() {
         return;
     }
-    if prop_i32(scope, el, "nodeType") != Some(1) || !node_in_document(scope, global, el.into()) {
-        return;
-    }
-    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) else {
+    let Some(TransElTarget::Fast { nid, ivp }) = resolve_trans_el_target(scope, global, el) else {
         return;
     };
-    let Some(vals) = with_layout_host(scope, |h| {
-        if require_duration {
-            let dur = h.computed_style_prop(nid, "transition-duration|style_only");
-            if dur.is_empty() || dur == "0s" || !dur.split(',').any(|d| css_seconds(d) > 0.0) {
-                return None;
-            }
-        }
-        Some([
-            h.computed_style_prop(nid, "opacity|style_only"),
-            h.computed_style_prop(nid, "color|style_only"),
-            h.computed_style_prop(nid, "background-color|style_only"),
-            h.computed_style_prop(nid, "transform|style_only"),
-            h.computed_style_prop(nid, "left|style_only"),
-            h.computed_style_prop(nid, "top|style_only"),
-            h.computed_style_prop(nid, "right|style_only"),
-            h.computed_style_prop(nid, "bottom|style_only"),
-            h.computed_style_prop(nid, "width|style_only"),
-            h.computed_style_prop(nid, "height|style_only"),
-        ])
+    let Some(vals) = with_layout_host_ref(scope, |h| {
+        h.computed_style_transition_snap(nid, ivp, true, require_duration)
+            .and_then(|s| s.values)
     })
     .flatten() else {
         return;
     };
-    let snap_obj = v8::Object::new(scope);
-    let defaults = [
-        "1",
-        "rgb(0, 0, 0)",
-        "rgba(0, 0, 0, 0)",
-        "none",
-        "auto",
-        "auto",
-        "auto",
-        "auto",
-        "auto",
-        "auto",
-    ];
-    for ((&p, v), &def) in TRANS_WATCHED.iter().zip(vals.iter()).zip(defaults.iter()) {
-        set_prop_str(
-            scope,
-            snap_obj,
-            p,
-            if v.is_empty() { def } else { v.as_str() },
-        );
-    }
-    priv_set(scope, el, PRIV_TRANS_LAST, snap_obj.into());
+    let snap_arr = build_trans_snap_array(scope, &vals);
+    priv_set(scope, el, PRIV_TRANS_LAST, snap_arr.into());
 }
 
 /// Called from `getComputedStyle(el)` to establish before-change style on a
@@ -130,104 +218,45 @@ pub(crate) fn on_computed_style_flush(
     if !has_any_anim_or_transition_source(scope, global) {
         return;
     }
-    if prop_i32(scope, el, "nodeType") != Some(1) || !node_in_document(scope, global, el.into()) {
+    let Some(target) = resolve_trans_el_target(scope, global, el) else {
         return;
-    }
+    };
     IN_TRANS_STYLE_PROBE.with(|c| c.set(true));
     let _guard = TransProbeGuard;
-    let fast_nid_and_vp = crate::dom_wrapper::dom_node_nid(scope, el)
-        .filter(|&n| n >= 0)
-        .and_then(|n| {
-            if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(n)).unwrap_or(false) {
-                Some((n, String::new()))
-            } else {
-                get_prop(scope, el, "ownerDocument")
-                    .and_then(as_obj)
-                    .filter(|d| get_prop(scope, *d, "_iframeEl").is_some_and(|v| v.is_object()))
-                    .and_then(|_| call_global(scope, global, "_ditingIframeViewport", &[el.into()]))
-                    .and_then(as_obj)
-                    .and_then(|ivp| get_prop(scope, ivp, "arg"))
-                    .filter(|v| v.is_string())
-                    .map(|v| (n, format!("|vp={}", v.to_rust_string_lossy(scope))))
-            }
-        });
-    if let Some((nid, vp_suffix)) = fast_nid_and_vp {
-        if priv_get_obj(scope, el, PRIV_TRANS_LAST).is_none() {
-            let vals_opt = with_layout_host(scope, |h| {
-                if vp_suffix.is_empty() {
-                    [
-                        h.computed_style_prop(nid, "opacity|style_only"),
-                        h.computed_style_prop(nid, "color|style_only"),
-                        h.computed_style_prop(nid, "background-color|style_only"),
-                        h.computed_style_prop(nid, "transform|style_only"),
-                        h.computed_style_prop(nid, "left|style_only"),
-                        h.computed_style_prop(nid, "top|style_only"),
-                        h.computed_style_prop(nid, "right|style_only"),
-                        h.computed_style_prop(nid, "bottom|style_only"),
-                        h.computed_style_prop(nid, "width|style_only"),
-                        h.computed_style_prop(nid, "height|style_only"),
-                    ]
-                } else {
-                    std::array::from_fn(|i| {
-                        let p = TRANS_WATCHED[i];
-                        h.computed_style_prop(nid, &format!("{p}{vp_suffix}|style_only"))
-                    })
-                }
-            });
-            if let Some(vals) = vals_opt {
-                let snap_obj = v8::Object::new(scope);
-                let defaults = [
-                    "1",
-                    "rgb(0, 0, 0)",
-                    "rgba(0, 0, 0, 0)",
-                    "none",
-                    "auto",
-                    "auto",
-                    "auto",
-                    "auto",
-                    "auto",
-                    "auto",
-                ];
-                for ((&p, v), &def) in TRANS_WATCHED.iter().zip(vals.iter()).zip(defaults.iter()) {
-                    set_prop_str(
-                        scope,
-                        snap_obj,
-                        p,
-                        if v.is_empty() { def } else { v.as_str() },
-                    );
-                }
-                priv_set(scope, el, PRIV_TRANS_LAST, snap_obj.into());
-                return;
-            }
-        } else if let Some(dur) = with_layout_host(scope, |h| {
-            if vp_suffix.is_empty() {
-                h.computed_style_prop(nid, "transition-duration|style_only")
-            } else {
-                h.computed_style_prop(nid, &format!("transition-duration{vp_suffix}|style_only"))
-            }
-        }) {
-            if !dur.is_empty() && dur != "0s" && dur.split(',').any(|d| css_seconds(d) > 0.0) {
-                let _ = call_global(scope, global, "_scheduleTransitionCheck", &[el.into()]);
+    let need_snap = priv_get_obj(scope, el, PRIV_TRANS_LAST).is_none();
+    if let TransElTarget::Fast { nid, ivp } = target
+        && let Some(snap) = with_layout_host_ref(scope, |h| {
+            h.computed_style_transition_snap(nid, ivp, need_snap, false)
+        })
+        .flatten()
+    {
+        if need_snap {
+            if let Some(vals) = snap.values {
+                let snap_arr = build_trans_snap_array(scope, &vals);
+                priv_set(scope, el, PRIV_TRANS_LAST, snap_arr.into());
             }
             return;
         }
+        if snap.has_positive_duration {
+            let _ = call_global(scope, global, "_scheduleTransitionCheck", &[el.into()]);
+        }
+        return;
     }
     // Fallback for iframe / detached / hostless realms: read through `cs`
     // while suppressing custom-property transition flush/seeding so internal
     // probes never trigger `sync_live_custom_anim_overrides`.
     let was_flush = super::anim_interp::is_in_flush(scope, global);
     super::anim_interp::set_in_flush(scope, global, true);
-    if priv_get_obj(scope, el, PRIV_TRANS_LAST).is_none() {
-        let snap_obj = v8::Object::new(scope);
-        for &p in &TRANS_WATCHED {
-            let pv = v8_str(scope, p);
-            let v = call_method(scope, cs, "getPropertyValue", &[pv.into()])
+    if need_snap {
+        let vals: [String; 10] = std::array::from_fn(|i| {
+            let pv = v8_str(scope, TRANS_WATCHED[i]);
+            call_method(scope, cs, "getPropertyValue", &[pv.into()])
                 .filter(|v| !v.is_null_or_undefined())
                 .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            set_prop_str(scope, snap_obj, p, &v);
-        }
-        priv_set(scope, el, PRIV_TRANS_LAST, snap_obj.into());
+                .unwrap_or_default()
+        });
+        let snap_arr = build_trans_snap_array(scope, &vals);
+        priv_set(scope, el, PRIV_TRANS_LAST, snap_arr.into());
         super::anim_interp::set_in_flush(scope, global, was_flush);
         return;
     }
@@ -544,15 +573,14 @@ pub(crate) fn transition_check_one(
         priv_set(scope, el, PRIV_TRANS_LAST, u);
         return;
     }
-    let now_obj = v8::Object::new(scope);
     let mut now_vals: [String; 10] = Default::default();
     for (idx, &p) in TRANS_WATCHED.iter().enumerate() {
-        let v = read_prop(scope, p);
-        set_prop_str(scope, now_obj, p, &v);
-        now_vals[idx] = v;
+        now_vals[idx] = read_prop(scope, p);
     }
+    let now_arr = build_trans_snap_array(scope, &now_vals);
     let restore_live = has_tracked;
     if let Some(prev) = prev_opt {
+        let prev_arr = as_arr(prev);
         let dur_raw = read_prop(scope, "transition-duration");
         let durations: Vec<f64> = dur_raw.split(',').map(css_seconds).collect();
         let dur_max = durations.iter().copied().fold(0.0_f64, f64::max);
@@ -584,7 +612,11 @@ pub(crate) fn transition_check_one(
                 .collect();
             let nid_i = nid.int32_value(scope).unwrap_or(-1);
             for (idx, &p) in TRANS_WATCHED.iter().enumerate() {
-                let prev_v = prop_str_lossy(scope, prev, p).unwrap_or_default();
+                let prev_v = if let Some(arr) = prev_arr {
+                    idx_str_lossy(scope, arr, idx as u32).unwrap_or_default()
+                } else {
+                    prop_str_lossy(scope, prev, p).unwrap_or_default()
+                };
                 if now_vals[idx] == prev_v {
                     continue;
                 }
@@ -631,7 +663,7 @@ pub(crate) fn transition_check_one(
             }
         }
     }
-    priv_set(scope, el, PRIV_TRANS_LAST, now_obj.into());
+    priv_set(scope, el, PRIV_TRANS_LAST, now_arr.into());
     if restore_live {
         super::anim_lifecycle::sync_live_css_animations_on_frame(scope, global);
     }

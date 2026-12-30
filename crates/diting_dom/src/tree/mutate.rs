@@ -708,8 +708,7 @@ impl DomTree {
                 }
             }
             if removed_any_shadow {
-                inner.connected_shadow_cache.set(None);
-                inner.subtree_shadow_cache.set([None, None]);
+                super::shadow::invalidate_shadow_anc_all(&mut inner);
             }
         }
 

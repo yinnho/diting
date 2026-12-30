@@ -350,7 +350,7 @@ pub struct DomTree {
     inner: Rc<RefCell<DomTreeInner>>,
 }
 
-pub(crate) type SubtreeShadowCacheSlot = Option<(u64, u64, NodeId, bool)>;
+pub(crate) type SubtreeShadowCacheSlot = Option<(u64, NodeId, bool)>;
 
 pub(crate) struct DomTreeInner {
     pub(crate) nodes: Vec<Option<Node>>,
@@ -392,7 +392,7 @@ pub(crate) struct DomTreeInner {
     pub(crate) xml_doc_cache: std::cell::Cell<Option<(u64, bool)>>,
     /// Cached `(structure_epoch_gen, has_connected_shadow_roots)` for O(1) queries.
     pub(crate) connected_shadow_cache: std::cell::Cell<Option<(u64, bool)>>,
-    /// 2-slot cache of `(structure_epoch_gen, within_structure_epoch_gen, root, has_shadows)`
+    /// 2-slot cache of `(shadow_topo_gen, root, has_shadows)`
     /// for O(1) `subtree_has_shadow_roots(root)`.
     pub(crate) subtree_shadow_cache: std::cell::Cell<[SubtreeShadowCacheSlot; 2]>,
     /// Shadow roots are arena nodes with their own child list. They are kept
@@ -1347,38 +1347,28 @@ impl DomTree {
             live_value.hash(&mut h);
             Some((*live_checked, *live_indeterminate, h.finish()))
         };
-        let (was_style_attr, was_ss_elem, was_text, was_id_hash, was_check_digest) = {
-            let node = inner.nodes.get(id.index())?.as_ref()?;
-            let id_hash = if track_id {
-                node.get_attribute_ns("", "id").map(id_index::fnv1a_64)
-            } else {
-                None
-            };
+        let snap = |node: &Node| {
+            let id_hash = track_id
+                .then(|| node.get_attribute_ns("", "id").map(id_index::fnv1a_64))
+                .flatten();
             (
                 style_epoch::node_has_inline_style(node),
                 style_epoch::is_stylesheet_element(node),
                 node.is_text(),
                 id_hash,
                 check_input_digest(node),
+                node.parent,
             )
         };
+        let (was_style_attr, was_ss_elem, was_text, was_id_hash, was_check_digest, was_parent) =
+            snap(inner.nodes.get(id.index())?.as_ref()?);
         let exact_before = id_index::exact_attr_hash_before(&inner, id);
         let out = inner.nodes.get_mut(id.index())?.as_mut().map(f)?;
-        let (now_style_attr, now_ss_elem, now_text, now_id_hash, now_check_digest) = {
-            let node = inner.nodes.get(id.index())?.as_ref()?;
-            let id_hash = if track_id {
-                node.get_attribute_ns("", "id").map(id_index::fnv1a_64)
-            } else {
-                None
-            };
-            (
-                style_epoch::node_has_inline_style(node),
-                style_epoch::is_stylesheet_element(node),
-                node.is_text(),
-                id_hash,
-                check_input_digest(node),
-            )
-        };
+        let (now_style_attr, now_ss_elem, now_text, now_id_hash, now_check_digest, now_parent) =
+            snap(inner.nodes.get(id.index())?.as_ref()?);
+        if was_parent != now_parent && !inner.shadow_roots.is_empty() {
+            shadow::on_shadow_anc_node_moved(&mut inner, id);
+        }
         let pure_check_toggle = matches!(
             (was_check_digest, now_check_digest),
             (Some((_, _, wh)), Some((_, _, nh))) if wh == nh
@@ -1433,7 +1423,8 @@ impl DomTree {
             } else {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
                 if was_text || now_text {
-                    shadow::bump_wgen_keep_shadow_anc(&mut inner);
+                    inner.within_structure_epoch_gen =
+                        inner.within_structure_epoch_gen.wrapping_add(1);
                 }
                 if ss_elem_touched || ((was_text || now_text) && anc.inside_style) {
                     inner.within_stylesheet_epoch_gen =
@@ -1443,7 +1434,7 @@ impl DomTree {
         } else if !Self::is_connected_inner(&inner, id) {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             if was_text || now_text {
-                shadow::bump_wgen_keep_shadow_anc(&mut inner);
+                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
             }
         }
         Some(out)

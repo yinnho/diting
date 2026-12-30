@@ -6,7 +6,7 @@
 //! production-line ceiling while `domcore_node_external_refs()` keeps its
 //! exact callback indices.
 
-use crate::webidl::core::v8_util::{priv_call, priv_get_arr, priv_set_bool, webidl_cb};
+use crate::webidl::core::v8_util::{priv_get_arr, priv_set_bool, webidl_cb};
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use super::dom_tokens_life::with_dom_tree_fast;
@@ -645,15 +645,24 @@ pub(crate) fn node_append_child_packed<'s>(
         return;
     }
     let c_is_elem = (cbrand & DOM_BRAND_ELEMENT) != 0;
-    let is_anc = pnid == cnid
-        || (c_is_elem
-            && with_dom_tree_fast(scope, |h| {
-                h.0.is_host_including_inclusive_ancestor(
+    let (is_anc, old_pid) = if pnid == cnid {
+        (true, -1)
+    } else {
+        with_dom_tree_fast(scope, |h| {
+            let anc = c_is_elem
+                && h.0.is_host_including_inclusive_ancestor(
                     diting_dom::NodeId::new(pnid as u32),
                     diting_dom::NodeId::new(cnid as u32),
-                )
-            })
-            .unwrap_or_else(|| is_host_including_inclusive_ancestor(scope, this, c)));
+                );
+            (anc, if anc { -1 } else { h.parent_node(cnid) })
+        })
+        .unwrap_or_else(|| {
+            (
+                c_is_elem && is_host_including_inclusive_ancestor(scope, this, c),
+                -1,
+            )
+        })
+    };
     if is_anc {
         throw_dom_in_node_realm(
             scope,
@@ -665,9 +674,8 @@ pub(crate) fn node_append_child_packed<'s>(
     }
     let global = scope.get_current_context().global(scope);
     let sr_arr = sr_slot_arr(scope, global);
-    if super::selection_text::has_live_ranges(scope, global)
-        && let Some(old_pid) =
-            with_dom_tree_fast(scope, |h| h.parent_node(cnid)).filter(|&p| p >= 0)
+    if old_pid >= 0
+        && super::domcore_scan::needs_pre_remove_for_child_fast(scope, global, sr_arr, cnid)
         && let Ok(old_p) = Local::<v8::Object>::try_from(wrap_nid_fast(scope, global, old_pid))
     {
         super::selection_text::adjust_ranges_for_pre_remove(scope, global, old_p, c, None);
@@ -879,7 +887,10 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
         };
     let has_iters = priv_get_arr(scope, global, b"diting#g:activeNodeIters")
         .is_some_and(|a| a.length() > 0);
-    let has_ranges = super::selection_text::has_live_ranges(scope, global);
+    let has_ranges = match c_nid_fast {
+        Some(cn) => super::domcore_scan::needs_pre_remove_for_child_fast(scope, global, sr_arr, cn),
+        None => super::selection_text::has_live_ranges(scope, global),
+    };
     let expected_parent_i = if let (Some(p_i), Some(_)) = (this_nid_fast, c_nid_fast)
         && !has_iters
         && !has_ranges
@@ -1200,18 +1211,28 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
     let out_ok = Local::<v8::Object>::try_from(out_scan).ok().filter(|o| {
         scan_bits_of(scope, *o).is_some() || get_prop(scope, *o, "e").is_some_and(|e| e.is_array())
     });
-    if let Some(sc) = out_ok {
-        let _ = priv_call(scope, global, b"diting#g:pruneRemovedFrames", &[sc.into()]);
+    if let Some(sc) = out_ok
+        && crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
+            scope,
+            onid.int32_value(scope),
+            None,
+        )
+    {
+        crate::webidl::iframe::iframe_registry::prune_removed_frames_direct(
+            scope, global, sr_arr, sc,
+        );
     }
-    let out_arg: Local<v8::Value> = out_ok
-        .map(|s| s.into())
-        .unwrap_or_else(|| v8::null(scope).into());
-    let _ = call_global(
-        scope,
-        global,
-        "__disconnectCustomElementsIn",
-        &[old_v, out_arg],
-    );
+    if super::domcore_scan::ce_ever_fast(scope, global) {
+        let out_arg: Local<v8::Value> = out_ok
+            .map(|s| s.into())
+            .unwrap_or_else(|| v8::null(scope).into());
+        let _ = call_global(
+            scope,
+            global,
+            "__disconnectCustomElementsIn",
+            &[old_v, out_arg],
+        );
+    }
     if let Some(sc) = out_ok
         && let Some(nd) = get_prop(scope, sc, "nd") {
             let _ = call_global(scope, global, "_namedDelta", &[nd]);
@@ -1275,7 +1296,7 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
     if is_style_elem_fast(scope, global, old_c) {
         crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, old_c);
     }
-    crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
+    super::domcore_scan::maybe_on_dialog_removed_subtree(scope, global);
     if scan_has_bit(scope, in_scan, 0x800) || scan_has_bit(scope, out_scan, 0x800) {
         crate::webidl::html::html_controls_sel::maybe_ask_select_reset(scope, global, this, Some(new_c));
     }
@@ -1416,42 +1437,11 @@ pub(crate) fn node_insert_before_direct<'s>(
         .map(|(id, _)| id)
         .or_else(|| nid_i32(scope, ref_o));
     if super::selection_text::has_live_ranges(scope, global) {
-        let old_p_opt = match nnid_i {
-            Some(id) => with_dom_tree_fast(scope, |h| h.parent_node(id))
-                .filter(|&p| p >= 0)
-                .and_then(|pid| {
-                    Local::<v8::Object>::try_from(wrap_nid_fast(scope, global, pid)).ok()
-                }),
-            None => get_prop(scope, n_o, "parentNode")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        let nnid_v: Local<v8::Value> = match nnid_i {
+            Some(id) => v8::Integer::new(scope, id).into(),
+            None => nid_val(scope, n_o),
         };
-        let this_has_ranges = p_nb
-            .map(|(id, _)| id)
-            .or_else(|| nid_i32(scope, this))
-            .is_some_and(|pid| super::selection_text::has_live_ranges_for_nid(scope, global, pid));
-        if old_p_opt.is_some() || this_has_ranges {
-            let mut ins_idx = if this_has_ranges {
-                super::range::rng_node_index(scope, global, ref_o)
-            } else {
-                0
-            };
-            if let Some(old_p) = old_p_opt {
-                let old_idx = super::range::rng_node_index(scope, global, n_o);
-                super::selection_text::adjust_ranges_for_pre_remove(
-                    scope,
-                    global,
-                    old_p,
-                    n_o,
-                    Some(old_idx),
-                );
-                if this_has_ranges && old_p.strict_equals(this.into()) && old_idx < ins_idx {
-                    ins_idx -= 1;
-                }
-            }
-            if this_has_ranges {
-                super::selection_text::adjust_ranges_for_insert(scope, global, this, ins_idx, 1);
-            }
-        }
+        pre_remove_for_move_or_insert(scope, global, this, n_o, nnid_v, Some(ref_o));
     }
     let this_kind = if this_is_elem {
         if this_brand != 0 {

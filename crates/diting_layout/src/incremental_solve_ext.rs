@@ -872,3 +872,73 @@ pub(super) fn insert_oof_show_child(
     }
     true
 }
+
+/// Clear all `PersistentLayoutSession` buffers in place while keeping bounded
+/// capacity warm across session resets (prevents `madvise` churn on large maps).
+impl super::PersistentLayoutSession {
+    pub(super) fn clear_keep_capacity(&mut self) {
+        const MAP_CAP: usize = 8192;
+        const VEC_CAP: usize = 8192;
+        drop(self.solved.take());
+        self.style_tree.clear();
+        self.dom_to_taffy.clear();
+        if self.dom_to_taffy.capacity() > MAP_CAP {
+            self.dom_to_taffy.shrink_to(1024);
+        }
+        self.collect_cache.clear();
+        if self.collect_cache.entries.capacity() > MAP_CAP {
+            self.collect_cache.entries.shrink_to(1024);
+        }
+        if self.collect_cache.prev_paint_order.capacity() > VEC_CAP {
+            self.collect_cache.prev_paint_order.shrink_to(1024);
+        }
+        if self.collect_cache.abs_by_node.capacity() > MAP_CAP {
+            self.collect_cache.abs_by_node.shrink_to(1024);
+        }
+        if self.collect_cache.kid_to_flattened.capacity() > MAP_CAP {
+            self.collect_cache.kid_to_flattened.shrink_to(1024);
+        }
+        self.output.rects.clear();
+        if self.output.rects.capacity() > MAP_CAP {
+            self.output.rects.shrink_to(1024);
+        }
+        self.output.paint_order.clear();
+        if self.output.paint_order.capacity() > VEC_CAP {
+            self.output.paint_order.shrink_to(1024);
+        }
+        self.output.local_geom.clear();
+        if self.output.local_geom.capacity() > MAP_CAP {
+            self.output.local_geom.shrink_to(1024);
+        }
+        self.output.dirty_visual_rects.clear();
+        if self.output.dirty_visual_rects.capacity() > VEC_CAP {
+            self.output.dirty_visual_rects.shrink_to(512);
+        }
+        self.output.text_ink_extent = (0.0, 0.0);
+        for v in [
+            &mut self.pending_dirty_layout,
+            &mut self.pending_dirty_paint,
+            &mut self.pending_pure_live_checks,
+            &mut self.pending_removed,
+            &mut self.last_override_dirty_doms,
+            &mut self.last_override_removed_doms,
+        ] {
+            v.clear();
+            if v.capacity() > VEC_CAP {
+                v.shrink_to(256);
+            }
+        }
+        self.cached_overrides.clear();
+        self.last_viewport = (0.0, 0.0);
+        self.last_style_rev = u64::MAX;
+        self.last_layout_rev = u64::MAX;
+        self.last_dom_tree_id = 0;
+        self.last_can_incremental_solve = false;
+        self.last_vp_scrollbar = diting_css::UsedScrollbar::default();
+        self.last_used_incremental_solve = false;
+        self.last_skipped_harvest = false;
+        self.last_size_changed = true;
+        self.pending_structural_change = false;
+        self.pending_full_rebuild = false;
+    }
+}

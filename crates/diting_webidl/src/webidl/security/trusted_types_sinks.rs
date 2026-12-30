@@ -134,6 +134,7 @@ webidl_cb!(
         };
         if let Some(html_s) = html_s_opt
             && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+                .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
             && nid >= 0
             && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
         {

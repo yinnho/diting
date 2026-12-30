@@ -5,16 +5,14 @@
 //! Split out of `htmlelem_svg_canvas_d2.rs` to stay under the 1,500-line cap.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_i32, idx_obj, idx_str_lossy, idx_u32, priv_get_arr, priv_set,
-    prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
-    webidl_cb,
+    as_arr, as_obj, idx_i32, idx_obj, idx_str_lossy, idx_u32, priv_get_arr, priv_set, prop_arr,
+    prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32, webidl_cb,
 };
 use v8::Local;
 
 use super::htmlelem_core::{def_own_hidden, mint_and_bind};
 use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{alloc_patch_slot, read_patch_slot};
 use crate::webidl::svg::svg_values::{
     el_get_attr, el_has_attr, el_rm_attr, el_set_attr, svg_dacc, svg_dmth, svg_throw_dom,
 };
@@ -22,11 +20,24 @@ use crate::webidl::svg::svg_values::{
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_dialog_open_get, cb_dialog_open_set, cb_dialog_ret_get, cb_dialog_ret_set,
     cb_dialog_closedby_get, cb_dialog_closedby_set, cb_dialog_show, cb_dialog_show_modal,
-    cb_dialog_close_mth, cb_dialog_timer_fire, cb_dialog_focus_guard, cb_hit_inert_target,
+    cb_dialog_close_mth, cb_dialog_timer_fire, cb_hit_inert_target,
 );
 
 static ANY_MODAL_DIALOG_EVER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static ANY_OPEN_CLOSEABLE_EVER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+pub(crate) fn has_any_modal_dialog_ever() -> bool {
+    ANY_MODAL_DIALOG_EVER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline(always)]
+pub(crate) fn has_any_open_closeable_or_modal_ever() -> bool {
+    ANY_OPEN_CLOSEABLE_EVER.load(std::sync::atomic::Ordering::Relaxed)
+        || ANY_MODAL_DIALOG_EVER.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 fn priv_arr_push_unique(
     scope: &mut v8::PinScope<'_, '_>,
@@ -117,6 +128,7 @@ pub(crate) fn push_open_closeable(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
+    ANY_OPEN_CLOSEABLE_EVER.store(true, std::sync::atomic::Ordering::Relaxed);
     priv_arr_push_unique(scope, global, b"diting#g:openCloseables", el);
 }
 
@@ -244,7 +256,17 @@ pub(crate) fn is_element_inert(
             cur = prop_obj(scope, o, "parentNode");
         }
     }
-    if !ANY_MODAL_DIALOG_EVER.load(std::sync::atomic::Ordering::Relaxed) {
+    is_element_inert_by_modal_dialog(scope, global, el)
+}
+
+/// Modal-dialog-only inertness check (when `[inert]` attributes were already
+/// checked in a fused `DomTree` walk).
+pub(crate) fn is_element_inert_by_modal_dialog(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    if !has_any_modal_dialog_ever() {
         return false;
     }
     let el_doc = get_prop(scope, el, "ownerDocument");
@@ -433,30 +455,6 @@ pub(crate) fn dialog_close_from_form(
 ) {
     dialog_close_impl(scope, global, dialog, result, true, None);
 }
-
-webidl_cb!(fn cb_dialog_focus_guard(scope, global, args) {
-    let this = args.this();
-    if is_element_inert(scope, global, this) {
-        // HTML §4.10.4: `label.focus()` forwards focus to its labeled control
-        // even when the `<label>` itself is inert, provided the control is not inert.
-        let is_label = get_prop(scope, this, "localName")
-            .and_then(|v| v.to_string(scope))
-            .is_some_and(|s| s.to_rust_string_lossy(scope) == "label");
-        if is_label && !el_has_attr(scope, this, "tabindex")
-            && let Some(ctrl) = prop_obj(scope, this, "control")
-                && !is_element_inert(scope, global, ctrl) {
-                    let _ = call_method(scope, ctrl, "focus", &[]);
-                }
-        return;
-    }
-    if let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) {
-        let mut fwd = Vec::with_capacity(args.length() as usize);
-        for i in 0..args.length() {
-            fwd.push(args.get(i));
-        }
-        let _ = orig.call(scope, this.into(), &fwd);
-    }
-});
 
 fn sync_modal_dialog_flag(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1458,30 +1456,7 @@ pub(crate) fn install_html_dialog(scope: &mut v8::PinScope<'_, '_>, global: Loca
             Some(m1.into()),
         );
     }
-    // Wrap focus() so inert elements and elements outside the top-most modal
-    // `<dialog>` cannot receive focus.
-    let fk = v8_str(scope, "focus");
-    for ctor_name in ["HTMLElement", "Element"] {
-        let Some(proto) = prop_obj(scope, global, ctor_name)
-            .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(as_obj)
-        else {
-            continue;
-        };
-        if !proto.has_own_property(scope, fk.into()).unwrap_or(false) {
-            continue;
-        }
-        let Some(orig_fn) = prop_fn(scope, proto, "focus") else {
-            continue;
-        };
-        let slot = alloc_patch_slot(scope, global, orig_fn.into());
-        let wrapped =
-            crate::webidl::dom::dom_wrap_sel::mk_fn(scope, cb_dialog_focus_guard, "focus", 0, slot);
-        let mut desc = v8::PropertyDescriptor::new_from_value_writable(wrapped.into(), true);
-        desc.set_enumerable(true);
-        desc.set_configurable(true);
-        let _ = proto.define_property(scope, fk.into(), &desc);
-        let _ = call_global(scope, global, "_markNative", &[wrapped.into()]);
-        break;
-    }
+    // Note: inert / modal-dialog focus guard now runs directly inside `cb_el_focus`
+    // (`domcore_elem_ext.rs`), eliminating the double-callback bounce on every
+    // `HTMLElement` / `SVGElement` / `MathMLElement` `.focus()` call.
 }

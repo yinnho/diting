@@ -1,5 +1,6 @@
 //! Specialized zero-`args.data()` `Node.prototype` element-fast-path getters
-//! and V8 152 Fast API (`build_fast`) bindings for `nodeType` and `isConnected`.
+//! backing both megamorphic/unoptimized calls and the slow paths of V8 158
+//! Fast API bindings (`FAST_NODE_TYPE_GET`, `FAST_NODE_IS_CONNECTED_GET`).
 
 use v8::{Local, ReturnValue};
 
@@ -72,11 +73,12 @@ fn nl_resolve_and_call_getter(
     }
 }
 
-// Non-void V8 Fast API registrations for `nodeType` and `isConnected` are
-// intentionally omitted: V8 152 aborts (`Builtin::kAbort(kUnsupportedDeopt)`)
-// on lazy deopt after any non-void Fast API call whose slow path invokes JS
-// getters. `cb_nl_node_type_get` and `cb_nl_is_connected_get` keep the fast
-// Rust DOM lookup inside regular lazy-deopt-safe V8 FunctionCallbacks.
+// V8 158 pure-native Fast API bindings (`FAST_NODE_TYPE_GET`,
+// `FAST_NODE_IS_CONNECTED_GET`) are registered in `dom_fast_api_extra.rs` and
+// wired in `nodelevel.rs` / `domcore_node.rs`. The callbacks below handle
+// megamorphic ICs (e.g. jQuery `elem.nodeType` across >4 element Maps) and
+// unoptimized calls; pure internal-field fast returns bypass both
+// `CallbackScope::init` and `guard_ffi_fn` (`catch_unwind` / TLS lookup).
 
 pub(crate) fn nodelevel_fast_external_refs() -> [RawCb; 10] {
     [
@@ -95,17 +97,40 @@ pub(crate) fn nodelevel_fast_external_refs() -> [RawCb; 10] {
 
 use crate::webidl::core::v8_util::webidl_cb;
 
-webidl_cb!(pub(crate) fn cb_nl_node_type_get(scope, args, mut rv) {
-    let this = args.this();
-    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this) {
+#[cold]
+#[inline(never)]
+fn cb_nl_resolve_slow(info: *const v8::FunctionCallbackInfo) {
+    // SAFETY: V8 invokes `FunctionCallback` entries with a valid, non-null
+    // `FunctionCallbackInfo` for the duration of the call.
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info);
+    // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
+    v8::callback_scope!(unsafe cb_scope, info);
+    let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
+    nl_resolve_and_call_getter(scope, args.this(), args.data(), &mut rv);
+}
+
+/// Zero-`CallbackScope`, zero-`catch_unwind` fast path for megamorphic
+/// `Node.prototype.nodeType` reads: checks the packed 3-field DOM brand
+/// directly and returns immediately without touching TLS or HandleScope.
+pub(crate) unsafe extern "C" fn cb_nl_node_type_get(info: *const v8::FunctionCallbackInfo) {
+    // SAFETY: V8 passes a valid non-null `FunctionCallbackInfo`; the fast path
+    // performs only non-panicking internal-field bit checks and `rv.set_int32`.
+    let info_ref = unsafe { &*info };
+    let parts = info_ref.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
+    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(args.this()) {
         let nt = crate::dom_wrapper::dom_brand_to_node_type(b);
         if nt != 0 {
+            let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info_ref);
             rv.set_int32(nt);
             return;
         }
     }
-    nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
-});
+    diting_runtime::op_reg::guard_ffi_fn(info, cb_nl_resolve_slow);
+}
 
 #[inline]
 fn cb_nl_rel_fast(
@@ -136,13 +161,51 @@ fn cb_nl_rel_fast(
     nl_resolve_and_call_getter(scope, this, args.data(), rv);
 }
 
-webidl_cb!(pub(crate) fn cb_nl_first_child_get(scope, args, mut rv) {
-    cb_nl_rel_fast(scope, &args, &mut rv, 0);
-});
+pub(crate) unsafe extern "C" fn cb_nl_first_child_get(info: *const v8::FunctionCallbackInfo) {
+    let info_ref = unsafe { &*info };
+    let parts = info_ref.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
+    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(args.this())
+        && (b & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT)) != 0
+    {
+        let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info_ref);
+        rv.set_null();
+        return;
+    }
+    fn inner(info: *const v8::FunctionCallbackInfo) {
+        let info = unsafe { &*info };
+        let parts = info.get_parts();
+        let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+        let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info);
+        v8::callback_scope!(unsafe cb_scope, info);
+        let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
+        cb_nl_rel_fast(scope, &args, &mut rv, 0);
+    }
+    diting_runtime::op_reg::guard_ffi_fn(info, inner);
+}
 
-webidl_cb!(pub(crate) fn cb_nl_last_child_get(scope, args, mut rv) {
-    cb_nl_rel_fast(scope, &args, &mut rv, 1);
-});
+pub(crate) unsafe extern "C" fn cb_nl_last_child_get(info: *const v8::FunctionCallbackInfo) {
+    let info_ref = unsafe { &*info };
+    let parts = info_ref.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
+    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(args.this())
+        && (b & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT)) != 0
+    {
+        let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info_ref);
+        rv.set_null();
+        return;
+    }
+    fn inner(info: *const v8::FunctionCallbackInfo) {
+        let info = unsafe { &*info };
+        let parts = info.get_parts();
+        let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+        let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info);
+        v8::callback_scope!(unsafe cb_scope, info);
+        let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
+        cb_nl_rel_fast(scope, &args, &mut rv, 1);
+    }
+    diting_runtime::op_reg::guard_ffi_fn(info, inner);
+}
 
 webidl_cb!(pub(crate) fn cb_nl_next_sibling_get(scope, args, mut rv) {
     let this = args.this();
@@ -253,23 +316,30 @@ webidl_cb!(pub(crate) fn cb_nl_is_connected_get(scope, args, mut rv) {
                 | crate::dom_wrapper::DOM_BRAND_TEXT
                 | crate::dom_wrapper::DOM_BRAND_COMMENT))
             != 0
-        && matches!(
+        && nid >= 0
+    {
+        if matches!(
             crate::dom_wrapper::cached_realm_doc_flags(scope),
             Some((0, _))
-        )
-        && let Some(res) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-            if h.is_connected(nid) {
-                Some(true)
-            } else if h.parent_node(nid) < 0 {
-                Some(false)
-            } else {
-                None
+        ) {
+            if let Some(res) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                if h.is_connected(nid) {
+                    Some(true)
+                } else if h.parent_node(nid) < 0 {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            {
+                rv.set_bool(res);
+                return;
             }
-        })
-        .flatten()
-    {
-        rv.set_bool(res);
-        return;
+        } else if let Some(res) = crate::dom_wrapper::iframe_fast_node_is_connected(scope, nid) {
+            rv.set_bool(res);
+            return;
+        }
     }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
@@ -291,10 +361,34 @@ webidl_cb!(pub(crate) fn cb_nl_text_content_get(scope, args, mut rv) {
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
 
-webidl_cb!(pub(crate) fn cb_nl_node_value_get(scope, args, mut rv) {
-    let this = args.this();
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
-        if (b & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT)) != 0
+pub(crate) unsafe extern "C" fn cb_nl_node_value_get(info: *const v8::FunctionCallbackInfo) {
+    let info_ref = unsafe { &*info };
+    let parts = info_ref.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
+    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(args.this())
+        && (b
+            & (crate::dom_wrapper::DOM_BRAND_ELEMENT
+                | crate::dom_wrapper::DOM_BRAND_DOCUMENT
+                | crate::dom_wrapper::DOM_BRAND_FRAGMENT
+                | crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT
+                | crate::dom_wrapper::DOM_BRAND_DOCTYPE))
+            != 0
+    {
+        let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info_ref);
+        rv.set_null();
+        return;
+    }
+    fn inner(info: *const v8::FunctionCallbackInfo) {
+        let info = unsafe { &*info };
+        let parts = info.get_parts();
+        let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+        let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info);
+        v8::callback_scope!(unsafe cb_scope, info);
+        let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
+        let this = args.this();
+        if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+            && (b & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
+                != 0
             && (b & crate::dom_wrapper::DOM_BRAND_CDATA) == 0
             && nid >= 0
             && let Some(s) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.text_content(nid))
@@ -302,17 +396,7 @@ webidl_cb!(pub(crate) fn cb_nl_node_value_get(scope, args, mut rv) {
             rv.set(v8_text_str(scope, &s).into());
             return;
         }
-        if (b
-            & (crate::dom_wrapper::DOM_BRAND_ELEMENT
-                | crate::dom_wrapper::DOM_BRAND_DOCUMENT
-                | crate::dom_wrapper::DOM_BRAND_FRAGMENT
-                | crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT
-                | crate::dom_wrapper::DOM_BRAND_DOCTYPE))
-            != 0
-        {
-            rv.set_null();
-            return;
-        }
+        nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
     }
-    nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
-});
+    diting_runtime::op_reg::guard_ffi_fn(info, inner);
+}

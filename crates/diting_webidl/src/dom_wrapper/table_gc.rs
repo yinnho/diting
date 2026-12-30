@@ -5,7 +5,46 @@
 
 #[path = "table_gc_fast.rs"]
 mod fast;
+pub(super) use fast::HotIframeTmplCache;
 pub(crate) use fast::{alloc_dom_node_from_template_ptr, resolve_fast_wrap_template};
+
+thread_local! {
+    static DEMOTE_FREE_POOL: RefCell<Vec<diting_dom::NodeId>> = const { RefCell::new(Vec::new()) };
+}
+
+struct PooledNodeIds(Vec<diting_dom::NodeId>);
+impl PooledNodeIds {
+    #[inline]
+    fn take(hint: usize) -> Self {
+        let mut v = DEMOTE_FREE_POOL
+            .try_with(|p| {
+                p.try_borrow_mut()
+                    .map(|mut b| std::mem::take(&mut *b))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if v.capacity() < hint {
+            v.reserve(hint);
+        }
+        Self(v)
+    }
+}
+impl Drop for PooledNodeIds {
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() > 8192 {
+            self.0.shrink_to(2048);
+        }
+        let buf = std::mem::take(&mut self.0);
+        let _ = DEMOTE_FREE_POOL.try_with(|p| {
+            if let Ok(mut b) = p.try_borrow_mut()
+                && b.capacity() < buf.capacity()
+            {
+                *b = buf;
+            }
+        });
+    }
+}
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -91,6 +130,7 @@ impl DomWrapperTable {
     pub(super) fn insert_iframe_root(&mut self, nid: i32) {
         self.iframe_roots.insert(nid);
         self.iframe_root_realms.remove(&nid);
+        self.hot_iframe_tmpls.get_mut().clear();
         self.single_iframe_root = if self.iframe_roots.len() == 1 {
             nid
         } else {
@@ -102,6 +142,7 @@ impl DomWrapperTable {
     pub(super) fn remove_iframe_root(&mut self, nid: i32) {
         if self.iframe_roots.remove(&nid) {
             self.iframe_root_realms.remove(&nid);
+            self.hot_iframe_tmpls.get_mut().clear();
             self.single_iframe_root = single_id_after_remove(&self.iframe_roots);
         }
     }
@@ -200,7 +241,7 @@ impl DomWrapperTable {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn resolve_hc_elem_template_ptr(
         &self,
         scope: &mut v8::PinScope<'_, '_>,
@@ -1067,7 +1108,12 @@ fn wrapper_demote_subtrees_inner(
                 .dom_core
                 .try_borrow()
                 .map_or(true, |c| c.mo_has_pending_records());
-        let mut roots_to_free: Vec<diting_dom::NodeId> = Vec::new();
+        let mut roots_to_free_pool = PooledNodeIds::take(if reclaim_now && !mo_busy {
+            roots.len().min(2048)
+        } else {
+            0
+        });
+        let roots_to_free = &mut roots_to_free_pool.0;
         let should_drain = {
             let mut t = st.dom_wrappers.borrow_mut();
             let pg = Rc::clone(&t.pending_gc);
@@ -1105,7 +1151,7 @@ fn wrapper_demote_subtrees_inner(
                         cap,
                         wrap_epoch,
                         attach_epoch,
-                        &mut roots_to_free,
+                        roots_to_free,
                         &mut u_guard,
                         &mut uw_guard,
                         &mut uwn_guard,
@@ -1139,7 +1185,7 @@ fn wrapper_demote_subtrees_inner(
                         wrap_epoch,
                         attach_epoch,
                         &mut cr_buf,
-                        &mut roots_to_free,
+                        roots_to_free,
                         &mut u_guard,
                         &mut uw_guard,
                         &mut uwn_guard,
@@ -1165,12 +1211,12 @@ fn wrapper_demote_subtrees_inner(
                     || t.has_pending_gc_auto())
         };
         if should_drain {
-            let _ = drain_pending_gc_for_state_with_extra(st, &mut roots_to_free);
+            let _ = drain_pending_gc_for_state_with_extra(st, roots_to_free);
             if !roots_to_free.is_empty() {
-                let _ = finish_bulk_free_and_cleanup(st, &dom, &roots_to_free);
+                let _ = finish_bulk_free_and_cleanup(st, &dom, roots_to_free);
             }
         } else if !roots_to_free.is_empty() {
-            let _ = finish_bulk_free_and_cleanup(st, &dom, &roots_to_free);
+            let _ = finish_bulk_free_and_cleanup(st, &dom, roots_to_free);
         }
         true
     });

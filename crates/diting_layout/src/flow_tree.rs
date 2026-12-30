@@ -53,10 +53,11 @@ impl<T> Chunked<T> {
         }
     }
     fn push(&mut self, t: T) -> usize {
-        if self.chunks.last().is_none_or(|c| c.len() == CHUNK) {
+        let ci = self.len / CHUNK;
+        if ci == self.chunks.len() {
             self.chunks.push(Vec::with_capacity(CHUNK));
         }
-        self.chunks.last_mut().expect("a chunk").push(t);
+        self.chunks[ci].push(t);
         self.len += 1;
         self.len - 1
     }
@@ -162,25 +163,6 @@ impl<C> FlowTree<C> {
     /// Size `node`'s max-content like its min-content (a table caption).
     pub fn mark_min_as_max(&mut self, node: NodeId) {
         self.min_as_max.insert(node);
-    }
-
-    /// Layout is done: free every node's result cache.
-    pub fn drop_caches(&mut self) {
-        if !self.caches.is_empty() {
-            for chunk in &mut self.nodes.chunks {
-                for n in chunk.iter_mut().flatten() {
-                    n.cache_idx = NO_CACHE;
-                }
-            }
-            self.caches = Vec::new();
-            self.free_caches.clear();
-        }
-    }
-
-    /// Number of currently allocated live Taffy layout cache entries.
-    #[inline]
-    pub fn live_cache_count(&self) -> usize {
-        self.caches.len().saturating_sub(self.free_caches.len())
     }
 
     pub fn enable_rounding(&mut self) {

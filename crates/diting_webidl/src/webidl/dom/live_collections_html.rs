@@ -15,6 +15,515 @@ use super::live_collections::{
 };
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 
+/// Resolved `DomTree` root for a live collection or fragment query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DomQueryRoot {
+    /// Walk `DomTree` starting at `nid` (testing `nid` itself iff `include_root`
+    /// is true, e.g. `_IframeDocument._root` where `<html>` is a descendant of `doc`).
+    Direct { nid: i32, include_root: bool },
+    /// Verified empty document (`_IframeDocument` with `_root == null`, no `_children`).
+    Empty,
+    /// Non-DomTree or custom-children owner: fall back to JS DOM traversal.
+    Fallback,
+}
+
+/// Resolve `owner` (main `Document`, `Element`, `DocumentFragment`, or
+/// `_IframeDocument` via `_root`) into a [`DomQueryRoot`] with zero JS getters.
+#[inline]
+pub(crate) fn resolve_dom_query_root(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: Local<'_, v8::Object>,
+) -> DomQueryRoot {
+    // fast-path: non-packed / proxy owners fall back to `dom_node_nid_and_brand(scope, owner)` below.
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(owner) {
+        if nid < 0 {
+            return DomQueryRoot::Fallback;
+        }
+        if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) == 0 {
+            return DomQueryRoot::Direct {
+                nid,
+                include_root: false,
+            };
+        }
+        let rk = crate::webidl::core::v8_util::istr(scope, b"_root");
+        if owner.has_own_property(scope, rk.into()) != Some(true) {
+            return DomQueryRoot::Direct {
+                nid,
+                include_root: false,
+            };
+        }
+    }
+    if !owner.is_proxy() {
+        let rk = crate::webidl::core::v8_util::istr(scope, b"_root");
+        if owner.has_own_property(scope, rk.into()) == Some(true) {
+            let ck = crate::webidl::core::v8_util::istr(scope, b"_children");
+            if owner.has_own_property(scope, ck.into()) == Some(true) {
+                return DomQueryRoot::Fallback;
+            }
+            let Some(rv) = owner.get(scope, rk.into()) else {
+                return DomQueryRoot::Fallback;
+            };
+            if rv.is_null_or_undefined() {
+                return DomQueryRoot::Empty;
+            }
+            let Some(ro) = as_obj(rv) else {
+                return DomQueryRoot::Fallback;
+            };
+            if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(ro)
+                .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, ro))
+                && nid >= 0
+            {
+                return DomQueryRoot::Direct {
+                    nid,
+                    include_root: true,
+                };
+            }
+            return DomQueryRoot::Fallback;
+        }
+    }
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner)
+        && nid >= 0
+    {
+        if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0
+            && get_prop(scope, owner, "_root").is_some_and(|v| !v.is_undefined())
+        {
+            return DomQueryRoot::Fallback;
+        }
+        return DomQueryRoot::Direct {
+            nid,
+            include_root: false,
+        };
+    }
+    DomQueryRoot::Fallback
+}
+
+/// Zero-stack-allocation stackless preorder traversal over a `DomReadView`
+/// subtree (testing `root_nid` itself iff `include_root` is true), calling
+/// `visit` for every matching `Element`.
+#[inline]
+fn walk_elements_opt_root_in_view(
+    rv: &diting_dom::tree::DomReadView<'_>,
+    root_nid: i32,
+    include_root: bool,
+    mut visit: impl FnMut(
+        diting_dom::NodeId,
+        &diting_dom::tree::Node,
+        &diting_dom::diting_html5ever::QualName,
+    ) -> bool,
+) -> Option<()> {
+    if root_nid < 0 {
+        return None;
+    }
+    let root = diting_dom::NodeId::new(root_nid as u32);
+    let root_node = rv.get(root)?;
+    if include_root
+        && let diting_dom::NodeData::Element { name, .. } = &root_node.data
+        && !visit(root, root_node, name)
+    {
+        return Some(());
+    }
+    let Some(mut cur) = root_node.first_child.filter(|&c| c != root) else {
+        return Some(());
+    };
+    while let Some(node) = rv.get(cur) {
+        if let diting_dom::NodeData::Element { name, .. } = &node.data
+            && !visit(cur, node, name)
+        {
+            return Some(());
+        }
+        if let Some(child) = node.first_child
+            && child != cur
+        {
+            cur = child;
+            continue;
+        }
+        if let Some(next) = node.next_sibling
+            && next != cur
+        {
+            cur = next;
+            continue;
+        }
+        let mut p = node.parent.filter(|&pid| pid != cur);
+        let mut resumed = false;
+        while let Some(pid) = p {
+            if pid == root {
+                break;
+            }
+            let Some(pn) = rv.get(pid) else {
+                break;
+            };
+            if let Some(next) = pn.next_sibling
+                && next != pid
+            {
+                cur = next;
+                resumed = true;
+                break;
+            }
+            p = pn.parent.filter(|&gp| gp != pid);
+        }
+        if !resumed {
+            break;
+        }
+    }
+    Some(())
+}
+
+/// Stackless preorder element NID collector supporting optional root inclusion
+/// (`include_root == true` for `_IframeDocument._root`).
+#[inline]
+pub(super) fn collect_nids_opt_root_stackless(
+    scope: &v8::PinScope<'_, '_>,
+    root_nid: i32,
+    include_root: bool,
+    mut pred: impl FnMut(&diting_dom::tree::Node, &diting_dom::diting_html5ever::QualName) -> bool,
+) -> Option<Vec<i32>> {
+    if root_nid < 0 {
+        return None;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let mut out = Vec::with_capacity(32);
+        walk_elements_opt_root_in_view(&rv, root_nid, include_root, |id, node, qn| {
+            if pred(node, qn) {
+                out.push(id.raw() as i32);
+            }
+            true
+        })?;
+        Some(out)
+    })
+    .flatten()
+}
+
+/// Zero-allocation stackless preorder element counter (zero `Vec`, zero V8
+/// Array, zero DOM wrappers) for live `NodeList` / `HTMLCollection` `.length`.
+#[inline]
+pub(super) fn count_nids_opt_root_stackless(
+    scope: &v8::PinScope<'_, '_>,
+    root_nid: i32,
+    include_root: bool,
+    mut pred: impl FnMut(&diting_dom::tree::Node, &diting_dom::diting_html5ever::QualName) -> bool,
+) -> Option<u32> {
+    if root_nid < 0 {
+        return None;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let mut count = 0u32;
+        walk_elements_opt_root_in_view(&rv, root_nid, include_root, |_, node, qn| {
+            if pred(node, qn) {
+                count = count.saturating_add(1);
+            }
+            true
+        })?;
+        Some(count)
+    })
+    .flatten()
+}
+
+/// Pure-Rust zero-V8-array counter for `document.getElementsByName(name).length`
+/// across both main `Document` and `_IframeDocument` subtrees.
+pub(super) fn count_elements_by_name_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+    want_name: &str,
+) -> Option<u32> {
+    if crate::dom_wrapper::has_surrogate_attrs(scope) {
+        return None;
+    }
+    match resolve_dom_query_root(scope, owner) {
+        DomQueryRoot::Empty => Some(0),
+        DomQueryRoot::Fallback => None,
+        DomQueryRoot::Direct { nid, include_root } => {
+            let is_main = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.is_connected(nid))
+                == Some(true);
+            let filter = if is_main {
+                super::domcore_elem_query::parser_script_filter(scope, global)
+            } else {
+                None
+            };
+            if let Some((ceil, map_v)) = filter {
+                let ids = collect_nids_opt_root_stackless(scope, nid, include_root, |node, el| {
+                    el.ns == diting_dom::diting_html5ever::ns!(html)
+                        && node.get_attribute("name") == Some(want_name)
+                })?;
+                let mut count = 0u32;
+                for id in ids {
+                    let iv: Local<v8::Value> = v8::Integer::new(scope, id).into();
+                    if !super::domcore_elem_query::parser_map_idx(scope, map_v, iv)
+                        .is_some_and(|idx| idx > ceil)
+                    {
+                        count += 1;
+                    }
+                }
+                return Some(count);
+            }
+            count_nids_opt_root_stackless(scope, nid, include_root, |node, el| {
+                el.ns == diting_dom::diting_html5ever::ns!(html)
+                    && node.get_attribute("name") == Some(want_name)
+            })
+        }
+    }
+}
+
+/// Pure-Rust stackless element collector for `document.getElementsByName(name)`
+/// across both main `Document` and `_IframeDocument` subtrees (wraps ONLY matches).
+pub(super) fn collect_elements_by_name_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+    want_name: &str,
+) -> Option<Vec<Local<'s, v8::Value>>> {
+    if crate::dom_wrapper::has_surrogate_attrs(scope) {
+        return None;
+    }
+    match resolve_dom_query_root(scope, owner) {
+        DomQueryRoot::Empty => Some(Vec::new()),
+        DomQueryRoot::Fallback => None,
+        DomQueryRoot::Direct { nid, include_root } => {
+            let ids = collect_nids_opt_root_stackless(scope, nid, include_root, |node, el| {
+                el.ns == diting_dom::diting_html5ever::ns!(html)
+                    && node.get_attribute("name") == Some(want_name)
+            })?;
+            if ids.is_empty() {
+                return Some(Vec::new());
+            }
+            let is_main = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.is_connected(nid))
+                == Some(true);
+            let filter = if is_main {
+                super::domcore_elem_query::parser_script_filter(scope, global)
+            } else {
+                None
+            };
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some((ceil, map_v)) = filter {
+                    let iv: Local<v8::Value> = v8::Integer::new(scope, id).into();
+                    if super::domcore_elem_query::parser_map_idx(scope, map_v, iv)
+                        .is_some_and(|idx| idx > ceil)
+                    {
+                        continue;
+                    }
+                }
+                let w = wrap_nid_fast(scope, global, id);
+                if w.is_object() {
+                    out.push(w);
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
+#[inline]
+fn is_std_labelable_html(
+    node: &diting_dom::tree::Node,
+    qn: &diting_dom::diting_html5ever::QualName,
+) -> Option<bool> {
+    if qn.ns != diting_dom::diting_html5ever::ns!(html) {
+        return Some(false);
+    }
+    let local = qn.local.as_str();
+    if local.contains('-') {
+        return None;
+    }
+    Some(match local {
+        "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
+        "input" => node
+            .get_attribute("type")
+            .is_none_or(|t| !t.eq_ignore_ascii_case("hidden")),
+        _ => false,
+    })
+}
+
+/// Pure-Rust zero-V8-array counter for `control.labels.length` (`NL_KIND_LABELS`)
+/// for standard HTML controls when no shadow roots, surrogate attrs, or custom
+/// FACE elements are involved.
+pub(super) fn count_ctrl_labels_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: Local<'_, v8::Object>,
+) -> Option<u32> {
+    if crate::dom_wrapper::has_surrogate_attrs(scope) {
+        return None;
+    }
+    // fast-path: falls back to proxy-unwrapping `dom_node_nid_and_brand(scope, owner)`.
+    let (owner_nid, brand) = crate::dom_wrapper::dom_node_nid_and_brand_fast(owner)
+        .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, owner))?;
+    if owner_nid < 0 || (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+        return None;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let dom = h.0;
+        let rv = dom.read_view();
+        if rv.has_shadow_roots() {
+            return None;
+        }
+        let oid = diting_dom::NodeId::new(owner_nid as u32);
+        let owner_node = rv.get(oid)?;
+        let diting_dom::NodeData::Element { name: oqn, .. } = &owner_node.data else {
+            return Some(0);
+        };
+        if !is_std_labelable_html(owner_node, oqn)? {
+            return Some(0);
+        }
+        // Walk up to tree root while recording ancestor `<label>` nodes.
+        let mut root_id = oid;
+        let mut anc_labels: Vec<diting_dom::NodeId> = Vec::new();
+        while let Some(p) = rv.get(root_id).and_then(|n| n.parent) {
+            if p == root_id {
+                break;
+            }
+            if let Some(pn) = rv.get(p)
+                && let diting_dom::NodeData::Element { name, .. } = &pn.data
+                && name.ns == diting_dom::diting_html5ever::ns!(html)
+                && name.local.as_str() == "label"
+            {
+                anc_labels.push(p);
+            }
+            root_id = p;
+        }
+        let owner_id_attr = owner_node.get_attribute("id").filter(|s| !s.is_empty());
+        let is_in_doc = root_id == rv.document() || dom.is_subdoc_root(root_id);
+        let first_for_id = if let Some(id_str) = owner_id_attr
+            && is_in_doc
+        {
+            if root_id == rv.document() {
+                dom.get_element_by_id(id_str) == Some(oid)
+            } else {
+                let root_matches = rv
+                    .get(root_id)
+                    .is_some_and(|n| n.get_attribute("id") == Some(id_str));
+                if root_matches {
+                    root_id == oid
+                } else {
+                    dom.get_descendant_by_id_within(root_id, id_str) == Some(oid)
+                }
+            }
+        } else {
+            false
+        };
+        let mut count = 0u32;
+        let mut aborted = false;
+        // 1. Check ancestor `<label>`s without a `for` attribute.
+        for &lbl_id in &anc_labels {
+            let Some(lbl_node) = rv.get(lbl_id) else {
+                continue;
+            };
+            if lbl_node.get_attribute("for").is_some() {
+                continue;
+            }
+            let mut first_hit: Option<diting_dom::NodeId> = None;
+            walk_elements_opt_root_in_view(&rv, lbl_id.raw() as i32, false, |id, node, qn| {
+                match is_std_labelable_html(node, qn) {
+                    Some(true) => {
+                        first_hit = Some(id);
+                        false
+                    }
+                    Some(false) => true,
+                    None => {
+                        aborted = true;
+                        false
+                    }
+                }
+            });
+            if aborted {
+                return None;
+            }
+            if first_hit == Some(oid) {
+                count = count.saturating_add(1);
+            }
+        }
+        // 2. When `owner` has a unique `id` in its document, count `<label for="id">`.
+        if first_for_id && let Some(id_str) = owner_id_attr {
+            let include_root = root_id != rv.document();
+            walk_elements_opt_root_in_view(
+                &rv,
+                root_id.raw() as i32,
+                include_root,
+                |_, node, qn| {
+                    if qn.ns == diting_dom::diting_html5ever::ns!(html)
+                        && qn.local.as_str() == "label"
+                        && node.get_attribute("for") == Some(id_str)
+                    {
+                        count = count.saturating_add(1);
+                    }
+                    true
+                },
+            );
+        }
+        Some(count)
+    })
+    .flatten()
+}
+
+/// Pure-Rust fragment target lookup (`#id` or `<a name="...">` / `[name="..."]`)
+/// directly on `DomTree` with zero `v8::Object::Get`, zero `NodeList` allocation,
+/// and zero DOM wrapper minting on SPA hash-route misses (`#/active`, `#/completed`).
+pub(crate) fn find_fragment_target_nid_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    frag: &str,
+) -> Option<Result<i32, ()>> {
+    if doc.is_proxy() || crate::dom_wrapper::has_surrogate_attrs(scope) {
+        return None;
+    }
+    let gebi = crate::webidl::core::v8_util::istr(scope, b"getElementById");
+    let gebn = crate::webidl::core::v8_util::istr(scope, b"getElementsByName");
+    if doc.has_own_property(scope, gebi.into()) == Some(true)
+        || doc.has_own_property(scope, gebn.into()) == Some(true)
+    {
+        return None;
+    }
+    let (root_nid, include_root) = match resolve_dom_query_root(scope, doc) {
+        DomQueryRoot::Empty => return Some(Err(())),
+        DomQueryRoot::Fallback => return None,
+        DomQueryRoot::Direct { nid, include_root } => (nid, include_root),
+    };
+    let found = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let dom = h.0;
+        let rid = diting_dom::NodeId::new(root_nid as u32);
+        let by_id = if !include_root && rid == dom.document() {
+            dom.get_element_by_id(frag)
+        } else {
+            let root_hit = include_root
+                && dom
+                    .with_node(rid, |n| n.get_attribute("id") == Some(frag))
+                    .unwrap_or(false);
+            if root_hit {
+                Some(rid)
+            } else {
+                dom.get_descendant_by_id_within(rid, frag)
+            }
+        };
+        if let Some(id) = by_id {
+            return Some(id.raw() as i32);
+        }
+        let rv = dom.read_view();
+        let mut first_a: Option<i32> = None;
+        let mut first_any: Option<i32> = None;
+        walk_elements_opt_root_in_view(&rv, root_nid, include_root, |id, node, qn| {
+            if qn.ns == diting_dom::diting_html5ever::ns!(html)
+                && node.get_attribute("name") == Some(frag)
+            {
+                let raw = id.raw() as i32;
+                if qn.local.as_str() == "a" {
+                    first_a = Some(raw);
+                    return false;
+                }
+                if first_any.is_none() {
+                    first_any = Some(raw);
+                }
+            }
+            true
+        });
+        first_a.or(first_any)
+    })?;
+    Some(match found {
+        Some(nid) => Ok(nid),
+        None => Err(()),
+    })
+}
+
 /// Returns `Some(root_nid)` when `root` is directly backed by the main `DomTree`
 /// (not a JS-fabricated `_IframeDocument` / `DOMParser` document carrying `_root`).
 #[inline]
