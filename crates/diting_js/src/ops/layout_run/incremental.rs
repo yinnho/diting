@@ -31,7 +31,7 @@ use super::super::dom_style_custom::{
     parse_clip_path_inset, style_has_bailout_transform, style_padding_sides_px,
 };
 #[cfg(feature = "screenshot")]
-use super::super::hit_test::{flat_parent, is_in_viewport_fixed_subtree, sticky_shifts};
+use super::super::hit_test::{is_in_viewport_fixed_subtree, sticky_shifts};
 #[cfg(feature = "screenshot")]
 use super::ensure_layout_run;
 #[cfg(feature = "screenshot")]
@@ -64,13 +64,23 @@ pub(crate) fn subtree_doc_root(dom: &DomTree, nid: NodeId) -> NodeId {
 // ============================================================================
 
 #[cfg(feature = "screenshot")]
+#[inline(always)]
+fn clean_coord_fast(v: f64) -> f64 {
+    if v.fract() == 0.0 && v.is_finite() {
+        if v == 0.0 { 0.0 } else { v }
+    } else {
+        clean_f32_coord(v)
+    }
+}
+
+#[cfg(feature = "screenshot")]
 #[inline]
 fn clean_rect4(r: [f64; 4]) -> [f64; 4] {
     [
-        clean_f32_coord(r[0]),
-        clean_f32_coord(r[1]),
-        clean_f32_coord(r[2]),
-        clean_f32_coord(r[3]),
+        clean_coord_fast(r[0]),
+        clean_coord_fast(r[1]),
+        clean_coord_fast(r[2]),
+        clean_coord_fast(r[3]),
     ]
 }
 
@@ -99,11 +109,41 @@ fn parse_margin_px(raw: &str, vw: f64, vh: f64) -> (f64, f64, f64, f64) {
 }
 
 #[cfg(feature = "screenshot")]
-fn is_unslotted_light_child(dom: &DomTree, id: NodeId) -> bool {
-    let Some(p) = dom.with_node(id, |n| n.parent).flatten() else {
+#[inline]
+fn is_unslotted_light_child_view(view: &diting_dom::DomReadView<'_>, id: NodeId) -> bool {
+    if !view.has_shadow_roots() {
+        return false;
+    }
+    let Some(p) = view.get(id).and_then(|n| n.parent) else {
         return false;
     };
-    dom.shadow_root(p).is_some() && dom.assigned_slot(id).is_none()
+    view.shadow_root(p).is_some() && view.assigned_slot(id).is_none()
+}
+
+#[cfg(feature = "screenshot")]
+#[inline]
+fn flat_elem_parent_within_view(
+    view: &diting_dom::DomReadView<'_>,
+    has_shadows: bool,
+    id: NodeId,
+    doc_root: NodeId,
+) -> Option<NodeId> {
+    if id == doc_root {
+        return None;
+    }
+    let next = if has_shadows {
+        view.flat_parent(id)?
+    } else {
+        view.get(id)?.parent?
+    };
+    if next == doc_root && doc_root == view.document() {
+        return None;
+    }
+    if view.get(next).is_some_and(|n| n.is_element()) {
+        Some(next)
+    } else {
+        None
+    }
 }
 
 #[cfg(feature = "screenshot")]
@@ -112,24 +152,14 @@ pub(crate) fn flat_elem_parent_within(
     id: NodeId,
     doc_root: NodeId,
 ) -> Option<NodeId> {
-    if id == doc_root {
-        return None;
-    }
-    let next = flat_parent(dom, id)?;
-    if next == doc_root && doc_root == dom.document() {
-        return None;
-    }
-    if dom.with_node(next, |n| n.is_element()).unwrap_or(false) {
-        Some(next)
-    } else {
-        None
-    }
+    let view = dom.read_view();
+    flat_elem_parent_within_view(&view, view.has_shadow_roots(), id, doc_root)
 }
 
-/// Step one link up the CSS containing-block chain within `doc_root`.
 #[cfg(feature = "screenshot")]
-pub(crate) fn cb_parent_rust<S: StyleMapView + ?Sized>(
-    dom: &DomTree,
+fn cb_parent_rust_view<S: StyleMapView + ?Sized>(
+    view: &diting_dom::DomReadView<'_>,
+    has_shadows: bool,
     styles: &S,
     el: NodeId,
     doc_root: NodeId,
@@ -140,9 +170,9 @@ pub(crate) fn cb_parent_rust<S: StyleMapView + ?Sized>(
     let is_abs = pos == Some(PositionMode::Absolute);
     let is_fix = pos == Some(PositionMode::Fixed);
     if !is_abs && !is_fix && !skip_display_contents {
-        return flat_elem_parent_within(dom, el, doc_root);
+        return flat_elem_parent_within_view(view, has_shadows, el, doc_root);
     }
-    let mut cur = flat_elem_parent_within(dom, el, doc_root);
+    let mut cur = flat_elem_parent_within_view(view, has_shadows, el, doc_root);
     for _ in 0..4096 {
         let anc = cur?;
         let ast = styles.get_style(&anc)?;
@@ -157,14 +187,37 @@ pub(crate) fn cb_parent_rust<S: StyleMapView + ?Sized>(
                 return Some(anc);
             }
         }
-        cur = flat_elem_parent_within(dom, anc, doc_root);
+        cur = flat_elem_parent_within_view(view, has_shadows, anc, doc_root);
     }
     None
 }
 
+/// Step one link up the CSS containing-block chain within `doc_root`.
 #[cfg(feature = "screenshot")]
-pub(crate) fn has_display_none_memo<S: StyleMapView + ?Sized>(
+pub(crate) fn cb_parent_rust<S: StyleMapView + ?Sized>(
     dom: &DomTree,
+    styles: &S,
+    el: NodeId,
+    doc_root: NodeId,
+    skip_display_contents: bool,
+    include_preserve_3d: bool,
+) -> Option<NodeId> {
+    let view = dom.read_view();
+    cb_parent_rust_view(
+        &view,
+        view.has_shadow_roots(),
+        styles,
+        el,
+        doc_root,
+        skip_display_contents,
+        include_preserve_3d,
+    )
+}
+
+#[cfg(feature = "screenshot")]
+fn has_display_none_memo_view<S: StyleMapView + ?Sized>(
+    view: &diting_dom::DomReadView<'_>,
+    has_shadows: bool,
     styles: &S,
     doc_root: NodeId,
     nid: NodeId,
@@ -181,7 +234,7 @@ pub(crate) fn has_display_none_memo<S: StyleMapView + ?Sized>(
             res = cached;
             break;
         }
-        if is_unslotted_light_child(dom, id) {
+        if has_shadows && is_unslotted_light_child_view(view, id) {
             res = None;
             break;
         }
@@ -194,12 +247,24 @@ pub(crate) fn has_display_none_memo<S: StyleMapView + ?Sized>(
             res = Some(true);
             break;
         }
-        cur = flat_elem_parent_within(dom, id, doc_root);
+        cur = flat_elem_parent_within_view(view, has_shadows, id, doc_root);
     }
     for id in visited {
         memo.insert(id, res);
     }
     res
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn has_display_none_memo<S: StyleMapView + ?Sized>(
+    dom: &DomTree,
+    styles: &S,
+    doc_root: NodeId,
+    nid: NodeId,
+    memo: &mut FxHashMap<NodeId, Option<bool>>,
+) -> Option<bool> {
+    let view = dom.read_view();
+    has_display_none_memo_view(&view, view.has_shadow_roots(), styles, doc_root, nid, memo)
 }
 
 #[cfg(feature = "screenshot")]
@@ -462,8 +527,10 @@ fn mark_chain_bailout(
 
 #[cfg(feature = "screenshot")]
 #[allow(clippy::too_many_arguments)]
-fn eval_ancestor_chain_clip_rust<S: StyleMapView + ?Sized>(
+fn eval_ancestor_chain_clip_rust_view<S: StyleMapView + ?Sized>(
     dom: &DomTree,
+    view: &diting_dom::DomReadView<'_>,
+    has_shadows: bool,
     styles: &S,
     doc_root: NodeId,
     html_root: Option<NodeId>,
@@ -501,7 +568,7 @@ fn eval_ancestor_chain_clip_rust<S: StyleMapView + ?Sized>(
             }
         }
         if body_propagates && Some(anc) == body_node {
-            cur = cb_parent_rust(dom, styles, anc, doc_root, false, false);
+            cur = cb_parent_rust_view(view, has_shadows, styles, anc, doc_root, false, false);
             continue;
         }
         let Some(ast) = styles.get_style(&anc) else {
@@ -538,7 +605,7 @@ fn eval_ancestor_chain_clip_rust<S: StyleMapView + ?Sized>(
         if stop_fixed {
             break;
         }
-        cur = cb_parent_rust(dom, styles, anc, doc_root, false, false);
+        cur = cb_parent_rust_view(view, has_shadows, styles, anc, doc_root, false, false);
     }
     let mut acc = base;
     for (anc_id, (cx0, cy0, cx1, cy1)) in steps.into_iter().rev() {
@@ -554,8 +621,44 @@ fn eval_ancestor_chain_clip_rust<S: StyleMapView + ?Sized>(
 }
 
 #[cfg(feature = "screenshot")]
-fn is_in_cb_chain_rust<S: StyleMapView + ?Sized>(
+#[allow(clippy::too_many_arguments)]
+fn eval_ancestor_chain_clip_rust<S: StyleMapView + ?Sized>(
     dom: &DomTree,
+    styles: &S,
+    doc_root: NodeId,
+    html_root: Option<NodeId>,
+    body_node: Option<NodeId>,
+    body_propagates: bool,
+    stop_el: Option<NodeId>,
+    scroll_margin: &str,
+    has_nonzero_sm: bool,
+    start_anc: NodeId,
+    vp_rect_of: &dyn Fn(NodeId) -> [f64; 4],
+    memo: &mut FxHashMap<NodeId, ChainClipMemo>,
+) -> ChainClipMemo {
+    let view = dom.read_view();
+    eval_ancestor_chain_clip_rust_view(
+        dom,
+        &view,
+        view.has_shadow_roots(),
+        styles,
+        doc_root,
+        html_root,
+        body_node,
+        body_propagates,
+        stop_el,
+        scroll_margin,
+        has_nonzero_sm,
+        start_anc,
+        vp_rect_of,
+        memo,
+    )
+}
+
+#[cfg(feature = "screenshot")]
+fn is_in_cb_chain_rust_view<S: StyleMapView + ?Sized>(
+    view: &diting_dom::DomReadView<'_>,
+    has_shadows: bool,
     styles: &S,
     doc_root: NodeId,
     target: NodeId,
@@ -564,7 +667,7 @@ fn is_in_cb_chain_rust<S: StyleMapView + ?Sized>(
     if target == ancestor {
         return false;
     }
-    let mut cur = cb_parent_rust(dom, styles, target, doc_root, false, false);
+    let mut cur = cb_parent_rust_view(view, has_shadows, styles, target, doc_root, false, false);
     for _ in 0..4096 {
         let Some(cb) = cur else {
             return false;
@@ -572,26 +675,28 @@ fn is_in_cb_chain_rust<S: StyleMapView + ?Sized>(
         if cb == ancestor {
             return true;
         }
-        cur = cb_parent_rust(dom, styles, cb, doc_root, false, false);
+        cur = cb_parent_rust_view(view, has_shadows, styles, cb, doc_root, false, false);
     }
     false
 }
 
 #[cfg(feature = "screenshot")]
-fn target_needs_js_fallback(dom: &DomTree, id: NodeId, html_root: Option<NodeId>) -> bool {
-    if Some(id) == html_root {
-        return true;
-    }
-    dom.with_node(id, |n| {
-        let Some(e) = n.as_element() else {
-            return true;
-        };
-        e.ns == diting_html5ever::ns!(svg)
-            || e.local.as_str().eq_ignore_ascii_case("option")
-            || e.local.as_str().eq_ignore_ascii_case("body")
-            || e.local.as_str().eq_ignore_ascii_case("html")
-    })
-    .unwrap_or(true)
+fn is_in_cb_chain_rust<S: StyleMapView + ?Sized>(
+    dom: &DomTree,
+    styles: &S,
+    doc_root: NodeId,
+    target: NodeId,
+    ancestor: NodeId,
+) -> bool {
+    let view = dom.read_view();
+    is_in_cb_chain_rust_view(
+        &view,
+        view.has_shadow_roots(),
+        styles,
+        doc_root,
+        target,
+        ancestor,
+    )
 }
 
 #[cfg(feature = "screenshot")]
@@ -677,6 +782,11 @@ fn eval_batch_targets_in_doc<R: RectMapView + ?Sized, S: StyleMapView + ?Sized>(
             .and_then(|hr| styles.get_style(&hr))
             .is_none_or(|hs| hs.resolved_overflow() == (Overflow::Visible, Overflow::Visible));
     let has_nonzero_sm = !scroll_margin.is_empty() && scroll_margin != "0px 0px 0px 0px";
+    let view = dom.read_view();
+    let has_shadows = view.has_shadow_roots();
+    let is_main_doc = doc_root == view.document();
+    let mut root_memo: FxHashMap<NodeId, NodeId> = FxHashMap::default();
+    let mut root_trail: Vec<NodeId> = Vec::with_capacity(16);
     let mut dn_memo: FxHashMap<NodeId, Option<bool>> = FxHashMap::default();
     let mut chain_memo: FxHashMap<NodeId, ChainClipMemo> = FxHashMap::default();
     let mut out = Vec::with_capacity(target_nids.len());
@@ -686,17 +796,54 @@ fn eval_batch_targets_in_doc<R: RectMapView + ?Sized, S: StyleMapView + ?Sized>(
             continue;
         }
         let nid = NodeId::new(raw_nid as u32);
-        if doc_root == dom.document() {
-            if !dom.is_connected(nid) {
+        if is_main_doc {
+            if !view.is_connected(nid) {
                 continue;
             }
-        } else if subtree_doc_root(dom, nid) != doc_root {
+        } else {
+            root_trail.clear();
+            let mut cur = nid;
+            let resolved = loop {
+                if let Some(&r) = root_memo.get(&cur) {
+                    break r;
+                }
+                root_trail.push(cur);
+                if cur == doc_root || root_trail.len() > 4096 {
+                    break cur;
+                }
+                if let Some(p) = view.get(cur).and_then(|n| n.parent) {
+                    cur = p;
+                    continue;
+                }
+                if has_shadows && let Some(host) = view.shadow_host(cur) {
+                    cur = host;
+                    continue;
+                }
+                break cur;
+            };
+            for &a in &root_trail {
+                root_memo.insert(a, resolved);
+            }
+            if resolved != doc_root {
+                continue;
+            }
+        }
+        if Some(nid) == html_root
+            || view.get(nid).is_none_or(|n| {
+                let Some(e) = n.as_element() else {
+                    return true;
+                };
+                e.ns == diting_html5ever::ns!(svg)
+                    || e.local.as_str().eq_ignore_ascii_case("option")
+                    || e.local.as_str().eq_ignore_ascii_case("body")
+                    || e.local.as_str().eq_ignore_ascii_case("html")
+            })
+        {
             continue;
         }
-        if target_needs_js_fallback(dom, nid, html_root) {
-            continue;
-        }
-        let Some(has_dn) = has_display_none_memo(dom, styles, doc_root, nid, &mut dn_memo) else {
+        let Some(has_dn) =
+            has_display_none_memo_view(&view, has_shadows, styles, doc_root, nid, &mut dn_memo)
+        else {
             continue;
         };
         if has_dn {
@@ -720,7 +867,7 @@ fn eval_batch_targets_in_doc<R: RectMapView + ?Sized, S: StyleMapView + ?Sized>(
         }
         let [rx, ry, rw, rh] = vp_rect_of(nid);
         if let Some(r_el) = root_el
-            && !is_in_cb_chain_rust(dom, styles, doc_root, nid, r_el)
+            && !is_in_cb_chain_rust_view(&view, has_shadows, styles, doc_root, nid, r_el)
         {
             out.push(io_empty_result(
                 raw_nid,
@@ -754,10 +901,13 @@ fn eval_batch_targets_in_doc<R: RectMapView + ?Sized, S: StyleMapView + ?Sized>(
 
         let pos_fixed = tstyle.position == Some(PositionMode::Fixed);
         if (!pos_fixed || root_el.is_some())
-            && let Some(first_anc) = cb_parent_rust(dom, styles, nid, doc_root, false, false)
+            && let Some(first_anc) =
+                cb_parent_rust_view(&view, has_shadows, styles, nid, doc_root, false, false)
         {
-            match eval_ancestor_chain_clip_rust(
+            match eval_ancestor_chain_clip_rust_view(
                 dom,
+                &view,
+                has_shadows,
                 styles,
                 doc_root,
                 html_root,

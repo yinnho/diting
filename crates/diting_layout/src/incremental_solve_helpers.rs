@@ -206,7 +206,7 @@ pub(crate) fn collect_taffy_subtree(
 
 pub(crate) fn collect_dom_layout_dirty_nodes(tree: &DomTree, root: NodeId, out: &mut Vec<NodeId>) {
     let view = tree.read_view();
-    let has_shadows = tree.subtree_has_shadow_roots(root);
+    let has_shadows = view.has_shadow_roots() && tree.subtree_has_shadow_roots(root);
     let (mut stack, cap, mut steps) = (
         vec![root],
         view.node_slot_count().saturating_add(16),
@@ -214,14 +214,14 @@ pub(crate) fn collect_dom_layout_dirty_nodes(tree: &DomTree, root: NodeId, out: 
     );
     while let Some(nid) = stack.pop() {
         steps += 1;
-        let bits = tree.dirty_bits(nid);
+        let bits = view.dirty_bits(nid);
         if steps > cap || (bits & DIRTY_LAYOUT_MASK) == 0 {
             continue;
         }
         if (bits & DIRTY_LAYOUT_SELF) != 0 {
             if view.get(nid).is_some_and(|n| n.is_element()) {
                 out.push(nid);
-            } else if has_shadows && let Some(host) = tree.shadow_host(nid) {
+            } else if has_shadows && let Some(host) = view.shadow_host(nid) {
                 // Direct child mutation on a ShadowRoot stamps DIRTY_LAYOUT_SELF
                 // on the ShadowRoot DocumentFragment; lift it to its shadow host.
                 out.push(host);
@@ -231,14 +231,14 @@ pub(crate) fn collect_dom_layout_dirty_nodes(tree: &DomTree, root: NodeId, out: 
             continue;
         }
         if has_shadows
-            && let Some(sr) = tree.shadow_root(nid)
-            && (tree.dirty_bits(sr) & DIRTY_LAYOUT_MASK) != 0
+            && let Some(sr) = view.shadow_root(nid)
+            && (view.dirty_bits(sr) & DIRTY_LAYOUT_MASK) != 0
         {
             stack.push(sr);
         }
         let mut child = view.get(nid).and_then(|n| n.first_child);
         while let Some(cid) = child {
-            if (tree.dirty_bits(cid) & DIRTY_LAYOUT_MASK) != 0 {
+            if (view.dirty_bits(cid) & DIRTY_LAYOUT_MASK) != 0 {
                 stack.push(cid);
             }
             child = view.get(cid).and_then(|n| n.next_sibling);
@@ -256,63 +256,9 @@ pub(crate) fn parent_of(tree: &DomTree, id: NodeId) -> Option<NodeId> {
 /// - A light child of a shadow host follows its assigned `<slot>` (or falls
 ///   back to the host itself if unslotted so splice lifting rebuilds the host).
 /// - A `<slot>` child climbs past `<slot>` (which generates no Taffy box).
+#[inline]
 pub(crate) fn composed_parent_of(tree: &DomTree, id: NodeId) -> Option<NodeId> {
-    let mut child = id;
-    let cap = tree.node_slot_count().saturating_add(16);
-    for _ in 0..cap {
-        let p = match parent_of(tree, child) {
-            Some(p) => p,
-            None => return tree.shadow_host(child),
-        };
-        if let Some(host) = tree.shadow_host(p) {
-            return Some(host);
-        }
-        if tree.shadow_root(p).is_some() {
-            if let Some(slot) = tree.assigned_slot(child) {
-                child = slot;
-                continue;
-            }
-            return Some(p);
-        }
-        if tree.is_html_slot_element(p) {
-            child = p;
-            continue;
-        }
-        return Some(p);
-    }
-    None
-}
-
-/// If `id` has a strict `<svg>` ancestor already present as a replaced leaf in
-/// `dom_to_taffy`, return the outermost such `<svg>` ancestor (since Taffy box
-/// sizing of `<svg>` depends only on `<svg>`'s own attributes/style, never on
-/// descendants inside `<svg>`).
-pub(crate) fn enclosing_live_svg_ancestor(
-    tree: &DomTree,
-    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
-    id: NodeId,
-    root_id: NodeId,
-) -> Option<NodeId> {
-    let view = tree.read_view();
-    let mut cur = view.get(id).and_then(|n| n.parent);
-    let mut found = None;
-    let cap = view.node_slot_count().saturating_add(16);
-    for _ in 0..cap {
-        let Some(anc) = cur else { break };
-        if dom_to_taffy.contains_key(&anc)
-            && view.get(anc).is_some_and(|n| {
-                n.as_element()
-                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
-            })
-        {
-            found = Some(anc);
-        }
-        if anc == root_id {
-            break;
-        }
-        cur = view.get(anc).and_then(|n| n.parent);
-    }
-    found
+    tree.read_view().composed_parent(id)
 }
 
 fn is_opaque_replaced_leaf(tree: &DomTree, id: NodeId) -> bool {
@@ -359,39 +305,6 @@ fn is_table_display(d: Option<CssDisplay>) -> bool {
     d == Some(CssDisplay::Table) || is_table_inner_display(d)
 }
 
-fn is_table_cell_node(tree: &DomTree, styles: &SharedStyleMap, id: NodeId) -> bool {
-    styles.get(&id).and_then(|s| s.display) == Some(CssDisplay::TableCell)
-        || tree
-            .with_node(id, |n| {
-                n.as_element()
-                    .is_some_and(|e| matches!(e.local.as_str(), "td" | "th"))
-            })
-            .unwrap_or(false)
-}
-
-fn is_table_root_node(tree: &DomTree, styles: &SharedStyleMap, id: NodeId) -> bool {
-    styles.get(&id).and_then(|s| s.display) == Some(CssDisplay::Table)
-        || tree
-            .with_node(id, |n| {
-                n.as_element().is_some_and(|e| e.local.as_str() == "table")
-            })
-            .unwrap_or(false)
-}
-
-fn is_table_row_or_group_tag(tree: &DomTree, styles: &SharedStyleMap, id: NodeId) -> bool {
-    styles.get(&id).and_then(|s| s.display) == Some(CssDisplay::TableRow)
-        || tree
-            .with_node(id, |n| {
-                n.as_element()
-                    .is_some_and(|e| matches!(e.local.as_str(), "tr" | "thead" | "tbody" | "tfoot"))
-            })
-            .unwrap_or(false)
-}
-
-/// Verify that any `<table>` ancestor strictly above `sr` is a fixed-layout
-/// definite-width table with no `rowspan > 1` spans and `sr` sits strictly
-/// inside a cell (`<td>`/`<th>`). If no table ancestor exists above `sr`,
-/// returns `true` (so `sr` itself may be a `<table>`).
 pub(crate) fn table_ancestry_incremental_safe(
     tree: &DomTree,
     styles: &SharedStyleMap,
@@ -399,37 +312,39 @@ pub(crate) fn table_ancestry_incremental_safe(
     sr: NodeId,
     root_id: NodeId,
 ) -> bool {
+    let view = tree.read_view();
     let sr_is_table_family = is_table_display(styles.get(&sr).and_then(|s| s.display))
-        || tree
-            .with_node(sr, |n| {
-                n.as_element()
-                    .is_some_and(|e| is_table_tag(e.local.as_str()))
-            })
-            .unwrap_or(false);
+        || view
+            .get(sr)
+            .and_then(|n| n.as_element())
+            .is_some_and(|e| is_table_tag(e.local.as_str()));
+    if !solved.has_any_table && !sr_is_table_family {
+        return true;
+    }
     let mut in_cell = false;
-    let mut anc = composed_parent_of(tree, sr);
-    let cap = tree.node_slot_count();
+    let mut anc = view.composed_parent(sr);
+    let cap = view.node_slot_count();
     for _ in 0..cap {
         let Some(a) = anc else { break };
         let ast = styles.get(&a);
-        let a_is_table_family = is_table_display(ast.and_then(|s| s.display))
-            || tree
-                .with_node(a, |n| {
-                    n.as_element()
-                        .is_some_and(|e| is_table_tag(e.local.as_str()))
-                })
-                .unwrap_or(false);
+        let a_tag = view
+            .get(a)
+            .and_then(|n| n.as_element())
+            .map(|e| e.local.as_str());
+        let a_is_table_family =
+            is_table_display(ast.and_then(|s| s.display)) || a_tag.is_some_and(is_table_tag);
         if a_is_table_family {
             if solved.has_table_spans || sr_is_table_family {
                 return false;
             }
+            let a_disp = ast.and_then(|s| s.display);
             if !in_cell {
-                if is_table_cell_node(tree, styles, a) {
+                if a_disp == Some(CssDisplay::TableCell) || matches!(a_tag, Some("td" | "th")) {
                     in_cell = true;
                 } else {
                     return false;
                 }
-            } else if is_table_root_node(tree, styles, a) {
+            } else if a_disp == Some(CssDisplay::Table) || a_tag == Some("table") {
                 let fixed_ok = ast.is_some_and(|s| {
                     matches!(s.table_layout, Some(diting_css::TableLayout::Fixed))
                         && s.width.is_some()
@@ -438,14 +353,16 @@ pub(crate) fn table_ancestry_incremental_safe(
                     return false;
                 }
                 in_cell = false;
-            } else if !is_table_row_or_group_tag(tree, styles, a) {
+            } else if !(a_disp == Some(CssDisplay::TableRow)
+                || matches!(a_tag, Some("tr" | "thead" | "tbody" | "tfoot")))
+            {
                 return false;
             }
         }
         if a == root_id {
             break;
         }
-        anc = composed_parent_of(tree, a);
+        anc = view.composed_parent(a);
     }
     !in_cell
 }
@@ -481,15 +398,15 @@ fn style_core_incremental_safe(
     allow_abs: bool,
     allow_float: bool,
     allow_fixed: bool,
+    is_pseudo: bool,
 ) -> bool {
     use diting_css::Length as L;
-    let check_scrollbars =
-        !crate::scrollbars::active_bars_suppressed() || s.scrollbar_gutter_kw().stable;
+    let check_scrollbars = !is_pseudo
+        && (!crate::scrollbars::active_bars_suppressed() || s.scrollbar_gutter_kw().stable);
     if (!allow_float && s.float_side.is_some())
         || s.display_contents
-        || s.width_expr.is_some()
-        || s.min_width_expr.is_some()
-        || s.max_width_expr.is_some()
+        || (!is_pseudo
+            && (s.width_expr.is_some() || s.min_width_expr.is_some() || s.max_width_expr.is_some()))
         || (!allow_fixed && matches!(s.position, Some(PositionMode::Fixed)))
         || (!allow_abs && matches!(s.position, Some(PositionMode::Absolute)))
         || (check_scrollbars
@@ -497,6 +414,13 @@ fn style_core_incremental_safe(
                 || matches!(s.overflow_y, Some(Overflow::Scroll | Overflow::Auto))))
     {
         return false;
+    }
+    if is_pseudo {
+        return !matches!(s.width, Some(L::MinContent | L::MaxContent | L::FitContent))
+            && !matches!(
+                s.height,
+                Some(L::MinContent | L::MaxContent | L::FitContent)
+            );
     }
     let native_calc = crate::style_map::can_native_calc_width(s);
     let width_complex = |l: Option<L>| {
@@ -749,7 +673,7 @@ fn style_is_incremental_safe(
     let allow_float = s.float_side.is_some()
         && !matches!(within_sr, Some(sr) if id == sr)
         && local_float_is_safe(tree, styles, id);
-    if !style_core_incremental_safe(s, allow_abs, allow_float, allow_fixed) {
+    if !style_core_incremental_safe(s, allow_abs, allow_float, allow_fixed, false) {
         return false;
     }
     if let Some(pp) = s.pseudos.as_deref() {
@@ -757,7 +681,7 @@ fn style_is_incremental_safe(
             .into_iter()
             .flatten()
         {
-            if !style_core_incremental_safe(ps, true, false, false) {
+            if !style_core_incremental_safe(ps, true, false, false, true) {
                 return false;
             }
         }
@@ -826,10 +750,20 @@ fn node_is_incremental_safe_ext(
     }
     if tag_kind == 1 {
         use diting_css::Length as L;
-        if [s.height, s.min_height, s.max_height]
-            .into_iter()
-            .any(|l| matches!(l, Some(L::Percent(_) | L::Calc { .. })))
-        {
+        let in_inline_run = !is_oof_pos(s)
+            && !matches!(
+                s.display,
+                Some(CssDisplay::Block | CssDisplay::Flex | CssDisplay::Grid)
+            )
+            && !composed_parent_of(tree, id)
+                .and_then(|p| styles.get(&p))
+                .is_some_and(|ps| is_flex_or_grid(ps));
+        let needs_pct_h_repair = (in_inline_run
+            && [s.height, s.min_height, s.max_height]
+                .into_iter()
+                .any(|l| matches!(l, Some(L::Percent(_) | L::Calc { .. }))))
+            || matches!(s.height, Some(L::Calc { px, .. }) if px != 0.0);
+        if needs_pct_h_repair {
             return false;
         }
         let both_auto =
@@ -1232,9 +1166,11 @@ fn find_composed_ancestor_matching(
     root_id: NodeId,
     mut pred: impl FnMut(NodeId) -> bool,
 ) -> Option<NodeId> {
-    if !tree.subtree_has_shadow_roots(root_id) {
-        let view = tree.read_view();
-        for _ in 0..view.node_slot_count().saturating_add(16) {
+    let view = tree.read_view();
+    let has_shadows = view.has_shadow_roots() && tree.subtree_has_shadow_roots(root_id);
+    let cap = view.node_slot_count().saturating_add(16);
+    if !has_shadows {
+        for _ in 0..cap {
             let c = cur?;
             if pred(c) {
                 return Some(c);
@@ -1246,7 +1182,7 @@ fn find_composed_ancestor_matching(
         }
         return None;
     }
-    for _ in 0..tree.node_slot_count().saturating_add(16) {
+    for _ in 0..cap {
         let c = cur?;
         if pred(c) {
             return Some(c);
@@ -1254,7 +1190,7 @@ fn find_composed_ancestor_matching(
         if c == root_id {
             return None;
         }
-        cur = composed_parent_of(tree, c);
+        cur = view.composed_parent(c);
     }
     None
 }

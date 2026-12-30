@@ -137,12 +137,17 @@ fn exec_fast_path_cmd_slow(
     }
 }
 
+#[cfg(test)]
+static C2D_PATH_FAST_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[inline]
-fn exec_fast_path_cmd(
+pub(super) fn exec_fast_path_cmd(
     recv: Local<v8::Object>,
     cmd: C2dPathCmd,
     opts: &v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    C2D_PATH_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Some(c2d_id) = c2d_id_fast(recv) {
         apply_path_cmd_native(c2d_id, cmd);
         return;
@@ -168,7 +173,7 @@ fn exec_fast_mat_slow(
 }
 
 #[inline]
-fn exec_fast_mat(
+pub(super) fn exec_fast_mat(
     recv: Local<v8::Object>,
     mat: Option<[f64; 6]>,
     opts: &v8::fast_api::FastApiCallbackOptions,
@@ -307,9 +312,10 @@ fn fast_c2d_arc_inner(
     }
     if r < 0.0 {
         v8::callback_scope!(unsafe scope, opts);
+        let iface = super::canvas2d_path_fast::fast_c2d_iface_name(scope, opts);
         throw_dom_exception(
             scope,
-            "Failed to execute 'arc' on 'CanvasRenderingContext2D': The radius provided is negative.",
+            &format!("Failed to execute 'arc' on '{iface}': The radius provided is negative."),
             "IndexSizeError",
         );
         return;
@@ -1392,9 +1398,11 @@ pub(super) fn draw_fast_cfunc(op: i32) -> Option<&'static SyncCFunction> {
     match op {
         0 => Some(&FAST_C2D_FILL_RECT),
         1 => Some(&FAST_C2D_CLEAR_RECT),
+        2 => Some(&super::canvas2d_path_fast::FAST_C2D_STROKE_RECT),
         7 => Some(&FAST_C2D_TRANSLATE),
         8 => Some(&FAST_C2D_SCALE),
         9 => Some(&FAST_C2D_ROTATE),
+        10 => Some(&super::canvas2d_path_fast::FAST_C2D_TRANSFORM),
         11 => Some(&FAST_C2D_SET_TRANSFORM),
         12 => Some(&FAST_C2D_RESET_TRANSFORM),
         14 => Some(&FAST_C2D_FILL),
@@ -1416,6 +1424,8 @@ pub(super) fn path_fast_cfuncs(op: i32) -> Option<&'static [v8::fast_api::CFunct
         4 => Some(FAST_C2D_BEZIER_TO.as_slice()),
         5 => Some(FAST_C2D_QUAD_TO.as_slice()),
         6 => Some(&FAST_C2D_ARC_OVERLOADS.0),
+        7 => Some(super::canvas2d_path_fast::FAST_C2D_ARC_TO.as_slice()),
+        8 => Some(&super::canvas2d_path_fast::FAST_C2D_ELLIPSE_OVERLOADS.0),
         9 => Some(FAST_C2D_RECT.as_slice()),
         _ => None,
     }
@@ -1480,6 +1490,7 @@ pub(crate) fn push_canvas2d_fast_api_refs(refs: &mut Vec<RawCb>) {
             ));
         }
     }
+    super::canvas2d_path_fast::push_wave15b_fast_api_refs(refs);
 }
 
 #[cfg(test)]
@@ -1617,6 +1628,144 @@ mod tests {
                 .unwrap()
                 .to_rust_string_lossy(scope);
             assert_eq!(out, "ok");
+        });
+    }
+
+    #[test]
+    fn v8_turbofan_wave15b_multi_canvas_monomorphic_path_fast_apis() {
+        use crate::webidl::canvas::canvas_api::install_canvas_api;
+        use crate::webidl::canvas::canvas_font::install_canvas_font;
+        use crate::webidl::canvas::canvas2d_elem::install_canvas2d;
+        use crate::webidl::core::v8_util::priv_get_fn;
+        use diting_runtime::vm::Vm;
+
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            install_canvas_font(scope, global);
+            install_canvas2d(scope, global);
+            install_canvas_api(scope, global);
+            let get_ctx = priv_get_fn(scope, global, b"diting#g:canvasGetContext")
+                .expect("canvasGetContext installed");
+            let ctxs = v8::Array::new(scope, 10);
+            let mode = v8::String::new(scope, "2d").unwrap();
+            let wk = v8::String::new(scope, "width").unwrap();
+            let hk = v8::String::new(scope, "height").unwrap();
+            for i in 0..10u32 {
+                let canvas = v8::Object::new(scope);
+                let _ = canvas.set(scope, wk.into(), v8::Integer::new(scope, 64).into());
+                let _ = canvas.set(scope, hk.into(), v8::Integer::new(scope, 64).into());
+                let ctx = get_ctx.call(scope, canvas.into(), &[mode.into()]).unwrap();
+                ctxs.set_index(scope, i, ctx);
+            }
+            let ck = v8::String::new(scope, "__ctxs").unwrap();
+            let _ = global.set(scope, ck.into(), ctxs.into());
+
+            super::C2D_PATH_FAST_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+            let t0 = std::time::Instant::now();
+            let src = v8::String::new(
+                scope,
+                r#"
+                (() => {
+                    if (typeof globalThis.DOMException !== 'function') {
+                        globalThis.DOMException = class DOMException extends Error {
+                            constructor(msg, name) {
+                                super(msg);
+                                this.name = name || 'Error';
+                            }
+                        };
+                    }
+                    function drawAll(ctxs, iters) {
+                        for (let i = 0; i < iters; i++) {
+                            const c = ctxs[i % ctxs.length];
+                            c.beginPath();
+                            c.moveTo(2, 2);
+                            c.lineTo(20, 4);
+                            c.quadraticCurveTo(25, 15, 20, 25);
+                            c.bezierCurveTo(15, 30, 10, 30, 4, 25);
+                            c.rect(5, 5, 10, 10);
+                            c.arc(32, 32, 8, 0, 6.2831853);
+                            c.arc(40, 40, 6, 0, 3.1415926, true);
+                            c.arcTo(50, 10, 50, 30, 5);
+                            c.ellipse(20, 45, 8, 4, 0, 0, 6.2831853);
+                            c.ellipse(45, 45, 6, 3, 0, 0, 3.1415926, false);
+                            c.closePath();
+                        }
+                    }
+                    // Exceed TurboFan tier-up across 10 distinct canvas contexts (verifies monomorphic Map).
+                    drawAll(__ctxs, 12000);
+
+                    const c = __ctxs[0];
+                    // Non-finite args must be silent no-ops.
+                    c.beginPath();
+                    c.moveTo(NaN, 1);
+                    c.lineTo(Infinity, 2);
+                    c.rect(0, 0, NaN, 5);
+                    c.arc(10, 10, NaN, 0, 6.28);
+                    c.arcTo(10, 10, 20, 20, Infinity);
+                    c.ellipse(10, 10, NaN, 5, 0, 0, 6.28);
+                    c.transform(NaN, 0, 0, 1, 0, 0);
+                    c.strokeRect(0, 0, NaN, 10);
+
+                    // Negative radii must throw IndexSizeError DOMException (slow path + TurboFan Fast API).
+                    function hotArc(ctx, r) { ctx.arc(10, 10, r, 0, 6.28); }
+                    function hotArcTo(ctx, r) { ctx.arcTo(10, 10, 20, 20, r); }
+                    function hotEllipse(ctx, rx) { ctx.ellipse(10, 10, rx, 5, 0, 0, 6.28); }
+                    for (let i = 0; i < 6000; i++) {
+                        hotArc(c, 5);
+                        hotArcTo(c, 5);
+                        hotEllipse(c, 5);
+                    }
+                    for (const [label, fn] of [
+                        ['arc5', () => c.arc(10, 10, -1, 0, 6.28)],
+                        ['arc6', () => c.arc(10, 10, -2, 0, 6.28, true)],
+                        ['arcTo', () => c.arcTo(10, 10, 20, 20, -1)],
+                        ['ellipse7', () => c.ellipse(10, 10, -1, 5, 0, 0, 6.28)],
+                        ['ellipse8', () => c.ellipse(10, 10, 5, -1, 0, 0, 6.28, false)],
+                        ['hotArc', () => hotArc(c, -1)],
+                        ['hotArcTo', () => hotArcTo(c, -1)],
+                        ['hotEllipse', () => hotEllipse(c, -1)],
+                    ]) {
+                        let ok = false;
+                        try { fn(); } catch (e) { ok = e && e.name === 'IndexSizeError'; }
+                        if (!ok) throw new Error(label + ' did not throw IndexSizeError');
+                    }
+
+                    // Verify roundRect direct native path + strokeRect + transform draw pixels.
+                    c.beginPath();
+                    c.roundRect(4, 4, 24, 24, 4);
+                    c.fillStyle = '#ff0000';
+                    c.fill();
+                    c.strokeStyle = '#00ff00';
+                    c.strokeRect(34, 4, 16, 16);
+                    c.transform(1, 0, 0, 1, 2, 3);
+                    const t = c.getTransform();
+                    if (t.e !== 2 || t.f !== 3) throw new Error('transform mismatch: ' + t.e + ',' + t.f);
+                    const img = c.getImageData(0, 0, 64, 64);
+                    let red = 0, green = 0;
+                    for (let i = 0; i < img.data.length; i += 4) {
+                        if (img.data[i] > 200 && img.data[i + 3] > 0) red++;
+                        if (img.data[i + 1] > 200 && img.data[i + 3] > 0) green++;
+                    }
+                    if (red === 0 || green === 0) throw new Error('missing pixels red=' + red + ' green=' + green);
+                    return 'ok';
+                })()
+                "#,
+            )
+            .unwrap();
+            let out = v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .to_rust_string_lossy(scope);
+            let elapsed = t0.elapsed();
+            let hits = super::C2D_PATH_FAST_HITS.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(out, "ok");
+            assert!(
+                hits > 50_000,
+                "expected TurboFan Fast API hits across 10 canvases > 50,000, got {hits} ({elapsed:?})"
+            );
+            eprintln!("wave15b_canvas2d_10ctx_12k: hits={hits}, elapsed={elapsed:?}");
         });
     }
 }

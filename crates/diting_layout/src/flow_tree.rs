@@ -37,7 +37,15 @@ type Res<T> = Result<T, TaffyError>;
 
 /// Word nodes carry this bit in their id.
 const WORD: usize = 1 << 62;
-const CHUNK: usize = 1024;
+const CHUNK_SHIFT: u32 = 10;
+const CHUNK: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK - 1;
+
+#[cold]
+#[inline(never)]
+fn missing_live_node() -> ! {
+    panic!("live full node")
+}
 
 /// Append-only storage in fixed chunks: growing never moves what is stored.
 struct Chunked<T> {
@@ -53,7 +61,7 @@ impl<T> Chunked<T> {
         }
     }
     fn push(&mut self, t: T) -> usize {
-        let ci = self.len / CHUNK;
+        let ci = self.len >> CHUNK_SHIFT;
         if ci == self.chunks.len() {
             self.chunks.push(Vec::with_capacity(CHUNK));
         }
@@ -61,13 +69,15 @@ impl<T> Chunked<T> {
         self.len += 1;
         self.len - 1
     }
-    #[inline(always)]
+    #[inline]
     fn get(&self, i: usize) -> Option<&T> {
-        self.chunks.get(i / CHUNK)?.get(i % CHUNK)
+        self.chunks.get(i >> CHUNK_SHIFT)?.get(i & CHUNK_MASK)
     }
-    #[inline(always)]
+    #[inline]
     fn get_mut(&mut self, i: usize) -> Option<&mut T> {
-        self.chunks.get_mut(i / CHUNK)?.get_mut(i % CHUNK)
+        self.chunks
+            .get_mut(i >> CHUNK_SHIFT)?
+            .get_mut(i & CHUNK_MASK)
     }
 }
 
@@ -779,12 +789,15 @@ impl<C> FlowTree<C> {
                 }
                 None => {
                     let slot = usize::from(cur);
-                    if let Some(old) = self.nodes.get_mut(slot).and_then(Option::take) {
+                    if let Some(slot_ref) = self.nodes.get_mut(slot)
+                        && let Some(old) = slot_ref.as_mut()
+                    {
                         if old.cache_idx != NO_CACHE {
                             self.caches[old.cache_idx as usize].clear();
                             self.free_caches.push(old.cache_idx);
                         }
-                        stack.extend(old.children);
+                        stack.extend_from_slice(&old.children);
+                        *slot_ref = None;
                         self.free_nodes.push(slot);
                     }
                 }
@@ -848,22 +861,40 @@ use round::layout_bits_eq;
 
 /// A node's style as the algorithms read it: a full node's own, or a zero-alloc
 /// lightweight descriptor for a fixed-size word node backed by `FlowTree::blank`.
-pub enum StyleRef<'a> {
-    Full(&'a Style),
-    Word {
-        blank: &'a Style,
-        size: Size<f32>,
-        pinned: bool,
-    },
+///
+/// Storing `style: &'a Style` unconditionally lets 18 of 20 `CoreStyle` /
+/// `FlexboxItemStyle` accessors load directly with zero enum-tag branches inside
+/// Taffy's hottest flex/block loops.
+#[derive(Clone, Copy)]
+pub struct StyleRef<'a> {
+    style: &'a Style,
+    word_size: Size<f32>,
+    is_word: bool,
+    word_pinned: bool,
 }
 
-impl StyleRef<'_> {
-    #[inline(always)]
-    fn s(&self) -> &Style {
-        match self {
-            StyleRef::Full(s) => s,
-            StyleRef::Word { blank, .. } => blank,
+impl<'a> StyleRef<'a> {
+    #[inline]
+    fn full(style: &'a Style) -> Self {
+        Self {
+            style,
+            word_size: Size::ZERO,
+            is_word: false,
+            word_pinned: false,
         }
+    }
+    #[inline]
+    fn word(blank: &'a Style, size: Size<f32>, pinned: bool) -> Self {
+        Self {
+            style: blank,
+            word_size: size,
+            is_word: true,
+            word_pinned: pinned,
+        }
+    }
+    #[inline]
+    fn s(&self) -> &Style {
+        self.style
     }
 }
 
@@ -915,12 +946,13 @@ impl CoreStyle for StyleRef<'_> {
     }
     #[inline(always)]
     fn size(&self) -> Size<Dimension> {
-        match self {
-            StyleRef::Full(s) => CoreStyle::size(s),
-            StyleRef::Word { size, .. } => Size {
-                width: Dimension::length(size.width),
-                height: Dimension::length(size.height),
-            },
+        if self.is_word {
+            Size {
+                width: Dimension::length(self.word_size.width),
+                height: Dimension::length(self.word_size.height),
+            }
+        } else {
+            CoreStyle::size(self.style)
         }
     }
     #[inline(always)]
@@ -964,15 +996,10 @@ impl FlexboxItemStyle for StyleRef<'_> {
     }
     #[inline(always)]
     fn flex_shrink(&self) -> f32 {
-        match self {
-            StyleRef::Full(s) => FlexboxItemStyle::flex_shrink(s),
-            StyleRef::Word { pinned, .. } => {
-                if *pinned {
-                    0.0
-                } else {
-                    1.0
-                }
-            }
+        if self.is_word {
+            if self.word_pinned { 0.0 } else { 1.0 }
+        } else {
+            FlexboxItemStyle::flex_shrink(self.style)
         }
     }
     #[inline(always)]
@@ -986,77 +1013,81 @@ struct View<'a, C, M> {
     measure: M,
 }
 
+#[inline]
+fn normalize_cache_input_node<C>(n: &Node<C>, input: &LayoutInput) -> LayoutInput {
+    let mut norm = *input;
+    let style = &n.style;
+    let is_plain_block = !n.children.is_empty()
+        && ((style.display == Display::Block && style.flex_wrap != FlexWrap::Wrap)
+            || style.display == Display::FlowRoot);
+
+    // `compute_block_layout` never reads `inputs.available_space.height`
+    // (and never forwards it to children).
+    if is_plain_block && norm.known_dimensions.height.is_none() {
+        norm.available_space.height = AvailableSpace::MaxContent;
+    }
+
+    // Drop `parent_size.height` whenever `style`'s vertical sizing cannot
+    // depend on it (all 4 Taffy algorithms only read `parent_size.height`
+    // for `size.height`, `min_size.height`, and `max_size.height`).
+    if norm.parent_size.height.is_some() {
+        let min_max_independent = !style.min_size.height.into_raw().uses_percentage()
+            && !style.max_size.height.into_raw().uses_percentage();
+        let size_independent = !style.size.height.into_raw().uses_percentage()
+            || (norm.sizing_mode == SizingMode::ContentSize
+                && norm.known_dimensions.width.is_some()
+                && norm.known_dimensions.height.is_some()
+                && norm.vertical_margins_are_collapsible == Line::FALSE);
+        if min_max_independent && size_independent {
+            norm.parent_size.height = None;
+        }
+    }
+
+    norm
+}
+
 impl<C, M> View<'_, C, M> {
-    #[inline(always)]
+    #[inline]
     fn n(&self, id: NodeId) -> &Node<C> {
-        self.tree
+        match self
+            .tree
             .nodes
             .get(usize::from(id))
             .and_then(|n| n.as_ref())
-            .expect("live full node")
+        {
+            Some(n) => n,
+            None => missing_live_node(),
+        }
     }
-    #[inline(always)]
+    #[inline]
     fn n_mut(&mut self, id: NodeId) -> &mut Node<C> {
-        self.tree
+        match self
+            .tree
             .nodes
             .get_mut(usize::from(id))
             .and_then(|n| n.as_mut())
-            .expect("live full node")
+        {
+            Some(n) => n,
+            None => missing_live_node(),
+        }
     }
-    #[inline(always)]
+    #[inline]
     fn word(&self, id: NodeId) -> Option<&Word<C>> {
         self.tree.words.get(word_index(id)?)?.as_ref()
     }
-    #[inline(always)]
+    #[inline]
     fn word_mut(&mut self, id: NodeId) -> Option<&mut Word<C>> {
         self.tree.words.get_mut(word_index(id)?)?.as_mut()
     }
     /// A full node's style; the default for a word (item-style traits that
     /// have no use for a word's own).
-    #[inline(always)]
+    #[inline]
     fn style_or_default(&self, id: NodeId) -> &Style {
         if word_index(id).is_some() {
             &self.tree.blank
         } else {
             &self.n(id).style
         }
-    }
-    /// Normalize layout inputs that cannot affect `id`'s layout result so
-    /// clean subtrees keep warm `Cache` hits across parent height changes
-    /// (Flex-column shells, Grid tracks, OOF containing blocks) and across
-    /// Grid/Flex/OOF measure vs layout passes.
-    #[inline]
-    fn normalize_cache_input(&self, id: NodeId, input: &LayoutInput) -> LayoutInput {
-        let mut norm = *input;
-        let n = self.n(id);
-        let style = &n.style;
-        let is_plain_block = !n.children.is_empty()
-            && ((style.display == Display::Block && style.flex_wrap != FlexWrap::Wrap)
-                || style.display == Display::FlowRoot);
-
-        // `compute_block_layout` never reads `inputs.available_space.height`
-        // (and never forwards it to children).
-        if is_plain_block && norm.known_dimensions.height.is_none() {
-            norm.available_space.height = AvailableSpace::MaxContent;
-        }
-
-        // Drop `parent_size.height` whenever `style`'s vertical sizing cannot
-        // depend on it (all 4 Taffy algorithms only read `parent_size.height`
-        // for `size.height`, `min_size.height`, and `max_size.height`).
-        if norm.parent_size.height.is_some() {
-            let min_max_independent = !style.min_size.height.into_raw().uses_percentage()
-                && !style.max_size.height.into_raw().uses_percentage();
-            let size_independent = !style.size.height.into_raw().uses_percentage()
-                || (norm.sizing_mode == SizingMode::ContentSize
-                    && norm.known_dimensions.width.is_some()
-                    && norm.known_dimensions.height.is_some()
-                    && norm.vertical_margins_are_collapsible == Line::FALSE);
-            if min_max_independent && size_independent {
-                norm.parent_size.height = None;
-            }
-        }
-
-        norm
     }
 }
 
@@ -1082,11 +1113,7 @@ where
             if inputs.run_mode == RunMode::PerformHiddenLayout {
                 return compute_hidden_layout(self, id);
             }
-            let style = StyleRef::Word {
-                blank: &self.tree.blank,
-                size,
-                pinned,
-            };
+            let style = StyleRef::word(&self.tree.blank, size, pinned);
             return compute_leaf_layout(inputs, &style, |_, _| 0.0, |_, _| Size::ZERO);
         }
         if inputs.available_space.width == AvailableSpace::MaxContent
@@ -1100,44 +1127,37 @@ where
             return compute_hidden_layout(self, id);
         }
         compute_cached_layout(self, id, inputs, |view, id, inputs| {
-            let display = view.n(id).style.display;
-            let has_children = !view.n(id).children.is_empty();
-            // The inline-flow wrapper (`run_wrapper_style` with float wrap on):
-            // a block-level box whose items wrap like a flex row. Beside a
-            // float its lines take the free slots; elsewhere it is the flex row.
-            let flow = has_children
-                && display == Display::Block
-                && view.n(id).style.flex_wrap == FlexWrap::Wrap;
+            let (display, has_children, flow, justify) = {
+                let n = view.n(id);
+                let d = n.style.display;
+                let hc = !n.children.is_empty();
+                (
+                    d,
+                    hc,
+                    hc && d == Display::Block && n.style.flex_wrap == FlexWrap::Wrap,
+                    n.style.justify_content,
+                )
+            };
             let mut out = match (display, has_children) {
                 (Display::None, _) => compute_hidden_layout(view, id),
-                (Display::Block, true) if flow => {
-                    let justify = view.n(id).style.justify_content;
-                    block_ctx
-                        .as_deref()
-                        .filter(|c| c.has_active_floats(0.0))
-                        .and_then(|c| inline_flow::layout(view, id, inputs, c, justify))
-                        .unwrap_or_else(|| compute_flexbox_layout(view, id, inputs))
-                }
+                (Display::Block, true) if flow => block_ctx
+                    .as_deref()
+                    .filter(|c| c.has_active_floats(0.0))
+                    .and_then(|c| inline_flow::layout(view, id, inputs, c, justify))
+                    .unwrap_or_else(|| compute_flexbox_layout(view, id, inputs)),
                 (Display::Block, true) => compute_block_layout(view, id, inputs, block_ctx),
                 (Display::FlowRoot, true) => compute_block_layout(view, id, inputs, None),
                 (Display::Flex, true) => compute_flexbox_layout(view, id, inputs),
-                // An empty grid still has tracks. Chrome resolves `1fr` on a
-                // childless container, and `grid-template-rows: 100px` gives
-                // that container a 100px height.
                 (Display::Grid, _) => compute_grid_layout(view, id, inputs),
                 (_, false) => {
                     let View { tree, measure } = view;
-                    let n = tree
-                        .nodes
-                        .get_mut(usize::from(id))
-                        .and_then(|n| n.as_mut())
-                        .expect("live full node");
+                    let n = match tree.nodes.get_mut(usize::from(id)).and_then(|n| n.as_mut()) {
+                        Some(n) => n,
+                        None => missing_live_node(),
+                    };
                     measure(inputs, id, n.ctx.as_mut(), &n.style, block_ctx)
                 }
             };
-            // Absolute / fixed boxes whose containing block is this node. Only
-            // the full pass runs it: size-only passes must not write hoisted
-            // layouts (a later cache hit would not rewrite them).
             if inputs.run_mode == RunMode::PerformLayout
                 && (!out.oof_candidates.is_empty() || !view.n(id).hoisted.is_empty())
             {
@@ -1182,21 +1202,21 @@ where
         = ChildIter<'a>
     where
         Self: 'a;
-    #[inline(always)]
+    #[inline]
     fn child_ids(&self, parent: NodeId) -> ChildIter<'_> {
         if word_index(parent).is_some() {
             return ChildIter([].iter());
         }
         ChildIter(self.n(parent).children.iter())
     }
-    #[inline(always)]
+    #[inline]
     fn child_count(&self, parent: NodeId) -> usize {
         if word_index(parent).is_some() {
             return 0;
         }
         self.n(parent).children.len()
     }
-    #[inline(always)]
+    #[inline]
     fn get_child_id(&self, parent: NodeId, index: usize) -> NodeId {
         self.n(parent).children[index]
     }
@@ -1231,12 +1251,8 @@ where
     #[inline(always)]
     fn get_core_container_style(&self, id: NodeId) -> StyleRef<'_> {
         match self.word(id) {
-            Some(w) => StyleRef::Word {
-                blank: &self.tree.blank,
-                size: w.size,
-                pinned: w.pinned,
-            },
-            None => StyleRef::Full(&self.n(id).style),
+            Some(w) => StyleRef::word(&self.tree.blank, w.size, w.pinned),
+            None => StyleRef::full(&self.n(id).style),
         }
     }
     #[inline]
@@ -1335,18 +1351,21 @@ where
         if word_index(id).is_some() {
             return None;
         }
-        let idx = self.n(id).cache_idx;
+        let n = self.n(id);
+        let idx = n.cache_idx;
         if idx == NO_CACHE {
             return None;
         }
-        let norm = self.normalize_cache_input(id, input);
+        let norm = normalize_cache_input_node(n, input);
         self.tree.caches[idx as usize].get(&norm)
     }
     #[inline]
     fn cache_store(&mut self, id: NodeId, input: &LayoutInput, out: LayoutOutput) {
         if word_index(id).is_none() {
-            let norm = self.normalize_cache_input(id, input);
-            let idx = self.n(id).cache_idx;
+            let (idx, norm) = {
+                let n = self.n(id);
+                (n.cache_idx, normalize_cache_input_node(n, input))
+            };
             if idx == NO_CACHE {
                 let new_idx = if let Some(recycled) = self.tree.free_caches.pop() {
                     let c = &mut self.tree.caches[recycled as usize];
@@ -1439,12 +1458,8 @@ where
     #[inline(always)]
     fn get_flexbox_child_style(&self, id: NodeId) -> StyleRef<'_> {
         match self.word(id) {
-            Some(w) => StyleRef::Word {
-                blank: &self.tree.blank,
-                size: w.size,
-                pinned: w.pinned,
-            },
-            None => StyleRef::Full(&self.n(id).style),
+            Some(w) => StyleRef::word(&self.tree.blank, w.size, w.pinned),
+            None => StyleRef::full(&self.n(id).style),
         }
     }
 }

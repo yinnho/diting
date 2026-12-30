@@ -1018,6 +1018,31 @@ fn build_element_inner<S: StyleLookup>(
     // --- table layout (display:table family) ------------------------------
     // A table dispatches here BEFORE the block/inline partition: its rows
     // are reified as flex rows of cells, never run through the flow logic.
+    if !meta.has_any_table
+        && (matches!(
+            eff_display,
+            CssDisplay::Table
+                | CssDisplay::TableRow
+                | CssDisplay::TableCell
+                | CssDisplay::TableCaption
+        ) || view.get(id).and_then(|n| n.as_element()).is_some_and(|e| {
+            matches!(
+                e.local.as_str(),
+                "table"
+                    | "thead"
+                    | "tbody"
+                    | "tfoot"
+                    | "tr"
+                    | "td"
+                    | "th"
+                    | "caption"
+                    | "col"
+                    | "colgroup"
+            )
+        }))
+    {
+        meta.has_any_table = true;
+    }
     if eff_display == CssDisplay::Table {
         let prev = BUILD_DEPTH.with(|d| d.replace(depth));
         let _restore = BuildDepthRestore(prev);

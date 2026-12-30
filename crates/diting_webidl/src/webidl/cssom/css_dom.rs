@@ -400,19 +400,6 @@ webidl_cb!(fn cb_dom_string_map_ctor(scope, global, args) {
     }
 });
 
-pub(crate) fn is_csp_cssom_wrapped(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-) -> bool {
-    let Some(proto) = super::css_decl::css_decl_proto(scope, global) else {
-        return false;
-    };
-    let k = istr(scope, b"__ditingCspCssomWrapped");
-    proto
-        .get(scope, k.into())
-        .is_some_and(|v| v.boolean_value(scope))
-}
-
 fn get_prop_str(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<v8::Object>,

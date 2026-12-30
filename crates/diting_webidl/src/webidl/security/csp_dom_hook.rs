@@ -20,11 +20,10 @@ use crate::webidl::core::v8_util::{
 use std::cell::Cell;
 
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_core::{get_own_desc, obj_helpers};
-use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::security::csp_report::{get_priv, set_priv};
 use crate::webidl::worker::worker_core::call_method;
-use v8::{Local, Name};
+use v8::Local;
 
 use super::fetch_hook::{
     SimpleFetchReq, call_orig_fetch_simple, cb_op_fetch_url_sync_wrap, cb_scan_prefetch_subtree,
@@ -45,8 +44,8 @@ pub(super) const DOM_HOOK_REFS: [RawCb; 12] = [
     cb_element_sheet_wrap,
     cb_allows_inline_wrap,
     cb_allows_url_wrap,
-    cb_cssom_css_text_set,
-    cb_cssom_method_wrap,
+    cb_noop,
+    cb_noop,
     cb_check_element_wrap,
     cb_noop,
     cb_clone_node_wrap,
@@ -63,11 +62,17 @@ thread_local! {
     static IN_SET_ATTR_HANDLER_CHECK: Cell<bool> = const { Cell::new(false) };
 }
 
-struct CssomStyleGuard;
+pub(crate) struct CssomStyleGuard;
 impl Drop for CssomStyleGuard {
     fn drop(&mut self) {
         CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
     }
+}
+
+#[inline]
+pub(crate) fn enter_cssom_style_guard() -> CssomStyleGuard {
+    CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+    CssomStyleGuard
 }
 
 struct StyleAttrCheckGuard;
@@ -97,6 +102,9 @@ fn is_foreign_owner_doc(
 }
 
 fn has_doc_csp(scope: &mut v8::PinScope<'_, '_>, ops: Local<'_, v8::Object>) -> bool {
+    if let Some(has) = crate::webidl::security::csp_report::layout_host_has_doc_csp(scope) {
+        return has;
+    }
     prop_fn(scope, ops, "op_csp_get_serialized")
         .and_then(|f| f.call(scope, ops.into(), &[]))
         .is_some_and(|v| v.boolean_value(scope))
@@ -314,21 +322,6 @@ webidl_cb!(fn cb_allows_url_wrap(scope, args, mut rv) -> Option<()> {
 // ============================================================================
 // 2. CSSOM depth guards + `op_csp_check_element` + `Element.prototype.setAttribute`
 // ============================================================================
-
-webidl_cb!(fn cb_cssom_css_text_set(scope, args, mut rv) -> Option<()> {
-    let orig_set = as_fn(args.data())?;
-    CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
-    let _g = CssomStyleGuard;
-    rv_opt(&mut rv, orig_set.call(scope, args.this().into(), &[args.get(0)]));
-});
-
-webidl_cb!(fn cb_cssom_method_wrap(scope, args, mut rv) -> Option<()> {
-    let orig_m = as_fn(args.data())?;
-    CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
-    let _g = CssomStyleGuard;
-    let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    rv_opt(&mut rv, orig_m.call(scope, args.this().into(), &fwd));
-});
 
 webidl_cb!(fn cb_check_element_wrap(scope, args, mut rv) -> Option<()> {
     let cfg = as_arr(args.data())?;
@@ -1184,51 +1177,10 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
         );
     }
 
-    if let Some(css_proto) = prop_obj(scope, global, "CSSStyleDeclaration")
-        .and_then(|c| prop_obj(scope, c, "prototype"))
-        .filter(|p| !prop_bool(scope, *p, "__ditingCspCssomWrapped"))
-    {
-        def_hidden_ro(
-            scope,
-            css_proto,
-            "__ditingCspCssomWrapped",
-            v8::Boolean::new(scope, true).into(),
-        );
-        if let Some(h) = obj_helpers(scope, global) {
-            let ct_name: Local<Name> = v8_str(scope, "cssText").into();
-            if let Some(desc) = get_own_desc(scope, &h, css_proto, ct_name)
-                && let Some(orig_set) = prop_fn(scope, desc, "set")
-                && let Some(new_set) = make_native_fn(
-                    scope,
-                    cb_cssom_css_text_set,
-                    "set cssText",
-                    1,
-                    Some(orig_set.into()),
-                )
-            {
-                let orig_get = prop_fn(scope, desc, "get");
-                let enum_b = prop_bool(scope, desc, "enumerable");
-                let conf_b = prop_bool(scope, desc, "configurable");
-                define_accessor(
-                    scope,
-                    &h,
-                    css_proto,
-                    ct_name,
-                    orig_get,
-                    Some(new_set),
-                    enum_b,
-                    conf_b,
-                );
-            }
-        }
-        for m in ["setProperty", "removeProperty"] {
-            if let Some(om) = prop_fn(scope, css_proto, m)
-                && let Some(wm) = make_native_fn(scope, cb_cssom_method_wrap, m, 0, Some(om.into()))
-            {
-                set_prop(scope, css_proto, m, wm.into());
-            }
-        }
-    }
+    // CSSOM depth tracking (`enter_cssom_style_guard`) is folded directly into
+    // `css_decl::fast_api::push_style_attr_with_handle` & `props_fast`, keeping
+    // `CSSStyleDeclaration.prototype.{cssText,setProperty,removeProperty}` and
+    // their V8 158 Fast APIs completely unwrapped.
 
     if let Some(orig) = prop_fn(scope, ops, "op_csp_check_element")
         .filter(|f| !prop_bool(scope, (*f).into(), "__ditingCspWrapped"))

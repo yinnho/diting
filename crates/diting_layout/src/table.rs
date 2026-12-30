@@ -57,6 +57,7 @@ pub(super) struct TableSpans {
 #[derive(Default)]
 pub(crate) struct TableBuildMeta {
     pub(crate) span_jobs: Vec<TableSpans>,
+    pub(crate) has_any_table: bool,
     /// dom id → [top, right, bottom, left]: that border side sits on a
     /// shared grid line under `border-collapse` → paint it at half width
     /// so two adjacent 2px borders read as one 2px line (Chrome centers

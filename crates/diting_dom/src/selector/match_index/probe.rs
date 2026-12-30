@@ -135,13 +135,14 @@ impl RuleIndex {
         true
     }
 
-    /// Keep `wide_cache` coherent across incremental mutations in
+    /// Keep cached `wide_caches` coherent across incremental mutations in
     /// O(dirty) instead of wiping and re-scanning the entire iframe on every
-    /// text edit, unrelated attribute write, or small DOM insertion/removal.
+    /// text edit, unrelated attribute write, descendant-scoped attribute write,
+    /// or bounded DOM insertion/removal.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn maintain_within_wide_cache(
+    pub(super) fn maintain_within_wide_caches(
         &self,
-        wide_cache: &mut Option<WithinWideCache>,
+        wide_caches: &mut Vec<WithinWideCache>,
         tree: &DomTree,
         dirty: &MatchDirty,
         root: NodeId,
@@ -151,76 +152,134 @@ impl RuleIndex {
         attached: &[NodeId],
         is_attached_in_root: impl Fn(&DomTreeInner, NodeId) -> bool,
     ) {
-        let Some(wc_ref) = wide_cache.as_ref() else {
+        if wide_caches.is_empty() {
             return;
-        };
+        }
         let attr_keys_present =
             !dirty.classes.is_empty() || !dirty.ids.is_empty() || !dirty.attrs.is_empty();
-        let has_shadows = tree.subtree_has_shadow_roots(root);
-        if wc_ref.root != root
-            || !root_is_detached
+        if !root_is_detached
             || dirty.elem_zone_full
             || dirty.parent_zone_full
-            || has_shadows
             || (attr_keys_present && dirty.elem_zones.is_empty())
         {
-            *wide_cache = None;
+            wide_caches.clear();
             return;
         }
-        let (subj_touched, desc_touched) = if attr_keys_present {
-            wide_cache_attr_touched(&self.deps, &wc_ref.rules, dirty)
-        } else {
-            (false, false)
-        };
-        if desc_touched {
-            *wide_cache = None;
-            return;
-        }
-        if purge_seen.is_empty() && attached.is_empty() && !subj_touched {
-            return;
-        }
-        let mut to_reprobe: Vec<NodeId> =
-            Vec::with_capacity(attached.len() + dirty.elem_zones.len());
-        to_reprobe.extend_from_slice(attached);
-        if subj_touched {
-            let inner = tree.borrow_inner();
-            for &nid in &dirty.elem_zones {
-                if is_attached_in_root(&inner, nid) && !to_reprobe.contains(&nid) {
-                    to_reprobe.push(nid);
+        let has_shadows = tree.subtree_has_shadow_roots(root);
+        let max_reprobe = budget.saturating_mul(3);
+        let attached_set: Option<FxHashSet<NodeId>> =
+            (attached.len() > 8).then(|| attached.iter().copied().collect());
+        // Lazily computed subtree of `dirty.elem_zones` (shared across entries needing `desc_touched`).
+        let mut desc_zone_cache: Option<Option<(FxHashSet<NodeId>, Vec<NodeId>)>> = None;
+
+        let mut i = 0usize;
+        while i < wide_caches.len() {
+            let drop_entry = {
+                let wc_ref = &wide_caches[i];
+                wc_ref.root != root || (has_shadows && wc_ref.has_shadow_crossing)
+            };
+            if drop_entry {
+                wide_caches.remove(i);
+                continue;
+            }
+            let (subj_touched, desc_touched) = if attr_keys_present {
+                wide_cache_attr_touched(&self.deps, &wide_caches[i].rules, dirty)
+            } else {
+                (false, false)
+            };
+            if purge_seen.is_empty() && attached.is_empty() && !subj_touched && !desc_touched {
+                i += 1;
+                continue;
+            }
+            let mut to_reprobe: Vec<NodeId> = Vec::new();
+            let mut desc_drop_set: Option<&FxHashSet<NodeId>> = None;
+            if desc_touched {
+                let cached_desc = desc_zone_cache.get_or_insert_with(|| {
+                    let inner = tree.borrow_inner();
+                    let mut seen: FxHashSet<NodeId> = FxHashSet::default();
+                    let mut elems: Vec<NodeId> = Vec::new();
+                    for &nid in &dirty.elem_zones {
+                        if !is_attached_in_root(&inner, nid) {
+                            continue;
+                        }
+                        if !super::within::collect_element_subtree_inclusive_inner(
+                            &inner,
+                            nid,
+                            max_reprobe,
+                            &mut seen,
+                            &mut elems,
+                        ) {
+                            return None;
+                        }
+                    }
+                    Some((seen, elems))
+                });
+                let Some((seen, elems)) = cached_desc.as_ref() else {
+                    wide_caches.remove(i);
+                    continue;
+                };
+                desc_drop_set = Some(seen);
+                to_reprobe.reserve(attached.len() + elems.len());
+                to_reprobe.extend_from_slice(attached);
+                for &nid in elems {
+                    let already = match &attached_set {
+                        Some(set) => set.contains(&nid),
+                        None => attached.contains(&nid),
+                    };
+                    if !already {
+                        to_reprobe.push(nid);
+                    }
+                }
+            } else {
+                to_reprobe.reserve(attached.len() + dirty.elem_zones.len());
+                to_reprobe.extend_from_slice(attached);
+                if subj_touched {
+                    let inner = tree.borrow_inner();
+                    for &nid in &dirty.elem_zones {
+                        if is_attached_in_root(&inner, nid)
+                            && match &attached_set {
+                                Some(set) => !set.contains(&nid),
+                                None => !to_reprobe.contains(&nid),
+                            }
+                        {
+                            to_reprobe.push(nid);
+                        }
+                    }
                 }
             }
+            if to_reprobe.len() > max_reprobe {
+                wide_caches.remove(i);
+                continue;
+            }
+            let wc = &mut wide_caches[i];
+            let mut cands: Vec<NodeId> = wc
+                .candidate_elems
+                .iter()
+                .copied()
+                .filter(|nid| {
+                    !purge_seen.contains(&nid.index())
+                        && !desc_drop_set.is_some_and(|s| s.contains(nid))
+                        && !(subj_touched && dirty.elem_zones.contains(nid))
+                })
+                .collect();
+            if !to_reprobe.is_empty() {
+                let mut dummy_hits = HashMap::new();
+                let mut dummy_pseudo = HashMap::new();
+                tree.probe_elements_into_view_recording(
+                    &wc.sub.as_probe(self),
+                    to_reprobe,
+                    false,
+                    None,
+                    &mut dummy_hits,
+                    &mut dummy_pseudo,
+                    Some(&mut cands),
+                );
+            }
+            cands.sort_unstable_by_key(|n| n.index());
+            cands.dedup();
+            wc.candidate_elems = cands.into_boxed_slice();
+            i += 1;
         }
-        if to_reprobe.len() > budget {
-            *wide_cache = None;
-            return;
-        }
-        let mut wc = wide_cache.take().expect("checked Some");
-        let mut cands: Vec<NodeId> = wc
-            .candidate_elems
-            .iter()
-            .copied()
-            .filter(|nid| {
-                !purge_seen.contains(&nid.index())
-                    && !(subj_touched && dirty.elem_zones.contains(nid))
-            })
-            .collect();
-        if !to_reprobe.is_empty() {
-            let mut dummy_hits = HashMap::new();
-            let mut dummy_pseudo = HashMap::new();
-            tree.probe_elements_into_view_recording(
-                &wc.sub.as_probe(self),
-                to_reprobe,
-                false,
-                None,
-                &mut dummy_hits,
-                &mut dummy_pseudo,
-                Some(&mut cands),
-            );
-        }
-        cands.sort_unstable_by_key(|n| n.index());
-        cands.dedup();
-        wc.candidate_elems = cands.into_boxed_slice();
-        *wide_cache = Some(wc);
     }
 }
 
@@ -679,9 +738,35 @@ impl DomTree {
         let mut last_shadow_parent: Option<(NodeId, bool)> = None;
         let mut last_gated_parent: Option<Option<NodeId>> = None;
         let mut last_parent_info: Option<(NodeId, bool, Option<NodeId>)> = None;
-        let has_unkeyed_gated = !index.buckets.unkeyed_gated.is_empty();
-        let need_eager_parent = has_unkeyed_gated || !index.buckets.root_only.is_empty();
         let recording = static_candidates_out.is_some();
+        let any_live_unkeyed_gated = !index.buckets.unkeyed_gated.is_empty()
+            && index
+                .buckets
+                .unkeyed_gated
+                .iter()
+                .any(|g| recording || (g.req_state & !active_state) == 0);
+        let unkeyed_gated_needs_bloom = any_live_unkeyed_gated
+            && index.buckets.unkeyed_gated.iter().any(|g| {
+                (recording || (g.req_state & !active_state) == 0)
+                    && (!g.cum.is_empty() || !g.parent.is_empty() || !g.gp.is_empty())
+            });
+        let any_subj_focus_gated = !recording
+            && any_live_unkeyed_gated
+            && focused_node.is_some()
+            && index
+                .buckets
+                .unkeyed_gated
+                .iter()
+                .any(|g| g.subj_focus_only && (g.req_state & !active_state) == 0);
+        if any_live_unkeyed_gated && !unkeyed_gated_needs_bloom {
+            gated_hits.clear();
+            for g in &index.buckets.unkeyed_gated {
+                if recording || (!g.subj_focus_only && (g.req_state & !active_state) == 0) {
+                    gated_hits.push(g.ri as usize);
+                }
+            }
+        }
+        let need_eager_parent = unkeyed_gated_needs_bloom || !index.buckets.root_only.is_empty();
         for desc_id in probe_ids {
             candidates.clear();
             let idx = desc_id.index();
@@ -748,30 +833,44 @@ impl DomTree {
             } else {
                 (false, None)
             };
-            if has_unkeyed_gated {
-                let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
-                fast_anc_opt = Some(fa);
-                if last_gated_parent != Some(parent_elem) {
-                    gated_hits.clear();
-                    for g in &index.buckets.unkeyed_gated {
-                        if (recording || (!g.subj_focus_only && (g.req_state & !active_state) == 0))
-                            && fa.matches(g.cum, g.parent, g.gp)
-                        {
-                            gated_hits.push(g.ri as usize);
+            if any_live_unkeyed_gated {
+                if unkeyed_gated_needs_bloom {
+                    let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
+                    fast_anc_opt = Some(fa);
+                    if last_gated_parent != Some(parent_elem) {
+                        gated_hits.clear();
+                        for g in &index.buckets.unkeyed_gated {
+                            if (recording
+                                || (!g.subj_focus_only && (g.req_state & !active_state) == 0))
+                                && fa.matches(g.cum, g.parent, g.gp)
+                            {
+                                gated_hits.push(g.ri as usize);
+                            }
+                        }
+                        last_gated_parent = Some(parent_elem);
+                    }
+                    if !gated_hits.is_empty() {
+                        candidates.extend_from_slice(gated_hits);
+                    }
+                    if any_subj_focus_gated && focused_node == Some(desc_id) {
+                        for g in &index.buckets.unkeyed_gated {
+                            if g.subj_focus_only
+                                && (g.req_state & !active_state) == 0
+                                && fa.matches(g.cum, g.parent, g.gp)
+                            {
+                                candidates.push(g.ri as usize);
+                            }
                         }
                     }
-                    last_gated_parent = Some(parent_elem);
-                }
-                if !gated_hits.is_empty() {
-                    candidates.extend_from_slice(gated_hits);
-                }
-                if !recording && focused_node == Some(desc_id) {
-                    for g in &index.buckets.unkeyed_gated {
-                        if g.subj_focus_only
-                            && (g.req_state & !active_state) == 0
-                            && fa.matches(g.cum, g.parent, g.gp)
-                        {
-                            candidates.push(g.ri as usize);
+                } else {
+                    if !gated_hits.is_empty() {
+                        candidates.extend_from_slice(gated_hits);
+                    }
+                    if any_subj_focus_gated && focused_node == Some(desc_id) {
+                        for g in &index.buckets.unkeyed_gated {
+                            if g.subj_focus_only && (g.req_state & !active_state) == 0 {
+                                candidates.push(g.ri as usize);
+                            }
                         }
                     }
                 }

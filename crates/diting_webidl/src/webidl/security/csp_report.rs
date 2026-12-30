@@ -28,8 +28,8 @@ pub(crate) use extra::{
     check_iframe_subresource_csp, check_iframe_timer_csp, check_iframe_wasm_eval_csp,
     check_iframe_webrtc_csp, check_iframe_worklet_csp, check_object_or_embed_fetch_response,
     check_shadow_style_el_csp, consume_prechecked_img_csp, copy_cloned_cssom_descendants,
-    init_iframe_csp_for_el, is_same_doc_fragment_nav as is_same_doc_fragment_nav_pub,
-    scan_shadow_root_csp,
+    enter_cssom_style_guard, iframe_doc_has_csp_fast, init_iframe_csp_for_el,
+    is_same_doc_fragment_nav as is_same_doc_fragment_nav_pub, scan_shadow_root_csp,
 };
 use v8::{Local, Name, PropertyAttribute};
 
@@ -736,12 +736,24 @@ fn flush_csp_violations_inner(
     }
 }
 
+/// O(1) pure-Rust check for whether the active browsing context's main document
+/// has any CSP policy (enforced or report-only) via `LayoutStyleHost::csp_meta`.
+/// Returns `None` when no `LayoutStyleHost` is attached (e.g. Workers or bare
+/// standalone VMs without a host).
+#[inline]
+pub(crate) fn layout_host_has_doc_csp(scope: &v8::PinScope<'_, '_>) -> Option<bool> {
+    crate::layout_host::with_layout_host_ref(scope, |h| h.csp_meta(None))
+}
+
 /// Fast zero-allocation check whether the current document has any CSP policy
 /// (enforced or report-only). Falls back to `true` when the op is unavailable.
 pub(crate) fn doc_has_csp_fast(
     scope: &mut v8::PinScope<'_, '_>,
     ops: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(has) = layout_host_has_doc_csp(scope) {
+        return has;
+    }
     let Some(f) = crate::webidl::core::v8_util::prop_fn(scope, ops, "op_csp_doc_report_only_check")
     else {
         return true;

@@ -80,18 +80,35 @@ pub(super) fn with_realm_fast<R>(
     realm_from_scope(scope).map(|r| f_opt.take().unwrap()(&r))
 }
 
+/// Check surrogate-attr & creation-realm state for `nid` without opening a
+/// `PinScope`. Returns `None` ONLY when surrogate attributes are active
+/// (requiring JS `setAttribute` UTF-16 sidecar sync), and `Some(has_cr)`
+/// otherwise so iframe elements (e.g. Speedometer 3.1 `testFrame`) take the
+/// direct Rust `DomCore::set_attribute` fast path.
 #[inline]
-pub(super) fn fast_has_surrogate_or_creation_realms(isolate: &v8::Isolate, nid: i32) -> bool {
-    if let Some(fp) = fast_ptrs_from_iso(isolate) {
+pub(super) fn fast_style_attr_realm_state(isolate: &v8::Isolate, nid: i32) -> Option<bool> {
+    let any_surr = crate::webidl::dom::domcore_elem_attr::any_surrogate_attr_ever();
+    let has_surr_or_cr = if let Some(fp) = fast_ptrs_from_iso(isolate) {
         let w = fp.wrappers.get();
-        if !w.is_null() {
-            // SAFETY: `fp.alive` guarantees `DomWrapperTable` is live on this isolate.
-            return unsafe { &*w }.borrow().has_surrogate_or_creation_realm(nid);
+        if w.is_null() {
+            return None;
         }
+        // SAFETY: `fp.alive` guarantees `DomWrapperTable` is live on this isolate.
+        unsafe { &*w }.borrow().has_surrogate_or_creation_realm(nid)
+    } else {
+        let addr = diting_runtime::isolate_identity(isolate);
+        (any_surr && crate::dom_wrapper::has_surrogate_attrs_by_addr(addr))
+            || crate::dom_wrapper::needs_attr_realm_slow_path_by_addr(addr, nid)
+    };
+    if has_surr_or_cr
+        && any_surr
+        && crate::dom_wrapper::has_surrogate_attrs_by_addr(diting_runtime::isolate_identity(
+            isolate,
+        ))
+    {
+        return None;
     }
-    let addr = diting_runtime::isolate_identity(isolate);
-    crate::dom_wrapper::has_surrogate_attrs_by_addr(addr)
-        || crate::dom_wrapper::needs_attr_realm_slow_path_by_addr(addr, nid)
+    Some(has_surr_or_cr)
 }
 
 #[inline]
@@ -320,10 +337,10 @@ pub(super) fn push_style_attr_with_handle(
     .flatten() else {
         return;
     };
-    // Direct Rust `DomCore::set_attribute("style", text)` fast path when no
-    // MutationObserver, CustomElement, creation realm, membrane, or surrogate
-    // tracking is needed. Skips V8 string creation, cache slot updates, and JS
-    // `owner.setAttribute` callback bounce.
+    // Direct Rust `DomCore::set_attribute("style", text)` fast path — handles
+    // main-document, iframe creation realms, MO, CE, and CSP marking directly
+    // in Rust with ZERO JS `owner.setAttribute` callback bounce (falls back
+    // only for non-ASCII/surrogate/membrane/non-native owners).
     // fast-path: falls back to `call_method(owner, "setAttribute", ...)` below.
     if !owner.is_proxy()
         && text.is_ascii()
@@ -331,16 +348,24 @@ pub(super) fn push_style_attr_with_handle(
         && let Some((nid, brand)) = dom_node_nid_and_brand_fast(owner)
         && (brand & DOM_BRAND_ELEMENT) != 0
         && nid >= 0
-        && !fast_has_surrogate_or_creation_realms(scope, nid)
-        && let Some(Some(w)) = with_realm_fast(scope, |realm| {
+        && let Some(has_cr) = fast_style_attr_realm_state(scope, nid)
+        && let Some(Some((existed, doc_has_csp, w))) = with_realm_fast(scope, |realm| {
             let c = realm.dom_core.borrow();
-            if c.has_mo.get() || c.has_ce.get() {
-                return None;
-            }
             let dom_g = realm.dom_tree.borrow();
             let dom = dom_g.as_ref()?;
+            let existed = !has_cr
+                || dom
+                    .with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                        n.get_attribute("style").is_some()
+                    })
+                    .unwrap_or(false);
             let host_g = realm.layout_host.borrow();
-            Some(c.set_attribute(dom, host_g.as_deref(), nid, "style", &text, ""))
+            let doc_has_csp = host_g.as_deref().is_some_and(|h| h.csp_meta(None));
+            Some((
+                existed,
+                doc_has_csp,
+                c.set_attribute(dom, host_g.as_deref(), nid, "style", &text, ""),
+            ))
         })
     {
         let _ = with_realm_fast(scope, |realm| {
@@ -350,6 +375,26 @@ pub(super) fn push_style_attr_with_handle(
                 st.last_attr_dom_synced = true;
             }
         });
+        if !existed {
+            let rid =
+                crate::webidl::dom::domcore_elem_attr::elem_doc_realm_id_fast(scope, owner, nid);
+            crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", "style", rid);
+        }
+        if doc_has_csp {
+            crate::webidl::core::v8_util::priv_set_bool(
+                scope,
+                owner,
+                b"diting#styleAttrChecked",
+                true,
+            );
+            crate::webidl::core::v8_util::priv_set_bool(scope, owner, b"diting#clonedCssom", true);
+        }
+        if w.has_reactions() {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::dom::domcore_elem_attr::handle_dom_attr_write(
+                scope, global, owner, &w, true,
+            );
+        }
         if w.conn {
             let global = scope.get_current_context().global(scope);
             if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(
@@ -371,6 +416,7 @@ pub(super) fn push_style_attr_with_handle(
         }
     });
     let sk = istr(scope, b"style");
+    let _cssom_guard = crate::webidl::security::csp_report::enter_cssom_style_guard();
     let _ = call_method(scope, owner, "setAttribute", &[sk.into(), tv.into()]);
 }
 
@@ -718,6 +764,7 @@ pub(super) fn push_css_fast_api_refs_inner(refs: &mut Vec<RawCb>) {
         }
     }
     push_fast_cfunc_refs(refs, &FAST_CSS_CSSTEXT_SET);
+    crate::webidl::perf::perf_api::push_perf_fast_api_refs(refs);
 }
 
 #[cfg(test)]

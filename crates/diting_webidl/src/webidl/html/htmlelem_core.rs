@@ -756,15 +756,22 @@ webidl_cb!(pub(crate) fn cb_anchor_part_set(scope, args) {
     );
 });
 
-webidl_cb!(pub(crate) fn cb_img_src_set(scope, args) {
-    let this = args.this();
-    let v = args.get(0);
-    let sk = v8_str(scope, "src");
-    let global = scope.get_current_context().global(scope);
+#[inline]
+pub(crate) fn img_src_set_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    v: Local<'_, v8::Value>,
+) {
+    let sk = crate::webidl::core::v8_util::istr(scope, b"src");
     // `set_element_attr_native` triggers `trigger_img_load` (attaching
     // `PRIV_IMG_STATE` and starting the load for non-lazy `<img>` elements),
     // matching `el.setAttribute('src', ...)` without firing a duplicate load.
     crate::webidl::dom::domcore_elem::set_element_attr_native(scope, global, this, sk.into(), v);
+}
+
+webidl_cb!(pub(crate) fn cb_img_src_set(scope, global, args) {
+    img_src_set_direct(scope, global, args.this(), args.get(0));
 });
 
 webidl_cb!(pub(crate) fn cb_media_src_set(scope, args) {

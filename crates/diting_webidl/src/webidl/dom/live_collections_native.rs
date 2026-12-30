@@ -323,20 +323,9 @@ fn try_eval_hc_lazy_nids(
                 });
             if tokens.len() == 1 && !quirks {
                 let want = tokens[0];
-                let want_len = want.len();
                 return collect_nids_opt_root_stackless(scope, rnid, inc_root, |node, _| {
-                    let Some(cls_str) = node.get_attribute("class") else {
-                        return false;
-                    };
-                    if cls_str.len() < want_len {
-                        return false;
-                    }
-                    if cls_str.len() == want_len {
-                        return cls_str == want;
-                    }
-                    cls_str
-                        .split(['\t', '\n', '\x0C', '\r', ' '])
-                        .any(|et| et == want)
+                    node.get_attribute("class")
+                        .is_some_and(|c| super::domcore_query_fast::has_class_token(c, want))
                 });
             }
             collect_nids_opt_root_stackless(scope, rnid, inc_root, |node, _| {

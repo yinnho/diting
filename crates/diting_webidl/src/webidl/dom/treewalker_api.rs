@@ -126,23 +126,42 @@ fn tw_node_data_matches_wts(
     ((wts >> (nt - 1)) & 1) != 0
 }
 
-#[inline]
-fn tw_node_matches_wts(
-    view: &diting_dom::DomReadView<'_>,
-    dom: crate::dom_direct::DirectDom<'_>,
-    id: diting_dom::NodeId,
-    wts: u32,
-    check_cdata: bool,
-) -> bool {
-    view.get(id)
-        .is_some_and(|node| tw_node_data_matches_wts(&node.data, dom, id, wts, check_cdata))
+#[inline(always)]
+fn tw_fast_params(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    meta: (usize, i32, i32, u32),
+) -> Option<(i32, i32, u32)> {
+    let (f0, rn, cn, wts) = meta;
+    if (f0 & (TW_FLAG_HAS_FILTER | TW_FLAG_ACTIVE)) != 0 || cn < 0 {
+        return None;
+    }
+    if rn >= 0 {
+        return Some((rn, cn, wts));
+    }
+    let root = tw_slot_obj(scope, this, TW_FLD_ROOT)?;
+    let eff_rn = crate::dom_wrapper::iframe_fast_doc_root_nid(scope, root)?;
+    Some((eff_rn, cn, wts))
 }
 
 #[inline(always)]
-fn tw_fast_params(meta: (usize, i32, i32, u32)) -> Option<(i32, i32, u32)> {
+fn tw_next_fast_params(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    meta: (usize, i32, i32, u32),
+) -> Option<(i32, i32, u32, bool)> {
+    if let Some((rn, cn, wts)) = tw_fast_params(scope, this, meta) {
+        return Some((rn, cn, wts, false));
+    }
     let (f0, rn, cn, wts) = meta;
-    ((f0 & (TW_FLAG_HAS_FILTER | TW_FLAG_ACTIVE)) == 0 && rn >= 0 && cn >= 0)
-        .then_some((rn, cn, wts))
+    if (f0 & (TW_FLAG_HAS_FILTER | TW_FLAG_ACTIVE)) != 0 || rn >= 0 || cn >= 0 {
+        return None;
+    }
+    let root = tw_slot_obj(scope, this, TW_FLD_ROOT)?;
+    let eff_rn = crate::dom_wrapper::iframe_fast_doc_root_nid(scope, root)?;
+    tw_slot_obj(scope, this, TW_FLD_CURRENT)?
+        .strict_equals(root.into())
+        .then_some((eff_rn, eff_rn, wts, true))
 }
 
 use super::custom_elements_core::{adjust_iter_pair, node_is_inclusive_ancestor};
@@ -556,7 +575,9 @@ webidl_cb!(fn cb_tw_parent_node(scope, args, mut rv) {
         illegal_invocation(scope);
         return;
     };
-    if let Some((root_nid, cur_nid, wts)) = tw_fast_params(meta) {
+    if let Some((root_nid, cur_nid, wts)) = tw_fast_params(scope, this, meta)
+        && (meta.1 >= 0 || cur_nid != root_nid)
+    {
         if cur_nid == root_nid || wts == 0 {
             rv.set_null();
             return;
@@ -569,7 +590,7 @@ webidl_cb!(fn cb_tw_parent_node(scope, args, mut rv) {
             let mut node = diting_dom::NodeId::new(cur_nid as u32);
             for _ in 0..262_144usize {
                 if node == root_id {
-                    return Ok(None);
+                    return if meta.1 < 0 { Err(()) } else { Ok(None) };
                 }
                 let Some(parent) = view.get(node).and_then(|n| n.parent) else {
                     if has_iframes {
@@ -581,7 +602,7 @@ webidl_cb!(fn cb_tw_parent_node(scope, args, mut rv) {
                 if let Some(nd) = view.get(node)
                     && tw_node_data_matches_wts(&nd.data, d, node, wts, check_cdata)
                 {
-                    return Ok(Some(tw_make_hit(&view, d, node, &nd.data, root_id)));
+                    return Ok(Some(tw_make_hit(&view, d, node, &nd.data, node)));
                 }
             }
             Ok(None)
@@ -624,7 +645,7 @@ webidl_cb!(fn cb_tw_traverse_children(scope, args, mut rv) {
         illegal_invocation(scope);
         return;
     };
-    if let Some((root_nid, cur_nid, wts)) = tw_fast_params(meta) {
+    if let Some((root_nid, cur_nid, wts)) = tw_fast_params(scope, this, meta) {
         if wts == 0 {
             rv.set_null();
             return;
@@ -654,7 +675,7 @@ webidl_cb!(fn cb_tw_traverse_children(scope, args, mut rv) {
                 if let Some(nd) = view.get(node)
                     && tw_node_data_matches_wts(&nd.data, d, node, wts, check_cdata)
                 {
-                    return Some(tw_make_hit(&view, d, node, &nd.data, root_id));
+                    return Some(tw_make_hit(&view, d, node, &nd.data, node));
                 }
                 if let Some(child) = view.get(node).and_then(edge) {
                     node_opt = Some(child);
@@ -735,7 +756,9 @@ webidl_cb!(fn cb_tw_traverse_siblings(scope, args, mut rv) {
         illegal_invocation(scope);
         return;
     };
-    if let Some((root_nid, cur_nid, wts)) = tw_fast_params(meta) {
+    if let Some((root_nid, cur_nid, wts)) = tw_fast_params(scope, this, meta)
+        && (meta.1 >= 0 || cur_nid != root_nid)
+    {
         if cur_nid == root_nid || wts == 0 {
             rv.set_null();
             return;
@@ -772,7 +795,7 @@ webidl_cb!(fn cb_tw_traverse_siblings(scope, args, mut rv) {
                     if let Some(nd) = view.get(node)
                         && tw_node_data_matches_wts(&nd.data, d, node, wts, check_cdata)
                     {
-                        return Ok(Some(tw_make_hit(&view, d, node, &nd.data, root_id)));
+                        return Ok(Some(tw_make_hit(&view, d, node, &nd.data, node)));
                     }
                     sibling = view
                         .get(node)
@@ -786,7 +809,13 @@ webidl_cb!(fn cb_tw_traverse_siblings(scope, args, mut rv) {
                     return Ok(None);
                 };
                 node = parent;
-                if node == root_id || tw_node_matches_wts(&view, d, node, wts, check_cdata) {
+                if node == root_id {
+                    return if meta.1 < 0 { Err(()) } else { Ok(None) };
+                }
+                if view
+                    .get(node)
+                    .is_some_and(|nd| tw_node_data_matches_wts(&nd.data, d, node, wts, check_cdata))
+                {
                     return Ok(None);
                 }
             }
@@ -864,8 +893,8 @@ webidl_cb!(fn cb_tw_prev_node(scope, args, mut rv) {
         illegal_invocation(scope);
         return;
     };
-    if let Some((root_nid, cur_nid, wts)) = tw_fast_params(meta) {
-        if cur_nid == root_nid || wts == 0 {
+    if let Some((root_nid, cur_nid, wts)) = tw_fast_params(scope, this, meta) {
+        if (meta.1 >= 0 && cur_nid == root_nid) || wts == 0 {
             rv.set_null();
             return;
         }
@@ -878,7 +907,7 @@ webidl_cb!(fn cb_tw_prev_node(scope, args, mut rv) {
             let mut node = diting_dom::NodeId::new(cur_nid as u32);
             for _ in 0..262_144usize {
                 if node == root_id {
-                    return Ok(None);
+                    return if meta.1 < 0 { Err(()) } else { Ok(None) };
                 }
                 let Some(cur_node) = view.get(node) else {
                     return Ok(None);
@@ -902,10 +931,10 @@ webidl_cb!(fn cb_tw_prev_node(scope, args, mut rv) {
                 if let Some(nd) = view.get(node)
                     && tw_node_data_matches_wts(&nd.data, d, node, wts, check_cdata)
                 {
-                    return Ok(Some(tw_make_hit(&view, d, node, &nd.data, root_id)));
+                    return Ok(Some(tw_make_hit(&view, d, node, &nd.data, node)));
                 }
                 if node == root_id {
-                    return Ok(None);
+                    return if meta.1 < 0 { Err(()) } else { Ok(None) };
                 }
             }
             Ok(None)
@@ -984,9 +1013,10 @@ webidl_cb!(fn cb_tw_next_node(scope, args, mut rv) {
         return;
     };
     // Pure-Rust bitmask fast path when `filter == null` (e.g. Lit's hot
-    // `createTreeWalker(document, 129)`): reads packed internal fields directly,
-    // walks DomReadView in a single borrow, and wraps ONLY the accepted node.
-    if let Some((root_nid, cur_nid, wts)) = tw_fast_params(meta) {
+    // `createTreeWalker(document, 129)` on both main `Document` and `_IframeDocument`):
+    // reads packed internal fields directly, walks DomReadView in a single borrow,
+    // and wraps ONLY the accepted node.
+    if let Some((root_nid, cur_nid, wts, include_start)) = tw_next_fast_params(scope, this, meta) {
         if wts == 0 {
             rv.set_null();
             return;
@@ -998,6 +1028,10 @@ webidl_cb!(fn cb_tw_next_node(scope, args, mut rv) {
             let root_id = diting_dom::NodeId::new(root_nid as u32);
             let mut cur_id = diting_dom::NodeId::new(cur_nid as u32);
             let mut cur_node = view.get(cur_id)?;
+            if include_start && tw_node_data_matches_wts(&cur_node.data, d, cur_id, wts, check_cdata)
+            {
+                return Some(tw_make_hit(&view, d, cur_id, &cur_node.data, cur_id));
+            }
             for _ in 0..262_144usize {
                 let next_id = if let Some(child) = cur_node.first_child {
                     child
@@ -1022,7 +1056,7 @@ webidl_cb!(fn cb_tw_next_node(scope, args, mut rv) {
                 cur_id = next_id;
                 cur_node = view.get(cur_id)?;
                 if tw_node_data_matches_wts(&cur_node.data, d, cur_id, wts, check_cdata) {
-                    return Some(tw_make_hit(&view, d, cur_id, &cur_node.data, root_id));
+                    return Some(tw_make_hit(&view, d, cur_id, &cur_node.data, cur_id));
                 }
             }
             None
@@ -1333,25 +1367,14 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             );
         }
         define_method_on(scope, tp, "parentNode", 0, cb_tw_parent_node, None);
-        for (name, flag) in [("firstChild", 0), ("lastChild", 1)] {
-            define_method_on(
-                scope,
-                tp,
-                name,
-                0,
-                cb_tw_traverse_children,
-                Some(v8::Integer::new(scope, flag).into()),
-            );
-        }
-        for (name, flag) in [("previousSibling", 0), ("nextSibling", 1)] {
-            define_method_on(
-                scope,
-                tp,
-                name,
-                0,
-                cb_tw_traverse_siblings,
-                Some(v8::Integer::new(scope, flag).into()),
-            );
+        for (name, flag, cb) in [
+            ("firstChild", 0, cb_tw_traverse_children as _),
+            ("lastChild", 1, cb_tw_traverse_children as _),
+            ("previousSibling", 0, cb_tw_traverse_siblings as _),
+            ("nextSibling", 1, cb_tw_traverse_siblings as _),
+        ] {
+            let dv: Local<v8::Value> = v8::Integer::new(scope, flag).into();
+            define_method_on(scope, tp, name, 0, cb, Some(dv));
         }
         define_method_on(scope, tp, "previousNode", 0, cb_tw_prev_node, None);
         define_method_on(scope, tp, "nextNode", 0, cb_tw_next_node, None);
@@ -1387,14 +1410,8 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         }
         define_method_on(scope, np, "detach", 0, cb_ni_detach, None);
         for (name, flag) in [("nextNode", 1), ("previousNode", 0)] {
-            define_method_on(
-                scope,
-                np,
-                name,
-                0,
-                cb_ni_traverse,
-                Some(v8::Integer::new(scope, flag).into()),
-            );
+            let dv: Local<v8::Value> = v8::Integer::new(scope, flag).into();
+            define_method_on(scope, np, name, 0, cb_ni_traverse, Some(dv));
         }
         seal_iface(scope, ctor_obj, np);
         np
@@ -1590,6 +1607,184 @@ mod tests {
                     let nonNodeThrew = false;
                     try { tw.currentNode = { nodeType: 1 }; } catch (e) { nonNodeThrew = e instanceof TypeError; }
                     if (!nonNodeThrew) throw new Error('non-Node did not throw');
+                    return 'ok';
+                })()
+                "#,
+            )
+            .unwrap();
+            let out = v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .to_rust_string_lossy(scope);
+            assert_eq!(out, "ok");
+        });
+    }
+
+    #[test]
+    fn iframe_document_root_fast_walk_detached_fragment_and_doc_root() {
+        use super::install_treewalker_api;
+        use diting_dom::NodeData;
+        use diting_dom::diting_html5ever::local_name;
+        use diting_runtime::vm::Vm;
+
+        let mut vm = Vm::new();
+        let _realm = crate::attach_realm_state(&mut vm);
+        let tree = diting_dom::parse_html("<!doctype html><body></body>");
+        // Detached iframe documentElement `<html><body><!--i1--><span>hi</span></body></html>`.
+        let html_id = tree.new_plain_html_element(local_name!("html"), false);
+        let body_id = tree.new_plain_html_element(local_name!("body"), false);
+        let icmt_id = tree.new_node(NodeData::Comment {
+            contents: "i1".to_string(),
+        });
+        let ispan_id = tree.new_plain_html_element(local_name!("span"), false);
+        let itxt_id = tree.new_node(NodeData::Text {
+            contents: "hi".to_string(),
+        });
+        tree.append_child(ispan_id, itxt_id);
+        tree.append_child(body_id, icmt_id);
+        tree.append_child(body_id, ispan_id);
+        tree.append_child(html_id, body_id);
+
+        // Detached Lit template DocumentFragment: `<!--lit$1--><div>txt<span></span><!--lit$2--></div>`.
+        let frag_id = tree.new_node(NodeData::DocumentFragment);
+        let fcmt1 = tree.new_node(NodeData::Comment {
+            contents: "lit$1".to_string(),
+        });
+        let fdiv = tree.new_plain_html_element(local_name!("div"), false);
+        let ftxt = tree.new_node(NodeData::Text {
+            contents: "skip-me".to_string(),
+        });
+        let fspan = tree.new_plain_html_element(local_name!("span"), false);
+        let fcmt2 = tree.new_node(NodeData::Comment {
+            contents: "lit$2".to_string(),
+        });
+        tree.append_child(fdiv, ftxt);
+        tree.append_child(fdiv, fspan);
+        tree.append_child(fdiv, fcmt2);
+        tree.append_child(frag_id, fcmt1);
+        tree.append_child(frag_id, fdiv);
+
+        let html_nid = html_id.raw() as i32;
+        let frag_nid = frag_id.raw() as i32;
+        crate::set_dom_tree(&mut vm, Some(tree));
+
+        vm.with_scope(|scope| {
+            crate::dom_wrapper::sync_isolate_fast_ptrs(scope);
+            let global = scope.get_current_context().global(scope);
+            let prep = v8::String::new(
+                scope,
+                r#"
+                globalThis.Node = function Node() {};
+                globalThis.Document = function Document() {};
+                Document.prototype = Object.create(Node.prototype);
+                for (const k of ['html', 'body', 'div', 'span', 'comment', 'frag']) {
+                    const p = Object.create(Node.prototype);
+                    p.__kind = k;
+                    globalThis['__' + k + 'Proto'] = p;
+                }
+                globalThis.__iframeDoc = Object.create(Document.prototype);
+                __iframeDoc.__kind = 'iframeDoc';
+                "#,
+            )
+            .unwrap();
+            v8::Script::compile(scope, prep, None).unwrap().run(scope).unwrap();
+            install_treewalker_api(scope, global);
+
+            fn get_obj<'s>(
+                sc: &mut v8::PinScope<'s, '_>,
+                global: v8::Local<'_, v8::Object>,
+                name: &str,
+            ) -> v8::Local<'s, v8::Object> {
+                let k = v8::String::new(sc, name).unwrap();
+                global
+                    .get(sc, k.into())
+                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                    .unwrap()
+            }
+            let iframe_doc = get_obj(scope, global, "__iframeDoc");
+            let iframe_win = v8::Object::new(scope);
+            let proto_map = v8::Map::new(scope);
+            let rid = crate::dom_wrapper::register_creation_realm(scope, iframe_win, proto_map);
+            let cmt_p = get_obj(scope, global, "__commentProto");
+            let frag_p = get_obj(scope, global, "__fragProto");
+            let (ct, cf) = crate::dom_wrapper::build_dom_obj_template(scope, cmt_p).unwrap();
+            crate::dom_wrapper::store_realm_leaf_template(scope, rid, 0, ct, cf);
+            let (ft, ff) = crate::dom_wrapper::build_dom_obj_template(scope, frag_p).unwrap();
+            crate::dom_wrapper::store_leaf_dom_template(scope, 2, ft, ff);
+            for (tag, pname) in [
+                ("html", "__htmlProto"),
+                ("body", "__bodyProto"),
+                ("div", "__divProto"),
+                ("span", "__spanProto"),
+            ] {
+                let tid = crate::dom_wrapper::known_html_tag_id(tag);
+                let p = get_obj(scope, global, pname);
+                let (t, f) = crate::dom_wrapper::build_dom_obj_template(scope, p).unwrap();
+                crate::dom_wrapper::store_realm_html_tag_template(scope, rid, tid, t, f);
+            }
+
+            let html_tid = crate::dom_wrapper::known_html_tag_id("html");
+            let html_tmpl =
+                crate::dom_wrapper::cached_realm_html_tag_template(scope, rid, html_tid).unwrap();
+            let html_el = crate::dom_wrapper::alloc_dom_node_from_template(
+                scope,
+                html_tmpl,
+                html_nid,
+                crate::dom_wrapper::dom_brand_with_tag(
+                    crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
+                    html_tid,
+                ),
+            )
+            .unwrap();
+            let frag_tmpl = crate::dom_wrapper::cached_leaf_dom_template(scope, 2).unwrap();
+            let frag_el = crate::dom_wrapper::alloc_dom_node_from_template(
+                scope,
+                frag_tmpl,
+                frag_nid,
+                crate::dom_wrapper::DOM_BRAND_FRAGMENT,
+            )
+            .unwrap();
+            crate::dom_wrapper::wrapper_insert_strong(scope, html_nid, html_el);
+            crate::dom_wrapper::wrapper_insert_weak(scope, frag_nid, frag_el);
+            crate::dom_wrapper::stamp_subtree_creation_realm(scope, html_nid, rid, true);
+            crate::dom_wrapper::stamp_subtree_creation_realm(scope, frag_nid, rid, true);
+            crate::dom_wrapper::set_iframe_doc_root_flag(scope, html_el, true);
+
+            crate::dom_wrapper::iframe_fast_register_doc(
+                scope, iframe_doc, None, -1, true, false,
+            );
+            crate::dom_wrapper::iframe_fast_set_doc_root_nid(scope, iframe_doc, html_nid);
+            crate::dom_wrapper::iframe_fast_set_doc_realm(scope, iframe_doc, rid);
+            let fk = v8::String::new(scope, "__frag").unwrap();
+            let _ = global.set(scope, fk.into(), frag_el.into());
+            // Verify fast path does NOT need `_root` JS property lookup at all on `nextNode()`!
+
+            let src = v8::String::new(
+                scope,
+                r#"
+                (() => {
+                    const tw = __iframeDoc.createTreeWalker(__iframeDoc, 129, null);
+                    // 1. Walk starting at `_IframeDocument` (no `_nid`, `include_start = true`).
+                    const docSeen = [];
+                    let n;
+                    while ((n = tw.nextNode())) docSeen.push(n.__kind);
+                    if (docSeen.join(',') !== 'html,body,comment,span') {
+                        throw new Error('docWalk=' + docSeen.join(','));
+                    }
+                    // 2. Lit hot path: `currentNode = detachedFragment`, walk elements + comments, skip text.
+                    tw.currentNode = __frag;
+                    const fragSeen = [];
+                    while ((n = tw.nextNode())) fragSeen.push(n.__kind);
+                    if (fragSeen.join(',') !== 'comment,div,span,comment') {
+                        throw new Error('fragWalk=' + fragSeen.join(','));
+                    }
+                    // 3. Reverse walk inside detached fragment skips Text and stops at null (not fragment root).
+                    const revSeen = [];
+                    while ((n = tw.previousNode())) revSeen.push(n.__kind);
+                    if (revSeen.join(',') !== 'span,div,comment') {
+                        throw new Error('revWalk=' + revSeen.join(','));
+                    }
                     return 'ok';
                 })()
                 "#,

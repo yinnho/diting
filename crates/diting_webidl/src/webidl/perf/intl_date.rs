@@ -11,10 +11,12 @@
 
 use super::intl_date_helpers::{
     cache_store_host_matches_tz, call_method, cb_loc_snoop_get, cb_loc_snoop_has, cb_tz_opts_get,
-    fast_cached_host_matches_tz, fix_intl_resolved_locale, format_zoned_with,
-    is_explicit_tz_date_str, locales_fell_back_to_default, note_intl_persona_installed,
+    civil_from_ms, ecmascript_time_clip, fast_cached_host_matches_tz, fast_cached_tz_state,
+    fix_intl_resolved_locale, format_zoned_with, is_explicit_tz_date_str,
+    locales_fell_back_to_default, make_wall_utc, note_intl_persona_installed, now_epoch_ms,
     persona_priv_get, reflect_apply, reflect_construct, set_proto_ctor, stamp_intl_default_locale,
-    to_primitive_default, with_cached_persona, wrap_locale_snooper, wrap_tz_options_proxy,
+    to_primitive_default, tz_day_bucket, tz_day_offset_lookup, tz_day_offset_store,
+    with_cached_persona, wrap_locale_snooper, wrap_tz_options_proxy,
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
@@ -143,28 +145,19 @@ fn local_wall_to_utc(
     st: Local<v8::Array>,
     w: f64,
 ) -> f64 {
-    if w.is_nan() {
+    if !w.is_finite() {
         return f64::NAN;
     }
-    let Some(wall) = idx_obj(scope, st, ST_WALL) else {
-        return w;
-    };
-    let wv = v8::Number::new(scope, w);
-    let _ = call_method(scope, wall, "setTime", &[wv.into()]);
-    let Some(off1) = offset_minutes(scope, global, st, wall) else {
+    let Some(off1) = offset_minutes_ms(scope, global, st, w) else {
         return w;
     };
     let t1 = w + off1 * 60000.0;
-    let t1v = v8::Number::new(scope, t1);
-    let _ = call_method(scope, wall, "setTime", &[t1v.into()]);
-    let off2 = offset_minutes(scope, global, st, wall).unwrap_or(off1);
+    let off2 = offset_minutes_ms(scope, global, st, t1).unwrap_or(off1);
     if off2 == off1 {
         return t1;
     }
     let t2 = w + off2 * 60000.0;
-    let t2v = v8::Number::new(scope, t2);
-    let _ = call_method(scope, wall, "setTime", &[t2v.into()]);
-    let off3 = offset_minutes(scope, global, st, wall).unwrap_or(off2);
+    let off3 = offset_minutes_ms(scope, global, st, t2).unwrap_or(off2);
     if off3 == off2 {
         return t2;
     }
@@ -223,36 +216,24 @@ fn get_state_arr<'s>(
 }
 
 fn date_get_time(scope: &mut v8::PinScope<'_, '_>, date: Local<v8::Object>) -> f64 {
+    if let Ok(d) = Local::<v8::Date>::try_from(Local::<v8::Value>::from(date)) {
+        return d.value_of();
+    }
     call_method(scope, date, "getTime", &[])
         .and_then(|v| v.number_value(scope))
         .unwrap_or(f64::NAN)
 }
 
-fn date_utc(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    args: &[Local<v8::Value>],
-) -> f64 {
-    let Some(date_ctor) = prop_obj(scope, global, "Date") else {
-        return f64::NAN;
-    };
-    call_method(scope, date_ctor, "UTC", args)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(f64::NAN)
-}
-
-fn offset_minutes(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    st: Local<v8::Array>,
-    date: Local<v8::Object>,
-) -> Option<f64> {
-    let tz = resolve_tz(scope, global);
+fn ensure_off_dtf<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    st: Local<'_, v8::Array>,
+    tz: &str,
+) -> Option<Local<'s, v8::Object>> {
     let cached_tz = idx_str_lossy(scope, st, ST_OFF_TZ).unwrap_or_default();
-    let dtf_obj = if cached_tz != tz {
+    if cached_tz != tz {
         let orig_dtf = idx_fn(scope, st, ST_ORIG_DTF)?;
         let opts = v8::Object::new(scope);
-        set_prop_str(scope, opts, "timeZone", &tz);
+        set_prop_str(scope, opts, "timeZone", tz);
         set_prop_str(scope, opts, "hourCycle", "h23");
         set_prop_str(scope, opts, "year", "numeric");
         let d2 = v8_str(scope, "2-digit");
@@ -264,14 +245,24 @@ fn offset_minutes(
         let loc = v8_str(scope, "en-US");
         let inst = orig_dtf.new_instance(scope, &[loc.into(), opts.into()])?;
         st.set_index(scope, ST_OFF_DTF, inst.into());
-        let tz_v = v8_str(scope, &tz);
+        let tz_v = v8_str(scope, tz);
         st.set_index(scope, ST_OFF_TZ, tz_v.into());
-        inst
+        Some(inst)
     } else {
-        idx_obj(scope, st, ST_OFF_DTF)?
-    };
+        idx_obj(scope, st, ST_OFF_DTF)
+    }
+}
 
-    let parts_v = call_method(scope, dtf_obj, "formatToParts", &[date.into()])?;
+fn offset_minutes_dtf_raw(
+    scope: &mut v8::PinScope<'_, '_>,
+    dtf_obj: Local<v8::Object>,
+    t: f64,
+) -> Option<f64> {
+    if !t.is_finite() {
+        return Some(f64::NAN);
+    }
+    let probe = v8::Date::new(scope, ecmascript_time_clip(t))?;
+    let parts_v = call_method(scope, dtf_obj, "formatToParts", &[probe.into()])?;
     let parts = as_arr(parts_v)?;
     let (mut yr, mut mo, mut dy, mut hr, mut mi, mut se) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     for i in 0..parts.length() {
@@ -293,15 +284,69 @@ fn offset_minutes(
     if hr == 24.0 {
         hr = 0.0;
     }
-    let yv = v8::Number::new(scope, yr).into();
-    let mv = v8::Number::new(scope, mo - 1.0).into();
-    let dv = v8::Number::new(scope, dy).into();
-    let hv = v8::Number::new(scope, hr).into();
-    let iv = v8::Number::new(scope, mi).into();
-    let sv = v8::Number::new(scope, se).into();
-    let as_utc = date_utc(scope, global, &[yv, mv, dv, hv, iv, sv]);
+    let as_utc = make_wall_utc(yr, mo - 1.0, dy, hr, mi, se, 0.0);
+    let m = ((t - as_utc) / 60000.0).round();
+    Some(if m == 0.0 { 0.0 } else { m })
+}
+
+fn offset_minutes_ms(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    st: Local<v8::Array>,
+    t: f64,
+) -> Option<f64> {
+    if !t.is_finite() {
+        return Some(f64::NAN);
+    }
+    let tz = resolve_tz(scope, global);
+    if let Some(cached) = tz_day_offset_lookup(&tz, t) {
+        return Some(cached);
+    }
+    let dtf_obj = ensure_off_dtf(scope, st, &tz)?;
+    if let Some(day) = tz_day_bucket(t) {
+        let day_start = (day as f64) * 86_400_000.0;
+        let day_end = day_start + 86_399_999.0;
+        if let (Some(o_start), Some(o_end)) = (
+            offset_minutes_dtf_raw(scope, dtf_obj, day_start),
+            offset_minutes_dtf_raw(scope, dtf_obj, day_end),
+        ) && o_start.is_finite()
+            && o_start == o_end
+        {
+            tz_day_offset_store(&tz, day, o_start);
+            return Some(o_start);
+        }
+    }
+    offset_minutes_dtf_raw(scope, dtf_obj, t)
+}
+
+fn offset_minutes(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    st: Local<v8::Array>,
+    date: Local<v8::Object>,
+) -> Option<f64> {
     let t = date_get_time(scope, date);
-    Some(((t - as_utc) / 60000.0).round())
+    offset_minutes_ms(scope, global, st, t)
+}
+
+#[inline]
+fn eval_local_getter_from_ms(op: i32, local_ms: f64) -> f64 {
+    if !local_ms.is_finite() {
+        return f64::NAN;
+    }
+    let (yr, mo, dy, wd, hr, mi, se, ms) = civil_from_ms(local_ms);
+    match op {
+        8 => yr as f64,
+        9 => mo as f64,
+        10 => dy as f64,
+        11 => wd as f64,
+        12 => hr as f64,
+        13 => mi as f64,
+        14 => se as f64,
+        15 => ms as f64,
+        16 => (yr - 1900) as f64,
+        _ => f64::NAN,
+    }
 }
 
 fn format_zoned(
@@ -317,25 +362,6 @@ fn format_zoned(
     format_zoned_with(scope, orig_dtf, date, &tz, &ui_lang, kind)
 }
 
-fn wall_ms<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    st: Local<'s, v8::Array>,
-    date: Local<'s, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let wall = idx_obj(scope, st, ST_WALL)?;
-    let t = date_get_time(scope, date);
-    let shifted = if t.is_nan() {
-        f64::NAN
-    } else {
-        let off = offset_minutes(scope, global, st, date)?;
-        t - off * 60000.0
-    };
-    let nv = v8::Number::new(scope, shifted);
-    let _ = call_method(scope, wall, "setTime", &[nv.into()]);
-    Some(wall)
-}
-
 fn host_matches_tz(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
@@ -349,21 +375,15 @@ fn host_matches_tz(
     let cached_tz = idx_str_lossy(scope, st, ST_HOST_OK_TZ).unwrap_or_default();
     let ok = if cached_tz != tz {
         let mut ok = true;
-        if let (Some(orig_date), Some(host_off)) = (
-            idx_fn(scope, st, ST_ORIG_DATE),
-            idx_fn(scope, st, ST_HOST_OFF),
-        ) {
-            let y = v8::Number::new(scope, 2026.0).into();
-            let m = v8::Number::new(scope, 0.0).into();
-            let d = v8::Number::new(scope, 15.0).into();
-            let base = date_utc(scope, global, &[y, m, d]);
+        if let Some(host_off) = idx_fn(scope, st, ST_HOST_OFF) {
+            let base = make_wall_utc(2026.0, 0.0, 15.0, 0.0, 0.0, 0.0, 0.0);
             for i in 0..8 {
-                let ts = v8::Number::new(scope, base + (i as f64) * 45.0 * 86400000.0);
-                let Some(probe) = orig_date.new_instance(scope, &[ts.into()]) else {
+                let ts_ms = base + (i as f64) * 45.0 * 86400000.0;
+                let Some(probe) = v8::Date::new(scope, ts_ms) else {
                     ok = false;
                     break;
                 };
-                let off_p = offset_minutes(scope, global, st, probe).unwrap_or(f64::NAN);
+                let off_p = offset_minutes_ms(scope, global, st, ts_ms).unwrap_or(f64::NAN);
                 let off_h = host_off
                     .call(scope, probe.into(), &[])
                     .and_then(|v| v.number_value(scope))
@@ -394,47 +414,33 @@ fn zoned_set<'s>(
     args_arr: Local<'s, v8::Array>,
     writes: &[usize],
 ) -> Option<f64> {
-    let wall = wall_ms(scope, global, st, date)?;
-    let revive_nan = writes.first().copied() == Some(0) && date_get_time(scope, date).is_nan();
-    let mut vals: Vec<Local<v8::Value>> = Vec::with_capacity(7);
-    if revive_nan {
-        for x in [1970.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0] {
-            vals.push(v8::Number::new(scope, x).into());
-        }
+    let cur_t = date_get_time(scope, date);
+    let revive_nan = writes.first().copied() == Some(0) && cur_t.is_nan();
+    let mut vals = if revive_nan {
+        [1970.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    } else if cur_t.is_nan() {
+        [f64::NAN; 7]
     } else {
-        let getters = [
-            "getUTCFullYear",
-            "getUTCMonth",
-            "getUTCDate",
-            "getUTCHours",
-            "getUTCMinutes",
-            "getUTCSeconds",
-            "getUTCMilliseconds",
-        ];
-        for g in getters {
-            let v = call_method(scope, wall, g, &[])
-                .unwrap_or_else(|| v8::Number::new(scope, f64::NAN).into());
-            vals.push(v);
-        }
-    }
+        let off = offset_minutes_ms(scope, global, st, cur_t)?;
+        let (yr, mo, dy, _, hr, mi, se, ms) = civil_from_ms(cur_t - off * 60000.0);
+        [
+            yr as f64, mo as f64, dy as f64, hr as f64, mi as f64, se as f64, ms as f64,
+        ]
+    };
     let alen = args_arr.length() as usize;
-    let mut coerced_args: Vec<Local<v8::Value>> = Vec::with_capacity(writes.len());
-    for (i, _) in writes.iter().enumerate() {
-        if i >= alen {
-            break;
-        }
+    let mut coerced = [0.0f64; 4];
+    let n_write = writes.len().min(alen).min(coerced.len());
+    for (i, slot) in coerced.iter_mut().take(n_write).enumerate() {
         let av = args_arr.get_index(scope, i as u32)?;
-        let num = av.number_value(scope)?;
-        coerced_args.push(v8::Number::new(scope, num).into());
+        *slot = av.number_value(scope)?;
     }
-    for (i, &widx) in writes.iter().enumerate() {
-        if i >= coerced_args.len() {
-            break;
-        }
-        vals[widx] = coerced_args[i];
+    for i in 0..n_write {
+        vals[writes[i]] = coerced[i];
     }
-    let w = date_utc(scope, global, &vals);
-    let t = local_wall_to_utc(scope, global, st, w);
+    let w = make_wall_utc(
+        vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6],
+    );
+    let t = ecmascript_time_clip(local_wall_to_utc(scope, global, st, w));
     let tv = v8::Number::new(scope, t);
     let _ = call_method(scope, date, "setTime", &[tv.into()]);
     Some(t)
@@ -585,17 +591,72 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
     let op = unpack_op(packed);
 
     // Zero-alloc hot paths BEFORE `get_current_context` / `global` / `get_state_arr`:
+    // - `op 3`: Date.prototype.getTimezoneOffset
     // - `op 8..=16`: Date.prototype.getFullYear..getMilliseconds, getYear
     // - `op 17..=24`: Date.prototype.setFullYear..setMilliseconds, setYear
     // - `op 25`: `new Date(...)`
-    if (8..=16).contains(&op) {
+    // - `op 31`: `Date.parse(...)`
+    if op == 3 {
         let this_arg = args.get(1);
-        if this_arg.is_date()
-            && fast_cached_host_matches_tz(scope) == Some(true)
-            && let Ok(target_fn) = Local::<v8::Function>::try_from(args.get(0))
-        {
-            rv_opt(&mut rv, target_fn.call(scope, this_arg, &[]));
-            return None;
+        if let Ok(d) = Local::<v8::Date>::try_from(this_arg) {
+            let t = d.value_of();
+            if t.is_nan() {
+                rv.set_double(f64::NAN);
+                return None;
+            }
+            if let Some(res) = fast_cached_tz_state(scope, |hm, tz| {
+                if hm {
+                    Some(None)
+                } else {
+                    tz_day_offset_lookup(tz, t).map(Some)
+                }
+            })
+            .flatten()
+            {
+                match res {
+                    None => {
+                        if let Ok(target_fn) = Local::<v8::Function>::try_from(args.get(0)) {
+                            rv_opt(&mut rv, target_fn.call(scope, this_arg, &[]));
+                            return None;
+                        }
+                    }
+                    Some(off) => {
+                        rv.set_double(off);
+                        return None;
+                    }
+                }
+            }
+        }
+    } else if (8..=16).contains(&op) {
+        let this_arg = args.get(1);
+        if let Ok(d) = Local::<v8::Date>::try_from(this_arg) {
+            let t = d.value_of();
+            if t.is_nan() {
+                rv.set_double(f64::NAN);
+                return None;
+            }
+            if let Some(res) = fast_cached_tz_state(scope, |hm, tz| {
+                if hm {
+                    Some(None)
+                } else {
+                    tz_day_offset_lookup(tz, t).map(Some)
+                }
+            })
+            .flatten()
+            {
+                match res {
+                    None => {
+                        if let Ok(target_fn) = Local::<v8::Function>::try_from(args.get(0)) {
+                            rv_opt(&mut rv, target_fn.call(scope, this_arg, &[]));
+                            return None;
+                        }
+                    }
+                    Some(off) => {
+                        rv.set_double(eval_local_getter_from_ms(op, t - off * 60000.0));
+                        return None;
+                    }
+                }
+            }
         }
     } else if (17..=24).contains(&op) {
         let this_arg = args.get(1);
@@ -635,29 +696,86 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
         {
             let len = arr.length();
             if len == 0 {
-                rv_opt(&mut rv, target_fn.new_instance(scope, &[]));
-                return None;
-            }
-            if len == 1 {
+                if let Some(d) = v8::Date::new(scope, now_epoch_ms()) {
+                    rv.set(d.into());
+                    return None;
+                }
+            } else if len == 1 {
                 let v0 = arr.get_index(scope, 0)?;
-                if v0.is_number() || v0.is_date() || fast_cached_host_matches_tz(scope) == Some(true)
-                {
+                if let Ok(n) = Local::<v8::Number>::try_from(v0) {
+                    if let Some(d) = v8::Date::new(scope, ecmascript_time_clip(n.value())) {
+                        rv.set(d.into());
+                        return None;
+                    }
+                } else if let Ok(dv) = Local::<v8::Date>::try_from(v0) {
+                    if let Some(d) = v8::Date::new(scope, ecmascript_time_clip(dv.value_of())) {
+                        rv.set(d.into());
+                        return None;
+                    }
+                } else if fast_cached_host_matches_tz(scope) == Some(true) {
                     rv_opt(&mut rv, target_fn.new_instance(scope, &[v0]));
                     return None;
                 }
-            } else if len <= 7 && fast_cached_host_matches_tz(scope) == Some(true) {
+            } else if len <= 7 {
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 let mut stack = [undef; 7];
                 for (i, s) in stack.iter_mut().take(len as usize).enumerate() {
                     *s = arr.get_index(scope, i as u32)?;
                 }
-                rv_opt(
-                    &mut rv,
-                    target_fn.new_instance(scope, &stack[..len as usize]),
-                );
-                return None;
+                if let Some(hm) = fast_cached_host_matches_tz(scope) {
+                    if hm {
+                        rv_opt(
+                            &mut rv,
+                            target_fn.new_instance(scope, &stack[..len as usize]),
+                        );
+                        return None;
+                    }
+                    let mut nums = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+                    let mut all_num = true;
+                    for i in 0..len as usize {
+                        if let Ok(n) = Local::<v8::Number>::try_from(stack[i]) {
+                            nums[i] = n.value();
+                        } else {
+                            all_num = false;
+                            break;
+                        }
+                    }
+                    if all_num {
+                        let yt = nums[0].trunc();
+                        if !nums[0].is_nan() && (0.0..=99.0).contains(&yt) {
+                            nums[0] = 1900.0 + yt;
+                        }
+                        let w = make_wall_utc(
+                            nums[0], nums[1], nums[2], nums[3], nums[4], nums[5], nums[6],
+                        );
+                        let fast_t = fast_cached_tz_state(scope, |_, tz| {
+                            let off1 = tz_day_offset_lookup(tz, w)?;
+                            let t1 = w + off1 * 60000.0;
+                            let off2 = tz_day_offset_lookup(tz, t1)?;
+                            (off2 == off1).then_some(t1)
+                        })
+                        .flatten();
+                        if let Some(t) = fast_t
+                            && let Some(d) = v8::Date::new(scope, ecmascript_time_clip(t))
+                        {
+                            rv.set(d.into());
+                            return None;
+                        }
+                    }
+                }
             }
         }
+    } else if op == 31
+        && fast_cached_host_matches_tz(scope) == Some(true)
+        && let (Ok(target_fn), Ok(arr)) = (
+            Local::<v8::Function>::try_from(args.get(0)),
+            Local::<v8::Array>::try_from(args.get(2)),
+        )
+        && arr.length() >= 1
+    {
+        let a0 = arr.get_index(scope, 0)?;
+        rv_opt(&mut rv, target_fn.call(scope, args.get(1), &[a0]));
+        return None;
     }
 
     let slot = unpack_slot(packed);
@@ -748,7 +866,17 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
             let date = as_obj(this_arg)?;
             match op {
                 3 => {
-                    if let Some(m) = offset_minutes(scope, global, st, date) {
+                    if host_matches_tz(scope, global, st) {
+                        if let Ok(target_fn) = Local::<v8::Function>::try_from(target) {
+                            rv_opt(&mut rv, target_fn.call(scope, this_arg, &[]));
+                        } else {
+                            let empty = v8::Array::new(scope, 0);
+                            rv_opt(
+                                &mut rv,
+                                reflect_apply(scope, global, target, this_arg, empty.into()),
+                            );
+                        }
+                    } else if let Some(m) = offset_minutes(scope, global, st, date) {
                         rv.set_double(m);
                     }
                 }
@@ -793,7 +921,7 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                         rv.set(res);
                     }
                 }
-                8..=15 => {
+                8..=16 => {
                     if host_matches_tz(scope, global, st) {
                         if let Ok(target_fn) = Local::<v8::Function>::try_from(target) {
                             rv_opt(&mut rv, target_fn.call(scope, this_arg, &[]));
@@ -804,27 +932,13 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                                 reflect_apply(scope, global, target, this_arg, empty.into()),
                             );
                         }
-                    } else if let Some(wall) = wall_ms(scope, global, st, date) {
-                        let utc_name = LOCAL_GETTERS[(op - 8) as usize].1;
-                        rv_opt(&mut rv, call_method(scope, wall, utc_name, &[]));
-                    }
-                }
-                16 => {
-                    if host_matches_tz(scope, global, st) {
-                        if let Ok(target_fn) = Local::<v8::Function>::try_from(target) {
-                            rv_opt(&mut rv, target_fn.call(scope, this_arg, &[]));
-                        } else {
-                            let empty = v8::Array::new(scope, 0);
-                            rv_opt(
-                                &mut rv,
-                                reflect_apply(scope, global, target, this_arg, empty.into()),
-                            );
+                    } else {
+                        let t = date_get_time(scope, date);
+                        if t.is_nan() {
+                            rv.set_double(f64::NAN);
+                        } else if let Some(off) = offset_minutes_ms(scope, global, st, t) {
+                            rv.set_double(eval_local_getter_from_ms(op, t - off * 60000.0));
                         }
-                    } else if let Some(wall) = wall_ms(scope, global, st, date) {
-                        let yr = call_method(scope, wall, "getUTCFullYear", &[])
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(f64::NAN);
-                        rv.set_double(yr - 1900.0);
                     }
                 }
                 17..=23 => {
@@ -893,21 +1007,30 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                         .get_index(scope, 0)
                         .unwrap_or_else(|| v8::undefined(scope).into());
                     let mut y = y_raw.number_value(scope)?;
-                    if (0.0..=99.0).contains(&y) {
-                        y += 1900.0;
+                    let yt = y.trunc();
+                    if !y.is_nan() && (0.0..=99.0).contains(&yt) {
+                        y = 1900.0 + yt;
                     }
-                    let mut parts: Vec<Local<v8::Value>> =
-                        Vec::with_capacity(arr.length() as usize);
-                    parts.push(v8::Number::new(scope, y).into());
-                    for i in 1..arr.length() {
+                    let mut vals = [y, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+                    let alen = (arr.length() as usize).min(7);
+                    for (i, slot) in vals.iter_mut().enumerate().take(alen).skip(1) {
                         let iv = arr
-                            .get_index(scope, i)
+                            .get_index(scope, i as u32)
                             .unwrap_or_else(|| v8::undefined(scope).into());
-                        let n = iv.number_value(scope)?;
-                        parts.push(v8::Number::new(scope, n).into());
+                        *slot = iv.number_value(scope)?;
                     }
-                    let w = date_utc(scope, global, &parts);
-                    let t = local_wall_to_utc(scope, global, st, w);
+                    let w = make_wall_utc(
+                        vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6],
+                    );
+                    let t = ecmascript_time_clip(local_wall_to_utc(scope, global, st, w));
+                    let same_nt = nt.strict_equals(target)
+                        || Local::<v8::Proxy>::try_from(nt)
+                            .ok()
+                            .is_some_and(|p| p.get_target(scope).strict_equals(target));
+                    if same_nt && let Some(d) = v8::Date::new(scope, t) {
+                        rv.set(d.into());
+                        return None;
+                    }
                     let t_arr = v8::Array::new(scope, 1);
                     let tv = v8::Number::new(scope, t);
                     t_arr.set_index(scope, 0, tv.into());
@@ -918,11 +1041,11 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
             rv_opt(&mut rv, reflect_construct(scope, global, target, a, nt));
         }
         26 => {
-            if let Some(orig_date) = idx_fn(scope, st, ST_ORIG_DATE)
-                && let Some(now) = orig_date.new_instance(scope, &[])
-                    && let Some(s) = format_zoned(scope, global, st, now, "all") {
-                        rv.set(v8_str(scope, &s).into());
-                    }
+            if let Some(now) = v8::Date::new(scope, now_epoch_ms())
+                && let Some(s) = format_zoned(scope, global, st, now.into(), "all")
+            {
+                rv.set(v8_str(scope, &s).into());
+            }
         }
         27 | 28 => {
             let is_ctor = op == 27;
@@ -1427,5 +1550,87 @@ mod tests {
                 "19"
             );
         }
+    }
+
+    #[test]
+    fn intl_date_wave15b_fast_paths_dst_edge_cases_and_bench() {
+        let _guard = TEST_INTL_GEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut vm = boot_intl_vm();
+        // Verify pure-Rust civil_from_ms & make_wall_utc across leap years, pre-epoch, and extremes.
+        for &(yr, mo, dy, wd, hr, mi, se, ms) in &[
+            (1970i64, 0i64, 1i64, 4i64, 0i64, 0i64, 0i64, 0i64),
+            (1969, 11, 31, 3, 23, 59, 59, 999),
+            (2000, 1, 29, 2, 12, 34, 56, 789),
+            (1900, 2, 1, 4, 0, 0, 0, 0),
+            (2024, 1, 29, 4, 8, 9, 10, 11),
+            (2026, 9, 4, 0, 13, 6, 7, 0),
+        ] {
+            let t = make_wall_utc(
+                yr as f64, mo as f64, dy as f64, hr as f64, mi as f64, se as f64, ms as f64,
+            );
+            assert_eq!(civil_from_ms(t), (yr, mo, dy, wd, hr, mi, se, ms));
+        }
+        assert!(ecmascript_time_clip(f64::NAN).is_nan());
+        assert!(ecmascript_time_clip(f64::INFINITY).is_nan());
+        assert!(ecmascript_time_clip(8.64e15 + 1.0).is_nan());
+        assert_eq!(ecmascript_time_clip(-0.0).to_bits(), 0.0f64.to_bits());
+
+        // Test DST transition days in America/New_York (2026-03-08 spring forward, 2026-11-01 fall back).
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let tz = v8_str(scope, "America/New_York");
+            priv_set(scope, g, b"diting#g:tz", tz.into());
+        });
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    // Before & after US spring-forward (2026-03-08 07:00Z = 02:00 EST -> 03:00 EDT)
+                    const preSpring = new Date(Date.UTC(2026, 2, 8, 6, 30, 0));
+                    const postSpring = new Date(Date.UTC(2026, 2, 8, 7, 30, 0));
+                    if (preSpring.getTimezoneOffset() !== 300 || preSpring.getHours() !== 1) throw new Error('preSpring');
+                    if (postSpring.getTimezoneOffset() !== 240 || postSpring.getHours() !== 3) throw new Error('postSpring');
+                    // Before & after US fall-back (2026-11-01 06:00Z = 02:00 EDT -> 01:00 EST)
+                    const preFall = new Date(Date.UTC(2026, 10, 1, 5, 30, 0));
+                    const postFall = new Date(Date.UTC(2026, 10, 1, 6, 30, 0));
+                    if (preFall.getTimezoneOffset() !== 240 || preFall.getHours() !== 1) throw new Error('preFall');
+                    if (postFall.getTimezoneOffset() !== 300 || postFall.getHours() !== 1) throw new Error('postFall');
+                    // NaN & new Date(Date) & new Date() & 2-digit year
+                    const inv = new Date(NaN);
+                    if (!Number.isNaN(inv.getTime()) || !Number.isNaN(inv.getTimezoneOffset()) || !Number.isNaN(inv.getHours())) {
+                        throw new Error('NaN date mismatch');
+                    }
+                    const d0 = new Date();
+                    const d1 = new Date(d0);
+                    if (d0.getTime() !== d1.getTime()) throw new Error('Date copy mismatch');
+                    const d2 = new Date(98, 6, 4, 9, 0, 0);
+                    if (d2.getFullYear() !== 1998 || d2.getHours() !== 9) throw new Error('2-digit year mismatch');
+                    return 'ok';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(res, "ok");
+
+        // Micro-benchmark: 20,000 Date constructions + getters + getTimezoneOffset under TZ override.
+        let t0 = std::time::Instant::now();
+        let b = vm
+            .eval_string(
+                r#"
+                (() => {
+                    let acc = 0;
+                    const base = Date.UTC(2026, 5, 15, 12, 0, 0);
+                    for (let i = 0; i < 20000; i++) {
+                        const d = new Date(base + (i & 1023) * 1000);
+                        acc += d.getHours() + d.getMinutes() + d.getTimezoneOffset();
+                    }
+                    return acc > 0 ? 'ok' : 'bad';
+                })()
+                "#,
+            )
+            .unwrap();
+        let dt = t0.elapsed();
+        assert_eq!(b, "ok");
+        eprintln!("wave15b_intl_date_20k_override: elapsed={dt:?}");
     }
 }

@@ -237,6 +237,7 @@ webidl_cb!(fn cb_c2d_path_fwd(scope, args) -> Option<()> {
     ];
     let &(mname, min_args) = PATH_ARITY.get(op as usize)?;
     if min_args > 0
+        && (args.length() as u32) < u32::from(min_args)
         && !crate::webidl::finalize::finalize_ladders::check_min_args(
             scope,
             args.length(),
@@ -306,16 +307,17 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
     ];
     if let Some(&(mname, min_args)) = DRAW_ARITY.get(op as usize)
         && min_args > 0
-            && !crate::webidl::finalize::finalize_ladders::check_min_args(
-                scope,
-                args.length(),
-                i32::from(min_args),
-                iface,
-                mname,
-            )
-        {
-            return None;
-        }
+        && (args.length() as u32) < u32::from(min_args)
+        && !crate::webidl::finalize::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            i32::from(min_args),
+            iface,
+            mname,
+        )
+    {
+        return None;
+    }
     let this = args.this();
     // Single-borrow native fast paths for packed Canvas2D wrappers: bypasses
     // `global`, `c2d_state`, `c2d_ab_of`, `get_backing_store`, and 6 redundant
@@ -1278,10 +1280,7 @@ pub(crate) fn install_c2d_draw_methods(
         ("restore", 0, 20),
     ] {
         let ov = v8::Integer::new(scope, op | flag);
-        let fn_opt = match include_internal
-            .then(|| super::canvas2d_fast_api::draw_fast_cfunc(op))
-            .flatten()
-        {
+        let fn_opt = match super::canvas2d_fast_api::draw_fast_cfunc(op) {
             Some(cf) => make_native_fn_fast(
                 scope,
                 cb_c2d_draw_op,
@@ -1311,10 +1310,7 @@ pub(crate) fn install_c2d_draw_methods(
         ("rect", 4, 9),
     ] {
         let ov = v8::Integer::new(scope, op | flag);
-        let fn_opt = match include_internal
-            .then(|| super::canvas2d_fast_api::path_fast_cfuncs(op))
-            .flatten()
-        {
+        let fn_opt = match super::canvas2d_fast_api::path_fast_cfuncs(op) {
             Some(cfs) => {
                 make_native_fn_fast(scope, cb_c2d_path_fwd, cfs, name, len, Some(ov.into()))
             }

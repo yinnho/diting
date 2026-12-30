@@ -4,6 +4,12 @@
 //!
 //! Split partner of `domcore_elem_box_d2.rs`.
 
+#[path = "domcore_elem_mut_fast.rs"]
+mod fast;
+
+#[cfg(test)]
+use fast::DIRECT_APPEND_HITS;
+
 use v8::{FunctionCallbackArguments, Local, Name, PropertyDescriptor};
 
 use super::domcore_node::nid_val;
@@ -192,27 +198,36 @@ fn convert_nodes_into_node<'s>(
     Some(frag)
 }
 
-webidl_cb!(pub(crate) fn cb_el_append(scope, global, args) -> Option<()> {
-    let conv = convert_nodes(scope, global, &args)?;
-    if conv.is_empty() {
-        return None;
+webidl_cb!(pub(crate) fn cb_el_append(scope, args, mut rv) {
+    if fast::try_el_append_prepend_direct(scope, &args, &mut rv, false) {
+        return;
     }
-    let this = args.this();
-    if let Some(node) = convert_nodes_into_node(scope, global, conv) {
-        let _ = call_method(scope, this, "appendChild", &[node.into()]);
+    let global = scope.get_current_context().global(scope);
+    let Some(conv) = convert_nodes(scope, global, &args) else {
+        return;
+    };
+    if !conv.is_empty()
+        && let Some(node) = convert_nodes_into_node(scope, global, conv)
+    {
+        let _ = call_method(scope, args.this(), "appendChild", &[node.into()]);
     }
 });
 
-webidl_cb!(pub(crate) fn cb_el_prepend(scope, global, args) -> Option<()> {
-    let conv = convert_nodes(scope, global, &args)?;
+webidl_cb!(pub(crate) fn cb_el_prepend(scope, args, mut rv) {
+    if fast::try_el_append_prepend_direct(scope, &args, &mut rv, true) {
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let Some(conv) = convert_nodes(scope, global, &args) else {
+        return;
+    };
     if conv.is_empty() {
-        return None;
+        return;
     }
     let this = args.this();
     let ref_v = get_prop(scope, this, "firstChild").unwrap_or_else(|| v8::null(scope).into());
-    let has_ref = ref_v.boolean_value(scope);
     if let Some(node) = convert_nodes_into_node(scope, global, conv) {
-        if has_ref {
+        if ref_v.boolean_value(scope) {
             let _ = call_method(scope, this, "insertBefore", &[node.into(), ref_v]);
         } else {
             let _ = call_method(scope, this, "appendChild", &[node.into()]);
@@ -726,6 +741,14 @@ webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<(
 webidl_cb!(pub(crate) fn cb_el_before_after_replace(scope, args) -> Option<()> {
     let mode = args.data().int32_value(scope).unwrap_or(0);
     let raw_this = args.this();
+    if (mode == 0 || mode == 1)
+        && args.length() == 1
+        && !crate::dom_wrapper::has_membrane_objects(scope)
+        && let Ok(c_obj) = Local::<v8::Object>::try_from(args.get(0))
+        && fast::try_before_after_single_direct(scope, raw_this, c_obj, mode)
+    {
+        return None;
+    }
     let this = crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this)
         .unwrap_or(raw_this);
     let parent = prop_obj(scope, this, "parentNode")?;
@@ -929,7 +952,7 @@ mod dom_hotpath_tests {
         LayoutStyleHost, RegisteredPropReply, WritePlacement,
     };
 
-    struct TestLayoutHost;
+    struct TestLayoutHost(bool);
 
     impl LayoutStyleHost for TestLayoutHost {
         fn scroll_pos(&self, _: i32, _: bool) -> (f64, f64) {
@@ -944,7 +967,7 @@ mod dom_hotpath_tests {
         fn invalidate_layout(&self, _: bool) {}
         fn invalidate_attr_layout(&self, _: i32, _: &str, _: Option<&str>, _: Option<&str>) {}
         fn csp_meta(&self, _: Option<&str>) -> bool {
-            false
+            self.0
         }
         fn set_viewport(&self, _: f32, _: f32) {}
         fn set_media_env(&self, _: Vec<(String, String)>, _: bool) {}
@@ -1040,6 +1063,7 @@ mod dom_hotpath_tests {
     }
 
     fn boot_full_dom_vm() -> Vm {
+        crate::init_runtime();
         let mut vm = Vm::new();
         let dom = DomTree::new();
         let html = dom
@@ -1053,7 +1077,7 @@ mod dom_hotpath_tests {
         dom.append_child(html, body);
         crate::set_dom_tree(&mut vm, Some(dom));
         crate::set_dom_core(&mut vm, Rc::new(crate::DomCore::new()));
-        crate::set_layout_host(&mut vm, Rc::new(TestLayoutHost));
+        crate::set_layout_host(&mut vm, Rc::new(TestLayoutHost(false)));
         vm.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
             crate::webidl::install_core_bootstrap(scope, g);
@@ -1406,5 +1430,457 @@ mod dom_hotpath_tests {
             )
             .unwrap();
         assert_eq!(res, "OK");
+    }
+
+    #[test]
+    fn wave15a_css_style_zero_csp_fast_api_and_active_csp_guard() {
+        let mut vm = boot_full_dom_vm();
+        let hits_before = crate::webidl::cssom::css_decl::props_fast::FAST_HOT_PROP_HITS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    'use strict';
+                    // Target 1a: zero CSP -> no CSP wrapper on CSSStyleDeclaration.prototype.
+                    if (CSSStyleDeclaration.prototype.setProperty.__ditingCspWrapped) {
+                        throw new Error('setProperty should not be wrapped by CSP');
+                    }
+                    // Register a Custom Element (like TodoMVC-WebComponents) and run inside an iframe.
+                    class XProbeStyle extends HTMLElement {}
+                    customElements.define('x-probe-style', XProbeStyle);
+
+                    const fr = document.createElement('iframe');
+                    document.body.appendChild(fr);
+                    const fw = fr.contentWindow;
+                    const fd = fr.contentDocument;
+                    const el = fd.createElement('div');
+                    fd.body.appendChild(el);
+                    const s = el.style;
+                    function hotStyleLoop(decl, n) {
+                        for (let i = 0; i < n; i++) {
+                            decl.display = (i & 1) ? 'none' : 'block';
+                            decl.opacity = (i & 1) ? '0.5' : '1';
+                        }
+                    }
+                    hotStyleLoop(s, 15000);
+                    if (s.display !== 'none' || s.opacity !== '0.5') {
+                        throw new Error('hot style props mismatch: ' + s.display + '/' + s.opacity);
+                    }
+                    const attrNode = el.getAttributeNode('style');
+                    if (!(attrNode instanceof fw.Attr)) {
+                        throw new Error('iframe style Attr creation realm mismatch');
+                    }
+                    s.setProperty('color', 'red');
+                    if (s.color !== 'red') throw new Error('setProperty color mismatch');
+                    s.cssText = 'width: 42px; height: 10px;';
+                    if (s.width !== '42px' || s.height !== '10px') {
+                        throw new Error('cssText mismatch: ' + el.getAttribute('style'));
+                    }
+                    fr.remove();
+                    return 'OK';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(res, "OK");
+        let hits_after = crate::webidl::cssom::css_decl::props_fast::FAST_HOT_PROP_HITS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            hits_after - hits_before > 1000,
+            "expected TurboFan Fast API hits on el.style.<prop> inside iframe with active CE, got {}",
+            hits_after - hits_before
+        );
+
+        // Target 1b: active CSP `style-src 'none'` blocks `setAttribute('style', ...)`
+        // and emits a violation, while CSSOM (`el.style.display`, `setProperty`, `cssText`)
+        // bypasses `style-src-attr` (CSP3 §4.2.2) and marks `clonedCssom`.
+        crate::set_layout_host(&mut vm, Rc::new(TestLayoutHost(true)));
+        vm.eval_string(
+            r#"
+            globalThis.__blockedStyleCount = 0;
+            globalThis._OPS = {
+                op_fetch_url: () => Promise.resolve('{}'),
+                op_csp_has_policies: () => true,
+                op_csp_allows_inline: (kind) => {
+                    if (kind === 'style-attr') { globalThis.__blockedStyleCount++; return false; }
+                    return true;
+                },
+                op_csp_check_element: (kind) => {
+                    if (kind === 'style-attr') { globalThis.__blockedStyleCount++; return false; }
+                    return true;
+                },
+                op_csp_allows_url: () => true,
+                op_csp_drain_violations: () => [],
+            };
+            "#,
+        )
+        .unwrap();
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let k = crate::webidl::core::v8_util::istr(scope, b"_OPS");
+            if let Some(ops) = g.get(scope, k.into()) {
+                crate::webidl::core::v8_util::priv_set(
+                    scope,
+                    g,
+                    crate::webidl::core::v8_util::PRIV_OPS,
+                    ops,
+                );
+            }
+            crate::webidl::security::csp_report::ensure_ops_fetch_hooked(scope, g);
+        });
+        let csp_res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    'use strict';
+                    // Even after install_csp_report runs with real _OPS, CSSStyleDeclaration.prototype
+                    // MUST stay unwrapped so TurboFan Fast APIs keep firing!
+                    if (CSSStyleDeclaration.prototype.setProperty.__ditingCspWrapped) {
+                        throw new Error('setProperty was monkey-patched by install_csp_report');
+                    }
+                    const d = document.createElement('div');
+                    document.body.appendChild(d);
+                    d.setAttribute('style', 'color: red');
+                    if (globalThis.__blockedStyleCount !== 1 || (d.getAttribute('style') || '') !== '' || d.style.color !== '') {
+                        throw new Error('setAttribute(style) was not blocked: count=' + globalThis.__blockedStyleCount + ' val=' + d.getAttribute('style'));
+                    }
+                    // CSSOM writes must bypass style-src-attr (0 additional blocks) and persist.
+                    d.style.display = 'none';
+                    d.style.setProperty('color', 'blue');
+                    d.style.cssText = 'background: yellow;';
+                    if (globalThis.__blockedStyleCount !== 1) {
+                        throw new Error('CSSOM write falsely blocked by style-src-attr: ' + globalThis.__blockedStyleCount);
+                    }
+                    if (d.style.background !== 'yellow') {
+                        throw new Error('CSSOM write did not persist: ' + d.getAttribute('style'));
+                    }
+                    const cl = d.cloneNode(true);
+                    document.body.appendChild(cl);
+                    if (globalThis.__blockedStyleCount !== 1 || cl.style.background !== 'yellow') {
+                        throw new Error('cloned CSSOM node blocked: count=' + globalThis.__blockedStyleCount);
+                    }
+                    d.remove();
+                    cl.remove();
+                    return 'OK';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(csp_res, "OK");
+    }
+
+    #[test]
+    fn wave15a_direct_el_append_prepend_shadow_root_and_before_after() {
+        let mut vm = boot_full_dom_vm();
+        let before_hits = super::DIRECT_APPEND_HITS.load(std::sync::atomic::Ordering::Relaxed);
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    'use strict';
+                    let ceConn = 0;
+                    class XItem extends HTMLElement {
+                        connectedCallback() { ceConn++; }
+                    }
+                    customElements.define('x-w15-item', XItem);
+
+                    const tpl = document.createElement('template');
+                    tpl.innerHTML = '<header>H</header><x-w15-item></x-w15-item><footer>F</footer>';
+
+                    const host = document.createElement('div');
+                    const sr = host.attachShadow({ mode: 'open' });
+                    document.body.appendChild(host);
+
+                    // 1. shadowRoot.append(templateClone) -> direct native fragment path (zero Function::Call).
+                    sr.append(tpl.content.cloneNode(true));
+                    if (sr.children.length !== 3 || ceConn !== 1) {
+                        throw new Error('shadowRoot.append(frag) failed: len=' + sr.children.length + ' ce=' + ceConn);
+                    }
+
+                    // 2. shadowRoot.append(node) & shadowRoot.prepend(node) & multi-arg append
+                    const tail = document.createElement('span');
+                    tail.textContent = 'tail';
+                    sr.append(tail);
+                    const head = document.createElement('b');
+                    head.textContent = 'head';
+                    sr.prepend(head);
+                    const a = document.createElement('i');
+                    const b = document.createElement('u');
+                    sr.append(a, b);
+                    const tags = Array.from(sr.children).map(e => e.tagName).join(',');
+                    if (tags !== 'B,HEADER,X-W15-ITEM,FOOTER,SPAN,I,U') {
+                        throw new Error('shadowRoot order mismatch: ' + tags);
+                    }
+
+                    // 3. Single primitive text append + before/after single-node fast path.
+                    const box = document.createElement('div');
+                    document.body.appendChild(box);
+                    box.append('hello');
+                    if (box.textContent !== 'hello') throw new Error('prim append mismatch');
+                    const mid = document.createElement('p');
+                    box.append(mid);
+                    const bef = document.createElement('em');
+                    const aft = document.createElement('strong');
+                    mid.before(bef);
+                    mid.after(aft);
+                    const btags = Array.from(box.childNodes).map(n => n.nodeName).join(',');
+                    if (btags !== '#text,EM,P,STRONG') {
+                        throw new Error('before/after order mismatch: ' + btags);
+                    }
+
+                    // 4. Inside iframe (doc_flags == 1): shadowRoot.append(templateClone) + multi-arg append.
+                    const fr = document.createElement('iframe');
+                    document.body.appendChild(fr);
+                    const fd = fr.contentDocument;
+                    const iHost = fd.createElement('div');
+                    const iSr = iHost.attachShadow({ mode: 'open' });
+                    fd.body.appendChild(iHost);
+                    const iTpl = fd.createElement('template');
+                    iTpl.innerHTML = '<div>1</div><span>2</span>';
+                    iSr.append(iTpl.content.cloneNode(true));
+                    const iC = fd.createElement('em');
+                    const iD = fd.createElement('b');
+                    iSr.append(iC, iD);
+                    if (iSr.children.length !== 4) {
+                        throw new Error('iframe shadowRoot.append mismatch: ' + iSr.children.length);
+                    }
+
+                    // 5. <script> and <head> still execute safely via slow path.
+                    const sc = document.createElement('script');
+                    sc.append('/* safe */');
+                    if (sc.textContent !== '/* safe */') throw new Error('script append failed');
+
+                    fr.remove();
+                    box.remove();
+                    host.remove();
+                    return 'OK';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(res, "OK");
+        let after_hits = super::DIRECT_APPEND_HITS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after_hits - before_hits >= 8,
+            "expected >= 8 direct append/prepend/before/after hits, got {}",
+            after_hits - before_hits
+        );
+    }
+
+    #[test]
+    fn wave15a_iframe_content_doc_win_and_img_src_fast_paths() {
+        let mut vm = boot_full_dom_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    'use strict';
+                    // 1. Main-doc iframe + nested iframe contentDocument/contentWindow fast path.
+                    const fr = document.createElement('iframe');
+                    document.body.appendChild(fr);
+                    for (let i = 0; i < 200; i++) {
+                        if (!fr.contentDocument || !fr.contentWindow) {
+                            throw new Error('main iframe contentDocument/Window null at ' + i);
+                        }
+                    }
+                    const fd = fr.contentDocument;
+                    const inner = fd.createElement('iframe');
+                    fd.body.appendChild(inner);
+                    if (!inner.contentDocument || !inner.contentWindow) {
+                        throw new Error('nested iframe contentDocument/Window null');
+                    }
+
+                    // 2. Img.src in main doc & iframe (zero CSP): sets attr cleanly without leaking own props.
+                    const img1 = document.createElement('img');
+                    document.body.appendChild(img1);
+                    img1.src = 'images/logo.png';
+                    if (img1.getAttribute('src') !== 'images/logo.png') {
+                        throw new Error('main img.src attr mismatch: ' + img1.getAttribute('src'));
+                    }
+                    if (Object.getOwnPropertyNames(img1).includes('_ditingRtBooted')) {
+                        throw new Error('img.src should not stamp own _ditingRtBooted property');
+                    }
+                    const img2 = fd.createElement('img');
+                    fd.body.appendChild(img2);
+                    img2.src = 'https://example.test/pic.png';
+                    if (img2.getAttribute('src') !== 'https://example.test/pic.png') {
+                        throw new Error('iframe img.src attr mismatch');
+                    }
+
+                    // 3. Sandboxed iframe returns null contentDocument and XO restricted contentWindow.
+                    const sb = document.createElement('iframe');
+                    sb.setAttribute('sandbox', '');
+                    document.body.appendChild(sb);
+                    if (sb.contentDocument !== null) {
+                        throw new Error('sandboxed iframe contentDocument must be null');
+                    }
+                    const sbWin = sb.contentWindow;
+                    if (!sbWin) throw new Error('sandboxed iframe contentWindow must be non-null');
+                    let threwXo = false;
+                    let xoInfo = 'no-throw';
+                    try { xoInfo = 'returned:' + typeof sbWin.document; } catch (e) {
+                        xoInfo = (e && e.name) + ':' + String(e);
+                        threwXo = (e && e.name === 'SecurityError') || String(e).includes('SecurityError');
+                    }
+                    if (!threwXo) throw new Error('sandboxed contentWindow.document must throw SecurityError (got ' + xoInfo + ')');
+
+                    // 4. Blocked iframe (`_iframeBlocked = true`, e.g. frame-ancestors / XFO):
+                    //    contentDocument returns null while contentWindow returns restricted XO face.
+                    const blk = document.createElement('iframe');
+                    document.body.appendChild(blk);
+                    void blk.contentDocument; // ensure pair exists
+                    globalThis.__blkFrame = blk;
+                    sb.remove();
+                    fr.remove();
+                    img1.remove();
+                    return 'OK';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(res, "OK");
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let blk = super::prop_obj(scope, g, "__blkFrame").expect("__blkFrame");
+            let tr = v8::Boolean::new(scope, true);
+            crate::webidl::html::htmlelem_core::def_own_hidden(
+                scope,
+                blk,
+                "_iframeBlocked",
+                tr.into(),
+            );
+        });
+        let blk_res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    'use strict';
+                    const blk = globalThis.__blkFrame;
+                    if (blk.contentDocument !== null) {
+                        throw new Error('blocked iframe contentDocument must be null');
+                    }
+                    const bw = blk.contentWindow;
+                    if (!bw) throw new Error('blocked iframe contentWindow must be non-null');
+                    let threw = false;
+                    try { void bw.document; } catch (e) {
+                        threw = (e && e.name === 'SecurityError') || String(e).includes('SecurityError');
+                    }
+                    if (!threw) throw new Error('blocked iframe contentWindow.document must throw SecurityError');
+                    blk.remove();
+                    return 'OK';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(blk_res, "OK");
+    }
+
+    #[test]
+    fn wave15a_microbenchmarks() {
+        let mut vm = boot_full_dom_vm();
+        let report = vm
+            .eval_string(
+                r#"
+                (() => {
+                    'use strict';
+                    class XBench extends HTMLElement {}
+                    customElements.define('x-w15-bench', XBench);
+                    const fr = document.createElement('iframe');
+                    document.body.appendChild(fr);
+                    const fd = fr.contentDocument;
+                    const fw = fr.contentWindow;
+
+                    // 1. Iframe el.style.display with active CE
+                    const el = fd.createElement('div');
+                    fd.body.appendChild(el);
+                    const s = el.style;
+                    function benchStyle(decl, n) {
+                        for (let i = 0; i < n; i++) {
+                            decl.display = (i & 1) ? 'none' : 'block';
+                        }
+                    }
+                    benchStyle(s, 5000); // warmup
+                    const t1a = performance.now();
+                    benchStyle(s, 50000);
+                    const t1b = performance.now();
+
+                    // 2. ShadowRoot.append(templateClone) & ShadowRoot.append(node)
+                    const host = fd.createElement('div');
+                    const sr = host.attachShadow({ mode: 'open' });
+                    fd.body.appendChild(host);
+                    const tpl = fd.createElement('template');
+                    tpl.innerHTML = '<li><span>item</span></li>';
+                    function benchSrAppend(n) {
+                        for (let i = 0; i < n; i++) {
+                            const c = tpl.content.cloneNode(true);
+                            sr.append(c);
+                        }
+                    }
+                    benchSrAppend(200); // warmup
+                    sr.replaceChildren();
+                    const t2a = performance.now();
+                    benchSrAppend(2000);
+                    const t2b = performance.now();
+
+                    // 3a. iframe.contentDocument
+                    function benchCdoc(f, n) {
+                        let c = 0;
+                        for (let i = 0; i < n; i++) {
+                            if (f.contentDocument) c++;
+                        }
+                        return c;
+                    }
+                    benchCdoc(fr, 2000);
+                    const t3a = performance.now();
+                    benchCdoc(fr, 20000);
+                    const t3b = performance.now();
+
+                    // 3b. img.src = ... (zero CSP in iframe)
+                    const img = fd.createElement('img');
+                    fd.body.appendChild(img);
+                    function benchImgSrc(im, n) {
+                        for (let i = 0; i < n; i++) {
+                            im.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+                        }
+                    }
+                    benchImgSrc(img, 200);
+                    const t3c = performance.now();
+                    benchImgSrc(img, 2000);
+                    const t3d = performance.now();
+
+                    // 4a. main window performance.now()
+                    function benchNow(p, n) {
+                        let acc = 0;
+                        for (let i = 0; i < n; i++) acc += p.now();
+                        return acc;
+                    }
+                    benchNow(performance, 5000);
+                    const t4a = performance.now();
+                    benchNow(performance, 100000);
+                    const t4b = performance.now();
+
+                    // 4b. iframe performance.now()
+                    const ip = fw.performance;
+                    benchNow(ip, 5000);
+                    const t4c = performance.now();
+                    benchNow(ip, 100000);
+                    const t4d = performance.now();
+
+                    fr.remove();
+                    return [
+                        'style_display_50k_ms=' + (t1b - t1a).toFixed(2),
+                        'sr_append_frag_2k_ms=' + (t2b - t2a).toFixed(2),
+                        'iframe_cdoc_20k_ms=' + (t3b - t3a).toFixed(2),
+                        'img_src_2k_ms=' + (t3d - t3c).toFixed(2),
+                        'main_perf_now_100k_ms=' + (t4b - t4a).toFixed(2),
+                        'iframe_perf_now_100k_ms=' + (t4d - t4c).toFixed(2),
+                    ].join(' | ');
+                })()
+                "#,
+            )
+            .unwrap();
+        eprintln!("[Wave 15A Microbench] {report}");
+        assert!(report.contains("style_display_50k_ms="));
     }
 }

@@ -579,7 +579,7 @@ pub(crate) struct WithinMatchCache {
     pub(crate) subtree_count: usize,
     pub(crate) cached_nodes: FxHashSet<NodeId>,
     pub(crate) cache: MatchCacheBox,
-    pub(crate) wide_cache: Option<crate::selector::WithinWideCache>,
+    pub(crate) wide_caches: Vec<crate::selector::WithinWideCache>,
 }
 
 /// Lazy O(1) `id -> first element in tree order` map for one detached/iframe

@@ -688,6 +688,7 @@ pub struct SolvedGeometry {
     pub(crate) floats_continued: bool,
     /// True when any table in this solve lifted `rowspan > 1` span cells.
     pub(crate) has_table_spans: bool,
+    pub(crate) has_any_table: bool,
 }
 
 impl SolvedGeometry {
@@ -788,6 +789,7 @@ impl SolvedGeometry {
             pseudo_hits: std::cell::RefCell::new(Vec::new()),
             floats_continued: false,
             has_table_spans: false,
+            has_any_table: false,
         }
     }
 }
@@ -1486,6 +1488,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
             pseudo_hits: std::cell::RefCell::new(Vec::new()),
             floats_continued: floats_changed,
             has_table_spans,
+            has_any_table: table_meta.has_any_table || has_table_spans,
         },
         can_fast_vp.then_some(post_static_entries),
         dom_of,

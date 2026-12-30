@@ -1207,6 +1207,33 @@ webidl_cb!(fn cb_ctx_round_rect(scope, args) {
         _ => (rad[0], rad[1], rad[2], rad[3]),
     };
     let [x, y, w, h] = rect;
+    if let Some(c2d_id) = super::canvas2d_raster::c2d_id_fast(this) {
+        use super::path2d::C2dPathCmd;
+        let cmds = [
+            C2dPathCmd::MoveTo(x + tl, y),
+            C2dPathCmd::LineTo(x + w - tr, y),
+            C2dPathCmd::ArcTo(x + w, y, x + w, y + tr, tr),
+            C2dPathCmd::LineTo(x + w, y + h - br),
+            C2dPathCmd::ArcTo(x + w, y + h, x + w - br, y + h, br),
+            C2dPathCmd::LineTo(x + bl, y + h),
+            C2dPathCmd::ArcTo(x, y + h, x, y + h - bl, bl),
+            C2dPathCmd::LineTo(x, y + tl),
+            C2dPathCmd::ArcTo(x, y, x + tl, y, tl),
+            C2dPathCmd::ClosePath,
+        ];
+        if super::canvas2d_raster::with_c2d_native_mut(c2d_id, |ns| {
+            if ns.p2d_deferred {
+                super::canvas2d_gpu::materialize_deferred_p2d_native(ns);
+            }
+            for cmd in cmds {
+                ns.exec_path_cmd(cmd);
+            }
+        })
+        .is_some()
+        {
+            return;
+        }
+    }
     fn n<'s>(sc: &mut v8::PinScope<'s, '_>, v: f64) -> Local<'s, v8::Value> {
         v8::Number::new(sc, v).into()
     }

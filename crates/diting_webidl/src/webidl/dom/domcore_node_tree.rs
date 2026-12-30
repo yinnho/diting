@@ -603,7 +603,7 @@ fn append_child_single(
 }
 
 #[inline]
-fn resolve_elem_kind_from_brand(
+pub(super) fn resolve_elem_kind_from_brand(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     sr_arr: Option<Local<'_, v8::Array>>,
@@ -767,7 +767,10 @@ pub(crate) fn node_append_child_direct<'s>(
     if is_unwrappable_fragment(scope, global, c, c_is_elem) {
         if let (Some((p_id, p_b)), Some((c_id, c_b))) = (p_nb, dom_node_nid_and_brand(scope, c))
             && (c_b & DOM_BRAND_SHADOW_ROOT) == 0
-            && try_append_fragment_bulk(scope, global, sr_arr, this, p_id, p_b, c_id, c_b)
+            && (try_append_fragment_bulk(scope, global, sr_arr, this, p_id, p_b, c_id, c_b)
+                || super::domcore_scan::frag_fast::try_insert_fragment_native_fast(
+                    scope, global, sr_arr, this, p_id, p_b, c, c_id, c_b, None,
+                ))
         {
             rv.set(c_v);
             return;
@@ -1381,6 +1384,12 @@ pub(crate) fn node_insert_before_direct<'s>(
         return;
     }
     if is_unwrappable_fragment(scope, global, n_o, n_is_elem) {
+        if super::domcore_scan::frag_fast::try_insert_fragment_before_fast(
+            scope, global, sr_arr, this, p_nb, n_o, n_nb, ref_o,
+        ) {
+            rv.set(n_v);
+            return;
+        }
         let kids = get_prop(scope, n_o, "childNodes")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|cn| collect_array_like(scope, cn))

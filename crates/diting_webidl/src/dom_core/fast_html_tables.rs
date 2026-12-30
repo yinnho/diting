@@ -632,12 +632,27 @@ pub(super) fn contains_amp_cr_or_nul(bytes: &[u8]) -> bool {
     false
 }
 
-/// Single-byte SIMD/SWAR scan from `start` for `stop` (used when input has no
-/// `&`, `\r`, or NUL bytes).
+/// Single-byte SWAR+SIMD scan from `start` for `stop` (used when input has no
+/// `&`, `\r`, or NUL bytes). Runs an 8-byte GPR SWAR probe first so short HTML
+/// tokens (`<= 8` bytes: indentation, `"view"`, `"edit"`, `"toggle"`, `"id-N"`)
+/// avoid NEON-to-GPR cross-domain transfer latency on Apple Silicon.
 #[inline(always)]
 pub(super) fn find_byte_fast(bytes: &[u8], start: usize, stop: u8) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
     let len = bytes.len();
     let mut i = start;
+    let ptr = bytes.as_ptr();
+    if i + 8 <= len {
+        // SAFETY: `i + 8 <= len` guarantees 8 readable bytes at `ptr.add(i)`.
+        let w = unsafe { (ptr.add(i) as *const u64).read_unaligned().to_le() };
+        let x = w ^ (u64::from(stop) * LO);
+        let m = (x.wrapping_sub(LO) & !x) & HI;
+        if m != 0 {
+            return i + (m.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         use std::arch::aarch64::{
@@ -647,7 +662,6 @@ pub(super) fn find_byte_fast(bytes: &[u8], start: usize, stop: u8) -> usize {
         // SAFETY: NEON is mandatory on aarch64; `i + 16 <= len` bounds every load.
         unsafe {
             let v_stop = vdupq_n_u8(stop);
-            let ptr = bytes.as_ptr();
             while i + 16 <= len {
                 let c = vld1q_u8(ptr.add(i));
                 let m = vceqq_u8(c, v_stop);
@@ -662,11 +676,9 @@ pub(super) fn find_byte_fast(bytes: &[u8], start: usize, stop: u8) -> usize {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        const LO: u64 = 0x0101_0101_0101_0101;
-        const HI: u64 = 0x8080_8080_8080_8080;
         let s_stop = u64::from(stop) * LO;
         while i + 8 <= len {
-            let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            let w = unsafe { (ptr.add(i) as *const u64).read_unaligned().to_le() };
             let x = w ^ s_stop;
             let m = (x.wrapping_sub(LO) & !x) & HI;
             if m != 0 {
@@ -676,7 +688,8 @@ pub(super) fn find_byte_fast(bytes: &[u8], start: usize, stop: u8) -> usize {
         }
     }
     while i < len {
-        if bytes[i] == stop {
+        // SAFETY: `i < len`.
+        if unsafe { *ptr.add(i) } == stop {
             return i;
         }
         i += 1;
@@ -880,21 +893,23 @@ pub(super) fn find_stop_or_nul(bytes: &[u8], start: usize, stop: u8) -> usize {
     len
 }
 
-/// Fast `String` clone bypassing external `_platform_memmove` dylib calls for
-/// short HTML attribute values & indentation text nodes (`len <= 32`).
+/// Fast `String` clone bypassing external `_platform_memmove` dylib calls and
+/// `RawVec` overflow/zero checks for short HTML values & indentation text nodes.
 #[inline(always)]
 pub(super) fn copy_str_fast(s: &str) -> String {
     let len = s.len();
     if len == 0 {
         return String::new();
     }
-    let mut buf: Vec<u8> = Vec::with_capacity(len);
     let src = s.as_ptr();
-    let dst = buf.as_mut_ptr();
-    // SAFETY: `src` is valid for `len` bytes (`s: &str`), `dst` is a fresh
-    // non-overlapping allocation of capacity >= `len`, and every branch covers
-    // `[0..len)` without reading or writing out of bounds.
+    // SAFETY: `len > 0` and `len <= isize::MAX` (invariant of `&str`), so `Layout`
+    // with align 1 is always valid; every branch writes `[0..len)` from valid UTF-8.
     unsafe {
+        let layout = std::alloc::Layout::from_size_align_unchecked(len, 1);
+        let dst = std::alloc::alloc(layout);
+        if dst.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
         if len <= 32 {
             if len >= 16 {
                 let a = std::ptr::read_unaligned(src as *const u128);
@@ -919,8 +934,7 @@ pub(super) fn copy_str_fast(s: &str) -> String {
         } else {
             std::ptr::copy_nonoverlapping(src, dst, len);
         }
-        buf.set_len(len);
-        String::from_utf8_unchecked(buf)
+        String::from_raw_parts(dst, len, len)
     }
 }
 
@@ -945,11 +959,6 @@ impl<'a> SmallAttrs<'a> {
             spill,
             spilled: false,
         }
-    }
-
-    #[inline(always)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     #[inline(always)]

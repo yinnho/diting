@@ -616,6 +616,62 @@ fn lookup_controls_fast<'s>(
     lookup_controls(scope, ctx, owner, arr, name)
 }
 
+pub(crate) fn make_form_radio_list_from_nids<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+    name: &str,
+    nids: &[i32],
+) -> Option<Local<'s, v8::Value>> {
+    let ctx = super::collections_api::get_coll_ctx(scope)?;
+    let sub = v8::Array::new(scope, nids.len() as i32);
+    for (i, &nid) in nids.iter().enumerate() {
+        let w = super::dom_wrap_sel::wrap_nid_fast(scope, global, nid);
+        sub.set_index(scope, i as u32, w);
+    }
+    lookup_controls(scope, ctx, Some(owner.into()), sub, name)
+}
+
+fn try_form_elements_named_item_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+    st: Local<'_, v8::Object>,
+    name: &str,
+) -> Option<Option<Local<'s, v8::Value>>> {
+    let spk = istr(scope, b"liveSpec");
+    let spec = st.get(scope, spk.into()).and_then(as_obj)?;
+    let kk = istr(scope, b"kind");
+    let kind_v = spec.get(scope, kk.into())?;
+    let kind_s = Local::<v8::String>::try_from(kind_v).ok()?;
+    let mut kbuf = [0u8; 24];
+    if crate::dom_wrapper::v8_str_ascii_fast(scope, kind_s, &mut kbuf) != Some("formElements") {
+        return None;
+    }
+    let ok = istr(scope, b"owner");
+    let owner = st.get(scope, ok.into()).and_then(as_obj)?;
+    let fnid = crate::dom_wrapper::dom_node_nid_unwrapped(scope, owner)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, owner))
+        .filter(|&n| n >= 0)?;
+    let hit = crate::webidl::html::htmlelem_form_iframe::form_named_control_hit_fast(
+        scope, global, fnid, name,
+    )?;
+    match hit {
+        None => Some(None),
+        Some(crate::webidl::html::htmlelem_form_iframe::FormNamedHit::One(nid)) => {
+            Some(Some(super::dom_wrap_sel::wrap_nid_fast(scope, global, nid)))
+        }
+        Some(crate::webidl::html::htmlelem_form_iframe::FormNamedHit::Many(nids)) => {
+            let sub = v8::Array::new(scope, nids.len() as i32);
+            for (i, nid) in nids.into_iter().enumerate() {
+                let w = super::dom_wrap_sel::wrap_nid_fast(scope, global, nid);
+                sub.set_index(scope, i as u32, w);
+            }
+            Some(lookup_controls(scope, ctx, Some(owner.into()), sub, name))
+        }
+    }
+}
+
 webidl_cb!(pub(crate) fn cb_ctrl_named_item(scope, args, mut rv) {
     let Some(ctx) = super::collections_api::get_coll_ctx(scope) else {
         illegal_invocation(scope);
@@ -651,6 +707,10 @@ webidl_cb!(pub(crate) fn cb_ctrl_named_item(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
+    if let Some(direct) = try_form_elements_named_item_direct(scope, global, ctx, st, name) {
+        rv.set(direct.unwrap_or_else(|| v8::null(scope).into()));
+        return;
+    }
     let stamp = super::live_collections::live_cache_stamp_raw(scope, global);
     let arr = stamp
         .and_then(|(d, j, c)| {
@@ -870,5 +930,146 @@ mod tests {
             )
             .expect("eval succeeded");
         assert_eq!(res, "ok");
+    }
+
+    #[test]
+    fn wave15b_form_select_input_selection_parity_and_bench() {
+        let mut vm = boot_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    // 1. Form proxy named/indexed/img/form="id"/pastNamesMap/image-input exclusion
+                    const form = document.createElement('form');
+                    form.id = 'mainForm';
+                    const inpSame = document.createElement('input');
+                    inpSame.id = 'dup'; inpSame.name = 'dup';
+                    const inpImg = document.createElement('input');
+                    inpImg.type = 'image'; inpImg.name = 'imgBtn';
+                    const img = document.createElement('img');
+                    img.name = 'logo';
+                    const r1 = document.createElement('input');
+                    r1.type = 'radio'; r1.name = 'choice'; r1.value = '1';
+                    const r2 = document.createElement('input');
+                    r2.type = 'radio'; r2.name = 'choice'; r2.value = '2'; r2.checked = true;
+                    form.append(inpSame, inpImg, img, r1, r2);
+                    const extInp = document.createElement('input');
+                    extInp.setAttribute('form', 'mainForm');
+                    extInp.name = 'outside';
+                    document.body.append(form, extInp);
+
+                    if (form.dup !== inpSame) throw new Error('id===name must return element, not RadioNodeList');
+                    if (form.imgBtn !== undefined) throw new Error('input[type=image] excluded');
+                    if (form.logo !== img) throw new Error('form img lookup failed');
+                    if (form.outside !== extInp) throw new Error('form="id" lookup failed');
+                    if (form[0] !== inpSame || form.length !== 4) throw new Error('form indexed/length=' + form.length);
+                    if (!(form.choice instanceof RadioNodeList) || form.choice.value !== '2') throw new Error('form radio');
+                    // Past names map
+                    inpSame.name = 'renamed'; inpSame.id = 'renamed';
+                    if (form.dup !== inpSame || form.renamed !== inpSame) throw new Error('pastNamesMap broken');
+                    // Expando + built-in miss
+                    form.customFlag = 123;
+                    if (form.customFlag !== 123 || form.tagName !== 'FORM') throw new Error('form expando/builtin');
+
+                    // 2. Select value / selectedIndex / option.selected / expando without <selectedcontent>
+                    const sel = document.createElement('select');
+                    for (let i = 0; i < 6; i++) {
+                        const o = document.createElement('option');
+                        o.value = 'v' + i;
+                        o.textContent = 'Opt ' + i;
+                        sel.appendChild(o);
+                    }
+                    document.body.appendChild(sel);
+                    if (sel.selectedIndex !== 0 || sel.value !== 'v0') throw new Error('select init');
+                    sel.selectedIndex = 3;
+                    if (sel.selectedIndex !== 3 || sel.value !== 'v3' || !sel.options[3].selected || sel.options[0].selected) {
+                        throw new Error('select selectedIndex set');
+                    }
+                    sel.value = 'v5';
+                    if (sel.selectedIndex !== 5 || sel.value !== 'v5' || !sel.options[5].selected) {
+                        throw new Error('select value set');
+                    }
+                    sel.options[1].selected = true;
+                    if (sel.selectedIndex !== 1 || sel.value !== 'v1' || sel.options[5].selected) {
+                        throw new Error('option.selected set');
+                    }
+                    sel.expandoProp = 'ok';
+                    if (sel.expandoProp !== 'ok') throw new Error('select expando');
+
+                    // 3. Input value / checked (direct + React descriptor.call) + selectionStart/End
+                    const txt = document.createElement('input');
+                    txt.type = 'text';
+                    const cb = document.createElement('input');
+                    cb.type = 'checkbox';
+                    document.body.append(txt, cb);
+                    const valDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                    const chkDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
+                    valDesc.set.call(txt, 'hello world');
+                    if (valDesc.get.call(txt) !== 'hello world') throw new Error('input value desc');
+                    if (txt.selectionStart !== 11 || txt.selectionEnd !== 11) throw new Error('input sel auto-end');
+                    txt.setSelectionRange(2, 7, 'forward');
+                    if (txt.selectionStart !== 2 || txt.selectionEnd !== 7 || txt.selectionDirection !== 'forward') {
+                        throw new Error('setSelectionRange');
+                    }
+                    valDesc.set.call(txt, 'a\nb\rc');
+                    if (txt.value !== 'abc' || txt.selectionStart !== 3) throw new Error('newline strip');
+                    for (let i = 0; i < 12000; i++) {
+                        cb.checked = (i & 1) === 0;
+                        if (cb.checked !== ((i & 1) === 0)) throw new Error('fast checked mismatch at ' + i);
+                    }
+                    chkDesc.set.call(cb, true);
+                    if (chkDesc.get.call(cb) !== true) throw new Error('checked desc');
+
+                    // 4. <selectedcontent> still syncs after fast path!
+                    const sel2 = document.createElement('select');
+                    const sc = document.createElement('selectedcontent');
+                    const oa = document.createElement('option'); oa.value = 'a'; oa.textContent = 'Alpha';
+                    const ob = document.createElement('option'); ob.value = 'b'; ob.textContent = 'Beta';
+                    sel2.append(sc, oa, ob);
+                    document.body.appendChild(sel2);
+                    sel2.value = 'b';
+                    if (sc.textContent !== 'Beta') throw new Error('selectedcontent sync failed: ' + sc.textContent);
+                    sel2.selectedIndex = 0;
+                    if (sc.textContent !== 'Alpha') throw new Error('selectedcontent idx failed: ' + sc.textContent);
+                    return 'ok';
+                })()
+                "#,
+            )
+            .expect("eval succeeded");
+        assert_eq!(res, "ok");
+
+        // Micro-benchmarks for select, form named/miss lookups, input value/checked, selectionStart/End
+        let t0 = std::time::Instant::now();
+        let b = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const form = document.querySelector('#mainForm');
+                    const sel = document.querySelector('select');
+                    const txt = document.createElement('input');
+                    const cb = document.createElement('input');
+                    cb.type = 'checkbox';
+                    document.body.append(txt, cb);
+                    let acc = 0;
+                    for (let i = 0; i < 5000; i++) {
+                        sel.selectedIndex = i % 6;
+                        sel.value = 'v' + ((i + 1) % 6);
+                        acc += sel.selectedIndex;
+                        if (form.renamed) acc++;
+                        if (form.tagName === 'FORM') acc++;
+                        if (form.elements.namedItem('outside')) acc++;
+                        txt.value = 'todo-' + (i & 31);
+                        acc += txt.selectionStart + txt.selectionEnd;
+                        cb.checked = (i & 1) === 0;
+                        if (cb.checked) acc++;
+                    }
+                    return acc > 0 ? 'ok' : 'bad';
+                })()
+                "#,
+            )
+            .expect("bench eval succeeded");
+        let dt = t0.elapsed();
+        assert_eq!(b, "ok");
+        eprintln!("wave15b_form_select_input_sel_5k: elapsed={dt:?}");
     }
 }

@@ -91,21 +91,41 @@ fn populate_hc_fast_entry(
     entry.realm_gen = realm_gen;
     entry.root_nid = root_nid;
     entry.root_rid = root_rid;
-    entry.items.clear();
+    let mut items = std::mem::take(&mut entry.items);
+    items.clear();
     if kind_tag != 0 {
+        let est = (owner_node.child_count as usize)
+            .saturating_mul(4)
+            .min(2048);
+        if items.capacity() < est {
+            items.reserve(est);
+        }
         if let Some(mut cur) = owner_node.first_child.filter(|&c| c != owner_id) {
+            let mut sib_inline = [owner_id; 64];
+            let mut sib_len = 0usize;
+            let mut sib_overflow: Vec<diting_dom::NodeId> = Vec::new();
             while let Some(node) = rv.get(cur) {
                 if let diting_dom::NodeData::Element { name, .. } = &node.data {
-                    entry.items.push((
+                    items.push((
                         cur.raw() as i32,
                         crate::dom_wrapper::inspect_hc_tag_id_qn(name).unwrap_or(0),
                     ));
-                }
-                if let Some(child) = node.first_child
-                    && child != cur
-                {
-                    cur = child;
-                    continue;
+                    if let Some(child) = node.first_child
+                        && child != cur
+                    {
+                        if let Some(sib) = node.next_sibling
+                            && sib != cur
+                        {
+                            if sib_overflow.is_empty() && sib_len < sib_inline.len() {
+                                sib_inline[sib_len] = sib;
+                                sib_len += 1;
+                            } else {
+                                sib_overflow.push(sib);
+                            }
+                        }
+                        cur = child;
+                        continue;
+                    }
                 }
                 if let Some(next) = node.next_sibling
                     && next != cur
@@ -113,37 +133,28 @@ fn populate_hc_fast_entry(
                     cur = next;
                     continue;
                 }
-                let mut p = node.parent.filter(|&pid| pid != cur);
-                let mut resumed = false;
-                while let Some(pid) = p {
-                    if pid == owner_id {
-                        break;
-                    }
-                    let Some(pn) = rv.get(pid) else {
-                        break;
-                    };
-                    if let Some(next) = pn.next_sibling
-                        && next != pid
-                    {
-                        cur = next;
-                        resumed = true;
-                        break;
-                    }
-                    p = pn.parent.filter(|&gp| gp != pid);
-                }
-                if !resumed {
+                if let Some(next) = sib_overflow.pop() {
+                    cur = next;
+                } else if sib_len > 0 {
+                    sib_len -= 1;
+                    cur = sib_inline[sib_len];
+                } else {
                     break;
                 }
             }
         }
     } else {
+        let est = owner_node.child_count as usize;
+        if items.capacity() < est {
+            items.reserve(est);
+        }
         let mut cur = owner_node.first_child;
         while let Some(cid) = cur {
             let Some(cn) = rv.get(cid) else {
                 break;
             };
             if let diting_dom::NodeData::Element { name, .. } = &cn.data {
-                entry.items.push((
+                items.push((
                     cid.raw() as i32,
                     crate::dom_wrapper::inspect_hc_tag_id_qn(name).unwrap_or(0),
                 ));
@@ -151,10 +162,120 @@ fn populate_hc_fast_entry(
             cur = cn.next_sibling;
         }
     }
-    if entry.items.capacity() > 4096 && entry.items.len() <= 1024 {
-        entry.items.shrink_to(1024);
+    if items.capacity() > 4096 && items.len() <= 1024 {
+        items.shrink_to(1024);
     }
+    entry.items = items;
     Some(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn hc_idx_simple_miss<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    st: &crate::realm_state::WebidlRealmState,
+    tbl: &std::cell::RefCell<crate::dom_wrapper::DomWrapperTable>,
+    slot_idx: usize,
+    owner_nid: i32,
+    kind_tag: u8,
+    index: u32,
+    dom_ep: u64,
+    js_ep: u64,
+    realm_gen: u64,
+    has_overrides: bool,
+) -> Option<Option<Local<'s, v8::Value>>> {
+    let (nid, tag_id, tmpl_ptr, is_strong) = {
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let rv = dom.read_view();
+        let mut t = tbl.borrow_mut();
+        let cache = t
+            .hc_fast_cache
+            .get_or_insert_with(|| Box::new([const { HcFastEntry::empty() }; 16]));
+        let entry = &mut cache[slot_idx];
+        populate_hc_fast_entry(&rv, entry, owner_nid, kind_tag, dom_ep, js_ep, realm_gen)?;
+        let Some(&(nid, tag_id)) = entry.items.get(index as usize) else {
+            return Some(None);
+        };
+        let root_nid = entry.root_nid;
+        let root_rid = entry.root_rid;
+        if let Some(obj) = t.get(scope, nid) {
+            return Some(Some(obj.into()));
+        }
+        if tag_id == 0 {
+            return None;
+        }
+        let dom_rid = if !has_overrides {
+            root_rid
+        } else {
+            rv.effective_node_realm_with_root(
+                diting_dom::NodeId::new(nid as u32),
+                diting_dom::NodeId::new(root_nid as u32),
+            )
+        };
+        let (tmpl_ptr, is_strong) =
+            t.resolve_hc_elem_template_ptr(scope, nid, tag_id, root_nid, dom_rid)?;
+        (nid, tag_id, tmpl_ptr, is_strong)
+    };
+    let brand = crate::dom_wrapper::dom_brand_with_tag(
+        crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
+        tag_id,
+    );
+    // SAFETY: `tmpl_ptr` points to a live template slot in `tbl` built by `build_dom_obj_template`.
+    let el = unsafe {
+        crate::dom_wrapper::alloc_dom_node_from_template_ptr(scope, tmpl_ptr, nid, brand)?
+    };
+    let mut t = tbl.borrow_mut();
+    if is_strong {
+        t.insert_strong(scope, nid, el);
+    } else {
+        t.insert_weak(scope, nid, el);
+    }
+    Some(Some(el.into()))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn hc_idx_simple_resolve_overrides<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    st: &crate::realm_state::WebidlRealmState,
+    tbl: &std::cell::RefCell<crate::dom_wrapper::DomWrapperTable>,
+    nid: i32,
+    tag_id: u8,
+    root_nid: i32,
+    dead_weak: bool,
+) -> Option<Option<Local<'s, v8::Value>>> {
+    if dead_weak {
+        let _ = tbl.borrow_mut().get(scope, nid);
+    }
+    let dom_rid = {
+        let dom_g = st.dom_tree.borrow();
+        let rv = dom_g.as_ref()?.read_view();
+        rv.effective_node_realm_with_root(
+            diting_dom::NodeId::new(nid as u32),
+            diting_dom::NodeId::new(root_nid as u32),
+        )
+    };
+    let (tmpl_ptr, is_strong) = tbl
+        .borrow()
+        .resolve_hc_elem_template_ptr(scope, nid, tag_id, root_nid, dom_rid)?;
+    let brand = crate::dom_wrapper::dom_brand_with_tag(
+        crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
+        tag_id,
+    );
+    // SAFETY: `tmpl_ptr` points to a live template slot in `tbl` built by `build_dom_obj_template`.
+    let el = unsafe {
+        crate::dom_wrapper::alloc_dom_node_from_template_ptr(scope, tmpl_ptr, nid, brand)?
+    };
+    let mut t = tbl.borrow_mut();
+    if is_strong {
+        t.insert_strong(scope, nid, el);
+    } else {
+        t.insert_weak(scope, nid, el);
+    }
+    Some(Some(el.into()))
 }
 
 /// Single-field zero-`ArrayBuffer` fast path for `HTMLCollection` indexed reads
@@ -212,8 +333,7 @@ pub(super) fn hc_idx_simple_fast<'s>(
             && cache[slot_idx].matches(owner_nid, kind_tag, dom_ep, js_ep, realm_gen)
         {
             let entry = &cache[slot_idx];
-            let idx = index as usize;
-            if let Some(&(nid, tag_id)) = entry.items.get(idx) {
+            if let Some(&(nid, tag_id)) = entry.items.get(index as usize) {
                 match t.get_ref(scope, nid) {
                     Ok(Some(obj)) => Step::Hit(obj),
                     Ok(None) => {
@@ -265,88 +385,52 @@ pub(super) fn hc_idx_simple_fast<'s>(
         }
     };
 
-    let (nid, tag_id, tmpl_ptr, is_strong) = match step {
-        Step::OutOfBounds => return Some(None),
-        Step::Hit(obj) => return Some(Some(obj.into())),
-        Step::Fallback => return None,
+    match step {
+        Step::OutOfBounds => Some(None),
+        Step::Hit(obj) => Some(Some(obj.into())),
+        Step::Fallback => None,
         Step::AllocReady {
             nid,
             tag_id,
             tmpl_ptr,
             is_strong,
-        } => (nid, tag_id, tmpl_ptr, is_strong),
+        } => {
+            let brand = crate::dom_wrapper::dom_brand_with_tag(
+                crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
+                tag_id,
+            );
+            // SAFETY: `tmpl_ptr` points to a live template slot in `tbl` built by `build_dom_obj_template`.
+            let el = unsafe {
+                crate::dom_wrapper::alloc_dom_node_from_template_ptr(scope, tmpl_ptr, nid, brand)?
+            };
+            let mut t = tbl.borrow_mut();
+            if is_strong {
+                t.insert_strong(scope, nid, el);
+            } else {
+                t.insert_weak(scope, nid, el);
+            }
+            Some(Some(el.into()))
+        }
         Step::ResolveOverrides {
             nid,
             tag_id,
             root_nid,
             dead_weak,
-        } => {
-            if dead_weak {
-                let _ = tbl.borrow_mut().get(scope, nid);
-            }
-            let dom_rid = {
-                let dom_g = st.dom_tree.borrow();
-                let rv = dom_g.as_ref()?.read_view();
-                rv.effective_node_realm_with_root(
-                    diting_dom::NodeId::new(nid as u32),
-                    diting_dom::NodeId::new(root_nid as u32),
-                )
-            };
-            let (tmpl_ptr, is_strong) = tbl
-                .borrow()
-                .resolve_hc_elem_template_ptr(scope, nid, tag_id, root_nid, dom_rid)?;
-            (nid, tag_id, tmpl_ptr, is_strong)
-        }
-        Step::Miss => {
-            let dom_g = st.dom_tree.borrow();
-            let dom = dom_g.as_ref()?;
-            let rv = dom.read_view();
-            let mut t = tbl.borrow_mut();
-            let cache = t
-                .hc_fast_cache
-                .get_or_insert_with(|| Box::new([const { HcFastEntry::empty() }; 16]));
-            let entry = &mut cache[slot_idx];
-            populate_hc_fast_entry(&rv, entry, owner_nid, kind_tag, dom_ep, js_ep, realm_gen)?;
-            let Some(&(nid, tag_id)) = entry.items.get(index as usize) else {
-                return Some(None);
-            };
-            let root_nid = entry.root_nid;
-            let root_rid = entry.root_rid;
-            if let Some(obj) = t.get(scope, nid) {
-                return Some(Some(obj.into()));
-            }
-            if tag_id == 0 {
-                return None;
-            }
-            let dom_rid = if !has_overrides {
-                root_rid
-            } else {
-                rv.effective_node_realm_with_root(
-                    diting_dom::NodeId::new(nid as u32),
-                    diting_dom::NodeId::new(root_nid as u32),
-                )
-            };
-            let (tmpl_ptr, is_strong) =
-                t.resolve_hc_elem_template_ptr(scope, nid, tag_id, root_nid, dom_rid)?;
-            (nid, tag_id, tmpl_ptr, is_strong)
-        }
-    };
-
-    let brand = crate::dom_wrapper::dom_brand_with_tag(
-        crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
-        tag_id,
-    );
-    // SAFETY: `tmpl_ptr` points to a live template slot in `tbl` built by `build_dom_obj_template`.
-    let el = unsafe {
-        crate::dom_wrapper::alloc_dom_node_from_template_ptr(scope, tmpl_ptr, nid, brand)?
-    };
-    let mut t = tbl.borrow_mut();
-    if is_strong {
-        t.insert_strong(scope, nid, el);
-    } else {
-        t.insert_weak(scope, nid, el);
+        } => hc_idx_simple_resolve_overrides(scope, st, tbl, nid, tag_id, root_nid, dead_weak),
+        Step::Miss => hc_idx_simple_miss(
+            scope,
+            st,
+            tbl,
+            slot_idx,
+            owner_nid,
+            kind_tag,
+            index,
+            dom_ep,
+            js_ep,
+            realm_gen,
+            has_overrides,
+        ),
     }
-    Some(Some(el.into()))
 }
 
 #[inline]

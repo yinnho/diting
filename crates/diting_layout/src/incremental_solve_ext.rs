@@ -14,8 +14,8 @@ use crate::flow_tree::FlowTree;
 use crate::incremental_solve_helpers::{
     choose_splice_root, collect_taffy_subtree, composed_parent_of, find_oof_cb_dom,
     find_strict_ancestor_in, has_definite_oof_insets, is_descendant_of_single,
-    mark_taffy_ancestors, node_is_incremental_safe, taffy_ancestor_matches,
-    validate_and_collect_splice_doms,
+    is_valid_splice_root, mark_taffy_ancestors, node_is_incremental_safe,
+    prune_nested_splice_roots, taffy_ancestor_matches, validate_and_collect_splice_doms,
 };
 use crate::layout_solve::SolvedGeometry;
 use crate::solve_fixup::{AbsNodeState, oof_parent_rel_rect};
@@ -871,6 +871,266 @@ pub(super) fn insert_oof_show_child(
         in_place_oof_shows.push((parent_tnid, new_tnid, live_insert_idx));
     }
     true
+}
+
+/// Drop container nodes from `dirty_nodes` whose only layout-dirty trigger was
+/// a no-op DOM `childList` mutation (e.g. Vue/Nuxt inserting or removing
+/// comment anchors or `display: none` `<Teleport>` / message nodes inside
+/// `<body>` or `<div id="page">`) while their rendered Taffy child list is
+/// still 100% identical in exact order and their own `ComputedStyle` did not
+/// change. Keeps splice roots tight around `<main>` instead of climbing to
+/// `<body>` / `<div id="page">`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_noop_child_list_dirty(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    solved: &SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    style_dirty_layout: &FxHashSet<NodeId>,
+    dirty_nodes: &mut Vec<NodeId>,
+    root_id: NodeId,
+) {
+    if dirty_nodes.is_empty() {
+        return;
+    }
+    let view = tree.read_view();
+    let has_shadows = view.has_shadow_roots() && tree.subtree_has_shadow_roots(root_id);
+    let cap = view.node_slot_count().saturating_add(16);
+
+    dirty_nodes.retain(|&d| {
+        if d == root_id || style_dirty_layout.contains(&d) {
+            return true;
+        }
+        let Some(&d_tnid) = dom_to_taffy.get(&d) else {
+            return true;
+        };
+        if solved.flattened.contains_key(&d) || solved.run_wrappers.contains(&d_tnid) {
+            return true;
+        }
+        if has_shadows && (view.shadow_root(d).is_some() || view.is_html_slot_element(d)) {
+            return true;
+        }
+        let Some(dn) = view.get(d) else {
+            return true;
+        };
+        if let Some(el) = dn.as_element() {
+            let tag = el.local.as_str();
+            if matches!(
+                tag,
+                "svg"
+                    | "img"
+                    | "input"
+                    | "textarea"
+                    | "select"
+                    | "canvas"
+                    | "video"
+                    | "audio"
+                    | "iframe"
+                    | "object"
+                    | "embed"
+                    | "table"
+                    | "thead"
+                    | "tbody"
+                    | "tfoot"
+                    | "tr"
+                    | "td"
+                    | "th"
+                    | "caption"
+                    | "col"
+                    | "colgroup"
+            ) {
+                return true;
+            }
+        }
+        if let Some(ds) = styles.get(&d)
+            && matches!(
+                ds.display,
+                Some(
+                    CssDisplay::Table
+                        | CssDisplay::TableRow
+                        | CssDisplay::TableCell
+                        | CssDisplay::TableCaption
+                )
+            )
+        {
+            return true;
+        }
+        let d_kids = solved.taffy_tree.children_slice(d_tnid);
+        for &k in d_kids {
+            if solved.run_wrappers.contains(&k) || solved.taffy_tree.is_word(k) {
+                return true;
+            }
+            if let Some(ctx) = solved.taffy_tree.get_node_context(k)
+                && !matches!(ctx, TextLeaf::Pseudo { .. })
+            {
+                return true;
+            }
+        }
+
+        // Advance `ki` over `::before`/`::after` pseudos and live reparented
+        // descendant OOFs whose DOM parent is not `d`, returning the next
+        // expected direct-child Taffy box.
+        let mut ki = 0usize;
+        let next_direct_taffy_kid =
+            |ki: &mut usize| -> Result<Option<diting_taffy::tree::NodeId>, ()> {
+                while *ki < d_kids.len() {
+                    let k = d_kids[*ki];
+                    *ki += 1;
+                    if matches!(
+                        solved.taffy_tree.get_node_context(k),
+                        Some(TextLeaf::Pseudo { .. })
+                    ) {
+                        continue;
+                    }
+                    let Some(&k_dom) = solved.node_map.get(&k) else {
+                        return Err(());
+                    };
+                    if view.get(k_dom).and_then(|n| n.parent) != Some(d) {
+                        // Reparented descendant OOF whose CB is `d`: keep skipping
+                        // only while it is still live and positioned OOF.
+                        if styles.get(&k_dom).is_some_and(|s| is_oof_position(s))
+                            && view.get(k_dom).is_some()
+                        {
+                            continue;
+                        }
+                        return Err(());
+                    }
+                    return Ok(Some(k));
+                }
+                Ok(None)
+            };
+
+        let mut cur = dn.first_child;
+        let mut steps = 0usize;
+        let mut last_oof_pos: Option<(diting_taffy::tree::NodeId, usize)> = None;
+        while let Some(cid) = cur {
+            steps += 1;
+            if steps > cap {
+                return true;
+            }
+            let Some(cn) = view.get(cid) else {
+                return true;
+            };
+            cur = cn.next_sibling;
+            match &cn.data {
+                diting_dom::NodeData::Element { .. } => {
+                    let Some(cst) = styles.get(&cid) else {
+                        return true;
+                    };
+                    if cst.display == Some(CssDisplay::None) {
+                        if dom_to_taffy.contains_key(&cid) || solved.flattened.contains_key(&cid) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    if cst.display_contents {
+                        return true;
+                    }
+                    let Some(&c_tnid) = dom_to_taffy.get(&cid) else {
+                        return true;
+                    };
+                    if solved.taffy_tree.parent(c_tnid) == Some(d_tnid) {
+                        match next_direct_taffy_kid(&mut ki) {
+                            Ok(Some(expected)) if expected == c_tnid => {}
+                            _ => return true,
+                        }
+                    } else if is_oof_position(cst)
+                        && let Some(cb_tnid) = solved.taffy_tree.parent(c_tnid)
+                    {
+                        // A moved/dirty/static-pos reparented OOF or a reordered
+                        // pair under the same CB changes DOM paint/hit-test order
+                        // (e.g. `elementFromPoint` tie-breaking), so keep `d` dirty.
+                        if view.dirty_bits(cid) != 0 || solved.static_pos.contains_key(&cid) {
+                            return true;
+                        }
+                        let Some(pos) = solved
+                            .taffy_tree
+                            .children_slice(cb_tnid)
+                            .iter()
+                            .position(|&k| k == c_tnid)
+                        else {
+                            return true;
+                        };
+                        if let Some((prev_cb, prev_pos)) = last_oof_pos
+                            && prev_cb == cb_tnid
+                            && pos <= prev_pos
+                        {
+                            return true;
+                        }
+                        last_oof_pos = Some((cb_tnid, pos));
+                        continue;
+                    } else {
+                        return true;
+                    }
+                }
+                diting_dom::NodeData::Text { contents } if !contents.trim().is_empty() => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        // Verify no removed direct DOM-child Taffy box remains in `d_kids[ki..]`.
+        match next_direct_taffy_kid(&mut ki) {
+            Ok(None) => false, // Drop `d` from `dirty_nodes` — rendered children are identical!
+            _ => true,
+        }
+    });
+}
+
+/// If a `static_pos` OOF inside a splice root `sr` has its CB at a safe
+/// enclosing ancestor `cb` AND does NOT already have an existing slot under
+/// `cb_tnid`, lift `sr` to `cb` so the OOF stays local.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lift_static_pos_oofs_to_cb(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    solved: &SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
+    removed_set: &FxHashSet<NodeId>,
+    root_id: NodeId,
+    splice_roots: &mut Vec<NodeId>,
+) {
+    if solved.static_pos.is_empty() {
+        return;
+    }
+    let mut lifted = false;
+    let mut splice_set: FxHashSet<NodeId> = splice_roots.iter().copied().collect();
+    for &oof_dom in solved.static_pos.keys() {
+        if removed_set.contains(&oof_dom) {
+            continue;
+        }
+        let Some(sr) = find_strict_ancestor_in(tree, oof_dom, &splice_set, root_id) else {
+            continue;
+        };
+        let Some(cb) = find_oof_cb_dom(tree, styles, oof_dom, root_id) else {
+            continue;
+        };
+        if cb == sr || is_descendant_of_single(tree, cb, sr, root_id) {
+            continue;
+        }
+        if let (Some(&old_oof_t), Some(&cb_t)) = (dom_to_taffy.get(&oof_dom), dom_to_taffy.get(&cb))
+            && !splice_set.contains(&cb)
+            && solved.taffy_tree.parent(old_oof_t) == Some(cb_t)
+        {
+            continue;
+        }
+        if cb != root_id
+            && is_descendant_of_single(tree, sr, cb, root_id)
+            && is_valid_splice_root(tree, styles, solved, dom_to_taffy, icb_node, cb, root_id)
+            && let Some(slot) = splice_roots.iter_mut().find(|x| **x == sr)
+        {
+            *slot = cb;
+            splice_set.remove(&sr);
+            splice_set.insert(cb);
+            lifted = true;
+        }
+    }
+    if lifted {
+        splice_roots.sort_unstable_by_key(|n| n.raw());
+        splice_roots.dedup();
+        prune_nested_splice_roots(tree, splice_roots, root_id);
+    }
 }
 
 /// Clear all `PersistentLayoutSession` buffers in place while keeping bounded

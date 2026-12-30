@@ -1252,6 +1252,7 @@ pub(crate) fn stamp_perf_network_timing_on(
     let resp_end = (nav0 + dur).round().max(nav0).min(now_floor.max(nav0));
     set_prop_f64(scope, ps, "_timeOrigin", nav_origin);
     set_prop_f64(scope, ps, "_lastNow", f64::NEG_INFINITY);
+    super::perf_api::sync_perf_clock_time_origin(scope, perf, nav_origin);
     if prop_obj(scope, global, "performance").is_some_and(|p| p == perf) {
         let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
             st.perf_time_origin.set(nav_origin);

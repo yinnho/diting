@@ -216,6 +216,8 @@ fn fire_observer(
     let last_times_map = st.get(scope, ltk.into()).and_then(as_map);
     let pend_k = istr(scope, b"pending");
     let pend_set = st.get(scope, pend_k.into()).and_then(as_set);
+    let conn_k = istr(scope, b"isConnected");
+    let pk_ioe = io_priv(scope, b"diting:ioe_vals");
     let mut min_wait_ms: Option<f64> = None;
     let mut cached_now: Option<(Local<v8::Value>, f64)> = None;
 
@@ -246,7 +248,6 @@ fn fire_observer(
             // document (defaultView === null, e.g. createHTMLDocument). A detached
             // target in a separate active browsing context (e.g. window.open() popup)
             // still emits an initial non-intersecting entry per Chrome / WPT.
-            let conn_k = istr(scope, b"isConnected");
             let is_conn = to
                 .get(scope, conn_k.into())
                 .is_some_and(|v| v.boolean_value(scope));
@@ -364,7 +365,6 @@ fn fire_observer(
         vals.set_index(scope, 5, v8::Boolean::new(scope, target_visible).into());
         vals.set_index(scope, 6, v8::Number::new(scope, tg.ratio).into());
         vals.set_index(scope, 7, target);
-        let pk_ioe = io_priv(scope, b"diting:ioe_vals");
         let _ = entry.set_private(scope, pk_ioe, vals.into());
         records.set_index(scope, rec_count, entry.into());
         rec_count += 1;

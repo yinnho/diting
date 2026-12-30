@@ -63,6 +63,26 @@ fn canvas_dim_or_default(
         .unwrap_or(def_val)
 }
 
+const PRIV_C2D_ALLOC: &[u8] = b"diting#c2d_alloc";
+
+fn alloc_monomorphic_c2d<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proto: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(af) = crate::webidl::core::v8_util::priv_get_fn(scope, proto, PRIV_C2D_ALLOC) {
+        return af.new_instance(scope, &[]);
+    }
+    let tmpl =
+        v8::FunctionTemplate::builder_raw(crate::webidl::core::v8_util::cb_noop).build(scope);
+    tmpl.instance_template(scope)
+        .set_internal_field_count(C2D_PACKED_FIELD_COUNT);
+    let alloc_fn = tmpl.get_function(scope)?;
+    let pk = crate::webidl::core::v8_util::istr(scope, b"prototype");
+    let _ = alloc_fn.set(scope, pk.into(), proto.into());
+    priv_set(scope, proto, PRIV_C2D_ALLOC, alloc_fn.into());
+    alloc_fn.new_instance(scope, &[])
+}
+
 fn mint_c2d<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -77,12 +97,9 @@ fn mint_c2d<'s>(
             .or_else(|| {
                 prop_obj(scope, global, "OffscreenCanvasRenderingContext2D")
                     .and_then(|c| get_prop(scope, c, "prototype"))
-            })?;
-        let tmpl = v8::ObjectTemplate::new(scope);
-        tmpl.set_internal_field_count(C2D_PACKED_FIELD_COUNT);
-        let obj = tmpl.new_instance(scope)?;
-        let _ = obj.set_prototype(scope, p);
-        obj
+            })
+            .and_then(as_obj)?;
+        alloc_monomorphic_c2d(scope, p)?
     };
     if let Some(ls) = lift_slot(scope, global, ctx) {
         set_prop(scope, ls, "canvas", canvas.into());

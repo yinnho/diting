@@ -26,7 +26,7 @@ use crate::webidl::finalize::finalize_window::{
 };
 
 use super::fast_api::{
-    contains_ascii_ci, fast_has_surrogate_or_creation_realms, pull_style_attr_with_handle,
+    contains_ascii_ci, fast_style_attr_realm_state, pull_style_attr_with_handle,
     serialize_css_props_fast, with_realm_fast,
 };
 use super::{helpers, mutate_known_standard_prop, require_css_decl, set_property_resolved};
@@ -403,6 +403,9 @@ enum FastSetOutcome {
         need_anim_check: bool,
         need_iframe_resize: bool,
         clear_rule_cache: bool,
+        need_cr_record: bool,
+        need_csp_mark: bool,
+        attr_write: Option<crate::layout_host::DomAttrWrite>,
     },
 }
 
@@ -463,45 +466,35 @@ fn try_hot_prop_set_no_scope(
             need_anim_check: false,
             need_iframe_resize: false,
             clear_rule_cache: true,
+            need_cr_record: false,
+            need_csp_mark: false,
+            attr_write: None,
         });
     }
 
     let nid = meta.owner_nid?;
-    if fp.has_membrane() || fast_has_surrogate_or_creation_realms(isolate, nid) {
+    if fp.has_membrane() {
         return None;
     }
+    let has_cr = fast_style_attr_realm_state(isolate, nid)?;
 
-    // Check `has_mo` / `has_ce` and `dom_tree` BEFORE mutating so we never
-    // partially mutate `st` and bail to slow path (and CSP-wrapped slow path
-    // delegates cleanly through `setProperty` when observers are active).
-    {
-        let dom_core = realm.dom_core.borrow();
-        if dom_core.has_mo.get() || dom_core.has_ce.get() {
-            return None;
-        }
-    }
-
-    let attr_text_opt: Option<String> = {
-        let cur_attr = {
-            let dom_b = realm.dom_tree.borrow();
-            let dom = dom_b.as_ref()?;
-            let view = dom.read_view();
-            view.get(diting_dom::NodeId::new(nid as u32))
-                .and_then(|n| n.get_attribute("style"))
-                .map(str::to_string)
-        };
+    let (existed, attr_text_opt): (bool, Option<String>) = {
+        let dom_b = realm.dom_tree.borrow();
+        let dom = dom_b.as_ref()?;
+        let view = dom.read_view();
+        let cur_attr = view
+            .get(diting_dom::NodeId::new(nid as u32))
+            .and_then(|n| n.get_attribute("style"));
+        let existed = !has_cr || cur_attr.is_some();
 
         let mut decls = realm.css_decls.borrow_mut();
         let st = decls.get_mut(meta.handle)?;
-        if !(st.last_attr_dom_synced && st.last_attr.as_deref() == cur_attr.as_deref()) {
-            if cur_attr
-                .as_deref()
-                .is_some_and(|a| contains_ascii_ci(a, b"url("))
-            {
+        if !(st.last_attr_dom_synced && st.last_attr.as_deref() == cur_attr) {
+            if cur_attr.is_some_and(|a| contains_ascii_ci(a, b"url(")) {
                 return None;
             }
-            st.parse_css_str(cur_attr.as_deref().unwrap_or(""), None, false, None);
-            st.last_attr = cur_attr;
+            st.parse_css_str(cur_attr.unwrap_or(""), None, false, None);
+            st.last_attr = cur_attr.map(str::to_string);
             st.last_attr_dom_synced = true;
         }
         if !st
@@ -514,16 +507,20 @@ fn try_hot_prop_set_no_scope(
         if !mutate_known_standard_prop(st, kebab, is_empty_remove, v_str, None) {
             return Some(FastSetOutcome::Done);
         }
-        Some(serialize_css_props_fast(&st.entries))
+        (existed, Some(serialize_css_props_fast(&st.entries)))
     };
 
     let text = attr_text_opt?;
-    let w = {
+    let (doc_has_csp, w) = {
         let core = realm.dom_core.borrow();
         let dom_g = realm.dom_tree.borrow();
         let dom = dom_g.as_ref()?;
         let host_g = realm.layout_host.borrow();
-        core.set_attribute(dom, host_g.as_deref(), nid, "style", &text, "")
+        let has_csp = host_g.as_deref().is_some_and(|h| h.csp_meta(None));
+        (
+            has_csp,
+            core.set_attribute(dom, host_g.as_deref(), nid, "style", &text, ""),
+        )
     };
 
     {
@@ -535,13 +532,17 @@ fn try_hot_prop_set_no_scope(
     }
 
     let need_iframe_resize = meta.owner_may_be_iframe && (kebab == "width" || kebab == "height");
-    if !w.conn && !need_iframe_resize {
+    let has_react = w.has_reactions();
+    if !w.conn && !need_iframe_resize && existed && !doc_has_csp && !has_react {
         return Some(FastSetOutcome::Done);
     }
     Some(FastSetOutcome::NeedPostWrite {
         need_anim_check: w.conn,
         need_iframe_resize,
         clear_rule_cache: false,
+        need_cr_record: !existed,
+        need_csp_mark: doc_has_csp,
+        attr_write: has_react.then_some(w),
     })
 }
 
@@ -569,12 +570,43 @@ fn exec_fast_hot_prop_set(
                     need_anim_check,
                     need_iframe_resize,
                     clear_rule_cache,
+                    need_cr_record,
+                    need_csp_mark,
+                    attr_write,
                 } => {
                     // SAFETY: `opts` originates from an active V8 Fast API callback.
                     v8::callback_scope!(unsafe scope, opts);
                     if clear_rule_cache {
                         finish_rule_decl_write(scope, obj);
                     } else if let Some(owner) = decl_owner_obj_fast(scope, obj) {
+                        if need_cr_record && let Some(nid) = meta.owner_nid {
+                            let rid = crate::webidl::dom::domcore_elem_attr::elem_doc_realm_id_fast(
+                                scope, owner, nid,
+                            );
+                            crate::dom_wrapper::record_attr_creation_realm(
+                                scope, nid, "", "style", rid,
+                            );
+                        }
+                        if need_csp_mark {
+                            crate::webidl::core::v8_util::priv_set_bool(
+                                scope,
+                                owner,
+                                b"diting#styleAttrChecked",
+                                true,
+                            );
+                            crate::webidl::core::v8_util::priv_set_bool(
+                                scope,
+                                owner,
+                                b"diting#clonedCssom",
+                                true,
+                            );
+                        }
+                        if let Some(ref w) = attr_write {
+                            let global = scope.get_current_context().global(scope);
+                            crate::webidl::dom::domcore_elem_attr::handle_dom_attr_write(
+                                scope, global, owner, w, true,
+                            );
+                        }
                         if need_anim_check {
                             let global = scope.get_current_context().global(scope);
                             if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(
@@ -649,11 +681,6 @@ fn hot_prop_set_in_scope(
         return;
     };
     if meta.rule_kind == RK_PAGE && !helpers::prop_allowed_in_rule_kind(Some("page"), kebab) {
-        return;
-    }
-    if meta.has_owner && super::super::css_dom::is_csp_cssom_wrapped(scope, global) {
-        let kv = v8_str(scope, kebab);
-        let _ = call_method(scope, this_obj, "setProperty", &[kv.into(), val]);
         return;
     }
     let owner_opt = decl_owner_obj_fast(scope, raw);

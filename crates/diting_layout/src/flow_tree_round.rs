@@ -49,80 +49,99 @@ impl<C> FlowTree<C> {
         }
     }
 
-    pub(super) fn round_layout_incremental(&mut self, node: NodeId) {
-        self.round_layout_incremental_inner(node, 0.0, 0.0);
+    pub(super) fn round_layout_incremental(&mut self, root: NodeId) {
+        self.round_layout_incremental_inner(root, 0.0, 0.0);
     }
 
     pub(super) fn round_layout_incremental_inner(
         &mut self,
-        node_id: NodeId,
-        parent_x: f32,
-        parent_y: f32,
+        root: NodeId,
+        start_x: f32,
+        start_y: f32,
     ) {
-        if let Some(i) = word_index(node_id) {
-            let Some(Some(w)) = self.words.get_mut(i) else {
-                return;
-            };
-            if !w.round_dirty
-                && w.last_round_origin.0.to_bits() == parent_x.to_bits()
-                && w.last_round_origin.1.to_bits() == parent_y.to_bits()
-            {
-                return;
+        let mut stack: Vec<(NodeId, f32, f32)> = Vec::with_capacity(64);
+        stack.push((root, start_x, start_y));
+        while let Some((node_id, parent_x, parent_y)) = stack.pop() {
+            if let Some(i) = word_index(node_id) {
+                let Some(Some(w)) = self.words.get_mut(i) else {
+                    continue;
+                };
+                if !w.round_dirty
+                    && w.last_round_origin.0.to_bits() == parent_x.to_bits()
+                    && w.last_round_origin.1.to_bits() == parent_y.to_bits()
+                {
+                    continue;
+                }
+                let (layout, _, _) = round_single_layout(w.unrounded, parent_x, parent_y);
+                w.final_layout = layout;
+                w.round_dirty = false;
+                w.last_round_origin = (parent_x, parent_y);
+                continue;
             }
-            let (layout, _, _) = round_single_layout(w.unrounded, parent_x, parent_y);
-            w.final_layout = layout;
-            w.round_dirty = false;
-            w.last_round_origin = (parent_x, parent_y);
-            return;
-        }
-        let slot = usize::from(node_id);
-        let (cumulative_x, cumulative_y, child_count, hoisted_count) = {
-            let Some(Some(n)) = self.nodes.get_mut(slot) else {
-                return;
+            let slot = usize::from(node_id);
+            let (cumulative_x, cumulative_y, child_count, hoisted_count) = {
+                let Some(Some(n)) = self.nodes.get_mut(slot) else {
+                    continue;
+                };
+                if !n.round_subtree_dirty
+                    && n.last_round_origin.0.to_bits() == parent_x.to_bits()
+                    && n.last_round_origin.1.to_bits() == parent_y.to_bits()
+                {
+                    continue;
+                }
+                let (layout, cx, cy) = round_single_layout(n.unrounded, parent_x, parent_y);
+                n.final_layout = layout;
+                n.last_round_origin = (parent_x, parent_y);
+                n.round_subtree_dirty = false;
+                (cx, cy, n.children.len(), n.hoisted.len())
             };
-            if !n.round_subtree_dirty
-                && n.last_round_origin.0.to_bits() == parent_x.to_bits()
-                && n.last_round_origin.1.to_bits() == parent_y.to_bits()
-            {
-                return;
-            }
-            let (layout, cx, cy) = round_single_layout(n.unrounded, parent_x, parent_y);
-            n.final_layout = layout;
-            n.last_round_origin = (parent_x, parent_y);
-            (cx, cy, n.children.len(), n.hoisted.len())
-        };
-        for idx in 0..child_count {
-            let child = self
-                .nodes
-                .get(slot)
-                .and_then(|n| n.as_ref())
-                .expect("live")
-                .children[idx];
-            let oof = if word_index(child).is_some() {
-                false
-            } else {
-                let cn = self
+            let cx_bits = cumulative_x.to_bits();
+            let cy_bits = cumulative_y.to_bits();
+            for idx in (0..hoisted_count).rev() {
+                let child = self
                     .nodes
-                    .get(usize::from(child))
+                    .get(slot)
                     .and_then(|n| n.as_ref())
-                    .expect("live child");
-                cn.style.position.is_out_of_flow() && cn.style.display != Display::None
-            };
-            if !oof {
-                self.round_layout_incremental_inner(child, cumulative_x, cumulative_y);
+                    .expect("live")
+                    .hoisted[idx];
+                stack.push((child, cumulative_x, cumulative_y));
             }
-        }
-        for idx in 0..hoisted_count {
-            let child = self
-                .nodes
-                .get(slot)
-                .and_then(|n| n.as_ref())
-                .expect("live")
-                .hoisted[idx];
-            self.round_layout_incremental_inner(child, cumulative_x, cumulative_y);
-        }
-        if let Some(Some(n)) = self.nodes.get_mut(slot) {
-            n.round_subtree_dirty = false;
+            for idx in (0..child_count).rev() {
+                let child = self
+                    .nodes
+                    .get(slot)
+                    .and_then(|n| n.as_ref())
+                    .expect("live")
+                    .children[idx];
+                if let Some(wi) = word_index(child) {
+                    if let Some(Some(w)) = self.words.get_mut(wi)
+                        && (w.round_dirty
+                            || w.last_round_origin.0.to_bits() != cx_bits
+                            || w.last_round_origin.1.to_bits() != cy_bits)
+                    {
+                        let (layout, _, _) =
+                            round_single_layout(w.unrounded, cumulative_x, cumulative_y);
+                        w.final_layout = layout;
+                        w.round_dirty = false;
+                        w.last_round_origin = (cumulative_x, cumulative_y);
+                    }
+                } else {
+                    let cn = self
+                        .nodes
+                        .get(usize::from(child))
+                        .and_then(|n| n.as_ref())
+                        .expect("live child");
+                    let oof =
+                        cn.style.position.is_out_of_flow() && cn.style.display != Display::None;
+                    if !oof
+                        && (cn.round_subtree_dirty
+                            || cn.last_round_origin.0.to_bits() != cx_bits
+                            || cn.last_round_origin.1.to_bits() != cy_bits)
+                    {
+                        stack.push((child, cumulative_x, cumulative_y));
+                    }
+                }
+            }
         }
     }
 }

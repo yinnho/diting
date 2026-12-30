@@ -6,6 +6,9 @@
 //! inactive CSS animation/transition tracking) without bouncing through V8
 //! global function lookups.
 
+#[path = "domcore_frag_fast.rs"]
+pub(super) mod frag_fast;
+
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, istr, priv_call, priv_get_bool, priv_get_i32, prop_bool, prop_obj,
 };
@@ -35,7 +38,10 @@ pub(crate) fn ce_ever_fast(
 }
 
 #[inline]
-fn has_iframe_docs_fast(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
+pub(super) fn has_iframe_docs_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
     priv_get_i32(scope, global, b"diting#g:iframeDocCount").unwrap_or(0) > 0
 }
 
@@ -520,7 +526,7 @@ pub(crate) fn handle_foreign_doc_ce_insert(
     global: Local<'_, v8::Object>,
     no: Local<'_, v8::Object>,
 ) {
-    let Some(doc) = crate::webidl::window::face::foreign_connected_doc(scope, global, no) else {
+    let Some(doc) = frag_fast::foreign_connected_doc_fast(scope, global, no) else {
         return;
     };
     if let Some(cer_obj) = get_prop(scope, doc, "_customElementRegistry").and_then(as_obj) {
@@ -1058,40 +1064,29 @@ pub(crate) fn maybe_on_dialog_removed_subtree(
     }
 }
 
-/// Fast-path cross-document check before reparenting: skips `node_owning_doc`
-/// JS walks when both `parent` and `child` carry identical explicit owner docs.
+/// Fast-path cross-document check before reparenting: uses pure-Rust
+/// shadow-including root resolution so same-iframe Shadow DOM moves never
+/// bounce through JS `ownerDocument` getters.
 pub(crate) fn note_cross_doc_move_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     parent: Local<'_, v8::Object>,
     child: Local<'_, v8::Object>,
 ) {
-    if matches!(
-        crate::dom_wrapper::cached_realm_doc_flags(scope),
-        Some((0, _))
-    ) {
+    let fstate = crate::dom_wrapper::cached_realm_doc_flags(scope);
+    if matches!(fstate, Some((0, _))) {
         return;
     }
-    let p_od = crate::webidl::core::v8_util::owner_doc_get(scope, parent.into());
-    let c_od = crate::webidl::core::v8_util::owner_doc_get(scope, child.into());
-    if let (Some(a), Some(b)) = (p_od, c_od)
-        && a.strict_equals(b)
+    if fstate.is_none()
+        && !priv_get_bool(scope, global, b"diting#g:hasForeignDoc")
+        && !has_iframe_docs_fast(scope, global)
     {
         return;
     }
-    let has_multi_doc = priv_get_bool(scope, global, b"diting#g:hasForeignDoc")
-        || has_iframe_docs_fast(scope, global);
-    if !has_multi_doc {
-        return;
-    }
-    let Some(old_doc) =
-        crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, child)
-    else {
+    let Some(dest_doc) = frag_fast::resolve_owning_doc_fast(scope, global, parent) else {
         return;
     };
-    let Some(dest_doc) =
-        crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, parent)
-    else {
+    let Some(old_doc) = frag_fast::resolve_owning_doc_fast(scope, global, child) else {
         return;
     };
     if !old_doc.strict_equals(dest_doc.into()) {

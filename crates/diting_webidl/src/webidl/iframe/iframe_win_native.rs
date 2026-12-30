@@ -4,8 +4,8 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, priv_set, prop_bool, prop_fn, prop_obj,
-    webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, priv_get_arr, priv_key_bytes, priv_set,
+    prop_bool, prop_fn, prop_obj, webidl_cb,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::dom::dom_wrap_sel::{mk_ctor, mk_fn};
@@ -25,22 +25,37 @@ pub(crate) fn current_realm_win<'s>(
     crate::webidl::core::v8_util::priv_get_obj(scope, global, PRIV_CURRENT_REALM_WIN)
 }
 
-fn swap_current_realm_win<'s>(
+#[inline]
+fn extract_arg_list<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    win: Local<'_, v8::Value>,
-) -> Local<'s, v8::Value> {
-    let prev = crate::webidl::core::v8_util::priv_get(scope, global, PRIV_CURRENT_REALM_WIN)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    priv_set(scope, global, PRIV_CURRENT_REALM_WIN, win);
-    prev
+    arr: Local<'_, v8::Array>,
+    stack: &mut [Local<'s, v8::Value>; 8],
+) -> Result<usize, Vec<Local<'s, v8::Value>>> {
+    let len = arr.length() as usize;
+    if len <= stack.len() {
+        for (i, slot) in stack.iter_mut().take(len).enumerate() {
+            if let Some(v) = arr.get_index(scope, i as u32) {
+                *slot = v;
+            }
+        }
+        Ok(len)
+    } else {
+        let mut vec = Vec::with_capacity(len);
+        for i in 0..len {
+            vec.push(
+                arr.get_index(scope, i as u32)
+                    .unwrap_or_else(|| v8::undefined(scope).into()),
+            );
+        }
+        Err(vec)
+    }
 }
 
 webidl_cb!(
     fn cb_shadow_noop() {}
 );
 
-// pack: [0] hostFn, [1] win, [2] hostGlobal, [3] proxy, [4] childProto (optional)
+// pack: [0] hostFn, [1] win, [2] hostGlobal, [3] proxy, [4] childProto, [5] hostProto, [6] Reflect.construct, [7] isHTMLElement
 webidl_cb!(fn cb_iframe_fn_apply(scope, global, args, mut rv) -> Option<()> {
     let pack = as_arr(args.data())?;
     let host_fn = idx_fn(scope, pack, 0)?;
@@ -48,22 +63,53 @@ webidl_cb!(fn cb_iframe_fn_apply(scope, global, args, mut rv) -> Option<()> {
     let host_global_v = pack.get_index(scope, 2)?;
     let this_arg = args.get(1);
     let arg_list = args.get(2);
-    let unwrapped_this = as_obj(this_arg)
-        .map(|o| Local::<v8::Value>::from(super::iframe_context::unwrap_iframe_win(scope, o)))
-        .unwrap_or(this_arg);
-    let recv = if unwrapped_this.strict_equals(win_v) {
+    let recv = if this_arg.is_null_or_undefined() {
+        this_arg
+    } else if this_arg.strict_equals(win_v) {
         host_global_v
+    } else if let Some(o) = as_obj(this_arg) {
+        if crate::dom_wrapper::dom_node_brand_fast(o).is_some() {
+            this_arg
+        } else {
+            let unwrapped = Local::<v8::Value>::from(super::iframe_context::unwrap_iframe_win(
+                scope, o,
+            ));
+            if unwrapped.strict_equals(win_v) {
+                host_global_v
+            } else {
+                this_arg
+            }
+        }
     } else {
         this_arg
     };
-    let reflect = prop_obj(scope, global, "Reflect")?;
-    let prev_realm = swap_current_realm_win(scope, global, win_v);
-    let res = call_method(scope, reflect, "apply", &[host_fn.into(), recv, arg_list]);
-    priv_set(scope, global, PRIV_CURRENT_REALM_WIN, prev_realm);
+    let pk_cur = priv_key_bytes(scope, PRIV_CURRENT_REALM_WIN);
+    let prev_realm = global
+        .get_private(scope, pk_cur)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let changed = !prev_realm.strict_equals(win_v);
+    if changed {
+        let _ = global.set_private(scope, pk_cur, win_v);
+    }
+    let res = if let Some(arr) = as_arr(arg_list) {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let mut stack = [undef; 8];
+        match extract_arg_list(scope, arr, &mut stack) {
+            Ok(n) => host_fn.call(scope, recv, &stack[..n]),
+            Err(vec) => host_fn.call(scope, recv, &vec),
+        }
+    } else if let Some(reflect) = prop_obj(scope, global, "Reflect") {
+        call_method(scope, reflect, "apply", &[host_fn.into(), recv, arg_list])
+    } else {
+        None
+    };
+    if changed {
+        let _ = global.set_private(scope, pk_cur, prev_realm);
+    }
     rv_opt(&mut rv, res);
 });
 
-// pack: [0] hostFn, [1] win, [2] hostGlobal, [3] proxy
+// pack: [0] hostFn, [1] win, [2] hostGlobal, [3] proxy, [4] childProto, [5] hostProto, [6] Reflect.construct, [7] isHTMLElement
 webidl_cb!(fn cb_iframe_fn_construct(scope, global, args, mut rv) -> Option<()> {
     let pack = as_arr(args.data())?;
     let host_fn = idx_fn(scope, pack, 0)?;
@@ -73,27 +119,68 @@ webidl_cb!(fn cb_iframe_fn_construct(scope, global, args, mut rv) -> Option<()> 
         .unwrap_or_else(|| v8::undefined(scope).into());
     let arg_list = args.get(1);
     let new_target = args.get(2);
-    let eff_nt: Local<v8::Value> = if new_target.strict_equals(proxy_v) {
-        host_fn.into()
+    let same_nt = new_target.strict_equals(proxy_v);
+
+    // Fast path: custom-element upgrade `super()` into `HTMLElement` returns
+    // `ST_UPGRADE_TARGET` directly without `Reflect.construct` or realm-win swap.
+    if !same_nt
+        && !crate::webidl::dom::custom_elements_core::ce_upgrade_target_definitely_null()
+        && pack.get_index(scope, 7).is_some_and(|v| v.is_true())
+        && let Some(upg) = priv_get_arr(scope, global, b"diting#g:ceState")
+            .and_then(|st| st.get_index(scope, 0))
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+    {
+        rv.set(upg);
+        return None;
+    }
+
+    let pk_cur = priv_key_bytes(scope, PRIV_CURRENT_REALM_WIN);
+    let prev_realm = global
+        .get_private(scope, pk_cur)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let changed = !prev_realm.strict_equals(win_v);
+    if changed {
+        let _ = global.set_private(scope, pk_cur, win_v);
+    }
+    let constructed: Option<Local<v8::Value>> = if same_nt
+        && let Some(arr) = as_arr(arg_list)
+    {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let mut stack = [undef; 8];
+        match extract_arg_list(scope, arr, &mut stack) {
+            Ok(n) => host_fn.new_instance(scope, &stack[..n]).map(Into::into),
+            Err(vec) => host_fn.new_instance(scope, &vec).map(Into::into),
+        }
     } else {
-        new_target
+        let eff_nt: Local<v8::Value> = if same_nt { host_fn.into() } else { new_target };
+        if let Some(rc) = idx_fn(scope, pack, 6) {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            rc.call(scope, undef, &[host_fn.into(), arg_list, eff_nt])
+        } else if let Some(reflect) = prop_obj(scope, global, "Reflect") {
+            call_method(
+                scope,
+                reflect,
+                "construct",
+                &[host_fn.into(), arg_list, eff_nt],
+            )
+        } else {
+            None
+        }
     };
-    let reflect = prop_obj(scope, global, "Reflect")?;
-    let prev_realm = swap_current_realm_win(scope, global, win_v);
-    let constructed = call_method(
-        scope,
-        reflect,
-        "construct",
-        &[host_fn.into(), arg_list, eff_nt],
-    );
-    priv_set(scope, global, PRIV_CURRENT_REALM_WIN, prev_realm);
+    if changed {
+        let _ = global.set_private(scope, pk_cur, prev_realm);
+    }
     if let Some(res) = constructed {
         if let Some(res_obj) = as_obj(res) {
             priv_set(scope, res_obj, PRIV_FN_REALM_WIN, win_v);
-            if new_target.strict_equals(proxy_v)
+            if same_nt
                 && let Some(cp) = pack.get_index(scope, 4).filter(|v| v.is_object())
                 && let Some(cur_p) = res_obj.get_prototype(scope)
-                && let Some(host_p) = get_prop(scope, host_fn.into(), "prototype")
+                && !cur_p.strict_equals(cp)
+                && let Some(host_p) = pack
+                    .get_index(scope, 5)
+                    .filter(|v| v.is_object())
+                    .or_else(|| get_prop(scope, host_fn.into(), "prototype"))
                 && cur_p.strict_equals(host_p)
             {
                 let _ = res_obj.set_prototype(scope, cp);
@@ -272,12 +359,22 @@ fn wrap_iframe_fn_native_inner<'s>(
         }
     }
 
-    let pack = v8::Array::new(scope, 5);
+    let is_htmlelem_ctor = get_prop(scope, host_global, "HTMLElement")
+        .is_some_and(|hv| Local::<v8::Value>::from(host_fn).strict_equals(hv));
+    let pack = v8::Array::new(scope, 8);
     let _ = pack.set_index(scope, 0, host_fn.into());
     let _ = pack.set_index(scope, 1, win.into());
     let _ = pack.set_index(scope, 2, host_global.into());
-    if let Some((_, cp)) = child_proto_opt {
+    if let Some((hp, cp)) = child_proto_opt {
         let _ = pack.set_index(scope, 4, cp.into());
+        let _ = pack.set_index(scope, 5, hp.into());
+    }
+    if let Some(rc) = get_prop(scope, reflect, "construct").and_then(as_fn) {
+        let _ = pack.set_index(scope, 6, rc.into());
+    }
+    if is_htmlelem_ctor {
+        let tr = v8::Boolean::new(scope, true);
+        let _ = pack.set_index(scope, 7, tr.into());
     }
 
     let traps = v8::Object::new(scope);

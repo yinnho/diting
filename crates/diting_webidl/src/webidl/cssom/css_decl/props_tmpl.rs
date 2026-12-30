@@ -10,7 +10,7 @@ use v8::{Local, MapFnTo, Name, PropertyAttribute};
 
 use crate::dom_wrapper::v8_str_ascii_fast;
 use crate::webidl::core::v8_util::{as_arr, as_obj, istr, priv_get, priv_set};
-use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::RawCb;
 
 use super::fast_api::{pull_style_attr_with_handle, with_realm_fast};
@@ -151,14 +151,6 @@ fn native_prop_set_in_realm(
     kebab: &str,
     value: Local<'_, v8::Value>,
 ) {
-    if meta.has_owner {
-        let global = rscope.get_current_context().global(rscope);
-        if super::super::css_dom::is_csp_cssom_wrapped(rscope, global) {
-            let kv = v8_str(rscope, kebab);
-            let _ = call_method(rscope, holder, "setProperty", &[kv.into(), value]);
-            return;
-        }
-    }
     let owner_opt = decl_owner_obj_fast(rscope, holder);
     set_property_resolved(
         rscope,
@@ -553,13 +545,13 @@ const EXTRA_DASHED_WEBKIT_PROPS: &[&str] = &[
 fn get_or_build_style_decl_alloc_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    proto: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Function>> {
-    if let Some(f) = priv_get(scope, global, PRIV_DECL_ALLOC_FN)
+    if let Some(f) = priv_get(scope, proto, PRIV_DECL_ALLOC_FN)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         return Some(f);
     }
-    let proto = css_decl_proto(scope, global)?;
     let tmpl = v8::FunctionTemplate::builder(css_decl_native_alloc_cb).build(scope);
     let inst = tmpl.instance_template(scope);
     inst.set_internal_field_count(CSS_DECL_FIELD_COUNT);
@@ -674,20 +666,19 @@ fn get_or_build_style_decl_alloc_fn<'s>(
     let alloc_fn = tmpl.get_function(scope)?;
     let pk = istr(scope, b"prototype");
     alloc_fn.set(scope, pk.into(), proto.into());
-    priv_set(scope, global, PRIV_DECL_ALLOC_FN, alloc_fn.into());
+    priv_set(scope, proto, PRIV_DECL_ALLOC_FN, alloc_fn.into());
     Some(alloc_fn)
 }
 
 fn get_or_build_page_decl_alloc_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    proto: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Function>> {
-    if let Some(f) = priv_get(scope, global, PRIV_PAGE_DECL_ALLOC_FN)
+    if let Some(f) = priv_get(scope, proto, PRIV_PAGE_DECL_ALLOC_FN)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         return Some(f);
     }
-    let proto = css_decl_proto(scope, global)?;
     let tmpl = v8::FunctionTemplate::builder(css_decl_native_alloc_cb).build(scope);
     let inst = tmpl.instance_template(scope);
     inst.set_internal_field_count(CSS_DECL_FIELD_COUNT);
@@ -713,8 +704,22 @@ fn get_or_build_page_decl_alloc_fn<'s>(
     let alloc_fn = tmpl.get_function(scope)?;
     let pk = istr(scope, b"prototype");
     alloc_fn.set(scope, pk.into(), proto.into());
-    priv_set(scope, global, PRIV_PAGE_DECL_ALLOC_FN, alloc_fn.into());
+    priv_set(scope, proto, PRIV_PAGE_DECL_ALLOC_FN, alloc_fn.into());
     Some(alloc_fn)
+}
+
+pub(super) fn alloc_style_decl_for_proto<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    proto: Local<'_, v8::Object>,
+    is_page: bool,
+) -> Option<Local<'s, v8::Object>> {
+    let alloc_fn = if is_page {
+        get_or_build_page_decl_alloc_fn(scope, proto)?
+    } else {
+        get_or_build_style_decl_alloc_fn(scope, global, proto)?
+    };
+    alloc_fn.new_instance(scope, &[])
 }
 
 pub(super) fn alloc_style_decl<'s>(
@@ -722,12 +727,8 @@ pub(super) fn alloc_style_decl<'s>(
     global: Local<'_, v8::Object>,
     is_page: bool,
 ) -> Option<Local<'s, v8::Object>> {
-    let alloc_fn = if is_page {
-        get_or_build_page_decl_alloc_fn(scope, global)?
-    } else {
-        get_or_build_style_decl_alloc_fn(scope, global)?
-    };
-    alloc_fn.new_instance(scope, &[])
+    let proto = css_decl_proto(scope, global)?;
+    alloc_style_decl_for_proto(scope, global, proto, is_page)
 }
 
 pub(crate) fn create_rule_decl_fast<'s>(
@@ -774,23 +775,41 @@ pub(crate) fn create_decl_raw_with_kind<'s>(
     owner: Option<Local<'_, v8::Value>>,
     rule_kind: u8,
 ) -> Option<Local<'s, v8::Object>> {
-    let iframe_proto = owner
-        .and_then(as_obj)
-        .and_then(|o| get_prop(scope, o, "ownerDocument"))
-        .and_then(as_obj)
-        .and_then(|d| get_prop(scope, d, "_win"))
-        .and_then(as_obj)
-        .and_then(|w| get_prop(scope, w, "CSSStyleDeclaration"))
-        .and_then(as_obj)
-        .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(as_obj);
+    let iframe_proto = if crate::dom_wrapper::has_child_iframes(scope) {
+        owner
+            .and_then(as_obj)
+            .and_then(|o| {
+                crate::webidl::core::v8_util::owner_doc_get(scope, o.into())
+                    .and_then(as_obj)
+                    .or_else(|| get_prop(scope, o, "ownerDocument").and_then(as_obj))
+            })
+            .and_then(|d| {
+                if let Some(cached) = crate::webidl::core::v8_util::priv_get_obj(
+                    scope,
+                    d,
+                    b"diting#iframeCssDeclProto",
+                ) {
+                    return Some(cached);
+                }
+                let ip = get_prop(scope, d, "_win")
+                    .and_then(as_obj)
+                    .and_then(|w| get_prop(scope, w, "CSSStyleDeclaration"))
+                    .and_then(as_obj)
+                    .and_then(|c| get_prop(scope, c, "prototype"))
+                    .and_then(as_obj)?;
+                priv_set(scope, d, b"diting#iframeCssDeclProto", ip.into());
+                Some(ip)
+            })
+    } else {
+        None
+    };
     let base_proto = css_decl_proto(scope, global)?;
-    let raw = alloc_style_decl(scope, global, rule_kind == RK_PAGE)?;
-    if let Some(ip) = iframe_proto
-        && !ip.strict_equals(base_proto.into())
-    {
-        let _ = raw.set_prototype(scope, ip.into());
-    }
+    let target_proto = iframe_proto.unwrap_or(base_proto);
+    // Mint directly with `target_proto` (per-prototype cached `FunctionTemplate`
+    // allocator) instead of calling `raw.set_prototype(...)` post-allocation,
+    // which would transition the 900-descriptor object into V8 dictionary mode
+    // and disable all 46 TurboFan V8 158 Fast API setters inside iframes!
+    let raw = alloc_style_decl_for_proto(scope, global, target_proto, rule_kind == RK_PAGE)?;
     let has_owner = owner.is_some_and(|v| !v.is_null_or_undefined());
     let state = CssDeclState {
         last_attr_dom_synced: has_owner,
@@ -811,8 +830,10 @@ pub(super) fn warm_templates_for_snapshot_test(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let _ = get_or_build_style_decl_alloc_fn(scope, global);
-    let _ = get_or_build_page_decl_alloc_fn(scope, global);
+    if let Some(proto) = css_decl_proto(scope, global) {
+        let _ = get_or_build_style_decl_alloc_fn(scope, global, proto);
+        let _ = get_or_build_page_decl_alloc_fn(scope, proto);
+    }
 }
 
 // ============================================================================

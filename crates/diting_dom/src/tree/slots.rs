@@ -5,18 +5,184 @@
 //! `tree.rs` in batch 202 to ride under the layering audit's god-file
 //! cap — read-only queries; the structural mutations stay in the parent.
 
-use super::{DomTree, DomTreeInner, NodeId, ShadowRootMode};
+use super::{DomTree, DomTreeInner, Node, NodeId, ShadowRootMode};
+use diting_html5ever::{local_name, ns};
+
+#[inline]
+pub(super) fn is_html_slot_node(node: &Node) -> bool {
+    node.as_element()
+        .is_some_and(|name| name.local == local_name!("slot") && name.ns == ns!(html))
+}
+
+#[inline]
+fn live_node(inner: &DomTreeInner, id: NodeId) -> Option<&Node> {
+    if inner.generations.get(id.index()).copied() != Some(id.generation()) {
+        return None;
+    }
+    inner.nodes.get(id.index())?.as_ref()
+}
+
+fn push_children_rev(inner: &DomTreeInner, parent: NodeId, stack: &mut Vec<NodeId>) {
+    let mut cur = live_node(inner, parent).and_then(|n| n.last_child);
+    let mut steps = 0usize;
+    let cap = inner.nodes.len();
+    while let Some(cid) = cur {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        stack.push(cid);
+        cur = live_node(inner, cid).and_then(|n| n.prev_sibling);
+    }
+}
+
+pub(super) fn assigned_slot_inner(inner: &DomTreeInner, node: NodeId) -> Option<NodeId> {
+    if inner.shadow_roots_by_host.is_empty() {
+        return None;
+    }
+    let node_ref = live_node(inner, node)?;
+    let parent = node_ref.parent?;
+    let &root = inner.shadow_roots_by_host.get(&parent)?;
+    let name: &str = if node_ref.is_element() {
+        node_ref.get_attribute_ns("", "slot").unwrap_or("")
+    } else if node_ref.text_content_of_text_node().is_some() {
+        ""
+    } else {
+        return None;
+    };
+    let manual = inner
+        .shadow_root_flags
+        .get(&root)
+        .is_some_and(|f| f.manual_slots);
+    let mut stack = Vec::with_capacity(16);
+    push_children_rev(inner, root, &mut stack);
+    let cap = inner.nodes.len();
+    let mut steps = 0usize;
+    while let Some(cand) = stack.pop() {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        let Some(cn) = live_node(inner, cand) else {
+            continue;
+        };
+        if is_html_slot_node(cn) {
+            if manual {
+                if inner
+                    .manual_slot_assignments
+                    .get(&cand)
+                    .is_some_and(|list| list.contains(&node))
+                {
+                    return Some(cand);
+                }
+            } else if cn.get_attribute_ns("", "name").unwrap_or("") == name {
+                return Some(cand);
+            }
+        }
+        if cn.last_child.is_some() {
+            push_children_rev(inner, cand, &mut stack);
+        }
+    }
+    None
+}
+
+pub(super) fn assigned_nodes_inner(inner: &DomTreeInner, slot: NodeId) -> Option<Vec<NodeId>> {
+    let slot_node = live_node(inner, slot)?;
+    if !is_html_slot_node(slot_node) {
+        return None;
+    }
+    let mut cur = slot;
+    let mut root = None;
+    for _ in 0..=inner.nodes.len() {
+        let n = live_node(inner, cur)?;
+        match n.parent {
+            Some(p) => cur = p,
+            None => {
+                if inner.shadow_roots.contains_key(&cur) {
+                    root = Some(cur);
+                }
+                break;
+            }
+        }
+    }
+    let root = root?;
+    let host = inner.shadow_roots.get(&root)?.host;
+    let manual = inner
+        .shadow_root_flags
+        .get(&root)
+        .is_some_and(|f| f.manual_slots);
+    if manual {
+        let Some(list) = inner.manual_slot_assignments.get(&slot) else {
+            return Some(Vec::new());
+        };
+        let mut out = Vec::with_capacity(list.len());
+        for &cand in list {
+            if let Some(cn) = live_node(inner, cand)
+                && cn.parent == Some(host)
+                && (cn.is_element() || cn.text_content_of_text_node().is_some())
+            {
+                out.push(cand);
+            }
+        }
+        return Some(out);
+    }
+    let name = slot_node.get_attribute_ns("", "name").unwrap_or("");
+    let mut stack = Vec::with_capacity(16);
+    push_children_rev(inner, root, &mut stack);
+    let cap = inner.nodes.len();
+    let mut steps = 0usize;
+    while let Some(cand) = stack.pop() {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        if cand == slot {
+            break;
+        }
+        let Some(cn) = live_node(inner, cand) else {
+            continue;
+        };
+        if is_html_slot_node(cn) && cn.get_attribute_ns("", "name").unwrap_or("") == name {
+            return Some(Vec::new());
+        }
+        if cn.last_child.is_some() {
+            push_children_rev(inner, cand, &mut stack);
+        }
+    }
+    let mut out = Vec::new();
+    let mut c = live_node(inner, host).and_then(|n| n.first_child);
+    let mut csteps = 0usize;
+    while let Some(cid) = c {
+        csteps += 1;
+        if csteps > cap {
+            break;
+        }
+        let Some(cn) = live_node(inner, cid) else {
+            break;
+        };
+        let matches = if cn.is_element() {
+            cn.get_attribute_ns("", "slot").unwrap_or("") == name
+        } else if cn.text_content_of_text_node().is_some() {
+            name.is_empty()
+        } else {
+            false
+        };
+        if matches {
+            out.push(cid);
+        }
+        c = cn.next_sibling;
+    }
+    Some(out)
+}
 
 impl DomTree {
     /// Whether `node` is an HTML `<slot>` element. Slot assignment is defined
     /// only for HTML slots; same-local-name elements in other namespaces do
     /// not participate in the flattened tree.
+    #[inline]
     pub fn is_html_slot_element(&self, node: NodeId) -> bool {
-        self.get_node(node).is_some_and(|node| {
-            node.as_element().is_some_and(|name| {
-                name.ns.as_str() == "http://www.w3.org/1999/xhtml" && name.local.as_str() == "slot"
-            })
-        })
+        let inner = self.inner.borrow();
+        live_node(&inner, node).is_some_and(is_html_slot_node)
     }
 
     /// Return the first slot to which `node` is assigned.
@@ -26,42 +192,8 @@ impl DomTree {
     /// the empty/default name. The first same-name slot in shadow-tree order
     /// wins, matching the HTML slot assignment algorithm.
     pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
-        let node_ref = self.get_node(node)?;
-        let parent = node_ref.parent?;
-        let is_slottable = node_ref.is_element() || node_ref.text_content_of_text_node().is_some();
-        if !is_slottable {
-            return None;
-        }
-        let name = if node_ref.is_element() {
-            node_ref
-                .get_attribute_ns("", "slot")
-                .unwrap_or("")
-                .to_owned()
-        } else {
-            String::new()
-        };
-        drop(node_ref);
-
-        let root = self.shadow_root(parent)?;
-        if self.shadow_root_flags(root).manual_slots {
-            return self.descendants(root).into_iter().find(|candidate| {
-                self.is_html_slot_element(*candidate)
-                    && self
-                        .inner
-                        .borrow()
-                        .manual_slot_assignments
-                        .get(candidate)
-                        .is_some_and(|list| list.contains(&node))
-            });
-        }
-        self.descendants(root).into_iter().find(|candidate| {
-            self.is_html_slot_element(*candidate)
-                && self
-                    .get_node(*candidate)
-                    .and_then(|slot| slot.get_attribute_ns("", "name").map(str::to_owned))
-                    .unwrap_or_default()
-                    == name
-        })
+        let inner = self.inner.borrow();
+        assigned_slot_inner(&inner, node)
     }
 
     /// WHATWG DOM §4.2.9 `find a slot` with `open` flag set (`Element.assignedSlot`
@@ -77,78 +209,34 @@ impl DomTree {
     /// later duplicate slots and slots with no matching light children return
     /// an empty list. `None` means `slot` is not a slot in a shadow tree.
     pub fn assigned_nodes(&self, slot: NodeId) -> Option<Vec<NodeId>> {
-        if !self.is_html_slot_element(slot) {
-            return None;
-        }
-        let root = self.containing_shadow_root(slot)?;
-        let host = self.shadow_root_info(root)?.host;
-        if self.shadow_root_flags(root).manual_slots {
-            let manual = self
-                .inner
-                .borrow()
-                .manual_slot_assignments
-                .get(&slot)
-                .cloned()
-                .unwrap_or_default();
-            let host_children = self.children(host);
-            return Some(
-                manual
-                    .into_iter()
-                    .filter(|candidate| {
-                        host_children.contains(candidate)
-                            && self.get_node(*candidate).is_some_and(|n| {
-                                n.is_element() || n.text_content_of_text_node().is_some()
-                            })
-                    })
-                    .collect(),
-            );
-        }
-        let name = self
-            .get_node(slot)
-            .and_then(|slot| slot.get_attribute_ns("", "name").map(str::to_owned))
-            .unwrap_or_default();
-        let is_same_name_slot = |candidate: NodeId| {
-            self.is_html_slot_element(candidate)
-                && self
-                    .get_node(candidate)
-                    .and_then(|slot| slot.get_attribute_ns("", "name").map(str::to_owned))
-                    .unwrap_or_default()
-                    == name
-        };
-        if self
-            .descendants(root)
-            .into_iter()
-            .take_while(|candidate| *candidate != slot)
-            .any(is_same_name_slot)
-        {
-            return Some(Vec::new());
-        }
-        Some(
-            self.children(host)
-                .into_iter()
-                .filter(|candidate| {
-                    let Some(node) = self.get_node(*candidate) else {
-                        return false;
-                    };
-                    let candidate_name = if node.is_element() {
-                        node.get_attribute_ns("", "slot").unwrap_or("")
-                    } else if node.text_content_of_text_node().is_some() {
-                        ""
-                    } else {
-                        return false;
-                    };
-                    candidate_name == name
-                })
-                .collect(),
-        )
+        let inner = self.inner.borrow();
+        assigned_nodes_inner(&inner, slot)
     }
 
     /// All HTML `<slot>` elements in `root` in tree order.
     pub fn slots_in_shadow_root(&self, root: NodeId) -> Vec<NodeId> {
-        self.descendants(root)
-            .into_iter()
-            .filter(|&id| self.is_html_slot_element(id))
-            .collect()
+        let inner = self.inner.borrow();
+        let mut out = Vec::new();
+        let mut stack = Vec::with_capacity(16);
+        push_children_rev(&inner, root, &mut stack);
+        let cap = inner.nodes.len();
+        let mut steps = 0usize;
+        while let Some(cand) = stack.pop() {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let Some(cn) = live_node(&inner, cand) else {
+                continue;
+            };
+            if is_html_slot_node(cn) {
+                out.push(cand);
+            }
+            if cn.last_child.is_some() {
+                push_children_rev(&inner, cand, &mut stack);
+            }
+        }
+        out
     }
 
     /// WHATWG HTML §4.11.4 `HTMLSlotElement.prototype.assign(...nodes)`.
@@ -327,5 +415,62 @@ impl DomTree {
             .shadow_roots
             .get(&root)
             .map(|sr| sr.host)
+    }
+}
+
+#[cfg(test)]
+mod read_view_parity_tests {
+    use super::*;
+    use crate::tree::NodeData;
+    use crate::tree_sink::parse_html;
+    use diting_html5ever::{LocalName, QualName};
+
+    fn mk_html_el(tree: &DomTree, tag: &str) -> NodeId {
+        tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from(tag)),
+            attrs: Vec::new(),
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        })
+    }
+
+    #[test]
+    fn read_view_slots_and_composed_flat_parent_parity() {
+        let tree = parse_html(
+            r#"<!doctype html><html><body><div id="host"><span id="s1" slot="a">1</span><span id="s2">2</span></div></body></html>"#,
+        );
+        let host = tree.get_element_by_id("host").unwrap();
+        let s1 = tree.get_element_by_id("s1").unwrap();
+        let s2 = tree.get_element_by_id("s2").unwrap();
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let box_el = mk_html_el(&tree, "div");
+        let slot_a = mk_html_el(&tree, "slot");
+        tree.set_attribute_noted(slot_a, "name", "a");
+        let slot_dup = mk_html_el(&tree, "slot");
+        tree.set_attribute_noted(slot_dup, "name", "a");
+        let slot_def = mk_html_el(&tree, "slot");
+        tree.append_child(box_el, slot_a);
+        tree.append_child(box_el, slot_dup);
+        tree.append_child(sr, box_el);
+        tree.append_child(sr, slot_def);
+
+        let view = tree.read_view();
+        for id in [host, sr, box_el, slot_a, slot_dup, slot_def, s1, s2] {
+            assert_eq!(view.dirty_bits(id), tree.dirty_bits(id));
+            assert_eq!(view.is_html_slot_element(id), tree.is_html_slot_element(id));
+            assert_eq!(view.assigned_slot(id), tree.assigned_slot(id));
+            assert_eq!(view.assigned_nodes(id), tree.assigned_nodes(id));
+        }
+        assert_eq!(view.assigned_nodes(slot_a), Some(vec![s1]));
+        assert_eq!(view.assigned_nodes(slot_dup), Some(vec![]));
+        assert_eq!(view.assigned_nodes(slot_def), Some(vec![s2]));
+        assert_eq!(view.flat_parent(s1), Some(slot_a));
+        assert_eq!(view.flat_parent(box_el), Some(host));
+        assert_eq!(view.composed_parent(s1), Some(box_el));
+        assert_eq!(view.composed_parent(s2), Some(host));
+        assert_eq!(view.composed_parent(box_el), Some(host));
     }
 }

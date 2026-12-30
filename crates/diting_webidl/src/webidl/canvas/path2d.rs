@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use v8::{self, Local};
 
-use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
+use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_f64, idx_obj, istr, priv_get, priv_set, prop_arr, prop_bool,
     prop_obj, webidl_cb,
@@ -593,145 +593,7 @@ pub(crate) enum C2dPathCmd {
     Rect(f64, f64, f64, f64),
 }
 
-pub(crate) fn parse_c2d_path_cmd(
-    scope: &mut v8::PinScope<'_, '_>,
-    iface: &str,
-    op: i32,
-    args: &v8::FunctionCallbackArguments<'_>,
-) -> Option<C2dPathCmd> {
-    let arg_f = |sc: &mut v8::PinScope<'_, '_>, idx: i32| -> Option<f64> {
-        let v = args.get(idx);
-        if v.is_undefined() {
-            Some(f64::NAN)
-        } else {
-            v.number_value(sc)
-        }
-    };
-    match op {
-        0 => Some(C2dPathCmd::Clear),
-        1 => {
-            let (x, y) = (arg_f(scope, 0)?, arg_f(scope, 1)?);
-            (x.is_finite() && y.is_finite()).then_some(C2dPathCmd::MoveTo(x, y))
-        }
-        2 => {
-            let (x, y) = (arg_f(scope, 0)?, arg_f(scope, 1)?);
-            (x.is_finite() && y.is_finite()).then_some(C2dPathCmd::LineTo(x, y))
-        }
-        3 => Some(C2dPathCmd::ClosePath),
-        4 => {
-            let (c1x, c1y, c2x, c2y, x, y) = (
-                arg_f(scope, 0)?,
-                arg_f(scope, 1)?,
-                arg_f(scope, 2)?,
-                arg_f(scope, 3)?,
-                arg_f(scope, 4)?,
-                arg_f(scope, 5)?,
-            );
-            [c1x, c1y, c2x, c2y, x, y]
-                .iter()
-                .all(|v| v.is_finite())
-                .then_some(C2dPathCmd::BezierTo(c1x, c1y, c2x, c2y, x, y))
-        }
-        5 => {
-            let (cx, cy, x, y) = (
-                arg_f(scope, 0)?,
-                arg_f(scope, 1)?,
-                arg_f(scope, 2)?,
-                arg_f(scope, 3)?,
-            );
-            [cx, cy, x, y]
-                .iter()
-                .all(|v| v.is_finite())
-                .then_some(C2dPathCmd::QuadTo(cx, cy, x, y))
-        }
-        6 => {
-            let (x, y, r, s, e) = (
-                arg_f(scope, 0)?,
-                arg_f(scope, 1)?,
-                arg_f(scope, 2)?,
-                arg_f(scope, 3)?,
-                arg_f(scope, 4)?,
-            );
-            let ccw = args.get(5).boolean_value(scope);
-            if ![x, y, r, s, e].iter().all(|v| v.is_finite()) {
-                return None;
-            }
-            if r < 0.0 {
-                throw_dom_exception(
-                    scope,
-                    &format!(
-                        "Failed to execute 'arc' on '{iface}': The radius provided is negative."
-                    ),
-                    "IndexSizeError",
-                );
-                return None;
-            }
-            Some(C2dPathCmd::Arc(x, y, r, s, e, ccw))
-        }
-        7 => {
-            let (x1, y1, x2, y2, r) = (
-                arg_f(scope, 0)?,
-                arg_f(scope, 1)?,
-                arg_f(scope, 2)?,
-                arg_f(scope, 3)?,
-                arg_f(scope, 4)?,
-            );
-            if ![x1, y1, x2, y2, r].iter().all(|v| v.is_finite()) {
-                return None;
-            }
-            if r < 0.0 {
-                throw_dom_exception(
-                    scope,
-                    &format!(
-                        "Failed to execute 'arcTo' on '{iface}': The radius provided is negative."
-                    ),
-                    "IndexSizeError",
-                );
-                return None;
-            }
-            Some(C2dPathCmd::ArcTo(x1, y1, x2, y2, r))
-        }
-        8 => {
-            let (x, y, rx, ry, rot, s, e) = (
-                arg_f(scope, 0)?,
-                arg_f(scope, 1)?,
-                arg_f(scope, 2)?,
-                arg_f(scope, 3)?,
-                arg_f(scope, 4)?,
-                arg_f(scope, 5)?,
-                arg_f(scope, 6)?,
-            );
-            let ccw = args.get(7).boolean_value(scope);
-            if ![x, y, rx, ry, rot, s, e].iter().all(|v| v.is_finite()) {
-                return None;
-            }
-            if rx < 0.0 || ry < 0.0 {
-                throw_dom_exception(
-                    scope,
-                    &format!(
-                        "Failed to execute 'ellipse' on '{iface}': The radius provided is negative."
-                    ),
-                    "IndexSizeError",
-                );
-                return None;
-            }
-            Some(C2dPathCmd::Ellipse(x, y, rx, ry, rot, s, e, ccw))
-        }
-        9 => {
-            let (x, y, w, h) = (
-                arg_f(scope, 0)?,
-                arg_f(scope, 1)?,
-                arg_f(scope, 2)?,
-                arg_f(scope, 3)?,
-            );
-            [x, y, w, h]
-                .iter()
-                .all(|v| v.is_finite())
-                .then_some(C2dPathCmd::Rect(x, y, w, h))
-        }
-        _ => None,
-    }
-}
+pub(crate) use super::canvas2d_path_fast::parse_c2d_path_cmd;
 
 /// Pure-Rust `isPointInPath` hit test on `&[SubPath]`.
 pub(crate) fn hit_test_path(subs: &[SubPath], ux: f64, uy: f64, evenodd: bool) -> bool {

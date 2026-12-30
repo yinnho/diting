@@ -34,12 +34,12 @@ use crate::incremental_solve_helpers::{
     ImgHydrateCtx, IncrementalStyleOverrides, OofToggleOp, PreservedChildStyle,
     collect_composed_subtree_elements, collect_dom_layout_dirty_nodes, compute_style_overrides,
     detect_oof_child_toggles, exceeds_mass_active_dirty_budget, find_icb_oof_insert_idx,
-    find_oof_cb_dom, find_strict_ancestor_in, hydrate_subtree_imgs, is_descendant_of_single,
-    is_valid_splice_root, local_floats_overlap_later_bfc, mark_paint_dirty_taffy,
-    mark_taffy_ancestors, node_is_incremental_safe, oof_slot_swaps_preserve_cb_order,
-    partition_raw_dirty_nodes, propagate_transformed_subtree_doms, prune_nested_splice_roots,
-    purge_taffy_subtree_side_maps, run_incremental_taffy_solve, snapshot_paint_dirty_xfs,
-    splice_ancestry_isolated, taffy_ancestor_matches, validate_and_collect_splice_doms,
+    hydrate_subtree_imgs, is_descendant_of_single, local_floats_overlap_later_bfc,
+    mark_paint_dirty_taffy, mark_taffy_ancestors, node_is_incremental_safe,
+    oof_slot_swaps_preserve_cb_order, partition_raw_dirty_nodes,
+    propagate_transformed_subtree_doms, prune_nested_splice_roots, purge_taffy_subtree_side_maps,
+    run_incremental_taffy_solve, snapshot_paint_dirty_xfs, splice_ancestry_isolated,
+    taffy_ancestor_matches, validate_and_collect_splice_doms,
 };
 use crate::layout_collect::{SubtreeCollectCache, layout_collect_geometry_incremental_shared};
 use crate::layout_solve::{
@@ -558,7 +558,7 @@ impl PersistentLayoutSession {
 
         let style_dirty_layout_set: FxHashSet<NodeId> =
             self.pending_dirty_layout.iter().copied().collect();
-        let (dirty_nodes, svg_visual_roots) = partition_raw_dirty_nodes(
+        let (mut dirty_nodes, svg_visual_roots) = partition_raw_dirty_nodes(
             tree,
             styles,
             solved,
@@ -566,6 +566,15 @@ impl PersistentLayoutSession {
             &style_dirty_layout_set,
             &self.pending_pure_live_checks,
             raw_dirty_nodes,
+            root_id,
+        );
+        ext::filter_noop_child_list_dirty(
+            tree,
+            styles,
+            solved,
+            &self.dom_to_taffy,
+            &style_dirty_layout_set,
+            &mut dirty_nodes,
             root_id,
         );
 
@@ -621,7 +630,7 @@ impl PersistentLayoutSession {
             return Some(true);
         }
 
-        if dirty_nodes.len().saturating_mul(4) > styles.len().max(16) {
+        if dirty_nodes.len().saturating_mul(4) > styles.len().max(16).saturating_mul(3) {
             return None;
         }
         let icb_node = solved.icb_node?;
@@ -762,64 +771,23 @@ impl PersistentLayoutSession {
                 return None;
             }
             prune_nested_splice_roots(tree, &mut splice_roots, root_id);
+            if dirty_nodes.len().saturating_mul(4) > styles.len().max(16) && splice_roots.len() > 16
+            {
+                return None;
+            }
 
             let removed_set: FxHashSet<NodeId> = pending_removed.iter().copied().collect();
 
-            // If a `static_pos` OOF inside a splice root `sr` has its CB at a safe
-            // enclosing ancestor `cb` AND does NOT already have an existing slot
-            // under `cb_tnid`, lift `sr` to `cb` so the OOF stays local. When it
-            // already lives directly under `cb_tnid` (e.g. `.filters` inside
-            // `<footer>` with CB `.todoapp`), keep `sr` small and replace its
-            // exact child slot in `cb_tnid` after local harvest!
-            if !solved.static_pos.is_empty() {
-                let mut lifted = false;
-                let mut splice_set: FxHashSet<NodeId> = splice_roots.iter().copied().collect();
-                for &oof_dom in solved.static_pos.keys() {
-                    if removed_set.contains(&oof_dom) {
-                        continue;
-                    }
-                    let Some(sr) = find_strict_ancestor_in(tree, oof_dom, &splice_set, root_id)
-                    else {
-                        continue;
-                    };
-                    let Some(cb) = find_oof_cb_dom(tree, styles, oof_dom, root_id) else {
-                        continue;
-                    };
-                    if cb == sr || is_descendant_of_single(tree, cb, sr, root_id) {
-                        continue;
-                    }
-                    if let (Some(&old_oof_t), Some(&cb_t)) =
-                        (self.dom_to_taffy.get(&oof_dom), self.dom_to_taffy.get(&cb))
-                        && !splice_set.contains(&cb)
-                        && solved.taffy_tree.parent(old_oof_t) == Some(cb_t)
-                    {
-                        continue;
-                    }
-                    if cb != root_id
-                        && is_descendant_of_single(tree, sr, cb, root_id)
-                        && is_valid_splice_root(
-                            tree,
-                            styles,
-                            solved,
-                            &self.dom_to_taffy,
-                            icb_node,
-                            cb,
-                            root_id,
-                        )
-                        && let Some(slot) = splice_roots.iter_mut().find(|x| **x == sr)
-                    {
-                        *slot = cb;
-                        splice_set.remove(&sr);
-                        splice_set.insert(cb);
-                        lifted = true;
-                    }
-                }
-                if lifted {
-                    splice_roots.sort_unstable_by_key(|n| n.raw());
-                    splice_roots.dedup();
-                    prune_nested_splice_roots(tree, &mut splice_roots, root_id);
-                }
-            }
+            ext::lift_static_pos_oofs_to_cb(
+                tree,
+                styles,
+                solved,
+                &self.dom_to_taffy,
+                icb_node,
+                &removed_set,
+                root_id,
+                &mut splice_roots,
+            );
 
             // Per-splice-root isolation checks: no table ancestor, no external
             // float entering `sr`'s BFC, and no element scrollbar overlapping `sr`.
@@ -1107,6 +1075,7 @@ impl PersistentLayoutSession {
                         solved_mut.static_pos.remove(&dom_k);
                         solved_mut.collapsed_edges.remove(&dom_k);
                     }
+                    solved_mut.has_any_table |= sub_table_meta.has_any_table;
                     solved_mut
                         .collapsed_edges
                         .extend(sub_table_meta.collapsed_edges);
@@ -1228,6 +1197,7 @@ impl PersistentLayoutSession {
                         solved_mut.static_pos.remove(&dom_k);
                         solved_mut.collapsed_edges.remove(&dom_k);
                     }
+                    solved_mut.has_any_table |= sub_table_meta.has_any_table;
                     solved_mut
                         .collapsed_edges
                         .extend(sub_table_meta.collapsed_edges);
@@ -5199,5 +5169,250 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn nuxt_style_route_swap_noop_parent_dirty_and_flex_svg_pct_height_incremental() {
+        let mut html = String::from(
+            r#"<!doctype html><html><body style="margin:0"><div id="page" class="page">
+                <header class="hdr"><a id="logo" class="title active"><svg width="24" height="24"></svg><span>News</span></a></header>
+                <nav class="nav"><a id="nav-us" class="link active">US</a><a id="nav-w" class="link">World</a></nav>
+                <div id="msg" class="msg">banner</div>
+                <main id="main" class="main">"#,
+        );
+        for i in 0..30 {
+            html.push_str(&format!(
+                r#"<article class="card"><h3>Old {i}</h3><p>Body {i}</p></article>"#
+            ));
+        }
+        html.push_str(r#"</main><footer class="ftr">"#);
+        for i in 0..25 {
+            html.push_str(&format!(
+                r#"<div class="fcol"><span>Footer {i}</span><a>Link {i}</a></div>"#
+            ));
+        }
+        html.push_str(r#"</footer></div><div id="toast" class="toast">cookie</div></body></html>"#);
+        let css = r#"
+            *, :after, :before { box-sizing: border-box; }
+            svg { width: 100%; height: 100%; }
+            .page { display: flex; flex-direction: column; position: relative; width: 100%; }
+            .hdr { display: flex; height: 48px; }
+            .title { display: flex; align-items: center; height: 32px; }
+            .title.active { font-weight: 700; }
+            .nav { display: flex; position: sticky; top: 0; height: 40px; }
+            .nav:after { content: ""; position: absolute; bottom: 0; width: calc(100% - 32px); display: block; }
+            .link { padding: 4px 8px; }
+            .link.active { font-weight: 700; }
+            .msg { display: none; padding: 12px; position: relative; }
+            .msg:after { content: ""; position: absolute; bottom: 0; width: calc(100% - 32px); display: block; }
+            .main { display: flex; flex-direction: column; width: 100%; }
+            .card { display: flex; flex-direction: column; padding: 8px; }
+            .ftr { display: flex; flex-direction: column; position: relative; }
+            .toast { position: fixed; bottom: 0; left: 0; width: 100%; height: 60px; }
+        "#;
+        let tree = parse_html(&html);
+        let vp = (1280.0, 800.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::default();
+        let mut session = PersistentLayoutSession::new(None);
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(1),
+            "nuxt-init",
+        );
+
+        let mk_el = |tree: &DomTree, tag: &str| {
+            tree.new_node(diting_dom::NodeData::Element {
+                name: diting_html5ever::QualName::new(
+                    None,
+                    diting_html5ever::ns!(html),
+                    LocalName::from(tag),
+                ),
+                attrs: Vec::new(),
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            })
+        };
+
+        // Route swap: toggle active link on header logo (containing <svg width:100% height:100%>),
+        // remove fixed toast + insert comment under <body>, insert comment under #page (no-op rendered kids),
+        // and replace >55% of the page inside <main>.
+        let body = tree.query_selector("body").unwrap().unwrap();
+        let page = tree.get_element_by_id("page").unwrap();
+        let logo = tree.get_element_by_id("logo").unwrap();
+        let nav_us = tree.get_element_by_id("nav-us").unwrap();
+        let nav_w = tree.get_element_by_id("nav-w").unwrap();
+        let main = tree.get_element_by_id("main").unwrap();
+        let toast = tree.get_element_by_id("toast").unwrap();
+
+        tree.set_attribute_noted(logo, "class", "title");
+        tree.set_attribute_noted(nav_us, "class", "link");
+        tree.set_attribute_noted(nav_w, "class", "link active");
+        tree.remove(toast);
+        let c1 = tree.new_node(diting_dom::NodeData::Comment {
+            contents: "v-if".into(),
+        });
+        tree.append_child(body, c1);
+        let c2 = tree.new_node(diting_dom::NodeData::Comment {
+            contents: "v-if".into(),
+        });
+        tree.append_child(page, c2);
+        for old in tree.children(main) {
+            tree.remove(old);
+        }
+        for i in 0..32 {
+            let art = mk_el(&tree, "article");
+            tree.set_attribute_noted(art, "class", "card");
+            let h = mk_el(&tree, "h3");
+            let ht = tree.new_node(diting_dom::NodeData::Text {
+                contents: format!("World {i}"),
+            });
+            tree.append_child(h, ht);
+            tree.append_child(art, h);
+            let p = mk_el(&tree, "p");
+            let pt = tree.new_node(diting_dom::NodeData::Text {
+                contents: format!("Story {i}"),
+            });
+            tree.append_child(p, pt);
+            tree.append_child(art, p);
+            tree.append_child(main, art);
+        }
+
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(1),
+            "nuxt-swap",
+        );
+        assert!(
+            session.last_used_incremental_solve(),
+            "Nuxt-style route swap with flex <svg height:100%> and noop parent comment/toast mutations must stay incremental"
+        );
+    }
+
+    #[test]
+    fn walk_incremental_roots_clean_slot_skips_unchanged_assigned_nodes() {
+        let mk_el = |tree: &DomTree, tag: &str| {
+            tree.new_node(diting_dom::NodeData::Element {
+                name: diting_html5ever::QualName::new(
+                    None,
+                    diting_html5ever::ns!(html),
+                    LocalName::from(tag),
+                ),
+                attrs: Vec::new(),
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            })
+        };
+        let tree = parse_html(r#"<!doctype html><html><body><div id="host"></div></body></html>"#);
+        let host = tree.get_element_by_id("host").unwrap();
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let wrap = mk_el(&tree, "div");
+        tree.set_attribute_noted(wrap, "class", "wrap");
+        let slot_a = mk_el(&tree, "slot");
+        tree.set_attribute_noted(slot_a, "name", "a");
+        let slot_b = mk_el(&tree, "slot");
+        tree.set_attribute_noted(slot_b, "name", "b");
+        tree.append_child(wrap, slot_a);
+        tree.append_child(wrap, slot_b);
+        tree.append_child(sr, wrap);
+
+        let mut items = Vec::new();
+        for i in 0..8 {
+            let item = mk_el(&tree, "p");
+            tree.set_attribute_noted(item, "slot", if i < 6 { "a" } else { "b" });
+            tree.set_attribute_noted(item, "class", "item");
+            let txt = tree.new_node(diting_dom::NodeData::Text {
+                contents: format!("item {i}"),
+            });
+            tree.append_child(item, txt);
+            tree.append_child(host, item);
+            items.push(item);
+        }
+
+        let css = r#"
+            .item { padding: 4px; color: #222; }
+            .item.hi { color: #d00; padding: 10px; }
+            .slot-red { color: #090; font-size: 20px; }
+        "#;
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::default();
+        let mut session = PersistentLayoutSession::new(None);
+
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(7),
+            "slot-init",
+        );
+
+        // 1. Mutate one slotted item while clean siblings share the same clean <slot>.
+        tree.set_attribute_noted(items[2], "class", "item hi");
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(7),
+            "slot-one-item",
+        );
+
+        // 2. Mutate inherited properties on <slot name="a"> -> must propagate to all 6 assigned items.
+        tree.set_attribute_noted(slot_a, "style", "color: #090; font-size: 20px;");
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(7),
+            "slot-inherit",
+        );
+
+        // 3. Reassign an item from slot "a" to slot "b".
+        tree.set_attribute_noted(items[0], "slot", "b");
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(7),
+            "slot-reassign",
+        );
     }
 }

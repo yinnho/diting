@@ -12,6 +12,15 @@ use std::sync::{Arc, OnceLock};
 
 use rustc_hash::FxHashSet;
 
+#[path = "within_zone.rs"]
+mod zone;
+
+use zone::{
+    ZoneReach, build_zone_within, collect_descendants_inclusive_inner, is_detached_root,
+    is_live_inner, match_probe_attached_within,
+};
+pub(super) use zone::{collect_element_subtree_inclusive_inner, collect_within_probe_ids_inner};
+
 use super::super::dirty::{
     MatchDirty, emit_scoped_hit_adds, extend_rule_match_sets, partition_anchored_state_rules,
     resolve_state_buckets, route_affected_rules,
@@ -19,10 +28,9 @@ use super::super::dirty::{
 use super::fast_match::{
     STATE_ACTIVE, STATE_FOCUS, STATE_HOVER, WithinWideCache, active_tree_state,
 };
-use super::invalidation::InvalidationSet;
 use super::probe::{RuleIndex, RuleMatchSets, SubBuckets, SubBucketsCache, compact_hit_maps};
 use super::{MatchCacheBox, collect_affected_rules, probe_rule_subset, selectors_fingerprint};
-use crate::tree::{DomTree, DomTreeInner, NodeId, WithinMatchCache};
+use crate::tree::{DomTree, NodeId, WithinMatchCache};
 
 #[inline]
 fn match_trace_enabled() -> bool {
@@ -49,335 +57,6 @@ pub(crate) enum WithinSyncPath {
 thread_local! {
     pub(crate) static LAST_WITHIN_PATH: std::cell::Cell<Option<WithinSyncPath>> =
         const { std::cell::Cell::new(None) };
-}
-
-#[inline]
-fn is_live_inner(inner: &DomTreeInner, nid: NodeId) -> bool {
-    let i = nid.index();
-    inner.generations.get(i).copied() == Some(nid.generation())
-        && inner.nodes.get(i).is_some_and(Option::is_some)
-}
-
-#[inline]
-fn is_detached_root(inner: &DomTreeInner, root: NodeId) -> bool {
-    if !is_live_inner(inner, root) || inner.shadow_roots.contains_key(&root) {
-        return false;
-    }
-    inner
-        .nodes
-        .get(root.index())
-        .and_then(|n| n.as_ref())
-        .is_some_and(|n| n.parent.is_none() && n.prev_sibling.is_none() && n.next_sibling.is_none())
-}
-
-fn push_children_rev_inner(
-    inner: &DomTreeInner,
-    parent_id: NodeId,
-    stack: &mut Vec<NodeId>,
-    max_nodes: usize,
-) {
-    let mut child = inner
-        .nodes
-        .get(parent_id.index())
-        .and_then(|n| n.as_ref())
-        .and_then(|n| n.last_child);
-    let mut count = 0usize;
-    while let Some(child_id) = child {
-        stack.push(child_id);
-        count += 1;
-        if count > max_nodes {
-            break;
-        }
-        child = inner
-            .nodes
-            .get(child_id.index())
-            .and_then(|n| n.as_ref())
-            .and_then(|n| n.prev_sibling);
-    }
-}
-
-/// Collect all probeable node IDs in `root`'s inclusive subtree, crossing
-/// shadow-root host edges iteratively so arbitrarily nested shadow DOM inside
-/// an iframe subdocument is covered identically by both uncached
-/// `rule_match_sets_within` and incremental `rule_match_sets_within_incremental`.
-///
-/// When `all_nodes` is `Some`, inserts `root`, every light descendant, every
-/// visited shadow root, and every shadow descendant into `all_nodes`.
-pub(super) fn collect_within_probe_ids_inner(
-    inner: &DomTreeInner,
-    root: NodeId,
-    probe_ids: &mut Vec<NodeId>,
-    mut all_nodes: Option<&mut FxHashSet<NodeId>>,
-) {
-    if !is_live_inner(inner, root) {
-        return;
-    }
-    let max_nodes = inner.nodes.len();
-    let mut visited_sr: FxHashSet<NodeId> = FxHashSet::default();
-    let mut shadow_queue: Vec<NodeId> = Vec::new();
-    let mut stack: Vec<NodeId> = Vec::new();
-
-    if let Some(ref mut set) = all_nodes {
-        set.insert(root);
-    }
-    if let Some(Some(n)) = inner.nodes.get(root.index()) {
-        if n.is_element() {
-            probe_ids.push(root);
-            if let Some(&sr) = inner.shadow_roots_by_host.get(&root) {
-                shadow_queue.push(sr);
-            }
-        }
-        push_children_rev_inner(inner, root, &mut stack, max_nodes);
-    }
-
-    let has_shadows = !inner.shadow_roots_by_host.is_empty();
-    let mut steps = 0usize;
-    loop {
-        while let Some(cur) = stack.pop() {
-            steps += 1;
-            if steps > max_nodes {
-                return;
-            }
-            if let Some(ref mut set) = all_nodes {
-                set.insert(cur);
-            }
-            if let Some(Some(n)) = inner.nodes.get(cur.index()) {
-                if n.is_element() {
-                    probe_ids.push(cur);
-                    if has_shadows && let Some(&sr) = inner.shadow_roots_by_host.get(&cur) {
-                        shadow_queue.push(sr);
-                    }
-                }
-                if n.last_child.is_some() {
-                    push_children_rev_inner(inner, cur, &mut stack, max_nodes);
-                }
-            }
-        }
-        let Some(sr) = shadow_queue.pop() else {
-            break;
-        };
-        if !visited_sr.insert(sr) || !is_live_inner(inner, sr) {
-            continue;
-        }
-        if let Some(ref mut set) = all_nodes {
-            set.insert(sr);
-        }
-        push_children_rev_inner(inner, sr, &mut stack, max_nodes);
-    }
-}
-
-/// Collect strict descendants of `start` including any shadow trees hosted by
-/// `start` or its descendants, stopping once `out.len() > cap`.
-fn collect_descendants_inclusive_inner(
-    inner: &DomTreeInner,
-    start: NodeId,
-    cap: usize,
-    out: &mut Vec<NodeId>,
-) {
-    if !is_live_inner(inner, start) {
-        return;
-    }
-    let max_nodes = inner.nodes.len();
-    let mut visited_sr: FxHashSet<NodeId> = FxHashSet::default();
-    let mut shadow_queue: Vec<NodeId> = Vec::new();
-    let mut stack: Vec<NodeId> = Vec::new();
-
-    if let Some(&sr) = inner.shadow_roots_by_host.get(&start) {
-        shadow_queue.push(sr);
-    }
-    push_children_rev_inner(inner, start, &mut stack, max_nodes);
-
-    loop {
-        while let Some(cur) = stack.pop() {
-            out.push(cur);
-            if out.len() > cap {
-                return;
-            }
-            if let Some(&sr) = inner.shadow_roots_by_host.get(&cur) {
-                shadow_queue.push(sr);
-            }
-            push_children_rev_inner(inner, cur, &mut stack, max_nodes);
-        }
-        let Some(sr) = shadow_queue.pop() else {
-            break;
-        };
-        if !visited_sr.insert(sr) || !is_live_inner(inner, sr) {
-            continue;
-        }
-        out.push(sr);
-        if out.len() > cap {
-            return;
-        }
-        push_children_rev_inner(inner, sr, &mut stack, max_nodes);
-    }
-}
-
-/// Whether `nid` is live and reachable from `root` through parent and
-/// shadow-root-to-host edges — verifying generation at every step.
-fn match_probe_attached_within(inner: &DomTreeInner, nid: NodeId, root: NodeId) -> bool {
-    let mut current = Some(nid);
-    for _ in 0..=inner.nodes.len() {
-        let Some(c) = current else { return false };
-        if inner.generations.get(c.index()).copied() != Some(c.generation()) {
-            return false;
-        }
-        let Some(node) = inner.nodes.get(c.index()).and_then(|n| n.as_ref()) else {
-            return false;
-        };
-        if c == root {
-            return true;
-        }
-        if let Some(p) = node.parent {
-            current = Some(p);
-        } else if let Some(sr) = inner.shadow_roots.get(&c) {
-            current = Some(sr.host);
-        } else {
-            return false;
-        }
-    }
-    false
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum ZoneReach {
-    Anchors,
-    Children,
-    Subtree,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_zone_within(
-    tree: &DomTree,
-    anchors: &FxHashSet<NodeId>,
-    always_include: &FxHashSet<NodeId>,
-    inv_filter: Option<&InvalidationSet>,
-    root: NodeId,
-    root_is_detached: bool,
-    budget: usize,
-    reach: ZoneReach,
-) -> Option<(FxHashSet<usize>, Vec<NodeId>)> {
-    let inner = tree.borrow_inner();
-    let mut seen: FxHashSet<usize> = FxHashSet::default();
-    let mut ids: Vec<NodeId> = Vec::new();
-    let max_nodes = inner.nodes.len();
-
-    let mark = |c: NodeId, seen: &mut FxHashSet<usize>, ids: &mut Vec<NodeId>| -> bool {
-        if seen.insert(c.index()) {
-            ids.push(c);
-            if ids.len() > budget {
-                return false;
-            }
-        }
-        true
-    };
-
-    let root_parent = if root_is_detached {
-        None
-    } else {
-        inner
-            .nodes
-            .get(root.index())
-            .and_then(|n| n.as_ref())
-            .and_then(|n| n.parent)
-    };
-
-    for &a in anchors {
-        if !match_probe_attached_within(&inner, a, root) {
-            // If `root` itself sits inside a larger connected tree and an
-            // ancestor of `root` mutated, demote descendant/parent zones to a
-            // subtree-wide re-probe of `root`.
-            if !root_is_detached && match_probe_attached_within(&inner, root, a) {
-                match reach {
-                    ZoneReach::Anchors => continue,
-                    ZoneReach::Children => {
-                        if root_parent == Some(a) {
-                            return None;
-                        }
-                        continue;
-                    }
-                    ZoneReach::Subtree => return None,
-                }
-            }
-            continue;
-        }
-        if !mark(a, &mut seen, &mut ids) {
-            return None;
-        }
-        match reach {
-            ZoneReach::Anchors => {}
-            ZoneReach::Children => {
-                let mut child = inner
-                    .nodes
-                    .get(a.index())
-                    .and_then(|n| n.as_ref())
-                    .and_then(|n| n.first_child);
-                let mut steps = 0usize;
-                while let Some(c) = child {
-                    steps += 1;
-                    if steps > max_nodes {
-                        break;
-                    }
-                    if !mark(c, &mut seen, &mut ids) {
-                        return None;
-                    }
-                    child = inner
-                        .nodes
-                        .get(c.index())
-                        .and_then(|n| n.as_ref())
-                        .and_then(|n| n.next_sibling);
-                }
-            }
-            ZoneReach::Subtree => {
-                if let Some(inv) = inv_filter {
-                    let mut visited_sr: FxHashSet<NodeId> = FxHashSet::default();
-                    let mut shadow_queue: Vec<NodeId> = Vec::new();
-                    let mut stack: Vec<NodeId> = Vec::new();
-                    if let Some(&sr) = inner.shadow_roots_by_host.get(&a) {
-                        shadow_queue.push(sr);
-                    }
-                    push_children_rev_inner(&inner, a, &mut stack, max_nodes);
-                    let mut steps = 0usize;
-                    loop {
-                        while let Some(cur) = stack.pop() {
-                            steps += 1;
-                            if steps > max_nodes {
-                                break;
-                            }
-                            if let Some(cn) = inner.nodes.get(cur.index()).and_then(Option::as_ref)
-                                && (always_include.contains(&cur) || inv.matches_node(cn))
-                                && !mark(cur, &mut seen, &mut ids)
-                            {
-                                return None;
-                            }
-                            if let Some(&sr) = inner.shadow_roots_by_host.get(&cur) {
-                                shadow_queue.push(sr);
-                            }
-                            push_children_rev_inner(&inner, cur, &mut stack, max_nodes);
-                        }
-                        let Some(sr) = shadow_queue.pop() else {
-                            break;
-                        };
-                        if !visited_sr.insert(sr) || !is_live_inner(&inner, sr) {
-                            continue;
-                        }
-                        push_children_rev_inner(&inner, sr, &mut stack, max_nodes);
-                    }
-                } else {
-                    let mut desc = Vec::new();
-                    collect_descendants_inclusive_inner(&inner, a, budget, &mut desc);
-                    if desc.len() > budget {
-                        return None;
-                    }
-                    for d in desc {
-                        if !mark(d, &mut seen, &mut ids) {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Some((seen, ids))
 }
 
 /// Remove sorted `purge_sorted` node indices from sorted `rule_hits` using
@@ -501,12 +180,14 @@ fn emit_wide_rule_diff<F>(
     emit_added(4, new_p1, on_patch);
 }
 
+const MAX_WIDE_CACHES: usize = 4;
+
 #[allow(clippy::too_many_arguments)]
 fn reprobe_wide_rules_within<F>(
     tree: &DomTree,
     cache_index: &RuleIndex,
     sub_cache: &mut SubBucketsCache,
-    wide_cache: &mut Option<WithinWideCache>,
+    wide_caches: &mut Vec<WithinWideCache>,
     sets: &mut RuleMatchSets,
     root: NodeId,
     root_is_detached: bool,
@@ -626,17 +307,29 @@ fn reprobe_wide_rules_within<F>(
 
     let mut sub_hits = HashMap::new();
     let mut sub_pseudo = HashMap::new();
-    let hit_wc = wide_cache.take().and_then(|wc| {
-        if wc.root != root {
-            return None;
+    let hit_idx = wide_caches
+        .iter()
+        .position(|wc| wc.root == root && wc.rules.as_ref() == active_rules.as_slice())
+        .map(|idx| (idx, true))
+        .or_else(|| {
+            wide_caches
+                .iter()
+                .enumerate()
+                .filter(|(_, wc)| {
+                    wc.root == root
+                        && RuleIndex::is_sorted_subset(&active_rules, &wc.rules)
+                        && wc.candidate_elems.len().saturating_mul(4)
+                            <= subtree_count.max(64).saturating_mul(3)
+                })
+                .min_by_key(|(_, wc)| wc.candidate_elems.len())
+                .map(|(idx, _)| (idx, false))
+        });
+    if let Some((idx, exact)) = hit_idx {
+        if idx != 0 {
+            let entry = wide_caches.remove(idx);
+            wide_caches.insert(0, entry);
         }
-        let exact = wc.rules.as_ref() == active_rules.as_slice();
-        let subset = !exact
-            && RuleIndex::is_sorted_subset(&active_rules, &wc.rules)
-            && wc.candidate_elems.len().saturating_mul(2) <= subtree_count.max(64);
-        (exact || subset).then_some((wc, exact))
-    });
-    if let Some((wc, exact)) = hit_wc {
+        let wc = &wide_caches[0];
         if !wc.candidate_elems.is_empty() {
             tree.probe_elements_into_view(
                 &wc.sub.as_probe(cache_index),
@@ -647,7 +340,6 @@ fn reprobe_wide_rules_within<F>(
                 &mut sub_pseudo,
             );
         }
-        *wide_cache = Some(wc);
     } else {
         let sub = SubBuckets::build(cache_index, &active_rules);
         let mut probe_ids = Vec::new();
@@ -666,12 +358,28 @@ fn reprobe_wide_rules_within<F>(
             Some(&mut static_cands),
         );
         static_cands.sort_unstable_by_key(|n| n.index());
-        *wide_cache = Some(WithinWideCache {
-            root,
-            rules: active_rules.into_boxed_slice(),
-            sub,
-            candidate_elems: static_cands.into_boxed_slice(),
-        });
+        let has_shadow_crossing = sub.has_part_rules
+            || active_rules.iter().any(|&ri| {
+                let leader = cache_index.leader_of(ri);
+                cache_index.rule_hashes.get(leader).is_some_and(|rh| {
+                    rh.plain.iter().any(|b| b.crosses_shadow)
+                        || rh.before.iter().any(|b| b.crosses_shadow)
+                        || rh.after.iter().any(|b| b.crosses_shadow)
+                })
+            });
+        if wide_caches.len() >= MAX_WIDE_CACHES {
+            wide_caches.pop();
+        }
+        wide_caches.insert(
+            0,
+            WithinWideCache {
+                root,
+                rules: active_rules.into_boxed_slice(),
+                sub,
+                candidate_elems: static_cands.into_boxed_slice(),
+                has_shadow_crossing,
+            },
+        );
     }
 
     if emit_scoped {
@@ -902,7 +610,7 @@ impl DomTree {
                         root_is_detached,
                         subtree_count,
                         cached_nodes,
-                        wide_cache: None,
+                        wide_caches: Vec::new(),
                         cache: MatchCacheBox {
                             css_key: (sheet_sig != 0).then_some(sheet_sig),
                             rev,
@@ -942,7 +650,7 @@ impl DomTree {
         let rebuild = |tree: &Self,
                        mut cached: Box<WithinMatchCache>|
          -> (Arc<RuleMatchSets>, u64, u64, u8) {
-            cached.wide_cache = None;
+            cached.wide_caches.clear();
             let mut probe_ids = Vec::new();
             cached.cached_nodes.clear();
             {
@@ -1176,8 +884,8 @@ impl DomTree {
             return rebuild(self, cached);
         }
 
-        cached.cache.index.maintain_within_wide_cache(
-            &mut cached.wide_cache,
+        cached.cache.index.maintain_within_wide_caches(
+            &mut cached.wide_caches,
             self,
             &dirty,
             root,
@@ -1398,7 +1106,7 @@ impl DomTree {
                 self,
                 cache_index,
                 sub_cache,
-                &mut cached.wide_cache,
+                &mut cached.wide_caches,
                 &mut sets,
                 root,
                 root_is_detached,
@@ -3220,5 +2928,106 @@ mod tests {
         );
         assert_eq!(*s1, tree.rule_match_sets_within(&sels, &[iframe_root]));
         assert_eq!(s1.hits.get(&5).map(Vec::len), Some(120));
+    }
+
+    #[test]
+    fn within_wide_cache_multi_slot_shadow_and_desc_touched_parity() {
+        let tree = DomTree::new();
+        let iframe_root = tree.new_node(mk_el("html", &[]));
+        let body = tree.new_node(mk_el("body", &[]));
+        let host = tree.new_node(mk_el("div", &[("class", "host")]));
+        let list = tree.new_node(mk_el("ul", &[("class", "list")]));
+        tree.append_child(iframe_root, body);
+        tree.append_child(body, host);
+        tree.append_child(body, list);
+
+        let sr = tree
+            .attach_shadow_root(host, crate::tree::ShadowRootMode::Open)
+            .unwrap();
+        let sdiv = tree.new_node(mk_el("div", &[("part", "badge"), ("class", "inner")]));
+        tree.append_child(sr, sdiv);
+
+        let mut items = Vec::new();
+        for _ in 0..40 {
+            let li = tree.new_node(mk_el("li", &[("class", "row")]));
+            let cb = tree.new_node(mk_el("input", &[("type", "checkbox")]));
+            let sp = tree.new_node(mk_el("span", &[("class", "lbl")]));
+            tree.append_child(li, cb);
+            tree.append_child(li, sp);
+            tree.append_child(list, li);
+            items.push((li, cb, sp));
+        }
+
+        let sels = [
+            "input:checked",
+            ".done .row:has(.lbl)",
+            ".list:has(li.marked) .lbl",
+            ".row:has(input:checked)",
+            ".host::part(badge)",
+        ];
+
+        let s0 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s0, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        // 1. Trigger wide `:has(input:checked)` + `desc_touched` on `.done` ancestor.
+        tree.set_attribute_noted(list, "class", "list done");
+        tree.with_node_mut(items[0].1, |n| {
+            if let NodeData::Element { live_checked, .. } = &mut n.data {
+                *live_checked = Some(true);
+            }
+        });
+        tree.note_live_change_for(items[0].1);
+        let s1 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s1, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        // 2. Toggle `.marked` on a single row (different active wide subset -> populates 2nd slot).
+        tree.set_attribute_noted(items[5].0, "class", "row marked");
+        let s2 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s2, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        // 3. Remove `.done` (desc_touched again, subtree-scoped maintenance must drop stale cands).
+        tree.set_attribute_noted(list, "class", "list");
+        let s3 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s3, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        // 4. Mutate shadow DOM `part` attribute -> shadow-crossing rule must stay exact.
+        tree.set_attribute_noted(sdiv, "part", "other");
+        let s4 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
+        assert_eq!(*s4, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert!(!s4.hits.contains_key(&4));
+    }
+
+    #[test]
+    fn state_nodes_cap_100_checkboxes_stays_scoped() {
+        let tree = DomTree::new();
+        let iframe_root = tree.new_node(mk_el("html", &[]));
+        let body = tree.new_node(mk_el("body", &[]));
+        tree.append_child(iframe_root, body);
+        let mut cbs = Vec::new();
+        for _ in 0..100 {
+            let cb = tree.new_node(mk_el("input", &[("type", "checkbox")]));
+            tree.append_child(body, cb);
+            cbs.push(cb);
+        }
+        let sels = [
+            "input:checked",
+            "input:hover",
+            "input:focus",
+            "input:active",
+        ];
+        let s0 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 888);
+        assert_eq!(*s0, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        for &cb in &cbs {
+            tree.with_node_mut(cb, |n| {
+                if let NodeData::Element { live_checked, .. } = &mut n.data {
+                    *live_checked = Some(true);
+                }
+            });
+            tree.note_live_change_for(cb);
+        }
+        let s1 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 888);
+        assert_eq!(*s1, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert_eq!(s1.hits.get(&0).map(Vec::len), Some(100));
     }
 }

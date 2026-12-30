@@ -6,22 +6,33 @@
 //! `memory`, `noise`, `evtCounts`) live inside `__diting_liftSlot(this)` so `performance`
 //! carries zero own properties.
 
+#[path = "perf_now_fast.rs"]
+mod perf_now_fast;
+
 use super::perf_entries::{
-    ST_PERF_INIT, ST_PERF_LAST, bump_dropped_count, install_perf_entries, mint_mark, mint_measure,
-    mint_nav, mint_paint, mint_resource, mk_op, parse_mark_options, read_op_st, read_st,
+    ST_PERF_INIT, bump_dropped_count, install_perf_entries, mint_mark, mint_measure, mint_nav,
+    mint_paint, mint_resource, mk_op, parse_mark_options, read_op_st, read_st,
 };
 use super::perf_observer::{parse_measure_args, po_emit, po_emit_for, sort_entries_by_start};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::prop_str;
-use crate::webidl::core::value_families::{build_sub_iface, is_instance_of_global, seal_iface};
+use crate::webidl::core::value_families::{is_instance_of_global, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::make_native_fn;
+use crate::webidl::finalize::finalize_window::{make_native_fn, make_native_fn_fast};
 use crate::webidl::media::audio_nodes::def_acc_on;
+use perf_now_fast::{
+    FAST_PERF_NOW, PRIV_PERF_BRAND, build_perf_sub_iface, cb_perf_now, is_packed_perf,
+    sync_perf_clock_coi,
+};
+pub(crate) use perf_now_fast::{
+    clock_ms_now, coarsen_elapsed_ms, fast_event_timestamp_now, perf_now_for_obj,
+    push_perf_fast_api_refs, raw_epoch_ms_now, sync_perf_clock_time_origin,
+};
 use v8::{Local, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_perf_ctor, cb_perf_acc, cb_perf_method, cb_perf_buf_full_timer, cb_ready_state_get,
-    cb_ready_state_set, cb_popups_get, cb_popups_set, cb_popups_wrap_open,
+    cb_perf_ctor, cb_perf_acc, cb_perf_method, cb_perf_now, cb_perf_buf_full_timer,
+    cb_ready_state_get, cb_ready_state_set, cb_popups_get, cb_popups_set, cb_popups_wrap_open,
 );
 
 use crate::webidl::core::convert::throw_type_error as throw_type_err;
@@ -34,173 +45,6 @@ pub(super) fn perf_slot<'s>(
     Some(crate::webidl::core::runtime_shims::ensure_lift_slot(
         scope, this,
     ))
-}
-
-/// Raw unquantized epoch time in milliseconds for relative elapsed deltas.
-#[inline]
-pub(crate) fn raw_epoch_ms_now() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
-        * 1000.0
-}
-
-/// Coarsen a relative elapsed duration in ms to exact IEEE-754 dyadic steps:
-/// 1/128 ms (7.8125us >= 5us) when cross-origin isolated, or 1/8 ms
-/// (125us >= 100us) otherwise. Dyadic steps avoid ULP drift across subtraction.
-#[inline]
-pub(crate) fn coarsen_elapsed_ms(elapsed_ms: f64, coi: bool) -> f64 {
-    let clamped = elapsed_ms.max(0.0);
-    if coi {
-        (clamped * 128.0).floor() / 128.0
-    } else {
-        (clamped * 8.0).floor() / 8.0
-    }
-}
-
-/// Sub-ms wall clock quantized to exact dyadic 1/8 ms (125us >= 100us) steps.
-/// Direct Rust call shared by Window, iframe, and Worker realms — zero `_OPS`.
-#[inline]
-pub(crate) fn clock_ms_now() -> f64 {
-    (raw_epoch_ms_now() * 8.0).floor() / 8.0
-}
-
-/// Fast pure-Rust high-resolution timestamp for `new Event(...)` (`DOM §2.2`),
-/// bypassing JS `performance.now()` property lookup and function call overhead
-/// once the realm's `timeOrigin` has been seeded.
-#[inline]
-pub(crate) fn fast_event_timestamp_now(scope: &mut v8::PinScope<'_, '_>) -> Option<f64> {
-    // When child iframe realms exist, a child iframe's `Event` constructor runs
-    // in its own `v8::Context` with a distinct `performance.timeOrigin` and
-    // `_coi`. Only take the main-realm fast path when executing in the main
-    // realm context.
-    if crate::dom_wrapper::has_child_iframes(scope) {
-        let cur_global = scope.get_current_context().global(scope);
-        let mk = crate::webidl::core::v8_util::priv_key(scope, "diting#iso_membrane_primordials");
-        if cur_global
-            .get_private(scope, mk)
-            .is_none_or(|v| v.is_undefined())
-        {
-            return None;
-        }
-    }
-    crate::realm_state::with_active_realm_ref(scope, |st| {
-        let to = st.perf_time_origin.get();
-        if !to.is_finite() {
-            return None;
-        }
-        let coi = st.perf_coi.get();
-        let mut ms = coarsen_elapsed_ms(raw_epoch_ms_now() - to, coi);
-        let last = st.perf_last_now.get();
-        if ms < last {
-            ms = last;
-        } else {
-            st.perf_last_now.set(ms);
-        }
-        Some(ms)
-    })
-    .flatten()
-}
-
-const PRIV_PERF_BRAND: &[u8] = b"diting#perf:brand";
-const PRIV_PERF_COI_SYNCED: &[u8] = b"diting#perf:coi_synced";
-
-fn perf_now(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    st: Local<'_, v8::Array>,
-    this: Local<'_, v8::Object>,
-    ps: Option<Local<'_, v8::Object>>,
-    brand_tag: i32,
-) -> f64 {
-    use crate::webidl::core::v8_util::{istr, priv_get, priv_set};
-    let to_k = istr(scope, b"timeOrigin");
-    let has_own_to = this.has_own_property(scope, to_k.into()) == Some(true);
-    let synced = brand_tag == 2
-        && !has_own_to
-        && priv_get(scope, this, PRIV_PERF_COI_SYNCED).is_some_and(|v| v.is_true());
-    if synced
-        && let Some(ms) = crate::realm_state::with_active_realm_ref(scope, |rs| {
-            let to = rs.perf_time_origin.get();
-            if !to.is_finite() {
-                return None;
-            }
-            let ms = coarsen_elapsed_ms(raw_epoch_ms_now() - to, rs.perf_coi.get())
-                .max(rs.perf_last_now.get());
-            rs.perf_last_now.set(ms);
-            Some(ms)
-        })
-        .flatten()
-    {
-        return ms;
-    }
-    let slot_obj = ps.or_else(|| perf_slot(scope, global, this));
-    let tk = istr(scope, b"_timeOrigin");
-    let to = if has_own_to {
-        this.get(scope, to_k.into())
-            .and_then(|v| v.number_value(scope))
-    } else if brand_tag == 2 {
-        crate::realm_state::with_active_realm_ref(scope, |rs| rs.perf_time_origin.get())
-            .filter(|n| n.is_finite())
-            .or_else(|| {
-                slot_obj
-                    .and_then(|s| s.get(scope, tk.into()))
-                    .and_then(|v| v.number_value(scope))
-            })
-    } else {
-        slot_obj
-            .and_then(|s| s.get(scope, tk.into()))
-            .and_then(|v| v.number_value(scope))
-    }
-    .filter(|n| n.is_finite())
-    .unwrap_or(0.0);
-    let ck = istr(scope, b"_coi");
-    let coi = slot_obj
-        .and_then(|s| s.get(scope, ck.into()))
-        .filter(|v| v.is_boolean())
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| {
-            let gk = istr(scope, b"crossOriginIsolated");
-            global
-                .get(scope, gk.into())
-                .is_some_and(|v| v.boolean_value(scope))
-        });
-    let mut ms = coarsen_elapsed_ms(raw_epoch_ms_now() - to, coi);
-    if brand_tag == 2 && !has_own_to {
-        let _ = crate::realm_state::with_active_realm_ref(scope, |rs| {
-            rs.perf_time_origin.set(to);
-            rs.perf_coi.set(coi);
-            ms = ms.max(rs.perf_last_now.get());
-            rs.perf_last_now.set(ms);
-        });
-        let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-        priv_set(scope, this, PRIV_PERF_COI_SYNCED, tv);
-        return ms;
-    }
-    let is_main =
-        brand_tag == 2 || prop_obj(scope, global, "performance").is_some_and(|p| p == this);
-    let lk = istr(scope, b"_lastNow");
-    let mut last = slot_obj
-        .and_then(|s| s.get(scope, lk.into()))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or_else(|| idx_f64(scope, st, ST_PERF_LAST).unwrap_or(f64::NEG_INFINITY));
-    if is_main {
-        let _ = crate::realm_state::with_active_realm_ref(scope, |rs| {
-            last = last.max(rs.perf_last_now.get());
-            ms = ms.max(last);
-            rs.perf_last_now.set(ms);
-        });
-    } else {
-        ms = ms.max(last);
-    }
-    let mv = v8::Number::new(scope, ms);
-    if let Some(s) = slot_obj {
-        let _ = s.set(scope, lk.into(), mv.into());
-    } else {
-        st.set_index(scope, ST_PERF_LAST, mv.into());
-    }
-    ms
 }
 
 use super::navigator_subs::fp_rand;
@@ -683,9 +527,14 @@ webidl_cb!(fn cb_perf_ctor(scope, global, args) -> Option<()> {
         );
         return None;
     }
-    let ps = perf_slot(scope, global, args.this())?;
+    let this = args.this();
+    let ps = perf_slot(scope, global, this)?;
+    if is_packed_perf(this) {
+        let z0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+        this.set_internal_field(0, z0.into());
+    }
     let b1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
-    crate::webidl::core::v8_util::priv_set(scope, args.this(), PRIV_PERF_BRAND, b1);
+    crate::webidl::core::v8_util::priv_set(scope, this, PRIV_PERF_BRAND, b1);
     let (nl, z, cap): (Local<v8::Value>, Local<v8::Value>, Local<v8::Value>) = (
         v8::null(scope).into(),
         v8::Integer::new(scope, 0).into(),
@@ -717,10 +566,11 @@ webidl_cb!(fn cb_perf_ctor(scope, global, args) -> Option<()> {
 
 webidl_cb!(fn cb_perf_acc(scope, global, args, mut rv) {
     let this = args.this();
-    let branded = crate::webidl::core::v8_util::priv_get(scope, this, PRIV_PERF_BRAND)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
-        > 0;
+    let branded = is_packed_perf(this)
+        || crate::webidl::core::v8_util::priv_get(scope, this, PRIV_PERF_BRAND)
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0)
+            > 0;
     if !branded && !is_instance_of_global(scope, global, this.into(), "Performance") {
         throw_type_err(scope, "Illegal invocation");
         return;
@@ -777,22 +627,23 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
             return None;
         }
     let this = args.this();
-    let brand_tag = crate::webidl::core::v8_util::priv_get(scope, this, PRIV_PERF_BRAND)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    if op == 0 && brand_tag == 2 {
-        rv.set_double(perf_now(scope, global, st, this, None, 2));
-        return Some(());
-    }
-    if brand_tag == 0 && !is_instance_of_global(scope, global, this.into(), "Performance") {
+    let branded = is_packed_perf(this)
+        || crate::webidl::core::v8_util::priv_get(scope, this, PRIV_PERF_BRAND)
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0)
+            > 0;
+    if !branded && !is_instance_of_global(scope, global, this.into(), "Performance") {
         throw_type_err(scope, "Illegal invocation");
         return None;
     }
+    if op == 0 {
+        if let Some(ms) = perf_now_for_obj(scope, this.into()) {
+            rv.set_double(ms);
+        }
+        return Some(());
+    }
     let ps = perf_slot(scope, global, this)?;
     match op {
-        0 => {
-            rv.set_double(perf_now(scope, global, st, this, Some(ps), brand_tag));
-        }
         1 => {
             // mark(name, options)
             const PRE: &str = "Failed to execute 'mark' on 'Performance'";
@@ -804,7 +655,7 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
             let name = crate::webidl::core::convert::dom_string(scope, args.get(0), PRE)?;
-            let default_t = perf_now(scope, global, st, this, Some(ps), brand_tag);
+            let default_t = perf_now_for_obj(scope, this.into()).unwrap_or(0.0);
             let (t, detail) = parse_mark_options(scope, global, &name, args.get(1), default_t, PRE)?;
             if let Some(e) = mint_mark(scope, global, st, &name, t, detail) {
                 if let Some(marks) = prop_arr(scope, ps, "_marks") {
@@ -829,7 +680,7 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
             let name = crate::webidl::core::convert::dom_string(scope, args.get(0), PRE)?;
-            let now_val = perf_now(scope, global, st, this, Some(ps), brand_tag);
+            let now_val = perf_now_for_obj(scope, this.into()).unwrap_or(0.0);
             let (start_t, dur_t, detail_v) = parse_measure_args(
                 scope,
                 global,
@@ -1052,15 +903,7 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
         return;
     };
 
-    if let Some((ctor, proto)) = build_sub_iface(
-        scope,
-        global,
-        "Performance",
-        0,
-        "EventTarget",
-        cb_perf_ctor,
-        Some(slot),
-    ) {
+    if let Some((ctor, proto)) = build_perf_sub_iface(scope, global, cb_perf_ctor, Some(slot)) {
         for (name, op) in [
             ("timeOrigin", 0),
             ("timing", 1),
@@ -1101,8 +944,14 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 Some(sf),
             );
         }
+        if let Some(now_f) =
+            make_native_fn_fast(scope, cb_perf_now, FAST_PERF_NOW.as_slice(), "now", 0, None)
+        {
+            let k = v8_str(scope, "now");
+            let _ =
+                proto.define_own_property(scope, k.into(), now_f.into(), PropertyAttribute::NONE);
+        }
         for (name, len, op, attr) in [
-            ("now", 0, 0, PropertyAttribute::NONE),
             ("mark", 1, 1, PropertyAttribute::NONE),
             ("measure", 1, 2, PropertyAttribute::NONE),
             ("getEntries", 0, 3, PropertyAttribute::NONE),
@@ -1225,6 +1074,7 @@ pub(crate) fn set_perf_coi(
             st.perf_coi.set(coi);
         });
     }
+    sync_perf_clock_coi(scope, perf, coi);
     if let Some(ps) = perf_slot(scope, global, perf) {
         set_prop_bool(scope, ps, "_coi", coi);
     }
@@ -1302,8 +1152,8 @@ pub(crate) fn take_lifecycle_flag(
 }
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, date_now as now_epoch_ms, idx_bool, idx_f64, idx_obj, prop_arr,
-    prop_bool, prop_f64, prop_fn, prop_obj, prop_str_lossy, prop_u32, set_prop_bool, set_prop_f64,
+    as_arr, as_fn, as_obj, date_now as now_epoch_ms, idx_bool, idx_obj, prop_arr, prop_bool,
+    prop_f64, prop_fn, prop_obj, prop_str_lossy, prop_u32, set_prop_bool, set_prop_f64,
     set_prop_str, webidl_cb,
 };
 

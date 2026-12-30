@@ -1,13 +1,19 @@
 //! Per-iframe CSP enforcement helpers (`_runSrcdocScripts` wrapper & realm
 //! CSP/Reporting hooks).
 
+#[path = "csp_iframe_blob.rs"]
+mod blob;
+
+pub use blob::{BlobCspSnapshot, lookup_blob_csp_snapshot};
+pub(crate) use blob::{capture_blob_csp_for_url, has_iframe_csp_policies, iframe_doc_has_csp_fast};
+use blob::{mark_iframe_doc_csp_flag, read_str_arr};
+
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_fn, idx_map, idx_obj, object_create, priv_get_bool, priv_set,
     prop_arr, prop_bool, prop_fn, prop_obj, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
-use std::collections::{HashSet, VecDeque};
-use std::sync::{LazyLock, Mutex};
+use std::collections::HashSet;
 
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
@@ -23,144 +29,6 @@ use super::fetch_hook::{
     dispatch_simple_event, elem_attr_str, eval_iframe_csp_action, extract_raw_meta_csp,
     is_http_url, mk_rt_fn, nonce_of, qsa_objs, resolve_url_str, truthy_str,
 };
-
-/// Snapshot of a `blob:` URL creator's Policy Container (CSP3 / HTML §7.5.1).
-#[derive(Clone, Debug, Default)]
-pub struct BlobCspSnapshot {
-    pub csp: String,
-    pub csp_ro: String,
-    pub meta_policies: Vec<String>,
-    pub inherited_meta_policies: Vec<String>,
-    pub required_csp: String,
-    pub ep: String,
-    pub rt: String,
-    pub doc_url: String,
-}
-
-const MAX_BLOB_CSP_SNAPSHOTS: usize = 512;
-
-static BLOB_CSP_REGISTRY: LazyLock<Mutex<VecDeque<(String, BlobCspSnapshot)>>> =
-    LazyLock::new(|| Mutex::new(VecDeque::new()));
-
-fn normalize_blob_key(url: &str) -> &str {
-    url.split('#').next().unwrap_or(url).trim()
-}
-
-pub(crate) fn record_blob_csp_snapshot(url: &str, snap: BlobCspSnapshot) {
-    let key = normalize_blob_key(url);
-    if key.is_empty() {
-        return;
-    }
-    let Ok(mut guard) = BLOB_CSP_REGISTRY.lock() else {
-        return;
-    };
-    guard.retain(|(k, _)| k != key);
-    if guard.len() >= MAX_BLOB_CSP_SNAPSHOTS {
-        guard.pop_front();
-    }
-    guard.push_back((key.to_string(), snap));
-}
-
-pub fn lookup_blob_csp_snapshot(url: &str) -> Option<BlobCspSnapshot> {
-    let key = normalize_blob_key(url);
-    if key.is_empty() {
-        return None;
-    }
-    let guard = BLOB_CSP_REGISTRY.lock().ok()?;
-    guard
-        .iter()
-        .rev()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.clone())
-}
-
-fn read_str_arr(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    key: &str,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(arr) = prop_arr(scope, obj, key) {
-        for i in 0..arr.length() {
-            if let Some(s) = arr
-                .get_index(scope, i)
-                .filter(|v| v.boolean_value(scope))
-                .and_then(|v| v.to_string(scope))
-            {
-                let t = s.to_rust_string_lossy(scope);
-                if !t.trim().is_empty() {
-                    out.push(t);
-                }
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn has_iframe_csp_policies(
-    scope: &mut v8::PinScope<'_, '_>,
-    iframe_csp: Local<'_, v8::Object>,
-) -> bool {
-    !truthy_str(scope, iframe_csp, "csp").is_empty()
-        || !truthy_str(scope, iframe_csp, "cspRo").is_empty()
-        || prop_arr(scope, iframe_csp, "metaPolicies").is_some_and(|a| a.length() > 0)
-        || prop_arr(scope, iframe_csp, "inheritedMetaPolicies").is_some_and(|a| a.length() > 0)
-}
-
-/// Capture the active creator's Policy Container when `URL.createObjectURL`
-/// mints a `blob:` URL so subsequent navigations to that `blob:` URL inherit
-/// the creator's CSP (not the target or embedder's CSP).
-pub(crate) fn capture_blob_csp_for_url(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    blob_url: &str,
-) {
-    let entered_global = scope.get_entered_or_microtask_context().global(scope);
-    let entered_win =
-        crate::webidl::iframe::iframe_context::win_for_child_global(scope, entered_global);
-    let creator_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
-        .or(entered_win)
-        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
-    if let Some(cw) = creator_win.filter(|w| !w.strict_equals(global.into())) {
-        let ic = prop_obj(scope, cw, "__diting_iframeCsp").or_else(|| {
-            prop_obj(scope, cw, "document").and_then(|d| prop_obj(scope, d, "__diting_iframeCsp"))
-        });
-        let snap = if let Some(ic) = ic {
-            BlobCspSnapshot {
-                csp: truthy_str(scope, ic, "csp"),
-                csp_ro: truthy_str(scope, ic, "cspRo"),
-                meta_policies: read_str_arr(scope, ic, "metaPolicies"),
-                inherited_meta_policies: read_str_arr(scope, ic, "inheritedMetaPolicies"),
-                required_csp: truthy_str(scope, ic, "requiredCsp"),
-                ep: truthy_str(scope, ic, "ep"),
-                rt: truthy_str(scope, ic, "rt"),
-                doc_url: truthy_str(scope, ic, "docUrl"),
-            }
-        } else {
-            BlobCspSnapshot {
-                doc_url: truthy_str(scope, cw, "_url"),
-                ..BlobCspSnapshot::default()
-            }
-        };
-        record_blob_csp_snapshot(blob_url, snap);
-        return;
-    }
-    let mut snap = BlobCspSnapshot::default();
-    if let Some(ops) = prop_obj(scope, global, "_OPS")
-        && let Some(to) = prop_fn(scope, ops, "op_csp_get_serialized")
-            .and_then(|f| f.call(scope, ops.into(), &[]))
-            .and_then(as_obj)
-    {
-        snap.csp = truthy_str(scope, to, "csp");
-        snap.csp_ro = truthy_str(scope, to, "cspRo");
-        snap.ep = truthy_str(scope, to, "ep");
-        snap.rt = truthy_str(scope, to, "rt");
-    }
-    snap.doc_url = prop_obj(scope, global, "location")
-        .map(|l| truthy_str(scope, l, "href"))
-        .unwrap_or_default();
-    record_blob_csp_snapshot(blob_url, snap);
-}
 
 // ============================================================================
 // Pure-Rust V8 per-iframe `_runSrcdocScripts` wrapper & realm helpers
@@ -461,6 +329,8 @@ fn setup_iframe_csp_on_srcdoc<'s>(
         let undef: Local<v8::Value> = v8::undefined(tc).into();
         set_prop(tc, el, "_ditingRestoredIframeCsp", undef);
         if prop_bool(tc, restored, "isLocal") {
+            let has_pol = has_iframe_csp_policies(tc, restored);
+            mark_iframe_doc_csp_flag(tc, doc, has_pol);
             v8::tc_scope!(let itc, tc);
             def_hidden_rw(itc, doc, "__diting_iframeCsp", restored.into());
             def_hidden_rw(itc, win, "__diting_iframeCsp", restored.into());
@@ -707,6 +577,11 @@ fn setup_iframe_csp_on_srcdoc<'s>(
     set_prop_str(tc, iframe_csp, "rt", &rt);
     set_prop_str(tc, iframe_csp, "ipEnf", &ip_enf);
     set_prop_str(tc, iframe_csp, "ipRo", &ip_ro);
+    let has_any_pol = !csp.is_empty()
+        || !csp_ro.is_empty()
+        || !meta_policies.is_empty()
+        || !inherited_meta_policies.is_empty();
+    mark_iframe_doc_csp_flag(tc, doc, has_any_pol);
     {
         v8::tc_scope!(let itc, tc);
         def_hidden_rw(itc, doc, "__diting_iframeCsp", iframe_csp.into());
@@ -1250,6 +1125,7 @@ pub(crate) fn append_iframe_meta_csp(
     let idx = mp_arr.length();
     let sv = v8_str(scope, trimmed);
     mp_arr.set_index(scope, idx, sv.into());
+    mark_iframe_doc_csp_flag(scope, doc, true);
 }
 
 /// Evaluate an iframe subresource/navigation CSP check (`img`, `frame`, `style`,

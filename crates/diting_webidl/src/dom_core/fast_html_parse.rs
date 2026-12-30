@@ -14,25 +14,29 @@
 //! returns `None` so the caller falls back to full `html5ever` parsing with
 //! 100% spec parity.
 
+#[path = "fast_html_attrs.rs"]
+mod attrs;
+
 use std::cell::RefCell;
 
 use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
 use diting_dom::tree::{Attribute, BATCH_NONE, BatchNode};
 use diting_dom::{DomTree, NodeData, NodeId};
 
+use self::attrs::{
+    AttrStep, match_hot_start_tag, parse_one_attr, parse_remaining_attrs, read_u64_le_at,
+};
 use super::fast_html_tables::{
-    ATTR_FLAG_ID, ATTR_FLAG_IS, ATTR_FLAG_NAMED, ATTR_FLAG_STYLE, ATTR_FLAG_TYPE, ATTR_NAME_TABLE,
-    SmallAttrs, SvgTagKind, TAG_CHAR_TABLE, TAG_FLAG_A, TAG_FLAG_BTN, TAG_FLAG_CLOSES_P,
-    TAG_FLAG_DD_DT, TAG_FLAG_DETAILS, TAG_FLAG_FORM, TAG_FLAG_HEADING, TAG_FLAG_IMG,
-    TAG_FLAG_INPUT, TAG_FLAG_LI, TAG_FLAG_P, TAG_FLAG_SELECT_OPT, TAG_HTML_FLAG_MASK, TagClass,
-    contains_amp_cr_or_nul, copy_str_fast, decode_html_text_known_special, find_bogus_comment_end,
-    find_byte_fast, find_comment_end, find_stop_or_nul, find_text_or_attr_special,
-    is_safe_context_tag, lookup_attr_name, lookup_start_tag, lookup_svg_attr_name,
-    lookup_svg_start_tag,
+    SvgTagKind, TAG_CHAR_TABLE, TAG_FLAG_A, TAG_FLAG_BTN, TAG_FLAG_CLOSES_P, TAG_FLAG_DD_DT,
+    TAG_FLAG_DETAILS, TAG_FLAG_FORM, TAG_FLAG_HEADING, TAG_FLAG_IMG, TAG_FLAG_INPUT, TAG_FLAG_LI,
+    TAG_FLAG_P, TAG_FLAG_SELECT_OPT, TAG_HTML_FLAG_MASK, TagClass, contains_amp_cr_or_nul,
+    copy_str_fast, decode_html_text_known_special, find_bogus_comment_end, find_byte_fast,
+    find_comment_end, find_stop_or_nul, find_text_or_attr_special, is_safe_context_tag,
+    lookup_start_tag, lookup_svg_start_tag,
 };
 use crate::dom_wrapper::{
     HTML_HAS_ANY_TAG, HTML_HAS_CUSTOM_ELEM, HTML_HAS_DETAILS, HTML_HAS_IMG, HTML_HAS_INPUT,
-    HTML_HAS_RADIO_INPUT, HTML_HAS_SELECT_OPT, HTML_HAS_STYLE, HTML_HAS_STYLE_ATTR,
+    HTML_HAS_SELECT_OPT, HTML_HAS_STYLE,
 };
 use crate::layout_host::DomDetachedHtmlResult;
 
@@ -521,8 +525,8 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             let (open, next_pos) = if let Some(&top) = scratch.open_stack.last()
                 && top.close_word != 0
                 && start + 8 <= len
-                && (u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())
-                    & CLOSE_MASKS[top.len as usize])
+                && (read_u64_le_at(bytes, start)
+                    & unsafe { *CLOSE_MASKS.get_unchecked((top.len as usize) & 7) })
                     == top.close_word
             {
                 let next = start + (top.len as usize) + 1;
@@ -648,67 +652,24 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             return None;
         }
         let start = after_lt;
-        let mut tag_bits = if b1 < b'a' { 2u8 } else { 0u8 };
-        let mut tlen = 1usize;
-        for &b in &bytes[start + 1..] {
-            let c = TAG_CHAR_TABLE[b as usize];
-            if c == 0 {
-                break;
-            }
-            tag_bits |= c;
-            tlen += 1;
-        }
-        let has_upper = (tag_bits & 2) != 0;
-        let has_hyphen = (tag_bits & 4) != 0;
-        let mut i = start + tlen;
-        if tlen > 30 || i >= len {
-            return None;
-        }
-        let delim = bytes[i];
-        // Reject malformed delimiter right after tag name (e.g. `<div:foo>`, `<div=1>`).
-        if delim != b' ' && delim != b'>' && delim != b'/' && !is_ascii_ws(delim) {
-            return None;
-        }
-        let tag_str = if !has_upper {
-            ascii_bounded_str(html, start, i)
-        } else {
-            for (dst, &src) in name_buf[..tlen].iter_mut().zip(&bytes[start..i]) {
-                *dst = src.to_ascii_lowercase();
-            }
-            std::str::from_utf8(&name_buf[..tlen]).ok()?
-        };
-
-        let (local_name, tag_flags, is_void, in_svg, is_svg_root, next_table_ctx) = if svg_depth > 0
+        let (
+            local_name,
+            tag_flags,
+            is_void,
+            in_svg,
+            is_svg_root,
+            next_table_ctx,
+            tlen,
+            delim,
+            has_upper,
+            has_hyphen,
+            precomputed_cw,
+        ) = if svg_depth == 0
+            && table_ctx == TABLE_CTX_NONE
+            && start + 8 <= len
+            && let Some((ln, tflags, void, tl, dl, cw)) =
+                match_hot_start_tag(b1, read_u64_le_at(bytes, start))
         {
-            let (svg_kind, ln) = lookup_svg_start_tag(tag_str);
-            match svg_kind {
-                SvgTagKind::Reject => return None,
-                SvgTagKind::Style => {
-                    stats.html_flags |= HTML_HAS_STYLE;
-                    (ln, 0u16, false, true, false, TABLE_CTX_NONE)
-                }
-                SvgTagKind::Svg => (ln, 0u16, false, true, true, TABLE_CTX_NONE),
-                SvgTagKind::Normal => (ln, 0u16, false, true, false, TABLE_CTX_NONE),
-            }
-        } else {
-            let (cls, ln, tflags) = lookup_start_tag(tag_str);
-            let next_tctx = if table_ctx != TABLE_CTX_NONE {
-                match (table_ctx, cls) {
-                    (TABLE_CTX_TABLE, TagClass::TableSection) => TABLE_CTX_SECTION,
-                    (TABLE_CTX_SECTION, TagClass::TableRow) => TABLE_CTX_ROW,
-                    (TABLE_CTX_ROW, TagClass::TableCell) => TABLE_CTX_NONE,
-                    _ => return None,
-                }
-            } else {
-                match cls {
-                    TagClass::Normal | TagClass::Void | TagClass::SvgRoot => TABLE_CTX_NONE,
-                    TagClass::Table => TABLE_CTX_TABLE,
-                    TagClass::TableSection
-                    | TagClass::TableRow
-                    | TagClass::TableCell
-                    | TagClass::Reject => return None,
-                }
-            };
             if ((tflags as u8) & active_conflicts) != 0
                 && has_implicit_close_conflict(
                     bytes,
@@ -723,16 +684,112 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             {
                 return None;
             }
-            let is_svg_r = cls == TagClass::SvgRoot;
             (
                 ln,
                 tflags,
-                cls == TagClass::Void,
-                is_svg_r,
-                is_svg_r,
-                next_tctx,
+                void,
+                false,
+                false,
+                TABLE_CTX_NONE,
+                tl,
+                dl,
+                false,
+                false,
+                cw,
             )
+        } else {
+            let mut tag_bits = if b1 < b'a' { 2u8 } else { 0u8 };
+            let mut tl = 1usize;
+            for &b in &bytes[start + 1..] {
+                let c = TAG_CHAR_TABLE[b as usize];
+                if c == 0 {
+                    break;
+                }
+                tag_bits |= c;
+                tl += 1;
+            }
+            let hu = (tag_bits & 2) != 0;
+            let hh = (tag_bits & 4) != 0;
+            let end_i = start + tl;
+            if tl > 30 || end_i >= len {
+                return None;
+            }
+            let dl = bytes[end_i];
+            if dl != b' ' && dl != b'>' && dl != b'/' && !is_ascii_ws(dl) {
+                return None;
+            }
+            let tag_str = if !hu {
+                ascii_bounded_str(html, start, end_i)
+            } else {
+                for (dst, &src) in name_buf[..tl].iter_mut().zip(&bytes[start..end_i]) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&name_buf[..tl]).ok()?
+            };
+            let (ln, tflags, void, svg, svg_r, next_tctx) = if svg_depth > 0 {
+                let (svg_kind, ln) = lookup_svg_start_tag(tag_str);
+                match svg_kind {
+                    SvgTagKind::Reject => return None,
+                    SvgTagKind::Style => {
+                        stats.html_flags |= HTML_HAS_STYLE;
+                        (ln, 0u16, false, true, false, TABLE_CTX_NONE)
+                    }
+                    SvgTagKind::Svg => (ln, 0u16, false, true, true, TABLE_CTX_NONE),
+                    SvgTagKind::Normal => (ln, 0u16, false, true, false, TABLE_CTX_NONE),
+                }
+            } else {
+                let (cls, ln, tflags) = lookup_start_tag(tag_str);
+                let next_tctx = if table_ctx != TABLE_CTX_NONE {
+                    match (table_ctx, cls) {
+                        (TABLE_CTX_TABLE, TagClass::TableSection) => TABLE_CTX_SECTION,
+                        (TABLE_CTX_SECTION, TagClass::TableRow) => TABLE_CTX_ROW,
+                        (TABLE_CTX_ROW, TagClass::TableCell) => TABLE_CTX_NONE,
+                        _ => return None,
+                    }
+                } else {
+                    match cls {
+                        TagClass::Normal | TagClass::Void | TagClass::SvgRoot => TABLE_CTX_NONE,
+                        TagClass::Table => TABLE_CTX_TABLE,
+                        TagClass::TableSection
+                        | TagClass::TableRow
+                        | TagClass::TableCell
+                        | TagClass::Reject => return None,
+                    }
+                };
+                if ((tflags as u8) & active_conflicts) != 0
+                    && has_implicit_close_conflict(
+                        bytes,
+                        &scratch.open_stack,
+                        tflags,
+                        open_p,
+                        open_a,
+                        open_btn,
+                        open_heading,
+                        open_form,
+                    )
+                {
+                    return None;
+                }
+                let is_svg_r = cls == TagClass::SvgRoot;
+                (
+                    ln,
+                    tflags,
+                    cls == TagClass::Void,
+                    is_svg_r,
+                    is_svg_r,
+                    next_tctx,
+                )
+            };
+            let cw = if !hu && tl <= 7 && start + 8 <= len {
+                let shift = (tl as u32) * 8;
+                let name_mask = (1u64 << shift) - 1;
+                (read_u64_le_at(bytes, start) & name_mask) | ((b'>' as u64) << shift)
+            } else {
+                0
+            };
+            (ln, tflags, void, svg, svg_r, next_tctx, tl, dl, hu, hh, cw)
         };
+        let mut i = start + tlen;
 
         stats.html_flags |= HTML_HAS_ANY_TAG;
         if !in_svg && has_hyphen {
@@ -754,173 +811,100 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             stats.has_form_tag = true;
         }
 
-        // Parse attributes (skip loop entirely for bare `<tag>`).
-        let mut attrs: Vec<Attribute> = Vec::new();
-        let mut self_closing = false;
+        // Parse attributes with a single `parse_one_attr` site and zero-`SmallAttrs`
+        // 0/1/2/3-attribute fast path (covers 100% of TodoMVC `<li>` and `<input>`).
+        let attrs: Vec<Attribute>;
+        let self_closing;
         if delim == b'>' {
             i += 1;
+            attrs = Vec::new();
+            self_closing = false;
         } else {
             if delim == b' ' {
                 i += 1;
             }
-            let mut small_attrs = SmallAttrs::new(&mut scratch.attrs_buf);
+            let mut a0: Option<Attribute> = None;
+            let mut a1: Option<Attribute> = None;
+            let mut a2: Option<Attribute> = None;
             loop {
-                while i < len && is_ascii_ws(bytes[i]) {
-                    i += 1;
-                }
-                if i >= len {
-                    return None;
-                }
-                if bytes[i] == b'>' {
-                    i += 1;
-                    break;
-                }
-                if bytes[i] == b'/' {
-                    if i + 1 < len && bytes[i + 1] == b'>' {
-                        self_closing = true;
-                        i += 2;
+                match parse_one_attr::<NO_SPECIAL>(
+                    html,
+                    bytes,
+                    i,
+                    in_svg,
+                    is_input_tag,
+                    &mut stats,
+                    &mut name_buf,
+                    &scratch.atom_data_id,
+                    &scratch.atom_data_priority,
+                    &scratch.atom_focusable,
+                )? {
+                    AttrStep::End(next_i, sc) => {
+                        i = next_i;
+                        self_closing = sc;
+                        attrs = match (a0, a1, a2) {
+                            (None, _, _) => Vec::new(),
+                            (Some(x0), None, _) => vec![x0],
+                            (Some(x0), Some(x1), None) => vec![x0, x1],
+                            (Some(x0), Some(x1), Some(x2)) => vec![x0, x1, x2],
+                        };
                         break;
                     }
-                    return None;
-                }
-                // Read attribute name via 256-byte table lookup (branchless upper flag).
-                let a_start = i;
-                let mut a_bits = 0u8;
-                let mut alen = 0usize;
-                for &b in &bytes[a_start..] {
-                    let c = ATTR_NAME_TABLE[b as usize];
-                    if c >= 2 {
-                        if c == 3 {
-                            return None;
-                        }
-                        break;
-                    }
-                    a_bits |= c;
-                    alen += 1;
-                }
-                i = a_start + alen;
-                if alen == 0 || alen > name_buf.len() {
-                    return None;
-                }
-                let aname = if a_bits == 0 {
-                    ascii_bounded_str(html, a_start, i)
-                } else {
-                    for (dst, &src) in name_buf[..alen].iter_mut().zip(&bytes[a_start..i]) {
-                        *dst = src.to_ascii_lowercase();
-                    }
-                    std::str::from_utf8(&name_buf[..alen]).ok()?
-                };
-                let (attr_ns, attr_local, attr_flags) = if !in_svg {
-                    let (al, af) =
-                        lookup_attr_name(aname, &scratch.atom_data_id, &scratch.atom_data_priority);
-                    (ns!(), al, af)
-                } else {
-                    lookup_svg_attr_name(aname, &scratch.atom_focusable)?
-                };
-                // Duplicate attribute check (HTML5 discards duplicates; defer to html5ever).
-                if small_attrs.has_dup(&attr_local) {
-                    return None;
-                }
-                if (attr_flags & (ATTR_FLAG_NAMED | ATTR_FLAG_STYLE | ATTR_FLAG_IS)) != 0 {
-                    if (attr_flags & ATTR_FLAG_NAMED) != 0 {
-                        stats.has_named_attr = true;
-                    }
-                    if (attr_flags & ATTR_FLAG_STYLE) != 0 {
-                        stats.has_style_attr = true;
-                        stats.inline_style_count += 1;
-                        stats.html_flags |= HTML_HAS_STYLE_ATTR;
-                    }
-                    if (attr_flags & ATTR_FLAG_IS) != 0 {
-                        stats.has_is_attr = true;
-                    }
-                }
-
-                // Hot path: immediate `="..."` without whitespace around `=`.
-                let val = if i + 1 < len && bytes[i] == b'=' && bytes[i + 1] == b'"' {
-                    let (v, next_i) =
-                        parse_quoted_attr_val::<NO_SPECIAL>(html, bytes, i + 2, b'"')?;
-                    i = next_i;
-                    v
-                } else {
-                    while i < len && is_ascii_ws(bytes[i]) {
-                        i += 1;
-                    }
-                    if i < len && bytes[i] == b'=' {
-                        i += 1;
-                        while i < len && is_ascii_ws(bytes[i]) {
-                            i += 1;
-                        }
-                        if i >= len {
-                            return None;
-                        }
-                        let q = bytes[i];
-                        if q == b'"' || q == b'\'' {
-                            let (v, next_i) =
-                                parse_quoted_attr_val::<NO_SPECIAL>(html, bytes, i + 1, q)?;
-                            i = next_i;
-                            v
-                        } else {
-                            let v_start = i;
-                            let mut v_special = false;
-                            while i < len && !is_ascii_ws(bytes[i]) && bytes[i] != b'>' {
-                                let b = bytes[i];
-                                if matches!(b, b'"' | b'\'' | b'<' | b'=' | b'`' | b'/' | 0) {
-                                    return None;
-                                }
-                                if !NO_SPECIAL && (b == b'&' || b == b'\r') {
-                                    v_special = true;
-                                }
-                                i += 1;
-                            }
-                            if i == v_start {
+                    AttrStep::Attr(attr, next_i) => {
+                        i = next_i;
+                        if a0.is_none() {
+                            a0 = Some(attr);
+                        } else if a1.is_none() {
+                            if attr.name.local == a0.as_ref().unwrap().name.local {
                                 return None;
                             }
-                            if v_special {
-                                decode_html_text_known_special(ascii_bounded_str(html, v_start, i))?
-                            } else {
-                                copy_str_fast(ascii_bounded_str(html, v_start, i))
+                            a1 = Some(attr);
+                        } else if a2.is_none() {
+                            if attr.name.local == a0.as_ref().unwrap().name.local
+                                || attr.name.local == a1.as_ref().unwrap().name.local
+                            {
+                                return None;
                             }
+                            a2 = Some(attr);
+                        } else {
+                            let (v, next_i4, sc) = parse_remaining_attrs::<NO_SPECIAL>(
+                                html,
+                                bytes,
+                                i,
+                                in_svg,
+                                is_input_tag,
+                                &mut stats,
+                                &mut name_buf,
+                                &mut scratch.attrs_buf,
+                                &scratch.atom_data_id,
+                                &scratch.atom_data_priority,
+                                &scratch.atom_focusable,
+                                a0.take().unwrap(),
+                                a1.take().unwrap(),
+                                a2.take().unwrap(),
+                                attr,
+                            )?;
+                            attrs = v;
+                            i = next_i4;
+                            self_closing = sc;
+                            break;
                         }
-                    } else {
-                        String::new()
+                        if i < len && bytes[i] == b' ' {
+                            i += 1;
+                        }
+                        if i < len && bytes[i] == b'>' {
+                            i += 1;
+                            self_closing = false;
+                            attrs = match (a0, a1, a2) {
+                                (Some(x0), None, _) => vec![x0],
+                                (Some(x0), Some(x1), None) => vec![x0, x1],
+                                (Some(x0), Some(x1), Some(x2)) => vec![x0, x1, x2],
+                                _ => Vec::new(),
+                            };
+                            break;
+                        }
                     }
-                };
-                if (attr_flags & (ATTR_FLAG_ID | ATTR_FLAG_TYPE)) != 0 {
-                    if (attr_flags & ATTR_FLAG_ID) != 0 && !val.is_empty() {
-                        stats.has_id_attr = true;
-                    }
-                    if is_input_tag
-                        && (attr_flags & ATTR_FLAG_TYPE) != 0
-                        && val.eq_ignore_ascii_case("radio")
-                    {
-                        stats.html_flags |= HTML_HAS_RADIO_INPUT;
-                    }
                 }
-                let attr = Attribute {
-                    name: QualName::new(None, attr_ns, attr_local),
-                    value: val,
-                };
-                // Skip a single separating ASCII space immediately (covers both
-                // `attr1="a" attr2="b"` and trailing space before `>`).
-                if i < len && bytes[i] == b' ' {
-                    i += 1;
-                }
-                let next_is_gt = i < len && bytes[i] == b'>';
-                if next_is_gt && small_attrs.is_empty() {
-                    // Single-attribute tag (`<div class="view">`): allocate exact
-                    // 1-slot Vec directly with zero stack-buffer traffic.
-                    attrs = vec![attr];
-                    i += 1;
-                    break;
-                }
-                small_attrs.push(attr);
-                if next_is_gt {
-                    i += 1;
-                    break;
-                }
-            }
-            if !small_attrs.is_empty() {
-                attrs = small_attrs.into_vec();
             }
         }
 
@@ -952,6 +936,18 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             &mut cur_child_count,
         );
         if push_open {
+            // Immediate empty-element short-circuit (e.g. `<button class="destroy"></button>`,
+            // `<div></div>`): skips `open_stack` push/pop and conflict-counter churn.
+            if precomputed_cw != 0
+                && i + 10 <= len
+                && bytes[i] == b'<'
+                && bytes[i + 1] == b'/'
+                && (read_u64_le_at(bytes, i + 2) & unsafe { *CLOSE_MASKS.get_unchecked(tlen & 7) })
+                    == precomputed_cw
+            {
+                pos = i + 2 + tlen + 1;
+                continue;
+            }
             if (tag_flags
                 & (TAG_FLAG_P
                     | TAG_FLAG_A
@@ -988,14 +984,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             if is_svg_root {
                 svg_depth += 1;
             }
-            let close_word = if !has_upper && tlen <= 7 && start + 8 <= len {
-                let shift = (tlen as u32) * 8;
-                let name_mask = (1u64 << shift) - 1;
-                let raw = u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap());
-                (raw & name_mask) | ((b'>' as u64) << shift)
-            } else {
-                0
-            };
+            let close_word = precomputed_cw;
             let meta = (u8::from(has_upper) * OPEN_META_UPPER)
                 | (u8::from(is_svg_root) * OPEN_META_SVG_ROOT)
                 | (table_ctx << OPEN_META_TABLE_SHIFT);
@@ -1242,6 +1231,7 @@ pub(crate) fn try_fast_parse_detached_html(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dom_wrapper::{HTML_HAS_RADIO_INPUT, HTML_HAS_STYLE_ATTR};
 
     fn serialize_children(dom: &DomTree, parent: NodeId) -> String {
         let mut out = String::new();

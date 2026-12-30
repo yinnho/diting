@@ -80,146 +80,124 @@ const PRIV_INLINE_CAP: usize = 32;
 const PRIV_EMPTY: u16 = u16::MAX;
 const HOT_PRIV_KEY_COUNT: usize = 64;
 
-#[inline(always)]
-const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Compile-time direct slot table for the 64 hottest `v8::Private` keys across
+/// Direct slot table for the 64 hottest `v8::Private` keys across
 /// DOM, Events, CSSOM, Animations, Collections, Canvas 2D, Trusted Types,
 /// Iframes, and Intl/Date.
 ///
 /// Switches on `name.len()` and a discriminating tail/body byte before checking
-/// full slice equality: compile-time literal keys constant-fold to `Some(idx)`
-/// or `None`, while dynamic runtime slices dispatch in 2–3 instructions instead
-/// of scanning 64 byte slices linearly.
+/// full slice equality (`==`, using optimized `memcmp` even in debug builds
+/// while still constant-folding compile-time literals in release builds).
 #[inline(always)]
-pub(crate) const fn hot_priv_key_slot(name: &[u8]) -> Option<usize> {
+pub(crate) fn hot_priv_key_slot(name: &[u8]) -> Option<usize> {
     let len = name.len();
-    if len < 10 || len > 24 || name[0] != b'd' {
+    if !(10..=24).contains(&len) || name[0] != b'd' {
         return None;
     }
     match len {
-        10 => {
-            if bytes_eq(name, b"diting#evx") {
-                Some(26)
-            } else {
-                None
-            }
-        }
+        10 => (name == b"diting#evx").then_some(26),
         11 => match name[6] {
-            b'#' if bytes_eq(name, b"diting#g:tz") => Some(15),
-            b':' if bytes_eq(name, b"diting:ains") => Some(63),
+            b'#' if name == b"diting#g:tz" => Some(15),
+            b':' if name == b"diting:ains" => Some(63),
             _ => None,
         },
         12 => match name[7] {
-            b'g' if bytes_eq(name, b"diting#g:ops") => Some(2),
-            b'e' if bytes_eq(name, b"diting#ev-dp") => Some(27),
+            b'g' if name == b"diting#g:ops" => Some(2),
+            b'e' if name == b"diting#ev-dp" => Some(27),
             _ => None,
         },
         13 => match name[11] {
-            b'n' if bytes_eq(name, b"diting#g:lang") => Some(16),
-            b'i' if bytes_eq(name, b"diting#c2d_id") => Some(37),
-            b's' if bytes_eq(name, b"diting#c2d_st") => Some(38),
-            b't' if bytes_eq(name, b"diting#cs_ctx") => Some(50),
+            b'n' if name == b"diting#g:lang" => Some(16),
+            b'i' if name == b"diting#c2d_id" => Some(37),
+            b's' if name == b"diting#c2d_st" => Some(38),
+            b't' if name == b"diting#cs_ctx" => Some(50),
             _ => None,
         },
         14 => match name[7] {
-            b'f' if bytes_eq(name, b"diting#frameOn") => Some(32),
-            b'i' if bytes_eq(name, b"diting#ib_rgba") => Some(43),
+            b'f' if name == b"diting#frameOn" => Some(32),
+            b'i' if name == b"diting#ib_rgba" => Some(43),
             _ => None,
         },
         15 => match name[11] {
-            b'c' if bytes_eq(name, b"diting#g:locale") => Some(17),
-            b'm' if bytes_eq(name, b"diting#iframeEl") => Some(18),
-            b'r' if bytes_eq(name, b"diting#et-order") => Some(30),
-            b'f' if bytes_eq(name, b"diting#c2d_font") => Some(39),
-            b'a' if bytes_eq(name, b"diting#c2d_attr") => Some(40),
-            b'd' if bytes_eq(name, b"diting#children") => Some(49),
-            b'w' if bytes_eq(name, b"diting#nl-owner") => Some(60),
+            b'c' if name == b"diting#g:locale" => Some(17),
+            b'm' if name == b"diting#iframeEl" => Some(18),
+            b'r' if name == b"diting#et-order" => Some(30),
+            b'f' if name == b"diting#c2d_font" => Some(39),
+            b'a' if name == b"diting#c2d_attr" => Some(40),
+            b'd' if name == b"diting#children" => Some(49),
+            b'w' if name == b"diting#nl-owner" => Some(60),
             _ => None,
         },
         16 => match name[13] {
-            b'd' if bytes_eq(name, b"diting#owner_doc") => Some(3),
-            b's' if bytes_eq(name, b"diting#g:focused") => Some(5),
-            b'W' if bytes_eq(name, b"diting#iframeWin") => Some(19),
-            b'D' if bytes_eq(name, b"diting#iframeDoc") => Some(20),
-            b'C' if bytes_eq(name, b"diting#iframeCsp") => Some(21),
-            b'e' if bytes_eq(name, b"diting#ev-itdesc") => Some(28),
-            b'e' if bytes_eq(name, b"diting#incumbent") => Some(31),
-            b'y' if bytes_eq(name, b"diting#c2d_style") => Some(41),
-            b'a' if bytes_eq(name, b"diting#img_state") => Some(42),
-            b'c' if bytes_eq(name, b"diting#s:raf_ctx") => Some(47),
+            b'd' if name == b"diting#owner_doc" => Some(3),
+            b's' if name == b"diting#g:focused" => Some(5),
+            b'W' if name == b"diting#iframeWin" => Some(19),
+            b'D' if name == b"diting#iframeDoc" => Some(20),
+            b'C' if name == b"diting#iframeCsp" => Some(21),
+            b'e' if name == b"diting#ev-itdesc" => Some(28),
+            b'e' if name == b"diting#incumbent" => Some(31),
+            b'y' if name == b"diting#c2d_style" => Some(41),
+            b'a' if name == b"diting#img_state" => Some(42),
+            b'c' if name == b"diting#s:raf_ctx" => Some(47),
             _ => None,
         },
         17 => match name[10] {
-            b't' if bytes_eq(name, b"diting#s:ptr_caps") => Some(34),
-            b'n' if bytes_eq(name, b"diting#trans_last") => Some(48),
-            b's' if bytes_eq(name, b"diting#g:cssNames") => Some(53),
-            b'l' if bytes_eq(name, b"diting#coll_store") => Some(56),
-            b'o' if bytes_eq(name, b"diting#s:coll_ctx") => Some(57),
+            b't' if name == b"diting#s:ptr_caps" => Some(34),
+            b'n' if name == b"diting#trans_last" => Some(48),
+            b's' if name == b"diting#g:cssNames" => Some(53),
+            b'l' if name == b"diting#coll_store" => Some(56),
+            b'o' if name == b"diting#s:coll_ctx" => Some(57),
             _ => None,
         },
         18 => match name[7] {
-            b'g' if bytes_eq(name, b"diting#g:tiFocused") => Some(6),
-            b'c' if bytes_eq(name, b"diting#ctrl-labels") => Some(61),
+            b'g' if name == b"diting#g:tiFocused" => Some(6),
+            b'c' if name == b"diting#ctrl-labels" => Some(61),
             _ => None,
         },
         19 => match name[12] {
-            b'c' if bytes_eq(name, b"diting#g:patchSlots") => Some(0),
-            b'k' if bytes_eq(name, b"diting#g:markNative") => Some(4),
-            b'x' if bytes_eq(name, b"diting#ev-ctx-itget") => Some(29),
-            b'o' if bytes_eq(name, b"diting#g:mkNodeList") => Some(46),
-            b'A' if bytes_eq(name, b"diting#g:dtlAllocFn") => Some(55),
+            b'c' if name == b"diting#g:patchSlots" => Some(0),
+            b'k' if name == b"diting#g:markNative" => Some(4),
+            b'x' if name == b"diting#ev-ctx-itget" => Some(29),
+            b'o' if name == b"diting#g:mkNodeList" => Some(46),
+            b'A' if name == b"diting#g:dtlAllocFn" => Some(55),
             _ => None,
         },
         20 => match name[9] {
-            b'c' if bytes_eq(name, b"diting#g:clickTarget") => Some(7),
-            b'm' if bytes_eq(name, b"diting#dom-exception") => Some(33),
-            b'o' if bytes_eq(name, b"diting:from_el_click") => Some(35),
-            b'a' if bytes_eq(name, b"diting#static-nl-len") => Some(44),
-            b'd' if bytes_eq(name, b"diting#g:domExcAlloc") => Some(58),
-            b'i' if bytes_eq(name, b"diting#anim_last_ins") => Some(62),
+            b'c' if name == b"diting#g:clickTarget" => Some(7),
+            b'm' if name == b"diting#dom-exception" => Some(33),
+            b'o' if name == b"diting:from_el_click" => Some(35),
+            b'a' if name == b"diting#static-nl-len" => Some(44),
+            b'd' if name == b"diting#g:domExcAlloc" => Some(58),
+            b'i' if name == b"diting#anim_last_ins" => Some(62),
             _ => None,
         },
         21 => match name[11] {
-            b'M' if bytes_eq(name, b"diting#g:inMoveBefore") => Some(8),
-            b'd' if bytes_eq(name, b"diting#g:modalDialogs") => Some(11),
-            b'l' if bytes_eq(name, b"diting#d:fullscreenEl") => Some(12),
-            b'u' if bytes_eq(name, b"diting#g:touchEnabled") => Some(14),
-            b'a' if bytes_eq(name, b"diting#tt_cached_head") => Some(22),
-            b'c' if bytes_eq(name, b"diting#tt_script_text") => Some(24),
-            b'C' if bytes_eq(name, b"diting#g:mkCollection") => Some(59),
+            b'M' if name == b"diting#g:inMoveBefore" => Some(8),
+            b'd' if name == b"diting#g:modalDialogs" => Some(11),
+            b'l' if name == b"diting#d:fullscreenEl" => Some(12),
+            b'u' if name == b"diting#g:touchEnabled" => Some(14),
+            b'a' if name == b"diting#tt_cached_head" => Some(22),
+            b'c' if name == b"diting#tt_script_text" => Some(24),
+            b'C' if name == b"diting#g:mkCollection" => Some(59),
             _ => None,
         },
         22 => match name[9] {
-            b'h' if bytes_eq(name, b"diting#g:hasForeignDoc") => Some(13),
-            b'n' if bytes_eq(name, b"diting#g:nextSpvTarget") => Some(25),
-            b'a' if bytes_eq(name, b"diting#static-nl-items") => Some(45),
+            b'h' if name == b"diting#g:hasForeignDoc" => Some(13),
+            b'n' if name == b"diting#g:nextSpvTarget" => Some(25),
+            b'a' if name == b"diting#static-nl-items" => Some(45),
             _ => None,
         },
         23 => match name[7] {
-            b's' if bytes_eq(name, b"diting#s:native_sr_slot") => Some(1),
-            b'g' if bytes_eq(name, b"diting#g:openCloseables") => Some(10),
-            b'c' if bytes_eq(name, b"diting#cs_default_proto") => Some(52),
+            b's' if name == b"diting#s:native_sr_slot" => Some(1),
+            b'g' if name == b"diting#g:openCloseables" => Some(10),
+            b'c' if name == b"diting#cs_default_proto" => Some(52),
             _ => None,
         },
         24 => match name[11] {
-            b't' if bytes_eq(name, b"diting#g:activeNodeIters") => Some(9),
-            b'c' if bytes_eq(name, b"diting#tt_script_tainted") => Some(23),
-            b'i' if bytes_eq(name, b"diting:ev_dispatch_stack") => Some(36),
-            b'h' if bytes_eq(name, b"diting#cs_shared_handler") => Some(51),
-            b'a' if bytes_eq(name, b"diting#g:staticNlAllocFn") => Some(54),
+            b't' if name == b"diting#g:activeNodeIters" => Some(9),
+            b'c' if name == b"diting#tt_script_tainted" => Some(23),
+            b'i' if name == b"diting:ev_dispatch_stack" => Some(36),
+            b'h' if name == b"diting#cs_shared_handler" => Some(51),
+            b'a' if name == b"diting#g:staticNlAllocFn" => Some(54),
             _ => None,
         },
         _ => None,

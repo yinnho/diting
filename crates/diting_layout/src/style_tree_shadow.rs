@@ -214,70 +214,6 @@ pub(crate) fn collect_styled_subtree(
     }
 }
 
-/// Find all HTML `<slot>` elements inside a shadow root `sr` (stopping at
-/// nested shadow hosts, since slots are tree-scoped to their shadow tree).
-fn slots_in_shadow_root(tree: &DomTree, sr: NodeId) -> Vec<NodeId> {
-    let view = tree.read_view();
-    let cap = view.node_slot_count().saturating_add(16);
-    let mut slots = Vec::new();
-    let mut stack = Vec::new();
-    let mut cur = view.get(sr).and_then(|n| n.last_child);
-    let mut steps = 0usize;
-    while let Some(cid) = cur {
-        steps += 1;
-        if steps > cap {
-            break;
-        }
-        stack.push(cid);
-        cur = view.get(cid).and_then(|n| n.prev_sibling);
-    }
-    let mut visited = 0usize;
-    while let Some(nid) = stack.pop() {
-        visited += 1;
-        if visited > cap {
-            break;
-        }
-        let Some(node) = view.get(nid) else {
-            continue;
-        };
-        if let Some(el) = node.as_element()
-            && &*el.ns == HTML_NS
-            && el.local.as_str() == "slot"
-        {
-            slots.push(nid);
-        }
-        let mut c = node.last_child;
-        let mut csteps = 0usize;
-        while let Some(cid) = c {
-            csteps += 1;
-            if csteps > cap {
-                break;
-            }
-            stack.push(cid);
-            c = view.get(cid).and_then(|n| n.prev_sibling);
-        }
-    }
-    slots
-}
-
-/// Mark shadow ancestors from `slot_id` up to `sr` in `force_descend` so the
-/// incremental DFS reaches `<slot>` even though light-child dirty bits bubbled
-/// through the shadow host rather than `sr`.
-fn mark_slot_ancestors(tree: &DomTree, slot_id: NodeId, sr: NodeId, out: &mut FxHashSet<NodeId>) {
-    let view = tree.read_view();
-    let cap = view.node_slot_count().saturating_add(16);
-    let mut cur = Some(slot_id);
-    for _ in 0..cap {
-        let Some(id) = cur else {
-            break;
-        };
-        if !out.insert(id) || id == sr {
-            break;
-        }
-        cur = view.get(id).and_then(|n| n.parent);
-    }
-}
-
 /// Inspect a visited shadow host `host_id` (owning `sr`) before descending:
 /// 1. Forces descent to any `<slot>` inside `sr` whose assigned light children
 ///    are dirty/missing, whose fallback visibility flipped, or whose own attrs
@@ -295,94 +231,134 @@ pub(crate) fn prepare_shadow_host_for_walk(
     staged_removed: &mut Vec<NodeId>,
     staged_structural: &mut bool,
 ) {
-    let light_elem_kids: Vec<NodeId> = {
-        let view = tree.read_view();
-        let cap = view.node_slot_count().saturating_add(16);
-        let mut out = Vec::new();
-        let mut cur = view.get(host_id).and_then(|n| n.first_child);
-        let mut steps = 0usize;
-        while let Some(cid) = cur {
-            steps += 1;
-            if steps > cap {
-                break;
-            }
-            if let Some(cn) = view.get(cid) {
-                if cn.is_element() {
-                    out.push(cid);
-                }
-                cur = cn.next_sibling;
-            } else {
-                break;
-            }
+    let view = tree.read_view();
+    let cap = view.node_slot_count().saturating_add(16);
+    let mut light_elem_kids = Vec::new();
+    let mut cur = view.get(host_id).and_then(|n| n.first_child);
+    let mut steps = 0usize;
+    while let Some(cid) = cur {
+        steps += 1;
+        if steps > cap {
+            break;
         }
-        out
-    };
+        if let Some(cn) = view.get(cid) {
+            if cn.is_element() {
+                light_elem_kids.push(cid);
+            }
+            cur = cn.next_sibling;
+        } else {
+            break;
+        }
+    }
     if light_elem_kids.is_empty() && !structural_change {
         return;
     }
 
-    let slots = slots_in_shadow_root(tree, sr);
+    let mut slots = Vec::new();
+    let mut stack = Vec::new();
+    let mut c = view.get(sr).and_then(|n| n.last_child);
+    let mut csteps = 0usize;
+    while let Some(cid) = c {
+        csteps += 1;
+        if csteps > cap {
+            break;
+        }
+        stack.push(cid);
+        c = view.get(cid).and_then(|n| n.prev_sibling);
+    }
+    let mut visited = 0usize;
+    while let Some(nid) = stack.pop() {
+        visited += 1;
+        if visited > cap {
+            break;
+        }
+        let Some(node) = view.get(nid) else {
+            continue;
+        };
+        if view.is_html_slot_element(nid) {
+            slots.push(nid);
+        }
+        let mut kc = node.last_child;
+        let mut ksteps = 0usize;
+        while let Some(cid) = kc {
+            ksteps += 1;
+            if ksteps > cap {
+                break;
+            }
+            stack.push(cid);
+            kc = view.get(cid).and_then(|n| n.prev_sibling);
+        }
+    }
+
     let mut assigned_elems: FxHashSet<NodeId> = FxHashSet::default();
     for slot_id in slots {
-        let assigned = tree.assigned_nodes(slot_id);
+        let assigned = view.assigned_nodes(slot_id);
         let slot_has_assigned = assigned.as_ref().is_some_and(|a| !a.is_empty());
-        let mut need_slot_visit = (tree.dirty_bits(slot_id) & DIRTY_STYLE_SELF) != 0;
+        let mut need_slot_visit = (view.dirty_bits(slot_id) & DIRTY_STYLE_SELF) != 0;
 
         if let Some(nodes) = assigned {
             for a in nodes {
-                let is_el = tree.with_node(a, |n| n.is_element()).unwrap_or(false);
-                if !is_el {
+                if !view.get(a).is_some_and(|n| n.is_element()) {
                     continue;
                 }
                 assigned_elems.insert(a);
-                if (tree.dirty_bits(a) & DIRTY_STYLE_MASK) != 0 || !styles.contains_key(&a) {
+                if (view.dirty_bits(a) & DIRTY_STYLE_MASK) != 0 || !styles.contains_key(&a) {
                     need_slot_visit = true;
                 }
             }
         }
 
         // Detect fallback visibility flips (assigned -> empty or empty -> assigned).
-        let fallback_check = {
-            let view = tree.read_view();
-            let cap = view.node_slot_count().saturating_add(16);
-            let mut cur = view.get(slot_id).and_then(|n| n.first_child);
-            let mut steps = 0usize;
-            let mut flip = false;
-            while let Some(cid) = cur {
-                steps += 1;
-                if steps > cap {
-                    break;
-                }
-                if let Some(cn) = view.get(cid) {
-                    if cn.is_element() {
-                        let styled = styles.contains_key(&cid);
-                        if (slot_has_assigned && styled) || (!slot_has_assigned && !styled) {
-                            flip = true;
-                            break;
-                        }
-                    }
-                    cur = cn.next_sibling;
-                } else {
-                    break;
-                }
+        let mut fc = view.get(slot_id).and_then(|n| n.first_child);
+        let mut fsteps = 0usize;
+        let mut flip = false;
+        while let Some(cid) = fc {
+            fsteps += 1;
+            if fsteps > cap {
+                break;
             }
-            flip
-        };
-        if fallback_check {
+            if let Some(cn) = view.get(cid) {
+                if cn.is_element() {
+                    let styled = styles.contains_key(&cid);
+                    if (slot_has_assigned && styled) || (!slot_has_assigned && !styled) {
+                        flip = true;
+                        break;
+                    }
+                }
+                fc = cn.next_sibling;
+            } else {
+                break;
+            }
+        }
+        if flip {
             need_slot_visit = true;
         }
         if need_slot_visit {
-            mark_slot_ancestors(tree, slot_id, sr, force_descend);
+            let mut ac = Some(slot_id);
+            for _ in 0..cap {
+                let Some(id) = ac else {
+                    break;
+                };
+                if !force_descend.insert(id) || id == sr {
+                    break;
+                }
+                ac = view.get(id).and_then(|n| n.parent);
+            }
             force_descend.insert(host_id);
         }
     }
 
     // Prune any light children of `host_id` that are no longer slotted.
+    let mut to_prune = Vec::new();
     for lc in light_elem_kids {
         if !assigned_elems.contains(&lc) && styles.contains_key(&lc) {
-            collect_styled_subtree(tree, lc, styles, staged_removed);
-            *staged_structural = true;
+            to_prune.push(lc);
         }
+    }
+    drop(view);
+    for lc in to_prune {
+        collect_styled_subtree(tree, lc, styles, staged_removed);
+        *staged_structural = true;
     }
 }
 
@@ -422,77 +398,6 @@ pub(crate) fn prune_slot_fallbacks_if_present(
         collect_styled_subtree(tree, fk, styles, staged_removed);
         *staged_structural = true;
     }
-}
-
-/// Collect child `(child_id, alt_inherit_slot)` pairs in **reverse** DFS push
-/// order for `nid`, matching `cascade_walk.rs:966-1004` bit-for-bit.
-///
-/// For a `<slot>` child with `assigned_nodes`, assigned light elements are
-/// pushed BEFORE the `<slot>` so that on LIFO stack pop, the `<slot>` is
-/// processed first and its computed style is available to its assigned nodes.
-pub(crate) fn collect_walk_children(
-    tree: &DomTree,
-    nid: NodeId,
-    has_shadows: bool,
-    styles: &SharedStyleMap,
-    staged_removed: &mut Vec<NodeId>,
-    staged_structural: &mut bool,
-) -> Vec<(NodeId, Option<NodeId>)> {
-    if has_shadows
-        && tree.is_html_slot_element(nid)
-        && tree.assigned_nodes(nid).is_some_and(|a| !a.is_empty())
-    {
-        prune_slot_fallbacks_if_present(tree, nid, styles, staged_removed, staged_structural);
-        return Vec::new();
-    }
-
-    let container = if has_shadows {
-        tree.shadow_root(nid).unwrap_or(nid)
-    } else {
-        nid
-    };
-
-    let raw_rev: Vec<NodeId> = {
-        let view = tree.read_view();
-        let mut kids = Vec::new();
-        let mut cur = view.get(container).and_then(|n| n.last_child);
-        let cap = view.node_slot_count().saturating_add(16);
-        let mut steps = 0usize;
-        while let Some(cid) = cur {
-            steps += 1;
-            if steps > cap {
-                break;
-            }
-            if let Some(cn) = view.get(cid) {
-                if cn.is_element() {
-                    kids.push(cid);
-                }
-                cur = cn.prev_sibling;
-            } else {
-                break;
-            }
-        }
-        kids
-    };
-
-    if !has_shadows {
-        return raw_rev.into_iter().map(|c| (c, None)).collect();
-    }
-
-    let mut out = Vec::with_capacity(raw_rev.len());
-    for cid in raw_rev {
-        if tree.is_html_slot_element(cid)
-            && let Some(assigned) = tree.assigned_nodes(cid)
-        {
-            for a in assigned.into_iter().rev() {
-                if tree.with_node(a, |n| n.is_element()).unwrap_or(false) {
-                    out.push((a, Some(cid)));
-                }
-            }
-        }
-        out.push((cid, None));
-    }
-    out
 }
 
 /// Collect child traversal target for a node inside a shadow tree during

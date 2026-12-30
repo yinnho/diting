@@ -366,6 +366,7 @@ pub(crate) fn stamp_match_dirty_unscoped(
         }
     } else {
         let mut elem_flags = DIRTY_STYLE_SELF;
+        let mut slot_attr_changed = false;
         for attr in &tmp.attrs {
             match attr.as_str() {
                 "style" | "src" | "srcset" | "width" | "height" | "value" | "placeholder"
@@ -378,11 +379,25 @@ pub(crate) fn stamp_match_dirty_unscoped(
                 | "disabled" | "start" | "reversed" | "dir" | "lang" => {
                     elem_flags |= DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF;
                 }
+                "slot" => {
+                    elem_flags |= DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF;
+                    slot_attr_changed = true;
+                }
                 _ => {}
             }
         }
         for &id in &tmp.elem_zones {
             mark_dirty_inner(inner, id, elem_flags);
+            if slot_attr_changed
+                && let Some(p) = inner
+                    .nodes
+                    .get(id.index())
+                    .and_then(|n| n.as_ref())
+                    .and_then(|n| n.parent)
+                && inner.shadow_roots_by_host.contains_key(&p)
+            {
+                mark_dirty_inner(inner, p, DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF);
+            }
         }
         for &id in &tmp.roots {
             mark_dirty_inner(

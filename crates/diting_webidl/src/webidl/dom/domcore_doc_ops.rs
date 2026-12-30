@@ -927,91 +927,39 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
     }
     let deep = args.get(1).boolean_value(scope);
     let this_doc = args.this();
-    let is_main_doc = super::dom_wrap_sel::is_main_document_fast(scope, global, this_doc);
-    let target_rid = if is_main_doc && !crate::dom_wrapper::has_child_iframes(scope) {
-        0
+    let (is_main_doc, target_rid) = if crate::dom_wrapper::cached_main_doc_fast(scope)
+        .is_some_and(|md| md.strict_equals(this_doc.into()))
+    {
+        (true, 0)
+    } else if let Some(rid) =
+        crate::dom_wrapper::iframe_fast_doc_realm_id(scope, this_doc).filter(|&r| r != 0)
+    {
+        (false, rid)
     } else {
-        crate::webidl::iframe::iframe_proto::doc_realm_id(scope, this_doc)
+        let imd = super::dom_wrap_sel::is_main_document_fast(scope, global, this_doc);
+        let rid = if imd && !crate::dom_wrapper::has_child_iframes(scope) {
+            0
+        } else {
+            crate::webidl::iframe::iframe_proto::doc_realm_id(scope, this_doc)
+        };
+        (imd, rid)
     };
-
-    // Single-borrow zero-eager-wrap fast path for non-ShadowRoot DocumentFragments
-    // (e.g. `document.importNode(template.content, true)` in Lit & WebComponents)
-    // and plain Text/Comment leaves: clones in Rust, collects ONLY custom-element
-    // candidate NIDs in the same borrow, wraps ONLY the root, and upgrades directly.
-    let scan_ce =
-        is_fast_non_sr_frag && deep && super::domcore_scan::ce_ever_fast(scope, global);
-    let check_is = scan_ce && super::custom_elements_core::ce_extends_ever(scope, global);
     if (is_fast_non_sr_frag || is_fast_plain_leaf)
         && (is_main_doc || target_rid != 0)
         && let Some(src_nid) = src_nid_opt
-        && let Some((cn_nid, ce_nids)) =
-            crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
-                let cn = c.clone_node(dom, src_nid, deep && is_fast_non_sr_frag);
-                if cn < 0 {
-                    return (-1, Vec::new());
-                }
-                let ce_nids = if scan_ce {
-                    super::custom_elements_core::ce_collect_candidate_nids_in_dom(
-                        dom,
-                        c,
-                        diting_dom::NodeId::new(cn as u32),
-                        false,
-                        check_is,
-                        true,
-                    )
-                } else {
-                    Vec::new()
-                };
-                (cn, ce_nids)
-            })
-            .filter(|(n, _)| *n >= 0)
-    {
-        if target_rid != 0 {
-            crate::dom_wrapper::stamp_subtree_creation_realm(scope, cn_nid, target_rid, true);
-        }
-        let c = super::domcore_sub::wrap_cloned_frag_or_leaf(
+        && let Some(c) = super::domcore_scan::frag_fast::try_import_node_fast(
             scope,
             global,
-            (!is_main_doc).then_some(this_doc),
-            target_rid,
-            cn_nid,
+            this_doc,
+            src_nid,
             nt,
-        );
-        if let Some(co) = as_obj(c) {
-            if !is_main_doc {
-                crate::webidl::core::v8_util::owner_doc_set(
-                    scope,
-                    global,
-                    co.into(),
-                    this_doc.into(),
-                );
-            }
-            if !ce_nids.is_empty() {
-                let reg_opt = if is_main_doc {
-                    super::custom_elements_core::fast_prop(scope, global, b"customElements")
-                        .and_then(as_obj)
-                } else {
-                    super::custom_elements_core::fast_prop(
-                        scope,
-                        this_doc,
-                        b"_customElementRegistry",
-                    )
-                    .and_then(as_obj)
-                };
-                if reg_opt.is_some() {
-                    super::custom_elements_core::upgrade_ce_nids_direct(
-                        scope,
-                        global,
-                        &ce_nids,
-                        reg_opt,
-                        (!is_main_doc).then_some(this_doc.into()),
-                        true,
-                    );
-                }
-            }
-            rv.set(c);
-            return;
-        }
+            deep && is_fast_non_sr_frag,
+            is_main_doc,
+            target_rid,
+        )
+    {
+        rv.set(c);
+        return;
     }
 
     let win_opt = if is_main_doc {

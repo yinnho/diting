@@ -300,11 +300,20 @@ fn resolve_cache_key(
     (iso_addr, 0, ctx_tag)
 }
 
-/// Zero-alloc fast lookup of cached `host_matches_tz` BEFORE `get_current_context`
-/// / `global` / `get_state_arr` in `cb_proxy_trap`.
+/// Zero-alloc fast lookup of cached `(host_matches_tz, tz_if_false)` BEFORE
+/// `get_current_context` / `global` / `get_state_arr` in `cb_proxy_trap`.
 #[inline]
 pub(crate) fn fast_cached_host_matches_tz(scope: &mut v8::PinScope<'_, '_>) -> Option<bool> {
+    fast_cached_tz_state(scope, |hm, _| hm)
+}
+
+#[inline]
+pub(crate) fn fast_cached_tz_state<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    f: impl FnOnce(bool, &str) -> R,
+) -> Option<R> {
     let epoch = intl_persona_gen();
+    let mut f_opt = Some(f);
     if let Some((iso_addr, realm_ptr)) = fast_single_realm_key(scope) {
         let hit = INTL_PERSONA_CACHE.with(|cell| {
             let c = cell.borrow();
@@ -314,7 +323,9 @@ pub(crate) fn fast_cached_host_matches_tz(scope: &mut v8::PinScope<'_, '_>) -> O
                     && e.iso_addr == iso_addr
                     && e.realm_ptr == realm_ptr
                 {
-                    return e.host_matches_tz;
+                    return e
+                        .host_matches_tz
+                        .and_then(|hm| f_opt.take().map(|cb| cb(hm, &e.tz)));
                 }
             }
             None
@@ -335,11 +346,163 @@ pub(crate) fn fast_cached_host_matches_tz(scope: &mut v8::PinScope<'_, '_>) -> O
         let c = cell.borrow();
         for e in &c.slots {
             if e.epoch == epoch && e.ctx_tag == ctx_tag && e.iso_addr == iso_addr {
-                return e.host_matches_tz;
+                return e
+                    .host_matches_tz
+                    .and_then(|hm| f_opt.take().map(|cb| cb(hm, &e.tz)));
             }
         }
         None
     })
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust ECMA-262 Date math & interval-verified per-day TZ offset cache
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub(crate) fn now_epoch_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64)
+}
+
+#[inline]
+pub(crate) fn ecmascript_time_clip(t: f64) -> f64 {
+    if !t.is_finite() || t.abs() > 8.64e15 {
+        return f64::NAN;
+    }
+    let tr = t.trunc();
+    if tr == 0.0 { 0.0 } else { tr }
+}
+
+#[inline]
+fn days_from_civil(y: i64, m_1_12: i64, d: i64) -> i64 {
+    let y = y - i64::from(m_1_12 <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m_1_12 + if m_1_12 > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Unclipped ECMA-262 `MakeDate(MakeDay(yr, mo_0, dy), MakeTime(hr, mi, se, ms))`.
+#[inline]
+pub(crate) fn make_wall_utc(
+    yr: f64,
+    mo_0: f64,
+    dy: f64,
+    hr: f64,
+    mi: f64,
+    se: f64,
+    ms: f64,
+) -> f64 {
+    if !(yr.is_finite()
+        && mo_0.is_finite()
+        && dy.is_finite()
+        && hr.is_finite()
+        && mi.is_finite()
+        && se.is_finite()
+        && ms.is_finite())
+    {
+        return f64::NAN;
+    }
+    if yr.abs() > 1e8 || mo_0.abs() > 1e9 || dy.abs() > 1e10 {
+        return f64::NAN;
+    }
+    let y = yr.trunc() as i64;
+    let m = mo_0.trunc() as i64;
+    let y_adj = y + m.div_euclid(12);
+    let m_1_12 = m.rem_euclid(12) + 1;
+    let day = days_from_civil(y_adj, m_1_12, 1) + (dy.trunc() as i64) - 1;
+    (day as f64) * 86_400_000.0
+        + hr.trunc() * 3_600_000.0
+        + mi.trunc() * 60_000.0
+        + se.trunc() * 1_000.0
+        + ms.trunc()
+}
+
+/// Decompose finite epoch ms into `(year, month_0_11, day_1_31, weekday_0_6, hour, min, sec, ms)`.
+#[inline]
+pub(crate) fn civil_from_ms(ms: f64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
+    let t = ms.trunc() as i64;
+    let days = t.div_euclid(86_400_000);
+    let rem = t.rem_euclid(86_400_000);
+    let hour = rem / 3_600_000;
+    let min = (rem / 60_000) % 60;
+    let sec = (rem / 1_000) % 60;
+    let milli = rem % 1_000;
+    let weekday = (days + 4).rem_euclid(7);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m_1_12 = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m_1_12 <= 2);
+    (year, m_1_12 - 1, d, weekday, hour, min, sec, milli)
+}
+
+#[derive(Default)]
+struct TzDayEntry {
+    tz: String,
+    day: i64,
+    offset_min: f64,
+    valid: bool,
+}
+
+#[derive(Default)]
+struct TzDayCache {
+    slots: [TzDayEntry; 8],
+    next: usize,
+}
+
+thread_local! {
+    static TZ_DAY_CACHE: RefCell<TzDayCache> = RefCell::new(TzDayCache::default());
+}
+
+#[inline]
+pub(crate) fn tz_day_bucket(ms: f64) -> Option<i64> {
+    if !ms.is_finite() || ms.abs() > 8.64e15 {
+        return None;
+    }
+    Some((ms.trunc() as i64).div_euclid(86_400_000))
+}
+
+#[inline]
+pub(crate) fn tz_day_offset_lookup(tz: &str, ms: f64) -> Option<f64> {
+    let day = tz_day_bucket(ms)?;
+    TZ_DAY_CACHE.with(|c| {
+        let cache = c.borrow();
+        for e in &cache.slots {
+            if e.valid && e.day == day && e.tz == tz {
+                return Some(e.offset_min);
+            }
+        }
+        None
+    })
+}
+
+pub(crate) fn tz_day_offset_store(tz: &str, day: i64, offset_min: f64) {
+    TZ_DAY_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        for e in &mut cache.slots {
+            if e.valid && e.day == day && e.tz == tz {
+                e.offset_min = offset_min;
+                return;
+            }
+        }
+        let idx = cache.next & 7;
+        cache.next = cache.next.wrapping_add(1);
+        cache.slots[idx] = TzDayEntry {
+            tz: tz.to_string(),
+            day,
+            offset_min,
+            valid: true,
+        };
+    });
 }
 
 fn first_lang_tag(raw: &str) -> &str {

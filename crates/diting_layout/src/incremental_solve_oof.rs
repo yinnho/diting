@@ -76,14 +76,78 @@ pub(crate) fn partition_raw_dirty_nodes(
     raw_dirty_nodes: Vec<NodeId>,
     root_id: NodeId,
 ) -> (Vec<NodeId>, Vec<NodeId>) {
+    if raw_dirty_nodes.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let view = tree.read_view();
+    let has_shadows = view.has_shadow_roots() && tree.subtree_has_shadow_roots(root_id);
+    let cap = view.node_slot_count().saturating_add(16);
+    let use_memo = raw_dirty_nodes.len() > 2;
+    let mut svg_memo: FxHashMap<NodeId, Option<NodeId>> = FxHashMap::default();
+    let mut inactive_dn_memo: FxHashMap<NodeId, bool> = FxHashMap::default();
+    let mut trail: Vec<NodeId> = Vec::with_capacity(16);
     let mut dirty_nodes = Vec::with_capacity(raw_dirty_nodes.len());
     let mut visual_only_roots = Vec::new();
+
     for d in raw_dirty_nodes {
-        if let Some(svg_anc) = super::enclosing_live_svg_ancestor(tree, dom_to_taffy, d, root_id) {
+        // 1. Outermost live `<svg>` strict ancestor check (memoized across shared ancestors).
+        let svg_anc = {
+            trail.clear();
+            let mut cur = view.get(d).and_then(|n| n.parent);
+            let mut found = None;
+            let mut tail_res: Option<Option<NodeId>> = None;
+            for _ in 0..cap {
+                let Some(anc) = cur else { break };
+                if use_memo && let Some(&cached) = svg_memo.get(&anc) {
+                    tail_res = Some(cached);
+                    break;
+                }
+                let is_live_svg = dom_to_taffy.contains_key(&anc)
+                    && view.get(anc).is_some_and(|n| {
+                        n.as_element()
+                            .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
+                    });
+                if is_live_svg {
+                    found = Some(anc);
+                }
+                if use_memo {
+                    trail.push(anc);
+                }
+                if anc == root_id {
+                    break;
+                }
+                cur = view.get(anc).and_then(|n| n.parent);
+            }
+            let outermost = match tail_res {
+                Some(Some(outer)) => Some(outer),
+                _ => found,
+            };
+            if use_memo && !trail.is_empty() {
+                // Propagate outermost enclosing live `<svg>` from top of trail downward.
+                let mut running = tail_res.flatten();
+                for &anc in trail.iter().rev() {
+                    if running.is_none()
+                        && dom_to_taffy.contains_key(&anc)
+                        && view.get(anc).is_some_and(|n| {
+                            n.as_element()
+                                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
+                        })
+                    {
+                        running = Some(anc);
+                    }
+                    svg_memo.insert(anc, running);
+                }
+            }
+            outermost
+        };
+
+        if let Some(svg_anc) = svg_anc {
             if !visual_only_roots.contains(&svg_anc) {
                 visual_only_roots.push(svg_anc);
             }
-        } else if is_pure_live_check_dirty(
+            continue;
+        }
+        if is_pure_live_check_dirty(
             solved,
             dom_to_taffy,
             style_dirty_layout,
@@ -93,51 +157,60 @@ pub(crate) fn partition_raw_dirty_nodes(
             if !visual_only_roots.contains(&d) {
                 visual_only_roots.push(d);
             }
-        } else if !is_inactive_display_none_dirty(tree, styles, solved, dom_to_taffy, d, root_id) {
+            continue;
+        }
+
+        // 2. Inactive `display: none` subtree check (single-view + memoized).
+        let inactive_dn = if dom_to_taffy.contains_key(&d) || solved.flattened.contains_key(&d) {
+            false
+        } else {
+            trail.clear();
+            let mut cur = Some(d);
+            let mut res = false;
+            for _ in 0..cap {
+                let Some(c) = cur else { break };
+                if use_memo && let Some(&cached) = inactive_dn_memo.get(&c) {
+                    res = cached;
+                    break;
+                }
+                if dom_to_taffy.contains_key(&c) || solved.flattened.contains_key(&c) {
+                    res = false;
+                    if use_memo {
+                        inactive_dn_memo.insert(c, false);
+                    }
+                    break;
+                }
+                if use_memo {
+                    trail.push(c);
+                }
+                if styles
+                    .get(&c)
+                    .is_some_and(|s| s.display == Some(CssDisplay::None))
+                {
+                    res = true;
+                    break;
+                }
+                if c == root_id {
+                    break;
+                }
+                cur = if has_shadows {
+                    view.composed_parent(c)
+                } else {
+                    view.get(c).and_then(|n| n.parent)
+                };
+            }
+            if use_memo {
+                for &c in &trail {
+                    inactive_dn_memo.insert(c, res);
+                }
+            }
+            res
+        };
+        if !inactive_dn {
             dirty_nodes.push(d);
         }
     }
     (dirty_nodes, visual_only_roots)
-}
-
-/// True when `id` has no existing Taffy/flattened box AND either `id` itself or
-/// an already-unboxed ancestor is `display: none` (so mutating `id` cannot
-/// affect layout geometry at all).
-pub(crate) fn is_inactive_display_none_dirty(
-    tree: &DomTree,
-    styles: &SharedStyleMap,
-    solved: &SolvedGeometry,
-    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
-    id: NodeId,
-    root_id: NodeId,
-) -> bool {
-    if dom_to_taffy.contains_key(&id) || solved.flattened.contains_key(&id) {
-        return false;
-    }
-    let has_shadows = tree.subtree_has_shadow_roots(root_id);
-    let mut cur = Some(id);
-    let cap = tree.node_slot_count().saturating_add(16);
-    for _ in 0..cap {
-        let Some(c) = cur else { break };
-        if dom_to_taffy.contains_key(&c) || solved.flattened.contains_key(&c) {
-            return false;
-        }
-        if styles
-            .get(&c)
-            .is_some_and(|s| s.display == Some(CssDisplay::None))
-        {
-            return true;
-        }
-        if c == root_id {
-            break;
-        }
-        cur = if has_shadows {
-            composed_parent_of(tree, c)
-        } else {
-            parent_of(tree, c)
-        };
-    }
-    false
 }
 
 fn block_siblings_could_collapse_around(
@@ -1236,8 +1309,8 @@ impl IncrementalStyleOverrides {
     }
 }
 
-/// Fast pre-check for mass subtree replacements (e.g. SPA route switches):
-/// returns `true` if `raw_dirty_nodes` alone already contains >25% active
+/// Fast pre-check for mass subtree replacements (e.g. full-page SPA remounts):
+/// returns `true` if `raw_dirty_nodes` alone already contains >75% active
 /// non-SVG, non-`display: none` nodes so `try_incremental_solve` bails early.
 pub(crate) fn exceeds_mass_active_dirty_budget(
     tree: &DomTree,
@@ -1248,7 +1321,8 @@ pub(crate) fn exceeds_mass_active_dirty_budget(
     dirty_limit: usize,
     root_id: NodeId,
 ) -> bool {
-    if raw_dirty_nodes.len().saturating_mul(4) <= dirty_limit
+    let budget_3q = dirty_limit.saturating_mul(3);
+    if raw_dirty_nodes.len().saturating_mul(4) <= budget_3q
         || tree.subtree_has_shadow_roots(root_id)
     {
         return false;
@@ -1298,7 +1372,7 @@ pub(crate) fn exceeds_mass_active_dirty_budget(
         }
         if active {
             guaranteed += 1;
-            if guaranteed.saturating_mul(4) > dirty_limit {
+            if guaranteed.saturating_mul(4) > budget_3q {
                 return true;
             }
         }

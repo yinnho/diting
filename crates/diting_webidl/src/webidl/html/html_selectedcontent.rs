@@ -2,6 +2,15 @@
 //! cloning (omitting `<script>`, `<frame>`, `<iframe>`, `<embed>`, `<object>`),
 //! post-connection ordering, and deduplicated microtask update queue.
 
+mod fast;
+pub(crate) use fast::{
+    mirror_selection_direct, option_set_selected_fast, option_value_rv,
+    select_get_selected_index_fast, select_get_value_fast, select_set_selected_index_fast,
+    select_set_value_fast, text_entry_value_utf16_len_fast,
+};
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use v8::{self, Local};
 
 use crate::webidl::core::v8_util::{
@@ -15,6 +24,94 @@ use super::html_controls_sel::{
     bump_select_epoch, collect_select_options_walk, eval_select_options,
     eval_select_selected_options, option_raw_selected, select_ask_for_reset_no_sc,
 };
+
+static SELECTEDCONTENT_EVER_SEEN: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub(crate) fn note_selectedcontent_seen() {
+    if !SELECTEDCONTENT_EVER_SEEN.load(Ordering::Relaxed) {
+        SELECTEDCONTENT_EVER_SEEN.store(true, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn has_any_selectedcontent_ever() -> bool {
+    SELECTEDCONTENT_EVER_SEEN.load(Ordering::Relaxed)
+}
+
+type SelectScCacheEntry = ((u64, u64, i32), bool);
+
+#[derive(Default)]
+struct SelectHasScCache {
+    next: usize,
+    entries: [Option<SelectScCacheEntry>; 4],
+}
+
+thread_local! {
+    static SELECT_HAS_SC_CACHE: RefCell<SelectHasScCache> =
+        RefCell::new(SelectHasScCache::default());
+}
+
+fn select_has_sc_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    raw_sel: Local<'_, v8::Object>,
+) -> Option<bool> {
+    let nid = crate::dom_wrapper::dom_node_nid_unwrapped(scope, raw_sel).filter(|&n| n >= 0)?;
+    let key = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        (h.0.tree_id(), h.0.structure_epoch(), nid)
+    })?;
+    if let Some(hit) = SELECT_HAS_SC_CACHE.with(|c| {
+        c.borrow()
+            .entries
+            .iter()
+            .flatten()
+            .find(|&&(k, _)| k == key)
+            .map(|&(_, v)| v)
+    }) {
+        return Some(hit);
+    }
+    let has_sc = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let root = diting_dom::NodeId::new(nid as u32);
+        let Some(first) = rv.get(root).and_then(|n| n.first_child) else {
+            return false;
+        };
+        let mut stack = vec![first];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 50_000 {
+                return true;
+            }
+            let Some(node) = rv.get(cur) else { continue };
+            if let Some(next_sib) = node.next_sibling {
+                stack.push(next_sib);
+            }
+            if let diting_dom::NodeData::Element { name, .. } = &node.data
+                && name.ns == diting_dom::diting_html5ever::ns!(html)
+            {
+                let l = name.local.as_str();
+                if l == "selectedcontent" {
+                    return true;
+                }
+                if l == "select" {
+                    continue;
+                }
+            }
+            if let Some(ch) = node.first_child {
+                stack.push(ch);
+            }
+        }
+        false
+    })?;
+    SELECT_HAS_SC_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let slot = cache.next & 3;
+        cache.next = cache.next.wrapping_add(1);
+        cache.entries[slot] = Some((key, has_sc));
+    });
+    Some(has_sc)
+}
 
 const NS_XHTML: &str = "http://www.w3.org/1999/xhtml";
 const NS_SVG: &str = "http://www.w3.org/2000/svg";
@@ -59,11 +156,20 @@ pub(crate) fn find_last_selected_opt_in_inserted<'s>(
         return None;
     }
     let iln = prop_str_lossy(scope, ins, "localName").unwrap_or_default();
+    if iln == "selectedcontent" {
+        note_selectedcontent_seen();
+        return None;
+    }
     if iln == "option" {
         return option_raw_selected(scope, ins).then_some(ins);
     }
     if iln == "select" || iln == "hr" || iln == "datalist" {
         return None;
+    }
+    if !has_any_selectedcontent_ever()
+        && let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, ins).filter(|&n| n >= 0)
+    {
+        let _ = dom_subtree_has_sc_or_option(scope, nid);
     }
     let in_og = if iln == "optgroup" {
         if parent_in_optgroup {
@@ -163,6 +269,9 @@ pub(crate) fn select_opt_changed_from_last(
     select_el: Local<'_, v8::Object>,
     new_opt: Option<Local<'_, v8::Object>>,
 ) -> bool {
+    if !has_any_selectedcontent_ever() {
+        return false;
+    }
     let prev = priv_get(scope, select_el, PRIV_SC_LAST_SEL);
     let Some(prev_v) = prev else {
         // Never recorded yet: record now and report changed only if we have a selection.
@@ -217,6 +326,7 @@ pub(crate) fn active_select_for_selectedcontent<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     sc: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    note_selectedcontent_seen();
     let mut found: Option<Local<'s, v8::Object>> = None;
     let mut cur = prop_obj(scope, sc, "parentNode");
     for _ in 0..512 {
@@ -286,6 +396,7 @@ fn collect_active_sc_walk<'s>(
         let (ln, ns) = elem_local_and_ns(scope, ch);
         if ns == NS_XHTML {
             if ln == "selectedcontent" {
+                note_selectedcontent_seen();
                 out.push(ch);
                 // Do NOT descend into <selectedcontent>: nested ones are disabled.
                 continue;
@@ -447,6 +558,14 @@ pub(crate) fn update_select_selectedcontents_sync(
     scope: &mut v8::PinScope<'_, '_>,
     select_el: Local<'_, v8::Object>,
 ) {
+    if !has_any_selectedcontent_ever() {
+        return;
+    }
+    let raw_sel =
+        crate::webidl::core::dispatch::unwrap_platform_proxy(scope, select_el).unwrap_or(select_el);
+    if select_has_sc_fast(scope, raw_sel) == Some(false) {
+        return;
+    }
     let fl = v8::Boolean::new(scope, false);
     priv_set(scope, select_el, PRIV_SC_PENDING, fl.into());
     priv_set(scope, select_el, PRIV_SC_QUEUED, fl.into());
@@ -493,6 +612,14 @@ pub(crate) fn queue_select_selectedcontent_update(
     global: Local<'_, v8::Object>,
     select_el: Local<'_, v8::Object>,
 ) {
+    if !has_any_selectedcontent_ever() {
+        return;
+    }
+    let raw_sel =
+        crate::webidl::core::dispatch::unwrap_platform_proxy(scope, select_el).unwrap_or(select_el);
+    if select_has_sc_fast(scope, raw_sel) == Some(false) {
+        return;
+    }
     if has_attr(scope, select_el, "multiple") {
         return;
     }
@@ -516,6 +643,7 @@ pub(crate) fn queue_moved_selectedcontent_update(
     global: Local<'_, v8::Object>,
     sc: Local<'_, v8::Object>,
 ) {
+    note_selectedcontent_seen();
     if priv_get(scope, sc, PRIV_SC_MOVED_Q).is_some_and(|v| v.boolean_value(scope)) {
         return;
     }
@@ -568,6 +696,9 @@ pub(crate) fn mark_select_sc_pending(
     scope: &mut v8::PinScope<'_, '_>,
     select_el: Local<'_, v8::Object>,
 ) {
+    if !has_any_selectedcontent_ever() {
+        return;
+    }
     if !has_attr(scope, select_el, "multiple") {
         let tr = v8::Boolean::new(scope, true);
         priv_set(scope, select_el, PRIV_SC_PENDING, tr.into());
@@ -580,7 +711,7 @@ pub(crate) fn dom_subtree_has_sc_or_option(
     scope: &mut v8::PinScope<'_, '_>,
     root_nid: i32,
 ) -> (bool, bool) {
-    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    let res = crate::dom_direct::with_dom_tree_ref(scope, |h| {
         let dom = &h.0;
         let root = diting_dom::NodeId::new(root_nid as u32);
         let mut has_sc = false;
@@ -630,7 +761,11 @@ pub(crate) fn dom_subtree_has_sc_or_option(
         }
         (has_sc, has_opt)
     })
-    .unwrap_or((false, false))
+    .unwrap_or((false, false));
+    if res.0 {
+        note_selectedcontent_seen();
+    }
+    res
 }
 
 /// Lazy initial hydration for parser-created `<select>` / `<selectedcontent>`
@@ -644,6 +779,9 @@ pub(crate) fn maybe_hydrate_parser_node(
     if raw_tag != "selectedcontent" && raw_tag != "select" {
         return;
     }
+    if raw_tag == "selectedcontent" {
+        note_selectedcontent_seen();
+    }
     if priv_get(scope, el, PRIV_SC_HYDRATED).is_some() {
         return;
     }
@@ -655,6 +793,9 @@ pub(crate) fn maybe_hydrate_parser_node(
     let is_conn =
         crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid)).unwrap_or(false);
     if !is_conn {
+        if raw_tag == "select" && !has_any_selectedcontent_ever() {
+            let _ = dom_subtree_has_sc_or_option(scope, nid);
+        }
         return;
     }
     if raw_tag == "selectedcontent" {
@@ -680,6 +821,7 @@ pub(crate) fn post_connect_selectedcontent(
     sc: Local<'_, v8::Object>,
     batch_gen: i32,
 ) {
+    note_selectedcontent_seen();
     if !prop_bool(scope, sc, "isConnected") {
         return;
     }

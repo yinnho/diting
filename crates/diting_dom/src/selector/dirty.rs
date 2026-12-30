@@ -17,7 +17,7 @@ use crate::tree::{DomTree, DomTreeInner, NodeId};
 const ZONE_ANCHOR_CAP: usize = 2048;
 /// Cap on per-window scoped state-node anchors (`state_nodes`). Exceeding it
 /// degrades cleanly to `state = true` (unscoped state re-match).
-const STATE_NODES_CAP: usize = 32;
+const STATE_NODES_CAP: usize = 256;
 /// Cap on per-window dirty node vectors (`roots`, `purge_roots`). Sized high
 /// enough that repeated `innerHTML` churn on a single container (e.g. 100
 /// iterations of TodoMVC `Adding100Items` producing ~60k ephemeral nodes) stays
@@ -217,7 +217,7 @@ impl MatchDirty {
         }
         self.state_kinds |= Self::STATE_KIND_LIVE;
         self.state_ancestors = true;
-        if self.state_nodes.contains(&id) {
+        if self.state_nodes.last() == Some(&id) || self.state_nodes.contains(&id) {
             return;
         }
         if self.state_nodes.len() >= STATE_NODES_CAP {

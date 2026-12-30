@@ -435,9 +435,12 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-#[inline]
+const CSS_WS_MASK: u64 =
+    (1u64 << b' ') | (1u64 << b'\t') | (1u64 << b'\n') | (1u64 << b'\r') | (1u64 << 0x0C);
+
+#[inline(always)]
 fn is_css_ws(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+    b <= b' ' && ((CSS_WS_MASK >> b) & 1) != 0
 }
 
 #[inline]
@@ -635,34 +638,55 @@ fn compile_selector(sel: &str) -> QueryPlan {
     }
 }
 
-#[inline]
-fn has_class_token(class_val: &str, want: &str) -> bool {
+#[inline(always)]
+pub(super) fn has_class_token(class_val: &str, want: &str) -> bool {
     let wb = want.as_bytes();
     let cb = class_val.as_bytes();
     let (wlen, clen) = (wb.len(), cb.len());
     if clen < wlen || wlen == 0 {
         return false;
     }
-    if clen == wlen {
-        return cb == wb;
-    }
     let first = wb[0];
-    let mut i = 0;
-    while i < clen {
-        while i < clen && cb[i] <= b' ' && is_css_ws(cb[i]) {
+    let last = wb[wlen - 1];
+    if clen == wlen {
+        return cb[0] == first && cb[wlen - 1] == last && cb == wb;
+    }
+    let mut i = 0usize;
+    let ptr = cb.as_ptr();
+    // SAFETY: Every pointer load below is bounded by `i < clen` or `end <= clen`.
+    unsafe {
+        while i < clen {
+            let mut b = *ptr.add(i);
+            while b <= b' ' && ((CSS_WS_MASK >> b) & 1) != 0 {
+                i += 1;
+                if i >= clen {
+                    return false;
+                }
+                b = *ptr.add(i);
+            }
+            let end = i + wlen;
+            if end > clen {
+                return false;
+            }
+            if *ptr.add(end - 1) == last
+                && b == first
+                && (end == clen || {
+                    let next = *ptr.add(end);
+                    next <= b' ' && ((CSS_WS_MASK >> next) & 1) != 0
+                })
+                && std::slice::from_raw_parts(ptr.add(i), wlen) == wb
+            {
+                return true;
+            }
             i += 1;
-        }
-        if i + wlen > clen {
-            return false;
-        }
-        if cb[i] == first
-            && (i + wlen == clen || (cb[i + wlen] <= b' ' && is_css_ws(cb[i + wlen])))
-            && &cb[i..i + wlen] == wb
-        {
-            return true;
-        }
-        while i < clen && !(cb[i] <= b' ' && is_css_ws(cb[i])) {
-            i += 1;
+            while i < clen {
+                let nb = *ptr.add(i);
+                if nb <= b' ' && ((CSS_WS_MASK >> nb) & 1) != 0 {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
         }
     }
     false
@@ -1696,5 +1720,33 @@ mod tests {
                 "all mismatch for {sel}"
             );
         }
+    }
+
+    #[test]
+    fn has_class_token_edge_cases() {
+        assert!(!has_class_token("", ""));
+        assert!(!has_class_token("a", ""));
+        assert!(!has_class_token("", "a"));
+        assert!(has_class_token("a", "a"));
+        assert!(!has_class_token("a", "b"));
+        assert!(has_class_token("  \t\n\x0c\r a \t\n ", "a"));
+        assert!(has_class_token("foo bar baz", "foo"));
+        assert!(has_class_token("foo bar baz", "bar"));
+        assert!(has_class_token("foo bar baz", "baz"));
+        assert!(!has_class_token("foo bar baz", "ba"));
+        assert!(!has_class_token("foo bar baz", "ar"));
+        assert!(!has_class_token("spectrum-Button--cta", "spectrum-Button"));
+        assert!(has_class_token(
+            "spectrum-Button spectrum-Button--cta spectrum-Button--sizeM",
+            "spectrum-Button--cta"
+        ));
+        assert!(!has_class_token(
+            "spectrum-Button spectrum-Button--cta",
+            "spectrum-Button--quiet"
+        ));
+        // Vertical tab (\x0b) is NOT HTML/CSS ASCII whitespace.
+        assert!(!has_class_token("foo\x0bbar", "foo"));
+        assert!(!has_class_token("foo\x0bbar", "bar"));
+        assert!(has_class_token("foo\x0bbar", "foo\x0bbar"));
     }
 }

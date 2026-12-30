@@ -199,7 +199,7 @@ fn attr_dirty_flags(name: &str) -> u8 {
             flags |= DIRTY_LAYOUT_SELF;
         }
         "cellpadding" | "cellspacing" | "border" | "rules" | "frame" | "open" | "disabled"
-        | "start" | "reversed" | "dir" | "lang" => {
+        | "start" | "reversed" | "dir" | "lang" | "slot" => {
             flags |= DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF;
         }
         _ => {}
@@ -289,6 +289,12 @@ fn stamp_attr_dirty_direct(
     };
     if (cur_bits & flags) != flags || !parent_ready {
         super::dirty_bits::mark_dirty_inner(inner, id, flags);
+    }
+    if name.eq_ignore_ascii_case("slot")
+        && let Some(p) = parent
+        && inner.shadow_roots_by_host.contains_key(&p)
+    {
+        super::dirty_bits::mark_dirty_inner(inner, p, DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF);
     }
     let has_main = conn && inner.match_cache.is_some();
     let has_within = if conn {

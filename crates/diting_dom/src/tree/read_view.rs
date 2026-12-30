@@ -62,105 +62,86 @@ impl DomReadView<'_> {
         state::is_focus_visible_inner(&self.0, id)
     }
 
+    /// Read the 1-byte dirty bitmask for `id` (`0` if dead or clean) without
+    /// acquiring an additional `RefCell` borrow.
+    #[inline]
+    pub fn dirty_bits(&self, id: NodeId) -> u8 {
+        if self.0.generations.get(id.index()).copied() != Some(id.generation()) {
+            return 0;
+        }
+        self.0.dirty_bits.get(id.index()).copied().unwrap_or(0)
+    }
+
+    /// Zero-clone check for whether `id` is an HTML `<slot>` element.
+    #[inline]
+    pub fn is_html_slot_element(&self, id: NodeId) -> bool {
+        self.get(id).is_some_and(super::slots::is_html_slot_node)
+    }
+
+    /// Zero-clone slot assignment lookup under the already-held borrow.
+    #[inline]
+    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        super::slots::assigned_slot_inner(&self.0, node)
+    }
+
+    /// Zero-clone flat-tree parent matching `hit_test::flat_parent`: returns
+    /// assigned `<slot>` for slotted light children, shadow host for direct
+    /// children of a `ShadowRoot` (or the `ShadowRoot` itself), else `parent`.
+    #[inline]
+    pub fn flat_parent(&self, id: NodeId) -> Option<NodeId> {
+        if !self.0.shadow_roots_by_host.is_empty()
+            && let Some(slot) = super::slots::assigned_slot_inner(&self.0, id)
+        {
+            return Some(slot);
+        }
+        match self.get(id).and_then(|n| n.parent) {
+            Some(p) => Some(self.shadow_host(p).unwrap_or(p)),
+            None => self.shadow_host(id),
+        }
+    }
+
+    /// Zero-clone composed-tree parent matching `composed::render_children`'s
+    /// inverse (skips `<slot>` elements, crosses shadow-root boundaries).
+    #[inline]
+    pub fn composed_parent(&self, id: NodeId) -> Option<NodeId> {
+        let mut child = id;
+        let has_shadows = !self.0.shadow_roots_by_host.is_empty();
+        if !has_shadows {
+            let p = self.get(child)?.parent?;
+            if !self.is_html_slot_element(p) {
+                return Some(p);
+            }
+            child = p;
+        }
+        let cap = self.0.nodes.len().saturating_add(16);
+        for _ in 0..cap {
+            let p = match self.get(child).and_then(|n| n.parent) {
+                Some(p) => p,
+                None => return self.shadow_host(child),
+            };
+            if let Some(host) = self.shadow_host(p) {
+                return Some(host);
+            }
+            if has_shadows && self.shadow_root(p).is_some() {
+                if let Some(slot) = super::slots::assigned_slot_inner(&self.0, child) {
+                    child = slot;
+                    continue;
+                }
+                return Some(p);
+            }
+            if self.is_html_slot_element(p) {
+                child = p;
+                continue;
+            }
+            return Some(p);
+        }
+        None
+    }
+
     /// Nodes directly assigned to an HTML `<slot>` element, or `None` if
     /// `slot` is not an HTML `<slot>` in a shadow tree (or `Some(Vec::new())`
     /// for duplicate later same-name slots, matching `DomTree::assigned_nodes`).
     pub fn assigned_nodes(&self, slot: NodeId) -> Option<Vec<NodeId>> {
-        let slot_node = self.get(slot)?;
-        let slot_el = slot_node.as_element()?;
-        if slot_el.ns.as_str() != "http://www.w3.org/1999/xhtml" || slot_el.local.as_str() != "slot"
-        {
-            return None;
-        }
-        let mut cur = slot;
-        let mut root = None;
-        for _ in 0..=self.0.nodes.len() {
-            let n = self.get(cur)?;
-            match n.parent {
-                Some(p) => cur = p,
-                None => {
-                    if self.0.shadow_roots.contains_key(&cur) {
-                        root = Some(cur);
-                    }
-                    break;
-                }
-            }
-        }
-        let root = root?;
-        let host = self.0.shadow_roots.get(&root)?.host;
-        let name = slot_node.get_attribute_ns("", "name").unwrap_or("");
-
-        let mut stack = Vec::new();
-        if let Some(first) = self.get(root).and_then(|n| n.first_child) {
-            let mut kids = Vec::new();
-            let mut c = Some(first);
-            while let Some(cid) = c {
-                if kids.len() > self.0.nodes.len() {
-                    break;
-                }
-                kids.push(cid);
-                c = self.get(cid).and_then(|n| n.next_sibling);
-            }
-            for cid in kids.into_iter().rev() {
-                stack.push(cid);
-            }
-        }
-        let max_steps = self.0.nodes.len().saturating_add(16);
-        let mut steps = 0usize;
-        while let Some(cand) = stack.pop() {
-            steps += 1;
-            if steps > max_steps {
-                break;
-            }
-            if cand == slot {
-                break;
-            }
-            if let Some(cn) = self.get(cand) {
-                if let Some(cel) = cn.as_element()
-                    && cel.ns.as_str() == "http://www.w3.org/1999/xhtml"
-                    && cel.local.as_str() == "slot"
-                    && cn.get_attribute("name").unwrap_or("") == name
-                {
-                    return Some(Vec::new());
-                }
-                let mut kids = Vec::new();
-                let mut c = cn.first_child;
-                while let Some(cid) = c {
-                    if kids.len() > self.0.nodes.len() {
-                        break;
-                    }
-                    kids.push(cid);
-                    c = self.get(cid).and_then(|n| n.next_sibling);
-                }
-                for cid in kids.into_iter().rev() {
-                    stack.push(cid);
-                }
-            }
-        }
-
-        let mut assigned = Vec::new();
-        let mut c = self.get(host).and_then(|n| n.first_child);
-        let limit = self.0.nodes.len();
-        while let Some(cid) = c {
-            if assigned.len() > limit {
-                break;
-            }
-            if let Some(cn) = self.get(cid) {
-                let matches = if cn.is_element() {
-                    cn.get_attribute("slot").unwrap_or("") == name
-                } else if cn.text_content_of_text_node().is_some() {
-                    name.is_empty()
-                } else {
-                    false
-                };
-                if matches {
-                    assigned.push(cid);
-                }
-                c = cn.next_sibling;
-            } else {
-                break;
-            }
-        }
-        Some(assigned)
+        super::slots::assigned_nodes_inner(&self.0, slot)
     }
 }
