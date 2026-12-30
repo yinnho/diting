@@ -598,14 +598,14 @@ fn parse_resolv_conf_addr(
             return None;
         }
         let v6 = ip_part.parse::<Ipv6Addr>().ok()?;
-        if let Some(scope_id) = resolve_scope(zone).filter(|&id| id != 0) {
-            return Some(SocketAddr::V6(SocketAddrV6::new(v6, DNS_PORT, 0, scope_id)));
-        }
         if v6.is_unicast_link_local() {
             // Link-local IPv6 requires a non-zero scope_id; dropping `%zone`
             // to 0 would always fail `connect()` with EINVAL.
-            return None;
+            let scope_id = resolve_scope(zone).filter(|&id| id != 0)?;
+            return Some(SocketAddr::V6(SocketAddrV6::new(v6, DNS_PORT, 0, scope_id)));
         }
+        // Non-link-local IPv6 addresses have global/site scope (RFC 4007) and
+        // must not inherit an arbitrary host interface index as `sin6_scope_id`.
         return Some(SocketAddr::V6(SocketAddrV6::new(v6, DNS_PORT, 0, 0)));
     }
     let ip = addr_raw.parse::<IpAddr>().ok()?;
