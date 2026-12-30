@@ -27,6 +27,88 @@ const PRIV_XO_PROTO_WRAPPED: &[u8] = b"diting#xoProtoWrapped";
 const PRIV_XO_OBJ_PROXY_CACHE: &[u8] = b"diting#xoObjProxyCache";
 pub(super) const PRIV_PROTO_CTOR_EAGER: &[u8] = b"diting#protoCtorEager";
 
+/// Read a function's `.name` string safely even when `f` is a callable
+/// `v8::Proxy` (calling `v8::Function::get_name` directly on a `Proxy` triggers
+/// a V8 `Cast<JSFunction>` `SIGTRAP`).
+pub(super) fn safe_fn_name<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    f: Local<'_, v8::Function>,
+) -> Local<'s, v8::String> {
+    let fl = Local::new(scope, f);
+    if fl.is_proxy() {
+        get_prop(scope, fl.into(), "name")
+            .and_then(|v| Local::<v8::String>::try_from(v).ok())
+            .unwrap_or_else(|| v8::String::empty(scope))
+    } else {
+        fl.get_name(scope)
+    }
+}
+
+/// Register a lazily-synthesized host WebIDL prototype (such as WebGL extension
+/// prototypes from `gl_ext_proto_for`) in both `PRIV_HOST_PROTO_SET` and the
+/// fast host-prototype lookup table so cross-origin iframes mirror it cleanly
+/// instead of falling back to an un-typed proxy.
+pub(crate) fn register_dynamic_host_proto(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    proto: Local<'_, v8::Object>,
+) {
+    let top_g = top_global_for_child_global(scope, global).unwrap_or(global);
+    let set = super::iframe_proto::ensure_host_proto_set(scope, top_g);
+    let _ = set.add(scope, proto.into());
+    crate::dom_wrapper::iframe_fast_register_host_proto(scope, top_g, proto);
+}
+
+/// Ensure mirror prototype `cp` and every ancestor mirror prototype on its
+/// `[[Prototype]]` chain terminate in `child_proxy`'s `Object.prototype` /
+/// `Error.prototype` (never `top_g`'s) and have all own methods/accessors
+/// wrapped in `cscope`.
+pub(super) fn ensure_xo_mirror_chain_isolated(
+    cscope: &mut v8::PinScope<'_, '_>,
+    top_g: Local<'_, v8::Object>,
+    child_proxy: Local<'_, v8::Object>,
+    start_cp: Local<'_, v8::Object>,
+) {
+    let top_obj_p =
+        prop_obj(cscope, top_g, "Object").and_then(|c| get_prop(cscope, c, "prototype"));
+    let top_err_p = prop_obj(cscope, top_g, "Error").and_then(|c| get_prop(cscope, c, "prototype"));
+    let child_obj_p =
+        prop_obj(cscope, child_proxy, "Object").and_then(|c| get_prop(cscope, c, "prototype"));
+    let child_err_p =
+        prop_obj(cscope, child_proxy, "Error").and_then(|c| get_prop(cscope, c, "prototype"));
+
+    let mut cur = Some(Local::new(cscope, start_cp));
+    for _ in 0..24 {
+        let Some(cp) = cur else {
+            break;
+        };
+        if super::iframe_proto::host_proto_of(cscope, cp.into()).is_none() {
+            break;
+        }
+        wrap_xo_child_proto_in_cscope(cscope, child_proxy, cp);
+        let next_p = cp.get_prototype(cscope);
+        let Some(pv) = next_p else {
+            break;
+        };
+        if pv.is_null_or_undefined() {
+            break;
+        }
+        if let Some(cop) = child_obj_p
+            && top_obj_p.is_some_and(|tp| pv.strict_equals(tp))
+        {
+            let _ = cp.set_prototype(cscope, cop);
+            break;
+        }
+        if let Some(cep) = child_err_p
+            && top_err_p.is_some_and(|te| pv.strict_equals(te))
+        {
+            let _ = cp.set_prototype(cscope, cep);
+            break;
+        }
+        cur = as_obj(pv);
+    }
+}
+
 /// Resolve the calling JS realm's `v8::Context` when a cross-origin proxy trap
 /// (created in `top_ctx`) is invoked from another realm (e.g. a cross-origin
 /// or sandboxed child iframe, synchronous script, microtask, timer, or event).
@@ -79,7 +161,29 @@ pub(crate) fn proto_chain_reaches_top_intrinsic(
     let child_err_p =
         prop_obj(cscope, cur_g, "Error").and_then(|c| get_prop(cscope, c, "prototype"));
 
-    let mut cur = obj.get_prototype(cscope);
+    fn get_proto_unwrapped<'s>(
+        sc: &mut v8::PinScope<'s, '_>,
+        cur_g: Local<'_, v8::Object>,
+        o: Local<'_, v8::Object>,
+    ) -> Option<Local<'s, v8::Value>> {
+        let u = crate::webidl::core::dispatch::unwrap_platform_proxy(sc, o)
+            .unwrap_or_else(|| Local::new(sc, o));
+        if u.is_proxy() {
+            prop_obj(sc, cur_g, "Object").and_then(|oc| {
+                crate::webidl::core::value_families::call_method(
+                    sc,
+                    oc,
+                    "getPrototypeOf",
+                    &[u.into()],
+                )
+            })
+        } else {
+            u.get_prototype(sc)
+        }
+    }
+    let start_obj = crate::webidl::core::dispatch::unwrap_platform_proxy(cscope, obj)
+        .unwrap_or_else(|| Local::new(cscope, obj));
+    let mut cur = get_proto_unwrapped(cscope, cur_g, start_obj);
     for _ in 0..20 {
         let Some(pv) = cur else {
             return false;
@@ -99,7 +203,7 @@ pub(crate) fn proto_chain_reaches_top_intrinsic(
         {
             return true;
         }
-        cur = as_obj(pv).and_then(|po| po.get_prototype(cscope));
+        cur = as_obj(pv).and_then(|po| get_proto_unwrapped(cscope, cur_g, po));
     }
     false
 }
@@ -477,7 +581,9 @@ pub(crate) fn re_realm_xo_val<'s>(
 
     let top_obj_p =
         prop_obj(cscope, top_g, "Object").and_then(|c| get_prop(cscope, c, "prototype"));
-    let cur_p = obj.get_prototype(cscope);
+    let unwrapped_obj = crate::webidl::core::dispatch::unwrap_platform_proxy(cscope, obj)
+        .unwrap_or_else(|| Local::new(cscope, obj));
+    let cur_p = unwrapped_obj.get_prototype(cscope);
 
     // Plain top-realm data object (e.g. `performance.toJSON()`, descriptor, dict):
     // clone into a fresh child-realm object when it has no own functions and is not

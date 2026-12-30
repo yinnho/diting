@@ -4127,3 +4127,427 @@ async fn wave_u_p0_1_sandboxed_and_xo_iframe_cannot_escape_to_top_realm() {
         "P0-1 cross-origin / sandboxed isolation probe failed: {v}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn track_f2_xo_iframe_mobile_fireye_stealth_and_platform_parity() {
+    use std::io::{Read, Write};
+
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
+
+    // Serve a genuine cross-origin HTML iframe on an ephemeral localhost port.
+    let child_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let child_port = child_listener.local_addr().unwrap().port();
+    let parent_port = child_port.wrapping_add(1).max(1025);
+    let parent_origin = format!("http://127.0.0.1:{parent_port}");
+    let parent_url = format!("{parent_origin}/order/detail?id=999");
+
+    let child_html = r##"<!doctype html><html><body><script>
+        (async () => {
+            const out = { err: null };
+            try {
+                // 1. WebAssembly.compileStreaming & instantiateStreaming
+                out.wasmCompileType = typeof WebAssembly.compileStreaming;
+                out.wasmInstType = typeof WebAssembly.instantiateStreaming;
+                out.wasmCompileChildFn = WebAssembly.compileStreaming.constructor === Function;
+                const minimalWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+                const mod = await WebAssembly.compileStreaming(
+                    Promise.resolve(new Response(minimalWasm, { headers: { 'Content-Type': 'application/wasm' } }))
+                );
+                const inst = await WebAssembly.instantiateStreaming(
+                    new Response(minimalWasm, { headers: { 'Content-Type': 'application/wasm' } })
+                );
+                out.wasmCompileOk = mod instanceof WebAssembly.Module;
+                out.wasmInstOk = Boolean(inst && inst.module instanceof WebAssembly.Module && inst.instance instanceof WebAssembly.Instance);
+
+                // 2. 'ontouchstart' in window/document/div & assignment on mobile session
+                out.touchInWin = 'ontouchstart' in window && 'ontouchmove' in window && 'ontouchend' in window && 'ontouchcancel' in window;
+                out.touchInDoc = 'ontouchstart' in document;
+                out.touchInDiv = 'ontouchstart' in document.createElement('div');
+                out.touchInitNull = window.ontouchstart === null;
+                let touchFired = 0;
+                const touchFn = () => { touchFired++; };
+                window.ontouchstart = touchFn;
+                out.touchRoundTrip = window.ontouchstart === touchFn;
+                window.dispatchEvent(new Event('touchstart'));
+                out.touchDispatched = touchFired === 1;
+                const tsDesc = Object.getOwnPropertyDescriptor(window, 'ontouchstart');
+                out.touchGetterName = tsDesc && tsDesc.get ? tsDesc.get.name : '';
+                out.touchGetterChildFn = Boolean(tsDesc && tsDesc.get && tsDesc.get.constructor === Function);
+
+                // 3. document.hasFocus(), location.ancestorOrigins, document.referrer
+                out.hasFocus = document.hasFocus();
+                out.referrer = document.referrer;
+                const ao = location.ancestorOrigins;
+                out.aoTag = Object.prototype.toString.call(ao);
+                out.aoLen = ao.length;
+                out.ao0 = ao[0];
+                out.aoItem0 = ao.item(0);
+                out.aoItem1 = ao.item(1);
+                out.aoContainsHit = ao.contains(ao[0]);
+                out.aoContainsMiss = ao.contains('https://not-an-ancestor.invalid');
+                out.aoStable = location.ancestorOrigins === ao;
+                out.aoItemChildFn = ao.item.constructor === Function;
+
+                // 4. Prototype chains, window instanceof Window/EventTarget, Function.prototype.toString & caching
+                out.winInstWin = window instanceof Window;
+                out.winInstET = window instanceof EventTarget;
+                out.winProtoEq = Object.getPrototypeOf(window) === Window.prototype;
+                out.winCtorChildFn = Window.constructor === Function;
+                out.etProtoChainChildObj = Object.getPrototypeOf(EventTarget.prototype) === Object.prototype;
+                out.touchEvChain =
+                    Object.getPrototypeOf(TouchEvent.prototype) === UIEvent.prototype &&
+                    Object.getPrototypeOf(UIEvent.prototype) === Event.prototype &&
+                    Object.getPrototypeOf(Event.prototype) === Object.prototype;
+                out.ptrEvChain =
+                    Object.getPrototypeOf(PointerEvent.prototype) === MouseEvent.prototype &&
+                    Object.getPrototypeOf(MouseEvent.prototype) === UIEvent.prototype;
+                out.elemChain =
+                    Object.getPrototypeOf(HTMLElement.prototype) === Element.prototype &&
+                    Object.getPrototypeOf(Element.prototype) === Node.prototype &&
+                    Object.getPrototypeOf(Node.prototype) === EventTarget.prototype;
+                out.docChain = Object.getPrototypeOf(Document.prototype) === Node.prototype;
+                const tev = new TouchEvent('touchstart');
+                out.tevInstAndProto = tev instanceof TouchEvent && Object.getPrototypeOf(tev) === TouchEvent.prototype;
+                const div = document.createElement('div');
+                out.divInstAndProto = div instanceof HTMLDivElement && Object.getPrototypeOf(div) === HTMLDivElement.prototype;
+                TouchEvent.prototype.__f2Pollute = 'child-only';
+
+                const pq1 = navigator.permissions.query;
+                const pq2 = navigator.permissions.query;
+                out.pqStable = pq1 === pq2;
+                out.pqToStr = Function.prototype.toString.call(pq1);
+                let pqNonCtor = false;
+                try { new pq1(); } catch (e) { pqNonCtor = e instanceof TypeError; }
+                out.pqNonCtor = pqNonCtor;
+                const iwDesc = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+                out.iwEnum = Boolean(iwDesc && iwDesc.enumerable);
+                out.iwGetToStr = iwDesc && iwDesc.get ? Function.prototype.toString.call(iwDesc.get) : '';
+
+                // 5. window.chrome, window.visualViewport, navigator.*, performance
+                out.chromeNoRuntime = !('runtime' in window.chrome);
+                out.chromeNoAppOnAndroid = !('app' in window.chrome);
+                const lt1 = chrome.loadTimes();
+                const csi1 = chrome.csi();
+                await new Promise(r => setTimeout(r, 15));
+                const lt2 = chrome.loadTimes();
+                const csi2 = chrome.csi();
+                out.ltStable = lt1.requestTime === lt2.requestTime && lt1.finishLoadTime === lt2.finishLoadTime;
+                out.csiStable = csi1.startE === csi2.startE && csi1.onloadT === csi2.onloadT;
+                out.vvInst = window.visualViewport instanceof VisualViewport && window.visualViewport instanceof EventTarget;
+                out.vvDimsMatch = window.visualViewport.width === window.innerWidth && window.visualViewport.height === window.innerHeight;
+                const bat = await navigator.getBattery();
+                out.batInst = bat instanceof BatteryManager && bat instanceof EventTarget;
+                out.batOwnKeys = Object.keys(bat).length;
+                out.batLevel = bat.level;
+                out.batCharging = bat.charging;
+                const gp = navigator.getGamepads();
+                out.gamepadsEmpty = Array.isArray(gp) && gp.length === 0;
+                const reqNavProps = [
+                    'bluetooth', 'gpu', 'hid', 'keyboard', 'mediaSession', 'presentation',
+                    'serial', 'usb', 'xr', 'canShare', 'share', 'clearAppBadge', 'setAppBadge',
+                    'getUserMedia', 'webkitGetUserMedia', 'requestMIDIAccess',
+                    'requestMediaKeySystemAccess', 'getInstalledRelatedApps',
+                    'registerProtocolHandler', 'unregisterProtocolHandler',
+                ];
+                out.navMissing = reqNavProps.filter(k => !(k in Navigator.prototype));
+                out.perfInstET = performance instanceof Performance && performance instanceof EventTarget && Object.getPrototypeOf(Performance.prototype) === EventTarget.prototype;
+                out.perfTimingTag = Object.prototype.toString.call(performance.timing);
+                out.perfNavTag = Object.prototype.toString.call(performance.navigation);
+
+                // 6. Mobile Android WebGL limits & XO WebGL extensions
+                const cvs = document.createElement('canvas');
+                out.cvsProtoEq = Object.getPrototypeOf(cvs) === HTMLCanvasElement.prototype;
+                out.cvsGetCtxChildFn = cvs.getContext.constructor === Function;
+                const gl = cvs.getContext('webgl');
+                out.glProtoEq = Object.getPrototypeOf(gl) === WebGLRenderingContext.prototype;
+                out.glProtoChainChildObj = Object.getPrototypeOf(Object.getPrototypeOf(gl)) === Object.prototype;
+                out.glGetExtChildFn = gl.getExtension.constructor === Function;
+                const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+                out.dbgTag = Object.prototype.toString.call(dbg);
+                out.dbgProtoChildObj = Object.getPrototypeOf(Object.getPrototypeOf(dbg)) === Object.prototype;
+                out.glRenderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+                out.glMaxVuv = gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS);
+                out.glMaxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+                const pts = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE);
+                out.glPtsIsF32 = pts instanceof Float32Array;
+                out.glPts = [pts[0], pts[1]];
+                const vao = gl.getExtension('OES_vertex_array_object');
+                out.vaoMethodToStr = vao ? Function.prototype.toString.call(vao.createVertexArrayOES) : '';
+                out.vaoMethodChildFn = Boolean(vao && vao.createVertexArrayOES.constructor === Function);
+                const spf = (p) => {
+                    const r = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, p);
+                    return [r.rangeMin, r.rangeMax, r.precision];
+                };
+                out.spfHF = spf(gl.HIGH_FLOAT);
+                out.spfMF = spf(gl.MEDIUM_FLOAT);
+                out.spfLF = spf(gl.LOW_FLOAT);
+                out.spfHI = spf(gl.HIGH_INT);
+                out.spfMI = spf(gl.MEDIUM_INT);
+                out.spfLI = spf(gl.LOW_INT);
+            } catch (e) {
+                out.err = (e && e.stack) ? e.stack : String(e);
+            }
+            parent.postMessage({ kind: 'f2-probe', path: location.pathname, out }, '*');
+        })();
+    </script></body></html>"##;
+
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = child_listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                child_html.len(),
+                child_html
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url(&parent_url);
+    rt.set_user_agent(
+        "Mozilla/5.0 (Linux; Android 14; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
+    );
+
+    let script = format!(
+        r##"async () => {{
+            const topBat = await navigator.getBattery();
+            const reports = {{}};
+            const waitAll = new Promise((resolve) => {{
+                window.addEventListener('message', (ev) => {{
+                    if (ev.data && ev.data.kind === 'f2-probe') {{
+                        reports[ev.data.path] = ev.data.out;
+                        if (Object.keys(reports).length >= 3) resolve();
+                    }}
+                }});
+            }});
+            const mk = (path, rp) => {{
+                const f = document.createElement('iframe');
+                f.style.width = '320px';
+                f.style.height = '240px';
+                if (rp) f.setAttribute('referrerpolicy', rp);
+                f.src = 'http://127.0.0.1:{child_port}' + path;
+                document.getElementById('slot').appendChild(f);
+                return f;
+            }};
+            const fDef = mk('/default', '');
+            mk('/unsafe', 'unsafe-url');
+            mk('/noref', 'no-referrer');
+            await Promise.race([waitAll, new Promise(r => setTimeout(r, 3000))]);
+            // Verify detached same-origin iframe document.hasFocus() returns false.
+            const so = document.createElement('iframe');
+            so.srcdoc = '<!doctype html><body>ok</body>';
+            document.getElementById('slot').appendChild(so);
+            const soDoc = so.contentDocument;
+            const soFocusAttached = soDoc.hasFocus();
+            so.remove();
+            const soFocusDetached = soDoc.hasFocus();
+            void fDef;
+            return {{
+                topBatLevel: topBat.level,
+                topBatCharging: topBat.charging,
+                parentTouchPolluted: TouchEvent.prototype.__f2Pollute !== undefined,
+                soFocusAttached,
+                soFocusDetached,
+                reports,
+            }};
+        }}"##
+    );
+    let v = rt
+        .call_function_on_remote(&script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+
+    assert_eq!(v["soFocusAttached"], true, "{v}");
+    assert_eq!(v["soFocusDetached"], false, "{v}");
+
+    assert_eq!(
+        v["parentTouchPolluted"], false,
+        "child mutated parent TouchEvent.prototype: {v}"
+    );
+    let rep = &v["reports"]["/default"];
+    assert_eq!(rep["err"], serde_json::Value::Null, "child error: {rep}");
+    // Group 1
+    assert_eq!(rep["wasmCompileType"], "function", "{rep}");
+    assert_eq!(rep["wasmInstType"], "function", "{rep}");
+    assert_eq!(rep["wasmCompileChildFn"], true, "{rep}");
+    assert_eq!(rep["wasmCompileOk"], true, "{rep}");
+    assert_eq!(rep["wasmInstOk"], true, "{rep}");
+    // Group 2
+    assert_eq!(rep["touchInWin"], true, "{rep}");
+    assert_eq!(rep["touchInDoc"], true, "{rep}");
+    assert_eq!(rep["touchInDiv"], true, "{rep}");
+    assert_eq!(rep["touchInitNull"], true, "{rep}");
+    assert_eq!(rep["touchRoundTrip"], true, "{rep}");
+    assert_eq!(rep["touchDispatched"], true, "{rep}");
+    assert_eq!(rep["touchGetterName"], "get ontouchstart", "{rep}");
+    assert_eq!(rep["touchGetterChildFn"], true, "{rep}");
+    // Group 3
+    assert_eq!(rep["hasFocus"], true, "{rep}");
+    assert_eq!(
+        rep["referrer"],
+        format!("{parent_origin}/"),
+        "default cross-origin referrer must be origin-only: {rep}"
+    );
+    assert_eq!(
+        v["reports"]["/unsafe"]["referrer"], parent_url,
+        "unsafe-url referrer must be full URL: {v}"
+    );
+    assert_eq!(
+        v["reports"]["/noref"]["referrer"], "",
+        "no-referrer must be empty: {v}"
+    );
+    assert_eq!(rep["aoTag"], "[object DOMStringList]", "{rep}");
+    assert_eq!(rep["aoLen"], 1, "{rep}");
+    assert_eq!(rep["ao0"], parent_origin, "{rep}");
+    assert_eq!(rep["aoItem0"], parent_origin, "{rep}");
+    assert_eq!(rep["aoItem1"], serde_json::Value::Null, "{rep}");
+    assert_eq!(rep["aoContainsHit"], true, "{rep}");
+    assert_eq!(rep["aoContainsMiss"], false, "{rep}");
+    assert_eq!(rep["aoStable"], true, "{rep}");
+    assert_eq!(rep["aoItemChildFn"], true, "{rep}");
+    // Group 4
+    assert_eq!(rep["winInstWin"], true, "{rep}");
+    assert_eq!(rep["winInstET"], true, "{rep}");
+    assert_eq!(rep["winProtoEq"], true, "{rep}");
+    assert_eq!(rep["winCtorChildFn"], true, "{rep}");
+    assert_eq!(rep["etProtoChainChildObj"], true, "{rep}");
+    assert_eq!(rep["touchEvChain"], true, "{rep}");
+    assert_eq!(rep["ptrEvChain"], true, "{rep}");
+    assert_eq!(rep["elemChain"], true, "{rep}");
+    assert_eq!(rep["docChain"], true, "{rep}");
+    assert_eq!(rep["tevInstAndProto"], true, "{rep}");
+    assert_eq!(rep["divInstAndProto"], true, "{rep}");
+    assert_eq!(rep["pqStable"], true, "{rep}");
+    assert!(
+        rep["pqToStr"]
+            .as_str()
+            .is_some_and(|s| s.contains("function query()") && s.contains("[native code]")),
+        "permissions.query toString lost name: {rep}"
+    );
+    assert_eq!(rep["pqNonCtor"], true, "{rep}");
+    assert_eq!(rep["iwEnum"], true, "{rep}");
+    assert!(
+        rep["iwGetToStr"]
+            .as_str()
+            .is_some_and(|s| s.contains("function get innerWidth()") && s.contains("[native code]")),
+        "innerWidth getter toString lost name: {rep}"
+    );
+    // Group 5
+    assert_eq!(rep["chromeNoRuntime"], true, "{rep}");
+    assert_eq!(rep["chromeNoAppOnAndroid"], true, "{rep}");
+    assert_eq!(rep["ltStable"], true, "{rep}");
+    assert_eq!(rep["csiStable"], true, "{rep}");
+    assert_eq!(rep["vvInst"], true, "{rep}");
+    assert_eq!(rep["vvDimsMatch"], true, "{rep}");
+    assert_eq!(rep["batInst"], true, "{rep}");
+    assert_eq!(rep["batOwnKeys"], 0, "{rep}");
+    assert_eq!(rep["batLevel"], v["topBatLevel"], "{rep}");
+    assert_eq!(rep["batCharging"], v["topBatCharging"], "{rep}");
+    assert_eq!(rep["gamepadsEmpty"], true, "{rep}");
+    assert_eq!(rep["navMissing"], serde_json::json!([]), "{rep}");
+    assert_eq!(rep["perfInstET"], true, "{rep}");
+    assert_eq!(rep["perfTimingTag"], "[object PerformanceTiming]", "{rep}");
+    assert_eq!(rep["perfNavTag"], "[object PerformanceNavigation]", "{rep}");
+    // Group 6
+    assert_eq!(rep["cvsProtoEq"], true, "{rep}");
+    assert_eq!(rep["cvsGetCtxChildFn"], true, "{rep}");
+    assert_eq!(rep["glProtoEq"], true, "{rep}");
+    assert_eq!(rep["glProtoChainChildObj"], true, "{rep}");
+    assert_eq!(rep["glGetExtChildFn"], true, "{rep}");
+    assert_eq!(rep["dbgTag"], "[object WebGLDebugRendererInfo]", "{rep}");
+    assert_eq!(rep["dbgProtoChildObj"], true, "{rep}");
+    let gl_r = rep["glRenderer"].as_str().unwrap_or("");
+    assert!(
+        gl_r.contains("Adreno") || gl_r.contains("Mali"),
+        "expected mobile GPU renderer, got {gl_r}"
+    );
+    assert_eq!(rep["glMaxVuv"], 1024, "{rep}");
+    assert!(
+        rep["glMaxTex"] == 8192 || rep["glMaxTex"] == 16384,
+        "unexpected mobile MAX_TEXTURE_SIZE: {rep}"
+    );
+    assert_eq!(rep["glPtsIsF32"], true, "{rep}");
+    assert_eq!(rep["glPts"][0], 1.0, "{rep}");
+    assert!(
+        rep["glPts"][1] == 1023.0 || rep["glPts"][1] == 1024.0,
+        "unexpected ALIASED_POINT_SIZE_RANGE: {rep}"
+    );
+    assert!(
+        rep["vaoMethodToStr"].as_str().is_some_and(|s| s
+            .contains("function createVertexArrayOES()")
+            && s.contains("[native code]")),
+        "OES_vertex_array_object method lost name: {rep}"
+    );
+    assert_eq!(rep["vaoMethodChildFn"], true, "{rep}");
+    assert_eq!(rep["spfHF"], serde_json::json!([127, 127, 23]), "{rep}");
+    assert_eq!(rep["spfMF"], serde_json::json!([15, 15, 10]), "{rep}");
+    assert_eq!(rep["spfLF"], serde_json::json!([15, 15, 10]), "{rep}");
+    assert_eq!(rep["spfHI"], serde_json::json!([31, 30, 0]), "{rep}");
+    assert_eq!(rep["spfMI"], serde_json::json!([15, 14, 0]), "{rep}");
+    assert_eq!(rep["spfLI"], serde_json::json!([7, 6, 0]), "{rep}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn track_f2_xo_iframe_desktop_omits_touch_and_keeps_plugins_and_chrome_app() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://desktop.example.test/page");
+
+    let script = r##"async () => {
+        const msg = new Promise(resolve => {
+            window.addEventListener('message', e => {
+                if (e.data && e.data.kind === 'f2-desktop') resolve(e.data.out);
+            });
+        });
+        const f = document.createElement('iframe');
+        f.setAttribute('sandbox', 'allow-scripts');
+        f.srcdoc = `<!doctype html><script>
+            const p0 = navigator.plugins[0];
+            const m0 = navigator.mimeTypes[0];
+            parent.postMessage({
+                kind: 'f2-desktop',
+                out: {
+                    touchInWin: 'ontouchstart' in window,
+                    touchInDoc: 'ontouchstart' in document,
+                    chromeNoRuntime: !('runtime' in window.chrome),
+                    chromeHasApp: Boolean(window.chrome.app && window.chrome.app.isInstalled === false),
+                    pluginsLen: navigator.plugins.length,
+                    mimesLen: navigator.mimeTypes.length,
+                    p0Inst: p0 instanceof Plugin,
+                    p0Item0Inst: p0 && p0[0] instanceof MimeType,
+                    p0OwnName: p0 ? Object.prototype.hasOwnProperty.call(p0, 'name') : true,
+                    pProtoNameGetter: Boolean(Object.getOwnPropertyDescriptor(Plugin.prototype, 'name')?.get),
+                    m0EnabledPlugEq: m0 && m0.enabledPlugin === p0,
+                }
+            }, '*');
+        </script>`;
+        document.getElementById('slot').appendChild(f);
+        return await Promise.race([msg, new Promise(r => setTimeout(() => r({ timeout: true }), 2000))]);
+    }"##;
+    let v = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(v["touchInWin"], false, "{v}");
+    assert_eq!(v["touchInDoc"], false, "{v}");
+    assert_eq!(v["chromeNoRuntime"], true, "{v}");
+    assert_eq!(v["chromeHasApp"], true, "{v}");
+    assert_eq!(v["pluginsLen"], 5, "{v}");
+    assert_eq!(v["mimesLen"], 2, "{v}");
+    assert_eq!(v["p0Inst"], true, "{v}");
+    assert_eq!(v["p0Item0Inst"], true, "{v}");
+    assert_eq!(v["p0OwnName"], false, "{v}");
+    assert_eq!(v["pProtoNameGetter"], true, "{v}");
+    assert_eq!(v["m0EnabledPlugEq"], true, "{v}");
+}

@@ -1022,7 +1022,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                     rv.set(r.into());
                 }
         }
-        14 => rv.set_bool(false),
+        14 => rv.set_bool(super::iframe_origin::iframe_doc_has_focus(scope, global, this)),
         15 => {
             let mut chunk = String::new();
             for i in 0..args.length() {

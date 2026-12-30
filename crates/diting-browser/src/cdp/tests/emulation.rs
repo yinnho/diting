@@ -176,8 +176,8 @@ async fn emulated_media_moves_the_cascade_with_the_queries() {
     assert_eq!(client.eval(colour, &session).await, own);
 }
 
-/// Touch emulation moves the touch points and what the pointer queries
-/// answer — not whether the page has touch events, as in Chrome.
+/// Touch emulation moves the touch points, `ontouchstart` handlers, and
+/// what the pointer queries answer — and restores desktop state when turned off.
 #[tokio::test]
 async fn touch_emulation_moves_the_pointers_and_the_touch_points() {
     let (mut client, session) = bridge("about:blank").await;
@@ -194,7 +194,7 @@ async fn touch_emulation_moves_the_pointers_and_the_touch_points() {
         .await;
     assert_eq!(
         touch(&mut client, &session).await,
-        json!([5, false, true, false, true, true])
+        json!([5, true, true, false, true, true])
     );
     // Off, nothing of it stays.
     client
@@ -286,7 +286,7 @@ async fn the_pins_are_the_sessions_and_outlive_the_page() {
     assert_eq!(size(&mut client, &session).await, sized);
     assert_eq!(
         touch(&mut client, &session).await,
-        json!([5, false, true, false, true, true])
+        json!([5, true, true, false, true, true])
     );
     #[cfg(feature = "screenshot")]
     assert_eq!(
@@ -320,7 +320,7 @@ async fn the_pins_are_the_sessions_and_outlive_the_page() {
     assert_eq!(identity(&mut client, &session).await, expected);
     assert_eq!(
         touch(&mut client, &session).await,
-        json!([5, false, true, false, true, true])
+        json!([5, true, true, false, true, true])
     );
 
     // And each is let go by what is empty.

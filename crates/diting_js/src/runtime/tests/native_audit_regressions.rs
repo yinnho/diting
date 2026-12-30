@@ -4070,7 +4070,8 @@ async fn cross_origin_iframe_chrome_stealth_webidl_and_intl_parity() {
                             conTag: Object.prototype.toString.call(console),
                             chromeLtOk: typeof lt.requestTime === 'number' && lt.requestTime > 1e9,
                             chromeCsiTran: csi.tran,
-                            chromeAppInstalled: chrome.app.isInstalled,
+                            chromeAppPresent: 'app' in chrome,
+                            chromeRuntimePresent: 'runtime' in chrome,
                             tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
                             tzOff: new Date().getTimezoneOffset(),
                             dateToStr: Function.prototype.toString.call(Date),
@@ -4113,7 +4114,12 @@ async fn cross_origin_iframe_chrome_stealth_webidl_and_intl_parity() {
     assert_eq!(v["productSub"], "20030107", "{v}");
     assert_eq!(v["javaEnabled"], false, "{v}");
     assert_eq!(v["batTag"], "[object BatteryManager]", "{v}");
-    assert_eq!(v["batLevel"], 1, "{v}");
+    assert!(
+        v["batLevel"]
+            .as_f64()
+            .is_some_and(|lvl| lvl > 0.0 && lvl <= 1.0),
+        "battery level must match persona range (0, 1]: {v}"
+    );
     assert_eq!(v["scrTag"], "[object Screen]", "{v}");
     assert_eq!(v["scrOwnKeys"], 0, "{v}");
     assert_eq!(v["oriTag"], "[object ScreenOrientation]", "{v}");
@@ -4125,7 +4131,14 @@ async fn cross_origin_iframe_chrome_stealth_webidl_and_intl_parity() {
     assert_eq!(v["conTag"], "[object console]", "{v}");
     assert_eq!(v["chromeLtOk"], true, "{v}");
     assert_eq!(v["chromeCsiTran"], 15, "{v}");
-    assert_eq!(v["chromeAppInstalled"], false, "{v}");
+    assert_eq!(
+        v["chromeAppPresent"], false,
+        "Chrome Android mobile omits chrome.app: {v}"
+    );
+    assert_eq!(
+        v["chromeRuntimePresent"], false,
+        "normal web pages omit chrome.runtime: {v}"
+    );
     assert_eq!(
         v["tz"], "Asia/Tokyo",
         "iframe Intl must inherit top timezone: {v}"

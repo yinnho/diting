@@ -403,6 +403,23 @@ pub(crate) fn init_event_on_obj<'a>(
     detail: Local<'a, v8::Value>,
     trusted: bool,
 ) {
+    init_event_on_obj_with_ctx(
+        scope, this, ty, bubbles, cancelable, composed, detail, trusted, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn init_event_on_obj_with_ctx<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    this: Local<'a, v8::Object>,
+    ty: Local<'a, v8::String>,
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+    detail: Local<'a, v8::Value>,
+    trusted: bool,
+    ctx_hint: Option<Local<'a, v8::Context>>,
+) {
     let now = event_timestamp_now(scope);
     let null: Local<v8::Value> = v8::null(scope).into();
     let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
@@ -439,7 +456,7 @@ pub(crate) fn init_event_on_obj<'a>(
     );
     let key = state_key(scope);
     this.set_private(scope, key, st.into());
-    install_is_trusted(scope, this);
+    install_is_trusted_with_ctx(scope, this, ctx_hint);
 }
 
 /// Direct Rust `EventInit` reader + `Event` branding on `this`, avoiding
@@ -454,6 +471,7 @@ pub(crate) fn init_event_from_dict_on_obj<'a>(
     let mut bubbles = false;
     let mut cancelable = false;
     let mut composed = false;
+    let mut view_ctx_hint: Option<Local<'a, v8::Context>> = None;
     if let Some(dict) = init_obj {
         let kb = crate::webidl::core::v8_util::istr(scope, b"bubbles");
         let Some(bv) = dict.get(scope, kb.into()) else {
@@ -470,9 +488,33 @@ pub(crate) fn init_event_from_dict_on_obj<'a>(
             return false;
         };
         composed = pv.boolean_value(scope);
+        if crate::dom_wrapper::has_child_iframes(scope) {
+            let kv = crate::webidl::core::v8_util::istr(scope, b"view");
+            if let Some(vv) = dict.get(scope, kv.into())
+                && let Ok(vo) = Local::<v8::Object>::try_from(vv)
+            {
+                let uw = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, vo);
+                if crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, uw) {
+                    view_ctx_hint =
+                        crate::webidl::iframe::iframe_context::existing_child_context_for_win(
+                            scope, uw,
+                        );
+                }
+            }
+        }
     }
     let null: Local<v8::Value> = v8::null(scope).into();
-    init_event_on_obj(scope, this, ty, bubbles, cancelable, composed, null, false);
+    init_event_on_obj_with_ctx(
+        scope,
+        this,
+        ty,
+        bubbles,
+        cancelable,
+        composed,
+        null,
+        false,
+        view_ctx_hint,
+    );
     true
 }
 
@@ -500,10 +542,120 @@ pub(crate) fn create_native_event_direct<'a>(
     Some(obj)
 }
 
+/// Resolve a child iframe `v8::Context` when an `Event` is constructed for a
+/// child iframe realm so `Object.getOwnPropertyDescriptor(ev, 'isTrusted').get`
+/// belongs to that child context (no cross-realm `Function` leak) while staying
+/// non-configurable and tamper-proof per DOM spec.
+fn resolve_child_ctx_for_is_trusted<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    ctx_hint: Option<Local<'s, v8::Context>>,
+) -> Option<Local<'s, v8::Context>> {
+    if !crate::dom_wrapper::has_child_iframes(scope) {
+        return None;
+    }
+    if let Some(hint) = ctx_hint {
+        return Some(hint);
+    }
+    let is_child_ctx = |sc: &mut v8::PinScope<'_, '_>, ctx: Local<'_, v8::Context>| -> bool {
+        let g = ctx.global(sc);
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(sc, g).is_some()
+    };
+    if let Some(cctx) = this.get_creation_context(scope)
+        && is_child_ctx(scope, cctx)
+    {
+        return Some(cctx);
+    }
+    let cur_g = {
+        let cur = scope.get_current_context();
+        v8::Global::new(scope, cur)
+    };
+    let cur = Local::new(scope, &cur_g);
+    if is_child_ctx(scope, cur) {
+        return Some(cur);
+    }
+    let entered_diff = {
+        let cur_now = scope.get_current_context();
+        let entered = scope.get_entered_or_microtask_context();
+        (entered != cur_now).then(|| v8::Global::new(scope, entered))
+    };
+    if let Some(eg) = entered_diff {
+        let entered = Local::new(scope, &eg);
+        if is_child_ctx(scope, entered) {
+            return Some(entered);
+        }
+    }
+    None
+}
+
+/// Get or lazily create a `get isTrusted` getter function owned by `target_ctx`
+/// (cached on `target_ctx.global()` so iframe disposal collects it cleanly with
+/// zero reference retained in `RealmState` or `top_global`).
+fn get_or_create_ctx_is_trusted_getter<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target_ctx: Local<'_, v8::Context>,
+) -> Option<Local<'s, v8::Function>> {
+    let cur = scope.get_current_context();
+    if target_ctx == cur {
+        let g = cur.global(scope);
+        let pk = private(scope, "diting#ev-ctx-itget");
+        if let Some(gf) = g
+            .get_private(scope, pk)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            return Some(gf);
+        }
+        let itg = FunctionTemplate::builder_raw(it_get)
+            .length(0)
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope);
+        itg.remove_prototype();
+        itg.set_class_name(s(scope, "get isTrusted"));
+        let gf = itg.get_function(scope)?;
+        g.set_private(scope, pk, gf.into());
+        return Some(gf);
+    }
+    let cscope = &mut v8::ContextScope::new(scope, target_ctx);
+    let g = target_ctx.global(cscope);
+    let pk = private(cscope, "diting#ev-ctx-itget");
+    if let Some(gf) = g
+        .get_private(cscope, pk)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        return Some(gf);
+    }
+    let itg = FunctionTemplate::builder_raw(it_get)
+        .length(0)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(cscope);
+    itg.remove_prototype();
+    itg.set_class_name(s(cscope, "get isTrusted"));
+    let gf = itg.get_function(cscope)?;
+    g.set_private(cscope, pk, gf.into());
+    Some(gf)
+}
+
 /// The [LegacyUnforgeable] isTrusted: an own getter-only accessor
 /// `{e:true, c:false}` on every instance - including instances of page
 /// subclasses, whose `this` the base constructor just branded.
-fn install_is_trusted(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) {
+fn install_is_trusted_with_ctx<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    this: Local<'a, v8::Object>,
+    ctx_hint: Option<Local<'a, v8::Context>>,
+) {
+    if let Some(child_ctx) = resolve_child_ctx_for_is_trusted(scope, this, ctx_hint)
+        && let Some(gf) = get_or_create_ctx_is_trusted_getter(scope, child_ctx)
+    {
+        let undef = v8::undefined(scope);
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef.into());
+        desc.set_enumerable(true);
+        desc.set_configurable(false);
+        let name =
+            v8::String::new_from_one_byte(scope, b"isTrusted", v8::NewStringType::Internalized)
+                .unwrap();
+        let _ = this.define_property(scope, name.into(), &desc);
+        return;
+    }
     let getter_opt = crate::realm_state::with_active_realm_ref(scope, |st| {
         st.ev_is_trusted_getter
             .borrow()

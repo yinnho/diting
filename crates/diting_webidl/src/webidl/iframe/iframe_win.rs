@@ -224,7 +224,7 @@ webidl_cb!(fn cb_iframe_win_forced_get(scope, global, args, mut rv) -> Option<()
 });
 
 // data: prop_name (V8 String)
-webidl_cb!(fn cb_iframe_win_on_get(scope, args, mut rv) {
+webidl_cb!(pub(super) fn cb_iframe_win_on_get(scope, args, mut rv) {
     let key = args.data();
     let target = super::iframe_context::unwrap_iframe_win(scope, args.this());
     if let Some(m) = priv_get_obj(scope, target, PRIV_FRAME_ON)
@@ -237,7 +237,7 @@ webidl_cb!(fn cb_iframe_win_on_get(scope, args, mut rv) {
     rv.set_null();
 });
 
-webidl_cb!(fn cb_iframe_win_on_set(scope, args) {
+webidl_cb!(pub(super) fn cb_iframe_win_on_set(scope, args) {
     let key = args.data();
     let target = super::iframe_context::unwrap_iframe_win(scope, args.this());
     let m = match priv_get_obj(scope, target, PRIV_FRAME_ON) {
@@ -872,11 +872,11 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     }
 
     let undef_v: Local<v8::Value> = v8::undefined(scope).into();
-    for (prop, is_w, is_outer) in [
-        (b"innerWidth" as &[u8], true, false),
-        (b"innerHeight", false, false),
-        (b"outerWidth", true, true),
-        (b"outerHeight", false, true),
+    for (prop, gname, is_w, is_outer) in [
+        (b"innerWidth" as &[u8], "get innerWidth", true, false),
+        (b"innerHeight", "get innerHeight", false, false),
+        (b"outerWidth", "get outerWidth", true, true),
+        (b"outerHeight", "get outerHeight", false, true),
     ] {
         let cfg = v8::Array::new(scope, 3);
         cfg.set_index(scope, 0, doc);
@@ -884,9 +884,10 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         cfg.set_index(scope, 1, bw.into());
         let bo = v8::Boolean::new(scope, is_outer);
         cfg.set_index(scope, 2, bo.into());
-        if let Some(gf) = make_native_fn(scope, cb_iframe_win_vp, "", 0, Some(cfg.into())) {
+        if let Some(gf) = make_native_fn(scope, cb_iframe_win_vp, gname, 0, Some(cfg.into())) {
+            crate::webidl::core::bootstrap::mark_native_direct(scope, gf.into(), None);
             let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef_v);
-            desc.set_enumerable(false);
+            desc.set_enumerable(true);
             desc.set_configurable(true);
             let pk = crate::webidl::core::v8_util::istr(scope, prop);
             let _ = this.define_property(scope, pk.into(), &desc);
@@ -1002,6 +1003,9 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         // Forced own properties + census parity (cached per realm on `global`).
         install_forced_own_props_cached(scope, global, this);
         install_census_parity_cached(scope, global, this, same_origin_with_top);
+        if super::iframe_xo_parity::is_touch_enabled(scope, global) {
+            super::iframe_xo_parity::install_win_touch_handlers(scope, this);
+        }
     }
 
     for cname in ["Text", "Comment"] {

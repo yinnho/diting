@@ -71,7 +71,7 @@ pub(super) fn make_child_iface<'s>(
     proto
 }
 
-fn make_child_fn<'s>(
+pub(super) fn make_child_fn<'s>(
     cscope: &mut v8::PinScope<'s, '_>,
     cb: impl v8::MapFnTo<v8::FunctionCallback>,
     name: &str,
@@ -183,9 +183,11 @@ fn install_child_screen(
     cscope: &mut v8::PinScope<'_, '_>,
     top_global: Local<'_, v8::Object>,
     child_proxy: Local<'_, v8::Object>,
+    et_proto: Local<'_, v8::Object>,
 ) {
     let scr_proto = make_child_iface(cscope, child_proxy, "Screen");
     let so_proto = make_child_iface(cscope, child_proxy, "ScreenOrientation");
+    let _ = so_proto.set_prototype(cscope, et_proto.into());
     let scr = v8::Object::with_prototype_and_properties(cscope, scr_proto.into(), &[], &[]);
     let orient = v8::Object::with_prototype_and_properties(cscope, so_proto.into(), &[], &[]);
 
@@ -309,8 +311,10 @@ fn install_child_performance(
     top_global: Local<'_, v8::Object>,
     child_proxy: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
-) {
+    et_proto: Local<'_, v8::Object>,
+) -> f64 {
     let perf_proto = make_child_iface(cscope, child_proxy, "Performance");
+    let _ = perf_proto.set_prototype(cscope, et_proto.into());
     let perf = v8::Object::with_prototype_and_properties(cscope, perf_proto.into(), &[], &[]);
 
     let raw_perf =
@@ -417,10 +421,29 @@ fn install_child_performance(
                 raw_timing,
                 &crate::webidl::perf::perf_entries::RESERVED_TIMING_ATTRS,
             );
+            super::iframe_xo_parity::set_to_string_tag(cscope, child_timing, "PerformanceTiming");
             def_proto_const_getter(cscope, perf_proto, "timing", child_timing.into());
         }
         if let Some(raw_nav) = prop_obj(cscope, raw_perf, "navigation") {
             let child_nav = build_xo_child_num_mirror(cscope, raw_nav, &["type", "redirectCount"]);
+            super::iframe_xo_parity::set_to_string_tag(cscope, child_nav, "PerformanceNavigation");
+            for (cname, cval) in [
+                ("TYPE_NAVIGATE", 0i32),
+                ("TYPE_RELOAD", 1),
+                ("TYPE_BACK_FORWARD", 2),
+                ("TYPE_RESERVED", 255),
+            ] {
+                let ck = v8_str(cscope, cname);
+                let cv = v8::Integer::new(cscope, cval);
+                let _ = child_nav.define_own_property(
+                    cscope,
+                    ck.into(),
+                    cv.into(),
+                    PropertyAttribute::READ_ONLY
+                        | PropertyAttribute::DONT_ENUM
+                        | PropertyAttribute::DONT_DELETE,
+                );
+            }
             def_proto_const_getter(cscope, perf_proto, "navigation", child_nav.into());
         }
         for m in [
@@ -457,26 +480,44 @@ fn install_child_performance(
     let pk = v8_str(cscope, "performance");
     let _ =
         child_proxy.define_own_property(cscope, pk.into(), perf.into(), PropertyAttribute::NONE);
+    perf_to
 }
 
 fn install_child_chrome(
     cscope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
     child_proxy: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
+    perf_to: f64,
 ) {
     let chrome = v8::Object::new(cscope);
+    let anchor_ms = if perf_to.is_finite() && perf_to > 0.0 {
+        perf_to
+    } else {
+        crate::webidl::perf::perf_api::raw_epoch_ms_now()
+    };
 
+    let lt_data = v8::Array::new(cscope, 2);
+    lt_data.set_index(cscope, 0, win.into());
+    lt_data.set_index(cscope, 1, v8::Number::new(cscope, anchor_ms).into());
     let lt_cb = |scope: &mut v8::PinScope<'_, '_>,
                  args: v8::FunctionCallbackArguments<'_>,
                  rv: v8::ReturnValue<'_, v8::Value>| {
         diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
-            let t = crate::webidl::perf::perf_api::raw_epoch_ms_now() / 1000.0;
-            let request = t - 0.62;
-            let start_load = request + 0.06;
-            let commit = request + 0.34;
-            let finish_doc = commit + 0.14;
-            let finish = finish_doc + 0.06;
-            let first_paint = commit + 0.05;
+            let Ok(d) = Local::<v8::Array>::try_from(args.data()) else {
+                return;
+            };
+            let base_ms = d
+                .get_index(sc, 1)
+                .and_then(|v| v.number_value(sc))
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .unwrap_or_else(crate::webidl::perf::perf_api::raw_epoch_ms_now);
+            let request = base_ms / 1000.0;
+            let start_load = request + 0.04;
+            let commit = request + 0.22;
+            let finish_doc = commit + 0.12;
+            let finish = finish_doc + 0.05;
+            let first_paint = commit + 0.04;
             let o = v8::Object::new(sc);
             for (k, v) in [
                 ("requestTime", request),
@@ -489,7 +530,9 @@ fn install_child_chrome(
             ] {
                 set_prop(sc, o, k, v8::Number::new(sc, v).into());
             }
-            let is_https = as_obj(args.data())
+            let is_https = d
+                .get_index(sc, 0)
+                .and_then(as_obj)
                 .and_then(|w| prop_obj(sc, w, "location"))
                 .and_then(|loc| get_prop(sc, loc, "protocol"))
                 .is_some_and(|v| v.to_rust_string_lossy(sc) == "https:");
@@ -506,16 +549,21 @@ fn install_child_chrome(
             rv.set(o.into());
         });
     };
-    if let Some(f) = make_child_fn(cscope, lt_cb, "loadTimes", 0, Some(win.into())) {
+    if let Some(f) = make_child_fn(cscope, lt_cb, "loadTimes", 0, Some(lt_data.into())) {
         set_prop(cscope, chrome, "loadTimes", f.into());
     }
 
     let csi_cb = |scope: &mut v8::PinScope<'_, '_>,
                   args: v8::FunctionCallbackArguments<'_>,
                   rv: v8::ReturnValue<'_, v8::Value>| {
-        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, _, mut rv| {
-            let t = crate::webidl::perf::perf_api::raw_epoch_ms_now();
-            let start_e = (t - 180.0).floor();
+        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
+            let base_ms = args
+                .data()
+                .number_value(sc)
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .unwrap_or_else(crate::webidl::perf::perf_api::raw_epoch_ms_now);
+            let start_e = base_ms.floor();
+            let onload_t = (base_ms + 390.0).floor();
             let g = sc.get_current_context().global(sc);
             let page_t = prop_obj(sc, g, "performance")
                 .and_then(|p| {
@@ -528,89 +576,82 @@ fn install_child_chrome(
                 .unwrap_or(180.0);
             let o = v8::Object::new(sc);
             set_prop(sc, o, "startE", v8::Number::new(sc, start_e).into());
-            set_prop(sc, o, "onloadT", v8::Number::new(sc, t).into());
+            set_prop(sc, o, "onloadT", v8::Number::new(sc, onload_t).into());
             set_prop(sc, o, "pageT", v8::Number::new(sc, page_t).into());
             set_prop(sc, o, "tran", v8::Integer::new(sc, 15).into());
             rv.set(o.into());
         });
     };
-    if let Some(f) = make_child_fn(cscope, csi_cb, "csi", 0, None) {
+    if let Some(f) = make_child_fn(
+        cscope,
+        csi_cb,
+        "csi",
+        0,
+        Some(v8::Number::new(cscope, anchor_ms).into()),
+    ) {
         set_prop(cscope, chrome, "csi", f.into());
     }
 
-    let app = v8::Object::new(cscope);
-    set_prop(
-        cscope,
-        app,
-        "isInstalled",
-        v8::Boolean::new(cscope, false).into(),
-    );
-    let inst_state = v8::Object::new(cscope);
-    for (k, v) in [
-        ("DISABLED", "disabled"),
-        ("INSTALLED", "installed"),
-        ("NOT_INSTALLED", "not_installed"),
-    ] {
-        let vv = v8_str(cscope, v);
-        set_prop(cscope, inst_state, k, vv.into());
-    }
-    set_prop(cscope, app, "InstallState", inst_state.into());
-    let run_state = v8::Object::new(cscope);
-    for (k, v) in [
-        ("CANNOT_RUN", "cannot_run"),
-        ("READY_TO_RUN", "ready_to_run"),
-        ("RUNNING", "running"),
-    ] {
-        let vv = v8_str(cscope, v);
-        set_prop(cscope, run_state, k, vv.into());
-    }
-    set_prop(cscope, app, "RunningState", run_state.into());
-    let app_m_cb = |scope: &mut v8::PinScope<'_, '_>,
-                    args: v8::FunctionCallbackArguments<'_>,
-                    rv: v8::ReturnValue<'_, v8::Value>| {
-        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
-            match args.data().int32_value(sc).unwrap_or(0) {
-                0 => rv.set_null(),
-                1 => rv.set_bool(false),
-                2 => rv.set(v8_str(sc, "disabled").into()),
-                _ => rv.set(v8_str(sc, "cannot_run").into()),
-            }
-        });
-    };
-    for (name, tag) in [
-        ("getDetails", 0),
-        ("getIsInstalled", 1),
-        ("installState", 2),
-        ("runningState", 3),
-    ] {
-        if let Some(f) = make_child_fn(
+    // Real Chrome for Android mobile omits `chrome.app`, and regular web pages
+    // never expose `chrome.runtime`.
+    if !super::iframe_xo_parity::is_android_mobile_persona(cscope, top_global) {
+        let app = v8::Object::new(cscope);
+        set_prop(
             cscope,
-            app_m_cb,
-            name,
-            0,
-            Some(v8::Integer::new(cscope, tag).into()),
-        ) {
-            set_prop(cscope, app, name, f.into());
+            app,
+            "isInstalled",
+            v8::Boolean::new(cscope, false).into(),
+        );
+        let inst_state = v8::Object::new(cscope);
+        for (k, v) in [
+            ("DISABLED", "disabled"),
+            ("INSTALLED", "installed"),
+            ("NOT_INSTALLED", "not_installed"),
+        ] {
+            let vv = v8_str(cscope, v);
+            set_prop(cscope, inst_state, k, vv.into());
         }
-    }
-    set_prop(cscope, chrome, "app", app.into());
-
-    let rt = v8::Object::new(cscope);
-    let undef: Local<v8::Value> = v8::undefined(cscope).into();
-    set_prop(cscope, rt, "id", undef);
-    let noop = |scope: &mut v8::PinScope<'_, '_>,
-                args: v8::FunctionCallbackArguments<'_>,
-                rv: v8::ReturnValue<'_, v8::Value>| {
-        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |_, _, mut rv| {
-            rv.set_undefined();
-        });
-    };
-    for name in ["connect", "sendMessage"] {
-        if let Some(f) = make_child_fn(cscope, noop, name, 0, None) {
-            set_prop(cscope, rt, name, f.into());
+        set_prop(cscope, app, "InstallState", inst_state.into());
+        let run_state = v8::Object::new(cscope);
+        for (k, v) in [
+            ("CANNOT_RUN", "cannot_run"),
+            ("READY_TO_RUN", "ready_to_run"),
+            ("RUNNING", "running"),
+        ] {
+            let vv = v8_str(cscope, v);
+            set_prop(cscope, run_state, k, vv.into());
         }
+        set_prop(cscope, app, "RunningState", run_state.into());
+        let app_m_cb = |scope: &mut v8::PinScope<'_, '_>,
+                        args: v8::FunctionCallbackArguments<'_>,
+                        rv: v8::ReturnValue<'_, v8::Value>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
+                match args.data().int32_value(sc).unwrap_or(0) {
+                    0 => rv.set_null(),
+                    1 => rv.set_bool(false),
+                    2 => rv.set(v8_str(sc, "disabled").into()),
+                    _ => rv.set(v8_str(sc, "cannot_run").into()),
+                }
+            });
+        };
+        for (name, tag) in [
+            ("getDetails", 0),
+            ("getIsInstalled", 1),
+            ("installState", 2),
+            ("runningState", 3),
+        ] {
+            if let Some(f) = make_child_fn(
+                cscope,
+                app_m_cb,
+                name,
+                0,
+                Some(v8::Integer::new(cscope, tag).into()),
+            ) {
+                set_prop(cscope, app, name, f.into());
+            }
+        }
+        set_prop(cscope, chrome, "app", app.into());
     }
-    set_prop(cscope, chrome, "runtime", rt.into());
 
     let ck = v8_str(cscope, "chrome");
     let _ =
@@ -814,21 +855,30 @@ pub(crate) fn sync_iframe_event_timestamp(
     }
 }
 
-/// Install fresh Chrome-shaped child-realm `navigator`, `screen`, `console`,
-/// `chrome`, `crypto`, `performance`, `location`, `history`, and `indexedDB`
-/// objects on a cross-origin/sandboxed iframe's `child_proxy`.
+/// Install fresh Chrome-shaped child-realm `navigator`, `screen`,
+/// `visualViewport`, `console`, `chrome`, `crypto`, `performance`, `location`,
+/// `history`, and `indexedDB` objects on a cross-origin/sandboxed iframe's
+/// `child_proxy`.
 pub(super) fn install_isolated_child_globals(
     cscope: &mut v8::PinScope<'_, '_>,
     top_global: Local<'_, v8::Object>,
     child_proxy: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
+    et_proto: Local<'_, v8::Object>,
     is_sb_opaque: bool,
 ) {
-    super::iframe_xo_navigator::install_child_navigator(cscope, top_global, child_proxy, win);
-    install_child_screen(cscope, top_global, child_proxy);
+    super::iframe_xo_navigator::install_child_navigator(
+        cscope,
+        top_global,
+        child_proxy,
+        win,
+        et_proto,
+    );
+    install_child_screen(cscope, top_global, child_proxy, et_proto);
+    super::iframe_xo_parity::install_child_visual_viewport(cscope, child_proxy, win, et_proto);
     install_child_console(cscope, child_proxy);
-    install_child_performance(cscope, top_global, child_proxy, win);
-    install_child_chrome(cscope, child_proxy, win);
+    let perf_to = install_child_performance(cscope, top_global, child_proxy, win, et_proto);
+    install_child_chrome(cscope, top_global, child_proxy, win, perf_to);
     install_child_crypto(cscope, top_global, child_proxy);
 
     // Child-realm `history` wrapper (severing parent Object.prototype).
@@ -855,6 +905,54 @@ pub(super) fn install_isolated_child_globals(
             ],
         )
     {
+        let ao_data = v8::Array::new(cscope, 4);
+        ao_data.set_index(cscope, 0, top_global.into());
+        ao_data.set_index(cscope, 1, child_proxy.into());
+        ao_data.set_index(cscope, 2, win.into());
+        ao_data.set_index(cscope, 3, loc_proxy.into());
+        let ao_get_cb = |scope: &mut v8::PinScope<'_, '_>,
+                         args: v8::FunctionCallbackArguments<'_>,
+                         rv: v8::ReturnValue<'_, v8::Value>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
+                let Ok(d) = Local::<v8::Array>::try_from(args.data()) else {
+                    return;
+                };
+                if let (Some(tg), Some(cg), Some(w), Some(ch)) = (
+                    d.get_index(sc, 0).and_then(as_obj),
+                    d.get_index(sc, 1).and_then(as_obj),
+                    d.get_index(sc, 2).and_then(as_obj),
+                    d.get_index(sc, 3).and_then(as_obj),
+                ) {
+                    let list = super::iframe_xo_parity::build_child_ancestor_origins_list(
+                        sc, tg, cg, w, ch,
+                    );
+                    rv.set(list.into());
+                }
+            });
+        };
+        if let (Some(oc), Some(aof)) = (
+            prop_obj(cscope, child_proxy, "Object"),
+            make_child_fn(
+                cscope,
+                ao_get_cb,
+                "get ancestorOrigins",
+                0,
+                Some(ao_data.into()),
+            ),
+        ) {
+            let desc = v8::Object::new(cscope);
+            let tr = v8::Boolean::new(cscope, true);
+            set_prop(cscope, desc, "get", aof.into());
+            set_prop(cscope, desc, "enumerable", tr.into());
+            set_prop(cscope, desc, "configurable", tr.into());
+            let ak = v8_str(cscope, "ancestorOrigins");
+            let _ = crate::webidl::core::value_families::call_method(
+                cscope,
+                oc,
+                "defineProperty",
+                &[loc_proxy.into(), ak.into(), desc.into()],
+            );
+        }
         let loc_get_cb = |scope: &mut v8::PinScope<'_, '_>,
                           args: v8::FunctionCallbackArguments<'_>,
                           rv: v8::ReturnValue<'_, v8::Value>| {

@@ -952,9 +952,32 @@ webidl_cb!(pub(crate) fn cb_ws_ctor(scope, args, mut rv) -> Option<()> {
         && size_opt.is_none()
         && hwm_opt.is_none()
         && write_fn.is_some_and(|wf| {
-            wf.script_id() <= 0
-                && wf.get_script_line_number().is_none()
-                && wf.get_name(scope).to_rust_string_lossy(scope) == "write"
+            // Guard against callable `v8::Proxy` / bound / non-`JSFunction`
+            // callables: calling `v8::Function::get_name()` on a callable Proxy
+            // triggers `SIGTRAP` in V8 158.1.0.
+            if wf.is_proxy() {
+                return false;
+            }
+            let fn_ty = v8_str(scope, "function");
+            if !wf.type_of(scope).strict_equals(fn_ty.into()) {
+                return false;
+            }
+            let fn_proto = prop_obj(scope, global, "Function")
+                .and_then(|c| get_prop(scope, c, "prototype"));
+            if !fn_proto.is_some_and(|fp| {
+                wf.get_prototype(scope)
+                    .is_some_and(|p| p.strict_equals(fp))
+            }) {
+                return false;
+            }
+            let name_k = v8_str(scope, "name");
+            let is_write_name = wf
+                .get_own_property_descriptor(scope, name_k.into())
+                .and_then(as_obj)
+                .and_then(|desc| get_prop(scope, desc, "value"))
+                .filter(|v| v.is_string())
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "write");
+            is_write_name && wf.script_id() <= 0 && wf.get_script_line_number().is_none()
         });
     let rec = v8::Array::new(scope, 26);
     let inc_win = capture_stream_incumbent(scope, global);

@@ -76,10 +76,13 @@ const WINDOW_EVENT_NAMES: &[&str] = &[
     "webkittransitionend", "wheel",
 ];
 
+const TOUCH_EVENT_NAMES: &[&str] = &["touchstart", "touchmove", "touchend", "touchcancel"];
+
 // packed data = (mode << 10) | idx
 // mode 0: Element (__onHandlers, inlineFallback = true), GLOBAL_EVENT_NAMES[idx]
 // mode 1: Document (__onHandlers, inlineFallback = false), GLOBAL_EVENT_NAMES[idx]
 // mode 2: Window (__windowOnHandlers, inlineFallback = false), WINDOW_EVENT_NAMES[idx]
+// mode 3: Window touch (__windowOnHandlers, inlineFallback = false), TOUCH_EVENT_NAMES[idx]
 fn unpack_on_handler(packed: i32) -> Option<(i32, &'static str, &'static str, bool)> {
     let mode = packed >> 10;
     let idx = (packed & 0x3FF) as usize;
@@ -89,6 +92,12 @@ fn unpack_on_handler(packed: i32) -> Option<(i32, &'static str, &'static str, bo
         2 => Some((
             mode,
             WINDOW_EVENT_NAMES.get(idx)?,
+            "__windowOnHandlers",
+            false,
+        )),
+        3 => Some((
+            mode,
+            TOUCH_EVENT_NAMES.get(idx)?,
             "__windowOnHandlers",
             false,
         )),
@@ -124,7 +133,7 @@ fn check_on_handler_receiver(
                         .is_some_and(|v| !v.is_null_or_undefined())
                     || get_prop(scope, this, "_root").is_some_and(|v| !v.is_null_or_undefined())))
         }
-        2 => {
+        2 | 3 => {
             this.strict_equals(global.into())
                 || crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el(scope, global, this)
                     .is_some()
@@ -217,6 +226,9 @@ fn install_on_handlers_on(
     mode: i32,
 ) {
     for (idx, &ev_name) in names.iter().enumerate() {
+        if (mode == 0 || mode == 1) && TOUCH_EVENT_NAMES.contains(&ev_name) {
+            continue;
+        }
         let prop_name = format!("on{ev_name}");
         let k = v8_str(scope, &prop_name);
         if target.has_own_property(scope, k.into()) == Some(true) {
@@ -230,6 +242,77 @@ fn install_on_handlers_on(
         let s = make_native_fn(scope, cb_on_handler_set, &sn, 1, Some(d.into()));
         let kn: Local<Name> = k.into();
         define_accessor(scope, target, kn, g, s);
+    }
+}
+
+/// Synchronize `ontouchstart`/`ontouchmove`/`ontouchend`/`ontouchcancel`
+/// `GlobalEventHandlers` accessor properties across `window`,
+/// `Document.prototype`, `HTMLElement.prototype`, and `Element.prototype`,
+/// recording `diting#g:touchEnabled` on `global` for child iframe mirroring.
+pub(crate) fn sync_touch_on_handlers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    enabled: bool,
+) {
+    let flag = v8::Boolean::new(scope, enabled);
+    priv_set(scope, global, b"diting#g:touchEnabled", flag.into());
+
+    let doc_proto = proto_of(scope, global, "Document");
+    let html_proto = proto_of(scope, global, "HTMLElement");
+    let el_proto = proto_of(scope, global, "Element");
+    let svg_proto = proto_of(scope, global, "SVGElement");
+
+    if !enabled {
+        let mut targets: Vec<Local<'_, v8::Object>> = Vec::with_capacity(5);
+        targets.push(global);
+        for p in [doc_proto, html_proto, el_proto, svg_proto]
+            .into_iter()
+            .flatten()
+        {
+            targets.push(p);
+        }
+        for target in targets {
+            for &ev_name in TOUCH_EVENT_NAMES {
+                let prop_name = format!("on{ev_name}");
+                let k = v8_str(scope, &prop_name);
+                if target.has_own_property(scope, k.into()) == Some(true) {
+                    let _ = target.delete(scope, k.into());
+                }
+            }
+        }
+        return;
+    }
+
+    install_on_handlers_on(scope, global, TOUCH_EVENT_NAMES, 3);
+    let install_touch_subset =
+        |sc: &mut v8::PinScope<'_, '_>, target: Local<'_, v8::Object>, mode: i32| {
+            for &ev_name in TOUCH_EVENT_NAMES {
+                let Some(idx) = GLOBAL_EVENT_NAMES.iter().position(|&n| n == ev_name) else {
+                    continue;
+                };
+                let prop_name = format!("on{ev_name}");
+                let k = v8_str(sc, &prop_name);
+                if target.has_own_property(sc, k.into()) == Some(true) {
+                    continue;
+                }
+                let packed = (mode << 10) | (idx as i32);
+                let d = v8::Integer::new(sc, packed);
+                let gn = format!("get {prop_name}");
+                let sn = format!("set {prop_name}");
+                let g = make_native_fn(sc, cb_on_handler_get, &gn, 0, Some(d.into()));
+                let s = make_native_fn(sc, cb_on_handler_set, &sn, 1, Some(d.into()));
+                let kn: Local<Name> = k.into();
+                define_accessor(sc, target, kn, g, s);
+            }
+        };
+    if let Some(p) = doc_proto {
+        install_touch_subset(scope, p, 1);
+    }
+    if let Some(p) = html_proto {
+        install_touch_subset(scope, p, 0);
+    }
+    if let Some(p) = el_proto {
+        install_touch_subset(scope, p, 0);
     }
 }
 

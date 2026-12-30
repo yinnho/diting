@@ -140,6 +140,8 @@ enum LiveClientOp {
         phase: String,
         x: f64,
         y: f64,
+        #[serde(default)]
+        id: Option<i64>,
     },
     Wheel {
         x: f64,
@@ -613,6 +615,7 @@ async fn run_live_ws(
 ) {
     let mut seq: u32 = 0;
     let mut held_buttons: u64 = 0;
+    let mut touch_state = LiveTouchState::default();
     guard.activate_poller();
 
     loop {
@@ -668,6 +671,7 @@ async fn run_live_ws(
                             &session_id,
                             &text,
                             &mut held_buttons,
+                            &mut touch_state,
                         ).await {
                             InputAction::Close => break,
                             InputAction::Ignored => {}
@@ -707,6 +711,7 @@ async fn handle_client_text(
     session_id: &str,
     raw: &str,
     held_buttons: &mut u64,
+    touch_state: &mut LiveTouchState,
 ) -> InputAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -751,8 +756,8 @@ async fn handle_client_text(
             };
             vec![ev]
         }
-        LiveClientOp::Touch { phase, x, y } => {
-            let Some(ev) = build_touch_op(&phase, x, y) else {
+        LiveClientOp::Touch { phase, x, y, id } => {
+            let Some(ev) = build_touch_op(&phase, x, y, id, touch_state) else {
                 return InputAction::Ignored;
             };
             vec![ev]
@@ -935,7 +940,125 @@ fn build_mouse_op(
 }
 
 #[cfg(any(feature = "screenshot", test))]
-fn build_touch_op(phase: &str, x: f64, y: f64) -> Option<NativeInputOp> {
+#[derive(Debug, Default)]
+struct LiveTouchState {
+    next_id: i64,
+    active: Option<ActiveTouchStroke>,
+}
+
+#[cfg(any(feature = "screenshot", test))]
+#[derive(Debug, Clone)]
+struct ActiveTouchStroke {
+    id: i64,
+    rng: u64,
+    radius_x: f64,
+    radius_y: f64,
+    rotation_angle: f64,
+    force: f64,
+    last_x: f64,
+    last_y: f64,
+}
+
+#[cfg(any(feature = "screenshot", test))]
+impl ActiveTouchStroke {
+    fn next_u64(rng: &mut u64) -> u64 {
+        let mut z = *rng;
+        z ^= z >> 12;
+        z ^= z << 25;
+        z ^= z >> 27;
+        *rng = z;
+        z.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// Uniform pseudo-random value in `[-1.0, 1.0]`.
+    fn next_signed(rng: &mut u64) -> f64 {
+        let bits = Self::next_u64(rng) >> 11;
+        let unit = (bits as f64) * (1.0 / ((1u64 << 53) as f64));
+        unit * 2.0 - 1.0
+    }
+
+    fn start(id: i64, x: f64, y: f64) -> Self {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = RandomState::new().build_hasher();
+        h.write_i64(id);
+        h.write_u64(x.to_bits());
+        h.write_u64(y.to_bits());
+        let mut rng = h.finish() ^ 0x9e37_79b9_7f4a_7c15;
+        if rng == 0 {
+            rng = 0xd1b5_4a32_d192_ed03;
+        }
+        let radius_x = (13.6 + 1.9 * Self::next_signed(&mut rng)).clamp(11.0, 18.0);
+        let radius_y = (radius_x + 0.7 + 1.2 * Self::next_signed(&mut rng)).clamp(11.0, 18.0);
+        let rotation_angle =
+            (((9.0 + 7.5 * Self::next_signed(&mut rng)).clamp(0.0, 28.0)) * 10.0).round() / 10.0;
+        let force = (((0.50 + 0.08 * Self::next_signed(&mut rng)).clamp(0.38, 0.62)) * 1000.0)
+            .round()
+            / 1000.0;
+        Self {
+            id,
+            rng,
+            radius_x,
+            radius_y,
+            rotation_angle,
+            force,
+            last_x: x,
+            last_y: y,
+        }
+    }
+
+    fn step_move(&mut self, x: f64, y: f64) {
+        let dist = (x - self.last_x).hypot(y - self.last_y);
+        let vel_bias = (dist * 0.012).min(0.45);
+        let prev_rx = self.radius_x;
+        let ux = Self::next_signed(&mut self.rng);
+        let drift_x =
+            ux.signum() * (0.08 + 0.32 * ux.abs()) + vel_bias * 0.6 + (14.4 - self.radius_x) * 0.08;
+        let mut next_rx = (self.radius_x + drift_x).clamp(11.0, 18.0);
+        if (next_rx - prev_rx).abs() < 0.04 {
+            next_rx = if prev_rx > 14.5 {
+                prev_rx - 0.12
+            } else {
+                prev_rx + 0.12
+            };
+        }
+        self.radius_x = (next_rx * 100.0).round() / 100.0;
+
+        let uy = Self::next_signed(&mut self.rng);
+        let drift_y =
+            uy.signum() * (0.08 + 0.34 * uy.abs()) + vel_bias * 0.5 + (14.9 - self.radius_y) * 0.08;
+        self.radius_y = ((self.radius_y + drift_y).clamp(11.0, 18.0) * 100.0).round() / 100.0;
+
+        let rot_step = Self::next_signed(&mut self.rng) * 0.9;
+        self.rotation_angle =
+            (((self.rotation_angle + rot_step).clamp(0.0, 35.0)) * 10.0).round() / 10.0;
+
+        let target_force = 0.78 + 0.11 * Self::next_signed(&mut self.rng);
+        let jitter = 0.035 * Self::next_signed(&mut self.rng);
+        let next_f = self.force + (target_force - self.force) * 0.5 + jitter;
+        self.force = (next_f.clamp(0.60, 0.95) * 1000.0).round() / 1000.0;
+
+        self.last_x = x;
+        self.last_y = y;
+    }
+
+    fn finish(&mut self) {
+        let relax_x = 0.35 + 0.35 * Self::next_signed(&mut self.rng).abs();
+        let relax_y = 0.35 + 0.35 * Self::next_signed(&mut self.rng).abs();
+        self.radius_x = ((self.radius_x - relax_x).clamp(11.0, 18.0) * 100.0).round() / 100.0;
+        self.radius_y = ((self.radius_y - relax_y).clamp(11.0, 18.0) * 100.0).round() / 100.0;
+        self.force = 0.0;
+    }
+}
+
+#[cfg(any(feature = "screenshot", test))]
+fn build_touch_op(
+    phase: &str,
+    x: f64,
+    y: f64,
+    explicit_id: Option<i64>,
+    touch_state: &mut LiveTouchState,
+) -> Option<NativeInputOp> {
     if !x.is_finite() || !y.is_finite() {
         return None;
     }
@@ -946,29 +1069,70 @@ fn build_touch_op(phase: &str, x: f64, y: f64) -> Option<NativeInputOp> {
         "cancel" => NativeTouchKind::Cancel,
         _ => return None,
     };
-    // Synthesize natural Android capacitive touch contact metrics (mild smooth
-    // variation along finger movement rather than constant 12.0/1.0 values).
-    let phase_wave = (x * 0.043 + y * 0.029).sin();
-    let cross_wave = (x * 0.021 - y * 0.037).cos();
-    let radius_x = (11.8 + 1.1 * phase_wave).clamp(9.5, 14.5);
-    let radius_y = (12.4 + 1.2 * cross_wave).clamp(10.0, 15.0);
-    let rotation_angle = ((phase_wave * 4.5).abs() * 10.0).round() / 10.0;
-    let force = match kind {
-        NativeTouchKind::End | NativeTouchKind::Cancel => 0.0,
-        NativeTouchKind::Start => ((0.72 + 0.08 * phase_wave) * 100.0).round() / 100.0,
-        NativeTouchKind::Move => ((0.81 + 0.09 * cross_wave) * 100.0).round() / 100.0,
+    let pt = match kind {
+        NativeTouchKind::Start => {
+            let id = explicit_id.unwrap_or_else(|| {
+                let id = touch_state.next_id;
+                touch_state.next_id += 1;
+                id
+            });
+            let stroke = ActiveTouchStroke::start(id, x, y);
+            let p = NativeTouchPoint {
+                id: stroke.id,
+                x,
+                y,
+                radius_x: stroke.radius_x,
+                radius_y: stroke.radius_y,
+                rotation_angle: stroke.rotation_angle,
+                force: stroke.force,
+            };
+            touch_state.active = Some(stroke);
+            p
+        }
+        NativeTouchKind::Move => {
+            let stroke = touch_state.active.get_or_insert_with(|| {
+                let id = explicit_id.unwrap_or_else(|| {
+                    let id = touch_state.next_id;
+                    touch_state.next_id += 1;
+                    id
+                });
+                ActiveTouchStroke::start(id, x, y)
+            });
+            stroke.step_move(x, y);
+            NativeTouchPoint {
+                id: stroke.id,
+                x,
+                y,
+                radius_x: stroke.radius_x,
+                radius_y: stroke.radius_y,
+                rotation_angle: stroke.rotation_angle,
+                force: stroke.force,
+            }
+        }
+        NativeTouchKind::End | NativeTouchKind::Cancel => {
+            let mut stroke = touch_state.active.take().unwrap_or_else(|| {
+                let id = explicit_id.unwrap_or_else(|| {
+                    let id = touch_state.next_id;
+                    touch_state.next_id += 1;
+                    id
+                });
+                ActiveTouchStroke::start(id, x, y)
+            });
+            stroke.finish();
+            NativeTouchPoint {
+                id: stroke.id,
+                x,
+                y,
+                radius_x: stroke.radius_x,
+                radius_y: stroke.radius_y,
+                rotation_angle: stroke.rotation_angle,
+                force: 0.0,
+            }
+        }
     };
     Some(NativeInputOp::Touch {
         kind,
-        points: vec![NativeTouchPoint {
-            id: 0,
-            x,
-            y,
-            radius_x,
-            radius_y,
-            rotation_angle,
-            force,
-        }],
+        points: vec![pt],
     })
 }
 
@@ -2134,5 +2298,65 @@ mod tests {
         let _ = ws_rejoin.close(None).await;
         crate::session::close_session_and_wait(&sid).await;
         server_task.abort();
+    }
+
+    #[test]
+    fn live_touch_stroke_physics_monotonic_id_and_lift_force() {
+        let mut st = LiveTouchState::default();
+        let extract = |op: NativeInputOp| match op {
+            NativeInputOp::Touch { kind, points } => (kind, points[0]),
+            other => panic!("expected Touch op, got {other:?}"),
+        };
+
+        // Gesture 1: down -> move -> up
+        let (k1_d, p1_d) = extract(build_touch_op("down", 120.25, 240.75, None, &mut st).unwrap());
+        let (k1_m, p1_m) = extract(build_touch_op("move", 150.5, 242.1, None, &mut st).unwrap());
+        let (k1_u, p1_u) = extract(build_touch_op("up", 180.0, 243.0, None, &mut st).unwrap());
+        assert_eq!(k1_d, NativeTouchKind::Start);
+        assert_eq!(k1_m, NativeTouchKind::Move);
+        assert_eq!(k1_u, NativeTouchKind::End);
+        assert_eq!((p1_d.id, p1_m.id, p1_u.id), (0, 0, 0));
+        for p in [p1_d, p1_m, p1_u] {
+            assert!(
+                (11.0..=18.0).contains(&p.radius_x),
+                "radius_x={}",
+                p.radius_x
+            );
+            assert!(
+                (11.0..=18.0).contains(&p.radius_y),
+                "radius_y={}",
+                p.radius_y
+            );
+        }
+        assert!(
+            (p1_m.radius_x - p1_d.radius_x).abs() > 0.01,
+            "radius_x must evolve on move"
+        );
+        assert!(
+            (0.35..=0.65).contains(&p1_d.force),
+            "start force={}",
+            p1_d.force
+        );
+        assert!(
+            (0.60..=0.95).contains(&p1_m.force),
+            "move force={}",
+            p1_m.force
+        );
+        assert_eq!(p1_u.force, 0.0, "up force must be 0.0");
+
+        // Gesture 2 at identical start coords: monotonic id=1, cancel force=0.0, non-deterministic
+        let (k2_d, p2_d) = extract(build_touch_op("down", 120.25, 240.75, None, &mut st).unwrap());
+        let (k2_c, p2_c) =
+            extract(build_touch_op("cancel", 120.25, 240.75, None, &mut st).unwrap());
+        assert_eq!(k2_d, NativeTouchKind::Start);
+        assert_eq!(k2_c, NativeTouchKind::Cancel);
+        assert_eq!((p2_d.id, p2_c.id), (1, 1));
+        assert_eq!(p2_c.force, 0.0, "cancel force must be 0.0");
+        assert!(
+            (p2_d.radius_x - p1_d.radius_x).abs() > 1e-6
+                || (p2_d.radius_y - p1_d.radius_y).abs() > 1e-6
+                || (p2_d.force - p1_d.force).abs() > 1e-6,
+            "independent gestures must not share identical deterministic metrics"
+        );
     }
 }

@@ -44,12 +44,52 @@ fn new_typed_array<'s>(
     ctor.new_instance(scope, &[arr.into()]).map(Into::into)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MobileGpuKind {
+    Desktop,
+    Adreno6xx,
+    Adreno7xx,
+    Mali,
+}
+
+fn active_mobile_gpu(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> MobileGpuKind {
+    let k = v8_str(scope, "gpu");
+    let gpu = call_global(scope, global, "_fp", &[k.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if gpu.contains("Adreno") {
+        if gpu.contains("730") || gpu.contains("740") || gpu.contains("750") {
+            MobileGpuKind::Adreno7xx
+        } else {
+            MobileGpuKind::Adreno6xx
+        }
+    } else if gpu.contains("Mali") {
+        MobileGpuKind::Mali
+    } else {
+        MobileGpuKind::Desktop
+    }
+}
+
 fn gl_param<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     pname: u32,
     is_gl2: bool,
 ) -> Local<'s, v8::Value> {
+    let mob_gpu = match pname {
+        0x0D3A | 0x846D | 0x0D33 | 0x0D38 | 0x84E8 | 0x851C | 0x8DFB | 0x8DFC | 0x8B4B => {
+            active_mobile_gpu(scope, global)
+        }
+        _ => MobileGpuKind::Desktop,
+    };
+    let max_tex: i32 = match mob_gpu {
+        MobileGpuKind::Desktop | MobileGpuKind::Adreno7xx => 16384,
+        MobileGpuKind::Adreno6xx | MobileGpuKind::Mali => 8192,
+    };
     match pname {
         0x9245 => {
             let k = v8_str(scope, "gpuVendor");
@@ -81,24 +121,48 @@ fn gl_param<'s>(
             },
         )
         .into(),
-        0x0D3A => new_typed_array(scope, global, "Int32Array", &[16384.0, 16384.0])
-            .unwrap_or_else(|| v8::Integer::new(scope, 0).into()),
+        0x0D3A => new_typed_array(
+            scope,
+            global,
+            "Int32Array",
+            &[max_tex as f64, max_tex as f64],
+        )
+        .unwrap_or_else(|| v8::Integer::new(scope, 0).into()),
         0x846E => new_typed_array(scope, global, "Float32Array", &[1.0, 1.0])
             .unwrap_or_else(|| v8::Integer::new(scope, 0).into()),
-        0x846D => new_typed_array(scope, global, "Float32Array", &[1.0, 1024.0])
-            .unwrap_or_else(|| v8::Integer::new(scope, 0).into()),
+        0x846D => {
+            let max_pt = match mob_gpu {
+                MobileGpuKind::Adreno6xx | MobileGpuKind::Adreno7xx => 1023.0,
+                MobileGpuKind::Desktop | MobileGpuKind::Mali => 1024.0,
+            };
+            new_typed_array(scope, global, "Float32Array", &[1.0, max_pt])
+                .unwrap_or_else(|| v8::Integer::new(scope, 0).into())
+        }
         0x0B70 => new_typed_array(scope, global, "Float32Array", &[0.0, 1.0])
             .unwrap_or_else(|| v8::Integer::new(scope, 0).into()),
         0x0C22 | 0x8005 => new_typed_array(scope, global, "Float32Array", &[0.0, 0.0, 0.0, 0.0])
             .unwrap_or_else(|| v8::Integer::new(scope, 0).into()),
         0x86A3 => new_typed_array(scope, global, "Uint32Array", &[])
             .unwrap_or_else(|| v8::Integer::new(scope, 0).into()),
-        0x0D33 | 0x0D38 | 0x84E8 | 0x851C => v8::Integer::new(scope, 16384).into(),
+        0x0D33 | 0x0D38 | 0x84E8 | 0x851C => v8::Integer::new(scope, max_tex).into(),
         0x8869 | 0x8872 | 0x8B4C | 0x84FF => v8::Integer::new(scope, 16).into(),
         0x8B4D => v8::Integer::new(scope, 32).into(),
-        0x8DFB => v8::Integer::new(scope, 4096).into(),
+        0x8DFB => {
+            let v = match mob_gpu {
+                MobileGpuKind::Desktop => 4096,
+                MobileGpuKind::Adreno6xx | MobileGpuKind::Adreno7xx | MobileGpuKind::Mali => 1024,
+            };
+            v8::Integer::new(scope, v).into()
+        }
         0x8DFD => v8::Integer::new(scope, 1024).into(),
-        0x8DFC => v8::Integer::new(scope, 30).into(),
+        0x8DFC => {
+            let v = match mob_gpu {
+                MobileGpuKind::Desktop => 30,
+                MobileGpuKind::Adreno6xx | MobileGpuKind::Adreno7xx => 31,
+                MobileGpuKind::Mali => 15,
+            };
+            v8::Integer::new(scope, v).into()
+        }
         0x8513 | 0x0D50 => v8::Integer::new(scope, 4).into(),
         0x80A8 => v8::Integer::new(scope, 1).into(),
         0x80A9 => v8::Integer::new(scope, 4).into(),
@@ -131,7 +195,14 @@ fn gl_param<'s>(
         0x84FD if is_gl2 => v8::Number::new(scope, 2.0).into(),         // MAX_TEXTURE_LOD_BIAS
         0x80E8 | 0x80E9 if is_gl2 => v8::Integer::new(scope, 1_048_576).into(), // MAX_ELEMENTS_VERTICES / INDICES
         0x8B49 | 0x8B4A if is_gl2 => v8::Integer::new(scope, 4096).into(), // MAX_FRAGMENT/VERTEX_UNIFORM_COMPONENTS
-        0x8B4B if is_gl2 => v8::Integer::new(scope, 120).into(),           // MAX_VARYING_COMPONENTS
+        0x8B4B if is_gl2 => {
+            let v = match mob_gpu {
+                MobileGpuKind::Desktop => 120,
+                MobileGpuKind::Adreno6xx | MobileGpuKind::Adreno7xx => 124,
+                MobileGpuKind::Mali => 60,
+            };
+            v8::Integer::new(scope, v).into()
+        } // MAX_VARYING_COMPONENTS
         0x8A2B | 0x8A2D if is_gl2 => v8::Integer::new(scope, 12).into(), // MAX_VERTEX/FRAGMENT_UNIFORM_BLOCKS
         0x8A2E | 0x8A2F if is_gl2 => v8::Integer::new(scope, 24).into(), // MAX_COMBINED_UNIFORM_BLOCKS / MAX_UNIFORM_BUFFER_BINDINGS
         0x8A30 if is_gl2 => v8::Integer::new(scope, 65536).into(),       // MAX_UNIFORM_BLOCK_SIZE
@@ -355,7 +426,16 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) -> Option<()> {
                 rv.set_null();
                 return None;
             }
-            let (rmin, rmax, prec) = if prec_type <= 0x8DF2 {
+            let (rmin, rmax, prec) = if active_mobile_gpu(scope, global) != MobileGpuKind::Desktop {
+                match prec_type {
+                    0x8DF2 => (127, 127, 23), // HIGH_FLOAT
+                    0x8DF1 | 0x8DF0 => (15, 15, 10), // MEDIUM_FLOAT / LOW_FLOAT
+                    0x8DF5 => (31, 30, 0),    // HIGH_INT
+                    0x8DF4 => (15, 14, 0),    // MEDIUM_INT
+                    0x8DF3 => (7, 6, 0),      // LOW_INT
+                    _ => (0, 0, 0),
+                }
+            } else if prec_type <= 0x8DF2 {
                 (127, 127, 23)
             } else {
                 (31, 30, 0)

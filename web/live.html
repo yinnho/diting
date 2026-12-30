@@ -239,6 +239,7 @@ const state = {
   wsRetryTimer: 0, wsRetryDelay: 1500, wsDormant: false,
   // Real-time pointer tracking on #wsstage
   pendingMove: null, moveRaf: 0, activeTouchId: null,
+  pendingTouchMove: null, touchMoveTimer: 0, lastTouchMoveAt: 0,
   touchMode: false, touchModePinned: false, sessionMobile: false,
   fitMode: true,
   clickAt: 0, clickX: 0, clickY: 0, clickCount: 1,
@@ -552,11 +553,17 @@ $("newform").onsubmit = async (ev) => {
 };
 
 // --- WebSocket real-time dirty-rect stream ---------------------------------
+const TOUCH_MOVE_MIN_MS = 8;
 function clearPendingMove() {
   state.pendingMove = null;
   if (state.moveRaf) {
     cancelAnimationFrame(state.moveRaf);
     state.moveRaf = 0;
+  }
+  state.pendingTouchMove = null;
+  if (state.touchMoveTimer) {
+    clearTimeout(state.touchMoveTimer);
+    state.touchMoveTimer = 0;
   }
 }
 function flushPendingMove() {
@@ -569,6 +576,16 @@ function flushPendingMove() {
     state.pendingMove = null;
     wsSend(m);
   }
+  if (state.touchMoveTimer) {
+    clearTimeout(state.touchMoveTimer);
+    state.touchMoveTimer = 0;
+  }
+  if (state.pendingTouchMove) {
+    const tm = state.pendingTouchMove;
+    state.pendingTouchMove = null;
+    state.lastTouchMoveAt = performance.now();
+    wsSend(tm);
+  }
 }
 function queueMove(msg) {
   state.pendingMove = msg;
@@ -577,6 +594,28 @@ function queueMove(msg) {
       state.moveRaf = 0;
       flushPendingMove();
     });
+  }
+}
+function queueTouchMove(msg) {
+  const now = performance.now();
+  const elapsed = now - state.lastTouchMoveAt;
+  if (!state.touchMoveTimer && elapsed >= TOUCH_MOVE_MIN_MS) {
+    state.lastTouchMoveAt = now;
+    wsSend(msg);
+    return;
+  }
+  state.pendingTouchMove = msg;
+  if (!state.touchMoveTimer) {
+    const delay = Math.max(1, Math.ceil(TOUCH_MOVE_MIN_MS - elapsed));
+    state.touchMoveTimer = setTimeout(() => {
+      state.touchMoveTimer = 0;
+      if (state.pendingTouchMove) {
+        const tm = state.pendingTouchMove;
+        state.pendingTouchMove = null;
+        state.lastTouchMoveAt = performance.now();
+        wsSend(tm);
+      }
+    }, delay);
   }
 }
 
@@ -928,12 +967,11 @@ function toNatural(ev) {
   const el = activeStage();
   const r = el.getBoundingClientRect();
   if (!r.width || !r.height) return { x: 0, y: 0 };
-  const x = (ev.clientX - r.left) * (state.natW || r.width) / r.width;
-  const y = (ev.clientY - r.top) * (state.natH || r.height) / r.height;
-  return {
-    x: Math.round(Math.max(0, Math.min(x, state.natW || r.width)) * 10) / 10,
-    y: Math.round(Math.max(0, Math.min(y, state.natH || r.height)) * 10) / 10,
-  };
+  const maxW = state.natW || r.width;
+  const maxH = state.natH || r.height;
+  const x = Math.max(0, Math.min((ev.clientX - r.left) * maxW / r.width, maxW));
+  const y = Math.max(0, Math.min((ev.clientY - r.top) * maxH / r.height, maxH));
+  return { x, y };
 }
 function modsOf(ev) {
   return (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
@@ -990,6 +1028,7 @@ state.wsCanvas.addEventListener("pointerdown", (ev) => {
   ripple(ev);
   if (ev.pointerType === "touch" || (state.touchMode && ev.pointerType === "mouse" && ev.button === 0)) {
     state.activeTouchId = ev.pointerId;
+    state.lastTouchMoveAt = 0;
     wsSend({ op: "touch", phase: "down", x: p.x, y: p.y });
     return;
   }
@@ -1014,7 +1053,7 @@ state.wsCanvas.addEventListener("pointermove", (ev) => {
   const p = toNatural(ev);
   if (shouldEmitTouch(ev)) {
     if (state.activeTouchId === ev.pointerId) {
-      queueMove({ op: "touch", phase: "move", x: p.x, y: p.y });
+      queueTouchMove({ op: "touch", phase: "move", x: p.x, y: p.y });
     }
     return;
   }

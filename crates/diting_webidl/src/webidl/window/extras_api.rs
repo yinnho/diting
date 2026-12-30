@@ -372,6 +372,7 @@ fn gl_ext_proto_for<'s>(
     td.set_configurable(true);
     let _ = p.define_property(scope, sym.into(), &td);
     let _ = protos.set(scope, nk.into(), p.into());
+    crate::webidl::iframe::iframe_xo_wrap::register_dynamic_host_proto(scope, global, p);
     p
 }
 

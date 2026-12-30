@@ -423,6 +423,149 @@ pub(super) fn apply_scroll_chain<'s>(
     None
 }
 
+fn next_touch_pointer_id(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> i64 {
+    let next = diting_webidl::global_priv_get(scope, global, b"diting#g:nextTouchPtrId")
+        .and_then(|v| v.integer_value(scope))
+        .unwrap_or(2)
+        .max(2);
+    let inc = v8::Number::new(scope, (next + 1) as f64);
+    diting_webidl::global_priv_set(scope, global, b"diting#g:nextTouchPtrId", inc.into());
+    next
+}
+
+fn touch_boundary_chain<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    start: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let mut chain = Vec::new();
+    let mut cur = Some(Local::new(scope, start));
+    for _ in 0..64 {
+        let Some(el) = cur else { break };
+        let nt = get_prop(scope, el, "nodeType")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if nt != 1 && nt != 9 {
+            break;
+        }
+        chain.push(el);
+        if nt == 9 {
+            break;
+        }
+        cur = get_obj(scope, el, "parentNode").or_else(|| get_obj(scope, el, "host"));
+    }
+    chain
+}
+
+fn touch_ptr_id(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) -> f64 {
+    let p = num_prop(scope, st, "ptrId");
+    if p >= 2.0 {
+        p
+    } else {
+        num_prop(scope, st, "id")
+    }
+}
+
+#[inline]
+fn set_num(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, key: &str, val: f64) {
+    let nv = v8::Number::new(scope, val);
+    set_prop(scope, obj, key, nv.into());
+}
+
+fn sync_touch_client_xy(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+    rx: f64,
+    ry: f64,
+) {
+    let (cx, cy) = get_obj(scope, st, "target")
+        .map(|t| map_to_el_frame(scope, global, t, rx, ry))
+        .unwrap_or((rx, ry));
+    set_num(scope, st, "cx", cx);
+    set_num(scope, st, "cy", cy);
+}
+
+fn update_touch_metrics(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Object>,
+    pt: NativeTouchPoint,
+    force: f64,
+) {
+    if pt.radius_x != 0.0 {
+        set_num(scope, st, "rx", pt.radius_x);
+    }
+    if pt.radius_y != 0.0 {
+        set_num(scope, st, "ry", pt.radius_y);
+    }
+    set_num(scope, st, "rot", pt.rotation_angle);
+    set_num(scope, st, "f", force);
+}
+
+struct TouchPeSpec<'a> {
+    name: &'a str,
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+    button: i32,
+    buttons: i32,
+    pid: f64,
+    is_primary: bool,
+    pressure: f64,
+}
+
+fn dispatch_touch_pointer_ev(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    pe_ctor: Local<'_, v8::Function>,
+    pe_target: Local<'_, v8::Object>,
+    sc: Local<'_, v8::Object>,
+    spec: TouchPeSpec<'_>,
+) {
+    let kv = s_val(scope, spec.name);
+    let init = v8::Object::new(scope);
+    let (rx, ry) = (num_prop(scope, sc, "rootX"), num_prop(scope, sc, "rootY"));
+    let screen = compute_screen_xy(scope, global, rx, ry);
+    for (k, val) in [
+        ("bubbles", spec.bubbles),
+        ("cancelable", spec.cancelable),
+        ("composed", spec.composed),
+        ("isPrimary", spec.is_primary),
+    ] {
+        let bv = v8::Boolean::new(scope, val);
+        set_prop(scope, init, k, bv.into());
+    }
+    set_prop(scope, init, "view", win.into());
+    let pt_v = s_val(scope, "touch");
+    set_prop(scope, init, "pointerType", pt_v.into());
+    let (cx, cy) = (num_prop(scope, sc, "cx"), num_prop(scope, sc, "cy"));
+    let (w, h) = (
+        num_prop(scope, sc, "rx") * 2.0,
+        num_prop(scope, sc, "ry") * 2.0,
+    );
+    for (k, val) in [
+        ("clientX", cx),
+        ("clientY", cy),
+        ("screenX", screen.0),
+        ("screenY", screen.1),
+        ("pointerId", spec.pid),
+        ("pressure", spec.pressure),
+        ("width", w),
+        ("height", h),
+    ] {
+        set_num(scope, init, k, val);
+    }
+    let btn_v = v8::Integer::new(scope, spec.button);
+    let btns_v = v8::Integer::new(scope, spec.buttons);
+    set_prop(scope, init, "button", btn_v.into());
+    set_prop(scope, init, "buttons", btns_v.into());
+    if let Some(ev) = pe_ctor.new_instance(scope, &[kv.into(), init.into()]) {
+        let ev = mark_trusted(scope, global, ev);
+        reproto_if_iframe(scope, global, win, ev);
+        let _ = dispatch_native_event(scope, global, pe_target, ev);
+    }
+}
+
 fn synthesize_touch_tap_click(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -431,7 +574,7 @@ fn synthesize_touch_tap_click(
 ) {
     let rx = num_prop(scope, st, "rootX");
     let ry = num_prop(scope, st, "rootY");
-    let pid = num_prop(scope, st, "id");
+    let pid = touch_ptr_id(scope, st);
     let up_target = hit_target(scope, global, rx, ry)
         .map(|(e, _, _)| retarget_if_inert(scope, global, e))
         .unwrap_or(down_target);
@@ -486,26 +629,24 @@ fn synthesize_touch_tap_click(
                 let tv = v8::Boolean::new(s, true);
                 let zv = v8::Integer::new(s, 0);
                 let one = v8::Integer::new(s, 1);
-                let cx_v = v8::Number::new(s, cx);
-                let cy_v = v8::Number::new(s, cy);
-                let sx_v = v8::Number::new(s, screen.0);
-                let sy_v = v8::Number::new(s, screen.1);
-                let pid_v = v8::Number::new(s, pid);
-                let pt_v = s_val(s, "touch");
-                set_prop(s, init, "bubbles", tv.into());
-                set_prop(s, init, "cancelable", tv.into());
-                set_prop(s, init, "composed", tv.into());
+                for k in ["bubbles", "cancelable", "composed", "isPrimary"] {
+                    set_prop(s, init, k, tv.into());
+                }
                 set_prop(s, init, "view", win.into());
-                set_prop(s, init, "clientX", cx_v.into());
-                set_prop(s, init, "clientY", cy_v.into());
-                set_prop(s, init, "screenX", sx_v.into());
-                set_prop(s, init, "screenY", sy_v.into());
+                let pt_v = s_val(s, "touch");
+                set_prop(s, init, "pointerType", pt_v.into());
+                for (k, v) in [
+                    ("clientX", cx),
+                    ("clientY", cy),
+                    ("screenX", screen.0),
+                    ("screenY", screen.1),
+                    ("pointerId", pid),
+                ] {
+                    set_num(s, init, k, v);
+                }
                 set_prop(s, init, "button", zv.into());
                 set_prop(s, init, "buttons", zv.into());
                 set_prop(s, init, "detail", one.into());
-                set_prop(s, init, "pointerId", pid_v.into());
-                set_prop(s, init, "pointerType", pt_v.into());
-                set_prop(s, init, "isPrimary", tv.into());
                 ctor.new_instance(s, &[kv.into(), init.into()])
             });
         if let Some(click) = click_ev {
@@ -785,17 +926,9 @@ impl JsRuntime {
                 NativeTouchKind::Start => {
                     for pt in points {
                         if let Some(&st) = active_map.get(&pt.id) {
-                            let rx_v = v8::Number::new(tc, pt.x);
-                            let ry_v = v8::Number::new(tc, pt.y);
-                            set_prop(tc, st, "rootX", rx_v.into());
-                            set_prop(tc, st, "rootY", ry_v.into());
-                            let (cx, cy) = get_obj(tc, st, "target")
-                                .map(|t| map_to_el_frame(tc, global, t, pt.x, pt.y))
-                                .unwrap_or((pt.x, pt.y));
-                            let cx_v = v8::Number::new(tc, cx);
-                            let cy_v = v8::Number::new(tc, cy);
-                            set_prop(tc, st, "cx", cx_v.into());
-                            set_prop(tc, st, "cy", cy_v.into());
+                            set_num(tc, st, "rootX", pt.x);
+                            set_num(tc, st, "rootY", pt.y);
+                            sync_touch_client_xy(tc, global, st, pt.x, pt.y);
                             remaining.push(st);
                         } else {
                             if active_map.len() >= 64 {
@@ -807,6 +940,10 @@ impl JsRuntime {
                             };
                             let (cx, cy) = map_to_el_frame(tc, global, tgt, pt.x, pt.y);
                             let st = make_touch_state_obj(tc, pt.id, tgt, pt.x, pt.y, cx, cy, *pt);
+                            let pid_f = next_touch_pointer_id(tc, global) as f64;
+                            set_num(tc, st, "ptrId", pid_f);
+                            let is_prim = v8::Boolean::new(tc, active_map.is_empty());
+                            set_prop(tc, st, "primary", is_prim.into());
                             set_prop(tc, active, &pt.id.to_string(), st.into());
                             active_map.insert(pt.id, st);
                             changed.push(st);
@@ -841,53 +978,31 @@ impl JsRuntime {
                                 };
                                 let s =
                                     make_touch_state_obj(tc, mid, tgt, pt.x, pt.y, pt.x, pt.y, *pt);
+                                let pid_f = next_touch_pointer_id(tc, global) as f64;
+                                set_num(tc, s, "ptrId", pid_f);
+                                let is_prim = v8::Boolean::new(tc, active_map.is_empty());
+                                set_prop(tc, s, "primary", is_prim.into());
                                 set_prop(tc, active, &mid.to_string(), s.into());
                                 active_map.insert(mid, s);
                                 s
                             }
                         };
-                        let prev_x = num_prop(tc, st, "rootX");
-                        let prev_y = num_prop(tc, st, "rootY");
-                        let lx_v = v8::Number::new(tc, prev_x);
-                        let ly_v = v8::Number::new(tc, prev_y);
-                        set_prop(tc, st, "lastX", lx_v.into());
-                        set_prop(tc, st, "lastY", ly_v.into());
-                        let rx_v = v8::Number::new(tc, pt.x);
-                        let ry_v = v8::Number::new(tc, pt.y);
-                        set_prop(tc, st, "rootX", rx_v.into());
-                        set_prop(tc, st, "rootY", ry_v.into());
-                        let start_x = num_prop(tc, st, "startX");
-                        let start_y = num_prop(tc, st, "startY");
-                        let dist = (pt.x - start_x).hypot(pt.y - start_y);
+                        let (px, py) = (num_prop(tc, st, "rootX"), num_prop(tc, st, "rootY"));
+                        set_num(tc, st, "lastX", px);
+                        set_num(tc, st, "lastY", py);
+                        set_num(tc, st, "rootX", pt.x);
+                        set_num(tc, st, "rootY", pt.y);
+                        let dist = (pt.x - num_prop(tc, st, "startX"))
+                            .hypot(pt.y - num_prop(tc, st, "startY"));
                         let max_dist = num_prop(tc, st, "maxDist").max(dist);
-                        let md_v = v8::Number::new(tc, max_dist);
-                        set_prop(tc, st, "maxDist", md_v.into());
+                        set_num(tc, st, "maxDist", max_dist);
                         if max_dist >= 16.0 {
                             let tv = v8::Boolean::new(tc, true);
                             set_prop(tc, st, "moved", tv.into());
                             press_active(tc, global, None);
                         }
-                        let (cx, cy) = get_obj(tc, st, "target")
-                            .map(|t| map_to_el_frame(tc, global, t, pt.x, pt.y))
-                            .unwrap_or((pt.x, pt.y));
-                        let (cx_v, cy_v, rot_v, f_v) = (
-                            v8::Number::new(tc, cx),
-                            v8::Number::new(tc, cy),
-                            v8::Number::new(tc, pt.rotation_angle),
-                            v8::Number::new(tc, pt.force),
-                        );
-                        set_prop(tc, st, "cx", cx_v.into());
-                        set_prop(tc, st, "cy", cy_v.into());
-                        if pt.radius_x != 0.0 {
-                            let v = v8::Number::new(tc, pt.radius_x);
-                            set_prop(tc, st, "rx", v.into());
-                        }
-                        if pt.radius_y != 0.0 {
-                            let v = v8::Number::new(tc, pt.radius_y);
-                            set_prop(tc, st, "ry", v.into());
-                        }
-                        set_prop(tc, st, "rot", rot_v.into());
-                        set_prop(tc, st, "f", f_v.into());
+                        sync_touch_client_xy(tc, global, st, pt.x, pt.y);
+                        update_touch_metrics(tc, st, *pt, pt.force);
                         moved_ids.insert(mid);
                         changed.push(st);
                     }
@@ -900,15 +1015,9 @@ impl JsRuntime {
                 NativeTouchKind::End | NativeTouchKind::Cancel => {
                     if points.is_empty() {
                         for (id, st) in active_map {
-                            let rx = num_prop(tc, st, "rootX");
-                            let ry = num_prop(tc, st, "rootY");
-                            let (cx, cy) = get_obj(tc, st, "target")
-                                .map(|t| map_to_el_frame(tc, global, t, rx, ry))
-                                .unwrap_or((rx, ry));
-                            let cx_v = v8::Number::new(tc, cx);
-                            let cy_v = v8::Number::new(tc, cy);
-                            set_prop(tc, st, "cx", cx_v.into());
-                            set_prop(tc, st, "cy", cy_v.into());
+                            let (rx, ry) = (num_prop(tc, st, "rootX"), num_prop(tc, st, "rootY"));
+                            sync_touch_client_xy(tc, global, st, rx, ry);
+                            set_num(tc, st, "f", 0.0);
                             changed.push(st);
                             delete_prop_str(tc, active, &id.to_string());
                         }
@@ -932,22 +1041,22 @@ impl JsRuntime {
                                 .collect()
                         };
                         for (id, st) in active_map {
+                            let lifted = to_lift.contains(&id);
                             if let Some(lp) = listed.get(&id) {
-                                let rx_v = v8::Number::new(tc, lp.x);
-                                let ry_v = v8::Number::new(tc, lp.y);
-                                set_prop(tc, st, "rootX", rx_v.into());
-                                set_prop(tc, st, "rootY", ry_v.into());
+                                set_num(tc, st, "rootX", lp.x);
+                                set_num(tc, st, "rootY", lp.y);
+                                let f_val = if !lifted || lp.force > 0.0 {
+                                    lp.force
+                                } else {
+                                    0.0
+                                };
+                                update_touch_metrics(tc, st, *lp, f_val);
+                            } else if lifted {
+                                set_num(tc, st, "f", 0.0);
                             }
-                            let rx = num_prop(tc, st, "rootX");
-                            let ry = num_prop(tc, st, "rootY");
-                            let (cx, cy) = get_obj(tc, st, "target")
-                                .map(|t| map_to_el_frame(tc, global, t, rx, ry))
-                                .unwrap_or((rx, ry));
-                            let cx_v = v8::Number::new(tc, cx);
-                            let cy_v = v8::Number::new(tc, cy);
-                            set_prop(tc, st, "cx", cx_v.into());
-                            set_prop(tc, st, "cy", cy_v.into());
-                            if to_lift.contains(&id) {
+                            let (rx, ry) = (num_prop(tc, st, "rootX"), num_prop(tc, st, "rootY"));
+                            sync_touch_client_xy(tc, global, st, rx, ry);
+                            if lifted {
                                 changed.push(st);
                                 delete_prop_str(tc, active, &id.to_string());
                             } else {
@@ -1005,19 +1114,8 @@ impl JsRuntime {
                 if let Some(pe_ctor) = get_native_ctor(s, global, "PointerEvent") {
                     for (idx, sc2) in changed.iter().enumerate() {
                         v8::tc_scope!(let itc, s);
-                        let kv = s_val(itc, ptr_name);
-                        let init = v8::Object::new(itc);
-                        let tv = v8::Boolean::new(itc, true);
-                        let cx = num_prop(itc, *sc2, "cx");
-                        let cy = num_prop(itc, *sc2, "cy");
-                        let pid = num_prop(itc, *sc2, "id");
+                        let pid = touch_ptr_id(itc, *sc2);
                         let f_raw = num_prop(itc, *sc2, "f");
-                        let rx2 = num_prop(itc, *sc2, "rx") * 2.0;
-                        let ry2 = num_prop(itc, *sc2, "ry") * 2.0;
-                        let cx_v = v8::Number::new(itc, cx);
-                        let cy_v = v8::Number::new(itc, cy);
-                        let zero_v = v8::Integer::new(itc, 0);
-                        let btns_v = v8::Integer::new(itc, if is_end { 0 } else { 1 });
                         let pid_v = v8::Number::new(itc, pid);
                         let cap_el = if !matches!(kind, NativeTouchKind::Start) {
                             diting_webidl::global_priv_call(
@@ -1031,45 +1129,64 @@ impl JsRuntime {
                             None
                         };
                         let pe_target = cap_el.unwrap_or(target);
-                        let pt_v = s_val(itc, "touch");
-                        let prim_v = v8::Boolean::new(itc, idx == 0);
-                        let press_v = v8::Number::new(
-                            itc,
-                            if is_end {
-                                0.0
-                            } else if f_raw != 0.0 {
-                                f_raw
-                            } else {
-                                0.5
-                            },
+                        let is_primary = get_prop(itc, *sc2, "primary")
+                            .map(|v| v.boolean_value(itc))
+                            .unwrap_or(idx == 0);
+                        let press = if is_end {
+                            0.0
+                        } else if f_raw != 0.0 {
+                            f_raw
+                        } else {
+                            0.5
+                        };
+                        let btns = if is_end { 0 } else { 1 };
+                        let btn = if matches!(kind, NativeTouchKind::Move) {
+                            -1
+                        } else {
+                            0
+                        };
+                        let mk = |name, b, c, comp, button, buttons, pressure| TouchPeSpec {
+                            name,
+                            bubbles: b,
+                            cancelable: c,
+                            composed: comp,
+                            button,
+                            buttons,
+                            pid,
+                            is_primary,
+                            pressure,
+                        };
+                        if matches!(kind, NativeTouchKind::Start) {
+                            let ov = mk("pointerover", true, true, true, -1, btns, press);
+                            dispatch_touch_pointer_ev(
+                                itc, global, win, pe_ctor, pe_target, *sc2, ov,
+                            );
+                            for &el in touch_boundary_chain(itc, pe_target).iter().rev() {
+                                let en = mk("pointerenter", false, false, false, -1, btns, press);
+                                dispatch_touch_pointer_ev(itc, global, win, pe_ctor, el, *sc2, en);
+                            }
+                        }
+                        let main_ev = mk(
+                            ptr_name,
+                            true,
+                            !matches!(kind, NativeTouchKind::Cancel),
+                            true,
+                            btn,
+                            btns,
+                            press,
                         );
-                        let w_v = v8::Number::new(itc, rx2);
-                        let h_v = v8::Number::new(itc, ry2);
-                        let root_x = num_prop(itc, *sc2, "rootX");
-                        let root_y = num_prop(itc, *sc2, "rootY");
-                        let screen = compute_screen_xy(itc, global, root_x, root_y);
-                        let sx_v = v8::Number::new(itc, screen.0);
-                        let sy_v = v8::Number::new(itc, screen.1);
-                        set_prop(itc, init, "bubbles", tv.into());
-                        set_prop(itc, init, "cancelable", tv.into());
-                        set_prop(itc, init, "composed", tv.into());
-                        set_prop(itc, init, "view", win.into());
-                        set_prop(itc, init, "clientX", cx_v.into());
-                        set_prop(itc, init, "clientY", cy_v.into());
-                        set_prop(itc, init, "screenX", sx_v.into());
-                        set_prop(itc, init, "screenY", sy_v.into());
-                        set_prop(itc, init, "button", zero_v.into());
-                        set_prop(itc, init, "buttons", btns_v.into());
-                        set_prop(itc, init, "pointerId", pid_v.into());
-                        set_prop(itc, init, "pointerType", pt_v.into());
-                        set_prop(itc, init, "isPrimary", prim_v.into());
-                        set_prop(itc, init, "pressure", press_v.into());
-                        set_prop(itc, init, "width", w_v.into());
-                        set_prop(itc, init, "height", h_v.into());
-                        if let Some(ev) = pe_ctor.new_instance(itc, &[kv.into(), init.into()]) {
-                            let ev = mark_trusted(itc, global, ev);
-                            reproto_if_iframe(itc, global, win, ev);
-                            let _ = dispatch_native_event(itc, global, pe_target, ev);
+                        dispatch_touch_pointer_ev(
+                            itc, global, win, pe_ctor, pe_target, *sc2, main_ev,
+                        );
+                        if is_end {
+                            let out = mk("pointerout", true, true, true, -1, 0, 0.0);
+                            dispatch_touch_pointer_ev(
+                                itc, global, win, pe_ctor, pe_target, *sc2, out,
+                            );
+                            for &el in &touch_boundary_chain(itc, pe_target) {
+                                let lv = mk("pointerleave", false, false, false, -1, 0, 0.0);
+                                dispatch_touch_pointer_ev(itc, global, win, pe_ctor, el, *sc2, lv);
+                            }
                         }
                         if idx == 0 {
                             let rx = num_prop(itc, *sc2, "rootX");
@@ -1373,5 +1490,570 @@ impl JsRuntime {
             return Err("touch gesture timed out".to_string());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diting_dom::parse_html;
+
+    fn setup_rt(html: &str) -> JsRuntime {
+        let dom = parse_html(html);
+        let rt = JsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_url("https://example.com/test");
+        rt.set_title("F1 Test");
+        rt
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[test]
+    fn touch_pointer_spec_parity_force_button_monotonic_id_and_boundaries() {
+        let mut rt = setup_rt(
+            r#"<!doctype html><html><body style="margin:0">
+                <div id="wrap" style="position:fixed;left:0;top:0;width:240px;height:240px">
+                    <div id="box" style="position:fixed;left:20px;top:20px;width:160px;height:160px">tap</div>
+                </div>
+            </body></html>"#,
+        );
+        rt.evaluate(
+            r#"
+            (() => {
+                window.__ev = [];
+                window.__wrapBoundary = [];
+                const wrap = document.getElementById('wrap');
+                const box = document.getElementById('box');
+                for (const t of [
+                    'pointerover', 'pointerenter', 'pointerdown', 'pointermove',
+                    'pointerup', 'pointercancel', 'pointerout', 'pointerleave',
+                    'touchstart', 'touchmove', 'touchend', 'touchcancel', 'click'
+                ]) {
+                    box.addEventListener(t, (e) => {
+                        const ct = e.changedTouches && e.changedTouches[0];
+                        window.__ev.push({
+                            type: e.type,
+                            bubbles: e.bubbles,
+                            button: typeof e.button === 'number' ? e.button : null,
+                            buttons: typeof e.buttons === 'number' ? e.buttons : null,
+                            pid: typeof e.pointerId === 'number' ? e.pointerId : null,
+                            pressure: typeof e.pressure === 'number' ? e.pressure : null,
+                            tid: ct ? ct.identifier : null,
+                            force: ct ? ct.force : null,
+                            rx: ct ? ct.radiusX : null,
+                            ry: ct ? ct.radiusY : null,
+                            rot: ct ? ct.rotationAngle : null,
+                        });
+                    });
+                }
+                for (const t of ['pointerover', 'pointerenter', 'pointerout', 'pointerleave']) {
+                    wrap.addEventListener(t, (e) => {
+                        window.__wrapBoundary.push({ type: e.type, targetId: e.target.id, phase: e.eventPhase });
+                    });
+                }
+            })()
+            "#,
+        )
+        .unwrap();
+
+        let timeout = Duration::from_secs(5);
+        // Gesture 1: Start -> Move -> End with explicit input id=1
+        rt.dispatch_touch_native(
+            NativeTouchKind::Start,
+            &[NativeTouchPoint {
+                id: 1,
+                x: 60.0,
+                y: 60.0,
+                radius_x: 12.0,
+                radius_y: 13.0,
+                rotation_angle: 3.5,
+                force: 0.55,
+            }],
+            timeout,
+        )
+        .unwrap();
+        rt.dispatch_touch_native(
+            NativeTouchKind::Move,
+            &[NativeTouchPoint {
+                id: 1,
+                x: 64.0,
+                y: 62.0,
+                radius_x: 14.5,
+                radius_y: 15.0,
+                rotation_angle: 5.0,
+                force: 0.85,
+            }],
+            timeout,
+        )
+        .unwrap();
+        rt.dispatch_touch_native(
+            NativeTouchKind::End,
+            &[NativeTouchPoint {
+                id: 1,
+                x: 64.0,
+                y: 62.0,
+                radius_x: 13.2,
+                radius_y: 13.8,
+                rotation_angle: 4.2,
+                force: 0.0,
+            }],
+            timeout,
+        )
+        .unwrap();
+
+        // Gesture 2: Start -> Cancel with input id=0 (must receive next monotonic pointerId)
+        rt.dispatch_touch_native(
+            NativeTouchKind::Start,
+            &[NativeTouchPoint {
+                id: 0,
+                x: 80.0,
+                y: 80.0,
+                radius_x: 12.0,
+                radius_y: 12.0,
+                rotation_angle: 1.0,
+                force: 0.6,
+            }],
+            timeout,
+        )
+        .unwrap();
+        rt.dispatch_touch_native(NativeTouchKind::Cancel, &[], timeout)
+            .unwrap();
+
+        let raw = rt
+            .evaluate("JSON.stringify({ ev: window.__ev, wrap: window.__wrapBoundary })")
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+        let evs = v["ev"].as_array().unwrap();
+        let types: Vec<&str> = evs.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types,
+            vec![
+                "pointerover",
+                "pointerenter",
+                "pointerdown",
+                "touchstart",
+                "pointermove",
+                "touchmove",
+                "pointerup",
+                "pointerout",
+                "pointerleave",
+                "touchend",
+                "click",
+                "pointerover",
+                "pointerenter",
+                "pointerdown",
+                "touchstart",
+                "pointercancel",
+                "pointerout",
+                "pointerleave",
+                "touchcancel",
+            ],
+            "unexpected touch+pointer boundary order: {v}"
+        );
+
+        // (a) touchend & touchcancel force === 0.0 and contact metrics updated
+        let te = &evs[9];
+        assert_eq!(te["force"].as_f64(), Some(0.0), "touchend force: {te}");
+        assert_eq!(te["rx"].as_f64(), Some(13.2), "touchend radiusX: {te}");
+        assert_eq!(te["ry"].as_f64(), Some(13.8), "touchend radiusY: {te}");
+        assert_eq!(
+            te["rot"].as_f64(),
+            Some(4.2),
+            "touchend rotationAngle: {te}"
+        );
+        assert_eq!(
+            te["tid"].as_f64(),
+            Some(1.0),
+            "Touch.identifier stays input id: {te}"
+        );
+        let tc = &evs[18];
+        assert_eq!(tc["force"].as_f64(), Some(0.0), "touchcancel force: {tc}");
+        assert_eq!(
+            tc["tid"].as_f64(),
+            Some(0.0),
+            "Touch.identifier stays 0: {tc}"
+        );
+
+        // (b) pointermove.button === -1, buttons === 1; pointerdown/up.button === 0
+        assert_eq!(evs[2]["button"], serde_json::json!(0));
+        assert_eq!(evs[2]["buttons"], serde_json::json!(1));
+        assert_eq!(evs[4]["button"], serde_json::json!(-1));
+        assert_eq!(evs[4]["buttons"], serde_json::json!(1));
+        assert_eq!(evs[6]["button"], serde_json::json!(0));
+        assert_eq!(evs[6]["buttons"], serde_json::json!(0));
+        assert_eq!(evs[6]["pressure"].as_f64(), Some(0.0));
+
+        // (c) Monotonic pointerId >= 2 across gestures
+        let g1_pid = evs[2]["pid"].as_i64().unwrap();
+        assert!(g1_pid >= 2, "touch pointerId must be >= 2, got {g1_pid}");
+        for idx in [0, 1, 2, 4, 6, 7, 8, 10] {
+            assert_eq!(
+                evs[idx]["pid"].as_i64(),
+                Some(g1_pid),
+                "gesture 1 event {idx} must share pointerId {g1_pid}: {}",
+                evs[idx]
+            );
+        }
+        let g2_pid = evs[13]["pid"].as_i64().unwrap();
+        assert!(
+            g2_pid > g1_pid,
+            "gesture 2 pointerId ({g2_pid}) must increment past gesture 1 ({g1_pid})"
+        );
+        for idx in [11, 12, 13, 15, 16, 17] {
+            assert_eq!(evs[idx]["pid"].as_i64(), Some(g2_pid));
+        }
+
+        // (d) Boundary bubbles flags: over/out bubble, enter/leave do not bubble
+        assert_eq!(evs[0]["bubbles"], serde_json::json!(true));
+        assert_eq!(evs[1]["bubbles"], serde_json::json!(false));
+        assert_eq!(evs[7]["bubbles"], serde_json::json!(true));
+        assert_eq!(evs[8]["bubbles"], serde_json::json!(false));
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn xo_iframe_pointer_event_scroll_offset_and_is_trusted_realm_safety() {
+        let mut rt = setup_rt(
+            r#"<!doctype html><html><body style="margin:0;height:2000px;width:2000px"></body></html>"#,
+        );
+        rt.evaluate(
+            r#"
+            (() => {
+                window.scrollTo(0, 400);
+                const ifr = document.createElement('iframe');
+                ifr.id = 'xo';
+                ifr.setAttribute('sandbox', 'allow-scripts');
+                ifr.style.cssText = 'position:fixed;left:10px;top:10px;width:220px;height:220px;border:0;';
+                ifr.srcdoc = `<!doctype html><html><body style="margin:0;width:800px;height:800px">
+                    <div id="pad" style="width:800px;height:800px"></div>
+                    <script>
+                        window.scrollTo(25, 110);
+                        const pad = document.getElementById('pad');
+                        const checkDesc = (ev) => {
+                            const d = Object.getOwnPropertyDescriptor(ev, 'isTrusted');
+                            let tamperThrew = false;
+                            try {
+                                Object.defineProperty(ev, 'isTrusted', { value: !ev.isTrusted });
+                            } catch (err) {
+                                tamperThrew = err instanceof TypeError;
+                            }
+                            return {
+                                ownFn: Boolean(d && d.get instanceof Function && d.get.constructor === Function),
+                                enumerable: Boolean(d && d.enumerable === true),
+                                configurable: d ? d.configurable : null,
+                                setUndef: Boolean(d && d.set === undefined),
+                                trusted: ev.isTrusted,
+                                tamperThrew,
+                            };
+                        };
+                        const synPe = new PointerEvent('pointerdown', { clientX: 30, clientY: 40 });
+                        const synEv = new Event('ping');
+                        parent.postMessage({
+                            kind: 'syn',
+                            sx: window.scrollX,
+                            sy: window.scrollY,
+                            pageX: synPe.pageX,
+                            pageY: synPe.pageY,
+                            peDesc: checkDesc(synPe),
+                            evDesc: checkDesc(synEv),
+                        }, '*');
+                        pad.addEventListener('pointerdown', (e) => {
+                            parent.postMessage({
+                                kind: 'native_pe',
+                                clientX: e.clientX,
+                                clientY: e.clientY,
+                                pageX: e.pageX,
+                                pageY: e.pageY,
+                                desc: checkDesc(e),
+                            }, '*');
+                        });
+                        pad.addEventListener('touchstart', (e) => {
+                            parent.postMessage({
+                                kind: 'native_te',
+                                desc: checkDesc(e),
+                            }, '*');
+                        });
+                    <\/script>
+                </body></html>`;
+                window.__msgs = [];
+                window.addEventListener('message', (e) => window.__msgs.push(e.data));
+                document.body.appendChild(ifr);
+            })()
+            "#,
+        )
+        .unwrap();
+        rt.resolve_promises_until(|_| false, 80).await;
+
+        let timeout = Duration::from_secs(5);
+        rt.dispatch_touch_native(
+            NativeTouchKind::Start,
+            &[NativeTouchPoint {
+                id: 0,
+                x: 60.0,
+                y: 70.0,
+                radius_x: 12.0,
+                radius_y: 12.0,
+                rotation_angle: 0.0,
+                force: 0.7,
+            }],
+            timeout,
+        )
+        .unwrap();
+        rt.resolve_promises_until(|_| false, 80).await;
+
+        let raw = rt
+            .evaluate("JSON.stringify({ sopNull: document.getElementById('xo').contentDocument === null, msgs: window.__msgs })")
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+        assert_eq!(v["sopNull"], serde_json::json!(true));
+        let msgs = v["msgs"].as_array().unwrap();
+
+        let syn = msgs.iter().find(|m| m["kind"] == "syn").expect("syn msg");
+        assert_eq!(syn["sx"].as_f64(), Some(25.0), "iframe scrollX: {syn}");
+        assert_eq!(syn["sy"].as_f64(), Some(110.0), "iframe scrollY: {syn}");
+        assert_eq!(
+            syn["pageX"].as_f64(),
+            Some(55.0),
+            "syn PointerEvent.pageX: {syn}"
+        );
+        assert_eq!(
+            syn["pageY"].as_f64(),
+            Some(150.0),
+            "syn PointerEvent.pageY: {syn}"
+        );
+        for k in ["peDesc", "evDesc"] {
+            assert_eq!(
+                syn[k]["ownFn"], true,
+                "{k} getter must belong to child realm: {syn}"
+            );
+            assert_eq!(syn[k]["enumerable"], true, "{k} enumerable: {syn}");
+            assert_eq!(syn[k]["configurable"], false, "{k} non-configurable: {syn}");
+            assert_eq!(syn[k]["setUndef"], true, "{k} setter undefined: {syn}");
+            assert_eq!(syn[k]["trusted"], false, "{k} untrusted: {syn}");
+            assert_eq!(syn[k]["tamperThrew"], true, "{k} tamper-proof: {syn}");
+        }
+
+        let npe = msgs
+            .iter()
+            .find(|m| m["kind"] == "native_pe")
+            .expect("native_pe msg");
+        let cx = npe["clientX"].as_f64().unwrap();
+        let cy = npe["clientY"].as_f64().unwrap();
+        assert_eq!(
+            npe["pageX"].as_f64(),
+            Some(cx + 25.0),
+            "native XO PointerEvent.pageX must use iframe scrollX: {npe}"
+        );
+        assert_eq!(
+            npe["pageY"].as_f64(),
+            Some(cy + 110.0),
+            "native XO PointerEvent.pageY must use iframe scrollY: {npe}"
+        );
+        assert_eq!(
+            npe["desc"]["ownFn"], true,
+            "native_pe isTrusted own realm: {npe}"
+        );
+        assert_eq!(
+            npe["desc"]["configurable"], false,
+            "native_pe non-configurable: {npe}"
+        );
+        assert_eq!(npe["desc"]["trusted"], true, "native_pe trusted: {npe}");
+        assert_eq!(
+            npe["desc"]["tamperThrew"], true,
+            "native_pe tamper-proof: {npe}"
+        );
+
+        let nte = msgs
+            .iter()
+            .find(|m| m["kind"] == "native_te")
+            .expect("native_te msg");
+        assert_eq!(
+            nte["desc"]["ownFn"], true,
+            "native_te isTrusted own realm: {nte}"
+        );
+        assert_eq!(
+            nte["desc"]["configurable"], false,
+            "native_te non-configurable: {nte}"
+        );
+        assert_eq!(nte["desc"]["trusted"], true, "native_te trusted: {nte}");
+    }
+
+    #[test]
+    fn ontouchstart_viewport_and_touch_emulation_accessor_parity() {
+        let mut rt = setup_rt("<!doctype html><html><body><div id='d'></div></body></html>");
+        // Desktop baseline: absent everywhere including Element.prototype & div
+        let desk = rt
+            .evaluate(
+                r#"
+                JSON.stringify({
+                    win: 'ontouchstart' in window,
+                    doc: 'ontouchstart' in document,
+                    htmlProto: 'ontouchstart' in HTMLElement.prototype,
+                    elProto: 'ontouchstart' in Element.prototype,
+                    div: 'ontouchstart' in document.createElement('div'),
+                })
+                "#,
+            )
+            .unwrap();
+        let dv: serde_json::Value = serde_json::from_str(desk.as_str().unwrap()).unwrap();
+        assert_eq!(
+            dv,
+            serde_json::json!({
+                "win": false,
+                "doc": false,
+                "htmlProto": false,
+                "elProto": false,
+                "div": false,
+            })
+        );
+
+        // Mobile viewport installs real GlobalEventHandlers accessors
+        rt.set_viewport_emulation(390.0, 844.0, true, 2.0);
+        let mob = rt
+            .evaluate(
+                r#"
+                (() => {
+                    const wd = Object.getOwnPropertyDescriptor(window, 'ontouchstart');
+                    const dd = Object.getOwnPropertyDescriptor(Document.prototype, 'ontouchstart');
+                    const ed = Object.getOwnPropertyDescriptor(Element.prototype, 'ontouchstart');
+                    const fired = [];
+                    const d = document.getElementById('d');
+                    window.ontouchstart = () => fired.push('win');
+                    document.ontouchstart = () => fired.push('doc');
+                    d.ontouchstart = () => fired.push('div');
+                    d.dispatchEvent(new Event('touchstart', { bubbles: true }));
+                    return JSON.stringify({
+                        winIn: 'ontouchstart' in window,
+                        divIn: 'ontouchstart' in d,
+                        winGetFn: Boolean(wd && typeof wd.get === 'function' && typeof wd.set === 'function'),
+                        docGetFn: Boolean(dd && typeof dd.get === 'function' && typeof dd.set === 'function'),
+                        elGetFn: Boolean(ed && typeof ed.get === 'function' && typeof ed.set === 'function'),
+                        fired,
+                    });
+                })()
+                "#,
+            )
+            .unwrap();
+        let mv: serde_json::Value = serde_json::from_str(mob.as_str().unwrap()).unwrap();
+        assert_eq!(mv["winIn"], true);
+        assert_eq!(mv["divIn"], true);
+        assert_eq!(mv["winGetFn"], true);
+        assert_eq!(mv["docGetFn"], true);
+        assert_eq!(mv["elGetFn"], true);
+        assert_eq!(mv["fired"], serde_json::json!(["div", "doc", "win"]));
+
+        // Back to desktop removes ontouchstart from all levels including Element.prototype
+        rt.set_viewport_emulation(1280.0, 800.0, false, 1.0);
+        assert_eq!(
+            rt.evaluate(
+                "'ontouchstart' in window || 'ontouchstart' in document || 'ontouchstart' in Element.prototype || 'ontouchstart' in document.createElement('div')"
+            )
+            .unwrap(),
+            serde_json::json!(false)
+        );
+
+        // setTouch(true) also installs real working accessors; setTouch(false) removes them
+        rt.set_touch_emulation(true, 5);
+        let st_on = rt
+            .evaluate(
+                r#"
+                (() => {
+                    let hit = false;
+                    window.ontouchstart = () => { hit = true; };
+                    window.dispatchEvent(new Event('touchstart'));
+                    const d = Object.getOwnPropertyDescriptor(window, 'ontouchstart');
+                    return JSON.stringify({ hit, hasAcc: Boolean(d && typeof d.get === 'function') });
+                })()
+                "#,
+            )
+            .unwrap();
+        let sv: serde_json::Value = serde_json::from_str(st_on.as_str().unwrap()).unwrap();
+        assert_eq!(sv, serde_json::json!({ "hit": true, "hasAcc": true }));
+
+        rt.set_touch_emulation(false, 0);
+        assert_eq!(
+            rt.evaluate(
+                "'ontouchstart' in window || 'ontouchstart' in document.createElement('div')"
+            )
+            .unwrap(),
+            serde_json::json!(false)
+        );
+    }
+
+    #[test]
+    fn chrome_load_times_and_csi_timestamps_are_anchored() {
+        let mut rt = setup_rt("<!doctype html><html><body>ok</body></html>");
+        let r1 = rt
+            .evaluate("JSON.stringify({ lt: chrome.loadTimes(), csi: chrome.csi(), nav: performance.timing.navigationStart })")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(35));
+        let r2 = rt
+            .evaluate("JSON.stringify({ lt: chrome.loadTimes(), csi: chrome.csi() })")
+            .unwrap();
+        let v1: serde_json::Value = serde_json::from_str(r1.as_str().unwrap()).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(r2.as_str().unwrap()).unwrap();
+
+        for k in [
+            "requestTime",
+            "startLoadTime",
+            "commitLoadTime",
+            "finishDocumentLoadTime",
+            "finishLoadTime",
+            "firstPaintTime",
+        ] {
+            assert_eq!(
+                v1["lt"][k], v2["lt"][k],
+                "chrome.loadTimes().{k} must stay anchored across calls"
+            );
+        }
+        let nav = v1["nav"].as_f64().unwrap();
+        let req_ms = v1["lt"]["requestTime"].as_f64().unwrap() * 1000.0;
+        assert!(
+            (req_ms - nav).abs() < 2.0,
+            "requestTime ({req_ms}) must anchor to navigationStart ({nav})"
+        );
+        assert_eq!(v1["csi"]["startE"], v2["csi"]["startE"]);
+        assert_eq!(v1["csi"]["onloadT"], v2["csi"]["onloadT"]);
+        assert!(
+            v2["csi"]["pageT"].as_f64().unwrap() > v1["csi"]["pageT"].as_f64().unwrap(),
+            "chrome.csi().pageT must advance naturally: {} vs {}",
+            v1["csi"]["pageT"],
+            v2["csi"]["pageT"]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn writable_stream_callable_proxy_and_bound_write_sink_no_crash() {
+        let mut rt = setup_rt("<!doctype html><html><body></body></html>");
+        let raw = rt
+            .call_function_on_remote(
+                r#"
+                async () => {
+                    const out = [];
+                    const proxyWrite = new Proxy(function write(chunk) { out.push('p:' + chunk); }, {});
+                    const ws1 = new WritableStream({ write: proxyWrite });
+                    const w1 = ws1.getWriter();
+                    await w1.write('a');
+                    await w1.close();
+
+                    const boundWrite = (function write(chunk) { out.push('b:' + chunk); }).bind(null);
+                    const ws2 = new WritableStream({ write: boundWrite });
+                    const w2 = ws2.getWriter();
+                    await w2.write('b');
+                    await w2.close();
+                    return JSON.stringify(out);
+                }
+                "#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            raw.value.as_ref().and_then(|v| v.as_str()),
+            Some(r#"["p:a","b:b"]"#)
+        );
     }
 }

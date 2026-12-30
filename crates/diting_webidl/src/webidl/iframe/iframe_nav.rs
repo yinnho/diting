@@ -656,6 +656,11 @@ webidl_cb!(fn cb_frame_loc_acc(scope, global, args, mut rv) -> Option<()> {
         frame_loc_navigate(scope, global, win, iframe_el, &next_href);
         return None;
     }
+    if op == 17 {
+        let ao = super::iframe_xo_parity::build_frame_ancestor_origins_list(scope, global, win);
+        rv.set(ao.into());
+        return None;
+    }
     let field = match op {
         0 => "href",
         1 => "origin",
@@ -723,7 +728,8 @@ pub(crate) fn make_frame_location<'s>(
     let Some(obj_ctor) = prop_obj(scope, global, "Object") else {
         return loc;
     };
-    let fields: [(&str, i32, Option<i32>); 9] = [
+    let fields: [(&str, i32, Option<i32>); 10] = [
+        ("ancestorOrigins", 17, None),
         ("href", 0, Some(9)),
         ("origin", 1, None),
         ("protocol", 2, Some(10)),

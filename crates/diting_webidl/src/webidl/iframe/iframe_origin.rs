@@ -461,3 +461,190 @@ pub(crate) fn is_win_doc_fully_active(
     }
     true
 }
+
+/// HTML §6.6.1 `document.hasFocus()` for an iframe document: returns `true`
+/// when the iframe is connected/fully active, visible, and the top-level
+/// document has focus; `false` for detached, closed, hidden, or unloaded frames.
+pub(crate) fn iframe_doc_has_focus(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> bool {
+    if prop_bool(scope, doc, "hidden") {
+        return false;
+    }
+    let top_g = super::iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+    let win = crate::dom_wrapper::iframe_fast_doc_win(scope, doc)
+        .or_else(|| prop_obj(scope, doc, "_win"));
+    if win.is_none() || !is_win_doc_fully_active(scope, top_g, win, Some(doc)) {
+        return false;
+    }
+    let Some(top_doc) = prop_obj(scope, top_g, "document") else {
+        return true;
+    };
+    if prop_bool(scope, top_doc, "hidden") {
+        return false;
+    }
+    if get_prop(scope, top_doc, "hasFocus").is_some_and(|v| v.is_function()) {
+        v8::tc_scope!(let tc, scope);
+        let res = call_method(tc, top_doc, "hasFocus", &[]);
+        if tc.has_caught() {
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+            return true;
+        }
+        return res.is_none_or(|v| v.boolean_value(tc));
+    }
+    true
+}
+
+pub(crate) fn apply_referrer_policy_str(
+    policy_opt: Option<&str>,
+    init_ref: &str,
+    target_url: &str,
+) -> String {
+    if init_ref.is_empty() || init_ref.starts_with("about:") {
+        return String::new();
+    }
+    let policy = policy_opt
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|p| {
+            matches!(
+                p.as_str(),
+                "no-referrer"
+                    | "no-referrer-when-downgrade"
+                    | "origin"
+                    | "origin-when-cross-origin"
+                    | "same-origin"
+                    | "strict-origin"
+                    | "strict-origin-when-cross-origin"
+                    | "unsafe-url"
+            )
+        });
+    let policy = policy
+        .as_deref()
+        .unwrap_or("strict-origin-when-cross-origin");
+    if policy == "no-referrer" {
+        return String::new();
+    }
+    let Ok(ref_u) = url::Url::parse(init_ref) else {
+        return init_ref.split('#').next().unwrap_or(init_ref).to_string();
+    };
+    if !matches!(ref_u.scheme(), "http" | "https") {
+        return String::new();
+    }
+    let Ok(tgt_u) = url::Url::parse(target_url) else {
+        return init_ref.split('#').next().unwrap_or(init_ref).to_string();
+    };
+    if !matches!(tgt_u.scheme(), "http" | "https") {
+        return String::new();
+    }
+    let full = {
+        let mut u = ref_u.clone();
+        u.set_fragment(None);
+        let _ = u.set_username("");
+        let _ = u.set_password(None);
+        u.to_string()
+    };
+    let origin = format!("{}/", ref_u.origin().ascii_serialization());
+    let same_origin = ref_u.origin() == tgt_u.origin();
+    let downgrade = ref_u.scheme() == "https" && tgt_u.scheme() != "https";
+    match policy {
+        "unsafe-url" => full,
+        "origin" => origin,
+        "same-origin" => {
+            if same_origin {
+                full
+            } else {
+                String::new()
+            }
+        }
+        "strict-origin" => {
+            if downgrade {
+                String::new()
+            } else {
+                origin
+            }
+        }
+        "no-referrer-when-downgrade" => {
+            if downgrade {
+                String::new()
+            } else {
+                full
+            }
+        }
+        "origin-when-cross-origin" => {
+            if same_origin {
+                full
+            } else {
+                origin
+            }
+        }
+        _ => {
+            // strict-origin-when-cross-origin (default)
+            if same_origin {
+                full
+            } else if downgrade {
+                String::new()
+            } else {
+                origin
+            }
+        }
+    }
+}
+
+/// Apply W3C Referrer Policy §8.3 (defaulting to
+/// `strict-origin-when-cross-origin` unless the `<iframe>` carries an explicit
+/// valid `referrerpolicy` attribute) when deriving `document.referrer` for a
+/// navigated iframe document.
+pub(crate) fn compute_iframe_referrer(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    init_ref: &str,
+    target_url: &str,
+) -> String {
+    let attr_policy = el_attr_native(scope, el, "referrerpolicy");
+    apply_referrer_policy_str(attr_policy.as_deref(), init_ref, target_url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_referrer_policy_str;
+
+    #[test]
+    fn iframe_referrer_policy_matrix() {
+        let src = "https://h5.ele.me/order/detail?id=42#sec";
+        let xo_https = "https://baxia.alicdn.com/captcha.html";
+        let xo_http = "http://baxia.alicdn.com/captcha.html";
+        let so_https = "https://h5.ele.me/other";
+
+        assert_eq!(
+            apply_referrer_policy_str(None, src, xo_https),
+            "https://h5.ele.me/"
+        );
+        assert_eq!(apply_referrer_policy_str(None, src, xo_http), "");
+        assert_eq!(
+            apply_referrer_policy_str(None, src, so_https),
+            "https://h5.ele.me/order/detail?id=42"
+        );
+        assert_eq!(
+            apply_referrer_policy_str(Some("unsafe-url"), src, xo_https),
+            "https://h5.ele.me/order/detail?id=42"
+        );
+        assert_eq!(
+            apply_referrer_policy_str(Some("no-referrer"), src, xo_https),
+            ""
+        );
+        assert_eq!(
+            apply_referrer_policy_str(Some("origin"), src, so_https),
+            "https://h5.ele.me/"
+        );
+        assert_eq!(
+            apply_referrer_policy_str(Some("same-origin"), src, xo_https),
+            ""
+        );
+        assert_eq!(
+            apply_referrer_policy_str(Some("same-origin"), src, so_https),
+            "https://h5.ele.me/order/detail?id=42"
+        );
+    }
+}

@@ -300,7 +300,7 @@ pub(crate) fn proto_matches(
     priv_get(scope, po, PRIV_HOST_PROTO).is_some_and(|hp| hp.strict_equals(target_host_proto))
 }
 
-fn ensure_host_proto_set<'s>(
+pub(super) fn ensure_host_proto_set<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     top_global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Set> {
@@ -680,7 +680,7 @@ fn win_child_proto_inner<'s>(
             if is_ctor_key
                 && let Some(ctor_fn) = desc.get(scope, ctx.k_value.into()).and_then(as_fn)
             {
-                let cname_v = ctor_fn.get_name(scope);
+                let cname_v = super::iframe_xo_wrap::safe_fn_name(scope, ctor_fn);
                 let cname_s = cname_v.to_rust_string_lossy(scope);
                 // Internal `_IframeWindow` / `_IframeDocument` wrappers inherit
                 // `.constructor` from `Window.prototype` / `HTMLDocument.prototype`.

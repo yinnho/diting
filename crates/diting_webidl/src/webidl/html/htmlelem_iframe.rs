@@ -1171,11 +1171,11 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
                         .map(|v| v.to_rust_string_lossy(scope))
                 })
                 .unwrap_or_default();
-            if !init_ref.is_empty() && !init_ref.starts_with("about:") {
-                let clean_ref = init_ref.split('#').next().unwrap_or(&init_ref);
-                let rv_s = v8_str(scope, clean_ref);
-                set_prop(scope, idoc, "_referrer", rv_s.into());
-            }
+            let clean_ref = crate::webidl::iframe::iframe_origin::compute_iframe_referrer(
+                scope, el, &init_ref, &fin_url,
+            );
+            let rv_s = v8_str(scope, &clean_ref);
+            set_prop(scope, idoc, "_referrer", rv_s.into());
         }
         let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());
         let _ = call_global(scope, global, "_registerIframe", &[el.into(), pwin]);

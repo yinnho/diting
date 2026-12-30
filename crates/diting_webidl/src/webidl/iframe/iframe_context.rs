@@ -663,18 +663,26 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         let child_proxy = child_ctx_l.global(cscope);
 
         // Wrap child's Function / AsyncFunction / GeneratorFunction /
-        // AsyncGeneratorFunction constructors for Trusted Types & CSP samples.
+        // AsyncGeneratorFunction constructors for Trusted Types & CSP samples,
+        // and install child-realm `Function.prototype.toString` masking up front
+        // so all subsequent native helpers register cleanly in this child realm.
         crate::webidl::security::trusted_types_sinks::wrap_function_ctor_family_in_context(
             cscope,
             child_proxy,
             false,
         );
+        crate::webidl::core::bootstrap::install_child_fn_tostring(cscope, child_proxy);
+        crate::webidl::security::csp_report::install_wasm_compile_streaming(cscope, child_proxy);
 
         let is_xo_or_sb = super::iframe_nav::frame_el_of_win(cscope, win)
             .is_some_and(|fe| !super::iframe_nav::is_same_origin_with_host(cscope, top_global, fe));
         let xo_flag = v8::Boolean::new(cscope, is_xo_or_sb);
         priv_set(cscope, win, PRIV_IFRAME_IS_XO_OR_SB, xo_flag.into());
         priv_set(cscope, child_proxy, PRIV_IFRAME_IS_XO_OR_SB, xo_flag.into());
+        let child_obj_proto =
+            prop_obj(cscope, child_proxy, "Object").and_then(|c| get_prop(cscope, c, "prototype"));
+        let child_err_proto =
+            prop_obj(cscope, child_proxy, "Error").and_then(|c| get_prop(cscope, c, "prototype"));
 
         // Build `child_proto` between `inner_global` and the backing window so
         // bare global calls to Window / EventTarget methods inherit `child_ctx`
@@ -685,8 +693,9 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         // chain (which would let `Object.getPrototypeOf(Object.getPrototypeOf(window))`
         // reach `_IframeWindow.prototype -> Window.prototype -> EventTarget.prototype
         // -> parent Object.prototype` and escape to parent `Function`). Instead,
-        // terminate the prototype chain in a child-realm proxy bridge backed by
-        // child `Object.prototype`.
+        // shape the chain identically to real Chromium:
+        // `child_proxy -> child_proto (Window.prototype) -> named_proxy (WindowProperties
+        // over bridge) -> et_proto (EventTarget.prototype mirror) -> child Object.prototype`.
         let install_fwd =
             |sc: &mut v8::PinScope<'_, '_>, dst: Local<'_, v8::Object>, names: &[&str]| {
                 for &mname in names {
@@ -703,6 +712,7 @@ pub(crate) fn ensure_child_context_for_win<'s>(
                     tmpl.remove_prototype();
                     if let Some(f) = tmpl.get_function(sc) {
                         f.set_name(name_v);
+                        crate::webidl::core::bootstrap::mark_native_direct(sc, f.into(), None);
                         let _ = dst.define_own_property(
                             sc,
                             name_v.into(),
@@ -714,46 +724,41 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             };
         let child_proto = v8::Object::new(cscope);
         let child_et_proto = if is_xo_or_sb {
-            let et = v8::Object::new(cscope);
-            install_fwd(
-                cscope,
-                et,
-                &[
-                    "addEventListener",
-                    "removeEventListener",
-                    "dispatchEvent",
-                    "when",
-                ],
-            );
+            let et = prop_obj(cscope, top_global, "EventTarget")
+                .and_then(|c| prop_obj(cscope, c, "prototype"))
+                .map(|hp| {
+                    let cp = super::iframe_proto::win_child_proto(cscope, top_global, win, hp);
+                    if let Some(cop) = child_obj_proto {
+                        let _ = cp.set_prototype(cscope, cop);
+                    }
+                    cp
+                })
+                .unwrap_or_else(|| {
+                    let o = v8::Object::new(cscope);
+                    install_fwd(
+                        cscope,
+                        o,
+                        &[
+                            "addEventListener",
+                            "removeEventListener",
+                            "dispatchEvent",
+                            "when",
+                        ],
+                    );
+                    o
+                });
             Some(et)
         } else {
             let _ = child_proto.set_prototype(cscope, win.into());
             None
         };
         install_fwd(cscope, child_proto, CHILD_BOUND_METHODS);
-        if let Some(et_proto) = child_et_proto {
-            let tag_sym = v8::Symbol::get_to_string_tag(cscope);
-            let win_tag = v8_str(cscope, "Window");
-            let _ = child_proto.define_own_property(
-                cscope,
-                tag_sym.into(),
-                win_tag.into(),
-                PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-            );
-            if let Some(bridge) =
-                super::iframe_xo_isolation::build_xo_child_proto_bridge(cscope, win, et_proto)
-            {
-                let _ = child_proto.set_prototype(cscope, bridge.into());
-            } else {
-                let _ = child_proto.set_prototype(cscope, et_proto.into());
-            }
-        }
 
         // Link the child context's global object prototype through a thin
-        // WindowProperties Proxy over `child_proto` so fresh V8 intrinsics and
-        // author globals remain own properties of the child context while
-        // HTML §7.3.3 named ID access (`target`, `window.target`) resolves
-        // elements inside the iframe's own document.
+        // WindowProperties Proxy so fresh V8 intrinsics and author globals
+        // remain own properties of the child context while HTML §7.3.3 named
+        // ID access (`target`, `window.target`) resolves elements inside the
+        // iframe's own document.
         let named_handler = v8::Object::new(cscope);
         let f_ng = v8::FunctionTemplate::builder_raw(super::iframe_proxy::cb_child_named_get)
             .data(win.into())
@@ -763,7 +768,26 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             .data(win.into())
             .build(cscope)
             .get_function(cscope);
-        if let (Some(ng), Some(nh)) = (f_ng, f_nh) {
+        if let Some(et_proto) = child_et_proto {
+            super::iframe_xo_parity::set_to_string_tag(cscope, child_proto, "Window");
+            super::iframe_xo_parity::install_child_window_iface(cscope, child_proxy, child_proto);
+            let bridge_opt =
+                super::iframe_xo_isolation::build_xo_child_proto_bridge(cscope, win, et_proto);
+            let under_win: Local<v8::Value> =
+                if let (Some(ng), Some(nh), Some(bridge)) = (f_ng, f_nh, bridge_opt) {
+                    set_prop(cscope, named_handler, "get", ng.into());
+                    set_prop(cscope, named_handler, "has", nh.into());
+                    v8::Proxy::new(cscope, bridge.into(), named_handler)
+                        .map(Into::into)
+                        .unwrap_or_else(|| bridge.into())
+                } else if let Some(bridge) = bridge_opt {
+                    bridge.into()
+                } else {
+                    et_proto.into()
+                };
+            let _ = child_proto.set_prototype(cscope, under_win);
+            let _ = child_proxy.set_prototype(cscope, child_proto.into());
+        } else if let (Some(ng), Some(nh)) = (f_ng, f_nh) {
             set_prop(cscope, named_handler, "get", ng.into());
             set_prop(cscope, named_handler, "has", nh.into());
             if let Some(named_proxy) = v8::Proxy::new(cscope, child_proto, named_handler) {
@@ -818,19 +842,18 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         super::iframe_win::install_window_name_accessor(cscope, top_global, child_proxy, win);
         super::iframe_win::install_window_location_accessor(cscope, top_global, child_proxy, win);
 
-        // Install child-realm `Function.prototype.toString` masking and
-        // `Intl` / `Date` timezone+locale persona proxies so both same-origin
-        // and cross-origin iframes observe the configured locale/timezone with
-        // authentic `[native code]` strings and zero parent-realm leaks.
-        crate::webidl::core::bootstrap::install_child_fn_tostring(cscope, child_proxy);
+        // Install child-realm `Intl` / `Date` timezone+locale persona proxies so
+        // both same-origin and cross-origin iframes observe the configured
+        // locale/timezone with authentic `[native code]` strings and zero
+        // parent-realm leaks.
         crate::webidl::perf::intl_date::install_intl_date_persona(cscope, child_proxy);
 
         // For cross-origin or opaque-sandboxed iframes, install fresh Chrome-
-        // shaped child-realm `navigator`, `screen`, `console`, `chrome`,
-        // `crypto`, `performance`, `location`, and `history` wrappers directly
-        // on `child_proxy` so `*.constructor.constructor` stays strictly inside
-        // `child_ctx` and cannot reach parent `Function`.
-        if is_xo_or_sb {
+        // shaped child-realm `navigator`, `screen`, `visualViewport`, `console`,
+        // `chrome`, `crypto`, `performance`, `location`, and `history` wrappers
+        // directly on `child_proxy` so `*.constructor.constructor` stays strictly
+        // inside `child_ctx` and cannot reach parent `Function`.
+        if let Some(et_proto) = child_et_proto {
             let is_sb_opaque = super::iframe_nav::frame_el_of_win(cscope, win).is_some_and(|fe| {
                 super::iframe_nav::is_sandboxed_opaque(cscope, fe)
                     || get_prop(cscope, win, "origin")
@@ -841,8 +864,10 @@ pub(crate) fn ensure_child_context_for_win<'s>(
                 top_global,
                 child_proxy,
                 win,
+                et_proto,
                 is_sb_opaque,
             );
+            super::iframe_xo_parity::install_child_viewport_accessors(cscope, child_proxy, win);
         }
         // Install child-realm `PerformanceObserver` so `supportedEntryTypes`
         // returns a frozen Array from this iframe's realm.
@@ -909,10 +934,7 @@ pub(crate) fn ensure_child_context_for_win<'s>(
                 );
             }
         }
-        let child_obj_proto =
-            prop_obj(cscope, child_proxy, "Object").and_then(|c| get_prop(cscope, c, "prototype"));
-        let child_err_proto =
-            prop_obj(cscope, child_proxy, "Error").and_then(|c| get_prop(cscope, c, "prototype"));
+        super::iframe_xo_parity::install_child_touch_handlers(cscope, top_global, child_proxy, win);
         super::iframe_proto::reparent_child_root_protos(
             cscope,
             top_global,

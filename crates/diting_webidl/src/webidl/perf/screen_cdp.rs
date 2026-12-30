@@ -891,42 +891,12 @@ fn cdp_dispatch_resize_and_mq_flush(
     }
 }
 
-const TOUCH_EVENT_HANDLERS: &[&str] =
-    &["ontouchstart", "ontouchmove", "ontouchend", "ontouchcancel"];
-
 fn sync_touch_event_handlers(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     enabled: bool,
 ) {
-    let mut targets: Vec<Local<'_, v8::Object>> = Vec::with_capacity(3);
-    targets.push(global);
-    for ctor_name in ["Document", "HTMLElement"] {
-        if let Some(proto) = prop_obj(scope, global, ctor_name)
-            .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(as_obj)
-        {
-            targets.push(proto);
-        }
-    }
-    let null_v: Local<v8::Value> = v8::null(scope).into();
-    for target in targets {
-        for &name in TOUCH_EVENT_HANDLERS {
-            let k = v8_str(scope, name);
-            if enabled {
-                if target.has_own_property(scope, k.into()) != Some(true) {
-                    let _ = target.define_own_property(
-                        scope,
-                        k.into(),
-                        null_v,
-                        v8::PropertyAttribute::NONE,
-                    );
-                }
-            } else if target.has_own_property(scope, k.into()) == Some(true) {
-                let _ = target.delete(scope, k.into());
-            }
-        }
-    }
+    crate::webidl::dom::events_handlers::sync_touch_on_handlers(scope, global, enabled);
 }
 
 fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
@@ -1024,7 +994,7 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
         b"diting#g:navSet",
         &[mtp_k.into(), mtp_v.into()],
     );
-    sync_touch_event_handlers(scope, global, ua_mobile);
+    sync_touch_event_handlers(scope, global, mtp > 0.0);
 }
 
 webidl_cb!(fn cb_cdp_set_persona(scope, global, _) {
@@ -1092,6 +1062,7 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
                 b"diting#g:navSet",
                 &[mtp_k.into(), mtp_v.into()],
             );
+            sync_touch_event_handlers(scope, global, mtp > 0.0);
             let vp_w = w.number_value(scope).unwrap_or(1920.0) as f32;
             let vp_h = h.number_value(scope).unwrap_or(1000.0) as f32;
             let _ = crate::layout_host::with_layout_host_ref(scope, |host| host.set_viewport(vp_w, vp_h));
@@ -1122,15 +1093,16 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             };
             priv_set(scope, global, b"diting#g:touch_points", tp_val);
             let _ = priv_call(scope, global, b"diting#g:mqRecompute", &[]);
-            let mtp_v: Local<v8::Value> = if enabled {
-                tp_val
+            let mtp_num = if enabled {
+                if max_pts > 0.0 { max_pts } else { 1.0 }
             } else {
                 let is_mob = priv_get_bool(scope, global, b"diting#g:mq_mobile")
                     || crate::webidl::perf::dom_ua::ua_is_mobile(
                         &crate::webidl::perf::dom_ua::current_ua_string(scope),
                     );
-                v8::Integer::new(scope, if is_mob { 5 } else { 0 }).into()
+                if is_mob { 5.0 } else { 0.0 }
             };
+            let mtp_v: Local<v8::Value> = v8::Number::new(scope, mtp_num).into();
             let mtp_k = v8_str(scope, "maxTouchPoints");
             let _ = priv_call(
                 scope,
@@ -1138,6 +1110,7 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
                 b"diting#g:navSet",
                 &[mtp_k.into(), mtp_v],
             );
+            sync_touch_event_handlers(scope, global, mtp_num > 0.0);
             v8::tc_scope!(let tc, scope);
             let _ = priv_call(tc, global, b"diting#g:mqFlush", &[]);
             if tc.has_caught() {

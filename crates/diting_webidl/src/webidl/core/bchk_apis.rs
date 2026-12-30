@@ -641,18 +641,50 @@ webidl_cb!(fn cb_notif_req_perm(scope, global, _, mut rv) {
 use crate::webidl::perf::navigator_subs::fp_rand;
 
 use super::v8_util::{
-    as_fn, as_obj, date_now, prop_fn, prop_obj, prop_set, set_prop_bool, set_prop_f64,
+    as_fn, as_obj, date_now, priv_get, prop_fn, prop_obj, prop_set, set_prop_bool, set_prop_f64,
     set_prop_str, webidl_cb,
 };
 
+/// Snapshot a stable document navigation origin (Unix ms) once per document
+/// from `performance.timing.navigationStart` / `performance.timeOrigin` so
+/// `chrome.loadTimes()` and `chrome.csi()` stay anchored across repeated calls.
+fn chrome_nav_origin_ms(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
+    if let Some(v) = priv_get(scope, global, b"diting#g:chromeTimingOriginMs")
+        && let Some(n) = v.number_value(scope)
+        && n.is_finite()
+        && n > 0.0
+    {
+        return n;
+    }
+    let from_perf = prop_obj(scope, global, "performance").and_then(|perf| {
+        let nav_start = prop_obj(scope, perf, "timing")
+            .and_then(|t| get_prop(scope, t, "navigationStart"))
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite() && *n > 0.0);
+        nav_start.or_else(|| {
+            get_prop(scope, perf, "timeOrigin")
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| n.is_finite() && *n > 0.0)
+        })
+    });
+    let origin = from_perf
+        .or_else(|| {
+            crate::realm_state::with_active_realm_ref(scope, |rs| rs.perf_time_origin.get())
+                .filter(|n| n.is_finite() && *n > 0.0)
+        })
+        .unwrap_or_else(|| date_now(scope, global));
+    let v = v8::Number::new(scope, origin);
+    priv_set(scope, global, b"diting#g:chromeTimingOriginMs", v.into());
+    origin
+}
+
 webidl_cb!(fn cb_chrome_load_times(scope, global, _, mut rv) {
-    let t = date_now(scope, global) / 1000.0;
-    let request = t - 0.5 - fp_rand(scope, global, 611) * 0.5;
+    let request = chrome_nav_origin_ms(scope, global) / 1000.0;
     let start_load = request + 0.05 + fp_rand(scope, global, 612) * 0.02;
-    let commit = request + 0.3 + fp_rand(scope, global, 613) * 0.4;
-    let finish_doc = commit + 0.1 + fp_rand(scope, global, 614) * 0.2;
-    let finish = finish_doc + 0.05 + fp_rand(scope, global, 615) * 0.1;
-    let first_paint = commit + 0.03 + fp_rand(scope, global, 616) * 0.1;
+    let commit = request + 0.18 + fp_rand(scope, global, 613) * 0.25;
+    let finish_doc = commit + 0.08 + fp_rand(scope, global, 614) * 0.15;
+    let finish = finish_doc + 0.04 + fp_rand(scope, global, 615) * 0.08;
+    let first_paint = commit + 0.03 + fp_rand(scope, global, 616) * 0.08;
     let nav_types = ["BackForward", "Reload", "Link", "Other"];
     let nav_idx = ((fp_rand(scope, global, 617) * 4.0).floor() as usize).min(3);
 
@@ -687,16 +719,18 @@ webidl_cb!(fn cb_chrome_load_times(scope, global, _, mut rv) {
 });
 
 webidl_cb!(fn cb_chrome_csi(scope, global, _, mut rv) {
-    let t = date_now(scope, global);
-    let start_e = t - (100.0 + fp_rand(scope, global, 610) * 200.0).floor();
+    let origin_ms = chrome_nav_origin_ms(scope, global);
+    let start_e = origin_ms.floor();
+    let onload_t = start_e + (120.0 + fp_rand(scope, global, 610) * 180.0).floor();
     let page_t = prop_obj(scope, global, "performance")
         .and_then(|perf| call_method(scope, perf, "now", &[]))
         .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or_else(|| (t - start_e).max(1.0));
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| if n > 0.0 { n } else { 0.125 })
+        .unwrap_or_else(|| (date_now(scope, global) - start_e).max(1.0));
     let o = v8::Object::new(scope);
     let v0 = v8::Number::new(scope, start_e);
-    let v1 = v8::Number::new(scope, t);
+    let v1 = v8::Number::new(scope, onload_t);
     let v2 = v8::Number::new(scope, page_t);
     let v3 = v8::Integer::new(scope, 15);
     set_prop(scope, o, "startE", v0.into());

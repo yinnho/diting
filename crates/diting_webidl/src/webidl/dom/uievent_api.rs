@@ -133,6 +133,52 @@ fn find_root_and_body_nids(tree: &diting_dom::DomTree, iframe_root_nid: Option<i
 
 #[cold]
 #[inline(never)]
+fn scroll_offset_on_win(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+    x: bool,
+) -> f64 {
+    let (k1, k2) = if x {
+        (b"scrollX".as_slice(), b"pageXOffset".as_slice())
+    } else {
+        (b"scrollY".as_slice(), b"pageYOffset".as_slice())
+    };
+    for k in [k1, k2] {
+        let sk = istr(scope, k);
+        if let Some(v) = win.get(scope, sk.into())
+            && v.is_number()
+            && let Some(n) = v.number_value(scope)
+            && n.is_finite()
+        {
+            if n != 0.0 {
+                return n;
+            }
+            break;
+        }
+    }
+    let dk = istr(scope, b"document");
+    if let Some(doc) = win.get(scope, dk.into()).and_then(as_obj) {
+        let prop = istr(scope, if x { b"scrollLeft" } else { b"scrollTop" });
+        for rk in [
+            b"scrollingElement".as_slice(),
+            b"documentElement".as_slice(),
+        ] {
+            let rks = istr(scope, rk);
+            if let Some(r) = doc.get(scope, rks.into()).and_then(as_obj)
+                && let Some(n) = r
+                    .get(scope, prop.into())
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|n| n.is_finite() && *n != 0.0)
+            {
+                return n;
+            }
+        }
+    }
+    0.0
+}
+
+#[cold]
+#[inline(never)]
 fn scroll_offset_js(scope: &mut v8::PinScope<'_, '_>, x: bool) -> f64 {
     let global = scope.get_current_context().global(scope);
     let (k1, k2) = if x {
@@ -151,6 +197,113 @@ fn scroll_offset_js(scope: &mut v8::PinScope<'_, '_>, x: bool) -> f64 {
         }
     }
     0.0
+}
+
+/// Resolve the owning iframe `_IframeWindow` for an event (even when invoked
+/// through `cb_xo_proto_fn_forward` where `scope.get_current_context()` is
+/// `top_global`). Returns `Some(None)` when the event's `view` explicitly names
+/// `top_global`, `Some(Some(iwin))` when owned by a child iframe, and `None`
+/// to fall back to the current context's global.
+fn event_owning_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    s: Local<'_, v8::Array>,
+) -> Option<Option<Local<'s, v8::Object>>> {
+    let this = Local::new(scope, this);
+    let cur_global = scope.get_current_context().global(scope);
+    let top_global =
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur_global)
+            .unwrap_or(cur_global);
+    if let Some(view_obj) = s.get_index(scope, SLOT_VIEW).and_then(as_obj) {
+        let uw = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, view_obj);
+        if uw.strict_equals(top_global.into()) {
+            return Some(None);
+        }
+        return Some(Some(uw));
+    }
+    if let Some(st) = crate::native::event::state_of(scope, this)
+        && let Some(tgt) = st
+            .get_index(scope, crate::native::event::S_TARGET)
+            .and_then(as_obj)
+    {
+        let ntk = istr(scope, b"nodeType");
+        let doc_opt = if tgt
+            .get(scope, ntk.into())
+            .and_then(|v| v.int32_value(scope))
+            == Some(9)
+        {
+            Some(tgt)
+        } else {
+            let odk = istr(scope, b"ownerDocument");
+            let od2k = istr(scope, b"_ownerDoc");
+            tgt.get(scope, odk.into())
+                .and_then(as_obj)
+                .or_else(|| tgt.get(scope, od2k.into()).and_then(as_obj))
+        };
+        if let Some(doc) = doc_opt {
+            if let Some(ifr) = priv_get(scope, doc, b"diting#iframeEl").and_then(as_obj)
+                && let Some(iwin) = priv_get(scope, ifr, b"diting#iframeWin").and_then(as_obj)
+            {
+                let uw = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, iwin);
+                return Some(Some(uw));
+            }
+            let wk = istr(scope, b"_win");
+            if let Some(w) = doc.get(scope, wk.into()).and_then(as_obj)
+                && !w.strict_equals(top_global.into())
+            {
+                let uw = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, w);
+                return Some(Some(uw));
+            }
+        }
+    }
+    if let Some(iwin) =
+        crate::webidl::iframe::iframe_context::object_iframe_win(scope, top_global, this)
+    {
+        return Some(Some(iwin));
+    }
+    let entered_diff = {
+        let cur_ctx = scope.get_current_context();
+        let entered = scope.get_entered_or_microtask_context();
+        (entered != cur_ctx).then(|| v8::Global::new(scope, entered))
+    };
+    if let Some(eg) = entered_diff {
+        let entered = Local::new(scope, &eg);
+        let eg_global = entered.global(scope);
+        if let Some(iwin) =
+            crate::webidl::iframe::iframe_context::win_for_child_global(scope, eg_global)
+        {
+            return Some(Some(iwin));
+        }
+    }
+    None
+}
+
+fn scroll_offset_for_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    s: Local<'_, v8::Array>,
+    x: bool,
+) -> f64 {
+    if crate::dom_wrapper::has_child_iframes(scope)
+        && let Some(owner) = event_owning_win(scope, this, s)
+    {
+        return match owner {
+            Some(iwin) => scroll_offset_on_win(scope, iwin, x),
+            None => {
+                let cur_g = scope.get_current_context().global(scope);
+                let top_g = crate::webidl::iframe::iframe_context::top_global_for_child_global(
+                    scope, cur_g,
+                )
+                .unwrap_or(cur_g);
+                if cur_g.strict_equals(top_g.into()) {
+                    scroll_offset(scope, x)
+                } else {
+                    scroll_offset_on_win(scope, top_g, x)
+                }
+            }
+        };
+    }
+    scroll_offset(scope, x)
 }
 
 fn scroll_offset(scope: &mut v8::PinScope<'_, '_>, x: bool) -> f64 {
@@ -465,15 +618,16 @@ webidl_cb!(fn cb_uievent_which_getter(scope, args, mut rv) -> Option<()> {
 
 webidl_cb!(fn cb_uievent_derived_getter(scope, args, mut rv) -> Option<()> {
     let tag = args.data().int32_value(scope).unwrap_or(-1);
-    let s = get_slot(scope, args.this().into())?;
+    let this = args.this();
+    let s = get_slot(scope, this.into())?;
     let read_f = |sc: &mut v8::PinScope<'_, '_>, idx: u32| -> f64 {
         s.get_index(sc, idx)
             .and_then(|v| v.number_value(sc))
             .unwrap_or(0.0)
     };
     let out = match tag {
-        0 => read_f(scope, SLOT_MOUSE_CLIENT_X) + scroll_offset(scope, true),
-        1 => read_f(scope, SLOT_MOUSE_CLIENT_Y) + scroll_offset(scope, false),
+        0 => read_f(scope, SLOT_MOUSE_CLIENT_X) + scroll_offset_for_event(scope, this, s, true),
+        1 => read_f(scope, SLOT_MOUSE_CLIENT_Y) + scroll_offset_for_event(scope, this, s, false),
         2 | 3 => {
             let want_idx = if tag == 2 { SLOT_OFF_X } else { SLOT_OFF_Y };
             if let Some(v) = s.get_index(scope, want_idx).filter(|v| !v.is_undefined()) {
@@ -492,8 +646,8 @@ webidl_cb!(fn cb_uievent_derived_getter(scope, args, mut rv) -> Option<()> {
                 s.set_index(scope, SLOT_LAZY_OFF_NID, neg1);
                 let cx = read_f(scope, SLOT_MOUSE_CLIENT_X);
                 let cy = read_f(scope, SLOT_MOUSE_CLIENT_Y);
-                let sx = scroll_offset(scope, true);
-                let sy = scroll_offset(scope, false);
+                let sx = scroll_offset_for_event(scope, this, s, true);
+                let sy = scroll_offset_for_event(scope, this, s, false);
                 cached_scroll = Some((sx, sy));
                 if let Some([ox, oy]) = crate::layout_host::with_layout_host_ref(scope, |h| {
                     h.event_offset(lazy_nid, (cx + sx) as f32, (cy + sy) as f32)
@@ -511,10 +665,12 @@ webidl_cb!(fn cb_uievent_derived_getter(scope, args, mut rv) -> Option<()> {
                 }
             }
             if tag == 2 {
-                let sx = cached_scroll.map_or_else(|| scroll_offset(scope, true), |(sx, _)| sx);
+                let sx = cached_scroll
+                    .map_or_else(|| scroll_offset_for_event(scope, this, s, true), |(sx, _)| sx);
                 read_f(scope, SLOT_MOUSE_CLIENT_X) + sx
             } else {
-                let sy = cached_scroll.map_or_else(|| scroll_offset(scope, false), |(_, sy)| sy);
+                let sy = cached_scroll
+                    .map_or_else(|| scroll_offset_for_event(scope, this, s, false), |(_, sy)| sy);
                 read_f(scope, SLOT_MOUSE_CLIENT_Y) + sy
             }
         }
