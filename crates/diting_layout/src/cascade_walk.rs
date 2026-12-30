@@ -16,8 +16,8 @@ use crate::counters::{
 use crate::style_memo;
 pub(crate) use crate::style_tree_hash::{ShareKey, StyleShareCache, shareable_element_flags};
 use crate::style_tree_hash::{
-    build_shadowed_rule_mask, content_is_element_independent, effective_rule_selectors,
-    salt_css_key,
+    build_shadowed_rule_mask, contains_inherit_ascii_ci, content_is_element_independent,
+    effective_rule_selectors, inspect_style_node_flags, salt_css_key,
 };
 
 thread_local! {
@@ -221,6 +221,14 @@ impl CascadeBucketStorage {
     }
 
     #[inline]
+    pub(crate) fn has_pseudo_kind(&self, kind: usize) -> bool {
+        match self {
+            Self::Csr { node_pseudo, .. } => !node_pseudo[kind].entries.is_empty(),
+            Self::Cached(c) | Self::CachedIframe(_, c) => !c.node_pseudo[kind].is_empty(),
+        }
+    }
+
+    #[inline]
     pub(crate) fn matched_rule_sets_len(&self) -> usize {
         match self {
             Self::Csr {
@@ -271,78 +279,51 @@ pub(crate) fn build_cascade_buckets(
     };
     let rule_selectors: Vec<&str> = effective_rule_selectors(rules, shadowed_mask.as_deref());
     let has_shadowed = shadowed_mask.is_some();
-    // Persistent O(dirty) patched buckets for the main document's incremental
-    // cascade path: skips iterating all rules & rebuilding CSR arrays on every flush.
-    if within_root.is_none()
-        && gated.is_none()
+    // Persistent O(dirty) patched buckets for main-document and iframe-subtree
+    // incremental cascades: skips rebuilding CSR arrays on every flush.
+    if gated.is_none()
         && shadow_ranges.is_empty()
         && let Some(key) = css_key
         && key != 0
     {
         let match_key = salt_css_key(key, has_shadowed);
-        let isolate_outer_shadow = tree.has_connected_shadow_roots();
-        let mut cached = style_memo::take_cached_buckets(tree)
-            .filter(|b| b.css_key == match_key && b.rules_len == rules.len());
+        let mut cached = match within_root {
+            None => style_memo::take_cached_buckets(tree),
+            Some(root) => style_memo::take_cached_buckets_within(tree, root),
+        }
+        .filter(|b| b.css_key == match_key && b.rules_len == rules.len());
         let expected_rev = cached.as_ref().map(|b| b.match_rev);
-        let (sets, prev_rev, new_rev, mode) = tree.rule_match_sets_incremental_patched(
-            &rule_selectors,
-            match_key,
-            isolate_outer_shadow,
-            |op, a1, a2, triples| {
-                if let Some(b) = cached.as_mut() {
-                    b.apply_patch_op(op, a1, a2, triples, rules);
-                }
-            },
-        );
-        let t_match = t_styles.map(|t| t.elapsed()).unwrap_or_default();
-        let storage = match (mode, cached, expected_rev) {
-            (0, Some(b), Some(exp)) if exp == new_rev => CascadeBucketStorage::Cached(b),
-            (1, Some(mut b), Some(exp)) if exp == prev_rev => {
-                b.finalize_patched(new_rev, sets.hits.len());
-                CascadeBucketStorage::Cached(b)
+        let mut apply = |op: u8, a1: &[usize], a2: &[usize], triples: &[(usize, usize, u32)]| {
+            if let Some(b) = cached.as_mut() {
+                b.apply_patch_op(op, a1, a2, triples, rules);
             }
-            _ => CascadeBucketStorage::Cached(style_memo::CachedNodeBuckets::build_from_sets(
-                match_key, rules, new_rev, &sets,
-            )),
         };
-        return BuiltCascadeBuckets { storage, t_match };
-    }
-    // Persistent O(dirty) patched buckets for iframe-subtree incremental
-    // cascades (`within_root`): avoids rebuilding CSR buckets over hundreds of
-    // thousands of matched entries on single-element edits.
-    if let Some(root) = within_root
-        && gated.is_none()
-        && shadow_ranges.is_empty()
-        && let Some(key) = css_key
-        && key != 0
-    {
-        let match_key = salt_css_key(key, has_shadowed);
-        let mut cached = style_memo::take_cached_buckets_within(tree, root)
-            .filter(|b| b.css_key == match_key && b.rules_len == rules.len());
-        let expected_rev = cached.as_ref().map(|b| b.match_rev);
-        let (sets, prev_rev, new_rev, mode) = tree.rule_match_sets_within_incremental_patched(
-            &rule_selectors,
-            root,
-            match_key,
-            |op, a1, a2, triples| {
-                if let Some(b) = cached.as_mut() {
-                    b.apply_patch_op(op, a1, a2, triples, rules);
-                }
-            },
-        );
+        let (sets, prev_rev, new_rev, mode) = match within_root {
+            None => tree.rule_match_sets_incremental_patched(
+                &rule_selectors,
+                match_key,
+                tree.has_connected_shadow_roots(),
+                &mut apply,
+            ),
+            Some(root) => tree.rule_match_sets_within_incremental_patched(
+                &rule_selectors,
+                root,
+                match_key,
+                &mut apply,
+            ),
+        };
         let t_match = t_styles.map(|t| t.elapsed()).unwrap_or_default();
-        let storage = match (mode, cached, expected_rev) {
-            (0, Some(b), Some(exp)) if exp == new_rev => {
-                CascadeBucketStorage::CachedIframe(root, b)
-            }
+        let built = match (mode, cached, expected_rev) {
+            (0, Some(b), Some(exp)) if exp == new_rev => b,
             (1, Some(mut b), Some(exp)) if exp == prev_rev => {
                 b.finalize_patched(new_rev, sets.hits.len());
-                CascadeBucketStorage::CachedIframe(root, b)
+                b
             }
-            _ => CascadeBucketStorage::CachedIframe(
-                root,
-                style_memo::CachedNodeBuckets::build_from_sets(match_key, rules, new_rev, &sets),
-            ),
+            _ => style_memo::CachedNodeBuckets::build_from_sets(match_key, rules, new_rev, &sets),
+        };
+        let storage = match within_root {
+            None => CascadeBucketStorage::Cached(built),
+            Some(root) => CascadeBucketStorage::CachedIframe(root, built),
         };
         return BuiltCascadeBuckets { storage, t_match };
     }
@@ -378,93 +359,18 @@ pub(crate) fn build_cascade_buckets(
             }
         }
     } else {
-        let mut is_shadow_rule = vec![false; rules.len()];
-        for &(start, end, _) in shadow_ranges {
-            for flag in is_shadow_rule
-                .iter_mut()
-                .take(end.min(rules.len()))
-                .skip(start)
-            {
-                *flag = true;
-            }
-        }
-        let mut outer_indices = Vec::new();
-        let mut outer_selectors = Vec::new();
-        for (ri, &sel) in rule_selectors.iter().enumerate() {
-            if !is_shadow_rule[ri] {
-                outer_indices.push(ri);
-                outer_selectors.push(sel);
-            }
-        }
-        let outer_sets: std::sync::Arc<diting_dom::selector::RuleMatchSets> = match (gated, css_key)
-        {
-            (None, Some(key)) => {
-                tree.rule_match_sets_outer_document_incremental(&outer_selectors, key)
-            }
-            _ => std::sync::Arc::new(tree.rule_match_sets_outer_document(&outer_selectors)),
-        };
-        let mut shadow_sets: Vec<(usize, usize, diting_dom::selector::RuleMatchSets)> =
-            Vec::with_capacity(shadow_ranges.len());
-        for (start, end, roots) in shadow_ranges {
-            let s = (*start).min(rule_selectors.len());
-            let e = (*end).min(rule_selectors.len());
-            if s < e {
-                let sets = tree.rule_match_sets_for_shadow_roots(roots, &rule_selectors[s..e]);
-                shadow_sets.push((s, e, sets));
-            }
-        }
-        t_match = t_styles.map(|t| t.elapsed()).unwrap_or_default();
-        matched_rule_sets_len = outer_sets.hits.len()
-            + shadow_sets
-                .iter()
-                .map(|(_, _, s)| s.hits.len())
-                .sum::<usize>();
-
-        for (local_i, &abs_ri) in outer_indices.iter().enumerate() {
-            if let Some(hits) = outer_sets.hits.get(&local_i) {
-                for &(hi, spec) in hits {
-                    normal_rows.push((hi, abs_ri, spec));
-                }
-            }
-            if let Some(slots) = outer_sets.pseudo_hits.get(&local_i) {
-                for (slot, hits) in slots.iter().enumerate() {
-                    for &(hi, spec) in hits {
-                        pseudo_rows[slot].push((hi, abs_ri, spec));
-                    }
-                }
-            }
-        }
-        let has_shadow_rules = !shadow_sets.is_empty();
-        for (start, _end, sets) in shadow_sets {
-            for (local_i, hits) in sets.hits {
-                let abs_ri = start + local_i;
-                for (hi, spec) in hits {
-                    normal_rows.push((hi, abs_ri, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
-                }
-            }
-            for (local_i, [b_hits, a_hits]) in sets.pseudo_hits {
-                let abs_ri = start + local_i;
-                for (hi, spec) in b_hits {
-                    pseudo_rows[0].push((
-                        hi,
-                        abs_ri,
-                        spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT,
-                    ));
-                }
-                for (hi, spec) in a_hits {
-                    pseudo_rows[1].push((
-                        hi,
-                        abs_ri,
-                        spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT,
-                    ));
-                }
-            }
-        }
-        if has_shadow_rules {
-            normal_rows.sort_unstable_by_key(|&(hi, ri, _)| (ri, hi));
-            pseudo_rows[0].sort_unstable_by_key(|&(hi, ri, _)| (ri, hi));
-            pseudo_rows[1].sort_unstable_by_key(|&(hi, ri, _)| (ri, hi));
-        }
+        let (ml, tm) = crate::style_tree_shadow::match_shadow_scoped_rows(
+            tree,
+            &rule_selectors,
+            shadow_ranges,
+            gated.is_some(),
+            css_key,
+            t_styles,
+            &mut normal_rows,
+            &mut pseudo_rows,
+        );
+        matched_rule_sets_len = ml;
+        t_match = tm;
     }
 
     let mut pseudo_content_rule = Vec::new();
@@ -530,6 +436,9 @@ struct WalkFrame {
     my_inherit_face: Option<(u64, bool)>,
     cached_raw_layout_hash: Option<u64>,
     pseudo_cacheable: bool,
+    in_shadow_tree: bool,
+    node_flags: u8,
+    attr_rev: u32,
     z: f32,
     root_fs: f32,
     child_root_fs: f32,
@@ -552,8 +461,23 @@ pub(crate) struct CascadeWalkCtx<'a> {
     pub(crate) anim_custom: Option<&'a crate::cascade::AnimCustomOverrides>,
 }
 
+#[inline]
+fn first_element_child(
+    view: &diting_dom::DomReadView<'_>,
+    mut cur: Option<NodeId>,
+) -> Option<NodeId> {
+    while let Some(cid) = cur {
+        let cn = view.get(cid)?;
+        if cn.is_element() {
+            return Some(cid);
+        }
+        cur = cn.next_sibling;
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
-fn cascade_enter(
+fn cascade_enter<S: StyleSink>(
     ctx: &CascadeWalkCtx<'_>,
     view: &diting_dom::DomReadView<'_>,
     nid: NodeId,
@@ -562,6 +486,7 @@ fn cascade_enter(
     counters: &mut CounterState,
     depth: usize,
     zoom_accum: f32,
+    in_shadow_tree: bool,
     memo: &mut Option<style_memo::MemoRun>,
     parent_version: Option<u64>,
     parent_share_id: Option<u64>,
@@ -571,6 +496,14 @@ fn cascade_enter(
     let node = view.get(nid)?;
     let el = node.as_element()?;
     let tag_str = el.local.as_str();
+    let is_html_ns = &*el.ns == "http://www.w3.org/1999/xhtml";
+    let mut node_flags: u8 = if is_html_ns && tag_str == "slot" {
+        4
+    } else {
+        0
+    };
+    let mut flags_scanned = false;
+    let attr_rev = if S::NEEDS_META { view.attr_rev(nid) } else { 0 };
     let filtered_idx: Vec<(usize, u32)>;
     let matched_idx: &[(usize, u32)] = match ctx.gated {
         None => ctx.buckets.get_normal(nid.index()),
@@ -630,10 +563,24 @@ fn cascade_enter(
             cs = remembered;
             fresh = None;
         } else {
-            let is_html_ns = &*el.ns == "http://www.w3.org/1999/xhtml";
             let share_probe = if ctx.anim_custom.is_none() {
                 shareable_element_flags(tag_str, is_html_ns, node.attrs()).and_then(
                     |(extra_flags, inline_style)| {
+                        if S::NEEDS_META {
+                            flags_scanned = true;
+                            if let Some(s) = inline_style {
+                                if contains_inherit_ascii_ci(s) {
+                                    node_flags |= 2;
+                                }
+                                if s.len() >= 5
+                                    && s.as_bytes()
+                                        .windows(4)
+                                        .any(|w| w.eq_ignore_ascii_case(b"url("))
+                                {
+                                    node_flags |= 8;
+                                }
+                            }
+                        }
                         let parent_key = share_cache.select_parent_key(
                             ctx.rules,
                             matched_idx,
@@ -832,98 +779,45 @@ fn cascade_enter(
         apply_counter_modifiers(counters, &cs.counter_reset, &cs.counter_increment, depth);
     }
     let mut pseudo_cacheable = true;
-    let (before_pseudo, before_shared) = if ctx.has_pseudo {
-        let t_p = ctx.styles_trace.then(std::time::Instant::now);
-        let (before, hash_valid, cacheable, shared) = pseudo_styles(
-            ctx,
-            ctx.buckets.get_pseudo(0, nid.index()),
-            nid,
-            &cs,
-            root_fs,
-            counters,
-            depth,
-            0,
-            memo,
-            my_version.unwrap_or(style_memo::ROOT_PARENT),
-            my_share_id,
-            share_cache,
-        );
-        if !hash_valid {
-            cached_raw_layout_hash = None;
-        }
-        pseudo_cacheable &= cacheable;
-        if let Some(t_p) = t_p {
-            T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
-        }
-        (before, shared)
-    } else {
-        (None, true)
-    };
+    let (before_pseudo, before_shared) = eval_pseudo_slot(
+        ctx,
+        nid,
+        &cs,
+        root_fs,
+        counters,
+        (depth, 0),
+        memo,
+        (my_version, my_share_id),
+        share_cache,
+        (&mut cached_raw_layout_hash, &mut pseudo_cacheable),
+    );
     let child_root_fs = if parent.is_none() {
         cs.font_size.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE)
     } else {
         root_fs
     };
     let t_ch = ctx.styles_trace.then(std::time::Instant::now);
+    let mut child_in_shadow = in_shadow_tree;
     let children = if !ctx.has_shadows {
-        let mut first_elem = node.first_child;
-        while let Some(cid) = first_elem {
-            let Some(cn) = view.get(cid) else {
-                first_elem = None;
-                break;
-            };
-            if cn.is_element() {
-                break;
-            }
-            first_elem = cn.next_sibling;
-        }
-        FrameChildren::Direct(first_elem)
+        FrameChildren::Direct(first_element_child(view, node.first_child))
     } else {
-        let is_slot_node = |n: &diting_dom::tree::Node| {
-            n.as_element().is_some_and(|e| {
-                e.local.as_str() == "slot" && &*e.ns == "http://www.w3.org/1999/xhtml"
-            })
-        };
-        let slot_consumed =
-            is_slot_node(node) && ctx.tree.assigned_nodes(nid).is_some_and(|a| !a.is_empty());
-        if slot_consumed {
-            FrameChildren::Direct(None)
+        let sr_opt = view.shadow_root(nid);
+        child_in_shadow = sr_opt.is_some() || in_shadow_tree;
+        if !child_in_shadow {
+            FrameChildren::Direct(first_element_child(view, node.first_child))
         } else {
-            let first = match view.shadow_root(nid) {
-                Some(sr) => view.get(sr).and_then(|n| n.first_child),
-                None => node.first_child,
-            };
-            let mut has_assigned_slot = false;
-            let mut cur = first;
-            while let Some(c) = cur {
-                let Some(cn) = view.get(c) else { break };
-                if is_slot_node(cn) && ctx.tree.assigned_nodes(c).is_some() {
-                    has_assigned_slot = true;
-                    break;
-                }
-                cur = cn.next_sibling;
-            }
-            if !has_assigned_slot {
-                FrameChildren::Direct(first)
-            } else {
-                let mut pairs = Vec::new();
-                let mut cur = first;
-                while let Some(child) = cur {
-                    let Some(cn) = view.get(child) else { break };
-                    pairs.push((child, nid));
-                    if is_slot_node(cn)
-                        && let Some(assigned) = ctx.tree.assigned_nodes(child)
-                    {
-                        for assigned_node in assigned {
-                            pairs.push((assigned_node, child));
-                        }
-                    }
-                    cur = cn.next_sibling;
-                }
-                FrameChildren::Slotted { pairs, idx: 0 }
+            match crate::style_tree_shadow::collect_shadow_frame_children(
+                ctx.tree, view, nid, node, sr_opt,
+            ) {
+                Err(first) => FrameChildren::Direct(first),
+                Ok(pairs) => FrameChildren::Slotted { pairs, idx: 0 },
             }
         }
     };
+    if S::NEEDS_META && !flags_scanned {
+        let (unc, inl_inh) = inspect_style_node_flags(node);
+        node_flags |= u8::from(unc) | (u8::from(inl_inh) << 1);
+    }
     if let Some(t_ch) = t_ch {
         T_CHILDREN.with(|c| c.set(c.get() + t_ch.elapsed().as_nanos() as u64));
     }
@@ -954,6 +848,9 @@ fn cascade_enter(
         my_inherit_face,
         cached_raw_layout_hash,
         pseudo_cacheable,
+        in_shadow_tree: child_in_shadow,
+        node_flags,
+        attr_rev,
         z,
         root_fs,
         child_root_fs,
@@ -963,10 +860,25 @@ fn cascade_enter(
 }
 
 pub(crate) trait StyleSink {
+    const NEEDS_META: bool = false;
     fn with_capacity(cap: usize) -> Self;
     fn len(&self) -> usize;
     fn get_style(&self, id: NodeId) -> Option<&diting_css::ComputedStyle>;
     fn insert_arc(&mut self, id: NodeId, style: Arc<diting_css::ComputedStyle>);
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn insert_arc_meta(
+        &mut self,
+        id: NodeId,
+        style: Arc<diting_css::ComputedStyle>,
+        _share_id: u64,
+        _inherit_face: Option<(u64, bool)>,
+        _child_root_fs: f32,
+        _attr_rev: u32,
+        _node_flags: u8,
+    ) {
+        self.insert_arc(id, style);
+    }
     fn apply_transitions(
         &mut self,
         transitions: &[diting_css::CssTransition],
@@ -1056,6 +968,52 @@ impl StyleSink for rustc_hash::FxHashMap<NodeId, Arc<diting_css::ComputedStyle>>
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_pseudo_slot(
+    ctx: &CascadeWalkCtx<'_>,
+    nid: NodeId,
+    host: &diting_css::ComputedStyle,
+    root_fs: f32,
+    counters: &mut CounterState,
+    (depth, kind): (usize, usize),
+    memo: &mut Option<style_memo::MemoRun>,
+    (host_version, host_share_id): (Option<u64>, u64),
+    share_cache: &mut StyleShareCache,
+    (cached_raw_layout_hash, pseudo_cacheable): (&mut Option<u64>, &mut bool),
+) -> (Option<Arc<diting_css::ComputedStyle>>, bool) {
+    if !ctx.has_pseudo || (memo.is_none() && !ctx.buckets.has_pseudo_kind(kind)) {
+        return (None, true);
+    }
+    let bucket = ctx.buckets.get_pseudo(kind, nid.index());
+    if memo.is_none() && bucket.is_empty() {
+        return (None, true);
+    }
+    let t_p = ctx.styles_trace.then(std::time::Instant::now);
+    let (res, hash_valid, cacheable, shared) = pseudo_styles(
+        ctx,
+        bucket,
+        nid,
+        host,
+        root_fs,
+        counters,
+        depth,
+        kind,
+        memo,
+        host_version.unwrap_or(style_memo::ROOT_PARENT),
+        host_share_id,
+        share_cache,
+    );
+    if !hash_valid {
+        *cached_raw_layout_hash = None;
+    }
+    *pseudo_cacheable &= cacheable;
+    if let Some(t_p) = t_p {
+        T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
+    }
+    (res, shared)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cascade_leave<S: StyleSink>(
     ctx: &CascadeWalkCtx<'_>,
     mut frame: WalkFrame,
@@ -1064,33 +1022,21 @@ fn cascade_leave<S: StyleSink>(
     memo: &mut Option<style_memo::MemoRun>,
     share_cache: &mut StyleShareCache,
 ) {
-    let (after_pseudo, after_shared) = if ctx.has_pseudo {
-        let t_p = ctx.styles_trace.then(std::time::Instant::now);
-        let (after, hash_valid, cacheable, shared) = pseudo_styles(
-            ctx,
-            ctx.buckets.get_pseudo(1, frame.nid.index()),
-            frame.nid,
-            &frame.cs,
-            frame.root_fs,
-            counters,
-            frame.depth,
-            1,
-            memo,
-            frame.my_version.unwrap_or(style_memo::ROOT_PARENT),
-            frame.my_share_id,
-            share_cache,
-        );
-        if !hash_valid {
-            frame.cached_raw_layout_hash = None;
-        }
-        frame.pseudo_cacheable &= cacheable;
-        if let Some(t_p) = t_p {
-            T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
-        }
-        (after, shared)
-    } else {
-        (None, true)
-    };
+    let (after_pseudo, after_shared) = eval_pseudo_slot(
+        ctx,
+        frame.nid,
+        &frame.cs,
+        frame.root_fs,
+        counters,
+        (frame.depth, 1),
+        memo,
+        (frame.my_version, frame.my_share_id),
+        share_cache,
+        (
+            &mut frame.cached_raw_layout_hash,
+            &mut frame.pseudo_cacheable,
+        ),
+    );
     pop_out_of_scope(counters, frame.depth);
     let zoomed = (frame.z - 1.0).abs() > f32::EPSILON;
     if frame.before_pseudo.is_some() || after_pseudo.is_some() {
@@ -1143,7 +1089,19 @@ fn cascade_leave<S: StyleSink>(
             can_cache_hash,
         );
     }
-    out.insert_arc(frame.nid, frame.cs);
+    if S::NEEDS_META {
+        out.insert_arc_meta(
+            frame.nid,
+            frame.cs,
+            frame.my_share_id,
+            if zoomed { None } else { frame.my_inherit_face },
+            frame.child_root_fs,
+            frame.attr_rev,
+            frame.node_flags,
+        );
+    } else {
+        out.insert_arc(frame.nid, frame.cs);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1159,14 +1117,43 @@ pub(crate) fn visit<S: StyleSink>(
     memo: &mut Option<style_memo::MemoRun>,
     parent_version: Option<u64>,
 ) {
+    let mut sc = StyleShareCache::new();
+    visit_with_share_cache(
+        ctx,
+        nid,
+        parent,
+        root_fs,
+        out,
+        counters,
+        depth,
+        zoom_accum,
+        memo,
+        parent_version,
+        &mut sc,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_with_share_cache<S: StyleSink>(
+    ctx: &CascadeWalkCtx<'_>,
+    nid: NodeId,
+    parent: Option<&diting_css::ComputedStyle>,
+    root_fs: f32,
+    out: &mut S,
+    counters: &mut CounterState,
+    depth: usize,
+    zoom_accum: f32,
+    memo: &mut Option<style_memo::MemoRun>,
+    parent_version: Option<u64>,
+    share_cache: &mut StyleShareCache,
+) {
     const MAX_CASCADE_DEPTH: usize = 512;
     if depth > MAX_CASCADE_DEPTH {
         return;
     }
     let view = ctx.tree.read_view();
-    let mut share_cache = StyleShareCache::new();
     let root_share_id = if parent.is_none() { Some(0) } else { None };
-    let Some(root_frame) = cascade_enter(
+    let Some(root_frame) = cascade_enter::<S>(
         ctx,
         &view,
         nid,
@@ -1175,11 +1162,12 @@ pub(crate) fn visit<S: StyleSink>(
         counters,
         depth,
         zoom_accum,
+        false,
         memo,
         parent_version,
         root_share_id,
         None,
-        &mut share_cache,
+        share_cache,
     ) else {
         return;
     };
@@ -1188,7 +1176,7 @@ pub(crate) fn visit<S: StyleSink>(
         FrameChildren::Slotted { pairs, .. } => !pairs.is_empty(),
     };
     if !root_has_children {
-        cascade_leave(ctx, root_frame, out, counters, memo, &mut share_cache);
+        cascade_leave(ctx, root_frame, out, counters, memo, share_cache);
         return;
     }
     let mut stack: Vec<WalkFrame> = Vec::with_capacity(32);
@@ -1228,7 +1216,7 @@ pub(crate) fn visit<S: StyleSink>(
             }
         };
         if let Some((child_id, alt_inherit)) = next_step {
-            let (child_depth, child_root_fs, child_z, p_ver, p_share, p_face) = {
+            let (child_depth, child_root_fs, child_z, child_shadow, p_ver, p_share, p_face) = {
                 let top = stack.last().expect("non-empty");
                 let (p_ver, p_share, p_face) = match alt_inherit {
                     None => (top.my_version, Some(top.my_share_id), top.my_inherit_face),
@@ -1238,6 +1226,7 @@ pub(crate) fn visit<S: StyleSink>(
                     top.depth + 1,
                     top.child_root_fs,
                     top.z,
+                    top.in_shadow_tree,
                     p_ver,
                     p_share,
                     p_face,
@@ -1252,7 +1241,7 @@ pub(crate) fn visit<S: StyleSink>(
                     None => Some(top.cs.as_ref()),
                     Some(inherit_from) => Some(out.get_style(inherit_from).unwrap_or(&top.cs)),
                 };
-                cascade_enter(
+                cascade_enter::<S>(
                     ctx,
                     &view,
                     child_id,
@@ -1261,11 +1250,12 @@ pub(crate) fn visit<S: StyleSink>(
                     counters,
                     child_depth,
                     child_z,
+                    child_shadow,
                     memo,
                     p_ver,
                     p_share,
                     p_face,
-                    &mut share_cache,
+                    share_cache,
                 )
             };
             if let Some(frame) = next_frame {
@@ -1276,12 +1266,12 @@ pub(crate) fn visit<S: StyleSink>(
                 if has_children {
                     stack.push(frame);
                 } else {
-                    cascade_leave(ctx, frame, out, counters, memo, &mut share_cache);
+                    cascade_leave(ctx, frame, out, counters, memo, share_cache);
                 }
             }
         } else {
             let done = stack.pop().expect("non-empty");
-            cascade_leave(ctx, done, out, counters, memo, &mut share_cache);
+            cascade_leave(ctx, done, out, counters, memo, share_cache);
         }
     }
 }

@@ -520,6 +520,18 @@ impl DomCore {
         html: &str,
         allow_dsd: bool,
     ) -> DomHtmlWrite {
+        self.set_inner_html_opts(dom, host, nid, html, allow_dsd, true)
+    }
+
+    pub fn set_inner_html_opts(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn LayoutStyleHost>,
+        nid: i32,
+        html: &str,
+        allow_dsd: bool,
+        collect_detached_nids: bool,
+    ) -> DomHtmlWrite {
         if nid < 0 {
             return DomHtmlWrite::default();
         }
@@ -531,6 +543,7 @@ impl DomCore {
             html,
             allow_dsd,
             None,
+            collect_detached_nids,
         )
     }
 
@@ -565,6 +578,7 @@ impl DomCore {
             html,
             false,
             Some(ctx_nid),
+            true,
         ))
     }
 

@@ -730,10 +730,11 @@ fn set_element_html_native_impl(
         Vec::new()
     };
 
+    let need_det = !pre_frame_nids.is_empty();
     let Some((had_mo_before, hw)) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
         (
             c.has_mo.get(),
-            c.set_inner_html(dom, h, nid_i, html_rust, allow_dsd),
+            c.set_inner_html_opts(dom, h, nid_i, html_rust, allow_dsd, need_det),
         )
     }) else {
         return;
@@ -784,12 +785,11 @@ fn set_element_html_native_impl(
         Some((f, has_is)) => (f, Some(has_is)),
         None => (scan_inner_html_flags(html_rust.as_bytes()), None),
     };
-    let ce_ever = super::domcore_scan::ce_ever_fast(scope, global);
     let has_tags = (flags & HTML_HAS_ANY_TAG) != 0;
-    let need_ce = ce_ever
-        && has_tags
+    let need_ce = has_tags
         && ((flags & HTML_HAS_CUSTOM_ELEM) != 0
-            || has_is_attr_opt.unwrap_or_else(|| bytes_may_have_is_attr(html_rust.as_bytes())));
+            || has_is_attr_opt.unwrap_or_else(|| bytes_may_have_is_attr(html_rust.as_bytes())))
+        && super::domcore_scan::ce_ever_fast(scope, global);
     let has_dsd_tpl = allow_dsd && (flags & HTML_HAS_TEMPLATE) != 0;
     let need_scan = this_is_style
         || has_dsd_tpl

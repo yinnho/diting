@@ -286,85 +286,31 @@ impl DomWrapperTable {
         (false, false)
     }
 
-    /// Stackless preorder live-wrapper scan over an already-borrowed `DomReadView`
-    /// using the L1-hot `live_bits` bitset so unmaterialized nodes never touch `dense`.
+    /// Stack-buffered preorder live-wrapper scan over an already-borrowed
+    /// `DomReadView` using hoisted `live_bits` checks and `ShadowHostCheck`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn has_live_in_subtree_view(
+    fn has_live_in_subtree_view(
         &mut self,
         view: &diting_dom::DomReadView<'_>,
         root: i32,
         pinned: Option<&HashSet<i32>>,
         has_shadow: bool,
         has_tmpl: bool,
+        shadow_check: fast::ShadowHostCheck,
         arm_survivors: bool,
-        mut visited_out: Option<&mut Vec<i32>>,
+        visited_out: Option<&mut Vec<i32>>,
     ) -> bool {
-        if root < 0 {
-            return false;
-        }
-        let root_id = diting_dom::NodeId::new(root as u32);
-        let has_overflow = !self.overflow.is_empty();
-        let cap = view.node_slot_count().min(200_000);
-        let shadow_single = if has_shadow {
-            view.shadow_host_single()
-        } else {
-            None
-        };
-        let mut steps = 0usize;
-        let mut extra_roots: Vec<diting_dom::NodeId> = Vec::new();
-        let mut next_sub_root = Some(root_id);
-        while let Some(sub_root) = next_sub_root {
-            let mut cur = sub_root;
-            loop {
-                steps += 1;
-                if steps > cap {
-                    return false;
-                }
-                let raw_u = cur.raw();
-                let n = raw_u as i32;
-                let idx = (raw_u as usize) & 0x00FF_FFFF;
-                if self.has_live_bit(idx) {
-                    if self.check_dense_slot(idx, n, arm_survivors) {
-                        return true;
-                    }
-                } else if has_overflow
-                    && idx >= DENSE_SLOT_CAP
-                    && self.is_live_or_arm_overflow(n, arm_survivors)
-                {
-                    return true;
-                }
-                if pinned.is_some_and(|p| p.contains(&n)) {
-                    return true;
-                }
-                if let Some(ref mut out) = visited_out {
-                    out.push(n);
-                }
-                let Some(cur_node) = view.get(cur) else {
-                    break;
-                };
-                if (has_shadow || has_tmpl)
-                    && let diting_dom::NodeData::Element {
-                        template_contents, ..
-                    } = &cur_node.data
-                {
-                    if has_shadow
-                        && shadow_single.is_none_or(|h| h == cur)
-                        && let Some(sr) = view.shadow_root(cur)
-                    {
-                        extra_roots.push(sr);
-                    }
-                    if has_tmpl && let Some(tc) = template_contents {
-                        extra_roots.push(*tc);
-                    }
-                }
-                let Some(next) = step_preorder(view, cur, cur_node, sub_root) else {
-                    break;
-                };
-                cur = next;
-            }
-            next_sub_root = extra_roots.pop();
-        }
-        false
+        fast::has_live_in_subtree_fast(
+            self,
+            view,
+            root,
+            pinned,
+            has_shadow,
+            has_tmpl,
+            shadow_check,
+            arm_survivors,
+            visited_out,
+        )
     }
 }
 
@@ -715,6 +661,7 @@ fn check_subtree_and_queue_free(
     mo_pinned: Option<&HashSet<i32>>,
     has_shadow: bool,
     has_tmpl: bool,
+    shadow_check: fast::ShadowHostCheck,
     arm: bool,
     has_cr: bool,
     cr_buf: &mut Vec<i32>,
@@ -728,6 +675,7 @@ fn check_subtree_and_queue_free(
         mo_pinned,
         has_shadow,
         has_tmpl,
+        shadow_check,
         arm,
         has_cr.then_some(cr_buf),
     ) {
@@ -736,7 +684,16 @@ fn check_subtree_and_queue_free(
     } else {
         cr_buf.truncate(cr_mark);
         if mo_pinned.is_some()
-            && !tbl.has_live_in_subtree_view(view, root, None, has_shadow, has_tmpl, arm, None)
+            && !tbl.has_live_in_subtree_view(
+                view,
+                root,
+                None,
+                has_shadow,
+                has_tmpl,
+                shadow_check,
+                arm,
+                None,
+            )
         {
             deferred_mo.push(root);
         }
@@ -829,6 +786,11 @@ fn drain_pending_gc_for_state_with_extra(
         let doc_nid = view.document().raw() as i32;
         let has_shadow = view.has_shadow_roots();
         let has_tmpl = view.has_template_hosts();
+        let shadow_check = fast::ShadowHostCheck::from_view(
+            &view,
+            has_shadow,
+            pending.len().saturating_add(watches.len()) >= 2,
+        );
         let mut tbl = state.dom_wrappers.borrow_mut();
         let has_cr = tbl.creation_realms.has_any_tracked_nodes_or_attrs();
         let cur_wrap_epoch = tbl.detached_child_wrap_gen;
@@ -851,9 +813,14 @@ fn drain_pending_gc_for_state_with_extra(
                 }
                 continue;
             };
+            let is_frag_or_doc = matches!(
+                root_node.data,
+                diting_dom::NodeData::DocumentFragment | diting_dom::NodeData::Document
+            );
             if root_node.parent.is_some()
-                || (has_shadow && view.shadow_host(root_id).is_some())
-                || (has_tmpl && view.template_host(root_id).is_some())
+                || (is_frag_or_doc
+                    && ((has_shadow && view.shadow_host(root_id).is_some())
+                        || (has_tmpl && view.template_host(root_id).is_some())))
             {
                 continue;
             }
@@ -893,6 +860,7 @@ fn drain_pending_gc_for_state_with_extra(
                 mo_pinned.as_ref(),
                 has_shadow,
                 has_tmpl,
+                shadow_check,
                 true,
                 has_cr,
                 &mut cr_buf,
@@ -920,12 +888,20 @@ fn drain_pending_gc_for_state_with_extra(
             if tbl.is_live_or_arm(nid, arm_survivors) {
                 continue;
             }
+            let is_elem = matches!(node.data, diting_dom::NodeData::Element { .. });
+            let is_frag_or_doc = matches!(
+                node.data,
+                diting_dom::NodeData::DocumentFragment | diting_dom::NodeData::Document
+            );
             let plain_leaf = node.parent.is_none()
                 && node.first_child.is_none()
                 && (!has_shadow
-                    || (view.shadow_root(id).is_none() && view.shadow_host(id).is_none()))
+                    || ((!is_elem
+                        || !shadow_check.may_contain(id)
+                        || view.shadow_root(id).is_none())
+                        && (!is_frag_or_doc || view.shadow_host(id).is_none())))
                 && (!has_tmpl
-                    || (view.template_host(id).is_none()
+                    || ((!is_frag_or_doc || view.template_host(id).is_none())
                         && !matches!(
                             node.data,
                             diting_dom::NodeData::Element {
@@ -968,6 +944,7 @@ fn drain_pending_gc_for_state_with_extra(
                 mo_pinned.as_ref(),
                 has_shadow,
                 has_tmpl,
+                shadow_check,
                 arm_survivors,
                 has_cr,
                 &mut cr_buf,
@@ -1087,11 +1064,6 @@ fn wrapper_demote_subtrees_inner(
             let doc_nid = view.document().raw() as i32;
             let has_shadow = view.has_shadow_roots();
             let has_tmpl = view.has_template_hosts();
-            let shadow_single = if has_shadow {
-                view.shadow_host_single()
-            } else {
-                None
-            };
             let has_overflow = !t.overflow.is_empty();
             let has_wrappers = !t.dense.is_empty() || has_overflow;
             let has_cr = can_reclaim && t.creation_realms.has_any_tracked_nodes_or_attrs();
@@ -1124,6 +1096,15 @@ fn wrapper_demote_subtrees_inner(
                         &mut q_guard,
                     )
                 } else {
+                    let worth_bloom = roots.len() >= 2
+                        || roots.first().is_some_and(|&r| {
+                            r >= 0
+                                && view
+                                    .get(diting_dom::NodeId::new(r as u32))
+                                    .is_some_and(|n| n.first_child.is_some())
+                        });
+                    let shadow_check =
+                        fast::ShadowHostCheck::from_view(&view, has_shadow, worth_bloom);
                     fast::wrapper_demote_subtrees_general(
                         scope,
                         &mut t,
@@ -1133,7 +1114,7 @@ fn wrapper_demote_subtrees_inner(
                         doc_nid,
                         has_shadow,
                         has_tmpl,
-                        shadow_single,
+                        shadow_check,
                         has_overflow,
                         has_wrappers,
                         has_cr,

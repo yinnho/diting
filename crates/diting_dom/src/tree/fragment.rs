@@ -998,10 +998,15 @@ impl DomTree {
             inner.within_match_cache.is_some() && !inner.within_match_dirty.full
         };
         let mut old_children: Vec<NodeId> = Vec::new();
-        let (old_inline_styles, old_stylesheet_elems, old_has_id) = if target_first_child.is_some()
-        {
+        let mut within_id_state = super::id_index::WithinIdReplaceState::NoOp;
+        let (old_inline_styles, old_stylesheet_elems) = if target_first_child.is_some() {
             let cap = inner.nodes.len();
-            if let Some(s) = old_style_summary {
+            if let Some((old_inline, old_ss, old_has_id)) = old_style_summary {
+                if !anc.connected {
+                    within_id_state = super::id_index::prepare_within_id_cache_for_replace(
+                        &mut inner, target, old_has_id, new_has_id,
+                    );
+                }
                 if need_old_vec {
                     old_children.reserve((target_child_count as usize).min(cap));
                 }
@@ -1047,7 +1052,7 @@ impl DomTree {
                 if added_realms > 0 {
                     fast_aux.finish_root_realm_adds(target_root_rid, added_realms);
                 }
-                s
+                (old_inline, old_ss)
             } else {
                 old_children.reserve((target_child_count as usize).min(cap));
                 let mut cur = target_first_child;
@@ -1062,7 +1067,7 @@ impl DomTree {
                     old_children.push(oid);
                     cur = next;
                 }
-                let stats = if anc.connected
+                let (o_inline, o_ss, o_has_id) = if anc.connected
                     && inner.inline_style_count == 0
                     && inner.stylesheet_elem_count == 0
                 {
@@ -1077,9 +1082,14 @@ impl DomTree {
                     let check_id = !anc.connected;
                     if count_inline || count_ss || check_id {
                         if !has_shadow {
-                            let walk_cap = inner.nodes.len().saturating_add(16);
+                            let nodes_slice = inner.nodes.as_slice();
+                            let walk_cap = nodes_slice.len().saturating_add(16);
+                            let mut stack = [NodeId::new(0); 64];
+                            let mut spill: Vec<NodeId> = Vec::new();
                             let mut steps = 0usize;
                             for &root in &old_children {
+                                let mut sp = 0usize;
+                                spill.clear();
                                 let mut c = root;
                                 loop {
                                     steps += 1;
@@ -1088,7 +1098,7 @@ impl DomTree {
                                         break;
                                     }
                                     let Some(nd) =
-                                        inner.nodes.get(c.index()).and_then(Option::as_ref)
+                                        nodes_slice.get(c.index()).and_then(Option::as_ref)
                                     else {
                                         break;
                                     };
@@ -1099,7 +1109,17 @@ impl DomTree {
                                                     == diting_html5ever::local_name!("link")
                                             {
                                                 o_ss += 1;
-                                            } else {
+                                            } else if !matches!(
+                                                name.local,
+                                                diting_html5ever::local_name!("li")
+                                                    | diting_html5ever::local_name!("div")
+                                                    | diting_html5ever::local_name!("input")
+                                                    | diting_html5ever::local_name!("label")
+                                                    | diting_html5ever::local_name!("button")
+                                                    | diting_html5ever::local_name!("span")
+                                                    | diting_html5ever::local_name!("a")
+                                                    | diting_html5ever::local_name!("p")
+                                            ) {
                                                 let s = name.local.as_str();
                                                 if (s.len() == 5 && s.eq_ignore_ascii_case("style"))
                                                     || (s.len() == 4
@@ -1109,7 +1129,9 @@ impl DomTree {
                                                 }
                                             }
                                         }
-                                        if count_inline || (check_id && !o_has_id) {
+                                        if (count_inline || (check_id && !o_has_id))
+                                            && !attrs.is_empty()
+                                        {
                                             let mut elem_has_style = false;
                                             for a in attrs {
                                                 if !a.name.ns.is_empty() {
@@ -1139,46 +1161,30 @@ impl DomTree {
                                             }
                                         }
                                     }
-                                    if let Some(fc) = nd.first_child
-                                        && fc != c
-                                    {
-                                        c = fc;
-                                        continue;
-                                    }
-                                    if c == root {
-                                        break;
-                                    }
-                                    if let Some(ns) = nd.next_sibling
-                                        && ns != c
-                                    {
-                                        c = ns;
-                                        continue;
-                                    }
-                                    let mut p_opt = nd.parent;
-                                    loop {
-                                        let Some(p) = p_opt else {
-                                            c = root;
-                                            break;
-                                        };
-                                        if p == root {
-                                            c = root;
-                                            break;
+                                    let fc = nd.first_child.filter(|&x| x != c);
+                                    let ns = if c == root {
+                                        None
+                                    } else {
+                                        nd.next_sibling.filter(|&x| x != c)
+                                    };
+                                    if let Some(child) = fc {
+                                        if let Some(sib) = ns {
+                                            if sp < stack.len() {
+                                                stack[sp] = sib;
+                                                sp += 1;
+                                            } else {
+                                                spill.push(sib);
+                                            }
                                         }
-                                        let Some(pn) =
-                                            inner.nodes.get(p.index()).and_then(Option::as_ref)
-                                        else {
-                                            c = root;
-                                            break;
-                                        };
-                                        if let Some(ns) = pn.next_sibling
-                                            && ns != p
-                                        {
-                                            c = ns;
-                                            break;
-                                        }
-                                        p_opt = pn.parent.filter(|&gp| gp != p);
-                                    }
-                                    if c == root {
+                                        c = child;
+                                    } else if let Some(sib) = ns {
+                                        c = sib;
+                                    } else if let Some(next) = spill.pop() {
+                                        c = next;
+                                    } else if sp > 0 {
+                                        sp -= 1;
+                                        c = stack[sp];
+                                    } else {
                                         break;
                                     }
                                 }
@@ -1196,6 +1202,11 @@ impl DomTree {
                     }
                     (o_inline, o_ss, o_has_id)
                 };
+                if !anc.connected {
+                    within_id_state = super::id_index::prepare_within_id_cache_for_replace(
+                        &mut inner, target, o_has_id, new_has_id,
+                    );
+                }
                 for &oid in &old_children {
                     let idx = oid.index();
                     if let Some(Some(on)) = inner.nodes.get_mut(idx) {
@@ -1210,10 +1221,15 @@ impl DomTree {
                         inner.fast_aux.set_root_realm(oid, target_root_rid);
                     }
                 }
-                stats
+                (o_inline, o_ss)
             }
         } else {
-            (0, 0, false)
+            if !anc.connected && new_has_id {
+                within_id_state = super::id_index::prepare_within_id_cache_for_replace(
+                    &mut inner, target, false, true,
+                );
+            }
+            (0, 0)
         };
 
         // Pass 1: bulk allocate `n` lowest arena slots into `ids_out` in
@@ -1226,10 +1242,19 @@ impl DomTree {
             }
             let gens = d.generations.as_slice();
             let dirty = d.dirty_bits.as_slice();
+            let spare = ids_out.spare_capacity_mut();
+            let mut out_idx = 0usize;
             let take = d.free_list.pop_n_with(n, |slot| {
                 let s = slot as usize;
                 debug_assert_eq!(dirty[s], 0);
-                ids_out.push(NodeId::from_slot(slot, gens[s]));
+                // SAFETY: `pop_n_with(n, ..)` invokes callback at most `n` times and
+                // `spare.len() >= n` after `ids_out.clear(); ids_out.reserve(n);`.
+                unsafe {
+                    spare
+                        .get_unchecked_mut(out_idx)
+                        .write(NodeId::from_slot(slot, gens[s]));
+                }
+                out_idx += 1;
             });
             let fresh = n - take;
             if fresh > 0 {
@@ -1241,22 +1266,66 @@ impl DomTree {
                 if d.dirty_bits.len() < end {
                     d.dirty_bits.resize(end, 0);
                 }
-                ids_out.extend((start..end).map(|idx| NodeId::from_slot(idx as u32, 0)));
+                for idx in start..end {
+                    // SAFETY: `out_idx < n <= spare.len()`.
+                    unsafe {
+                        spare
+                            .get_unchecked_mut(out_idx)
+                            .write(NodeId::from_slot(idx as u32, 0));
+                    }
+                    out_idx += 1;
+                }
+            }
+            // SAFETY: `out_idx == n` slots were initialized above.
+            unsafe {
+                ids_out.set_len(out_idx);
             }
             take
         };
 
-        // Pass 2: materialize `BatchNode`s directly attached under `target`.
+        // Pass 2: materialize `BatchNode`s directly attached under `target` by
+        // reading `&BatchNode` in place (avoiding `Drain::next` copying each
+        // ~120-byte `BatchNode` through a stack temporary before writing `Node`).
+        struct BatchDrainGuard {
+            ptr: *mut BatchNode,
+            consumed: usize,
+            len: usize,
+        }
+        impl Drop for BatchDrainGuard {
+            fn drop(&mut self) {
+                if self.consumed < self.len {
+                    // SAFETY: `[consumed..len]` were not moved out and still live in `nodes`.
+                    unsafe {
+                        std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                            self.ptr.add(self.consumed),
+                            self.len - self.consumed,
+                        ));
+                    }
+                }
+            }
+        }
         let root_dirty =
             super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF;
         let ids = ids_out.as_slice();
         {
             let d = &mut *inner;
-            let mut drain = nodes.drain(..);
+            let src_ptr = nodes.as_mut_ptr();
+            // SAFETY: `guard` drops any unconsumed tail on unwind while leaving
+            // `nodes` empty with its allocation preserved for scratch reuse.
+            unsafe {
+                nodes.set_len(0);
+            }
+            let mut guard = BatchDrainGuard {
+                ptr: src_ptr,
+                consumed: 0,
+                len: n,
+            };
             if take > 0 {
                 let arena_nodes = d.nodes.as_mut_slice();
                 let dirty_bits = d.dirty_bits.as_mut_slice();
-                for (&id, spec) in ids[..take].iter().zip(drain.by_ref()) {
+                for (i, &id) in ids[..take].iter().enumerate() {
+                    // SAFETY: `i < take <= n == guard.len`; element `i` has not been moved yet.
+                    let spec = unsafe { &*guard.ptr.add(i) };
                     let slot_idx = id.index();
                     let parent = if spec.parent == BATCH_NONE {
                         top_roots_out.push(id);
@@ -1275,9 +1344,10 @@ impl DomTree {
                     };
                     let slot = &mut arena_nodes[slot_idx];
                     debug_assert!(slot.is_none(), "free_list popped non-empty arena slot");
+                    guard.consumed = i + 1;
                     // SAFETY: Every slot popped from `free_list` was cleared to `None` before
-                    // pushing (`mutate.rs` / `bulk_free.rs`), so overwriting skips ~160-byte
-                    // `Option<Node>` drop-discriminant checks on every reused slot.
+                    // pushing (`mutate.rs` / `bulk_free.rs`), and `guard.consumed` already
+                    // accounts for moving `spec.data` out of `guard.ptr.add(i)`.
                     unsafe {
                         std::ptr::write(
                             slot,
@@ -1288,7 +1358,7 @@ impl DomTree {
                                 prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
                                 next_sibling: ids.get(spec.next_sibling as usize).copied(),
                                 child_count: spec.child_count,
-                                data: spec.data,
+                                data: std::ptr::read(&spec.data),
                             }),
                         );
                     }
@@ -1296,33 +1366,39 @@ impl DomTree {
             }
             if take < n {
                 let dirty_bits = d.dirty_bits.as_mut_slice();
-                d.nodes
-                    .extend(ids[take..].iter().zip(drain).map(|(&id, spec)| {
-                        let parent = if spec.parent == BATCH_NONE {
-                            top_roots_out.push(id);
-                            dirty_bits[id.index()] = root_dirty;
-                            Some(target)
-                        } else {
-                            ids.get(spec.parent as usize).copied()
-                        };
-                        let (first_child, last_child) = if spec.first_child == BATCH_NONE {
-                            (None, None)
-                        } else {
-                            (
-                                ids.get(spec.first_child as usize).copied(),
-                                ids.get(spec.last_child as usize).copied(),
-                            )
-                        };
-                        Some(Node {
-                            parent,
-                            first_child,
-                            last_child,
-                            prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
-                            next_sibling: ids.get(spec.next_sibling as usize).copied(),
-                            child_count: spec.child_count,
-                            data: spec.data,
-                        })
+                for (offset, &id) in ids[take..].iter().enumerate() {
+                    let i = take + offset;
+                    // SAFETY: `i < n == guard.len`; element `i` has not been moved yet.
+                    let spec = unsafe { &*guard.ptr.add(i) };
+                    let parent = if spec.parent == BATCH_NONE {
+                        top_roots_out.push(id);
+                        dirty_bits[id.index()] = root_dirty;
+                        Some(target)
+                    } else {
+                        ids.get(spec.parent as usize).copied()
+                    };
+                    let (first_child, last_child) = if spec.first_child == BATCH_NONE {
+                        (None, None)
+                    } else {
+                        (
+                            ids.get(spec.first_child as usize).copied(),
+                            ids.get(spec.last_child as usize).copied(),
+                        )
+                    };
+                    guard.consumed = i + 1;
+                    // SAFETY: `guard.consumed` accounts for moving `spec.data`; `d.nodes`
+                    // already reserved `fresh` slots in Pass 1.
+                    let data = unsafe { std::ptr::read(&spec.data) };
+                    d.nodes.push(Some(Node {
+                        parent,
+                        first_child,
+                        last_child,
+                        prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
+                        next_sibling: ids.get(spec.next_sibling as usize).copied(),
+                        child_count: spec.child_count,
+                        data,
                     }));
+                }
             }
         }
         if new_has_named_doc_item {
@@ -1361,9 +1437,12 @@ impl DomTree {
         } else {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
-            if old_has_id || new_has_id {
-                inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
-            }
+            super::id_index::finish_within_id_cache_for_replace(
+                &mut inner,
+                within_id_state,
+                ids_out,
+                new_has_id,
+            );
             if old_stylesheet_elems > 0 {
                 inner.within_stylesheet_epoch_gen =
                     inner.within_stylesheet_epoch_gen.wrapping_add(1);

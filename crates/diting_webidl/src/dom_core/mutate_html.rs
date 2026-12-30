@@ -17,6 +17,36 @@ use super::mutate::{
 use super::named_reg::NamedDelta;
 use super::scan::{diff_shadow_slots, snapshot_affected_shadow_slots};
 
+#[inline(always)]
+fn is_style_or_link_local(local: &diting_dom::diting_html5ever::LocalName) -> bool {
+    use diting_dom::diting_html5ever::local_name;
+    if *local == local_name!("style") || *local == local_name!("link") {
+        return true;
+    }
+    // O(1) static-atom reject for hot lowercase HTML tags (avoids `as_bytes()`).
+    if matches!(
+        *local,
+        local_name!("li")
+            | local_name!("div")
+            | local_name!("input")
+            | local_name!("label")
+            | local_name!("button")
+            | local_name!("span")
+            | local_name!("a")
+            | local_name!("p")
+            | local_name!("tr")
+            | local_name!("td")
+            | local_name!("ul")
+            | local_name!("strong")
+            | local_name!("option")
+    ) {
+        return false;
+    }
+    let b = local.as_bytes();
+    (b.len() == 5 && (b[0] | 0x20) == b's' && b.eq_ignore_ascii_case(b"style"))
+        || (b.len() == 4 && (b[0] | 0x20) == b'l' && b.eq_ignore_ascii_case(b"link"))
+}
+
 fn collect_detached_subtree_nids_and_stats_view(
     view: &DomReadView<'_>,
     roots: &[NodeId],
@@ -35,6 +65,8 @@ fn collect_detached_subtree_nids_and_stats_view(
     let cap = view.node_slot_count().min(200_000);
     let mut out = Vec::with_capacity(roots.len().saturating_mul(8).min(cap));
     let mut extra_roots: Vec<NodeId> = Vec::new();
+    let mut stack = [NodeId::new(0); 64];
+    let mut spill: Vec<NodeId> = Vec::new();
     let mut old_inline = 0usize;
     let mut old_ss = 0usize;
     let mut old_has_id = false;
@@ -42,12 +74,11 @@ fn collect_detached_subtree_nids_and_stats_view(
     let mut steps = 0usize;
     let mut truncated = false;
 
-    // Single stackless preorder walk over the light-tree roots. Counts inline
-    // styles, `<style>`/`<link>` elements, and non-empty null-ns `id`
-    // attributes in the same pass, while lazily collecting any shadow roots or
-    // inert `<template>` contents actually hit inside `roots` into
-    // `extra_roots` (zero allocation when none are encountered).
+    // Single preorder walk over the light-tree roots using a fixed stack
+    // (zero parent re-fetches, zero spill allocation for depth <= 64).
     for &root in roots {
+        let mut sp = 0usize;
+        spill.clear();
         let mut cur = root;
         loop {
             steps += 1;
@@ -66,19 +97,8 @@ fn collect_detached_subtree_nids_and_stats_view(
                 ..
             } = &cur_node.data
             {
-                if name.local == diting_dom::diting_html5ever::local_name!("style")
-                    || name.local == diting_dom::diting_html5ever::local_name!("link")
-                {
+                if is_style_or_link_local(&name.local) {
                     old_ss += 1;
-                } else {
-                    let b = name.local.as_bytes();
-                    if (b.len() == 5 && (b[0] | 0x20) == b's' && b.eq_ignore_ascii_case(b"style"))
-                        || (b.len() == 4
-                            && (b[0] | 0x20) == b'l'
-                            && b.eq_ignore_ascii_case(b"link"))
-                    {
-                        old_ss += 1;
-                    }
                 }
                 if !count_inline_styles {
                     if !old_has_id && !attrs.is_empty() {
@@ -130,44 +150,30 @@ fn collect_detached_subtree_nids_and_stats_view(
                     extra_roots.push(sr);
                 }
             }
-            if let Some(child) = cur_node.first_child
-                && child != cur
-            {
+            let fc = cur_node.first_child.filter(|&c| c != cur);
+            let ns = if cur == root {
+                None
+            } else {
+                cur_node.next_sibling.filter(|&s| s != cur)
+            };
+            if let Some(child) = fc {
+                if let Some(sib) = ns {
+                    if sp < stack.len() {
+                        stack[sp] = sib;
+                        sp += 1;
+                    } else {
+                        spill.push(sib);
+                    }
+                }
                 cur = child;
-                continue;
-            }
-            if cur == root {
-                break;
-            }
-            if let Some(next) = cur_node.next_sibling
-                && next != cur
-            {
+            } else if let Some(sib) = ns {
+                cur = sib;
+            } else if let Some(next) = spill.pop() {
                 cur = next;
-                continue;
-            }
-            let mut parent = cur_node.parent;
-            loop {
-                let Some(p) = parent else {
-                    cur = root;
-                    break;
-                };
-                if p == root {
-                    cur = root;
-                    break;
-                }
-                let Some(pnode) = view.get(p) else {
-                    cur = root;
-                    break;
-                };
-                if let Some(next) = pnode.next_sibling
-                    && next != p
-                {
-                    cur = next;
-                    break;
-                }
-                parent = pnode.parent.filter(|&gp| gp != p);
-            }
-            if cur == root {
+            } else if sp > 0 {
+                sp -= 1;
+                cur = stack[sp];
+            } else {
                 break;
             }
         }
@@ -184,6 +190,8 @@ fn collect_detached_subtree_nids_and_stats_view(
         if truncated {
             break;
         }
+        let mut sp = 0usize;
+        spill.clear();
         let mut cur = root;
         loop {
             steps += 1;
@@ -206,44 +214,30 @@ fn collect_detached_subtree_nids_and_stats_view(
                     extra_roots.push(sr);
                 }
             }
-            if let Some(child) = cur_node.first_child
-                && child != cur
-            {
+            let fc = cur_node.first_child.filter(|&c| c != cur);
+            let ns = if cur == root {
+                None
+            } else {
+                cur_node.next_sibling.filter(|&s| s != cur)
+            };
+            if let Some(child) = fc {
+                if let Some(sib) = ns {
+                    if sp < stack.len() {
+                        stack[sp] = sib;
+                        sp += 1;
+                    } else {
+                        spill.push(sib);
+                    }
+                }
                 cur = child;
-                continue;
-            }
-            if cur == root {
-                break;
-            }
-            if let Some(next) = cur_node.next_sibling
-                && next != cur
-            {
+            } else if let Some(sib) = ns {
+                cur = sib;
+            } else if let Some(next) = spill.pop() {
                 cur = next;
-                continue;
-            }
-            let mut parent = cur_node.parent;
-            loop {
-                let Some(p) = parent else {
-                    cur = root;
-                    break;
-                };
-                if p == root {
-                    cur = root;
-                    break;
-                }
-                let Some(pnode) = view.get(p) else {
-                    cur = root;
-                    break;
-                };
-                if let Some(next) = pnode.next_sibling
-                    && next != p
-                {
-                    cur = next;
-                    break;
-                }
-                parent = pnode.parent.filter(|&gp| gp != p);
-            }
-            if cur == root {
+            } else if sp > 0 {
+                sp -= 1;
+                cur = stack[sp];
+            } else {
                 break;
             }
         }
@@ -251,6 +245,227 @@ fn collect_detached_subtree_nids_and_stats_view(
 
     let summary = (!touched_shadow && !truncated).then_some((old_inline, old_ss, old_has_id));
     (out, summary)
+}
+
+/// Fused single-pass direct-child collection + detached subtree stats scan for
+/// the hot `innerHTML` path where per-descendant `detached: Vec<i32>` is not
+/// needed (no nested iframes under `target`). Visits every node at most once
+/// with a fixed stack (zero heap allocations beyond `det_roots`) and skips
+/// touching `attrs` completely when neither inline styles nor `id` scans are
+/// required.
+fn collect_direct_roots_and_stats_view(
+    view: &DomReadView<'_>,
+    first_child: NodeId,
+    est_children: usize,
+    need_inline: bool,
+    need_ss: bool,
+    need_id: bool,
+    stop_on_first_ss: bool,
+) -> (Vec<i32>, Option<(usize, usize, bool)>) {
+    let cap = view.node_slot_count().min(200_000);
+    let mut det_roots = Vec::with_capacity(est_children.min(cap));
+    let walk_descendants = need_inline || need_ss || need_id;
+    let has_shadow = walk_descendants && view.has_shadow_roots();
+    let shadow_single = if has_shadow {
+        view.shadow_host_single()
+    } else {
+        None
+    };
+
+    let mut stack = [NodeId::new(0); 64];
+    let mut spill: Vec<NodeId> = Vec::new();
+    let mut old_inline = 0usize;
+    let mut old_ss = 0usize;
+    let mut old_has_id = false;
+    let mut touched_shadow = false;
+    let mut truncated = false;
+    let mut done_stats = !walk_descendants;
+    let mut steps = 0usize;
+
+    let mut top = Some(first_child);
+    if !need_inline && !need_id && !has_shadow && need_ss {
+        // Ultra-tight hot path for detached/iframe `innerHTML` (e.g. TodoMVC-jQuery):
+        // never touches `attrs` or shadow tables; stops scanning descendants on
+        // the very first `<style>`/`<link>` tag while still finishing `det_roots`.
+        while let Some(root) = top {
+            if det_roots.len() >= cap {
+                break;
+            }
+            det_roots.push(root.raw() as i32);
+            let Some(root_node) = view.get(root) else {
+                break;
+            };
+            top = root_node.next_sibling;
+            if done_stats || (root_node.first_child.is_none() && !root_node.is_element()) {
+                continue;
+            }
+            let mut sp = 0usize;
+            spill.clear();
+            let mut cur = root;
+            let mut cur_node_opt = Some(root_node);
+            loop {
+                steps += 1;
+                if steps > cap {
+                    truncated = true;
+                    done_stats = true;
+                    break;
+                }
+                let Some(cur_node) = cur_node_opt.take().or_else(|| view.get(cur)) else {
+                    break;
+                };
+                if let NodeData::Element { name, .. } = &cur_node.data
+                    && is_style_or_link_local(&name.local)
+                {
+                    old_ss += 1;
+                    if stop_on_first_ss {
+                        done_stats = true;
+                        break;
+                    }
+                }
+                let fc = cur_node.first_child.filter(|&c| c != cur);
+                let ns = if cur == root {
+                    None
+                } else {
+                    cur_node.next_sibling.filter(|&s| s != cur)
+                };
+                if let Some(child) = fc {
+                    if let Some(sib) = ns {
+                        if sp < stack.len() {
+                            stack[sp] = sib;
+                            sp += 1;
+                        } else {
+                            spill.push(sib);
+                        }
+                    }
+                    cur = child;
+                } else if let Some(sib) = ns {
+                    cur = sib;
+                } else if let Some(next) = spill.pop() {
+                    cur = next;
+                } else if sp > 0 {
+                    sp -= 1;
+                    cur = stack[sp];
+                } else {
+                    break;
+                }
+            }
+        }
+        let summary = (!truncated).then_some((0, old_ss, true));
+        return (det_roots, summary);
+    }
+
+    while let Some(root) = top {
+        if det_roots.len() >= cap {
+            break;
+        }
+        det_roots.push(root.raw() as i32);
+        let Some(root_node) = view.get(root) else {
+            break;
+        };
+        top = root_node.next_sibling;
+        if done_stats {
+            continue;
+        }
+        // Fast skip for leaf Text/Comment direct children (e.g. template whitespace).
+        if root_node.first_child.is_none() && !root_node.is_element() {
+            continue;
+        }
+
+        let mut sp = 0usize;
+        spill.clear();
+        let mut cur = root;
+        let mut cur_node_opt = Some(root_node);
+        loop {
+            steps += 1;
+            if steps > cap {
+                truncated = true;
+                done_stats = true;
+                break;
+            }
+            let Some(cur_node) = cur_node_opt.take().or_else(|| view.get(cur)) else {
+                break;
+            };
+            if let NodeData::Element { name, attrs, .. } = &cur_node.data {
+                if need_ss && is_style_or_link_local(&name.local) {
+                    old_ss += 1;
+                    if stop_on_first_ss && !has_shadow {
+                        done_stats = true;
+                        break;
+                    }
+                }
+                if (need_inline || (need_id && !old_has_id)) && !attrs.is_empty() {
+                    let mut elem_has_style = false;
+                    for a in attrs {
+                        if !a.name.ns.is_empty() {
+                            continue;
+                        }
+                        if need_inline
+                            && !elem_has_style
+                            && a.name.local == diting_dom::diting_html5ever::local_name!("style")
+                        {
+                            elem_has_style = true;
+                            old_inline += 1;
+                            if !need_id || old_has_id {
+                                break;
+                            }
+                        } else if need_id
+                            && !old_has_id
+                            && a.name.local == diting_dom::diting_html5ever::local_name!("id")
+                            && !a.value.is_empty()
+                        {
+                            old_has_id = true;
+                            if !need_inline || elem_has_style {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if has_shadow
+                    && match shadow_single {
+                        Some(sh) => cur == sh && view.shadow_root(cur).is_some(),
+                        None => view.shadow_root(cur).is_some(),
+                    }
+                {
+                    touched_shadow = true;
+                    done_stats = true;
+                    break;
+                }
+            }
+            let fc = cur_node.first_child.filter(|&c| c != cur);
+            let ns = if cur == root {
+                None
+            } else {
+                cur_node.next_sibling.filter(|&s| s != cur)
+            };
+            if let Some(child) = fc {
+                if let Some(sib) = ns {
+                    if sp < stack.len() {
+                        stack[sp] = sib;
+                        sp += 1;
+                    } else {
+                        spill.push(sib);
+                    }
+                }
+                cur = child;
+            } else if let Some(sib) = ns {
+                cur = sib;
+            } else if let Some(next) = spill.pop() {
+                cur = next;
+            } else if sp > 0 {
+                sp -= 1;
+                cur = stack[sp];
+            } else {
+                break;
+            }
+        }
+    }
+
+    let summary = (!touched_shadow && !truncated).then_some((
+        old_inline,
+        old_ss,
+        if need_id { old_has_id } else { true },
+    ));
+    (det_roots, summary)
 }
 
 #[inline]
@@ -262,6 +477,7 @@ fn collect_detached_subtree_nids(dom: &DomTree, roots: &[NodeId]) -> Vec<i32> {
     collect_detached_subtree_nids_and_stats_view(&view, roots, false).0
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_inner_html_impl(
     core: &DomCore,
     dom: &DomTree,
@@ -270,57 +486,100 @@ pub(crate) fn set_inner_html_impl(
     html: &str,
     allow_dsd: bool,
     contextual_ctx: Option<Option<NodeId>>,
+    collect_detached_nids: bool,
 ) -> DomHtmlWrite {
     let is_contextual = contextual_ctx.is_some();
-    let (target_connected, is_html_elem, children, detached, detached_roots, old_style_summary) = {
+    let (dom_has_inline, dom_has_ss, can_skip_old_id) = if !collect_detached_nids {
+        dom.inner_html_old_scan_hints()
+    } else {
+        (true, true, false)
+    };
+    let (
+        target_connected,
+        is_html_elem,
+        is_style_elem,
+        has_shadow_before,
+        detached,
+        detached_roots,
+        old_style_summary,
+    ) = {
         let view = dom.read_view();
         let target_connected = view.is_connected(target);
+        let has_shadow_before = view.has_shadow_roots();
         let target_node = view.get(target);
-        let is_html_elem = !is_contextual
-            && target_node.is_some_and(|node| match &node.data {
-                NodeData::Element { name, .. } => {
-                    name.local.as_str().eq_ignore_ascii_case("html")
-                        && &*name.ns == "http://www.w3.org/1999/xhtml"
-                }
-                _ => false,
+        let (is_html_elem, is_style_elem) =
+            target_node.map_or((false, false), |node| match &node.data {
+                NodeData::Element { name, .. } => (
+                    !is_contextual
+                        && name.local.as_str().eq_ignore_ascii_case("html")
+                        && &*name.ns == "http://www.w3.org/1999/xhtml",
+                    name.local.as_str().eq_ignore_ascii_case("style"),
+                ),
+                _ => (false, false),
             });
-        let mut children = Vec::new();
-        let mut det_roots = Vec::new();
         if let Some(tn) = target_node
-            && tn.first_child.is_some()
+            && let Some(first_child) = tn.first_child
         {
-            let cap = view.node_slot_count();
-            let est = (tn.child_count as usize).min(cap);
-            children.reserve(est);
-            det_roots.reserve(est);
-            let mut cur = tn.first_child;
-            while let Some(cid) = cur {
-                if children.len() >= cap {
-                    break;
+            if !collect_detached_nids {
+                let need_inline = target_connected && dom_has_inline;
+                let need_ss = !target_connected || dom_has_ss;
+                let need_id = !target_connected && !can_skip_old_id;
+                let stop_on_first_ss = !target_connected && !need_id;
+                let (det_roots, summary) = collect_direct_roots_and_stats_view(
+                    &view,
+                    first_child,
+                    tn.child_count as usize,
+                    need_inline,
+                    need_ss,
+                    need_id,
+                    stop_on_first_ss,
+                );
+                (
+                    target_connected,
+                    is_html_elem,
+                    is_style_elem,
+                    has_shadow_before,
+                    Vec::new(),
+                    det_roots,
+                    summary,
+                )
+            } else {
+                let cap = view.node_slot_count();
+                let est = (tn.child_count as usize).min(cap);
+                let mut children = Vec::with_capacity(est);
+                let mut det_roots = Vec::with_capacity(est);
+                let mut cur = Some(first_child);
+                while let Some(cid) = cur {
+                    if children.len() >= cap {
+                        break;
+                    }
+                    children.push(cid);
+                    det_roots.push(cid.raw() as i32);
+                    cur = view.get(cid).and_then(|cn| cn.next_sibling);
                 }
-                children.push(cid);
-                det_roots.push(cid.raw() as i32);
-                cur = view.get(cid).and_then(|cn| cn.next_sibling);
+                let (det, summary) = collect_detached_subtree_nids_and_stats_view(
+                    &view,
+                    &children,
+                    target_connected,
+                );
+                (
+                    target_connected,
+                    is_html_elem,
+                    is_style_elem,
+                    has_shadow_before,
+                    det,
+                    det_roots,
+                    summary,
+                )
             }
-        }
-        if !children.is_empty() {
-            let (det, summary) =
-                collect_detached_subtree_nids_and_stats_view(&view, &children, target_connected);
-            (
-                target_connected,
-                is_html_elem,
-                children,
-                det,
-                det_roots,
-                summary,
-            )
         } else {
             (
                 target_connected,
                 is_html_elem,
-                children,
+                is_style_elem,
+                has_shadow_before,
                 Vec::new(),
-                det_roots,
+                Vec::new(),
                 Some((0, 0, false)),
             )
         }
@@ -328,19 +587,23 @@ pub(crate) fn set_inner_html_impl(
     if let Some(h) = host {
         h.invalidate_layout(target_connected);
     }
-    let had_children = !children.is_empty();
+    let had_children = !detached_roots.is_empty();
     let mut nd = if had_children && target_connected {
         let mut reg = core.named_reg.borrow_mut();
         reg.ensure_primed(dom);
         let mut d = NamedDelta::default();
-        for child in &children {
-            d.merge(reg.unregister_subtree(dom, *child));
+        for &raw in &detached_roots {
+            d.merge(reg.unregister_subtree(dom, NodeId::new(raw as u32)));
         }
         d
     } else {
         NamedDelta::default()
     };
-    let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
+    let slot_before = if has_shadow_before {
+        snapshot_affected_shadow_slots(dom, &[target])
+    } else {
+        Vec::new()
+    };
     let mut need_named_register = true;
     let fast_res = if !allow_dsd && !is_contextual && !is_html_elem && !html.is_empty() {
         super::fast_html_parse::try_fast_replace_fragment_into_with_old_summary(
@@ -354,7 +617,7 @@ pub(crate) fn set_inner_html_impl(
         None
     };
     let fast_html_flags = if let Some(stats) = fast_res {
-        if had_children || !html.is_empty() {
+        if is_style_elem && (had_children || !html.is_empty()) {
             invalidate_style_elem_cssom(core, dom, host, target);
         }
         // Fast parser rejects `<script>` and `<template>`, so skip script walk
@@ -363,11 +626,11 @@ pub(crate) fn set_inner_html_impl(
         Some((stats.html_flags, stats.has_is_attr))
     } else {
         if had_children && dom.replace_children_fast(target, &[]).is_none() {
-            for child in children {
-                dom.detach(child);
+            for &raw in &detached_roots {
+                dom.detach(NodeId::new(raw as u32));
             }
         }
-        if had_children || !html.is_empty() {
+        if is_style_elem && (had_children || !html.is_empty()) {
             invalidate_style_elem_cssom(core, dom, host, target);
         }
         if !html.is_empty() || is_html_elem {
@@ -433,7 +696,11 @@ pub(crate) fn set_inner_html_impl(
             nd.merge(reg.register_subtree(dom, child));
         }
     }
-    let sc = diff_shadow_slots(dom, slot_before, &[target]);
+    let sc = if has_shadow_before || fast_html_flags.is_none() {
+        diff_shadow_slots(dom, slot_before, &[target])
+    } else {
+        Vec::new()
+    };
     core.bump_mutation_epoch();
     DomHtmlWrite {
         nd: nd.touched,
@@ -641,4 +908,147 @@ pub(crate) fn parse_detached_xml(
         root_id: root_id.raw() as i32,
         dt: doctype_info,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use diting_dom::diting_html5ever::{LocalName, QualName, ns};
+    use diting_dom::tree::Attribute;
+    use diting_dom::{DomTree, NodeData, NodeId};
+
+    use super::DomCore;
+
+    fn mk_el(tree: &DomTree, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
+        let converted = attrs
+            .iter()
+            .map(|(k, v)| Attribute {
+                name: QualName::new(None, ns!(), LocalName::from(*k)),
+                value: (*v).to_string(),
+            })
+            .collect();
+        tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from(tag)),
+            attrs: converted,
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        })
+    }
+
+    #[test]
+    fn set_inner_html_opts_skips_detached_vec_and_preserves_iframe_id_and_ss_epochs() {
+        let core = DomCore::new();
+        let dom = DomTree::new();
+        let iframe_root = mk_el(&dom, "html", &[]);
+        let body = mk_el(&dom, "body", &[]);
+        let ul = mk_el(&dom, "ul", &[("id", "todo-list")]);
+        let footer = mk_el(&dom, "footer", &[("id", "footer")]);
+        dom.append_child(iframe_root, body);
+        dom.append_child(body, ul);
+        dom.append_child(body, footer);
+        dom.set_subdoc_root(iframe_root, true);
+
+        // Warm within_id_cache on iframe_root.
+        assert_eq!(
+            dom.get_element_by_id_within(iframe_root, "todo-list"),
+            Some(ul)
+        );
+
+        let ul_html = r#"
+            <li class="completed" data-id="1"><div class="view"><input class="toggle" type="checkbox"><label>One</label><button class="destroy"></button></div></li>
+            <li class="" data-id="2"><div class="view"><input class="toggle" type="checkbox"><label>Two</label><button class="destroy"></button></div></li>
+        "#;
+        let hw1 = core.set_inner_html_opts(&dom, None, ul.raw() as i32, ul_html, false, false);
+        assert!(hw1.detached.is_empty());
+        assert!(hw1.detached_roots.is_empty());
+
+        let ss_before = dom.within_stylesheet_epoch();
+        // Second render replaces existing <li> children without allocating `detached`.
+        let hw2 = core.set_inner_html_opts(&dom, None, ul.raw() as i32, ul_html, false, false);
+        assert!(
+            hw2.detached.is_empty(),
+            "collect_detached_nids=false must skip populating hw.detached"
+        );
+        assert!(!hw2.detached_roots.is_empty());
+        assert_eq!(
+            dom.within_stylesheet_epoch(),
+            ss_before,
+            "replacing plain <li> subtrees must not bump within_stylesheet_epoch"
+        );
+
+        // Footer innerHTML replaces IDs in place while keeping within_id_cache exact.
+        let footer_html1 = r#"<span id="todo-count"><strong>1</strong> left</span><button id="clear-completed">Clear</button>"#;
+        let _ =
+            core.set_inner_html_opts(&dom, None, footer.raw() as i32, footer_html1, false, false);
+        let cnt1 = dom
+            .get_element_by_id_within(iframe_root, "todo-count")
+            .unwrap();
+        assert!(
+            dom.get_element_by_id_within(iframe_root, "clear-completed")
+                .is_some()
+        );
+
+        let footer_html2 = r#"<span id="todo-count"><strong>0</strong> left</span>"#;
+        let hw_f =
+            core.set_inner_html_opts(&dom, None, footer.raw() as i32, footer_html2, false, false);
+        assert!(hw_f.detached.is_empty());
+        assert_eq!(hw_f.detached_roots.len(), 2);
+        let cnt2 = dom
+            .get_element_by_id_within(iframe_root, "todo-count")
+            .unwrap();
+        assert_ne!(cnt1, cnt2);
+        assert_eq!(
+            dom.get_element_by_id_within(iframe_root, "clear-completed"),
+            None
+        );
+
+        // Removing a detached <style> via collect_detached_nids=false MUST bump within_stylesheet_epoch.
+        let style_el = mk_el(&dom, "style", &[]);
+        dom.append_child(ul, style_el);
+        let ss_with_style = dom.within_stylesheet_epoch();
+        let _ =
+            core.set_inner_html_opts(&dom, None, ul.raw() as i32, "<li>fresh</li>", false, false);
+        assert!(
+            dom.within_stylesheet_epoch() > ss_with_style,
+            "detaching <style> must bump within_stylesheet_epoch"
+        );
+    }
+
+    #[test]
+    fn set_inner_html_opts_connected_tracks_inline_styles_and_stylesheets_without_detached_vec() {
+        let core = DomCore::new();
+        let dom = diting_dom::parse_html(
+            "<html><body><div id='host'><span style='color:red'>a</span><style>.x{}</style></div></body></html>",
+        );
+        let host = dom.get_element_by_id("host").unwrap();
+        assert_eq!(dom.inline_style_count(), 1);
+        let ss0 = dom.stylesheet_epoch();
+
+        let hw = core.set_inner_html_opts(
+            &dom,
+            None,
+            host.raw() as i32,
+            "<p style='opacity:0.5'>b</p><p style='opacity:1'>c</p>",
+            false,
+            false,
+        );
+        assert!(hw.detached.is_empty());
+        assert_eq!(hw.detached_roots.len(), 2);
+        assert_eq!(dom.inline_style_count(), 2);
+        assert!(dom.stylesheet_epoch() > ss0);
+
+        // When collect_detached_nids=true, detached includes all descendants.
+        let hw_full = core.set_inner_html_opts(
+            &dom,
+            None,
+            host.raw() as i32,
+            "<div><span>x</span></div>",
+            false,
+            true,
+        );
+        assert_eq!(hw_full.detached_roots.len(), 2);
+        assert_eq!(hw_full.detached.len(), 4);
+    }
 }

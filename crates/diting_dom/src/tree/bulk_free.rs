@@ -5,6 +5,9 @@
 #[path = "bulk_free_fast.rs"]
 mod fast;
 
+use std::cell::RefCell;
+
+use fast::IdIndexFilter;
 use rustc_hash::FxHashMap;
 
 use super::{DomReadView, DomTree, DomTreeInner, NodeData, NodeId};
@@ -30,9 +33,15 @@ pub(crate) struct DomFastAux {
     pub(crate) within_bits_min_slot: usize,
     pub(crate) within_bits: Vec<u64>,
     pub(crate) realm_gen: u64,
+    pub(crate) shadow_anc: RefCell<super::shadow::ShadowAncestorsCache>,
+    pub(crate) special_bits: Vec<u64>,
 }
 
 impl DomFastAux {
+    #[inline]
+    pub(crate) fn invalidate_shadow_anc(&self) {
+        self.shadow_anc.borrow_mut().invalidate();
+    }
     #[inline]
     pub(self) fn inc_realm_ref_by(&mut self, rid: u32, delta: u32) {
         if rid != 0 && delta != 0 {
@@ -290,6 +299,13 @@ pub(super) fn note_orphan_attach_inner(inner: &mut DomTreeInner, parent_id: Node
 
 #[inline]
 pub(super) fn on_node_detached(inner: &mut DomTreeInner, node_id: NodeId, parent_id: NodeId) {
+    if !inner.shadow_roots.is_empty() {
+        inner
+            .fast_aux
+            .shadow_anc
+            .borrow_mut()
+            .on_node_detached(node_id);
+    }
     if inner.fast_aux.root_default_realms.is_empty() {
         return;
     }
@@ -301,6 +317,13 @@ pub(super) fn on_node_detached(inner: &mut DomTreeInner, node_id: NodeId, parent
 
 #[inline]
 pub(super) fn on_nodes_detached(inner: &mut DomTreeInner, nodes: &[NodeId], parent_id: NodeId) {
+    if !nodes.is_empty() && !inner.shadow_roots.is_empty() {
+        inner
+            .fast_aux
+            .shadow_anc
+            .borrow_mut()
+            .on_nodes_detached(nodes);
+    }
     if nodes.is_empty() || inner.fast_aux.root_default_realms.is_empty() {
         return;
     }
@@ -319,6 +342,7 @@ pub(super) fn on_node_attached(
     child_id: NodeId,
     connected: bool,
 ) {
+    super::shadow::on_post_bump_attach_unchanged(inner, parent_id, child_id);
     let has_realms = !inner.fast_aux.root_default_realms.is_empty();
     if connected && !has_realms {
         return;
@@ -392,6 +416,7 @@ pub(super) fn on_fragment_spliced(
     first_k: NodeId,
     connected: bool,
 ) {
+    super::shadow::on_post_bump_fragment_spliced(inner, frag_id);
     let has_realms = !inner.fast_aux.root_default_realms.is_empty();
     if connected && !has_realms {
         return;
@@ -434,6 +459,7 @@ pub(super) fn on_text_replaced(
     inserted: bool,
     connected: bool,
 ) {
+    super::shadow::on_post_bump_text_replaced(inner);
     if !detached.is_empty() && !inner.fast_aux.root_default_realms.is_empty() {
         on_nodes_detached(inner, detached, parent_id);
     }
@@ -444,6 +470,11 @@ pub(super) fn on_text_replaced(
 
 #[inline]
 pub(super) fn on_node_freed_realm(inner: &mut DomTreeInner, id: NodeId) {
+    inner
+        .fast_aux
+        .shadow_anc
+        .borrow_mut()
+        .on_node_freed(id, inner.shadow_roots.len());
     if !inner.fast_aux.root_default_realms.is_empty() {
         inner.fast_aux.remove_root_realm(id);
     }
@@ -529,247 +560,6 @@ impl DomReadView<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum IdIndexFilter {
-    /// Target table is empty — zero checks needed.
-    Empty,
-    /// Exactly 1 entry — single `NodeId` compare.
-    Single(NodeId),
-    /// Fast slot-range + 256-bit Bloom filter (zero false negatives).
-    Bloom {
-        min_slot: u32,
-        max_slot: u32,
-        bits: [u64; 4],
-    },
-    /// Fallback when the table is large relative to a tiny `roots` slice.
-    ScanAttrs,
-}
-
-impl IdIndexFilter {
-    #[inline]
-    fn bloom_insert(min_slot: &mut u32, max_slot: &mut u32, bits: &mut [u64; 4], nid: NodeId) {
-        let slot = nid.index() as u32;
-        *min_slot = (*min_slot).min(slot);
-        *max_slot = (*max_slot).max(slot);
-        let h = nid.raw().wrapping_mul(0x9e37_79b1);
-        let h2 = (h ^ (h >> 16)).wrapping_mul(0x85eb_ca6b);
-        bits[0] |= 1u64 << (h & 63);
-        bits[1] |= 1u64 << ((h >> 10) & 63);
-        bits[2] |= 1u64 << (h2 & 63);
-        bits[3] |= 1u64 << ((h2 >> 10) & 63);
-    }
-
-    fn build_from_iter<'a>(
-        len: usize,
-        iter: impl Iterator<Item = &'a NodeId>,
-        worth_bloom: bool,
-    ) -> Self {
-        if len == 0 {
-            return Self::Empty;
-        }
-        let mut it = iter;
-        if len == 1 {
-            return it.next().copied().map_or(Self::Empty, Self::Single);
-        }
-        if !worth_bloom {
-            return Self::ScanAttrs;
-        }
-        let mut min_slot = u32::MAX;
-        let mut max_slot = 0u32;
-        let mut bits = [0u64; 4];
-        for &nid in it {
-            Self::bloom_insert(&mut min_slot, &mut max_slot, &mut bits, nid);
-        }
-        Self::Bloom {
-            min_slot,
-            max_slot,
-            bits,
-        }
-    }
-
-    fn build_id_index(inner: &DomTreeInner, roots: &[NodeId]) -> Self {
-        let len = inner.id_index.len();
-        let worth = if len <= 128 {
-            roots.len() >= 2
-                || roots.first().is_some_and(|r| {
-                    inner
-                        .nodes
-                        .get(r.index())
-                        .and_then(Option::as_ref)
-                        .is_some_and(|n| n.first_child.is_some())
-                })
-        } else {
-            len <= 1024 && roots.len() >= 16
-        };
-        Self::build_from_iter(len, inner.id_index.values(), worth)
-    }
-
-    fn build_shadow_hosts(inner: &DomTreeInner) -> Self {
-        let len = inner.shadow_roots_by_host.len();
-        Self::build_from_iter(len, inner.shadow_roots_by_host.keys(), len <= 512)
-    }
-
-    fn build_from_side_tables(inner: &DomTreeInner, side_mask: u16, roots: &[NodeId]) -> Self {
-        if side_mask == 0 {
-            return Self::Empty;
-        }
-        if (side_mask & (1 << 13)) != 0 {
-            return Self::ScanAttrs;
-        }
-        let total = inner.scroll_offsets.len()
-            + inner.node_to_backend.len()
-            + inner.open_popovers.len()
-            + inner.cdata_nodes.len()
-            + inner.tool_forms.len()
-            + inner.tool_submits.len()
-            + inner.defined_custom_elements.len()
-            + inner.custom_states.len()
-            + inner.form_associated_elements.len()
-            + inner.hidden_nonces.len()
-            + inner.parser_form_owners.len()
-            + inner.parser_form_by_form.len()
-            + inner.custom_invalid_elements.len()
-            + inner.shadow_root_flags.len()
-            + inner.named_doc_item_nodes.len();
-        if total == 0 {
-            return Self::Empty;
-        }
-        let worth_bloom = if total <= 128 {
-            total == 1
-                || roots.len() >= 2
-                || roots.first().is_some_and(|r| {
-                    inner
-                        .nodes
-                        .get(r.index())
-                        .and_then(Option::as_ref)
-                        .is_some_and(|n| n.first_child.is_some())
-                })
-        } else {
-            total <= 1024 && roots.len() >= 16
-        };
-        if !worth_bloom {
-            return Self::ScanAttrs;
-        }
-        let mut min_slot = u32::MAX;
-        let mut max_slot = 0u32;
-        let mut bits = [0u64; 4];
-        let mut single: Option<NodeId> = None;
-        let mut add = |nid: NodeId| {
-            if total == 1 {
-                single = Some(nid);
-            } else {
-                Self::bloom_insert(&mut min_slot, &mut max_slot, &mut bits, nid);
-            }
-        };
-        if (side_mask & (1 << 0)) != 0 {
-            for &id in inner.scroll_offsets.keys() {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 1)) != 0 {
-            for &id in inner.node_to_backend.keys() {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 2)) != 0 {
-            for &id in &inner.open_popovers {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 3)) != 0 {
-            for &id in &inner.cdata_nodes {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 4)) != 0 {
-            for &id in &inner.tool_forms {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 5)) != 0 {
-            for &id in &inner.tool_submits {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 6)) != 0 {
-            for &id in &inner.defined_custom_elements {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 7)) != 0 {
-            for &id in inner.custom_states.keys() {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 8)) != 0 {
-            for &id in &inner.form_associated_elements {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 9)) != 0 {
-            for &id in inner.hidden_nonces.keys() {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 10)) != 0 {
-            for &id in inner.parser_form_owners.keys() {
-                add(id);
-            }
-            for &id in inner.parser_form_by_form.keys() {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 11)) != 0 {
-            for &id in &inner.custom_invalid_elements {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 12)) != 0 {
-            for &id in inner.shadow_root_flags.keys() {
-                add(id);
-            }
-        }
-        if (side_mask & (1 << 14)) != 0 {
-            for &id in &inner.named_doc_item_nodes {
-                add(id);
-            }
-        }
-        if let Some(nid) = single {
-            return Self::Single(nid);
-        }
-        Self::Bloom {
-            min_slot,
-            max_slot,
-            bits,
-        }
-    }
-
-    #[inline(always)]
-    fn may_contain(self, id: NodeId) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::Single(single) => id == single,
-            Self::Bloom {
-                min_slot,
-                max_slot,
-                bits,
-            } => {
-                let slot = id.index() as u32;
-                if slot < min_slot || slot > max_slot {
-                    return false;
-                }
-                let h = id.raw().wrapping_mul(0x9e37_79b1);
-                let h2 = (h ^ (h >> 16)).wrapping_mul(0x85eb_ca6b);
-                ((bits[0] >> (h & 63)) & 1) != 0
-                    && ((bits[1] >> ((h >> 10) & 63)) & 1) != 0
-                    && ((bits[2] >> (h2 & 63)) & 1) != 0
-                    && ((bits[3] >> ((h2 >> 10) & 63)) & 1) != 0
-            }
-            Self::ScanAttrs => true,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FreedNodeKind {
     Element,
@@ -782,6 +572,7 @@ struct BulkFreeState {
     id_filter: IdIndexFilter,
     id_filter_built: bool,
     shadow_filter: IdIndexFilter,
+    shadow_filter_built: bool,
     has_shadow: bool,
     has_tmpl: bool,
     has_realm_overrides: bool,
@@ -1083,6 +874,7 @@ fn detach_owned_shadow_or_tmpl_cold(
         inner.shadow_root_flags.remove(&sr);
         inner.connected_shadow_cache.set(None);
         inner.subtree_shadow_cache.set([None, None]);
+        inner.fast_aux.invalidate_shadow_anc();
         stack.push(sr);
         if inner.shadow_roots.is_empty() && inner.shadow_roots_by_host.is_empty() {
             st.has_shadow = false;
@@ -1140,11 +932,15 @@ fn free_slot_in_place(
             free_taken_node_cold_id(inner, st, id, idx);
         }
     }
-    if kind == FreedNodeKind::Element
-        && ((st.has_tmpl && tc_opt.is_some())
-            || (st.has_shadow && st.shadow_filter.may_contain(id)))
-    {
-        detach_owned_shadow_or_tmpl_cold(inner, st, id, tc_opt, stack);
+    if kind == FreedNodeKind::Element {
+        if st.has_shadow && !st.shadow_filter_built {
+            st.shadow_filter = IdIndexFilter::build_shadow_hosts(inner);
+            st.shadow_filter_built = true;
+        }
+        if (st.has_tmpl && tc_opt.is_some()) || (st.has_shadow && st.shadow_filter.may_contain(id))
+        {
+            detach_owned_shadow_or_tmpl_cold(inner, st, id, tc_opt, stack);
+        }
     }
     // Drop `Node` directly in place (avoids copying ~160 bytes onto the stack).
     inner.nodes[idx] = None;
@@ -1383,16 +1179,12 @@ impl DomTree {
         {
             rebuild_within_bits_cold(&mut inner);
         }
-        let shadow_filter = if has_shadow {
-            IdIndexFilter::build_shadow_hosts(&inner)
-        } else {
-            IdIndexFilter::Empty
-        };
         let has_root_realms = !inner.fast_aux.root_default_realms.is_empty();
         let mut st = BulkFreeState {
             id_filter: IdIndexFilter::Empty,
             id_filter_built: inner.id_index.is_empty(),
-            shadow_filter,
+            shadow_filter: IdIndexFilter::Empty,
+            shadow_filter_built: !has_shadow,
             has_shadow,
             has_tmpl,
             has_realm_overrides: !inner.fast_aux.node_realm_overrides.is_empty(),
@@ -1426,22 +1218,19 @@ impl DomTree {
         };
         let slot_cap = inner.nodes.len().min(inner.generations.len());
         inner.free_list.reserve_slots(slot_cap);
-        if !st.has_shadow
-            && !st.has_tmpl
-            && !st.has_realm_overrides
-            && st.side_mask == 0
-            && !st.check_within_match_nodes
-            && inner.subdoc_roots.len() <= 1
-        {
-            fast::free_detached_subtrees_plain_fast(
+        let ran_plain = if !st.check_within_match_nodes && (st.side_mask & (1 << 13)) == 0 {
+            fast::try_free_detached_subtrees_plain_fast(
                 &mut inner,
                 &mut st,
                 roots,
                 doc,
                 slot_cap,
                 has_root_realms,
-            );
+            )
         } else {
+            false
+        };
+        if !ran_plain {
             fast::free_detached_subtrees_general(
                 &mut inner,
                 &mut st,
@@ -1458,7 +1247,7 @@ impl DomTree {
             inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
             if st.was_subdoc_root || st.cleared_within_cache || st.had_live_state {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
-                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+                super::shadow::bump_wgen_keep_shadow_anc(&mut inner);
                 inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
                 if st.was_subdoc_root {
                     inner.within_stylesheet_epoch_gen =

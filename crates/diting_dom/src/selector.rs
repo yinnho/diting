@@ -1469,8 +1469,8 @@ mod selector_pseudo;
 mod shadow_match;
 
 pub(crate) use dirty::MatchDirty;
-pub(crate) use match_index::MatchCacheBox;
-pub use match_index::RuleMatchSets;
+pub(crate) use match_index::{MatchCacheBox, WithinWideCache};
+pub use match_index::{RuleMatchSets, clear_thread_rule_index_cache};
 pub use query::{CompiledSelector, clear_thread_selector_cache, parse_selector};
 pub(crate) use selector_pseudo::is_text_entry_node;
 pub use selector_pseudo::{

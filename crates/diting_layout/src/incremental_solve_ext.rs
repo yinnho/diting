@@ -4,15 +4,18 @@
 //! Kept in a sibling module of [`super`] so `incremental_solve.rs` stays well
 //! under the 1,500-line production god-file cap.
 
-use diting_css::Overflow;
+use diting_css::{ComputedStyle, Display as CssDisplay, Overflow, PositionMode};
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{AlignContent, Display, Position, Size};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::composed::render_children;
 use crate::flow_tree::FlowTree;
 use crate::incremental_solve_helpers::{
-    collect_taffy_subtree, composed_parent_of, find_oof_cb_dom, find_strict_ancestor_in,
-    is_descendant_of_single, mark_taffy_ancestors, taffy_ancestor_matches,
+    choose_splice_root, collect_taffy_subtree, composed_parent_of, find_oof_cb_dom,
+    find_strict_ancestor_in, has_definite_oof_insets, is_descendant_of_single,
+    mark_taffy_ancestors, node_is_incremental_safe, taffy_ancestor_matches,
+    validate_and_collect_splice_doms,
 };
 use crate::layout_solve::SolvedGeometry;
 use crate::solve_fixup::{AbsNodeState, oof_parent_rel_rect};
@@ -508,4 +511,322 @@ pub(super) fn collect_removed_reparented_oofs(
         removed_oofs.push((top_rm, cb_t));
     }
     Some((removed_oofs, removed_oof_tnids))
+}
+
+#[inline]
+fn is_oof_position(s: &ComputedStyle) -> bool {
+    matches!(
+        s.position,
+        Some(PositionMode::Absolute | PositionMode::Fixed)
+    )
+}
+
+fn is_opaque_replaced(tree: &DomTree, id: NodeId) -> bool {
+    tree.with_node(id, |n| {
+        n.as_element().is_some_and(|e| {
+            matches!(
+                e.local.as_str(),
+                "svg"
+                    | "img"
+                    | "input"
+                    | "textarea"
+                    | "select"
+                    | "canvas"
+                    | "video"
+                    | "audio"
+                    | "iframe"
+                    | "object"
+                    | "embed"
+            )
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// True when `d` is a newly inserted (not yet in `dom_to_taffy`), definite-inset
+/// out-of-flow box whose containing block is the initial containing block
+/// (`find_oof_cb_dom == None`, e.g. an `<canvas style="position:absolute;left:0;top:0">`
+/// appended directly to a `ShadowRoot`).
+pub(super) fn is_new_definite_icb_oof(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    d: NodeId,
+    root_id: NodeId,
+) -> bool {
+    if dom_to_taffy.contains_key(&d) {
+        return false;
+    }
+    let Some(st) = styles.get(&d) else {
+        return false;
+    };
+    is_oof_position(st)
+        && st.display != Some(CssDisplay::None)
+        && !st.display_contents
+        && has_definite_oof_insets(st)
+        && find_oof_cb_dom(tree, styles, d, root_id).is_none()
+}
+
+/// Extension of `choose_splice_root` that lifts newly-added definite-inset
+/// ICB-parented OOF elements (such as shadow-root children with `position:
+/// absolute; left: 0; top: 0`) to their enclosing composed parent's splice root.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choose_splice_root_or_icb_oof(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    solved: &SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
+    dirty_dom: NodeId,
+    root_id: NodeId,
+    structural_change: bool,
+    own_style_dirty: bool,
+) -> Option<NodeId> {
+    if let Some(sr) = choose_splice_root(
+        tree,
+        styles,
+        solved,
+        dom_to_taffy,
+        icb_node,
+        dirty_dom,
+        root_id,
+        structural_change,
+        own_style_dirty,
+    ) {
+        return Some(sr);
+    }
+    if is_new_definite_icb_oof(tree, styles, dom_to_taffy, dirty_dom, root_id) {
+        let parent = composed_parent_of(tree, dirty_dom)?;
+        if parent != root_id {
+            return choose_splice_root(
+                tree,
+                styles,
+                solved,
+                dom_to_taffy,
+                icb_node,
+                parent,
+                root_id,
+                structural_change,
+                false,
+            );
+        }
+    }
+    None
+}
+
+/// Validate `sr`'s composed subtree, collecting element DOMs, pre-existing
+/// external OOF swaps, and newly-inserted definite-inset ICB-parented OOFs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_and_collect_splice_doms_with_icb_oofs(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    solved: &SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
+    old_sr_tnid: Option<diting_taffy::tree::NodeId>,
+    sr: NodeId,
+    root_id: NodeId,
+    out_doms: &mut Vec<NodeId>,
+    out_oof_swaps: &mut Vec<(
+        NodeId,
+        diting_taffy::tree::NodeId,
+        diting_taffy::tree::NodeId,
+    )>,
+    out_new_icb_oofs: &mut Vec<NodeId>,
+) -> bool {
+    let base_doms = out_doms.len();
+    let base_swaps = out_oof_swaps.len();
+    if validate_and_collect_splice_doms(
+        tree,
+        styles,
+        solved,
+        dom_to_taffy,
+        icb_node,
+        old_sr_tnid,
+        sr,
+        root_id,
+        out_doms,
+        out_oof_swaps,
+    ) {
+        return true;
+    }
+    let Some(sr_t) = old_sr_tnid else {
+        return false;
+    };
+    out_doms.truncate(base_doms);
+    out_oof_swaps.truncate(base_swaps);
+    let base_new = out_new_icb_oofs.len();
+
+    let mut check_elem = |nid: NodeId| -> bool {
+        if nid != sr
+            && let Some(&old_t) = dom_to_taffy.get(&nid)
+            && !taffy_ancestor_matches(&solved.taffy_tree, Some(old_t), |a| {
+                a == sr_t || out_oof_swaps.iter().any(|&(_, oof_t, _)| a == oof_t)
+            })
+        {
+            let Some(old_cb_t) = solved.taffy_tree.parent(old_t) else {
+                return false;
+            };
+            let st = styles.get(&nid);
+            if st.is_some_and(|s| s.display == Some(CssDisplay::None)) {
+                out_oof_swaps.push((nid, old_t, old_cb_t));
+                return node_is_incremental_safe(tree, styles, nid, root_id, None);
+            }
+            if st.is_some_and(|s| is_oof_position(s)) {
+                let new_cb_t = find_oof_cb_dom(tree, styles, nid, root_id)
+                    .and_then(|c| dom_to_taffy.get(&c).copied())
+                    .unwrap_or(icb_node);
+                if new_cb_t != old_cb_t {
+                    return false;
+                }
+                out_oof_swaps.push((nid, old_t, old_cb_t));
+                return node_is_incremental_safe(tree, styles, nid, root_id, None);
+            }
+            return false;
+        }
+        if nid != sr && is_new_definite_icb_oof(tree, styles, dom_to_taffy, nid, root_id) {
+            if !node_is_incremental_safe(tree, styles, nid, root_id, None) {
+                return false;
+            }
+            out_new_icb_oofs.push(nid);
+            return true;
+        }
+        node_is_incremental_safe(tree, styles, nid, root_id, Some(sr))
+    };
+
+    let has_shadows = tree.subtree_has_shadow_roots(sr);
+    let cap = tree.node_slot_count().saturating_add(16);
+    let (mut stack, mut steps) = (vec![sr], 0usize);
+    if !has_shadows {
+        let view = tree.read_view();
+        while let Some(nid) = stack.pop() {
+            steps += 1;
+            if steps > cap {
+                out_new_icb_oofs.truncate(base_new);
+                return false;
+            }
+            let Some(node) = view.get(nid) else {
+                continue;
+            };
+            if node.is_element() {
+                if !check_elem(nid) {
+                    out_new_icb_oofs.truncate(base_new);
+                    return false;
+                }
+                out_doms.push(nid);
+                if is_opaque_replaced(tree, nid) {
+                    continue;
+                }
+            }
+            let mut c = node.last_child;
+            while let Some(cid) = c {
+                stack.push(cid);
+                c = view.get(cid).and_then(|cn| cn.prev_sibling);
+            }
+        }
+    } else {
+        while let Some(nid) = stack.pop() {
+            steps += 1;
+            if steps > cap {
+                out_new_icb_oofs.truncate(base_new);
+                return false;
+            }
+            if tree.with_node(nid, |n| n.is_element()).unwrap_or(false) {
+                if !check_elem(nid) {
+                    out_new_icb_oofs.truncate(base_new);
+                    return false;
+                }
+                out_doms.push(nid);
+                if is_opaque_replaced(tree, nid) {
+                    continue;
+                }
+            }
+            stack.extend(render_children(tree, nid).into_iter().rev());
+        }
+    }
+    out_new_icb_oofs.len() > base_new
+}
+
+/// Move newly-built definite-inset ICB OOF Taffy nodes from their temporary
+/// parent inside a spliced subtree directly into `icb_node` at their exact
+/// composed pre-order index so `paint_order` and layout match cold solve.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attach_new_icb_oofs(
+    tree: &DomTree,
+    solved_mut: &mut SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
+    root_id: NodeId,
+    reparent_slot_swaps: &[(
+        NodeId,
+        diting_taffy::tree::NodeId,
+        diting_taffy::tree::NodeId,
+    )],
+    new_icb_oofs: &[NodeId],
+    dirty_taffy: &mut FxHashSet<diting_taffy::tree::NodeId>,
+) -> bool {
+    if new_icb_oofs.is_empty() {
+        return true;
+    }
+    let mut seen: FxHashSet<NodeId> = FxHashSet::default();
+    for &oof_dom in new_icb_oofs {
+        if !seen.insert(oof_dom) {
+            continue;
+        }
+        let Some(&oof_t) = dom_to_taffy.get(&oof_dom) else {
+            // Inside a `display: none` ancestor — no Taffy box was constructed.
+            continue;
+        };
+        if solved_mut
+            .taffy_tree
+            .style(oof_t)
+            .ok()
+            .is_none_or(|ts| ts.position != Position::Absolute)
+        {
+            return false;
+        }
+        if solved_mut.taffy_tree.parent(oof_t) == Some(icb_node) {
+            continue;
+        }
+        let prev_parent = solved_mut.taffy_tree.parent(oof_t);
+        let idx = {
+            let icb_kids = solved_mut.taffy_tree.children_slice(icb_node);
+            if icb_kids.is_empty() {
+                return false;
+            }
+            let mut target_idx = icb_kids.len();
+            for (i, &kid) in icb_kids.iter().enumerate().skip(1) {
+                let Some(kid_dom) = solved_mut.node_map.get(&kid).copied().or_else(|| {
+                    reparent_slot_swaps
+                        .iter()
+                        .find(|&&(_, old_t, _)| old_t == kid)
+                        .map(|&(d, _, _)| d)
+                }) else {
+                    return false;
+                };
+                let Some(ord) =
+                    crate::solve_fixup::composed_preorder_cmp(tree, oof_dom, kid_dom, root_id)
+                else {
+                    return false;
+                };
+                if ord == std::cmp::Ordering::Less {
+                    target_idx = i;
+                    break;
+                }
+            }
+            target_idx
+        };
+        if solved_mut
+            .taffy_tree
+            .insert_child_at(icb_node, idx, oof_t)
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(pp) = prev_parent {
+            mark_taffy_ancestors(&solved_mut.taffy_tree, pp, dirty_taffy);
+        }
+        mark_taffy_ancestors(&solved_mut.taffy_tree, oof_t, dirty_taffy);
+    }
+    true
 }

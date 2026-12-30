@@ -727,7 +727,7 @@ pub(in crate::selector) struct UnkeyedGatedEntry {
 /// Cached static candidate elements & `SubBuckets` for repeated `wide` rule
 /// reprobes in `within.rs` (e.g., repeated checkbox/focus/hover toggles with
 /// unchanged DOM structure and unchanged classes/ids/attrs).
-pub(super) struct WithinWideCache {
+pub(crate) struct WithinWideCache {
     pub(super) root: NodeId,
     pub(super) rules: Box<[usize]>,
     pub(super) sub: super::probe::SubBuckets,

@@ -21,10 +21,7 @@ use super::fast_match::{
 };
 use super::invalidation::InvalidationSet;
 use super::probe::{RuleIndex, RuleMatchSets, SubBuckets, compact_hit_maps};
-use super::{
-    MatchCacheBox, collect_affected_rules, probe_rule_subset, selector_hashes_box,
-    selectors_fingerprint,
-};
+use super::{MatchCacheBox, collect_affected_rules, probe_rule_subset, selectors_fingerprint};
 use crate::tree::{DomTree, DomTreeInner, NodeId, WithinMatchCache};
 
 #[inline]
@@ -507,7 +504,8 @@ fn emit_wide_rule_diff<F>(
 #[allow(clippy::too_many_arguments)]
 fn reprobe_wide_rules_within<F>(
     tree: &DomTree,
-    cache_index: &mut RuleIndex,
+    cache_index: &RuleIndex,
+    wide_cache: &mut Option<WithinWideCache>,
     sets: &mut RuleMatchSets,
     root: NodeId,
     root_is_detached: bool,
@@ -626,7 +624,7 @@ fn reprobe_wide_rules_within<F>(
 
     let mut sub_hits = HashMap::new();
     let mut sub_pseudo = HashMap::new();
-    let hit_wc = cache_index.within_wide_cache.take().and_then(|wc| {
+    let hit_wc = wide_cache.take().and_then(|wc| {
         if wc.root != root {
             return None;
         }
@@ -647,7 +645,7 @@ fn reprobe_wide_rules_within<F>(
                 &mut sub_pseudo,
             );
         }
-        cache_index.within_wide_cache = Some(wc);
+        *wide_cache = Some(wc);
     } else {
         let sub = SubBuckets::build(cache_index, &active_rules);
         let mut probe_ids = Vec::new();
@@ -666,7 +664,7 @@ fn reprobe_wide_rules_within<F>(
             Some(&mut static_cands),
         );
         static_cands.sort_unstable_by_key(|n| n.index());
-        cache_index.within_wide_cache = Some(WithinWideCache {
+        *wide_cache = Some(WithinWideCache {
             root,
             rules: active_rules.into_boxed_slice(),
             sub,
@@ -849,7 +847,12 @@ impl DomTree {
                     c
                 }
                 Some(_) | None => {
-                    let index = self.compile_rule_index(rule_selectors);
+                    let (index, selector_hashes) = super::rule_cache::get_or_compile_rule_index(
+                        self,
+                        rule_selectors,
+                        incoming_fp,
+                        current_quirks,
+                    );
                     let mut probe_ids = Vec::new();
                     let mut cached_nodes = FxHashSet::default();
                     let root_is_detached = {
@@ -878,11 +881,12 @@ impl DomTree {
                         root_is_detached,
                         subtree_count,
                         cached_nodes,
+                        wide_cache: None,
                         cache: MatchCacheBox {
                             css_key: (sheet_sig != 0).then_some(sheet_sig),
                             rev,
                             selectors_fp: incoming_fp,
-                            selector_hashes: selector_hashes_box(rule_selectors),
+                            selector_hashes,
                             isolate_outer_shadow: false,
                             index,
                             sets: sets.clone(),
@@ -916,7 +920,7 @@ impl DomTree {
         let rebuild = |tree: &Self,
                        mut cached: Box<WithinMatchCache>|
          -> (Arc<RuleMatchSets>, u64, u64, u8) {
-            cached.cache.index.within_wide_cache = None;
+            cached.wide_cache = None;
             let mut probe_ids = Vec::new();
             cached.cached_nodes.clear();
             {
@@ -1150,6 +1154,7 @@ impl DomTree {
         }
 
         cached.cache.index.maintain_within_wide_cache(
+            &mut cached.wide_cache,
             self,
             &dirty,
             root,
@@ -1296,7 +1301,7 @@ impl DomTree {
         }
 
         let mut sets = Arc::unwrap_or_clone(cached.cache.sets);
-        let cache_index = &mut cached.cache.index;
+        let cache_index: &RuleIndex = &cached.cache.index;
         let emit_scoped = true;
 
         if !purge_seen.is_empty() {
@@ -1367,6 +1372,7 @@ impl DomTree {
             reprobe_wide_rules_within(
                 self,
                 cache_index,
+                &mut cached.wide_cache,
                 &mut sets,
                 root,
                 root_is_detached,

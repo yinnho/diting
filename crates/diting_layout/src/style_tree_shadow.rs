@@ -8,7 +8,8 @@ use diting_dom::DomReadView;
 use diting_dom::tree::{DIRTY_STYLE_MASK, DIRTY_STYLE_SELF, DomTree, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::style_tree::{SharedStyleMap, StyleNodeMeta};
+use crate::style_memo::CachedNodeBuckets;
+use crate::style_tree::{SharedStyleMap, StyleNodeMeta, StyleTree};
 use crate::style_tree_hash::is_attached_under_root;
 
 const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
@@ -492,4 +493,256 @@ pub(crate) fn collect_walk_children(
         out.push((cid, None));
     }
     out
+}
+
+/// Collect child traversal target for a node inside a shadow tree during
+/// `cascade_walk::cascade_enter`: returns `Err(first_child)` for direct
+/// sibling iteration (including `None` when a `<slot>` is consumed), or
+/// `Ok(pairs)` when assigned light children must be interleaved after `<slot>`.
+pub(crate) fn collect_shadow_frame_children(
+    tree: &DomTree,
+    view: &DomReadView<'_>,
+    nid: NodeId,
+    node: &diting_dom::tree::Node,
+    sr_opt: Option<NodeId>,
+) -> Result<Vec<(NodeId, NodeId)>, Option<NodeId>> {
+    let is_slot_node = |n: &diting_dom::tree::Node| {
+        n.as_element()
+            .is_some_and(|e| e.local.as_str() == "slot" && &*e.ns == HTML_NS)
+    };
+    if is_slot_node(node) && tree.assigned_nodes(nid).is_some_and(|a| !a.is_empty()) {
+        return Err(None);
+    }
+    let first = match sr_opt {
+        Some(sr) => view.get(sr).and_then(|n| n.first_child),
+        None => node.first_child,
+    };
+    let mut has_assigned_slot = false;
+    let mut cur = first;
+    while let Some(c) = cur {
+        let Some(cn) = view.get(c) else { break };
+        if is_slot_node(cn) && tree.assigned_nodes(c).is_some() {
+            has_assigned_slot = true;
+            break;
+        }
+        cur = cn.next_sibling;
+    }
+    if !has_assigned_slot {
+        return Err(first);
+    }
+    let mut pairs = Vec::new();
+    let mut cur = first;
+    while let Some(child) = cur {
+        let Some(cn) = view.get(child) else { break };
+        pairs.push((child, nid));
+        if is_slot_node(cn)
+            && let Some(assigned) = tree.assigned_nodes(child)
+        {
+            for assigned_node in assigned {
+                pairs.push((assigned_node, child));
+            }
+        }
+        cur = cn.next_sibling;
+    }
+    Ok(pairs)
+}
+
+/// When the selector match index falls back to a full rebuild (`mode == 2`)
+/// under an unchanged stylesheet (`same_rules`), diff `old_b` against `new_b`
+/// over live nodes in `st.styles` and prune detached/unrendered nodes so
+/// small structural edits stay incremental instead of re-cascading the whole
+/// tree. Returns `true` when recovery succeeded within budget.
+pub(crate) fn recover_buckets_diff(
+    st: &mut StyleTree,
+    tree: &DomTree,
+    has_shadows: bool,
+    old_b: &CachedNodeBuckets,
+    new_b: &CachedNodeBuckets,
+    patch_touched: &mut Vec<usize>,
+) -> bool {
+    let target_root = st.within_root.unwrap_or_else(|| tree.document());
+    let check_pseudo = old_b.has_pseudo || new_b.has_pseudo;
+    let max_changes = st.styles.len().saturating_mul(3) / 4 + 32;
+    let mut removed: Vec<NodeId> = Vec::new();
+    let mut touched: Vec<usize> = Vec::new();
+    {
+        let view = tree.read_view();
+        let slot_cap = view.node_slot_count();
+        let mut attach_memo = vec![0u8; slot_cap];
+        let mut trail: Vec<NodeId> = Vec::with_capacity(32);
+        let step_cap = slot_cap.saturating_add(16);
+        for &nid in st.styles.keys() {
+            if view.get(nid).is_none() {
+                removed.push(nid);
+                if removed.len() + touched.len() > max_changes {
+                    return false;
+                }
+                continue;
+            }
+            let idx = nid.index();
+            let attached = if idx < slot_cap && attach_memo[idx] != 0 {
+                attach_memo[idx] == 2
+            } else {
+                trail.clear();
+                let mut cur = nid;
+                let mut res = false;
+                for _ in 0..step_cap {
+                    if cur == target_root {
+                        res = true;
+                        break;
+                    }
+                    let ci = cur.index();
+                    if ci < slot_cap && attach_memo[ci] != 0 {
+                        res = attach_memo[ci] == 2;
+                        break;
+                    }
+                    trail.push(cur);
+                    let parent = view.get(cur).and_then(|n| n.parent);
+                    if let Some(p) = parent {
+                        if has_shadows && view.shadow_root(p).is_some_and(|sr| sr != cur) {
+                            res = false;
+                            break;
+                        }
+                        cur = p;
+                    } else if let Some(host) = view.shadow_host(cur) {
+                        cur = host;
+                    } else {
+                        res = false;
+                        break;
+                    }
+                }
+                let mark = if res { 2 } else { 1 };
+                for &a in &trail {
+                    let ai = a.index();
+                    if ai < slot_cap {
+                        attach_memo[ai] = mark;
+                    }
+                }
+                res
+            };
+            if !attached {
+                removed.push(nid);
+            } else {
+                let changed = old_b.get_normal(idx) != new_b.get_normal(idx)
+                    || (check_pseudo
+                        && (old_b.get_pseudo(0, idx) != new_b.get_pseudo(0, idx)
+                            || old_b.get_pseudo(1, idx) != new_b.get_pseudo(1, idx)));
+                if changed {
+                    touched.push(idx);
+                }
+            }
+            if removed.len() + touched.len() > max_changes {
+                return false;
+            }
+        }
+    }
+    if !removed.is_empty() {
+        st.structural_change = true;
+        for rm in removed {
+            if st.styles.remove(&rm).is_some() {
+                st.meta.remove(&rm);
+                st.pseudo_nodes.remove(&rm);
+                st.animated_nodes.remove(&rm);
+                if st.slot_to_node.get(&(rm.index() as u32)) == Some(&rm) {
+                    st.slot_to_node.remove(&(rm.index() as u32));
+                }
+                st.removed_nodes.push(rm);
+            }
+        }
+    }
+    patch_touched.extend(touched);
+    true
+}
+
+/// Match outer-document and shadow-root-scoped selector slices into flat
+/// `(slot, rule_index, specificity)` row tables, tagging shadow-scoped hits
+/// with [`diting_css::SHADOW_ENCAPSULATED_SPEC_BIT`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn match_shadow_scoped_rows(
+    tree: &DomTree,
+    rule_selectors: &[&str],
+    shadow_ranges: &[(usize, usize, Vec<NodeId>)],
+    has_gated: bool,
+    css_key: Option<u64>,
+    t_styles: Option<std::time::Instant>,
+    normal_rows: &mut Vec<(usize, usize, u32)>,
+    pseudo_rows: &mut [Vec<(usize, usize, u32)>; 2],
+) -> (usize, std::time::Duration) {
+    let n = rule_selectors.len();
+    let mut is_shadow_rule = vec![false; n];
+    for &(start, end, _) in shadow_ranges {
+        for flag in is_shadow_rule.iter_mut().take(end.min(n)).skip(start) {
+            *flag = true;
+        }
+    }
+    let mut outer_indices = Vec::new();
+    let mut outer_selectors = Vec::new();
+    for (ri, &sel) in rule_selectors.iter().enumerate() {
+        if !is_shadow_rule[ri] {
+            outer_indices.push(ri);
+            outer_selectors.push(sel);
+        }
+    }
+    let outer_sets: std::sync::Arc<diting_dom::selector::RuleMatchSets> = match (has_gated, css_key)
+    {
+        (false, Some(key)) => {
+            tree.rule_match_sets_outer_document_incremental(&outer_selectors, key)
+        }
+        _ => std::sync::Arc::new(tree.rule_match_sets_outer_document(&outer_selectors)),
+    };
+    let mut shadow_sets: Vec<(usize, usize, diting_dom::selector::RuleMatchSets)> =
+        Vec::with_capacity(shadow_ranges.len());
+    for (start, end, roots) in shadow_ranges {
+        let s = (*start).min(n);
+        let e = (*end).min(n);
+        if s < e {
+            let sets = tree.rule_match_sets_for_shadow_roots(roots, &rule_selectors[s..e]);
+            shadow_sets.push((s, e, sets));
+        }
+    }
+    let t_match = t_styles.map(|t| t.elapsed()).unwrap_or_default();
+    let matched_len = outer_sets.hits.len()
+        + shadow_sets
+            .iter()
+            .map(|(_, _, s)| s.hits.len())
+            .sum::<usize>();
+
+    for (local_i, &abs_ri) in outer_indices.iter().enumerate() {
+        if let Some(hits) = outer_sets.hits.get(&local_i) {
+            for &(hi, spec) in hits {
+                normal_rows.push((hi, abs_ri, spec));
+            }
+        }
+        if let Some(slots) = outer_sets.pseudo_hits.get(&local_i) {
+            for (slot, hits) in slots.iter().enumerate() {
+                for &(hi, spec) in hits {
+                    pseudo_rows[slot].push((hi, abs_ri, spec));
+                }
+            }
+        }
+    }
+    let has_shadow_rules = !shadow_sets.is_empty();
+    for (start, _end, sets) in shadow_sets {
+        for (local_i, hits) in sets.hits {
+            let abs_ri = start + local_i;
+            for (hi, spec) in hits {
+                normal_rows.push((hi, abs_ri, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+            }
+        }
+        for (local_i, [b_hits, a_hits]) in sets.pseudo_hits {
+            let abs_ri = start + local_i;
+            for (hi, spec) in b_hits {
+                pseudo_rows[0].push((hi, abs_ri, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+            }
+            for (hi, spec) in a_hits {
+                pseudo_rows[1].push((hi, abs_ri, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+            }
+        }
+    }
+    if has_shadow_rules {
+        normal_rows.sort_unstable_by_key(|&(hi, ri, _)| (ri, hi));
+        pseudo_rows[0].sort_unstable_by_key(|&(hi, ri, _)| (ri, hi));
+        pseudo_rows[1].sort_unstable_by_key(|&(hi, ri, _)| (ri, hi));
+    }
+    (matched_len, t_match)
 }

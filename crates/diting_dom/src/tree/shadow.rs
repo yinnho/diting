@@ -4,7 +4,168 @@
 
 use std::fmt;
 
+use rustc_hash::FxHashSet;
+
 use super::{DomTree, DomTreeInner, Node, NodeData, NodeId};
+
+/// Cached exact set of all inclusive shadow-including ancestors of every live
+/// shadow host (`sr.host` for `sr` in `inner.shadow_roots`).
+///
+/// Rebuilt lazily in a single O(|ancestors|) pass (stopping each host walk as
+/// soon as it meets an already-inserted ancestor), making `subtree_has_shadow_roots`
+/// O(1) for every `root` (iframe root, arbitrary dirty element, or shadow root)
+/// without 2-slot cache thrashing, and preserved in O(1) across non-shadow
+/// appends/inserts/splices/text edits.
+#[derive(Default)]
+pub(crate) struct ShadowAncestorsCache {
+    valid: bool,
+    sgen: u64,
+    wgen: u64,
+    shadow_count: usize,
+    ancestors: FxHashSet<NodeId>,
+}
+
+impl ShadowAncestorsCache {
+    #[inline]
+    pub(crate) fn invalidate(&mut self) {
+        self.valid = false;
+        if self.ancestors.capacity() > 512 {
+            self.ancestors.clear();
+            self.ancestors.shrink_to(64);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_node_freed(&mut self, id: NodeId, shadow_len: usize) {
+        if self.valid && (self.shadow_count != shadow_len || self.ancestors.contains(&id)) {
+            self.valid = false;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_node_detached(&mut self, id: NodeId) {
+        if self.valid && self.ancestors.contains(&id) {
+            self.valid = false;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_nodes_detached(&mut self, ids: &[NodeId]) {
+        if self.valid && ids.iter().any(|id| self.ancestors.contains(id)) {
+            self.valid = false;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild(&mut self, inner: &DomTreeInner, sgen: u64, wgen: u64, shadow_count: usize) {
+        self.ancestors.clear();
+        let doc = inner.document;
+        let max_steps = inner.nodes.len();
+        for sr in inner.shadow_roots.values() {
+            let mut cur = Some(sr.host);
+            for _ in 0..=max_steps {
+                let Some(c) = cur else {
+                    break;
+                };
+                if !self.ancestors.insert(c) {
+                    break;
+                }
+                if c == doc {
+                    break;
+                }
+                let next_parent = inner
+                    .nodes
+                    .get(c.index())
+                    .and_then(|n| n.as_ref())
+                    .and_then(|n| n.parent);
+                cur = next_parent.or_else(|| inner.shadow_roots.get(&c).map(|r| r.host));
+            }
+        }
+        self.sgen = sgen;
+        self.wgen = wgen;
+        self.shadow_count = shadow_count;
+        self.valid = true;
+    }
+}
+
+#[inline]
+fn try_advance_shadow_anc_post_bump(inner: &mut DomTreeInner, check_not_in_anc: Option<NodeId>) {
+    if inner.shadow_roots.is_empty() {
+        return;
+    }
+    let mut sac = inner.fast_aux.shadow_anc.borrow_mut();
+    if !sac.valid {
+        return;
+    }
+    if sac.shadow_count != inner.shadow_roots.len()
+        || inner.subtree_shadow_cache.get()[0].is_none()
+        || check_not_in_anc.is_some_and(|id| sac.ancestors.contains(&id))
+    {
+        sac.valid = false;
+        return;
+    }
+    let s_ok = inner.structure_epoch_gen == sac.sgen.wrapping_add(1)
+        && inner.within_structure_epoch_gen == sac.wgen;
+    let w_ok = inner.structure_epoch_gen == sac.sgen
+        && inner.within_structure_epoch_gen == sac.wgen.wrapping_add(1);
+    if s_ok || w_ok {
+        sac.sgen = inner.structure_epoch_gen;
+        sac.wgen = inner.within_structure_epoch_gen;
+    } else {
+        sac.valid = false;
+    }
+}
+
+#[inline]
+pub(crate) fn on_post_bump_attach_unchanged(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    moved_node: NodeId,
+) {
+    if inner.shadow_roots.is_empty() {
+        return;
+    }
+    let parent_linked = inner
+        .nodes
+        .get(moved_node.index())
+        .and_then(Option::as_ref)
+        .is_some_and(|n| n.parent == Some(parent_id));
+    if !parent_linked {
+        inner.fast_aux.shadow_anc.borrow_mut().valid = false;
+        return;
+    }
+    try_advance_shadow_anc_post_bump(inner, Some(moved_node));
+}
+
+#[inline]
+pub(crate) fn on_post_bump_fragment_spliced(inner: &mut DomTreeInner, frag_id: NodeId) {
+    try_advance_shadow_anc_post_bump(inner, Some(frag_id));
+}
+
+#[inline]
+pub(crate) fn on_post_bump_text_replaced(inner: &mut DomTreeInner) {
+    try_advance_shadow_anc_post_bump(inner, None);
+}
+
+#[inline]
+pub(crate) fn bump_wgen_keep_shadow_anc(inner: &mut DomTreeInner) {
+    let prev_wgen = inner.within_structure_epoch_gen;
+    let next_wgen = prev_wgen.wrapping_add(1);
+    inner.within_structure_epoch_gen = next_wgen;
+    if inner.shadow_roots.is_empty() {
+        return;
+    }
+    let mut sac = inner.fast_aux.shadow_anc.borrow_mut();
+    if sac.valid
+        && sac.sgen == inner.structure_epoch_gen
+        && sac.wgen == prev_wgen
+        && sac.shadow_count == inner.shadow_roots.len()
+        && inner.subtree_shadow_cache.get()[0].is_some()
+    {
+        sac.wgen = next_wgen;
+    }
+}
 
 type SlotEntry = (NodeId, Vec<NodeId>);
 type ShadowSlotSnapshot = Vec<(NodeId, Vec<SlotEntry>)>;
@@ -496,6 +657,9 @@ impl DomTree {
         };
         inner.shadow_roots.insert(root, info);
         inner.shadow_roots_by_host.insert(host, root);
+        inner.connected_shadow_cache.set(None);
+        inner.subtree_shadow_cache.set([None, None]);
+        inner.fast_aux.invalidate_shadow_anc();
         let anc = super::style_epoch::ancestor_info_inner(&inner, host);
         super::dirty_bits::mark_dirty_inner(
             &mut inner,
@@ -528,8 +692,8 @@ impl DomTree {
 
     /// True when at least one shadow root is hosted on an element at or below
     /// `root` (via parent or shadow-root-to-host edges). O(1) when no shadow
-    /// roots exist anywhere in the tree or on cache hit for `(structure_epoch_gen,
-    /// within_structure_epoch_gen, root)`.
+    /// roots exist anywhere in the tree, for leaf nodes, for shadow hosts, or
+    /// on cache hit in `ShadowAncestorsCache`.
     pub fn subtree_has_shadow_roots(&self, root: NodeId) -> bool {
         let inner = self.inner.borrow();
         if inner.shadow_roots.is_empty() {
@@ -552,49 +716,32 @@ impl DomTree {
         {
             return v;
         }
-        let mut last_miss_parent: Option<NodeId> = None;
-        let val = inner.shadow_roots.values().any(|sr| {
-            let host = sr.host;
-            if host == root {
-                return true;
+        if inner.shadow_roots_by_host.contains_key(&root) {
+            return true;
+        }
+        if inner.generations.get(root.index()).copied() != Some(root.generation()) {
+            return false;
+        }
+        let Some(root_node) = inner.nodes.get(root.index()).and_then(Option::as_ref) else {
+            return false;
+        };
+        if root_node.first_child.is_none() {
+            return false;
+        }
+        let shadow_count = inner.shadow_roots.len();
+        let sentinel_ok = slots[0].is_some();
+        let val = {
+            let mut sac = inner.fast_aux.shadow_anc.borrow_mut();
+            if !sac.valid
+                || !sentinel_ok
+                || sac.sgen != sgen
+                || sac.wgen != wgen
+                || sac.shadow_count != shadow_count
+            {
+                sac.rebuild(&inner, sgen, wgen, shadow_count);
             }
-            if host == inner.document {
-                return false;
-            }
-            let first_parent = inner
-                .nodes
-                .get(host.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.parent);
-            if first_parent.is_some() && first_parent == last_miss_parent {
-                return false;
-            }
-            let mut cur = first_parent.or_else(|| inner.shadow_roots.get(&host).map(|r| r.host));
-            for _ in 0..=inner.nodes.len() {
-                let Some(c) = cur else {
-                    if first_parent.is_some() {
-                        last_miss_parent = first_parent;
-                    }
-                    return false;
-                };
-                if c == root {
-                    return true;
-                }
-                if c == inner.document {
-                    if first_parent.is_some() {
-                        last_miss_parent = first_parent;
-                    }
-                    return false;
-                }
-                let next_parent = inner
-                    .nodes
-                    .get(c.index())
-                    .and_then(|n| n.as_ref())
-                    .and_then(|n| n.parent);
-                cur = next_parent.or_else(|| inner.shadow_roots.get(&c).map(|r| r.host));
-            }
-            false
-        });
+            sac.ancestors.contains(&root)
+        };
         inner
             .subtree_shadow_cache
             .set([Some((sgen, wgen, root, val)), slots[0]]);
@@ -1387,5 +1534,206 @@ mod template_hierarchy_tests {
         let dead = tree.new_plain_html_element(LocalName::from("div"), false);
         assert!(tree.free_detached_subtrees_bulk_stats(&[dead]).0);
         assert!(!tree.splice_fragment_children(dead, empty_frag));
+    }
+
+    #[test]
+    fn wave10b_shadow_ancestors_cache_stays_o1_across_non_shadow_churn_and_invalidates_exact() {
+        use super::{DomTree, NodeData, ShadowRootFlags, ShadowRootMode};
+        use diting_html5ever::LocalName;
+
+        let tree = DomTree::new();
+        let mk = |tag: &str| tree.new_plain_html_element(LocalName::from(tag), false);
+
+        // Two detached iframe-like subdocs: `sub_a` has nested shadow roots; `sub_b` has none.
+        let sub_a = mk("html");
+        let body_a = mk("body");
+        let pane = mk("div");
+        let host1 = mk("x-chart");
+        let plain_branch = mk("section");
+        let plain_leaf = mk("span");
+        tree.append_child(sub_a, body_a);
+        tree.append_child(body_a, pane);
+        tree.append_child(pane, host1);
+        tree.append_child(body_a, plain_branch);
+        tree.append_child(plain_branch, plain_leaf);
+
+        let sub_b = mk("html");
+        let body_b = mk("body");
+        let b_div = mk("div");
+        tree.append_child(sub_b, body_b);
+        tree.append_child(body_b, b_div);
+
+        let sr1 = tree
+            .attach_shadow_root(host1, ShadowRootMode::Closed)
+            .unwrap();
+        let inner_box = mk("div");
+        let host2 = mk("x-axis");
+        tree.append_child(sr1, inner_box);
+        tree.append_child(inner_box, host2);
+        let sr2 = tree
+            .attach_shadow_root(host2, ShadowRootMode::Open)
+            .unwrap();
+        let sr2_leaf = mk("canvas");
+        tree.append_child(sr2, sr2_leaf);
+
+        // Verify exact answers for every kind of root: subdoc, intermediate, host, shadow root,
+        // nested shadow root, leaf, unrelated subdoc, and main document.
+        assert!(!tree.subtree_has_shadow_roots(tree.document()));
+        assert!(tree.subtree_has_shadow_roots(sub_a));
+        assert!(tree.subtree_has_shadow_roots(body_a));
+        assert!(tree.subtree_has_shadow_roots(pane));
+        assert!(tree.subtree_has_shadow_roots(host1));
+        assert!(tree.subtree_has_shadow_roots(sr1));
+        assert!(tree.subtree_has_shadow_roots(inner_box));
+        assert!(tree.subtree_has_shadow_roots(host2));
+        assert!(!tree.subtree_has_shadow_roots(sr2));
+        assert!(!tree.subtree_has_shadow_roots(sr2_leaf));
+        assert!(!tree.subtree_has_shadow_roots(plain_branch));
+        assert!(!tree.subtree_has_shadow_roots(plain_leaf));
+        assert!(!tree.subtree_has_shadow_roots(sub_b));
+        assert!(!tree.subtree_has_shadow_roots(body_b));
+        assert!(!tree.subtree_has_shadow_roots(b_div));
+
+        // Non-shadow churn (append_child, insert_before, append_child_detached_fast,
+        // splice_fragment_children, set_element_text_single_borrow detach/replace,
+        // and with_node_mut text edits) must keep `ShadowAncestorsCache` valid
+        // and synced with `within_structure_epoch_gen` without rebuilding.
+        let mut detached_out = Vec::new();
+        for i in 0..20 {
+            let item = mk("div");
+            tree.append_child(plain_branch, item);
+            {
+                let inner = tree.inner.borrow();
+                let sac = inner.fast_aux.shadow_anc.borrow();
+                assert!(sac.valid);
+                assert_eq!(sac.wgen, inner.within_structure_epoch_gen);
+            }
+
+            let sib = mk("span");
+            tree.insert_before(item, sib);
+            {
+                let inner = tree.inner.borrow();
+                let sac = inner.fast_aux.shadow_anc.borrow();
+                assert!(sac.valid);
+                assert_eq!(sac.wgen, inner.within_structure_epoch_gen);
+            }
+
+            let fast_child = mk("em");
+            assert!(tree.append_child_detached_fast(plain_branch, fast_child, true));
+            {
+                let inner = tree.inner.borrow();
+                let sac = inner.fast_aux.shadow_anc.borrow();
+                assert!(sac.valid);
+                assert_eq!(sac.wgen, inner.within_structure_epoch_gen);
+            }
+
+            let txt_el = mk("p");
+            let tnode = tree.new_node(NodeData::Text {
+                contents: "init".into(),
+            });
+            tree.append_child(txt_el, tnode);
+            tree.append_child(b_div, txt_el);
+            let _ = tree.set_element_text_single_borrow(
+                txt_el,
+                if i % 2 == 0 { "a" } else { "b" },
+                &|_| true,
+                true,
+                &mut detached_out,
+            );
+            {
+                let inner = tree.inner.borrow();
+                let sac = inner.fast_aux.shadow_anc.borrow();
+                assert!(sac.valid);
+                assert_eq!(sac.wgen, inner.within_structure_epoch_gen);
+            }
+            let cur_tnode = tree.children(txt_el)[0];
+            tree.with_node_mut(cur_tnode, |n| {
+                if let NodeData::Text { contents } = &mut n.data {
+                    *contents = format!("v{i}");
+                }
+            });
+            {
+                let inner = tree.inner.borrow();
+                let sac = inner.fast_aux.shadow_anc.borrow();
+                assert!(sac.valid);
+                assert_eq!(sac.wgen, inner.within_structure_epoch_gen);
+            }
+
+            let frag = tree.new_node(NodeData::DocumentFragment);
+            let fk = mk("b");
+            tree.append_child(frag, fk);
+            assert!(tree.splice_fragment_children(b_div, frag));
+            {
+                let inner = tree.inner.borrow();
+                let sac = inner.fast_aux.shadow_anc.borrow();
+                assert!(sac.valid);
+                assert_eq!(sac.wgen, inner.within_structure_epoch_gen);
+            }
+        }
+        assert!(tree.subtree_has_shadow_roots(sub_a));
+        assert!(!tree.subtree_has_shadow_roots(plain_branch));
+        assert!(!tree.subtree_has_shadow_roots(sub_b));
+
+        // Unhooked `materialize_and_replace_children_fast` detaching a shadow host
+        // followed immediately by a plain `append_child` must NOT falsely advance cache.
+        let mut mat_nodes = Vec::new();
+        let mut mat_ids = Vec::new();
+        let mut mat_tops = Vec::new();
+        assert!(tree.materialize_and_replace_children_fast(
+            pane,
+            &mut mat_nodes,
+            &mut mat_ids,
+            &mut mat_tops,
+            0,
+            false,
+            false,
+            true,
+            None,
+        ));
+        let decoy = mk("div");
+        tree.append_child(plain_branch, decoy);
+        assert!(
+            !tree.subtree_has_shadow_roots(sub_a),
+            "unhooked materialize_and_replace detaching host1 must invalidate shadow cache"
+        );
+        assert!(!tree.subtree_has_shadow_roots(pane));
+        assert!(tree.subtree_has_shadow_roots(host1));
+        tree.append_child(pane, host1);
+        assert!(tree.subtree_has_shadow_roots(sub_a));
+        assert!(tree.subtree_has_shadow_roots(pane));
+
+        // Moving `pane` (which contains `host1`) into `sub_b` must immediately flip both!
+        tree.detach(pane);
+        assert!(!tree.subtree_has_shadow_roots(sub_a));
+        assert!(tree.subtree_has_shadow_roots(pane));
+        tree.append_child(body_b, pane);
+        assert!(!tree.subtree_has_shadow_roots(sub_a));
+        assert!(tree.subtree_has_shadow_roots(sub_b));
+        assert!(tree.subtree_has_shadow_roots(body_b));
+
+        // Cloning a clonable shadow host creates a detached shadow root and invalidates via shadow_count.
+        tree.set_shadow_root_flags(
+            sr1,
+            ShadowRootFlags {
+                clonable: true,
+                ..Default::default()
+            },
+        );
+        let cloned_host1 = tree.clone_node(host1, true).unwrap();
+        assert!(tree.subtree_has_shadow_roots(cloned_host1));
+
+        // Removing `cloned_host1` via `remove` invalidates cache cleanly.
+        tree.remove(cloned_host1);
+        assert!(!tree.subtree_has_shadow_roots(cloned_host1));
+        assert!(tree.subtree_has_shadow_roots(sub_b));
+
+        // Detaching `pane` and bulk-freeing it removes both nested shadow roots (`sr1`, `sr2`).
+        tree.detach(pane);
+        assert!(!tree.subtree_has_shadow_roots(sub_b));
+        assert!(tree.subtree_has_shadow_roots(pane));
+        assert!(tree.free_detached_subtrees_bulk(&[pane]));
+        assert_eq!(tree.shadow_root_count(), 0);
+        assert!(!tree.subtree_has_shadow_roots(pane));
+        assert!(!tree.subtree_has_shadow_roots(sub_b));
     }
 }

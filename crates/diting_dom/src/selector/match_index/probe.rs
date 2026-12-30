@@ -166,12 +166,13 @@ impl RuleIndex {
         true
     }
 
-    /// Keep `self.within_wide_cache` coherent across incremental mutations in
+    /// Keep `wide_cache` coherent across incremental mutations in
     /// O(dirty) instead of wiping and re-scanning the entire iframe on every
     /// text edit, unrelated attribute write, or small DOM insertion/removal.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn maintain_within_wide_cache(
-        &mut self,
+        &self,
+        wide_cache: &mut Option<WithinWideCache>,
         tree: &DomTree,
         dirty: &MatchDirty,
         root: NodeId,
@@ -181,7 +182,7 @@ impl RuleIndex {
         attached: &[NodeId],
         is_attached_in_root: impl Fn(&DomTreeInner, NodeId) -> bool,
     ) {
-        let Some(wc_ref) = self.within_wide_cache.as_ref() else {
+        let Some(wc_ref) = wide_cache.as_ref() else {
             return;
         };
         let attr_keys_present =
@@ -194,7 +195,7 @@ impl RuleIndex {
             || has_shadows
             || (attr_keys_present && dirty.elem_zones.is_empty())
         {
-            self.within_wide_cache = None;
+            *wide_cache = None;
             return;
         }
         let (subj_touched, desc_touched) = if attr_keys_present {
@@ -203,7 +204,7 @@ impl RuleIndex {
             (false, false)
         };
         if desc_touched {
-            self.within_wide_cache = None;
+            *wide_cache = None;
             return;
         }
         if purge_seen.is_empty() && attached.is_empty() && !subj_touched {
@@ -221,10 +222,10 @@ impl RuleIndex {
             }
         }
         if to_reprobe.len() > budget {
-            self.within_wide_cache = None;
+            *wide_cache = None;
             return;
         }
-        let mut wc = self.within_wide_cache.take().expect("checked Some");
+        let mut wc = wide_cache.take().expect("checked Some");
         let mut cands: Vec<NodeId> = wc
             .candidate_elems
             .iter()
@@ -250,7 +251,7 @@ impl RuleIndex {
         cands.sort_unstable_by_key(|n| n.index());
         cands.dedup();
         wc.candidate_elems = cands.into_boxed_slice();
-        self.within_wide_cache = Some(wc);
+        *wide_cache = Some(wc);
     }
 }
 
@@ -743,7 +744,6 @@ impl DomTree {
             dup_leader,
             deps,
             invalidation,
-            within_wide_cache: None,
         }
     }
 
@@ -1484,7 +1484,4 @@ pub(crate) struct RuleIndex {
     /// Per-rule rightmost subject key filters for Blink/Servo-style scoped
     /// descendant invalidation inside `Subtree` / `parent_sub` zones.
     pub(super) invalidation: InvalidationTable,
-    /// Cached static candidate elements & `SubBuckets` for repeated `wide`
-    /// rule reprobes in `within.rs` (invalidated on any structural/attr edit).
-    pub(super) within_wide_cache: Option<WithinWideCache>,
 }

@@ -564,6 +564,7 @@ pub fn clear_thread_selector_cache() {
     QUERY_SCRATCH.with(|c| {
         *c.borrow_mut() = None;
     });
+    super::clear_thread_rule_index_cache();
 }
 
 /// Reject pathologically nested selectors (e.g. `:is(:is(...))` × 4000) before

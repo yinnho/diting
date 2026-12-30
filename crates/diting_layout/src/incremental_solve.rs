@@ -31,7 +31,7 @@ use crate::Rect;
 use crate::element_build::build_element_with_flags;
 use crate::image::PersistentImageCache;
 use crate::incremental_solve_helpers::{
-    ImgHydrateCtx, IncrementalStyleOverrides, OofToggleOp, PreservedChildStyle, choose_splice_root,
+    ImgHydrateCtx, IncrementalStyleOverrides, OofToggleOp, PreservedChildStyle,
     collect_composed_subtree_elements, collect_dom_layout_dirty_nodes, compute_style_overrides,
     detect_oof_child_toggles, exceeds_mass_active_dirty_budget, find_icb_oof_insert_idx,
     find_oof_cb_dom, find_strict_ancestor_in, hydrate_subtree_imgs, is_descendant_of_single,
@@ -689,6 +689,7 @@ impl PersistentLayoutSession {
             diting_taffy::tree::NodeId,
             diting_taffy::tree::NodeId,
         )> = Vec::new();
+        let mut new_icb_oofs: Vec<NodeId> = Vec::new();
 
         if let Some(toggles) = oof_toggles {
             verify_spliced_box_unchanged = true;
@@ -744,7 +745,7 @@ impl PersistentLayoutSession {
             // Resolve minimal safe splice roots inside `solved.taffy_tree`.
             let mut splice_roots: Vec<NodeId> = Vec::new();
             for &d in &dirty_nodes {
-                let sr = choose_splice_root(
+                let sr = ext::choose_splice_root_or_icb_oof(
                     tree,
                     styles,
                     solved,
@@ -875,7 +876,7 @@ impl PersistentLayoutSession {
                     PreservedChildStyle::capture(solved.taffy_tree.style(old_tnid).ok()?);
                 let &old_layout = solved.taffy_tree.layout(old_tnid).ok()?;
                 let mut subtree_doms = Vec::new();
-                if !validate_and_collect_splice_doms(
+                if !ext::validate_and_collect_splice_doms_with_icb_oofs(
                     tree,
                     styles,
                     solved,
@@ -886,6 +887,7 @@ impl PersistentLayoutSession {
                     root_id,
                     &mut subtree_doms,
                     &mut reparent_slot_swaps,
+                    &mut new_icb_oofs,
                 ) {
                     return None;
                 }
@@ -944,11 +946,13 @@ impl PersistentLayoutSession {
                 }
             }
             reparent_roots = splice_roots;
+            reparent_roots.extend(new_icb_oofs.iter().copied());
         }
 
         let all_oof_hide = !plans.is_empty()
             && reparent_slot_swaps.is_empty()
             && removed_reparented_oofs.is_empty()
+            && new_icb_oofs.is_empty()
             && plans
                 .iter()
                 .all(|p| matches!(p, SplicePlan::OofHide { .. }));
@@ -1242,6 +1246,19 @@ impl PersistentLayoutSession {
             }
             solved_mut.static_pos.remove(&rm);
             solved_mut.collapsed_edges.remove(&rm);
+        }
+
+        if !ext::attach_new_icb_oofs(
+            tree,
+            solved_mut,
+            &self.dom_to_taffy,
+            icb_node,
+            root_id,
+            &reparent_slot_swaps,
+            &new_icb_oofs,
+            &mut dirty_taffy,
+        ) {
+            return None;
         }
 
         // Pure `OofHide` removes only non-static_pos OOF children: no remaining
@@ -4639,6 +4656,123 @@ mod tests {
         assert!(
             sess.output().dirty_visual_rects.contains(&svg_rect),
             "pure SVG `<rect fill>` edit must emit enclosing <svg> dirty_visual_rect"
+        );
+    }
+
+    #[test]
+    fn perf_dashboard_shadow_root_new_icb_oof_canvas_stays_incremental() {
+        let mut pad = String::new();
+        for i in 0..24 {
+            pad.push_str(&format!("<div style=\"height:10px\">row {i}</div>"));
+        }
+        let html = format!(
+            r#"<!doctype html><html><body style="margin:0">
+            <div id="grid" style="display:block;width:600px">
+                <interactive-time-series-chart id="c1" style="display:block;width:300px;height:120px"></interactive-time-series-chart>
+                <interactive-time-series-chart id="c2" style="display:block;width:300px;height:120px"></interactive-time-series-chart>
+                {pad}
+            </div>
+        </body></html>"#
+        );
+        let tree = parse_html(&html);
+        let c1 = tree.get_element_by_id("c1").unwrap();
+        let c2 = tree.get_element_by_id("c2").unwrap();
+        let sr1 = tree.attach_shadow_root(c1, ShadowRootMode::Open).unwrap();
+        let sr2 = tree.attach_shadow_root(c2, ShadowRootMode::Open).unwrap();
+        let d1 = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.set_attribute_noted(d1, "style", "width:200px;height:40px");
+        tree.append_child(sr1, d1);
+        let d2 = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.set_attribute_noted(d2, "style", "width:200px;height:40px");
+        tree.append_child(sr2, d2);
+
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full("", vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        let mut sess = PersistentLayoutSession::new(None);
+
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(3101),
+            "init",
+        );
+
+        // Case 1 (Perf-Dashboard dirty=1): append definite-inset absolute <canvas> directly to sr1.
+        let canvas1 = tree.new_plain_html_element(LocalName::from("canvas"), false);
+        tree.set_attribute_noted(canvas1, "width", "220");
+        tree.set_attribute_noted(canvas1, "height", "80");
+        tree.set_attribute_noted(
+            canvas1,
+            "style",
+            "display:block;position:absolute;left:0px;top:0px",
+        );
+        tree.append_child(sr1, canvas1);
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(3101),
+            "append-canvas1",
+        );
+        assert!(
+            sess.last_used_incremental_solve(),
+            "appending definite-inset ICB OOF <canvas> into ShadowRoot must stay incremental"
+        );
+
+        // Case 2 (Perf-Dashboard batch): append canvas2 into sr2 AND mutate sibling divs.
+        let canvas2 = tree.new_plain_html_element(LocalName::from("canvas"), false);
+        tree.set_attribute_noted(canvas2, "width", "180");
+        tree.set_attribute_noted(canvas2, "height", "60");
+        tree.set_attribute_noted(
+            canvas2,
+            "style",
+            "display:block;position:absolute;left:12px;top:24px",
+        );
+        tree.append_child(sr2, canvas2);
+        let extra = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.set_attribute_noted(extra, "style", "width:100px;height:20px");
+        tree.append_child(sr2, extra);
+        tree.set_attribute_noted(d1, "style", "width:210px;height:40px");
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(3101),
+            "batch-canvas2",
+        );
+        assert!(
+            sess.last_used_incremental_solve(),
+            "batch append of shadow-root ICB OOF <canvas> + sibling edits must stay incremental"
+        );
+
+        // Case 3: remove canvas1 from sr1 and verify exact cold parity.
+        tree.remove(canvas1);
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(3101),
+            "remove-canvas1",
         );
     }
 }

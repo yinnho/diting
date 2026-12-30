@@ -1,20 +1,338 @@
-//! Full `Arc`-shared cascade walk and delta diff for [`StyleTree`].
+//! Full `Arc`-shared cascade walk, compact unique-selector rule mapping,
+//! persistent `StyleShareCache` LRU, and delta diff for [`StyleTree`].
 //!
 //! Used on cold frames, stylesheet/environment changes, CSS counters/quotes,
 //! active CSS transitions/custom-property animations, or when an incremental
 //! dirty walk exceeds its visit budget.
 
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use diting_css::{ComputedStyle, ParsedRule};
 use diting_dom::tree::{DIRTY_LAYOUT_MASK, DIRTY_STYLE_MASK, DomTree, Node, NodeId};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
-use crate::cascade_walk::{CascadeBucketStorage, CascadeWalkCtx, build_cascade_buckets, visit};
+use crate::cascade_walk::{
+    CascadeBucketStorage, CascadeWalkCtx, StyleShareCache, StyleSink, visit_with_share_cache,
+};
 use crate::counters::CounterState;
-use crate::style_memo;
+use crate::style_memo::{self, CachedNodeBuckets};
 use crate::style_tree::{SharedStyleMap, StyleNodeMeta, StyleTree};
-use crate::style_tree_hash::{inspect_style_node_flags, style_inherited_hash};
+use crate::style_tree_hash::{
+    contains_inherit_ascii_ci, content_is_element_independent, is_css_inherited_prop,
+    is_pure_childless_fixed_cb_toggle, resolve_inc_pseudo, scan_sheet_features,
+    style_inherited_hash, synth_css_key,
+};
+
+const COMPACT_CSS_KEY_SALT: u64 = 0x434f_4d50_4143_5431;
+const IFRAME_SHARE_LRU_CAP: usize = 24;
+
+type CachedCanonHashes = Vec<Option<(u64, u64, bool)>>;
+
+/// Pure-function environment key for reusing a [`StyleShareCache`] across
+/// frames or identical-stylesheet iframes.
+#[derive(Clone, PartialEq)]
+pub(super) struct ShareCacheEnvKey {
+    rules_len: usize,
+    rules_fp: (u64, u64),
+    viewport_bits: (u32, u32),
+    registry: diting_css::props::RegistrySnapshot,
+    quirks: bool,
+}
+
+thread_local! {
+    static IFRAME_SHARE_CACHE_LRU: RefCell<Vec<(ShareCacheEnvKey, StyleShareCache, CachedCanonHashes)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn clear_thread_iframe_share_cache() {
+    IFRAME_SHARE_CACHE_LRU.with(|c| c.borrow_mut().clear());
+}
+
+fn take_iframe_share_cache(key: &ShareCacheEnvKey) -> Option<(StyleShareCache, CachedCanonHashes)> {
+    IFRAME_SHARE_CACHE_LRU.with(|c| {
+        let mut v = c.borrow_mut();
+        v.iter().position(|(k, _, _)| k == key).map(|pos| {
+            let (_, sc, ch) = v.remove(pos);
+            (sc, ch)
+        })
+    })
+}
+
+pub(super) fn put_iframe_share_cache(
+    key: ShareCacheEnvKey,
+    sc: StyleShareCache,
+    ch: CachedCanonHashes,
+) {
+    IFRAME_SHARE_CACHE_LRU.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some(pos) = v.iter().position(|(k, _, _)| k == &key) {
+            v.remove(pos);
+        } else if v.len() >= IFRAME_SHARE_LRU_CAP {
+            v.remove(0);
+        }
+        v.push((key, sc, ch));
+    });
+}
+
+fn compute_rules_env_fp(
+    rules: &[ParsedRule],
+    rule_hashes: &[(u64, u64)],
+    layer_ranks: &[u32],
+) -> (u64, u64) {
+    let mut h1 = FxHasher::with_seed(0x7363_656e_765f_3131usize);
+    let mut h2 = FxHasher::with_seed(0x9e37_79b9_7f4a_7c15usize);
+    rules.len().hash(&mut h1);
+    rules.len().hash(&mut h2);
+    for ((r, &(a, b)), &lr) in rules.iter().zip(rule_hashes).zip(layer_ranks) {
+        a.hash(&mut h1);
+        b.hash(&mut h1);
+        lr.hash(&mut h1);
+        r.base_url.as_deref().hash(&mut h1);
+
+        b.hash(&mut h2);
+        lr.hash(&mut h2);
+        a.hash(&mut h2);
+        if let Some(u) = r.base_url.as_deref() {
+            u.len().hash(&mut h2);
+            u.hash(&mut h2);
+        } else {
+            0u8.hash(&mut h2);
+        }
+    }
+    (h1.finish(), h2.finish())
+}
+
+/// True when `v` contains a CSS `url(...)` whose target is relative (i.e. NOT
+/// `data:`, `http://`, `https://`, `#`, or `about:`), meaning resolution could
+/// depend on `current_doc_base_url()`.
+fn value_has_relative_url(v: &str) -> bool {
+    let bytes = v.as_bytes();
+    if bytes.len() < 5 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
+            let mut rest = v[i + 4..].trim_start();
+            if let Some(stripped) = rest.strip_prefix('"').or_else(|| rest.strip_prefix('\'')) {
+                rest = stripped.trim_start();
+            }
+            if !rest.is_empty() && !rest.starts_with(')') {
+                let b = rest.as_bytes();
+                let is_abs = b.starts_with(b"#")
+                    || (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"data:"))
+                    || (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+                    || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+                    || (b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"about:"));
+                if !is_abs {
+                    return true;
+                }
+            }
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Compact unique-selector mapping over a stylesheet's `ParsedRule` slice:
+/// 1. Suppresses strictly shadowed byte-identical rules `(selector, decls, layer, base_url)`
+///    and empty-declaration rules (`parsed_decls().is_empty()`).
+/// 2. Collapses multiple surviving rules sharing the exact same `selector` string
+///    into one selector-matching slot `ci` while expanding back to exact ascending
+///    original rule indices `ri` during bucket build and incremental patching.
+#[derive(Default)]
+pub(crate) struct CompactRuleMap {
+    pub(crate) unique_rep_rules: Box<[usize]>,
+    pub(crate) rule_to_compact: Box<[u32]>,
+    pub(crate) group_offsets: Box<[u32]>,
+    pub(crate) group_rules: Box<[usize]>,
+    pub(crate) is_identity: bool,
+}
+
+pub(super) struct CompactSheetFeatures {
+    pub(super) has_explicit_inherit: bool,
+    pub(super) has_custom_inherit: bool,
+    pub(super) has_relative_url: bool,
+}
+
+impl CompactRuleMap {
+    pub(super) fn build(
+        rules: &[ParsedRule],
+        rule_hashes: &[(u64, u64)],
+    ) -> (Self, CompactSheetFeatures) {
+        let n = rules.len();
+        if n == 0 {
+            let (has_explicit_inherit, has_custom_inherit, _) = scan_sheet_features(rules);
+            return (
+                Self {
+                    is_identity: true,
+                    ..Self::default()
+                },
+                CompactSheetFeatures {
+                    has_explicit_inherit,
+                    has_custom_inherit,
+                    has_relative_url: false,
+                },
+            );
+        }
+        type SeenRuleKey<'a> = (&'a str, (u64, u64), u32, Option<&'a str>);
+        let mut suppressed = vec![false; n];
+        let mut seen: FxHashMap<SeenRuleKey<'_>, usize> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
+        for (ri, r) in rules.iter().enumerate().rev() {
+            if r.parsed_decls().is_empty() {
+                suppressed[ri] = true;
+                continue;
+            }
+            let k = (
+                r.selector.as_str(),
+                rule_hashes[ri],
+                r.layer,
+                r.base_url.as_deref(),
+            );
+            if let Some(&prev) = seen.get(&k)
+                && rules[prev].declarations == r.declarations
+            {
+                suppressed[ri] = true;
+            } else {
+                seen.entry(k).or_insert(ri);
+            }
+        }
+        let mut has_explicit_inherit = false;
+        let mut has_custom_inherit = false;
+        let mut has_relative_url = false;
+        let mut sel_to_ci: FxHashMap<&str, u32> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
+        let mut unique_rep_rules: Vec<usize> = Vec::with_capacity(n);
+        let mut group_counts: Vec<u32> = Vec::with_capacity(n);
+        let mut rule_to_compact = vec![u32::MAX; n];
+        let mut surviving_total = 0usize;
+
+        for (ri, r) in rules.iter().enumerate() {
+            if suppressed[ri] {
+                continue;
+            }
+            surviving_total += 1;
+            let ci = match sel_to_ci.get(r.selector.as_str()) {
+                Some(&existing) => {
+                    group_counts[existing as usize] += 1;
+                    existing
+                }
+                None => {
+                    let next = unique_rep_rules.len() as u32;
+                    sel_to_ci.insert(r.selector.as_str(), next);
+                    unique_rep_rules.push(ri);
+                    group_counts.push(1);
+                    next
+                }
+            };
+            rule_to_compact[ri] = ci;
+
+            if !(has_explicit_inherit && has_custom_inherit && has_relative_url) {
+                for d in r.parsed_decls() {
+                    if !d.is_custom {
+                        let name = d.name.as_str();
+                        if !has_explicit_inherit
+                            && !is_css_inherited_prop(name)
+                            && contains_inherit_ascii_ci(&d.value)
+                        {
+                            has_explicit_inherit = true;
+                        }
+                        if !has_relative_url
+                            && matches!(name, "background" | "background-image" | "mask-image")
+                            && value_has_relative_url(&d.value)
+                        {
+                            has_relative_url = true;
+                        }
+                    } else {
+                        if !has_custom_inherit && contains_inherit_ascii_ci(&d.value) {
+                            has_explicit_inherit = true;
+                            has_custom_inherit = true;
+                        }
+                        if !has_relative_url && value_has_relative_url(&d.value) {
+                            has_relative_url = true;
+                        }
+                    }
+                    if has_explicit_inherit && has_custom_inherit && has_relative_url {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let is_identity = unique_rep_rules.len() == n;
+        let (group_offsets, group_rules) = if is_identity {
+            (Box::default(), Box::default())
+        } else {
+            let ulen = unique_rep_rules.len();
+            let mut offsets = vec![0u32; ulen + 1];
+            for i in 0..ulen {
+                offsets[i + 1] = offsets[i] + group_counts[i];
+            }
+            let mut cursor = offsets[..ulen].to_vec();
+            let mut flat = vec![0usize; surviving_total];
+            for (ri, &ci) in rule_to_compact.iter().enumerate() {
+                if ci != u32::MAX {
+                    let c = ci as usize;
+                    let at = cursor[c] as usize;
+                    flat[at] = ri;
+                    cursor[c] = (at + 1) as u32;
+                }
+            }
+            (offsets.into_boxed_slice(), flat.into_boxed_slice())
+        };
+        (
+            Self {
+                unique_rep_rules: unique_rep_rules.into_boxed_slice(),
+                rule_to_compact: rule_to_compact.into_boxed_slice(),
+                group_offsets,
+                group_rules,
+                is_identity,
+            },
+            CompactSheetFeatures {
+                has_explicit_inherit,
+                has_custom_inherit,
+                has_relative_url,
+            },
+        )
+    }
+
+    #[inline]
+    pub(crate) fn match_selectors<'a>(&self, rules: &'a [ParsedRule]) -> Vec<&'a str> {
+        if self.is_identity {
+            rules.iter().map(|r| r.selector.as_str()).collect()
+        } else {
+            self.unique_rep_rules
+                .iter()
+                .map(|&ri| rules[ri].selector.as_str())
+                .collect()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn match_css_key(&self, effective_css_key: u64) -> u64 {
+        if self.is_identity {
+            effective_css_key
+        } else {
+            let s = effective_css_key ^ COMPACT_CSS_KEY_SALT;
+            if s == 0 { 1 } else { s }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rule_to_compact_opt(&self) -> Option<&[u32]> {
+        (!self.is_identity).then_some(&self.rule_to_compact)
+    }
+
+    #[inline]
+    pub(crate) fn group_for(&self, ci: usize) -> &[usize] {
+        &self.group_rules[self.group_offsets[ci] as usize..self.group_offsets[ci + 1] as usize]
+    }
+}
 
 #[inline]
 fn is_checkable_input_node(n: &Node) -> bool {
@@ -27,7 +345,7 @@ fn is_checkable_input_node(n: &Node) -> bool {
         })
 }
 
-fn style_uses_counters_or_quotes(cs: &ComputedStyle) -> bool {
+pub(super) fn style_uses_counters_or_quotes(cs: &ComputedStyle) -> bool {
     if !cs.counter_reset.is_empty() || !cs.counter_increment.is_empty() || cs.quotes.is_some() {
         return true;
     }
@@ -49,7 +367,443 @@ fn style_uses_counters_or_quotes(cs: &ComputedStyle) -> bool {
     false
 }
 
+#[inline]
+pub(super) fn lookup_or_compute_hashes(
+    cs: &Arc<ComputedStyle>,
+    canon_sid: u32,
+    canon_hashes: &mut Vec<Option<(u64, u64, bool)>>,
+    arc_hashes: &mut FxHashMap<usize, (u64, u64, bool)>,
+) -> (u64, u64, bool) {
+    if canon_sid != 0 && cs.pseudos.is_none() && cs.zoom_accum == 1.0 && cs.animation.is_none() {
+        let idx = canon_sid as usize;
+        if idx >= canon_hashes.len() {
+            canon_hashes.resize(idx + 1, None);
+        }
+        if let Some(hit) = canon_hashes[idx] {
+            return hit;
+        }
+        let val = (
+            style_memo::style_layout_fields_hash(cs),
+            style_inherited_hash(cs),
+            style_uses_counters_or_quotes(cs),
+        );
+        canon_hashes[idx] = Some(val);
+        return val;
+    }
+    let ptr_key = Arc::as_ptr(cs) as usize;
+    *arc_hashes.entry(ptr_key).or_insert_with(|| {
+        (
+            style_memo::style_layout_fields_hash(cs),
+            style_inherited_hash(cs),
+            style_uses_counters_or_quotes(cs),
+        )
+    })
+}
+
+/// Resolve one walk-independent `::before` / `::after` pseudo-element during
+/// incremental style recalculation, reusing `share_cache` for canonical hosts.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_inc_pseudo_cached(
+    tree: &DomTree,
+    nid: NodeId,
+    rules: &[ParsedRule],
+    bucket: &[(usize, u32)],
+    pseudo_content_rule: &[bool],
+    host: &ComputedStyle,
+    root_fs: f32,
+    viewport: (f32, f32),
+    kind: usize,
+    host_share_id: Option<u64>,
+    share_cache: &mut StyleShareCache,
+) -> Result<(Option<Arc<ComputedStyle>>, bool), ()> {
+    if bucket.is_empty()
+        || !bucket
+            .iter()
+            .any(|&(ri, _)| pseudo_content_rule.get(ri).copied().unwrap_or(false))
+    {
+        return Ok((None, true));
+    }
+    let canon_host = host_share_id.filter(|&id| StyleShareCache::is_canonical_id(id));
+    if let Some(sid) = canon_host
+        && let Some(hit) = share_cache.lookup_pseudo(sid, kind, root_fs.to_bits(), bucket)
+    {
+        return Ok((hit, true));
+    }
+    let resolved = resolve_inc_pseudo(
+        tree,
+        nid,
+        rules,
+        bucket,
+        pseudo_content_rule,
+        host,
+        root_fs,
+        viewport,
+    )?;
+    let elem_indep = resolved
+        .as_ref()
+        .and_then(|p| p.content.as_ref())
+        .is_none_or(content_is_element_independent);
+    let arc_opt = resolved.map(Arc::new);
+    if let Some(sid) = canon_host
+        && elem_indep
+    {
+        let backed = share_cache.insert_pseudo(
+            sid,
+            kind,
+            root_fs.to_bits(),
+            bucket,
+            arc_opt.as_ref().map(Arc::clone),
+        );
+        return Ok((arc_opt, backed));
+    }
+    Ok((arc_opt, false))
+}
+
+/// Cached variant of `is_pure_childless_fixed_cb_toggle` avoiding two 1.7 KB
+/// `ComputedStyle` clones per toggle for canonical shared style pairs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_pure_fixed_cb_toggle_cached(
+    tree: &DomTree,
+    has_shadows: bool,
+    nid: NodeId,
+    old_cs: &Arc<ComputedStyle>,
+    new_cs: &Arc<ComputedStyle>,
+    old_meta: &StyleNodeMeta,
+    new_canon_sid: u32,
+    new_has_pseudo: bool,
+    new_zoomed: bool,
+    fixed_cb_cache: &mut FxHashMap<(u32, u32), bool>,
+) -> bool {
+    let cache_key = (old_meta.share_id != 0
+        && new_canon_sid != 0
+        && !old_meta.has_pseudo
+        && !new_has_pseudo
+        && old_meta.zoom_accum_bits == 1.0f32.to_bits()
+        && !new_zoomed
+        && old_cs.animation.is_none()
+        && new_cs.animation.is_none())
+    .then_some((old_meta.share_id, new_canon_sid));
+    let Some(k) = cache_key else {
+        return is_pure_childless_fixed_cb_toggle(tree, has_shadows, nid, old_cs, new_cs);
+    };
+    if old_cs.creates_fixed_containing_block() == new_cs.creates_fixed_containing_block() {
+        return false;
+    }
+    {
+        let view = tree.read_view();
+        if has_shadows && view.shadow_root(nid).is_some() {
+            return false;
+        }
+        let Some(node) = view.get(nid) else {
+            return false;
+        };
+        let mut c = node.first_child;
+        let mut steps = 0usize;
+        while let Some(cid) = c {
+            steps += 1;
+            if steps > 64 {
+                return false;
+            }
+            let Some(cn) = view.get(cid) else {
+                return false;
+            };
+            if cn.is_element() {
+                return false;
+            }
+            c = cn.next_sibling;
+        }
+    }
+    if let Some(&hit) = fixed_cb_cache.get(&k) {
+        return hit;
+    }
+    let mut a = (**old_cs).clone();
+    let mut b = (**new_cs).clone();
+    a.strip_paint_for_solve_eq();
+    b.strip_paint_for_solve_eq();
+    a.transform = None;
+    b.transform = None;
+    let eq = a == b;
+    if fixed_cb_cache.len() < 256 {
+        fixed_cb_cache.insert(k, eq);
+    }
+    eq
+}
+
+/// Single-pass cold-build `StyleSink` populating `StyleTree`'s maps, meta,
+/// deltas, and flags directly during `cascade_walk::visit_with_share_cache`.
+struct ColdStyleSink<'a> {
+    styles: &'a mut SharedStyleMap,
+    meta: &'a mut FxHashMap<NodeId, StyleNodeMeta>,
+    slot_to_node: &'a mut FxHashMap<u32, NodeId>,
+    pseudo_nodes: &'a mut FxHashSet<NodeId>,
+    animated_nodes: &'a mut FxHashSet<NodeId>,
+    always_check_nodes: &'a mut Vec<NodeId>,
+    dirty_layout_nodes: &'a mut Vec<NodeId>,
+    dirty_paint_nodes: &'a mut Vec<NodeId>,
+    canon_hashes: &'a mut Vec<Option<(u64, u64, bool)>>,
+    arc_hashes: FxHashMap<usize, (u64, u64, bool)>,
+    run_gen: u32,
+    has_shadows: bool,
+    cache_persisted: bool,
+    has_anim: bool,
+    has_inline_inherit: bool,
+    tree_has_inline_url: bool,
+    tree_has_counters_or_quotes: bool,
+    tree_has_slots: bool,
+}
+
+impl StyleSink for ColdStyleSink<'_> {
+    const NEEDS_META: bool = true;
+
+    fn with_capacity(_cap: usize) -> Self {
+        unreachable!("ColdStyleSink is constructed directly")
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.styles.len()
+    }
+
+    #[inline]
+    fn get_style(&self, id: NodeId) -> Option<&ComputedStyle> {
+        self.styles.get(&id).map(Arc::as_ref)
+    }
+
+    #[inline]
+    fn insert_arc(&mut self, id: NodeId, style: Arc<ComputedStyle>) {
+        self.styles.insert(id, style);
+    }
+
+    #[inline]
+    fn insert_arc_meta(
+        &mut self,
+        nid: NodeId,
+        cs: Arc<ComputedStyle>,
+        raw_share_id: u64,
+        inherit_face: Option<(u64, bool)>,
+        child_root_fs: f32,
+        attr_rev: u32,
+        node_flags: u8,
+    ) {
+        if cs.animation.is_some() {
+            self.has_anim = true;
+            self.animated_nodes.insert(nid);
+        }
+        let is_uncacheable = (node_flags & 1) != 0;
+        let has_inline_inherit = (node_flags & 2) != 0;
+        if self.has_shadows && (node_flags & 4) != 0 {
+            self.tree_has_slots = true;
+        }
+        if (node_flags & 8) != 0 {
+            self.tree_has_inline_url = true;
+        }
+        if has_inline_inherit {
+            self.has_inline_inherit = true;
+        }
+        if is_uncacheable {
+            self.always_check_nodes.push(nid);
+        }
+        let canon_sid = if self.cache_persisted && StyleShareCache::is_canonical_id(raw_share_id) {
+            raw_share_id as u32
+        } else {
+            0
+        };
+        let (inherit_face_id, inherit_face_var) = if self.cache_persisted {
+            inherit_face.unwrap_or((0, false))
+        } else {
+            (0, false)
+        };
+        let (layout_hash, inherited_hash, uses_cq) =
+            lookup_or_compute_hashes(&cs, canon_sid, self.canon_hashes, &mut self.arc_hashes);
+        if uses_cq {
+            self.tree_has_counters_or_quotes = true;
+        }
+        let has_pseudo = cs.pseudos.is_some();
+        if has_pseudo {
+            self.pseudo_nodes.insert(nid);
+        }
+        let zoom_accum_bits = cs.zoom_accum.to_bits();
+        self.dirty_layout_nodes.push(nid);
+        self.dirty_paint_nodes.push(nid);
+        self.slot_to_node.insert(nid.index() as u32, nid);
+        self.meta.insert(
+            nid,
+            StyleNodeMeta {
+                layout_hash,
+                inherited_hash,
+                child_root_fs_bits: child_root_fs.to_bits(),
+                zoom_accum_bits,
+                attr_rev,
+                nid_raw: nid.raw(),
+                has_pseudo,
+                is_uncacheable,
+                has_inline_inherit,
+                last_seen: self.run_gen,
+                share_id: canon_sid,
+                inherit_face_id,
+                inherit_face_var,
+            },
+        );
+        self.styles.insert(nid, cs);
+    }
+
+    fn apply_transitions(
+        &mut self,
+        _transitions: &[diting_css::CssTransition],
+        _css_time: Option<f64>,
+    ) {
+    }
+}
+
+/// DFS-order warm sink retaining per-node `(share_id, inherit_face, child_root_fs, attr_rev, flags)`
+/// for zero-rescan diffing against previous `StyleTree` state.
+struct WarmMetaSink {
+    styles: SharedStyleMap,
+    entries: Vec<(NodeId, u32, u64, bool, u32, u32, u8)>,
+    cache_persisted: bool,
+}
+
+impl StyleSink for WarmMetaSink {
+    const NEEDS_META: bool = true;
+
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            styles: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            entries: Vec::with_capacity(cap),
+            cache_persisted: false,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.styles.len()
+    }
+
+    #[inline]
+    fn get_style(&self, id: NodeId) -> Option<&ComputedStyle> {
+        self.styles.get(&id).map(Arc::as_ref)
+    }
+
+    #[inline]
+    fn insert_arc(&mut self, id: NodeId, style: Arc<ComputedStyle>) {
+        self.styles.insert(id, style);
+    }
+
+    #[inline]
+    fn insert_arc_meta(
+        &mut self,
+        nid: NodeId,
+        cs: Arc<ComputedStyle>,
+        raw_share_id: u64,
+        inherit_face: Option<(u64, bool)>,
+        child_root_fs: f32,
+        attr_rev: u32,
+        node_flags: u8,
+    ) {
+        let canon_sid = if self.cache_persisted && StyleShareCache::is_canonical_id(raw_share_id) {
+            raw_share_id as u32
+        } else {
+            0
+        };
+        let (iface_id, iface_var) = if self.cache_persisted {
+            inherit_face.unwrap_or((0, false))
+        } else {
+            (0, false)
+        };
+        self.entries.push((
+            nid,
+            canon_sid,
+            iface_id,
+            iface_var,
+            child_root_fs.to_bits(),
+            attr_rev,
+            node_flags,
+        ));
+        self.styles.insert(nid, cs);
+    }
+
+    fn apply_transitions(
+        &mut self,
+        transitions: &[diting_css::CssTransition],
+        css_time: Option<f64>,
+    ) {
+        self.styles.apply_transitions(transitions, css_time);
+    }
+}
+
 impl StyleTree {
+    pub(super) fn return_share_cache_to_lru(&mut self) {
+        if let (Some(env), Some(sc)) = (self.share_cache_env.take(), self.share_cache.take()) {
+            let ch = std::mem::take(&mut self.canon_hashes);
+            if self.within_root.is_some()
+                && !self.sheet_has_relative_url
+                && !self.tree_has_inline_url
+            {
+                put_iframe_share_cache(env, sc, ch);
+            }
+        } else {
+            self.share_cache = None;
+            self.share_cache_env = None;
+            self.canon_hashes.clear();
+        }
+        self.fixed_cb_cache.clear();
+    }
+
+    pub(super) fn refresh_sheet_metadata(
+        &mut self,
+        rules: &[ParsedRule],
+        css_key: Option<u64>,
+        registry: diting_css::props::RegistrySnapshot,
+        viewport_bits: (u32, u32),
+        quirks: bool,
+    ) {
+        self.return_share_cache_to_lru();
+        let rule_hashes: Vec<(u64, u64)> = rules.iter().map(style_memo::rule_fingerprint).collect();
+        let layer_ranks = diting_css::rule_layer_ranks(rules);
+        let eff_key = css_key
+            .filter(|&k| k != 0)
+            .unwrap_or_else(|| synth_css_key(&rule_hashes, &layer_ranks));
+        let (compact_map, features) = CompactRuleMap::build(rules, &rule_hashes);
+        let env_key = if !features.has_relative_url {
+            let rules_fp = compute_rules_env_fp(rules, &rule_hashes, &layer_ranks);
+            Some(ShareCacheEnvKey {
+                rules_len: rules.len(),
+                rules_fp,
+                viewport_bits,
+                registry: registry.clone(),
+                quirks,
+            })
+        } else {
+            None
+        };
+        if let Some(ref ek) = env_key {
+            if self.within_root.is_some()
+                && let Some((sc, ch)) = take_iframe_share_cache(ek)
+            {
+                self.share_cache = Some(sc);
+                self.canon_hashes = ch;
+            } else {
+                self.share_cache = Some(StyleShareCache::new());
+            }
+            self.share_cache_env = env_key;
+        }
+        self.rule_hashes = rule_hashes;
+        self.layer_ranks = layer_ranks;
+        self.rules_len = rules.len();
+        self.css_key = css_key;
+        self.effective_css_key = eff_key;
+        self.compact_map = compact_map;
+        self.sheet_has_explicit_inherit = features.has_explicit_inherit;
+        self.sheet_has_custom_inherit = features.has_custom_inherit;
+        self.sheet_has_relative_url = features.has_relative_url;
+        self.tree_has_inline_url = false;
+        self.tree_has_counters_or_quotes = false;
+        self.tree_has_slots = false;
+        self.registry = registry;
+        self.viewport_bits = viewport_bits;
+        self.buckets = None;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn recalc_full_shared(
         &mut self,
@@ -63,17 +817,33 @@ impl StyleTree {
         anim_custom: Option<&crate::cascade::AnimCustomOverrides>,
         has_shadows: bool,
     ) -> &SharedStyleMap {
-        let eff_key = self.effective_css_key;
-        let built = build_cascade_buckets(
-            tree,
+        let match_sels = self.compact_map.match_selectors(rules);
+        let match_key = self.compact_map.match_css_key(self.effective_css_key);
+        let (sets, _, new_rev, _) = match self.within_root {
+            None => tree.rule_match_sets_incremental_patched(
+                &match_sels,
+                match_key,
+                has_shadows,
+                |_, _, _, _| {},
+            ),
+            Some(root) => tree.rule_match_sets_within_incremental_patched(
+                &match_sels,
+                root,
+                match_key,
+                |_, _, _, _| {},
+            ),
+        };
+        let built = CachedNodeBuckets::build_from_sets_mapped(
+            match_key,
             rules,
-            self.within_root,
-            None,
-            &[],
-            Some(eff_key),
-            None,
+            new_rev,
+            &sets,
+            self.compact_map.rule_to_compact_opt(),
         );
-        let storage = built.storage;
+        let storage = match self.within_root {
+            None => CascadeBucketStorage::Cached(built),
+            Some(r) => CascadeBucketStorage::CachedIframe(r, built),
+        };
         self.run_full_walk_with_storage(
             tree,
             rules,
@@ -155,8 +925,6 @@ impl StyleTree {
             styles_trace: false,
             anim_custom,
         };
-        // `StyleTree` persists its own `styles`, `meta`, and `buckets`; skip
-        // redundant `StyleMemo` recording and clear any stale legacy digest.
         let mut memo: Option<style_memo::MemoRun> = None;
 
         let est_nodes = match &storage {
@@ -166,48 +934,383 @@ impl StyleTree {
             CascadeBucketStorage::Csr { .. } => 64,
         };
         let init_cap = self.styles.len().max(est_nodes);
-        let mut fresh: SharedStyleMap =
-            FxHashMap::with_capacity_and_hasher(init_cap, Default::default());
-        let mut counters = CounterState::default();
         let root_nodes: Vec<NodeId> = match self.within_root {
             Some(root) if tree.with_node(root, |n| n.is_element()).unwrap_or(false) => vec![root],
             Some(root) => tree.children(root),
             None => tree.children(tree.document()),
         };
-        for &node in &root_nodes {
-            visit(
-                &walk_ctx,
-                node,
-                None,
-                diting_css::DEFAULT_ROOT_FONT_SIZE,
-                &mut fresh,
-                &mut counters,
-                0,
-                1.0,
-                &mut memo,
-                Some(style_memo::ROOT_PARENT),
-            );
+
+        let cache_persisted = anim_custom.is_none() && self.share_cache_env.is_some();
+        let mut share_cache = if cache_persisted {
+            self.share_cache.take().unwrap_or_else(StyleShareCache::new)
+        } else {
+            StyleShareCache::new()
+        };
+
+        self.always_check_nodes.clear();
+        self.pseudo_nodes.clear();
+        self.animated_nodes.clear();
+        self.has_inline_inherit = false;
+        self.tree_has_inline_url = false;
+
+        let mut counters = CounterState::default();
+        let mut has_anim = false;
+        let mut tree_has_counters_or_quotes = false;
+        let mut tree_has_slots = false;
+
+        if !had_previous && transitions.is_empty() {
+            self.styles.clear();
+            self.meta.clear();
+            self.slot_to_node.clear();
+            self.styles.reserve(init_cap);
+            self.meta.reserve(init_cap);
+            self.slot_to_node.reserve(init_cap);
+            self.dirty_layout_nodes.reserve(init_cap);
+            self.dirty_paint_nodes.reserve(init_cap);
+            let mut sink = ColdStyleSink {
+                styles: &mut self.styles,
+                meta: &mut self.meta,
+                slot_to_node: &mut self.slot_to_node,
+                pseudo_nodes: &mut self.pseudo_nodes,
+                animated_nodes: &mut self.animated_nodes,
+                always_check_nodes: &mut self.always_check_nodes,
+                dirty_layout_nodes: &mut self.dirty_layout_nodes,
+                dirty_paint_nodes: &mut self.dirty_paint_nodes,
+                canon_hashes: &mut self.canon_hashes,
+                arc_hashes: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+                run_gen,
+                has_shadows,
+                cache_persisted,
+                has_anim: false,
+                has_inline_inherit: false,
+                tree_has_inline_url: false,
+                tree_has_counters_or_quotes: false,
+                tree_has_slots: false,
+            };
+            for &node in &root_nodes {
+                visit_with_share_cache(
+                    &walk_ctx,
+                    node,
+                    None,
+                    diting_css::DEFAULT_ROOT_FONT_SIZE,
+                    &mut sink,
+                    &mut counters,
+                    0,
+                    1.0,
+                    &mut memo,
+                    Some(style_memo::ROOT_PARENT),
+                    &mut share_cache,
+                );
+            }
+            has_anim = sink.has_anim;
+            self.has_inline_inherit = sink.has_inline_inherit;
+            self.tree_has_inline_url = sink.tree_has_inline_url;
+            tree_has_counters_or_quotes = sink.tree_has_counters_or_quotes;
+            tree_has_slots = sink.tree_has_slots;
+        } else {
+            let mut sink = WarmMetaSink {
+                styles: FxHashMap::with_capacity_and_hasher(init_cap, Default::default()),
+                entries: Vec::with_capacity(init_cap),
+                cache_persisted,
+            };
+            for &node in &root_nodes {
+                visit_with_share_cache(
+                    &walk_ctx,
+                    node,
+                    None,
+                    diting_css::DEFAULT_ROOT_FONT_SIZE,
+                    &mut sink,
+                    &mut counters,
+                    0,
+                    1.0,
+                    &mut memo,
+                    Some(style_memo::ROOT_PARENT),
+                    &mut share_cache,
+                );
+            }
+            let mut transitioned_nids: FxHashSet<NodeId> = FxHashSet::default();
+            if !transitions.is_empty() && css_time.is_some() {
+                let mut tmp: std::collections::HashMap<NodeId, ComputedStyle> =
+                    std::collections::HashMap::with_capacity(transitions.len());
+                for tr in transitions {
+                    let nid = NodeId(tr.nid as u32);
+                    if !tmp.contains_key(&nid)
+                        && let Some(cs) = sink.styles.get(&nid)
+                    {
+                        tmp.insert(nid, (**cs).clone());
+                    }
+                }
+                diting_css::sample_css_transitions(transitions, css_time, &mut tmp);
+                for (k, v) in tmp {
+                    if sink.styles.get(&k).is_none_or(|old| old.as_ref() != &v) {
+                        sink.styles.insert(k, Arc::new(v));
+                        transitioned_nids.insert(k);
+                    }
+                }
+            }
+            let fresh = sink.styles;
+            let entries = sink.entries;
+            let view = tree.read_view();
+            let mut arc_hashes: FxHashMap<usize, (u64, u64, bool)> =
+                FxHashMap::with_capacity_and_hasher(128, Default::default());
+            if !had_previous {
+                let n = fresh.len();
+                self.slot_to_node.reserve(n);
+                self.meta.reserve(n);
+                self.dirty_layout_nodes.reserve(n);
+                self.dirty_paint_nodes.reserve(n);
+                for (nid, raw_sid, iface_id, iface_var, cfs_bits, live_attr_rev, nflags) in entries
+                {
+                    let Some(new_cs) = fresh.get(&nid) else {
+                        continue;
+                    };
+                    let canon_sid = if transitioned_nids.contains(&nid) {
+                        0
+                    } else {
+                        raw_sid
+                    };
+                    if new_cs.animation.is_some() {
+                        has_anim = true;
+                        self.animated_nodes.insert(nid);
+                    }
+                    if has_shadows && (nflags & 4) != 0 {
+                        tree_has_slots = true;
+                    }
+                    if (nflags & 8) != 0 {
+                        self.tree_has_inline_url = true;
+                    }
+                    let (new_layout_hash, new_inherited_hash, uses_cq) = lookup_or_compute_hashes(
+                        new_cs,
+                        canon_sid,
+                        &mut self.canon_hashes,
+                        &mut arc_hashes,
+                    );
+                    if uses_cq {
+                        tree_has_counters_or_quotes = true;
+                    }
+                    let has_pseudo = new_cs.pseudos.is_some();
+                    if has_pseudo {
+                        self.pseudo_nodes.insert(nid);
+                    }
+                    let is_uncacheable = (nflags & 1) != 0;
+                    let has_inline_inherit = (nflags & 2) != 0;
+                    if has_inline_inherit {
+                        self.has_inline_inherit = true;
+                    }
+                    if is_uncacheable {
+                        self.always_check_nodes.push(nid);
+                    }
+                    self.dirty_layout_nodes.push(nid);
+                    self.dirty_paint_nodes.push(nid);
+                    self.slot_to_node.insert(nid.index() as u32, nid);
+                    self.meta.insert(
+                        nid,
+                        StyleNodeMeta {
+                            layout_hash: new_layout_hash,
+                            inherited_hash: new_inherited_hash,
+                            child_root_fs_bits: cfs_bits,
+                            zoom_accum_bits: new_cs.zoom_accum.to_bits(),
+                            attr_rev: live_attr_rev,
+                            nid_raw: nid.raw(),
+                            has_pseudo,
+                            is_uncacheable,
+                            has_inline_inherit,
+                            last_seen: run_gen,
+                            share_id: canon_sid,
+                            inherit_face_id: iface_id,
+                            inherit_face_var: iface_var,
+                        },
+                    );
+                }
+            } else {
+                let mut style_eq_cache: FxHashMap<(usize, usize), bool> =
+                    FxHashMap::with_capacity_and_hasher(128, Default::default());
+                diting_css::with_custom_props_eq_memo(|| {
+                    for (nid, raw_sid, iface_id, iface_var, cfs_bits, live_attr_rev, nflags) in
+                        entries
+                    {
+                        let Some(new_cs) = fresh.get(&nid) else {
+                            continue;
+                        };
+                        let canon_sid = if transitioned_nids.contains(&nid) {
+                            0
+                        } else {
+                            raw_sid
+                        };
+                        if new_cs.animation.is_some() {
+                            has_anim = true;
+                            self.animated_nodes.insert(nid);
+                        }
+                        if has_shadows && (nflags & 4) != 0 {
+                            tree_has_slots = true;
+                        }
+                        if (nflags & 8) != 0 {
+                            self.tree_has_inline_url = true;
+                        }
+                        let is_uncacheable = (nflags & 1) != 0;
+                        let has_inline_inherit = (nflags & 2) != 0;
+                        let ptr_key = Arc::as_ptr(new_cs) as usize;
+                        if let Some(old_cs) = self.styles.get(&nid)
+                            && Arc::ptr_eq(old_cs, new_cs)
+                            && let Some(old_meta) = self.meta.get_mut(&nid)
+                        {
+                            if !tree_has_counters_or_quotes && style_uses_counters_or_quotes(new_cs)
+                            {
+                                tree_has_counters_or_quotes = true;
+                            }
+                            let same_identity =
+                                old_meta.nid_raw == nid.raw() && old_meta.attr_rev == live_attr_rev;
+                            if !same_identity {
+                                old_meta.is_uncacheable = is_uncacheable;
+                                old_meta.has_inline_inherit = has_inline_inherit;
+                                old_meta.attr_rev = live_attr_rev;
+                                if old_meta.nid_raw != nid.raw() {
+                                    old_meta.nid_raw = nid.raw();
+                                    self.slot_to_node.insert(nid.index() as u32, nid);
+                                }
+                            } else if (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
+                                && view.get(nid).is_some_and(is_checkable_input_node)
+                            {
+                                self.pure_live_check_nodes.push(nid);
+                            }
+                            if old_meta.is_uncacheable {
+                                self.always_check_nodes.push(nid);
+                            }
+                            if old_meta.has_inline_inherit {
+                                self.has_inline_inherit = true;
+                            }
+                            if old_meta.has_pseudo {
+                                self.pseudo_nodes.insert(nid);
+                            }
+                            old_meta.child_root_fs_bits = cfs_bits;
+                            old_meta.last_seen = run_gen;
+                            old_meta.share_id = canon_sid;
+                            old_meta.inherit_face_id = iface_id;
+                            old_meta.inherit_face_var = iface_var;
+                            continue;
+                        }
+                        let (new_layout_hash, new_inherited_hash, uses_cq) =
+                            lookup_or_compute_hashes(
+                                new_cs,
+                                canon_sid,
+                                &mut self.canon_hashes,
+                                &mut arc_hashes,
+                            );
+                        if uses_cq {
+                            tree_has_counters_or_quotes = true;
+                        }
+                        let has_pseudo = new_cs.pseudos.is_some();
+                        if has_pseudo {
+                            self.pseudo_nodes.insert(nid);
+                        }
+                        if has_inline_inherit {
+                            self.has_inline_inherit = true;
+                        }
+                        if is_uncacheable {
+                            self.always_check_nodes.push(nid);
+                        }
+                        if let (Some(old_cs), Some(old_meta)) =
+                            (self.styles.get(&nid), self.meta.get_mut(&nid))
+                        {
+                            let same_nid = old_meta.nid_raw == nid.raw();
+                            if old_meta.layout_hash != new_layout_hash
+                                || (old_meta.attr_rev != live_attr_rev
+                                    && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
+                                    && view.get(nid).is_some_and(is_checkable_input_node))
+                            {
+                                self.dirty_layout_nodes.push(nid);
+                                self.dirty_paint_nodes.push(nid);
+                            } else if !Arc::ptr_eq(old_cs, new_cs) {
+                                let same = if old_meta.inherited_hash != new_inherited_hash {
+                                    false
+                                } else {
+                                    let pair = (Arc::as_ptr(old_cs) as usize, ptr_key);
+                                    *style_eq_cache
+                                        .entry(pair)
+                                        .or_insert_with(|| old_cs.as_ref() == new_cs.as_ref())
+                                };
+                                if !same {
+                                    if old_meta.attr_rev == live_attr_rev
+                                        && view.get(nid).is_some_and(is_checkable_input_node)
+                                    {
+                                        self.pure_live_check_nodes.push(nid);
+                                    }
+                                    self.dirty_paint_nodes.push(nid);
+                                } else if old_meta.attr_rev == live_attr_rev
+                                    && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
+                                    && view.get(nid).is_some_and(is_checkable_input_node)
+                                {
+                                    self.pure_live_check_nodes.push(nid);
+                                }
+                            } else if old_meta.attr_rev == live_attr_rev
+                                && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
+                                && view.get(nid).is_some_and(is_checkable_input_node)
+                            {
+                                self.pure_live_check_nodes.push(nid);
+                            }
+                            if !same_nid {
+                                self.slot_to_node.insert(nid.index() as u32, nid);
+                            }
+                            *old_meta = StyleNodeMeta {
+                                layout_hash: new_layout_hash,
+                                inherited_hash: new_inherited_hash,
+                                child_root_fs_bits: cfs_bits,
+                                zoom_accum_bits: new_cs.zoom_accum.to_bits(),
+                                attr_rev: live_attr_rev,
+                                nid_raw: nid.raw(),
+                                has_pseudo,
+                                is_uncacheable,
+                                has_inline_inherit,
+                                last_seen: run_gen,
+                                share_id: canon_sid,
+                                inherit_face_id: iface_id,
+                                inherit_face_var: iface_var,
+                            };
+                            continue;
+                        }
+                        self.dirty_layout_nodes.push(nid);
+                        self.dirty_paint_nodes.push(nid);
+                        self.structural_change = true;
+                        self.slot_to_node.insert(nid.index() as u32, nid);
+                        self.meta.insert(
+                            nid,
+                            StyleNodeMeta {
+                                layout_hash: new_layout_hash,
+                                inherited_hash: new_inherited_hash,
+                                child_root_fs_bits: cfs_bits,
+                                zoom_accum_bits: new_cs.zoom_accum.to_bits(),
+                                attr_rev: live_attr_rev,
+                                nid_raw: nid.raw(),
+                                has_pseudo,
+                                is_uncacheable,
+                                has_inline_inherit,
+                                last_seen: run_gen,
+                                share_id: canon_sid,
+                                inherit_face_id: iface_id,
+                                inherit_face_var: iface_var,
+                            },
+                        );
+                    }
+                });
+            }
+            drop(view);
+            if had_previous {
+                for &old_nid in self.styles.keys() {
+                    if !fresh.contains_key(&old_nid) {
+                        self.removed_nodes.push(old_nid);
+                        self.meta.remove(&old_nid);
+                        if self.slot_to_node.get(&(old_nid.index() as u32)) == Some(&old_nid) {
+                            self.slot_to_node.remove(&(old_nid.index() as u32));
+                        }
+                        self.structural_change = true;
+                    }
+                }
+            }
+            self.styles = fresh;
         }
 
-        if !transitions.is_empty() && css_time.is_some() {
-            // Apply active CSS transitions only to the targeted nodes instead
-            // of cloning the entire style map.
-            let mut tmp: std::collections::HashMap<NodeId, ComputedStyle> =
-                std::collections::HashMap::with_capacity(transitions.len());
-            for tr in transitions {
-                let nid = NodeId(tr.nid as u32);
-                if !tmp.contains_key(&nid)
-                    && let Some(cs) = fresh.get(&nid)
-                {
-                    tmp.insert(nid, (**cs).clone());
-                }
-            }
-            diting_css::sample_css_transitions(transitions, css_time, &mut tmp);
-            for (k, v) in tmp {
-                if fresh.get(&k).is_none_or(|old| old.as_ref() != &v) {
-                    fresh.insert(k, Arc::new(v));
-                }
-            }
+        if cache_persisted {
+            self.share_cache = Some(share_cache);
         }
 
         match self.within_root {
@@ -224,290 +1327,6 @@ impl StyleTree {
                 self.buckets = None;
             }
         }
-
-        // Diff `fresh` against `self.styles` to populate exact layout/paint/removed deltas.
-        self.always_check_nodes.clear();
-        self.pseudo_nodes.clear();
-        self.animated_nodes.clear();
-        self.has_inline_inherit = false;
-        let mut tree_has_counters_or_quotes = false;
-        let mut tree_has_slots = false;
-        let view = tree.read_view();
-        let root_fs_default = diting_css::DEFAULT_ROOT_FONT_SIZE;
-        let root_el_fs = match self.within_root {
-            Some(r) => fresh
-                .get(&r)
-                .and_then(|s| s.font_size)
-                .unwrap_or(root_fs_default),
-            None => root_nodes
-                .iter()
-                .find_map(|c| fresh.get(c).and_then(|s| s.font_size))
-                .unwrap_or(root_fs_default),
-        };
-        let root_el_fs_bits = root_el_fs.to_bits();
-
-        let mut has_anim = false;
-        if !had_previous {
-            let n = fresh.len();
-            self.slot_to_node.reserve(n);
-            self.meta.reserve(n);
-            self.dirty_layout_nodes.reserve(n);
-            self.dirty_paint_nodes.reserve(n);
-            let mut arc_hashes: FxHashMap<usize, (u64, u64, bool)> =
-                FxHashMap::with_capacity_and_hasher((n / 4).clamp(64, 2048), Default::default());
-            for (&nid, new_cs) in &fresh {
-                if new_cs.animation.is_some() {
-                    has_anim = true;
-                    self.animated_nodes.insert(nid);
-                }
-                let node_opt = view.get(nid);
-                if has_shadows
-                    && !tree_has_slots
-                    && node_opt.and_then(|n| n.as_element()).is_some_and(|e| {
-                        e.local.as_str() == "slot" && &*e.ns == "http://www.w3.org/1999/xhtml"
-                    })
-                {
-                    tree_has_slots = true;
-                }
-                let live_attr_rev = view.attr_rev(nid);
-                let ptr_key = Arc::as_ptr(new_cs) as usize;
-                let (new_layout_hash, new_inherited_hash, uses_cq) =
-                    *arc_hashes.entry(ptr_key).or_insert_with(|| {
-                        (
-                            style_memo::style_layout_fields_hash(new_cs),
-                            style_inherited_hash(new_cs),
-                            style_uses_counters_or_quotes(new_cs),
-                        )
-                    });
-                if uses_cq {
-                    tree_has_counters_or_quotes = true;
-                }
-                let has_pseudo = new_cs.pseudos.is_some();
-                if has_pseudo {
-                    self.pseudo_nodes.insert(nid);
-                }
-                let (is_uncacheable, has_inline_inherit) = node_opt
-                    .map(inspect_style_node_flags)
-                    .unwrap_or((false, false));
-                if has_inline_inherit {
-                    self.has_inline_inherit = true;
-                }
-                if is_uncacheable {
-                    self.always_check_nodes.push(nid);
-                }
-                self.dirty_layout_nodes.push(nid);
-                self.dirty_paint_nodes.push(nid);
-                self.slot_to_node.insert(nid.index() as u32, nid);
-                self.meta.insert(
-                    nid,
-                    StyleNodeMeta {
-                        layout_hash: new_layout_hash,
-                        inherited_hash: new_inherited_hash,
-                        child_root_fs_bits: root_el_fs_bits,
-                        zoom_accum_bits: new_cs.zoom_accum.to_bits(),
-                        attr_rev: live_attr_rev,
-                        nid_raw: nid.raw(),
-                        has_pseudo,
-                        is_uncacheable,
-                        has_inline_inherit,
-                        last_seen: run_gen,
-                    },
-                );
-            }
-        } else {
-            let mut arc_hashes: FxHashMap<usize, (u64, u64, bool)> =
-                FxHashMap::with_capacity_and_hasher(256, Default::default());
-            let mut style_eq_cache: FxHashMap<(usize, usize), bool> =
-                FxHashMap::with_capacity_and_hasher(256, Default::default());
-            diting_css::with_custom_props_eq_memo(|| {
-                for (&nid, new_cs) in &fresh {
-                    if new_cs.animation.is_some() {
-                        has_anim = true;
-                        self.animated_nodes.insert(nid);
-                    }
-                    let node_ref = if has_shadows && !tree_has_slots {
-                        let nr = view.get(nid);
-                        if nr.and_then(|n| n.as_element()).is_some_and(|e| {
-                            e.local.as_str() == "slot" && &*e.ns == "http://www.w3.org/1999/xhtml"
-                        }) {
-                            tree_has_slots = true;
-                        }
-                        Some(nr)
-                    } else {
-                        None
-                    };
-                    let get_node = || node_ref.unwrap_or_else(|| view.get(nid));
-                    let live_attr_rev = view.attr_rev(nid);
-                    let ptr_key = Arc::as_ptr(new_cs) as usize;
-                    if let Some(old_cs) = self.styles.get(&nid)
-                        && Arc::ptr_eq(old_cs, new_cs)
-                        && let Some(old_meta) = self.meta.get_mut(&nid)
-                    {
-                        if !tree_has_counters_or_quotes && style_uses_counters_or_quotes(new_cs) {
-                            tree_has_counters_or_quotes = true;
-                        }
-                        let same_identity =
-                            old_meta.nid_raw == nid.raw() && old_meta.attr_rev == live_attr_rev;
-                        if !same_identity {
-                            let (is_uncacheable, has_inline_inherit) = get_node()
-                                .map(inspect_style_node_flags)
-                                .unwrap_or((false, false));
-                            old_meta.is_uncacheable = is_uncacheable;
-                            old_meta.has_inline_inherit = has_inline_inherit;
-                            old_meta.attr_rev = live_attr_rev;
-                            if old_meta.nid_raw != nid.raw() {
-                                old_meta.nid_raw = nid.raw();
-                                self.slot_to_node.insert(nid.index() as u32, nid);
-                            }
-                        } else if get_node().is_some_and(is_checkable_input_node)
-                            && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
-                        {
-                            self.pure_live_check_nodes.push(nid);
-                        }
-                        if old_meta.is_uncacheable {
-                            self.always_check_nodes.push(nid);
-                        }
-                        if old_meta.has_inline_inherit {
-                            self.has_inline_inherit = true;
-                        }
-                        if old_meta.has_pseudo {
-                            self.pseudo_nodes.insert(nid);
-                        }
-                        old_meta.child_root_fs_bits = root_el_fs_bits;
-                        old_meta.last_seen = run_gen;
-                        continue;
-                    }
-                    let (new_layout_hash, new_inherited_hash, uses_cq) =
-                        *arc_hashes.entry(ptr_key).or_insert_with(|| {
-                            (
-                                style_memo::style_layout_fields_hash(new_cs),
-                                style_inherited_hash(new_cs),
-                                style_uses_counters_or_quotes(new_cs),
-                            )
-                        });
-                    if uses_cq {
-                        tree_has_counters_or_quotes = true;
-                    }
-                    let has_pseudo = new_cs.pseudos.is_some();
-                    if has_pseudo {
-                        self.pseudo_nodes.insert(nid);
-                    }
-                    if let (Some(old_cs), Some(old_meta)) =
-                        (self.styles.get(&nid), self.meta.get_mut(&nid))
-                    {
-                        let same_nid = old_meta.nid_raw == nid.raw();
-                        let same_attr = same_nid && old_meta.attr_rev == live_attr_rev;
-                        let (is_uncacheable, has_inline_inherit) = if same_attr {
-                            (old_meta.is_uncacheable, old_meta.has_inline_inherit)
-                        } else {
-                            get_node()
-                                .map(inspect_style_node_flags)
-                                .unwrap_or((false, false))
-                        };
-                        if has_inline_inherit {
-                            self.has_inline_inherit = true;
-                        }
-                        if is_uncacheable {
-                            self.always_check_nodes.push(nid);
-                        }
-                        if old_meta.layout_hash != new_layout_hash
-                            || (old_meta.attr_rev != live_attr_rev
-                                && get_node().is_some_and(is_checkable_input_node)
-                                && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0)
-                        {
-                            self.dirty_layout_nodes.push(nid);
-                            self.dirty_paint_nodes.push(nid);
-                        } else if !Arc::ptr_eq(old_cs, new_cs) {
-                            let same = if old_meta.inherited_hash != new_inherited_hash {
-                                false
-                            } else {
-                                let pair = (Arc::as_ptr(old_cs) as usize, ptr_key);
-                                *style_eq_cache
-                                    .entry(pair)
-                                    .or_insert_with(|| old_cs.as_ref() == new_cs.as_ref())
-                            };
-                            if !same {
-                                if old_meta.attr_rev == live_attr_rev
-                                    && get_node().is_some_and(is_checkable_input_node)
-                                {
-                                    self.pure_live_check_nodes.push(nid);
-                                }
-                                self.dirty_paint_nodes.push(nid);
-                            } else if old_meta.attr_rev == live_attr_rev
-                                && get_node().is_some_and(is_checkable_input_node)
-                                && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
-                            {
-                                self.pure_live_check_nodes.push(nid);
-                            }
-                        } else if old_meta.attr_rev == live_attr_rev
-                            && get_node().is_some_and(is_checkable_input_node)
-                            && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
-                        {
-                            self.pure_live_check_nodes.push(nid);
-                        }
-                        if !same_nid {
-                            self.slot_to_node.insert(nid.index() as u32, nid);
-                        }
-                        *old_meta = StyleNodeMeta {
-                            layout_hash: new_layout_hash,
-                            inherited_hash: new_inherited_hash,
-                            child_root_fs_bits: root_el_fs_bits,
-                            zoom_accum_bits: new_cs.zoom_accum.to_bits(),
-                            attr_rev: live_attr_rev,
-                            nid_raw: nid.raw(),
-                            has_pseudo,
-                            is_uncacheable,
-                            has_inline_inherit,
-                            last_seen: run_gen,
-                        };
-                        continue;
-                    }
-                    let (is_uncacheable, has_inline_inherit) = get_node()
-                        .map(inspect_style_node_flags)
-                        .unwrap_or((false, false));
-                    if has_inline_inherit {
-                        self.has_inline_inherit = true;
-                    }
-                    if is_uncacheable {
-                        self.always_check_nodes.push(nid);
-                    }
-                    self.dirty_layout_nodes.push(nid);
-                    self.dirty_paint_nodes.push(nid);
-                    self.structural_change = true;
-                    self.slot_to_node.insert(nid.index() as u32, nid);
-                    self.meta.insert(
-                        nid,
-                        StyleNodeMeta {
-                            layout_hash: new_layout_hash,
-                            inherited_hash: new_inherited_hash,
-                            child_root_fs_bits: root_el_fs_bits,
-                            zoom_accum_bits: new_cs.zoom_accum.to_bits(),
-                            attr_rev: live_attr_rev,
-                            nid_raw: nid.raw(),
-                            has_pseudo,
-                            is_uncacheable,
-                            has_inline_inherit,
-                            last_seen: run_gen,
-                        },
-                    );
-                }
-            });
-        }
-        drop(view);
-
-        if had_previous {
-            for &old_nid in self.styles.keys() {
-                if !fresh.contains_key(&old_nid) {
-                    self.removed_nodes.push(old_nid);
-                    self.meta.remove(&old_nid);
-                    if self.slot_to_node.get(&(old_nid.index() as u32)) == Some(&old_nid) {
-                        self.slot_to_node.remove(&(old_nid.index() as u32));
-                    }
-                    self.structural_change = true;
-                }
-            }
-        }
-        self.styles = fresh;
 
         let root_anchor = self.within_root.unwrap_or_else(|| tree.document());
         tree.clear_dirty_subtree(root_anchor, DIRTY_STYLE_MASK);

@@ -1,16 +1,18 @@
 //! Single-pass direct-into-[`DomTree`] fast HTML fragment & detached document parser.
 //!
 //! Handles clean, balanced, standard HTML fragments (e.g. TodoMVC templates,
+//! Lit/Vue/Angular/Svelte templates with `<!-- ... -->` or `<?...>` comments,
 //! SPA component renders, `DOMParser.parseFromString(..., "text/html")`) in a
 //! single byte scan without constructing an intermediate `html5ever` `DomTree`
 //! or running `import_children_from`.
 //!
-//! On **any** HTML5 edge case (comments, doctypes in fragments, CDATA/PI,
-//! special/table/form/select/script/style/template/SVG/MathML tags, unclosed or
-//! misnested tags, implicit-close pairs like `<p><div>` or `<a><a>`, non-void
-//! `/>`, NUL bytes, duplicate attributes, or unknown/ambiguous named entities),
-//! cleanly removes its temporary detached `DocumentFragment` and returns `None`
-//! so the caller falls back to full `html5ever` parsing with 100% spec parity.
+//! On **any** HTML5 edge case (abrupt/bogus-closed/unclosed comments, doctypes
+//! in fragments, CDATA, special/table/form/select/script/style/template/SVG/
+//! MathML tags, unclosed or misnested tags, implicit-close pairs like
+//! `<p><div>` or `<a><a>`, non-void `/>`, NUL bytes, duplicate attributes, or
+//! unknown/ambiguous named entities), cleanly discards its scratch buffer and
+//! returns `None` so the caller falls back to full `html5ever` parsing with
+//! 100% spec parity.
 
 use std::cell::RefCell;
 
@@ -22,7 +24,9 @@ use super::fast_html_tables::{
     ATTR_FLAG_ID, ATTR_FLAG_IS, ATTR_FLAG_NAMED, ATTR_FLAG_STYLE, ATTR_FLAG_TYPE, ATTR_NAME_TABLE,
     TAG_CHAR_TABLE, TAG_FLAG_A, TAG_FLAG_BTN, TAG_FLAG_CLOSES_P, TAG_FLAG_DD_DT, TAG_FLAG_DETAILS,
     TAG_FLAG_HEADING, TAG_FLAG_IMG, TAG_FLAG_INPUT, TAG_FLAG_LI, TAG_FLAG_P, TAG_FLAG_SELECT_OPT,
-    TAG_HTML_FLAG_MASK, TagClass, is_safe_context_tag, lookup_attr_name, lookup_start_tag,
+    TAG_HTML_FLAG_MASK, TagClass, contains_amp_cr_or_nul, find_bogus_comment_end, find_byte_fast,
+    find_comment_end, find_stop_or_nul, find_text_or_attr_special, is_safe_context_tag,
+    lookup_attr_name, lookup_start_tag,
 };
 use crate::dom_wrapper::{
     HTML_HAS_ANY_TAG, HTML_HAS_CUSTOM_ELEM, HTML_HAS_DETAILS, HTML_HAS_IMG, HTML_HAS_INPUT,
@@ -33,15 +37,32 @@ use crate::layout_host::DomDetachedHtmlResult;
 const HTML_NS_STR: &str = "http://www.w3.org/1999/xhtml";
 const MAX_NESTING_DEPTH: usize = 128;
 
-/// Compact 12-byte fused open-element stack entry replacing separate
-/// `idx_stack` (`Vec<usize>`) + 32-byte `InlineTag` buffer copies.
+/// Byte masks for matching `tag>` packed in little-endian `u64` (`len` in `1..=7`).
+const CLOSE_MASKS: [u64; 8] = [
+    0,
+    0x0000_0000_0000_FFFF,
+    0x0000_0000_00FF_FFFF,
+    0x0000_0000_FFFF_FFFF,
+    0x0000_00FF_FFFF_FFFF,
+    0x0000_FFFF_FFFF_FFFF,
+    0x00FF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_FFFF_FFFF,
+];
+
+/// Compact 32-byte open-element stack entry storing saved parent child-list
+/// cursors (flushed to `scratch.nodes` once on close) and a packed `tag>` word
+/// for lowercase tags of length `<= 7` so closing tags avoid `bcmp` calls.
 #[derive(Clone, Copy)]
 struct OpenEntry {
     node_idx: u32,
     start: u32,
+    parent_first_child: u32,
+    parent_last_child: u32,
+    parent_child_count: u32,
     len: u8,
     flags: u8,
     upper: bool,
+    close_word: u64,
 }
 
 impl OpenEntry {
@@ -71,145 +92,6 @@ pub(crate) struct FastParseStats {
     pub(crate) has_style_attr: bool,
     pub(crate) html_flags: u16,
     pub(crate) has_is_attr: bool,
-}
-
-/// SIMD/SWAR scan from `start` for the first byte in `{stop, b'&', b'\r', 0}`.
-#[inline]
-fn find_text_or_attr_special(bytes: &[u8], start: usize, stop: u8) -> usize {
-    let len = bytes.len();
-    let mut i = start;
-    #[cfg(target_arch = "aarch64")]
-    {
-        use std::arch::aarch64::{
-            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8, vreinterpret_u64_u8,
-            vreinterpretq_u16_u8, vshrn_n_u16,
-        };
-        // SAFETY: NEON is mandatory on aarch64; `i + 16 <= len` bounds every load.
-        unsafe {
-            let v_stop = vdupq_n_u8(stop);
-            let v_amp = vdupq_n_u8(b'&');
-            let v_cr = vdupq_n_u8(b'\r');
-            let v_nul = vdupq_n_u8(0);
-            let ptr = bytes.as_ptr();
-            while i + 16 <= len {
-                let c = vld1q_u8(ptr.add(i));
-                let m = vorrq_u8(
-                    vorrq_u8(vceqq_u8(c, v_stop), vceqq_u8(c, v_amp)),
-                    vorrq_u8(vceqq_u8(c, v_cr), vceqq_u8(c, v_nul)),
-                );
-                let narrow = vshrn_n_u16::<4>(vreinterpretq_u16_u8(m));
-                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(narrow));
-                if mask != 0 {
-                    return i + (mask.trailing_zeros() >> 2) as usize;
-                }
-                i += 16;
-            }
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        const LO: u64 = 0x0101_0101_0101_0101;
-        const HI: u64 = 0x8080_8080_8080_8080;
-        let s_stop = u64::from(stop) * LO;
-        const S_AMP: u64 = (b'&' as u64) * LO;
-        const S_CR: u64 = (b'\r' as u64) * LO;
-        while i + 8 <= len {
-            let w = u64::from_le_bytes([
-                bytes[i],
-                bytes[i + 1],
-                bytes[i + 2],
-                bytes[i + 3],
-                bytes[i + 4],
-                bytes[i + 5],
-                bytes[i + 6],
-                bytes[i + 7],
-            ]);
-            let x0 = w ^ s_stop;
-            let x1 = w ^ S_AMP;
-            let x2 = w ^ S_CR;
-            let m = ((x0.wrapping_sub(LO) & !x0)
-                | (x1.wrapping_sub(LO) & !x1)
-                | (x2.wrapping_sub(LO) & !x2)
-                | (w.wrapping_sub(LO) & !w))
-                & HI;
-            if m != 0 {
-                return i + (m.trailing_zeros() >> 3) as usize;
-            }
-            i += 8;
-        }
-    }
-    let hi = stop.max(b'&');
-    while i < len {
-        let b = bytes[i];
-        if b <= hi && (b == stop || b == b'&' || b == b'\r' || b == 0) {
-            return i;
-        }
-        i += 1;
-    }
-    len
-}
-
-/// SIMD/SWAR scan from `start` for the first byte in `{stop, 0}` (used after
-/// `has_special` is already set so `&` and `\r` no longer interrupt the scan).
-#[inline]
-fn find_stop_or_nul(bytes: &[u8], start: usize, stop: u8) -> usize {
-    let len = bytes.len();
-    let mut i = start;
-    #[cfg(target_arch = "aarch64")]
-    {
-        use std::arch::aarch64::{
-            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8, vreinterpret_u64_u8,
-            vreinterpretq_u16_u8, vshrn_n_u16,
-        };
-        // SAFETY: NEON is mandatory on aarch64; `i + 16 <= len` bounds every load.
-        unsafe {
-            let v_stop = vdupq_n_u8(stop);
-            let v_nul = vdupq_n_u8(0);
-            let ptr = bytes.as_ptr();
-            while i + 16 <= len {
-                let c = vld1q_u8(ptr.add(i));
-                let m = vorrq_u8(vceqq_u8(c, v_stop), vceqq_u8(c, v_nul));
-                let narrow = vshrn_n_u16::<4>(vreinterpretq_u16_u8(m));
-                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(narrow));
-                if mask != 0 {
-                    return i + (mask.trailing_zeros() >> 2) as usize;
-                }
-                i += 16;
-            }
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        const LO: u64 = 0x0101_0101_0101_0101;
-        const HI: u64 = 0x8080_8080_8080_8080;
-        let s_stop = u64::from(stop) * LO;
-        while i + 8 <= len {
-            let w = u64::from_le_bytes([
-                bytes[i],
-                bytes[i + 1],
-                bytes[i + 2],
-                bytes[i + 3],
-                bytes[i + 4],
-                bytes[i + 5],
-                bytes[i + 6],
-                bytes[i + 7],
-            ]);
-            let x0 = w ^ s_stop;
-            let m = ((x0.wrapping_sub(LO) & !x0) | (w.wrapping_sub(LO) & !w)) & HI;
-            if m != 0 {
-                return i + (m.trailing_zeros() >> 3) as usize;
-            }
-            i += 8;
-        }
-    }
-    while i < len {
-        let b = bytes[i];
-        if b == stop || b == 0 {
-            return i;
-        }
-        i += 1;
-    }
-    len
 }
 
 #[inline]
@@ -277,12 +159,24 @@ fn ascii_bounded_str(html: &str, start: usize, end: usize) -> &str {
 
 /// Parse a quoted HTML attribute value starting just after the opening quote `q`.
 #[inline(always)]
-fn parse_quoted_attr_val(html: &str, bytes: &[u8], start: usize, q: u8) -> Option<(String, usize)> {
+fn parse_quoted_attr_val<const NO_SPECIAL: bool>(
+    html: &str,
+    bytes: &[u8],
+    start: usize,
+    q: u8,
+) -> Option<(String, usize)> {
     let len = bytes.len();
     // Ultra-fast 0-byte empty quoted value shortcut (e.g. `class=""`, `value=""`),
     // bypassing SIMD setup and lane-mask transfer completely.
     if start < len && bytes[start] == q {
         return Some((String::new(), start + 1));
+    }
+    if NO_SPECIAL {
+        let hit = find_byte_fast(bytes, start, q);
+        if hit >= len {
+            return None;
+        }
+        return Some((ascii_bounded_str(html, start, hit).to_string(), hit + 1));
     }
     let hit = find_text_or_attr_special(bytes, start, q);
     if hit >= len {
@@ -418,7 +312,6 @@ struct FastParseScratch {
     attrs_buf: Vec<Attribute>,
     ids: Vec<NodeId>,
     top_roots: Vec<NodeId>,
-    last_top_root: u32,
     atom_data_id: LocalName,
     atom_data_priority: LocalName,
 }
@@ -431,7 +324,6 @@ impl FastParseScratch {
             attrs_buf: Vec::with_capacity(16),
             ids: Vec::new(),
             top_roots: Vec::new(),
-            last_top_root: NONE_IDX,
             atom_data_id: LocalName::from("data-id"),
             atom_data_priority: LocalName::from("data-priority"),
         }
@@ -443,7 +335,6 @@ impl FastParseScratch {
         self.attrs_buf.clear();
         self.ids.clear();
         self.top_roots.clear();
-        self.last_top_root = NONE_IDX;
         if self.nodes.capacity() > 8192 {
             self.nodes.shrink_to(2048);
         }
@@ -456,38 +347,6 @@ impl FastParseScratch {
         if self.top_roots.capacity() > 4096 {
             self.top_roots.shrink_to(512);
         }
-    }
-
-    #[inline(always)]
-    fn push_node(&mut self, parent: u32, data: NodeData) -> u32 {
-        let idx = self.nodes.len() as u32;
-        let prev_sibling = if parent != NONE_IDX {
-            let p = &mut self.nodes[parent as usize];
-            let prev = p.last_child;
-            if prev == NONE_IDX {
-                p.first_child = idx;
-            }
-            p.last_child = idx;
-            p.child_count = p.child_count.saturating_add(1);
-            prev
-        } else {
-            let prev = self.last_top_root;
-            self.last_top_root = idx;
-            prev
-        };
-        if prev_sibling != NONE_IDX {
-            self.nodes[prev_sibling as usize].next_sibling = idx;
-        }
-        self.nodes.push(BatchNode {
-            data,
-            parent,
-            first_child: NONE_IDX,
-            last_child: NONE_IDX,
-            prev_sibling,
-            next_sibling: NONE_IDX,
-            child_count: 0,
-        });
-        idx
     }
 }
 
@@ -511,21 +370,34 @@ fn with_fast_scratch<R>(f: impl FnOnce(&mut FastParseScratch) -> R) -> R {
 /// Core single-pass parser writing into flat reusable `FastParseScratch` nodes
 /// (zero intermediate `DomTree`, zero `NodeData` cloning, zero rollback tombstones).
 fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<FastParseStats> {
-    let bytes = html.as_bytes();
-    let len = bytes.len();
-    if len > (u32::MAX as usize) {
+    if html.len() > (u32::MAX as usize) {
         return None;
     }
+    if !contains_amp_cr_or_nul(html.as_bytes()) {
+        parse_into_scratch_inner::<true>(scratch, html)
+    } else {
+        parse_into_scratch_inner::<false>(scratch, html)
+    }
+}
+
+fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
+    scratch: &mut FastParseScratch,
+    html: &str,
+) -> Option<FastParseStats> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
     scratch.nodes.clear();
     scratch.open_stack.clear();
     scratch.attrs_buf.clear();
-    scratch.last_top_root = NONE_IDX;
     let est = (len / 12).clamp(8, 4096);
     if scratch.nodes.capacity() < est {
         scratch.nodes.reserve(est);
     }
     let mut pos = 0usize;
     let mut cur_parent = NONE_IDX;
+    let mut cur_first_child = NONE_IDX;
+    let mut cur_last_child = NONE_IDX;
+    let mut cur_child_count = 0u32;
     let mut stats = FastParseStats::default();
     let mut name_buf = [0u8; 64];
     let mut open_p: u32 = 0;
@@ -536,34 +408,63 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
     let mut open_dd_dt: u32 = 0;
     let mut active_conflicts: u8 = 0;
 
+    macro_rules! push_node {
+        ($data:expr) => {{
+            let idx = scratch.nodes.len() as u32;
+            let prev_sibling = cur_last_child;
+            if prev_sibling == NONE_IDX {
+                cur_first_child = idx;
+            } else if let Some(prev) = scratch.nodes.get_mut(prev_sibling as usize) {
+                prev.next_sibling = idx;
+            }
+            cur_last_child = idx;
+            cur_child_count = cur_child_count.saturating_add(1);
+            scratch.nodes.push(BatchNode {
+                data: $data,
+                parent: cur_parent,
+                first_child: NONE_IDX,
+                last_child: NONE_IDX,
+                prev_sibling,
+                next_sibling: NONE_IDX,
+                child_count: 0,
+            });
+            idx
+        }};
+    }
+
     while pos < len {
         if bytes[pos] != b'<' {
             let start = pos;
-            let hit = find_text_or_attr_special(bytes, pos, b'<');
-            let (end_pos, has_special) = if hit < len {
-                let b = bytes[hit];
-                if b == b'<' {
-                    (hit, false)
-                } else if b == 0 {
-                    return None;
-                } else {
-                    let end = find_stop_or_nul(bytes, hit + 1, b'<');
-                    if end < len && bytes[end] == 0 {
+            let contents = if NO_SPECIAL {
+                pos = find_byte_fast(bytes, pos, b'<');
+                ascii_bounded_str(html, start, pos).to_string()
+            } else {
+                let hit = find_text_or_attr_special(bytes, pos, b'<');
+                let (end_pos, has_special) = if hit < len {
+                    let b = bytes[hit];
+                    if b == b'<' {
+                        (hit, false)
+                    } else if b == 0 {
                         return None;
+                    } else {
+                        let end = find_stop_or_nul(bytes, hit + 1, b'<');
+                        if end < len && bytes[end] == 0 {
+                            return None;
+                        }
+                        (end, true)
                     }
-                    (end, true)
+                } else {
+                    (len, false)
+                };
+                pos = end_pos;
+                let text_raw = ascii_bounded_str(html, start, pos);
+                if has_special {
+                    decode_html_text_known_special(text_raw)?
+                } else {
+                    text_raw.to_string()
                 }
-            } else {
-                (len, false)
             };
-            pos = end_pos;
-            let text_raw = ascii_bounded_str(html, start, pos);
-            let contents = if has_special {
-                decode_html_text_known_special(text_raw)?
-            } else {
-                text_raw.to_string()
-            };
-            scratch.push_node(cur_parent, NodeData::Text { contents });
+            push_node!(NodeData::Text { contents });
             if pos >= len {
                 break;
             }
@@ -577,46 +478,85 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             return None;
         }
         let b1 = bytes[after_lt];
-        if b1 == b'!' || b1 == b'?' {
-            return None;
+        if b1 == b'!' {
+            // Standard HTML5 comment `<!-- ... -->`. Reject doctypes/CDATA/
+            // bogus declarations, abrupt closes (`<!-->`, `<!--->`), `--!>`,
+            // unclosed EOF, and `\r`/`\0` for 100% html5ever parity.
+            if after_lt + 2 >= len || bytes[after_lt + 1] != b'-' || bytes[after_lt + 2] != b'-' {
+                return None;
+            }
+            let body_start = after_lt + 3;
+            if body_start >= len
+                || bytes[body_start] == b'>'
+                || (bytes[body_start] == b'-'
+                    && body_start + 1 < len
+                    && bytes[body_start + 1] == b'>')
+            {
+                return None;
+            }
+            let end = find_comment_end::<NO_SPECIAL>(bytes, body_start)?;
+            let contents = ascii_bounded_str(html, body_start, end).to_string();
+            push_node!(NodeData::Comment { contents });
+            pos = end + 3;
+            continue;
+        }
+        if b1 == b'?' {
+            // HTML5 bogus comment `<?...>` (used by Lit 3.0 as `<?lit$...$>`
+            // and `<?>`). Reject `<?...?>` processing instructions (Chrome 157
+            // `chrome157_pi` rule in `diting_html5ever`), unclosed EOF, and `\r`/`\0`.
+            let end = find_bogus_comment_end::<NO_SPECIAL>(bytes, after_lt + 1)?;
+            if end > after_lt + 1 && bytes[end - 1] == b'?' {
+                return None;
+            }
+            let contents = ascii_bounded_str(html, after_lt, end).to_string();
+            push_node!(NodeData::Comment { contents });
+            pos = end + 1;
+            continue;
         }
 
         // End tag: `</tagName>`
         if b1 == b'/' {
             let start = after_lt + 1;
-            // Fast path: match the expected top-of-stack lowercase tag + `>` directly.
-            let (open_flags, next_pos) = if let Some(&open) = scratch.open_stack.last()
-                && !open.upper
-                && start + (open.len as usize) < len
-                && bytes[start + (open.len as usize)] == b'>'
-                && &bytes[start..start + (open.len as usize)] == open.raw(bytes)
+            // Fast path 1: packed u64 word check for lowercase `tag>` (len <= 7).
+            let (open, next_pos) = if let Some(&top) = scratch.open_stack.last()
+                && top.close_word != 0
+                && start + 8 <= len
+                && (u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())
+                    & CLOSE_MASKS[top.len as usize])
+                    == top.close_word
             {
-                let of = u16::from(open.flags);
-                let next = start + (open.len as usize) + 1;
+                let next = start + (top.len as usize) + 1;
                 scratch.open_stack.pop();
-                (of, next)
+                (top, next)
+            } else if let Some(&top) = scratch.open_stack.last()
+                && !top.upper
+                && start + (top.len as usize) < len
+                && bytes[start + (top.len as usize)] == b'>'
+                && &bytes[start..start + (top.len as usize)] == top.raw(bytes)
+            {
+                let next = start + (top.len as usize) + 1;
+                scratch.open_stack.pop();
+                (top, next)
             } else {
                 let mut i = start;
                 if i >= len || !bytes[i].is_ascii_alphabetic() {
                     return None;
                 }
-                let mut has_upper = bytes[i].is_ascii_uppercase();
-                i += 1;
-                while i < len {
-                    let c = TAG_CHAR_TABLE[bytes[i] as usize];
+                let mut tag_bits = if bytes[i] < b'a' { 2u8 } else { 0u8 };
+                let mut tlen = 1usize;
+                for &b in &bytes[start + 1..] {
+                    let c = TAG_CHAR_TABLE[b as usize];
                     if c == 0 {
                         break;
                     }
-                    if c == 2 {
-                        has_upper = true;
-                    }
-                    i += 1;
+                    tag_bits |= c;
+                    tlen += 1;
                 }
-                let tlen = i - start;
+                i = start + tlen;
                 if tlen == 0 || tlen > name_buf.len() {
                     return None;
                 }
-                let close_bytes = if !has_upper {
+                let close_bytes = if (tag_bits & 2) == 0 {
                     &bytes[start..i]
                 } else {
                     for (dst, &src) in name_buf[..tlen].iter_mut().zip(&bytes[start..i]) {
@@ -630,12 +570,24 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                 if i >= len || bytes[i] != b'>' {
                     return None;
                 }
-                let open = scratch.open_stack.pop()?;
-                if !open.eq_lower(bytes, close_bytes) {
+                let top = scratch.open_stack.pop()?;
+                if !top.eq_lower(bytes, close_bytes) {
                     return None;
                 }
-                (u16::from(open.flags), i + 1)
+                (top, i + 1)
             };
+            if cur_child_count != 0
+                && let Some(p) = scratch.nodes.get_mut(open.node_idx as usize)
+            {
+                p.first_child = cur_first_child;
+                p.last_child = cur_last_child;
+                p.child_count = cur_child_count;
+            }
+            cur_parent = scratch.open_stack.last().map_or(NONE_IDX, |e| e.node_idx);
+            cur_first_child = open.parent_first_child;
+            cur_last_child = open.parent_last_child;
+            cur_child_count = open.parent_child_count;
+            let open_flags = u16::from(open.flags);
             if (open_flags
                 & (TAG_FLAG_P
                     | TAG_FLAG_A
@@ -645,25 +597,25 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     | TAG_FLAG_DD_DT))
                 != 0
             {
-                if (open_flags & TAG_FLAG_P) != 0 {
-                    open_p = open_p.saturating_sub(1);
-                    if open_p == 0 {
-                        active_conflicts &= !(TAG_FLAG_CLOSES_P as u8);
-                    }
-                } else if (open_flags & TAG_FLAG_LI) != 0 {
+                if (open_flags & TAG_FLAG_LI) != 0 {
                     open_li = open_li.saturating_sub(1);
                     if open_li == 0 {
                         active_conflicts &= !(TAG_FLAG_LI as u8);
-                    }
-                } else if (open_flags & TAG_FLAG_A) != 0 {
-                    open_a = open_a.saturating_sub(1);
-                    if open_a == 0 {
-                        active_conflicts &= !(TAG_FLAG_A as u8);
                     }
                 } else if (open_flags & TAG_FLAG_BTN) != 0 {
                     open_btn = open_btn.saturating_sub(1);
                     if open_btn == 0 {
                         active_conflicts &= !(TAG_FLAG_BTN as u8);
+                    }
+                } else if (open_flags & TAG_FLAG_P) != 0 {
+                    open_p = open_p.saturating_sub(1);
+                    if open_p == 0 {
+                        active_conflicts &= !(TAG_FLAG_CLOSES_P as u8);
+                    }
+                } else if (open_flags & TAG_FLAG_A) != 0 {
+                    open_a = open_a.saturating_sub(1);
+                    if open_a == 0 {
+                        active_conflicts &= !(TAG_FLAG_A as u8);
                     }
                 } else if (open_flags & TAG_FLAG_HEADING) != 0 {
                     open_heading = open_heading.saturating_sub(1);
@@ -677,7 +629,6 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     }
                 }
             }
-            cur_parent = scratch.open_stack.last().map_or(NONE_IDX, |e| e.node_idx);
             pos = next_pos;
             continue;
         }
@@ -687,27 +638,25 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             return None;
         }
         let start = after_lt;
-        let mut has_upper = b1.is_ascii_uppercase();
-        let mut has_hyphen = false;
-        let mut i = start + 1;
-        while i < len {
-            let c = TAG_CHAR_TABLE[bytes[i] as usize];
+        let mut tag_bits = if b1 < b'a' { 2u8 } else { 0u8 };
+        let mut tlen = 1usize;
+        for &b in &bytes[start + 1..] {
+            let c = TAG_CHAR_TABLE[b as usize];
             if c == 0 {
                 break;
             }
-            if c == 2 {
-                has_upper = true;
-            } else if c == 3 {
-                has_hyphen = true;
-            }
-            i += 1;
+            tag_bits |= c;
+            tlen += 1;
         }
-        let tlen = i - start;
-        if tlen > 30 {
+        let has_upper = (tag_bits & 2) != 0;
+        let has_hyphen = (tag_bits & 4) != 0;
+        let mut i = start + tlen;
+        if tlen > 30 || i >= len {
             return None;
         }
+        let delim = bytes[i];
         // Reject malformed delimiter right after tag name (e.g. `<div:foo>`, `<div=1>`).
-        if i >= len || (!is_ascii_ws(bytes[i]) && bytes[i] != b'>' && bytes[i] != b'/') {
+        if delim != b' ' && delim != b'>' && delim != b'/' && !is_ascii_ws(delim) {
             return None;
         }
         let tag_str = if !has_upper {
@@ -759,9 +708,12 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
         // Parse attributes (skip loop entirely for bare `<tag>`).
         let mut attrs: Vec<Attribute> = Vec::new();
         let mut self_closing = false;
-        if bytes[i] == b'>' {
+        if delim == b'>' {
             i += 1;
         } else {
+            if delim == b' ' {
+                i += 1;
+            }
             loop {
                 while i < len && is_ascii_ws(bytes[i]) {
                     i += 1;
@@ -781,25 +733,26 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     }
                     return None;
                 }
-                // Read attribute name via 256-byte table lookup.
+                // Read attribute name via 256-byte table lookup (branchless upper flag).
                 let a_start = i;
-                let mut a_upper = false;
-                while i < len {
-                    match ATTR_NAME_TABLE[bytes[i] as usize] {
-                        0 => i += 1,
-                        1 => {
-                            a_upper = true;
-                            i += 1;
+                let mut a_bits = 0u8;
+                let mut alen = 0usize;
+                for &b in &bytes[a_start..] {
+                    let c = ATTR_NAME_TABLE[b as usize];
+                    if c >= 2 {
+                        if c == 3 {
+                            return None;
                         }
-                        2 => break,
-                        _ => return None,
+                        break;
                     }
+                    a_bits |= c;
+                    alen += 1;
                 }
-                let alen = i - a_start;
+                i = a_start + alen;
                 if alen == 0 || alen > name_buf.len() {
                     return None;
                 }
-                let aname = if !a_upper {
+                let aname = if a_bits == 0 {
                     ascii_bounded_str(html, a_start, i)
                 } else {
                     for (dst, &src) in name_buf[..alen].iter_mut().zip(&bytes[a_start..i]) {
@@ -831,7 +784,8 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
 
                 // Hot path: immediate `="..."` without whitespace around `=`.
                 let val = if i + 1 < len && bytes[i] == b'=' && bytes[i + 1] == b'"' {
-                    let (v, next_i) = parse_quoted_attr_val(html, bytes, i + 2, b'"')?;
+                    let (v, next_i) =
+                        parse_quoted_attr_val::<NO_SPECIAL>(html, bytes, i + 2, b'"')?;
                     i = next_i;
                     v
                 } else {
@@ -848,7 +802,8 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                         }
                         let q = bytes[i];
                         if q == b'"' || q == b'\'' {
-                            let (v, next_i) = parse_quoted_attr_val(html, bytes, i + 1, q)?;
+                            let (v, next_i) =
+                                parse_quoted_attr_val::<NO_SPECIAL>(html, bytes, i + 1, q)?;
                             i = next_i;
                             v
                         } else {
@@ -859,7 +814,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                                 if matches!(b, b'"' | b'\'' | b'<' | b'=' | b'`' | b'/' | 0) {
                                     return None;
                                 }
-                                if b == b'&' || b == b'\r' {
+                                if !NO_SPECIAL && (b == b'&' || b == b'\r') {
                                     v_special = true;
                                 }
                                 i += 1;
@@ -892,6 +847,11 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     name: QualName::new(None, ns!(), attr_local),
                     value: val,
                 };
+                // Skip a single separating ASCII space immediately (covers both
+                // `attr1="a" attr2="b"` and trailing space before `>`).
+                if i < len && bytes[i] == b' ' {
+                    i += 1;
+                }
                 let next_is_gt = i < len && bytes[i] == b'>';
                 if next_is_gt && scratch.attrs_buf.is_empty() {
                     // Single-attribute tag (`<div class="view">`): allocate exact
@@ -925,18 +885,15 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
             return None;
         }
 
-        let elem_idx = scratch.push_node(
-            cur_parent,
-            NodeData::Element {
-                name: QualName::new(None, ns!(html), local_name),
-                attrs,
-                template_contents: None,
-                mathml_annotation_xml_integration_point: false,
-                live_value: None,
-                live_checked: None,
-                live_indeterminate: false,
-            },
-        );
+        let elem_idx = push_node!(NodeData::Element {
+            name: QualName::new(None, ns!(html), local_name),
+            attrs,
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
         if push_open {
             if (tag_flags
                 & (TAG_FLAG_P
@@ -947,18 +904,18 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     | TAG_FLAG_DD_DT))
                 != 0
             {
-                if (tag_flags & TAG_FLAG_P) != 0 {
-                    open_p += 1;
-                    active_conflicts |= TAG_FLAG_CLOSES_P as u8;
-                } else if (tag_flags & TAG_FLAG_LI) != 0 {
+                if (tag_flags & TAG_FLAG_LI) != 0 {
                     open_li += 1;
                     active_conflicts |= TAG_FLAG_LI as u8;
-                } else if (tag_flags & TAG_FLAG_A) != 0 {
-                    open_a += 1;
-                    active_conflicts |= TAG_FLAG_A as u8;
                 } else if (tag_flags & TAG_FLAG_BTN) != 0 {
                     open_btn += 1;
                     active_conflicts |= TAG_FLAG_BTN as u8;
+                } else if (tag_flags & TAG_FLAG_P) != 0 {
+                    open_p += 1;
+                    active_conflicts |= TAG_FLAG_CLOSES_P as u8;
+                } else if (tag_flags & TAG_FLAG_A) != 0 {
+                    open_a += 1;
+                    active_conflicts |= TAG_FLAG_A as u8;
                 } else if (tag_flags & TAG_FLAG_HEADING) != 0 {
                     open_heading += 1;
                     active_conflicts |= TAG_FLAG_HEADING as u8;
@@ -967,14 +924,29 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                     active_conflicts |= TAG_FLAG_DD_DT as u8;
                 }
             }
+            let close_word = if !has_upper && tlen <= 7 && start + 8 <= len {
+                let shift = (tlen as u32) * 8;
+                let name_mask = (1u64 << shift) - 1;
+                let raw = u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap());
+                (raw & name_mask) | ((b'>' as u64) << shift)
+            } else {
+                0
+            };
             scratch.open_stack.push(OpenEntry {
                 node_idx: elem_idx,
                 start: start as u32,
+                parent_first_child: cur_first_child,
+                parent_last_child: cur_last_child,
+                parent_child_count: cur_child_count,
                 len: tlen as u8,
                 flags: tag_flags as u8,
                 upper: has_upper,
+                close_word,
             });
             cur_parent = elem_idx;
+            cur_first_child = NONE_IDX;
+            cur_last_child = NONE_IDX;
+            cur_child_count = 0;
         }
         pos = i;
     }
@@ -1047,7 +1019,7 @@ pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
     }
     let bytes = html.as_bytes();
     // Ultra-fast plain text fast path (no tags, entities, CR, or NUL).
-    if find_text_or_attr_special(bytes, 0, b'<') >= bytes.len() {
+    if bytes[0] != b'<' && find_text_or_attr_special(bytes, 0, b'<') >= bytes.len() {
         let tid = dom.new_node(NodeData::Text {
             contents: html.to_string(),
         });
@@ -1134,6 +1106,11 @@ pub(crate) fn try_fast_parse_detached_html(
         (None, true)
     };
 
+    // Leading comments/bogus-comments before `<body>` attach to `#document`, not `<body>`.
+    if rest.starts_with("<!--") || rest.starts_with("<?") {
+        return None;
+    }
+
     with_fast_scratch(|scratch| {
         let stats = if !rest.is_empty() {
             parse_into_scratch(scratch, rest)?
@@ -1210,8 +1187,36 @@ mod tests {
                 out.push_str(contents);
                 out.push(')');
             }
+            NodeData::Comment { contents } => {
+                out.push_str("C(");
+                out.push_str(contents);
+                out.push(')');
+            }
             _ => out.push('?'),
         });
+    }
+
+    fn assert_template_fragment_parity(html: &str, expect_fast: bool) {
+        let fast_dom = DomTree::new();
+        let fast_frag = fast_dom.new_node(NodeData::DocumentFragment);
+        let res = try_fast_parse_fragment_into(&fast_dom, fast_frag, html);
+        assert_eq!(res.is_some(), expect_fast, "template html={html:?}");
+        if expect_fast {
+            let ref_dom = DomTree::new();
+            let ref_frag = ref_dom.new_node(NodeData::DocumentFragment);
+            let parsed = diting_dom::parse_template_fragment_without_dsd(html);
+            ref_dom.import_children_from(ref_frag, &parsed, parsed.fragment_root());
+            assert_eq!(
+                serialize_children(&fast_dom, fast_frag),
+                serialize_children(&ref_dom, ref_frag),
+                "template parity mismatch for {html:?}"
+            );
+        } else {
+            assert!(
+                fast_dom.children(fast_frag).is_empty(),
+                "rollback must leave template fragment untouched for {html:?}"
+            );
+        }
     }
 
     fn assert_fragment_parity(html: &str, expect_fast: bool) {
@@ -1265,9 +1270,24 @@ mod tests {
     #[test]
     fn fast_fragment_rejects_edge_cases_and_rolls_back_cleanly() {
         for tricky in [
-            "<!-- comment --><div>hi</div>",
             "<!DOCTYPE html><div>hi</div>",
+            "<![CDATA[x]]>",
+            "<!bogus>",
             "<?pi x?>",
+            "<!-->",
+            "<!--->",
+            "<!-- a --!> b -->",
+            "<!----!>",
+            "<!-- a ---!> b -->",
+            "<!-- unclosed",
+            "<!--",
+            "<!---",
+            "<!-- a\rb -->",
+            "<!-- a\r\nb -->",
+            "<!-- a\0b -->",
+            "<?unclosed",
+            "<?a\rb>",
+            "<?a\0b>",
             "<div>unclosed",
             "<div><span></div></span>",
             "<div/>",
@@ -1293,6 +1313,87 @@ mod tests {
             "<p><center>a</center></p>",
         ] {
             assert_fragment_parity(tricky, false);
+        }
+    }
+
+    #[test]
+    fn fast_fragment_comments_and_lit_markers_match_html5ever() {
+        for ok_html in [
+            "<!-- comment --><div>hi</div>",
+            "<!--?lit$123$-->",
+            "<!---->",
+            "<!----->",
+            "<!---a-->",
+            "<!-- a -- b -->",
+            "<!-- a --- b -->",
+            "<!-- a --! b -->",
+            "<!-- a --!-->",
+            "<!-- a <!-- b -->",
+            "<!-- a <!-->",
+            "<!-- a <!--->",
+            "<!-- a <!---->",
+            "<!-- UTF-8 你好 🎉 --><span>ok</span>",
+            "<div><!-- a -->text<!-- b --></div>",
+            "<div>&amp;<!-- c -->&lt;</div>",
+            "<?lit$123456$>",
+            "<?>",
+            "<?a < b><span>&amp;</span>",
+            "<div><?lit$1$><!--?lit$2$--><!----></div>",
+        ] {
+            assert_fragment_parity(ok_html, true);
+        }
+        // Rejections must also hold when mixed with `&` (`NO_SPECIAL = false` path).
+        for reject_html in [
+            "&amp;<!-->",
+            "&amp;<!--->",
+            "&amp;<!-- a --!> b -->",
+            "&amp;<!-- unclosed",
+            "&amp;<!-- a\rb -->",
+            "&amp;<!-- a\0b -->",
+            "&amp;<?unclosed",
+            "&amp;<?a\rb>",
+            "&amp;<?a\0b>",
+        ] {
+            assert_fragment_parity(reject_html, false);
+        }
+    }
+
+    #[test]
+    fn fast_template_document_fragment_lit_and_table_fallback_parity() {
+        // Lit-style `<!--?lit$...$-->`, Vue `<!---->`, and all 9 actual compiled
+        // Speedometer 3.1 `TodoMVC-Lit` / `TodoMVC-Lit-Complex-DOM` templates.
+        for ok_tpl in [
+            r#"<li class="completed"><!--?lit$1$--><div class="view"><input class="toggle" type="checkbox"><label><!--?lit$2$-->hello</label></div></li>"#,
+            r#"<!----><div class="vue"><!----></div>"#,
+            r#"<li class$lit$="lit$123456$"><div class="view"><input class="toggle" type="checkbox" .checked$lit$="lit$123456$" @change$lit$="lit$123456$"> <label @dblclick$lit$="lit$123456$"><?lit$123456$></label> <button @click$lit$="lit$123456$" class="destroy"></button></div><input class="edit" type="text" @change$lit$="lit$123456$" @keyup$lit$="lit$123456$" @blur$lit$="lit$123456$" .value$lit$="lit$123456$"></li>"#,
+            r#"<?lit$123456$><ul class="todo-list"><?lit$123456$></ul>"#,
+            r#"<input @change$lit$="lit$123456$" id="toggle-all" type="checkbox" class="toggle-all" .checked$lit$="lit$123456$"> <label for="toggle-all">Mark all as complete</label>"#,
+            r#"<todo-item data-priority$lit$="lit$123456$" .todoId$lit$="lit$123456$" .text$lit$="lit$123456$" .completed$lit$="lit$123456$"></todo-item>"#,
+            r#"<input @change$lit$="lit$123456$" @keydown$lit$="lit$123456$" class="new-todo" autofocus autocomplete="off" placeholder="What needs to be done?">"#,
+            r#"<span class="todo-count"><strong><?lit$123456$></strong> items left</span><ul class="filters"><li><?lit$123456$></li><li><?lit$123456$></li><li><?lit$123456$></li></ul><?lit$123456$><?>"#,
+            r#"<button @click$lit$="lit$123456$" class="clear-completed">Clear Completed</button>"#,
+            r##"<a class$lit$="lit$123456$" href$lit$="#/lit$123456$"><?lit$123456$></a>"##,
+            r#"<section><header class="header"><h1>todos</h1><todo-form .todoList$lit$="lit$123456$"></todo-form></header><main class="main"><todo-list class="show-priority" .todoList$lit$="lit$123456$"></todo-list></main><todo-footer class$lit$="lit$123456$" .todoList$lit$="lit$123456$"></todo-footer></section>"#,
+        ] {
+            assert_template_fragment_parity(ok_tpl, true);
+        }
+
+        // Table-internal / select / active / foreign tags in `<template>` must fall back.
+        for fallback_tpl in [
+            "<tr><td>x</td></tr>",
+            "<td>x</td>",
+            "<thead><tr><th>h</th></tr></thead>",
+            "<option>a</option>",
+            "<caption>c</caption>",
+            "<col>",
+            "<colgroup><col></colgroup>",
+            "<!-- c --><tr><td>x</td></tr>",
+            "<script>1</script>",
+            "<style>.a{}</style>",
+            "<template><span>x</span></template>",
+            "<svg><rect/></svg>",
+        ] {
+            assert_template_fragment_parity(fallback_tpl, false);
         }
     }
 
@@ -1372,6 +1473,14 @@ mod tests {
                 false,
             ),
             ("<!-- c --><div>hi</div>", false, true, false),
+            ("<!DOCTYPE html><!-- c --><div>hi</div>", false, false, true),
+            ("<?x><div>hi</div>", false, true, false),
+            (
+                "<div><!-- inside -->hi</div><!-- trailing -->",
+                true,
+                true,
+                false,
+            ),
         ] {
             let dom = DomTree::new();
             let root = dom.new_plain_html_element(LocalName::from("html"), false);

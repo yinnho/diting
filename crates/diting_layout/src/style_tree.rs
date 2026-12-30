@@ -18,14 +18,16 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::cascade::current_anim_custom_overrides;
 use crate::cascade_walk::{ShareKey, StyleShareCache, shareable_element_flags};
 use crate::style_memo::{self, CachedNodeBuckets};
+use crate::style_tree_full::{
+    CompactRuleMap, ShareCacheEnvKey, clear_thread_iframe_share_cache,
+    is_pure_fixed_cb_toggle_cached, lookup_or_compute_hashes, resolve_inc_pseudo_cached,
+};
 pub use crate::style_tree_hash::style_inherited_hash;
 use crate::style_tree_hash::{
-    CLEAN_PARENT_TAG, build_shadowed_rule_mask, effective_rule_selectors, inherited_fields_eq,
-    inspect_style_node_flags, resolve_inc_pseudo, salt_css_key, sample_inc_animation,
-    scan_sheet_features, synth_css_key,
+    CLEAN_PARENT_TAG, inherited_fields_eq, inspect_style_node_flags, sample_inc_animation,
 };
 use crate::style_tree_shadow::{
-    collect_walk_children, prepare_shadow_host_for_walk, prune_purged_slots,
+    collect_walk_children, prepare_shadow_host_for_walk, prune_purged_slots, recover_buckets_diff,
 };
 
 /// Persistent map of element `NodeId -> Arc<ComputedStyle>` shared between
@@ -46,6 +48,9 @@ pub struct StyleNodeMeta {
     pub is_uncacheable: bool,
     pub has_inline_inherit: bool,
     pub last_seen: u32,
+    pub share_id: u32,
+    pub inherit_face_id: u64,
+    pub inherit_face_var: bool,
 }
 
 /// Persistent style tree holding `Arc<ComputedStyle>` across frames and
@@ -57,19 +62,27 @@ pub struct StyleTree {
     pub(super) meta: FxHashMap<NodeId, StyleNodeMeta>,
     pub(super) slot_to_node: FxHashMap<u32, NodeId>,
     pub(super) buckets: Option<CachedNodeBuckets>,
-    rules_len: usize,
+    pub(super) rules_len: usize,
     pub(super) css_key: Option<u64>,
     pub(super) effective_css_key: u64,
-    shadowed_rule_mask: Option<Box<[bool]>>,
-    rule_hashes: Vec<(u64, u64)>,
-    layer_ranks: Vec<u32>,
-    registry: diting_css::props::RegistrySnapshot,
-    viewport_bits: (u32, u32),
+    pub(super) compact_map: CompactRuleMap,
+    pub(super) rule_hashes: Vec<(u64, u64)>,
+    pub(super) layer_ranks: Vec<u32>,
+    pub(super) registry: diting_css::props::RegistrySnapshot,
+    pub(super) viewport_bits: (u32, u32),
     /// True when any stylesheet rule uses `inherit` on a non-inherited property
     /// or sets a custom property containing `inherit`.
-    sheet_has_explicit_inherit: bool,
+    pub(super) sheet_has_explicit_inherit: bool,
     /// True when any stylesheet rule sets a custom property containing `inherit`.
-    sheet_has_custom_inherit: bool,
+    pub(super) sheet_has_custom_inherit: bool,
+    /// True when any stylesheet rule contains a relative `url(...)`.
+    pub(super) sheet_has_relative_url: bool,
+    /// True when any styled element's inline `style` contained `url(`.
+    pub(super) tree_has_inline_url: bool,
+    pub(super) share_cache: Option<StyleShareCache>,
+    pub(super) share_cache_env: Option<ShareCacheEnvKey>,
+    pub(super) canon_hashes: Vec<Option<(u64, u64, bool)>>,
+    pub(super) fixed_cb_cache: FxHashMap<(u32, u32), bool>,
     /// True when at least one currently styled live element (or its pseudos)
     /// uses CSS counters or walk-dependent quotes. Checked instead of a global
     /// stylesheet flag so unused `quotes`/`counter-reset` rules in large UI
@@ -109,7 +122,18 @@ pub struct StyleTree {
     last_incremental_visited: usize,
 }
 
+impl Drop for StyleTree {
+    fn drop(&mut self) {
+        self.return_share_cache_to_lru();
+    }
+}
+
 impl StyleTree {
+    /// Purge thread-local iframe `StyleShareCache` LRU entries.
+    pub fn clear_thread_share_cache() {
+        clear_thread_iframe_share_cache();
+    }
+
     pub fn new(within_root: Option<NodeId>) -> Self {
         Self {
             within_root,
@@ -120,13 +144,19 @@ impl StyleTree {
             rules_len: 0,
             css_key: None,
             effective_css_key: 0,
-            shadowed_rule_mask: None,
+            compact_map: CompactRuleMap::default(),
             rule_hashes: Vec::new(),
             layer_ranks: Vec::new(),
             registry: diting_css::props::registry_snapshot(),
             viewport_bits: (0, 0),
             sheet_has_explicit_inherit: false,
             sheet_has_custom_inherit: false,
+            sheet_has_relative_url: false,
+            tree_has_inline_url: false,
+            share_cache: None,
+            share_cache_env: None,
+            canon_hashes: Vec::new(),
+            fixed_cb_cache: FxHashMap::default(),
             tree_has_counters_or_quotes: false,
             tree_has_slots: false,
             has_inline_inherit: false,
@@ -166,7 +196,13 @@ impl StyleTree {
         self.rules_len = 0;
         self.css_key = None;
         self.effective_css_key = 0;
-        self.shadowed_rule_mask = None;
+        self.compact_map = CompactRuleMap::default();
+        self.sheet_has_relative_url = false;
+        self.tree_has_inline_url = false;
+        self.share_cache = None;
+        self.share_cache_env = None;
+        self.canon_hashes.clear();
+        self.fixed_cb_cache.clear();
         self.rule_hashes.clear();
         self.layer_ranks.clear();
         self.last_dom_tree_id = 0;
@@ -356,26 +392,7 @@ impl StyleTree {
 
         // Refresh sheet metadata when the stylesheet or environment changed.
         if !same_rules {
-            let rule_hashes: Vec<(u64, u64)> =
-                rules.iter().map(style_memo::rule_fingerprint).collect();
-            let layer_ranks = diting_css::rule_layer_ranks(rules);
-            let eff_key = css_key
-                .filter(|&k| k != 0)
-                .unwrap_or_else(|| synth_css_key(&rule_hashes, &layer_ranks));
-            let (has_inh, has_custom_inh, _has_cnt) = scan_sheet_features(rules);
-            self.rule_hashes = rule_hashes;
-            self.layer_ranks = layer_ranks;
-            self.rules_len = rules.len();
-            self.css_key = css_key;
-            self.effective_css_key = eff_key;
-            self.shadowed_rule_mask = build_shadowed_rule_mask(rules);
-            self.sheet_has_explicit_inherit = has_inh;
-            self.sheet_has_custom_inherit = has_custom_inh;
-            self.tree_has_counters_or_quotes = false;
-            self.tree_has_slots = false;
-            self.registry = registry;
-            self.viewport_bits = viewport_bits;
-            self.buckets = None;
+            self.refresh_sheet_metadata(rules, css_key, registry, viewport_bits, quirks);
         }
 
         // Fall back to full Arc-shared walk for cold/sheet-change/counter/
@@ -559,7 +576,12 @@ impl StyleTree {
         };
 
         let buckets = self.buckets.take().expect("buckets checked Some above");
-        let mut share_cache = StyleShareCache::new();
+        let cache_persisted = self.share_cache_env.is_some();
+        let mut share_cache = if cache_persisted {
+            self.share_cache.take().unwrap_or_else(StyleShareCache::new)
+        } else {
+            StyleShareCache::new()
+        };
         let mut visited = 0usize;
         let mut saw_animation = self.last_has_animation;
         let mut saw_counter_or_quote = false;
@@ -575,6 +597,7 @@ impl StyleTree {
             has_shadows,
             &root_nodes,
             &mut share_cache,
+            cache_persisted,
             &mut visited,
             max_budget,
             pre_prune_len,
@@ -582,6 +605,9 @@ impl StyleTree {
             &mut saw_counter_or_quote,
         );
         self.buckets = Some(buckets);
+        if cache_persisted {
+            self.share_cache = Some(share_cache);
+        }
         self.last_incremental_visited = visited;
 
         if !walk_ok || saw_counter_or_quote {
@@ -630,6 +656,7 @@ impl StyleTree {
         has_shadows: bool,
         root_nodes: &[NodeId],
         share_cache: &mut StyleShareCache,
+        cache_persisted: bool,
         visited: &mut usize,
         max_budget: usize,
         pre_prune_len: usize,
@@ -678,8 +705,9 @@ impl StyleTree {
         let mut staged_dirty_paint: Vec<NodeId> = Vec::new();
         let mut staged_structural = false;
         let mut staged_inline_inherit = false;
+        let mut staged_inline_url = false;
         let mut staged_saw_slot = false;
-        let mut arc_hashes: FxHashMap<usize, (u64, u64)> = FxHashMap::default();
+        let mut arc_hashes: FxHashMap<usize, (u64, u64, bool)> = FxHashMap::default();
 
         while let Some(frame) = stack.pop() {
             if frame.depth > MAX_DEPTH {
@@ -733,13 +761,24 @@ impl StyleTree {
                 is_html_slot,
             ) = if !need_self {
                 // This node itself is clean (`is_present` guarantees it is an element);
-                // only a strict descendant is dirty. Derive a canonical `parent_share_id`
-                // from the persisted `Arc` pointer (tagged with `CLEAN_PARENT_TAG`) so
-                // newly inserted sibling children share styles in O(1).
+                // only a strict descendant is dirty. Reuse canonical `share_id` and
+                // `inherit_face` from persisted `share_cache` when available.
                 let cs = Arc::clone(existing_cs.expect("checked is_present"));
                 let meta = existing_meta.expect("checked is_present");
-                let clean_share_id =
-                    ((Arc::as_ptr(&cs) as u64) & ((1u64 << 62) - 1)) | CLEAN_PARENT_TAG;
+                let clean_share_id = if cache_persisted {
+                    if meta.share_id != 0 {
+                        u64::from(meta.share_id)
+                    } else {
+                        share_cache.alloc_unique_id()
+                    }
+                } else {
+                    ((Arc::as_ptr(&cs) as u64) & ((1u64 << 62) - 1)) | CLEAN_PARENT_TAG
+                };
+                let clean_face = if cache_persisted && meta.inherit_face_id != 0 {
+                    Some((meta.inherit_face_id, meta.inherit_face_var))
+                } else {
+                    None
+                };
                 (
                     cs,
                     false,
@@ -747,7 +786,7 @@ impl StyleTree {
                     f32::from_bits(meta.child_root_fs_bits),
                     f32::from_bits(meta.zoom_accum_bits),
                     Some(clean_share_id),
-                    None,
+                    clean_face,
                     false,
                 )
             } else {
@@ -803,6 +842,14 @@ impl StyleTree {
                 let tag_str = tag_local.as_str();
                 if elem_has_inline_inherit {
                     staged_inline_inherit = true;
+                }
+                if inline_opt.as_deref().is_some_and(|s| {
+                    s.len() >= 5
+                        && s.as_bytes()
+                            .windows(4)
+                            .any(|w| w.eq_ignore_ascii_case(b"url("))
+                }) {
+                    staged_inline_url = true;
                 }
 
                 let mut my_share_id = None;
@@ -897,6 +944,14 @@ impl StyleTree {
                     my_face = None;
                 }
 
+                let raw_z = frame.zoom_accum * cs.zoom_declared.unwrap_or(1.0);
+                let z = if raw_z.is_finite() && raw_z > 0.0 {
+                    raw_z.clamp(1e-4, 1e4)
+                } else {
+                    1.0
+                };
+                let zoomed = (z - 1.0).abs() > f32::EPSILON;
+
                 // Resolve cacheable walk-independent `::before` / `::after` pseudos.
                 let mut elem_has_pseudo = false;
                 if has_pseudo {
@@ -904,7 +959,7 @@ impl StyleTree {
                     let a_bucket = storage_for_pseudo.get_pseudo(1, frame.nid.index());
                     if !b_bucket.is_empty() || !a_bucket.is_empty() {
                         let pcr = &storage_for_pseudo.pseudo_content_rule;
-                        let Ok(before) = resolve_inc_pseudo(
+                        let Ok((before, before_shared)) = resolve_inc_pseudo_cached(
                             tree,
                             frame.nid,
                             rules,
@@ -913,11 +968,14 @@ impl StyleTree {
                             &cs,
                             frame.root_fs,
                             viewport,
+                            0,
+                            my_share_id,
+                            share_cache,
                         ) else {
                             *saw_counter_or_quote = true;
                             return false;
                         };
-                        let Ok(after) = resolve_inc_pseudo(
+                        let Ok((after, after_shared)) = resolve_inc_pseudo_cached(
                             tree,
                             frame.nid,
                             rules,
@@ -926,29 +984,43 @@ impl StyleTree {
                             &cs,
                             frame.root_fs,
                             viewport,
+                            1,
+                            my_share_id,
+                            share_cache,
                         ) else {
                             *saw_counter_or_quote = true;
                             return false;
                         };
                         if before.is_some() || after.is_some() {
                             elem_has_pseudo = true;
-                            Arc::make_mut(&mut cs).pseudos =
-                                Some(Box::new(diting_css::PseudoPair {
-                                    before,
-                                    after,
-                                    overflow_extent: None,
-                                }));
+                            if !zoomed
+                                && cs.zoom_accum == 1.0
+                                && my_share_id.is_some_and(StyleShareCache::is_canonical_id)
+                                && before_shared
+                                && after_shared
+                            {
+                                cs = share_cache.get_or_insert_with_pseudos(
+                                    my_share_id.expect("checked canonical"),
+                                    &cs,
+                                    before.as_ref(),
+                                    after.as_ref(),
+                                );
+                            } else {
+                                Arc::make_mut(&mut cs).pseudos =
+                                    Some(Box::new(diting_css::PseudoPair {
+                                        before: before.map(|a| {
+                                            Arc::try_unwrap(a).unwrap_or_else(|s| (*s).clone())
+                                        }),
+                                        after: after.map(|a| {
+                                            Arc::try_unwrap(a).unwrap_or_else(|s| (*s).clone())
+                                        }),
+                                        overflow_extent: None,
+                                    }));
+                            }
                         }
                     }
                 }
 
-                let raw_z = frame.zoom_accum * cs.zoom_declared.unwrap_or(1.0);
-                let z = if raw_z.is_finite() && raw_z > 0.0 {
-                    raw_z.clamp(1e-4, 1e4)
-                } else {
-                    1.0
-                };
-                let zoomed = (z - 1.0).abs() > f32::EPSILON;
                 if zoomed {
                     let cs_mut = Arc::make_mut(&mut cs);
                     diting_css::scale_computed_px(cs_mut, z);
@@ -965,6 +1037,18 @@ impl StyleTree {
                     Arc::make_mut(&mut cs).zoom_accum = 1.0;
                 }
 
+                let canon_sid = if cache_persisted
+                    && my_share_id.is_some_and(StyleShareCache::is_canonical_id)
+                {
+                    my_share_id.expect("checked canonical") as u32
+                } else {
+                    0
+                };
+                let (iface_id, iface_var) = if cache_persisted && !zoomed {
+                    my_face.unwrap_or((0, false))
+                } else {
+                    (0, false)
+                };
                 let child_root_fs = if parent_cs.is_none() {
                     cs.font_size.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE)
                 } else {
@@ -975,25 +1059,30 @@ impl StyleTree {
                         (old_meta.layout_hash, old_meta.inherited_hash)
                     }
                     _ => {
-                        let ptr = Arc::as_ptr(&cs) as usize;
-                        *arc_hashes.entry(ptr).or_insert_with(|| {
-                            (
-                                style_memo::style_layout_fields_hash(&cs),
-                                style_inherited_hash(&cs),
-                            )
-                        })
+                        let (lh, ih, _) = lookup_or_compute_hashes(
+                            &cs,
+                            canon_sid,
+                            &mut self.canon_hashes,
+                            &mut arc_hashes,
+                        );
+                        (lh, ih)
                     }
                 };
 
                 let (inherited_changed, non_inh_changed) = match (&existing_cs, &existing_meta) {
                     (Some(old_cs), Some(old_meta)) => {
                         let any_diff = if (old_meta.layout_hash != new_layout_hash
-                            && !crate::style_tree_hash::is_pure_childless_fixed_cb_toggle(
+                            && !is_pure_fixed_cb_toggle_cached(
                                 tree,
                                 has_shadows,
                                 frame.nid,
                                 old_cs,
                                 &cs,
+                                old_meta,
+                                canon_sid,
+                                elem_has_pseudo,
+                                zoomed,
+                                &mut self.fixed_cb_cache,
                             ))
                             || (is_checkable
                                 && old_meta.attr_rev != live_attr_rev
@@ -1050,6 +1139,9 @@ impl StyleTree {
                         is_uncacheable,
                         has_inline_inherit: elem_has_inline_inherit,
                         last_seen: self.run_gen,
+                        share_id: canon_sid,
+                        inherit_face_id: iface_id,
+                        inherit_face_var: iface_var,
                     },
                     is_uncacheable,
                 ));
@@ -1207,6 +1299,9 @@ impl StyleTree {
         if staged_inline_inherit {
             self.has_inline_inherit = true;
         }
+        if staged_inline_url {
+            self.tree_has_inline_url = true;
+        }
         if staged_saw_slot {
             self.tree_has_slots = true;
         }
@@ -1248,114 +1343,6 @@ impl StyleTree {
         true
     }
 
-    /// When the selector match index falls back to a full rebuild (`mode == 2`)
-    /// under an unchanged stylesheet (`same_rules`), diff `old_b` against `new_b`
-    /// over live nodes in `self.styles` and prune detached/unrendered nodes so
-    /// small structural edits stay incremental instead of re-cascading the whole
-    /// tree. Returns `true` when recovery succeeded within budget.
-    fn recover_buckets_diff(
-        &mut self,
-        tree: &DomTree,
-        has_shadows: bool,
-        old_b: &CachedNodeBuckets,
-        new_b: &CachedNodeBuckets,
-        patch_touched: &mut Vec<usize>,
-    ) -> bool {
-        let target_root = self.within_root.unwrap_or_else(|| tree.document());
-        let check_pseudo = old_b.has_pseudo || new_b.has_pseudo;
-        let max_changes = self.styles.len().saturating_mul(3) / 4 + 32;
-        let mut removed: Vec<NodeId> = Vec::new();
-        let mut touched: Vec<usize> = Vec::new();
-        {
-            let view = tree.read_view();
-            let slot_cap = view.node_slot_count();
-            let mut attach_memo = vec![0u8; slot_cap];
-            let mut trail: Vec<NodeId> = Vec::with_capacity(32);
-            let step_cap = slot_cap.saturating_add(16);
-            for &nid in self.styles.keys() {
-                if view.get(nid).is_none() {
-                    removed.push(nid);
-                    if removed.len() + touched.len() > max_changes {
-                        return false;
-                    }
-                    continue;
-                }
-                let idx = nid.index();
-                let attached = if idx < slot_cap && attach_memo[idx] != 0 {
-                    attach_memo[idx] == 2
-                } else {
-                    trail.clear();
-                    let mut cur = nid;
-                    let mut res = false;
-                    for _ in 0..step_cap {
-                        if cur == target_root {
-                            res = true;
-                            break;
-                        }
-                        let ci = cur.index();
-                        if ci < slot_cap && attach_memo[ci] != 0 {
-                            res = attach_memo[ci] == 2;
-                            break;
-                        }
-                        trail.push(cur);
-                        let parent = view.get(cur).and_then(|n| n.parent);
-                        if let Some(p) = parent {
-                            if has_shadows && view.shadow_root(p).is_some_and(|sr| sr != cur) {
-                                // Light child of a shadow host when `!self.tree_has_slots`.
-                                res = false;
-                                break;
-                            }
-                            cur = p;
-                        } else if let Some(host) = view.shadow_host(cur) {
-                            cur = host;
-                        } else {
-                            res = false;
-                            break;
-                        }
-                    }
-                    let mark = if res { 2 } else { 1 };
-                    for &a in &trail {
-                        let ai = a.index();
-                        if ai < slot_cap {
-                            attach_memo[ai] = mark;
-                        }
-                    }
-                    res
-                };
-                if !attached {
-                    removed.push(nid);
-                } else {
-                    let changed = old_b.get_normal(idx) != new_b.get_normal(idx)
-                        || (check_pseudo
-                            && (old_b.get_pseudo(0, idx) != new_b.get_pseudo(0, idx)
-                                || old_b.get_pseudo(1, idx) != new_b.get_pseudo(1, idx)));
-                    if changed {
-                        touched.push(idx);
-                    }
-                }
-                if removed.len() + touched.len() > max_changes {
-                    return false;
-                }
-            }
-        }
-        if !removed.is_empty() {
-            self.structural_change = true;
-            for rm in removed {
-                if self.styles.remove(&rm).is_some() {
-                    self.meta.remove(&rm);
-                    self.pseudo_nodes.remove(&rm);
-                    self.animated_nodes.remove(&rm);
-                    if self.slot_to_node.get(&(rm.index() as u32)) == Some(&rm) {
-                        self.slot_to_node.remove(&(rm.index() as u32));
-                    }
-                    self.removed_nodes.push(rm);
-                }
-            }
-        }
-        patch_touched.extend(touched);
-        true
-    }
-
     /// Synchronize `self.buckets` via `rule_match_sets_*_incremental_patched`.
     /// Returns `(clean_noop, buckets_incremental)`.
     fn sync_buckets_patched(
@@ -1367,15 +1354,20 @@ impl StyleTree {
         patch_touched: &mut Vec<usize>,
         purged: &mut Vec<usize>,
     ) -> (bool, bool) {
-        let rule_selectors: Vec<&str> =
-            effective_rule_selectors(rules, self.shadowed_rule_mask.as_deref());
-        let eff_key = salt_css_key(self.effective_css_key, self.shadowed_rule_mask.is_some());
+        let rule_selectors = self.compact_map.match_selectors(rules);
+        let eff_key = self.compact_map.match_css_key(self.effective_css_key);
         let expected_rev = self.buckets.as_ref().map(|b| b.match_rev);
         let mut any_apply_called = false;
+        let compact = &self.compact_map;
+        let buckets_slot = &mut self.buckets;
         let mut apply = |op: u8, a1: &[usize], a2: &[usize], triples: &[(usize, usize, u32)]| {
             any_apply_called = true;
-            if let Some(b) = self.buckets.as_mut() {
-                b.apply_patch_op(op, a1, a2, triples, rules);
+            if let Some(b) = buckets_slot.as_mut() {
+                if compact.is_identity {
+                    b.apply_patch_op(op, a1, a2, triples, rules);
+                } else {
+                    b.apply_patch_op_mapped(op, a1, a2, triples, rules, compact);
+                }
             }
             if track_slots {
                 match op {
@@ -1412,14 +1404,20 @@ impl StyleTree {
                 (false, true)
             }
             _ => {
-                let new_b = CachedNodeBuckets::build_from_sets(eff_key, rules, new_rev, &sets);
+                let new_b = CachedNodeBuckets::build_from_sets_mapped(
+                    eff_key,
+                    rules,
+                    new_rev,
+                    &sets,
+                    self.compact_map.rule_to_compact_opt(),
+                );
                 let prev_b = self.buckets.take();
                 let recovered = track_slots
                     && !any_apply_called
                     && self.styles.len() > 256
                     && (!has_shadows || !self.tree_has_slots)
                     && prev_b.as_ref().is_some_and(|old_b| {
-                        self.recover_buckets_diff(tree, has_shadows, old_b, &new_b, patch_touched)
+                        recover_buckets_diff(self, tree, has_shadows, old_b, &new_b, patch_touched)
                     });
                 self.buckets = Some(new_b);
                 (false, recovered)
@@ -1451,6 +1449,9 @@ mod tests {
     use crate::cascade_walk::{CascadeBucketStorage, CascadeWalkCtx, visit};
     use crate::compute_styles_timed;
     use crate::counters::CounterState;
+    use crate::style_tree_hash::{
+        build_shadowed_rule_mask, effective_rule_selectors, salt_css_key,
+    };
     use diting_css::{CssMediaType, parse_stylesheet_full};
     use diting_dom::tree_sink::parse_html;
     use diting_html5ever::LocalName;
@@ -2509,5 +2510,100 @@ mod tests {
         assert!(!sc.can_use_inherit_face(&rules, &[], Some("background: VAR(--a)"), true));
         assert!(!sc.can_use_inherit_face(&rules, &[], Some("background: Var(--a)"), true));
         assert!(sc.can_use_inherit_face(&rules, &[], Some("background: VAR(--a)"), false));
+    }
+
+    #[test]
+    fn compact_rule_map_persistent_share_cache_and_iframe_lru_parity() {
+        StyleTree::clear_thread_share_cache();
+        let css = r#"
+            .empty {}
+            .dup { color: rgb(1, 2, 3); }
+            .dup { color: rgb(1, 2, 3); }
+            .dup { padding: 6px; }
+            .dup { background-color: rgb(10, 20, 30); }
+            .btn::before { content: ">"; color: rgb(4, 5, 6); }
+            .btn.open::before { content: "v"; color: rgb(7, 8, 9); }
+            .chev { display: inline-block; width: 10px; height: 10px; }
+            .open .chev { transform: rotate(90deg); }
+        "#;
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+
+        let make_iframe_tree = || {
+            let tree = parse_html(
+                "<!doctype html><html><body>\
+                 <div id=\"wrap\" class=\"dup\"><button id=\"btn\" class=\"btn\">Menu<span id=\"c1\" class=\"chev\"></span><span id=\"c2\" class=\"chev\"></span></button></div>\
+                 </body></html>",
+            );
+            let root = tree
+                .children(tree.document())
+                .into_iter()
+                .find(|&c| tree.with_node(c, |n| n.is_element()).unwrap_or(false))
+                .unwrap();
+            (tree, root)
+        };
+
+        let (tree1, root1) = make_iframe_tree();
+        let mut st1 = StyleTree::new(Some(root1));
+        let _ = st1.recalc_incremental(&tree1, &rules, &kf, None, &[], vp, Some(9101));
+        assert!(!st1.compact_map.is_identity);
+        assert!(st1.compact_map.unique_rep_rules.len() < rules.len());
+        let cold1 = crate::compute_styles_timed_within(&tree1, &rules, &kf, None, root1, &[], vp);
+        assert_eq!(st1.styles().len(), cold1.len());
+        for (nid, cs) in &cold1 {
+            assert_eq!(st1.styles().get(nid).map(Arc::as_ref), Some(cs));
+        }
+
+        // Toggle open -> close -> open to exercise persistent StyleShareCache,
+        // cached pseudo resolution, and fixed_cb_cache on childless chevrons.
+        let btn1 = tree1.get_element_by_id("btn").unwrap();
+        let c1 = tree1.get_element_by_id("c1").unwrap();
+        for &cls in &["btn open", "btn", "btn open"] {
+            tree1.set_attribute_noted(btn1, "class", cls);
+            let _ = st1.recalc_incremental(&tree1, &rules, &kf, None, &[], vp, Some(9101));
+            assert!(!st1.full_rebuild_last_sync);
+            assert!(
+                !st1.dirty_layout_nodes.contains(&c1),
+                "childless chevron transform toggle must stay paint-only"
+            );
+            let cold =
+                crate::compute_styles_timed_within(&tree1, &rules, &kf, None, root1, &[], vp);
+            assert_eq!(st1.styles().len(), cold.len());
+            for (nid, cs) in &cold {
+                assert_eq!(st1.styles().get(nid).map(Arc::as_ref), Some(cs));
+            }
+        }
+        assert!(!st1.fixed_cb_cache.is_empty());
+
+        // Dropping st1 returns its StyleShareCache to the thread-local iframe LRU;
+        // a brand-new iframe with the same rules must reuse it with bit-for-bit parity.
+        drop(st1);
+        let (tree2, root2) = make_iframe_tree();
+        let mut st2 = StyleTree::new(Some(root2));
+        let _ = st2.recalc_incremental(&tree2, &rules, &kf, None, &[], vp, Some(9101));
+        assert!(!st2.canon_hashes.is_empty());
+        let cold2 = crate::compute_styles_timed_within(&tree2, &rules, &kf, None, root2, &[], vp);
+        assert_eq!(st2.styles().len(), cold2.len());
+        for (nid, cs) in &cold2 {
+            assert_eq!(st2.styles().get(nid).map(Arc::as_ref), Some(cs));
+        }
+        drop(st2);
+
+        // Inline `url(...)` must set `tree_has_inline_url` so it never pollutes the LRU.
+        StyleTree::clear_thread_share_cache();
+        let tree3 = parse_html(
+            "<!doctype html><html><body><div style=\"background-image: url(a.png)\"></div></body></html>",
+        );
+        let root3 = tree3
+            .children(tree3.document())
+            .into_iter()
+            .find(|&c| tree3.with_node(c, |n| n.is_element()).unwrap_or(false))
+            .unwrap();
+        let mut st3 = StyleTree::new(Some(root3));
+        let _ = st3.recalc_incremental(&tree3, &rules, &kf, None, &[], vp, Some(9101));
+        assert!(st3.tree_has_inline_url);
+        drop(st3);
+        StyleTree::clear_thread_share_cache();
     }
 }

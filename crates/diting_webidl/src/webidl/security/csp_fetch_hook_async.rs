@@ -1092,57 +1092,139 @@ fn find_meta_attr_value<'a>(attrs: &'a str, target_name: &str) -> Option<&'a str
     None
 }
 
-pub(in super::super) fn extract_raw_meta_csp(html: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if html.is_empty() {
-        return out;
-    }
-    let mut cleaned = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(cstart) = rest.find("<!--") {
-        cleaned.push_str(&rest[..cstart]);
-        let after = &rest[cstart + 4..];
-        if let Some(cend) = after.find("-->") {
-            rest = &after[cend + 3..];
-        } else {
-            rest = &rest[cstart..];
-            break;
+/// Zero-allocation SIMD/SWAR scan from `start` for `<` followed by `m`/`M`
+/// (potential `<meta`) or `!` (potential `<!--` comment).
+#[inline]
+fn find_lt_meta_or_bang(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vandq_u8, vceqq_u8, vdupq_n_u8, vextq_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
+            vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        // SAFETY: NEON is mandatory on aarch64; bounds checked before every load.
+        unsafe {
+            let (v_lt, v_case, v_m, v_bang) = (
+                vdupq_n_u8(b'<'),
+                vdupq_n_u8(0x20),
+                vdupq_n_u8(b'm'),
+                vdupq_n_u8(b'!'),
+            );
+            let match16 = |c: std::arch::aarch64::uint8x16_t, n: std::arch::aarch64::uint8x16_t| {
+                vandq_u8(
+                    vceqq_u8(c, v_lt),
+                    vorrq_u8(vceqq_u8(vorrq_u8(n, v_case), v_m), vceqq_u8(n, v_bang)),
+                )
+            };
+            let ptr = bytes.as_ptr();
+            while i + 65 <= len {
+                let (c0, c1, c2, c3, c4) = (
+                    vld1q_u8(ptr.add(i)),
+                    vld1q_u8(ptr.add(i + 16)),
+                    vld1q_u8(ptr.add(i + 32)),
+                    vld1q_u8(ptr.add(i + 48)),
+                    vld1q_u8(ptr.add(i + 49)),
+                );
+                let h0 = match16(c0, vextq_u8::<1>(c0, c1));
+                let h1 = match16(c1, vextq_u8::<1>(c1, c2));
+                let h2 = match16(c2, vextq_u8::<1>(c2, c3));
+                let h3 = match16(c3, c4);
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(h0, h1), vorrq_u8(h2, h3))) != 0 {
+                    for (off, h) in [(0usize, h0), (16, h1), (32, h2), (48, h3)] {
+                        let m = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                            vreinterpretq_u16_u8(h),
+                        )));
+                        if m != 0 {
+                            return i + off + (m.trailing_zeros() >> 2) as usize;
+                        }
+                    }
+                }
+                i += 64;
+            }
+            while i + 17 <= len {
+                let h = match16(vld1q_u8(ptr.add(i)), vld1q_u8(ptr.add(i + 1)));
+                let m = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(h),
+                )));
+                if m != 0 {
+                    return i + (m.trailing_zeros() >> 2) as usize;
+                }
+                i += 16;
+            }
         }
     }
-    cleaned.push_str(rest);
+    while i + 1 < len {
+        let Some(rel) = bytes[i..len - 1].iter().position(|&b| b == b'<') else {
+            return len;
+        };
+        let idx = i + rel;
+        let b1 = bytes[idx + 1];
+        if (b1 | 0x20) == b'm' || b1 == b'!' {
+            return idx;
+        }
+        i = idx + 1;
+    }
+    len
+}
 
-    let bytes = cleaned.as_bytes();
+pub(in super::super) fn extract_raw_meta_csp(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     while i + 5 <= len {
-        if bytes[i] == b'<'
+        i = find_lt_meta_or_bang(bytes, i);
+        if i + 4 > len {
+            break;
+        }
+        if bytes[i + 1] == b'!' {
+            if bytes[i + 2] == b'-' && bytes[i + 3] == b'-' {
+                i = match html[i + 4..].find("-->") {
+                    Some(rel_end) => i + 4 + rel_end + 3,
+                    None => i + 4,
+                };
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+        if i + 5 <= len
             && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"meta")
             && (i + 5 == len || !(bytes[i + 5].is_ascii_alphanumeric() || bytes[i + 5] == b'_'))
         {
             let attr_start = i + 5;
-            if let Some(rel_gt) = bytes[attr_start..].iter().position(|&b| b == b'>') {
-                let mut attr_end = attr_start + rel_gt;
-                if attr_end > attr_start && bytes[attr_end - 1] == b'/' {
-                    attr_end -= 1;
-                }
-                let attrs = &cleaned[attr_start..attr_end];
-                if let Some(raw_he) = find_meta_attr_value(attrs, "http-equiv")
-                    && decode_html_attr_entities(raw_he)
+            let Some(rel_gt) = bytes[attr_start..].iter().position(|&b| b == b'>') else {
+                break;
+            };
+            let mut attr_end = attr_start + rel_gt;
+            if attr_end > attr_start && bytes[attr_end - 1] == b'/' {
+                attr_end -= 1;
+            }
+            let attrs = &html[attr_start..attr_end];
+            if let Some(raw_he) = find_meta_attr_value(attrs, "http-equiv")
+                && if !raw_he.contains('&') {
+                    raw_he
                         .trim()
                         .eq_ignore_ascii_case("content-security-policy")
-                    && let Some(raw_c) = find_meta_attr_value(attrs, "content")
-                {
-                    let decoded = decode_html_attr_entities(raw_c);
-                    let t = decoded.trim();
-                    if !t.is_empty() {
-                        out.push(t.to_string());
-                    }
+                } else {
+                    decode_html_attr_entities(raw_he)
+                        .trim()
+                        .eq_ignore_ascii_case("content-security-policy")
                 }
-                i = attr_start + rel_gt + 1;
-                continue;
+                && let Some(raw_c) = find_meta_attr_value(attrs, "content")
+            {
+                let decoded = decode_html_attr_entities(raw_c);
+                let t = decoded.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
             }
+            i = attr_start + rel_gt + 1;
+            continue;
         }
-        i += 1;
+        i += 2;
     }
     out
 }
@@ -1402,3 +1484,64 @@ webidl_cb!(pub(in super::super) fn cb_scan_prefetch_subtree(scope, global, args)
         }
     }
 });
+
+#[cfg(test)]
+mod tests {
+    use super::extract_raw_meta_csp;
+
+    #[test]
+    fn csp_meta_extract_raw_fast_skip_and_edge_cases() {
+        assert!(extract_raw_meta_csp("").is_empty());
+        assert!(extract_raw_meta_csp("<!DOCTYPE html><div>hello world</div>").is_empty());
+        assert!(
+            extract_raw_meta_csp(
+                r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"></head><body><main><mark>hi</mark></main></body></html>"#
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            extract_raw_meta_csp(
+                r#"<html><head><meta http-equiv="Content-Security-Policy" content="default-src 'self'"></head></html>"#
+            ),
+            vec!["default-src 'self'"]
+        );
+        assert_eq!(
+            extract_raw_meta_csp(
+                r#"<META HTTP-EQUIV='&#x43;ontent-Security-Policy' CONTENT="script-src &#39;self&#39; &amp; &quot;x&quot;"/>"#
+            ),
+            vec![r#"script-src 'self' & "x""#]
+        );
+        // Commented-out `<meta>` is ignored; subsequent live `<meta>` is extracted.
+        assert_eq!(
+            extract_raw_meta_csp(
+                r#"<!-- <meta http-equiv="Content-Security-Policy" content="default-src 'none'"> --><meta http-equiv="Content-Security-Policy" content="img-src *">"#
+            ),
+            vec!["img-src *"]
+        );
+        // Unclosed comment preserves trailing scan parity with legacy behavior.
+        assert_eq!(
+            extract_raw_meta_csp(
+                r#"<!-- unclosed <meta http-equiv="Content-Security-Policy" content="style-src 'self'">"#
+            ),
+            vec!["style-src 'self'"]
+        );
+        // Non-meta tag starting with `meta` (`<metadata>`) is ignored.
+        assert!(
+            extract_raw_meta_csp(
+                r#"<metadata http-equiv="Content-Security-Policy" content="default-src 'none'">"#
+            )
+            .is_empty()
+        );
+        // Exercise 64-byte NEON loop, 16-byte loop, and scalar tail across all alignments.
+        for pad in 0..72 {
+            let mut doc = "a".repeat(pad);
+            doc.push_str(r#"<main></main><!----><meta http-equiv="Content-Security-Policy" content="default-src 'none'">"#);
+            doc.push_str(&"b".repeat(72 - pad));
+            assert_eq!(
+                extract_raw_meta_csp(&doc),
+                vec!["default-src 'none'"],
+                "alignment pad={pad}"
+            );
+        }
+    }
+}

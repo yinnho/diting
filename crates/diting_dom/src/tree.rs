@@ -579,6 +579,7 @@ pub(crate) struct WithinMatchCache {
     pub(crate) subtree_count: usize,
     pub(crate) cached_nodes: FxHashSet<NodeId>,
     pub(crate) cache: MatchCacheBox,
+    pub(crate) wide_cache: Option<crate::selector::WithinWideCache>,
 }
 
 /// Lazy O(1) `id -> first element in tree order` map for one detached/iframe
@@ -1436,8 +1437,7 @@ impl DomTree {
             } else {
                 inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
                 if was_text || now_text {
-                    inner.within_structure_epoch_gen =
-                        inner.within_structure_epoch_gen.wrapping_add(1);
+                    shadow::bump_wgen_keep_shadow_anc(&mut inner);
                 }
                 if ss_elem_touched || ((was_text || now_text) && anc.inside_style) {
                     inner.within_stylesheet_epoch_gen =
@@ -1447,7 +1447,7 @@ impl DomTree {
         } else if !Self::is_connected_inner(&inner, id) {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             if was_text || now_text {
-                inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+                shadow::bump_wgen_keep_shadow_anc(&mut inner);
             }
         }
         Some(out)

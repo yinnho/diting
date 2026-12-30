@@ -22,12 +22,15 @@ pub(super) fn next_match_set_rev() -> u64 {
 mod fast_match;
 mod invalidation;
 mod probe;
+mod rule_cache;
 mod within;
 
+pub(crate) use fast_match::WithinWideCache;
 pub(super) use invalidation::{Bloom128, FastAncestorBloom, selector_ancestor_bloom128};
 pub(crate) use probe::RuleIndex;
 pub use probe::RuleMatchSets;
 pub(super) use probe::{RuleBuckets, matched_selector_specificity};
+pub use rule_cache::clear_thread_rule_index_cache;
 
 use rustc_hash::FxHashSet;
 
@@ -470,7 +473,12 @@ impl DomTree {
                     mapped
                 }
                 Some(_) | None => {
-                    let index = self.compile_rule_index(rule_selectors);
+                    let (index, selector_hashes) = rule_cache::get_or_compile_rule_index(
+                        self,
+                        rule_selectors,
+                        incoming_fp,
+                        self.is_quirks(),
+                    );
                     let mut hits = HashMap::new();
                     let mut pseudo_hits = HashMap::new();
                     let probe_ids = if isolate_outer_shadow && !index.has_part_rules {
@@ -496,7 +504,7 @@ impl DomTree {
                         css_key: (css_key != 0).then_some(css_key),
                         rev,
                         selectors_fp: incoming_fp,
-                        selector_hashes: selector_hashes_box(rule_selectors),
+                        selector_hashes,
                         isolate_outer_shadow,
                         index,
                         sets: sets.clone(),
@@ -1478,14 +1486,14 @@ impl DomTree {
             css_key: (css_key != 0).then_some(css_key),
             rev: next_match_set_rev(),
             selectors_fp: selectors_fingerprint(rule_selectors),
-            selector_hashes: new_hashes,
+            selector_hashes: Arc::from(new_hashes),
             isolate_outer_shadow,
             sets: Arc::new(RuleMatchSets {
                 hits,
                 specificity: index.specificity.clone(),
                 pseudo_hits,
             }),
-            index,
+            index: Arc::new(index),
         }
     }
 }
@@ -1504,9 +1512,9 @@ pub(crate) struct MatchCacheBox {
     selectors_fp: (usize, u64, u64),
     /// Per-rule 128-bit hashes aligned with `index.rules` for `remap_match_cache`,
     /// avoiding 20k+ heap `String` clones per cached DOM.
-    selector_hashes: Box<[(u64, u64)]>,
+    selector_hashes: Arc<[(u64, u64)]>,
     isolate_outer_shadow: bool,
-    index: RuleIndex,
+    index: Arc<RuleIndex>,
     /// Shared with the handle the last sync handed out: when the caller
     /// drops its handle before the next sync (the style run's shape), the
     /// sync moves the sets in place instead of copying the whole hit map.

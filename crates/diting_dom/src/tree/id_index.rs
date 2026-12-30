@@ -359,7 +359,29 @@ fn build_exact_attr_map(
 /// is 100% authoritative, so main-document `structure_epoch_gen` bumps never
 /// invalidate the cache.
 const DETACHED_MAIN_GEN_SENTINEL: u64 = 1u64 << 63;
-const MAIN_GEN_MASK: u64 = !DETACHED_MAIN_GEN_SENTINEL;
+/// Bit-62 flag set when the cached subtree contains zero duplicate non-empty
+/// `id` attributes, enabling exact in-place updates on single-node ID writes
+/// and `innerHTML` replacements without rescanning the full subtree.
+const NO_DUPS_FLAG: u64 = 1u64 << 62;
+const MAIN_GEN_MASK: u64 = !(DETACHED_MAIN_GEN_SENTINEL | NO_DUPS_FLAG);
+
+#[inline]
+fn is_detached_cache(cache: &WithinIdCache) -> bool {
+    (cache.main_struct_gen & DETACHED_MAIN_GEN_SENTINEL) != 0
+}
+
+#[inline]
+fn cache_has_no_dups(cache: &WithinIdCache) -> bool {
+    (cache.main_struct_gen & NO_DUPS_FLAG) != 0
+}
+
+#[inline]
+fn within_cache_valid(cache: &WithinIdCache, inner: &DomTreeInner) -> bool {
+    cache.struct_gen == inner.within_id_struct_gen
+        && (is_detached_cache(cache)
+            || (cache.main_struct_gen & MAIN_GEN_MASK)
+                == (inner.structure_epoch_gen & MAIN_GEN_MASK))
+}
 
 #[inline]
 pub(super) fn node_has_non_empty_id(node: &Node) -> bool {
@@ -441,8 +463,26 @@ fn subtree_may_have_id_slow(inner: &DomTreeInner, root: NodeId, first_child: Nod
 
 #[inline]
 pub(super) fn note_within_id_subtree_mutation(inner: &mut DomTreeInner, node_id: NodeId) {
-    if subtree_may_have_id(inner, node_id) {
-        inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+    if !subtree_may_have_id(inner, node_id) {
+        return;
+    }
+    let prev_gen = inner.within_id_struct_gen;
+    inner.within_id_struct_gen = prev_gen.wrapping_add(1);
+    let has_parent = inner
+        .nodes
+        .get(node_id.index())
+        .and_then(Option::as_ref)
+        .is_some_and(|n| n.parent.is_some());
+    if has_parent && let Some(mut cache) = inner.within_id_cache.take() {
+        if cache.struct_gen == prev_gen
+            && is_detached_cache(&cache)
+            && node_id != cache.root
+            && !is_strict_descendant_of(inner, node_id, cache.root)
+            && !is_strict_descendant_of(inner, cache.root, node_id)
+        {
+            cache.struct_gen = inner.within_id_struct_gen;
+        }
+        inner.within_id_cache = Some(cache);
     }
 }
 
@@ -478,13 +518,204 @@ pub(super) fn invalidate_detached_cache_if_connected_light(inner: &mut DomTreeIn
     let detached_root = inner
         .within_id_cache
         .as_deref()
-        .filter(|c| c.main_struct_gen == DETACHED_MAIN_GEN_SENTINEL)
+        .filter(|c| is_detached_cache(c))
         .map(|c| c.root);
     if let Some(root) = detached_root
         && is_in_main_light_tree(inner, root)
     {
         inner.within_id_cache = None;
     }
+}
+
+pub(super) enum WithinIdReplaceState {
+    Invalidate,
+    NoOp,
+    InPlace {
+        cache: Box<WithinIdCache>,
+        removed_any: bool,
+    },
+}
+
+/// Inspect `within_id_cache` BEFORE unlinking `target`'s existing children so
+/// detached unique-ID caches (such as iframe documents during `innerHTML`) can
+/// prune removed IDs and insert newly materialized IDs in place without
+/// rescanning the entire subtree.
+pub(super) fn prepare_within_id_cache_for_replace(
+    inner: &mut DomTreeInner,
+    target: NodeId,
+    old_has_id: bool,
+    new_has_id: bool,
+) -> WithinIdReplaceState {
+    if !old_has_id && !new_has_id {
+        return WithinIdReplaceState::NoOp;
+    }
+    let Some(mut cache) = inner.within_id_cache.take() else {
+        return WithinIdReplaceState::Invalidate;
+    };
+    if cache.struct_gen != inner.within_id_struct_gen
+        || !is_detached_cache(&cache)
+        || !cache_has_no_dups(&cache)
+        || cache.map.len() > 256
+    {
+        inner.within_id_cache = Some(cache);
+        return WithinIdReplaceState::Invalidate;
+    }
+    if target != cache.root && !is_strict_descendant_of(inner, target, cache.root) {
+        // Disjoint detached subtree: replacing `target`'s children cannot alter
+        // `cache.root`. Keep `cache` synced even as `within_id_struct_gen` bumps.
+        inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+        cache.struct_gen = inner.within_id_struct_gen;
+        inner.within_id_cache = Some(cache);
+        return WithinIdReplaceState::NoOp;
+    }
+    let mut removed_any = false;
+    if old_has_id && !cache.map.is_empty() {
+        cache.map.retain(|_, &mut v| {
+            if is_strict_descendant_of(inner, v, target) {
+                removed_any = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if !removed_any && !new_has_id {
+        inner.within_id_cache = Some(cache);
+        return WithinIdReplaceState::NoOp;
+    }
+    WithinIdReplaceState::InPlace { cache, removed_any }
+}
+
+/// Complete an in-place `within_id_cache` update after `new_ids` (in exact
+/// preorder) have been materialized under `target`. On any duplicate-ID
+/// collision, leaves `cache.struct_gen` stale so the next lookup rebuilds in
+/// exact document order.
+pub(super) fn finish_within_id_cache_for_replace(
+    inner: &mut DomTreeInner,
+    state: WithinIdReplaceState,
+    new_ids: &[NodeId],
+    new_has_id: bool,
+) {
+    match state {
+        WithinIdReplaceState::NoOp => {}
+        WithinIdReplaceState::Invalidate => {
+            inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+        }
+        WithinIdReplaceState::InPlace {
+            mut cache,
+            removed_any,
+        } => {
+            if removed_any || new_has_id {
+                inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+            }
+            let mut collided = false;
+            if new_has_id {
+                for &nid in new_ids {
+                    let Some(Some(node)) = inner.nodes.get(nid.index()) else {
+                        continue;
+                    };
+                    let NodeData::Element { attrs, .. } = &node.data else {
+                        continue;
+                    };
+                    if attrs.is_empty() {
+                        continue;
+                    }
+                    for a in attrs {
+                        if a.name.local == diting_html5ever::local_name!("id")
+                            && a.name.ns.is_empty()
+                        {
+                            if !a.value.is_empty() {
+                                if cache.map.contains_key(a.value.as_str()) {
+                                    collided = true;
+                                } else {
+                                    cache.map.insert(a.value.clone(), nid);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if collided {
+                        break;
+                    }
+                }
+            }
+            if !collided {
+                cache.struct_gen = inner.within_id_struct_gen;
+            }
+            inner.within_id_cache = Some(cache);
+        }
+    }
+}
+
+/// Fast preorder search for the first element carrying null-ns `id` under
+/// `root` (inclusive) without allocating or mutating `within_id_cache`.
+/// Returns `Some(result)` if the search completed within `limit` nodes, or
+/// `None` if `root` exceeded `limit` nodes without matching.
+fn find_first_id_in_subtree_bounded(
+    inner: &DomTreeInner,
+    root: NodeId,
+    id: &str,
+    limit: usize,
+) -> Option<Option<NodeId>> {
+    let nodes = inner.nodes.as_slice();
+    let cap = nodes.len().min(limit);
+    let mut stack = [NodeId::new(0); 64];
+    let mut sp = 0usize;
+    let mut spill: Vec<NodeId> = Vec::new();
+    let mut cur = root;
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > cap {
+            return (steps > nodes.len()).then_some(None);
+        }
+        let Some(node) = nodes.get(cur.index()).and_then(Option::as_ref) else {
+            return Some(None);
+        };
+        if let NodeData::Element { attrs, .. } = &node.data
+            && !attrs.is_empty()
+        {
+            for a in attrs {
+                if a.name.local == diting_html5ever::local_name!("id") && a.name.ns.is_empty() {
+                    if a.value == id {
+                        return Some(Some(cur));
+                    }
+                    break;
+                }
+            }
+        }
+        let fc = node.first_child.filter(|&c| c != cur);
+        let ns = if cur == root {
+            None
+        } else {
+            node.next_sibling.filter(|&s| s != cur)
+        };
+        if let Some(child) = fc {
+            if let Some(sib) = ns {
+                if sp < stack.len() {
+                    stack[sp] = sib;
+                    sp += 1;
+                } else {
+                    spill.push(sib);
+                }
+            }
+            cur = child;
+        } else if let Some(sib) = ns {
+            cur = sib;
+        } else if let Some(next) = spill.pop() {
+            cur = next;
+        } else if sp > 0 {
+            sp -= 1;
+            cur = stack[sp];
+        } else {
+            return Some(None);
+        }
+    }
+}
+
+#[inline]
+fn find_first_id_in_subtree(inner: &DomTreeInner, root: NodeId, id: &str) -> Option<NodeId> {
+    find_first_id_in_subtree_bounded(inner, root, id, usize::MAX).flatten()
 }
 
 #[inline]
@@ -503,7 +734,34 @@ pub(super) fn update_id_index_inner(
     old_id: Option<&str>,
     new_id: Option<&str>,
 ) {
-    inner.within_id_struct_gen = inner.within_id_struct_gen.wrapping_add(1);
+    let prev_gen = inner.within_id_struct_gen;
+    inner.within_id_struct_gen = prev_gen.wrapping_add(1);
+    if let Some(mut cache) = inner.within_id_cache.take() {
+        if cache.struct_gen == prev_gen && is_detached_cache(&cache) && cache_has_no_dups(&cache) {
+            if old_id == new_id
+                || (node_id != cache.root && !is_strict_descendant_of(inner, node_id, cache.root))
+            {
+                cache.struct_gen = inner.within_id_struct_gen;
+            } else {
+                if let Some(old) = old_id.filter(|s| !s.is_empty())
+                    && cache.map.get(old) == Some(&node_id)
+                {
+                    cache.map.remove(old);
+                }
+                match new_id.filter(|s| !s.is_empty()) {
+                    None => {
+                        cache.struct_gen = inner.within_id_struct_gen;
+                    }
+                    Some(new) if !cache.map.contains_key(new) => {
+                        cache.map.insert(new.to_string(), node_id);
+                        cache.struct_gen = inner.within_id_struct_gen;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        inner.within_id_cache = Some(cache);
+    }
     update_main_id_index_only(inner, node_id, old_id, new_id);
 }
 
@@ -783,10 +1041,30 @@ impl DomTree {
         hits
     }
 
+    /// Single-borrow pre-scan hints for `set_inner_html_impl`:
+    /// `(has_connected_inline_styles, has_connected_stylesheets, can_skip_detached_old_id_scan)`.
+    #[inline]
+    pub fn inner_html_old_scan_hints(&self) -> (bool, bool, bool) {
+        let inner = self.inner.borrow();
+        let can_skip_old_id = match inner.within_id_cache.as_deref() {
+            None => true,
+            Some(c) => {
+                c.struct_gen != inner.within_id_struct_gen
+                    || (is_detached_cache(c) && cache_has_no_dups(c) && c.map.len() <= 256)
+            }
+        };
+        (
+            inner.inline_style_count > 0,
+            inner.stylesheet_elem_count > 0,
+            can_skip_old_id,
+        )
+    }
+
     pub fn get_element_by_id_within(&self, root: NodeId, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;
         }
+        let mut main_tree_root = false;
         {
             let inner = self.inner.borrow();
             if inner.generations.get(root.index()).copied() != Some(root.generation())
@@ -798,18 +1076,56 @@ impl DomTree {
             {
                 return None;
             }
-            if let Some(cache) = inner.within_id_cache.as_deref()
-                && cache.root == root
-                && cache.struct_gen == inner.within_id_struct_gen
-                && (cache.main_struct_gen == DETACHED_MAIN_GEN_SENTINEL
-                    || cache.main_struct_gen == (inner.structure_epoch_gen & MAIN_GEN_MASK))
+            if root == inner.document {
+                main_tree_root = true;
+            } else if let Some(cache) = inner.within_id_cache.as_deref()
+                && within_cache_valid(cache, &inner)
             {
-                return cache.map.get(id).copied();
+                if cache.root == root {
+                    return cache.map.get(id).copied();
+                }
+                if is_strict_descendant_of(&inner, root, cache.root) {
+                    match cache.map.get(id).copied() {
+                        None => return None,
+                        Some(hit) if hit == root || is_strict_descendant_of(&inner, hit, root) => {
+                            return Some(hit);
+                        }
+                        Some(_) if cache_has_no_dups(cache) => return None,
+                        Some(_) => return find_first_id_in_subtree(&inner, root, id),
+                    }
+                }
+                if is_in_main_light_tree(&inner, root) {
+                    main_tree_root = true;
+                } else if (inner.subdoc_roots.contains(&cache.root)
+                    || inner.shadow_roots.contains_key(&cache.root))
+                    && !inner.subdoc_roots.contains(&root)
+                    && !inner.shadow_roots.contains_key(&root)
+                    && let Some(hit) = find_first_id_in_subtree_bounded(&inner, root, id, 64)
+                {
+                    return hit;
+                }
+            } else if is_in_main_light_tree(&inner, root) {
+                main_tree_root = true;
             }
+        }
+        if main_tree_root {
+            let found = self.get_element_by_id(id);
+            let inner = self.inner.borrow();
+            if root == inner.document {
+                return found;
+            }
+            let hit = found?;
+            if hit == root || is_strict_descendant_of(&inner, hit, root) {
+                return Some(hit);
+            }
+            if !inner.dup_ids.contains(id) {
+                return None;
+            }
+            return find_first_id_in_subtree(&inner, root, id);
         }
         let mut inner = self.inner.borrow_mut();
         let struct_gen = inner.within_id_struct_gen;
-        let main_struct_gen = if is_in_main_light_tree(&inner, root) {
+        let mut main_struct_gen = if is_in_main_light_tree(&inner, root) {
             inner.structure_epoch_gen & MAIN_GEN_MASK
         } else {
             DETACHED_MAIN_GEN_SENTINEL
@@ -824,71 +1140,72 @@ impl DomTree {
         });
         cache.root = root;
         cache.struct_gen = struct_gen;
-        cache.main_struct_gen = main_struct_gen;
         cache.map.clear();
 
-        let max_nodes = inner.nodes.len();
+        let nodes = inner.nodes.as_slice();
+        let max_nodes = nodes.len();
+        let mut stack = [NodeId::new(0); 64];
+        let mut sp = 0usize;
+        let mut spill: Vec<NodeId> = Vec::new();
         let mut cur = root;
         let mut steps = 0usize;
+        let mut has_dups = false;
         loop {
             steps += 1;
             if steps > max_nodes {
+                has_dups = true;
                 break;
             }
-            let Some(node) = inner.nodes.get(cur.index()).and_then(Option::as_ref) else {
+            let Some(node) = nodes.get(cur.index()).and_then(Option::as_ref) else {
                 break;
             };
-            if let NodeData::Element { attrs, .. } = &node.data {
+            if let NodeData::Element { attrs, .. } = &node.data
+                && !attrs.is_empty()
+            {
                 for a in attrs {
                     if a.name.local == diting_html5ever::local_name!("id") && a.name.ns.is_empty() {
-                        if !a.value.is_empty() && !cache.map.contains_key(a.value.as_str()) {
-                            cache.map.insert(a.value.clone(), cur);
+                        if !a.value.is_empty() {
+                            if cache.map.contains_key(a.value.as_str()) {
+                                has_dups = true;
+                            } else {
+                                cache.map.insert(a.value.clone(), cur);
+                            }
                         }
                         break;
                     }
                 }
             }
-            if let Some(fc) = node.first_child
-                && fc != cur
-            {
-                cur = fc;
-                continue;
-            }
-            if cur == root {
-                break;
-            }
-            if let Some(ns) = node.next_sibling
-                && ns != cur
-            {
-                cur = ns;
-                continue;
-            }
-            let mut p_opt = node.parent;
-            loop {
-                let Some(p) = p_opt else {
-                    cur = root;
-                    break;
-                };
-                if p == root {
-                    cur = root;
-                    break;
+            let fc = node.first_child.filter(|&c| c != cur);
+            let ns = if cur == root {
+                None
+            } else {
+                node.next_sibling.filter(|&s| s != cur)
+            };
+            if let Some(child) = fc {
+                if let Some(sib) = ns {
+                    if sp < stack.len() {
+                        stack[sp] = sib;
+                        sp += 1;
+                    } else {
+                        spill.push(sib);
+                    }
                 }
-                let Some(pn) = inner.nodes.get(p.index()).and_then(Option::as_ref) else {
-                    cur = root;
-                    break;
-                };
-                if let Some(ns) = pn.next_sibling
-                    && ns != p
-                {
-                    cur = ns;
-                    break;
-                }
-                p_opt = pn.parent.filter(|&gp| gp != p);
-            }
-            if cur == root {
+                cur = child;
+            } else if let Some(sib) = ns {
+                cur = sib;
+            } else if let Some(next) = spill.pop() {
+                cur = next;
+            } else if sp > 0 {
+                sp -= 1;
+                cur = stack[sp];
+            } else {
                 break;
             }
         }
+        if !has_dups {
+            main_struct_gen |= NO_DUPS_FLAG;
+        }
+        cache.main_struct_gen = main_struct_gen;
         let found = cache.map.get(id).copied();
         inner.within_id_cache = Some(cache);
         found
@@ -1333,5 +1650,186 @@ mod tests {
         assert!(tree.free_detached_subtrees_bulk(&[iframe_root]));
         assert!(!tree.subtree_has_named_doc_item_candidates(doc));
         assert!(tree.inner.borrow().named_doc_item_nodes.is_empty());
+    }
+
+    #[test]
+    fn within_id_cache_inplace_update_subroot_main_delegation_and_duplicate_fallback() {
+        use crate::tree::{BATCH_NONE, BatchNode};
+
+        let tree = parse_html(
+            "<html><body><div id='main-only'><span id='dup-main'>1</span></div><span id='dup-main'>2</span></body></html>",
+        );
+        let doc = tree.document();
+        let main_only = tree.get_element_by_id("main-only").unwrap();
+        let main_spans = tree.query_selector_all("span").unwrap();
+
+        let iframe_root = mk_el(&tree, "html", &[]);
+        let body = mk_el(&tree, "body", &[]);
+        let todoapp = mk_el(&tree, "section", &[("id", "todoapp")]);
+        let ul = mk_el(&tree, "ul", &[("id", "todo-list")]);
+        let footer = mk_el(&tree, "footer", &[("id", "footer")]);
+        let old_count = mk_el(&tree, "span", &[("id", "todo-count")]);
+        let old_clear = mk_el(&tree, "button", &[("id", "clear-completed")]);
+        tree.append_child(iframe_root, body);
+        tree.append_child(body, todoapp);
+        tree.append_child(todoapp, ul);
+        tree.append_child(todoapp, footer);
+        tree.append_child(footer, old_count);
+        tree.append_child(footer, old_clear);
+        tree.set_subdoc_root(iframe_root, true);
+
+        // Warm detached unique-ID cache for iframe_root.
+        assert_eq!(
+            tree.get_element_by_id_within(iframe_root, "todo-list"),
+            Some(ul)
+        );
+        {
+            let inner = tree.inner.borrow();
+            let c = inner.within_id_cache.as_deref().unwrap();
+            assert_eq!(c.root, iframe_root);
+            assert!(super::cache_has_no_dups(c));
+        }
+
+        // 1. Sub-root queries inside `iframe_root`, main-doc queries (including duplicate IDs),
+        // and tiny detached fragments must all return exact hits WITHOUT evicting `iframe_root`.
+        assert_eq!(
+            tree.get_element_by_id_within(todoapp, "todo-count"),
+            Some(old_count)
+        );
+        assert_eq!(tree.get_element_by_id_within(footer, "todo-list"), None);
+        assert_eq!(
+            tree.get_element_by_id_within(doc, "main-only"),
+            Some(main_only)
+        );
+        assert_eq!(
+            tree.get_element_by_id_within(main_only, "dup-main"),
+            Some(main_spans[0])
+        );
+        assert_eq!(
+            tree.get_element_by_id_within(main_spans[1], "dup-main"),
+            Some(main_spans[1])
+        );
+        let tiny_frag = mk_el(&tree, "div", &[]);
+        let tiny_child = mk_el(&tree, "b", &[("id", "tiny-id")]);
+        tree.append_child(tiny_frag, tiny_child);
+        assert_eq!(
+            tree.get_element_by_id_within(tiny_frag, "tiny-id"),
+            Some(tiny_child)
+        );
+        assert_eq!(
+            tree.inner
+                .borrow()
+                .within_id_cache
+                .as_deref()
+                .map(|c| c.root),
+            Some(iframe_root),
+            "sub-root, main-doc, and tiny detached queries must not evict iframe within_id_cache"
+        );
+
+        // 2. Replacing footer children via `materialize_and_replace_children_fast` updates
+        // `within_id_cache` IN PLACE (cache stays synced with `within_id_struct_gen`!).
+        let mk_batch_el = |tag: &str, id: Option<&str>| -> BatchNode {
+            let mut attrs = Vec::new();
+            if let Some(v) = id {
+                attrs.push(Attribute {
+                    name: QualName::new(None, ns!(), LocalName::from("id")),
+                    value: v.to_string(),
+                });
+            }
+            BatchNode {
+                data: NodeData::Element {
+                    name: QualName::new(None, ns!(html), LocalName::from(tag)),
+                    attrs,
+                    template_contents: None,
+                    mathml_annotation_xml_integration_point: false,
+                    live_value: None,
+                    live_checked: None,
+                    live_indeterminate: false,
+                },
+                parent: BATCH_NONE,
+                first_child: BATCH_NONE,
+                last_child: BATCH_NONE,
+                prev_sibling: BATCH_NONE,
+                next_sibling: BATCH_NONE,
+                child_count: 0,
+            }
+        };
+        let mut specs = vec![mk_batch_el("span", Some("todo-count"))];
+        let mut ids = Vec::new();
+        let mut roots = Vec::new();
+        assert!(tree.materialize_and_replace_children_fast(
+            footer,
+            &mut specs,
+            &mut ids,
+            &mut roots,
+            0,
+            true,
+            false,
+            true,
+            Some((0, 0, true)),
+        ));
+        let new_count = ids[0];
+        {
+            let inner = tree.inner.borrow();
+            let c = inner.within_id_cache.as_deref().unwrap();
+            assert_eq!(c.root, iframe_root);
+            assert_eq!(
+                c.struct_gen, inner.within_id_struct_gen,
+                "footer innerHTML must update within_id_cache in place without invalidating it"
+            );
+            assert_eq!(c.map.get("todo-count").copied(), Some(new_count));
+            assert_eq!(c.map.get("clear-completed").copied(), None);
+            assert_eq!(c.map.get("todo-list").copied(), Some(ul));
+        }
+
+        // 3. `set_attribute_fast("id", ...)` on an iframe element updates `within_id_cache` in place.
+        let sizzle_li = mk_el(&tree, "li", &[]);
+        tree.append_child(ul, sizzle_li);
+        tree.set_attribute_fast(sizzle_li, "id", "sizzle-temp", false, false);
+        {
+            let inner = tree.inner.borrow();
+            let c = inner.within_id_cache.as_deref().unwrap();
+            assert_eq!(c.struct_gen, inner.within_id_struct_gen);
+            assert_eq!(c.map.get("sizzle-temp").copied(), Some(sizzle_li));
+        }
+        assert_eq!(
+            tree.get_element_by_id_within(iframe_root, "sizzle-temp"),
+            Some(sizzle_li)
+        );
+
+        // 4. Inserting a colliding duplicate ID invalidates cleanly and resolves document order.
+        let mut dup_specs = vec![mk_batch_el("div", Some("todo-list"))];
+        assert!(tree.materialize_and_replace_children_fast(
+            footer,
+            &mut dup_specs,
+            &mut ids,
+            &mut roots,
+            0,
+            true,
+            false,
+            true,
+            Some((0, 0, true)),
+        ));
+        let dup_in_footer = ids[0];
+        {
+            let inner = tree.inner.borrow();
+            let c = inner.within_id_cache.as_deref().unwrap();
+            assert_ne!(
+                c.struct_gen, inner.within_id_struct_gen,
+                "duplicate ID collision must invalidate cache for exact preorder rebuild"
+            );
+        }
+        assert_eq!(
+            tree.get_element_by_id_within(iframe_root, "todo-list"),
+            Some(ul)
+        );
+        assert_eq!(
+            tree.get_element_by_id_within(footer, "todo-list"),
+            Some(dup_in_footer)
+        );
+        assert_eq!(
+            tree.get_element_by_id_within(iframe_root, "todo-count"),
+            None
+        );
     }
 }
