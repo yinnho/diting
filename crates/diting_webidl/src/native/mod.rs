@@ -10,7 +10,7 @@ pub(crate) mod builtin_registry;
 pub(crate) mod convert;
 pub(crate) mod event;
 pub(crate) mod event_target;
-mod event_target_cdp;
+pub(crate) mod event_target_cdp;
 mod event_target_dispatch;
 mod event_target_dispatch_helpers;
 mod event_target_shadow;

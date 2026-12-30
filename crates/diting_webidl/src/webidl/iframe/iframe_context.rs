@@ -1356,129 +1356,43 @@ pub(crate) fn with_iframe_child_context<R>(
         }
         raw_win?
     };
+    with_iframe_win_context(scope, global, win, false, f)
+}
+
+/// Run `f` inside `win`'s dedicated child iframe `v8::Context` with incumbent
+/// window and cross-origin child guard armed. When `xo_only` is `true`, returns
+/// `None` for same-origin iframes (letting callers keep their `__ditingWinSlot`
+/// scope swap so top-realm listeners on same-origin child nodes observe
+/// `document === f.contentDocument`), while always entering an isolated context
+/// for cross-origin/sandboxed iframes.
+pub(crate) fn with_iframe_win_context<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    xo_only: bool,
+    f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R,
+) -> Option<R> {
     if !super::iframe_proxy::is_iframe_win_live(scope, win) {
         return None;
     }
-    // Run inside child context with incumbent window set to `win`.
-    let child_ctx = ensure_child_context_for_win(scope, global, win)?;
     let is_xo = is_win_xo_or_sb(scope, win);
-    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
+    if xo_only && !is_xo {
+        return None;
+    }
+    let child_ctx = ensure_child_context_for_win(scope, top_global, win)?;
+    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, top_global, win.into());
     let out = {
         let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
         let cscope = &mut v8::ContextScope::new(scope, child_ctx);
         f(cscope)
     };
-    super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
+    super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
     Some(out)
 }
 
 /// Count of live child iframe `v8::Context` instances in the current realm.
 pub(crate) fn live_context_count(scope: &v8::PinScope<'_, '_>) -> usize {
     with_iframe_ctx_reg_ref(scope, |b| b.contexts.len()).unwrap_or(0)
-}
-
-macro_rules! take_tc_err {
-    ($tc:expr, $undef:expr) => {{
-        if $tc.has_terminated() || $tc.is_execution_terminating() {
-            None
-        } else {
-            let ex = $tc.exception().unwrap_or($undef);
-            $tc.reset();
-            Some(v8::Global::new($tc, ex))
-        }
-    }};
-}
-
-fn compile_and_run_in_ctx<'s>(
-    cscope: &mut v8::PinScope<'s, '_>,
-    code: &str,
-    undef: Local<'s, v8::Value>,
-) -> Result<Option<Local<'s, v8::Value>>, Option<v8::Global<v8::Value>>> {
-    v8::tc_scope!(let tc, cscope);
-    let src_s = v8_str(tc, code);
-    let compiled = v8::Script::compile(tc, src_s, None);
-    if tc.has_caught() {
-        Err(take_tc_err!(tc, undef))
-    } else if let Some(script) = compiled {
-        let res = script.run(tc);
-        if tc.has_caught() {
-            Err(take_tc_err!(tc, undef))
-        } else {
-            Ok(res)
-        }
-    } else if tc.has_terminated() || tc.is_execution_terminating() {
-        Err(None)
-    } else {
-        Err(Some(v8::Global::new(tc, undef)))
-    }
-}
-
-pub(super) fn run_script_in_target_context<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    target_ctx: Local<'_, v8::Context>,
-    code: &str,
-) -> Result<Option<Local<'s, v8::Value>>, Option<Local<'s, v8::Value>>> {
-    let outcome = diting_runtime::vm::without_cdp_bridge_privileged(|| {
-        v8::scope!(let hs, scope);
-        let cscope = &mut v8::ContextScope::new(hs, target_ctx);
-        let undef: Local<v8::Value> = v8::undefined(cscope).into();
-        compile_and_run_in_ctx(cscope, code, undef).map(|r| r.map(|v| v8::Global::new(cscope, v)))
-    });
-    outcome
-        .map(|opt_g| opt_g.map(|g| Local::new(scope, g)))
-        .map_err(|ex_opt| ex_opt.map(|g| Local::new(scope, g)))
-}
-
-pub(super) fn call_decl_in_target_context<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    main_global: Local<'_, v8::Object>,
-    target_ctx: Local<'_, v8::Context>,
-    decl: &str,
-    this_arg: Local<'_, v8::Value>,
-    args_val: Local<'_, v8::Value>,
-) -> Result<Option<Local<'s, v8::Value>>, Option<Local<'s, v8::Value>>> {
-    let mut fwd_globals: Vec<v8::Global<v8::Value>> = Vec::new();
-    if let Some(arr_obj) = as_obj(args_val) {
-        let len = prop_u32(scope, arr_obj, "length").unwrap_or(0).min(1024);
-        fwd_globals.reserve(len as usize);
-        for i in 0..len {
-            let v = arr_obj
-                .get_index(scope, i)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            fwd_globals.push(v8::Global::new(scope, v));
-        }
-    }
-    let use_ctx_global =
-        this_arg.is_null_or_undefined() || this_arg.strict_equals(main_global.into());
-    let this_g = (!use_ctx_global).then(|| v8::Global::new(scope, this_arg));
-    let outcome = diting_runtime::vm::without_cdp_bridge_privileged(|| {
-        v8::scope!(let hs, scope);
-        let cscope = &mut v8::ContextScope::new(hs, target_ctx);
-        let undef: Local<v8::Value> = v8::undefined(cscope).into();
-        let wrapped = format!("({decl}\n)");
-        let fn_val = compile_and_run_in_ctx(cscope, &wrapped, undef)?;
-        let Some(func) = fn_val.and_then(as_fn) else {
-            let msg = v8_str(cscope, "Given expression does not evaluate to a function");
-            let err = v8::Exception::type_error(cscope, msg);
-            return Err(Some(v8::Global::new(cscope, err)));
-        };
-        let recv: Local<v8::Value> = this_g.as_ref().map_or_else(
-            || target_ctx.global(cscope).into(),
-            |g| Local::new(cscope, g),
-        );
-        let call_args: Vec<Local<v8::Value>> =
-            fwd_globals.iter().map(|g| Local::new(cscope, g)).collect();
-        v8::tc_scope!(let tc, cscope);
-        let res = func.call(tc, recv, &call_args);
-        if tc.has_caught() {
-            Err(take_tc_err!(tc, undef))
-        } else {
-            Ok(res.map(|v| v8::Global::new(tc, v)))
-        }
-    });
-    outcome
-        .map(|opt_g| opt_g.map(|g| Local::new(scope, g)))
-        .map_err(|ex_opt| ex_opt.map(|g| Local::new(scope, g)))
 }
 
 pub(crate) use super::iframe_isolated::{cb_cdp_call_in_frame, cb_cdp_eval_in_frame};

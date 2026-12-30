@@ -43,6 +43,43 @@ pub(crate) fn has_any_listeners<'a>(
     order_map(scope, target, false).is_some_and(|m| m.size() > 0)
 }
 
+/// True when `this` currently has at least one non-removed, non-internal
+/// native `EventTarget` listener registered for `event_type` (e.g. `"click"`).
+pub(crate) fn has_event_listener(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    event_type: &str,
+) -> bool {
+    let this = Local::new(scope, this);
+    let Some(target) = receiver(scope, this.into()) else {
+        return false;
+    };
+    let Some(st) = store(scope, target, false) else {
+        return false;
+    };
+    let ty = s(scope, event_type);
+    let Some(l) = list(scope, st, ty, false) else {
+        return false;
+    };
+    for i in 0..l.length() {
+        let Some(e) = l
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if flag(scope, e, E_REMOVED) {
+            continue;
+        }
+        if let Some(cb) = e.get_index(scope, E_CB)
+            && !is_internal_listener(scope, cb)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn sync_on_handler_listener<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     this: Local<'a, v8::Object>,

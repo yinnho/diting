@@ -10,14 +10,119 @@
 use v8::{self, Local, PropertyAttribute};
 
 use super::iframe_context::{
-    PRIV_IFRAME_CHILD_TOP_GLOBAL, call_decl_in_target_context, ctx_id_of_win,
-    ensure_iframe_ctx_reg, iframe_ctx_reg, run_script_in_target_context,
+    PRIV_IFRAME_CHILD_TOP_GLOBAL, ctx_id_of_win, ensure_iframe_ctx_reg, iframe_ctx_reg,
 };
 use crate::webidl::core::v8_helpers::rv_opt;
-use crate::webidl::core::v8_util::{as_obj, priv_get, priv_set, prop_obj, webidl_cb};
+use crate::webidl::core::v8_util::{
+    as_fn, as_obj, priv_get, priv_set, prop_obj, prop_u32, webidl_cb,
+};
 use crate::webidl::fetch::blob_form::v8_str;
 
 const PRIV_CDP_ISO_WORLD: &[u8] = b"diting#cdpIsoWorld";
+
+macro_rules! take_tc_err {
+    ($tc:expr, $undef:expr) => {{
+        if $tc.has_terminated() || $tc.is_execution_terminating() {
+            None
+        } else {
+            let ex = $tc.exception().unwrap_or($undef);
+            $tc.reset();
+            Some(v8::Global::new($tc, ex))
+        }
+    }};
+}
+
+fn compile_and_run_in_ctx<'s>(
+    cscope: &mut v8::PinScope<'s, '_>,
+    code: &str,
+    undef: Local<'s, v8::Value>,
+) -> Result<Option<Local<'s, v8::Value>>, Option<v8::Global<v8::Value>>> {
+    v8::tc_scope!(let tc, cscope);
+    let src_s = v8_str(tc, code);
+    let compiled = v8::Script::compile(tc, src_s, None);
+    if tc.has_caught() {
+        Err(take_tc_err!(tc, undef))
+    } else if let Some(script) = compiled {
+        let res = script.run(tc);
+        if tc.has_caught() {
+            Err(take_tc_err!(tc, undef))
+        } else {
+            Ok(res)
+        }
+    } else if tc.has_terminated() || tc.is_execution_terminating() {
+        Err(None)
+    } else {
+        Err(Some(v8::Global::new(tc, undef)))
+    }
+}
+
+fn run_script_in_target_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target_ctx: Local<'_, v8::Context>,
+    code: &str,
+) -> Result<Option<Local<'s, v8::Value>>, Option<Local<'s, v8::Value>>> {
+    let outcome = diting_runtime::vm::without_cdp_bridge_privileged(|| {
+        v8::scope!(let hs, scope);
+        let cscope = &mut v8::ContextScope::new(hs, target_ctx);
+        let undef: Local<v8::Value> = v8::undefined(cscope).into();
+        compile_and_run_in_ctx(cscope, code, undef).map(|r| r.map(|v| v8::Global::new(cscope, v)))
+    });
+    outcome
+        .map(|opt_g| opt_g.map(|g| Local::new(scope, g)))
+        .map_err(|ex_opt| ex_opt.map(|g| Local::new(scope, g)))
+}
+
+fn call_decl_in_target_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    main_global: Local<'_, v8::Object>,
+    target_ctx: Local<'_, v8::Context>,
+    decl: &str,
+    this_arg: Local<'_, v8::Value>,
+    args_val: Local<'_, v8::Value>,
+) -> Result<Option<Local<'s, v8::Value>>, Option<Local<'s, v8::Value>>> {
+    let mut fwd_globals: Vec<v8::Global<v8::Value>> = Vec::new();
+    if let Some(arr_obj) = as_obj(args_val) {
+        let len = prop_u32(scope, arr_obj, "length").unwrap_or(0).min(1024);
+        fwd_globals.reserve(len as usize);
+        for i in 0..len {
+            let v = arr_obj
+                .get_index(scope, i)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            fwd_globals.push(v8::Global::new(scope, v));
+        }
+    }
+    let use_ctx_global =
+        this_arg.is_null_or_undefined() || this_arg.strict_equals(main_global.into());
+    let this_g = (!use_ctx_global).then(|| v8::Global::new(scope, this_arg));
+    let outcome = diting_runtime::vm::without_cdp_bridge_privileged(|| {
+        v8::scope!(let hs, scope);
+        let cscope = &mut v8::ContextScope::new(hs, target_ctx);
+        let undef: Local<v8::Value> = v8::undefined(cscope).into();
+        let wrapped = format!("({decl}\n)");
+        let fn_val = compile_and_run_in_ctx(cscope, &wrapped, undef)?;
+        let Some(func) = fn_val.and_then(as_fn) else {
+            let msg = v8_str(cscope, "Given expression does not evaluate to a function");
+            let err = v8::Exception::type_error(cscope, msg);
+            return Err(Some(v8::Global::new(cscope, err)));
+        };
+        let recv: Local<v8::Value> = this_g.as_ref().map_or_else(
+            || target_ctx.global(cscope).into(),
+            |g| Local::new(cscope, g),
+        );
+        let call_args: Vec<Local<v8::Value>> =
+            fwd_globals.iter().map(|g| Local::new(cscope, g)).collect();
+        v8::tc_scope!(let tc, cscope);
+        let res = func.call(tc, recv, &call_args);
+        if tc.has_caught() {
+            Err(take_tc_err!(tc, undef))
+        } else {
+            Ok(res.map(|v| v8::Global::new(tc, v)))
+        }
+    });
+    outcome
+        .map(|opt_g| opt_g.map(|g| Local::new(scope, g)))
+        .map_err(|ex_opt| ex_opt.map(|g| Local::new(scope, g)))
+}
 
 /// True when `obj` is the global proxy of a CDP isolated world `v8::Context`.
 pub(crate) fn is_isolated_world_global(

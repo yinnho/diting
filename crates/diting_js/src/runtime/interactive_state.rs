@@ -49,11 +49,22 @@ fn get_style<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     v8::tc_scope!(let tc, scope);
     let owner_doc = get_obj(tc, el, "ownerDocument").unwrap_or_else(|| Local::new(tc, doc));
-    let gcs = get_obj(tc, owner_doc, "defaultView")
-        .and_then(|v| get_fn(tc, v, "getComputedStyle"))
-        .or_else(|| get_fn(tc, global, "getComputedStyle"))?;
+    let owner_win = get_obj(tc, owner_doc, "defaultView").or_else(|| {
+        diting_webidl::get_iframe_el(tc, owner_doc)
+            .and_then(|ifr| diting_webidl::get_iframe_win(tc, ifr))
+    });
+    let (gcs, recv) = if let Some(ow) = owner_win
+        && let Some(f) = get_fn(tc, ow, "getComputedStyle")
+    {
+        (f, ow)
+    } else {
+        (
+            get_fn(tc, global, "getComputedStyle")?,
+            Local::new(tc, global),
+        )
+    };
     let res = gcs
-        .call(tc, global.into(), &[el.into()])
+        .call(tc, recv.into(), &[el.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     if tc.has_caught() {
         diting_runtime::tc_reset_safe!(tc);
@@ -188,7 +199,8 @@ fn is_interactive_el(
     {
         return true;
     }
-    false
+    !matches!(tag.as_str(), "html" | "body")
+        && diting_webidl::has_event_listener(scope, el, "click")
 }
 
 fn is_visibly_interactive(
@@ -241,17 +253,19 @@ fn is_visibly_interactive(
 
 struct CollectedItem<'s> {
     el: Local<'s, v8::Object>,
+    owner_win: Local<'s, v8::Object>,
+    owner_doc: Local<'s, v8::Object>,
     x: f64,
     y: f64,
     w: f64,
     h: f64,
     frame_path: Vec<String>,
     shadow_path: Vec<String>,
+    cross_origin: bool,
 }
 
 struct WalkCtx<'a, 's> {
     global: Local<'s, v8::Object>,
-    doc: Local<'s, v8::Object>,
     top_href: String,
     top_origin: String,
     sel_v: Local<'s, v8::String>,
@@ -265,12 +279,18 @@ struct WalkCtx<'a, 's> {
 struct WalkPos {
     ox: f64,
     oy: f64,
+    sx: f64,
+    sy: f64,
     depth: usize,
+    cross_origin: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_children<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctx: &mut WalkCtx<'_, 's>,
+    cur_win: Local<'s, v8::Object>,
+    cur_doc: Local<'s, v8::Object>,
     parent: Local<'_, v8::Object>,
     frame_path: &[String],
     shadow_path: &[String],
@@ -293,14 +313,26 @@ fn walk_children<'s>(
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            walk_element(scope, ctx, child, frame_path, shadow_path, pos);
+            walk_element(
+                scope,
+                ctx,
+                cur_win,
+                cur_doc,
+                child,
+                frame_path,
+                shadow_path,
+                pos,
+            );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_root<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctx: &mut WalkCtx<'_, 's>,
+    cur_win: Local<'s, v8::Object>,
+    cur_doc: Local<'s, v8::Object>,
     root: Local<'_, v8::Object>,
     frame_path: &[String],
     shadow_path: &[String],
@@ -320,16 +352,37 @@ fn walk_root<'s>(
         if let Some(start) =
             get_obj(scope, root, "body").or_else(|| get_obj(scope, root, "documentElement"))
         {
-            walk_element(scope, ctx, start, frame_path, shadow_path, pos);
+            walk_element(
+                scope,
+                ctx,
+                cur_win,
+                cur_doc,
+                start,
+                frame_path,
+                shadow_path,
+                pos,
+            );
         }
         return;
     }
-    walk_children(scope, ctx, root, frame_path, shadow_path, pos);
+    walk_children(
+        scope,
+        ctx,
+        cur_win,
+        cur_doc,
+        root,
+        frame_path,
+        shadow_path,
+        pos,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_element<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctx: &mut WalkCtx<'_, 's>,
+    cur_win: Local<'s, v8::Object>,
+    cur_doc: Local<'s, v8::Object>,
     el: Local<'s, v8::Object>,
     frame_path: &[String],
     shadow_path: &[String],
@@ -344,7 +397,7 @@ fn walk_element<'s>(
     if nt != 1 {
         return;
     }
-    let cs = get_style(scope, ctx.global, ctx.doc, el);
+    let cs = get_style(scope, ctx.global, cur_doc, el);
     if subtree_suppressed(scope, el, cs) {
         return;
     }
@@ -375,21 +428,28 @@ fn walk_element<'s>(
             let _ = ctx.seen_els.add(scope, el.into());
             ctx.collected.push(CollectedItem {
                 el,
-                x: bx + pos.ox,
-                y: by + pos.oy,
-                w: bw,
-                h: bh,
+                owner_win: cur_win,
+                owner_doc: cur_doc,
+                x: pos.ox + bx * pos.sx,
+                y: pos.oy + by * pos.sy,
+                w: bw * pos.sx,
+                h: bh * pos.sy,
                 frame_path: frame_path.to_vec(),
                 shadow_path: shadow_path.to_vec(),
+                cross_origin: pos.cross_origin,
             });
         }
     }
 
     if tag == "iframe" || tag == "frame" {
+        // Prefer the engine-private SOP-bypassing handle (`diting#iframeDoc`)
+        // so cross-origin dialogs (e.g. e-commerce media/picker popups, CAPTCHA
+        // frames) are exposed to host-privileged `/snapshot` & `/state` just
+        // like screenshot compositing and mouse hit-testing.
         let idoc = {
             v8::tc_scope!(let tc, scope);
-            let d = get_obj(tc, el, "contentDocument")
-                .or_else(|| diting_webidl::get_iframe_doc(tc, el));
+            let d = diting_webidl::get_iframe_doc(tc, el)
+                .or_else(|| get_obj(tc, el, "contentDocument"));
             if tc.has_caught() {
                 diting_runtime::tc_reset_safe!(tc);
                 None
@@ -398,22 +458,27 @@ fn walk_element<'s>(
             }
         };
         if let Some(idoc) = idoc
-            && is_same_origin_frame(scope, &ctx.top_href, &ctx.top_origin, el, idoc)
             && pos.depth < MAX_NEST_DEPTH
         {
-            let (ir_left, ir_top) = call_method(scope, el, "getBoundingClientRect", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .map(|r| {
-                    (
-                        get_prop(scope, r, "left")
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(0.0),
-                        get_prop(scope, r, "top")
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(0.0),
-                    )
-                })
-                .unwrap_or((0.0, 0.0));
+            let same_origin = is_same_origin_frame(scope, &ctx.top_href, &ctx.top_origin, el, idoc);
+            let (ir_left, ir_top, ir_w, ir_h) =
+                call_method(scope, el, "getBoundingClientRect", &[])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .map(|r| {
+                        let g = |s: &mut v8::PinScope<'_, '_>, k: &str| {
+                            get_prop(s, r, k)
+                                .and_then(|v| v.number_value(s))
+                                .filter(|v| v.is_finite())
+                                .unwrap_or(0.0)
+                        };
+                        (
+                            g(scope, "left"),
+                            g(scope, "top"),
+                            g(scope, "width"),
+                            g(scope, "height"),
+                        )
+                    })
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
             let px_prop = |scope: &mut v8::PinScope<'_, '_>, k: &str| {
                 cs.and_then(|c| get_str_opt(scope, c, k))
                     .map(|s| parse_js_px(&s))
@@ -423,18 +488,44 @@ fn walk_element<'s>(
             let bt = px_prop(scope, "borderTopWidth");
             let pl = px_prop(scope, "paddingLeft");
             let pt = px_prop(scope, "paddingTop");
+            let ow = get_prop(scope, el, "offsetWidth")
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            let oh = get_prop(scope, el, "offsetHeight")
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            let local_sx = if ow > 0.0 && ir_w > 0.0 {
+                (ir_w / ow).clamp(0.1, 4.0)
+            } else {
+                1.0
+            };
+            let local_sy = if oh > 0.0 && ir_h > 0.0 {
+                (ir_h / oh).clamp(0.1, 4.0)
+            } else {
+                1.0
+            };
+            let child_win = diting_webidl::get_iframe_win(scope, el)
+                .or_else(|| get_obj(scope, idoc, "defaultView"))
+                .unwrap_or(cur_win);
             let mut next_fp = frame_path.to_vec();
             next_fp.push(node_desc(scope, el));
             walk_root(
                 scope,
                 ctx,
+                child_win,
+                idoc,
                 idoc,
                 &next_fp,
                 shadow_path,
                 WalkPos {
-                    ox: pos.ox + ir_left + bl + pl,
-                    oy: pos.oy + ir_top + bt + pt,
+                    ox: pos.ox + (ir_left + (bl + pl) * local_sx) * pos.sx,
+                    oy: pos.oy + (ir_top + (bt + pt) * local_sy) * pos.sy,
+                    sx: (pos.sx * local_sx).clamp(0.1, 4.0),
+                    sy: (pos.sy * local_sy).clamp(0.1, 4.0),
                     depth: pos.depth + 1,
+                    cross_origin: pos.cross_origin || !same_origin,
                 },
             );
         }
@@ -459,6 +550,8 @@ fn walk_element<'s>(
         walk_root(
             scope,
             ctx,
+            cur_win,
+            cur_doc,
             sr,
             frame_path,
             &next_sp,
@@ -505,18 +598,45 @@ fn walk_element<'s>(
                         .unwrap_or(0);
                     if nt == 1 {
                         has_assigned_el = true;
-                        walk_element(scope, ctx, node, frame_path, shadow_path, pos);
+                        walk_element(
+                            scope,
+                            ctx,
+                            cur_win,
+                            cur_doc,
+                            node,
+                            frame_path,
+                            shadow_path,
+                            pos,
+                        );
                     }
                 }
             }
         }
         if !has_assigned_el {
-            walk_children(scope, ctx, el, frame_path, shadow_path, pos);
+            walk_children(
+                scope,
+                ctx,
+                cur_win,
+                cur_doc,
+                el,
+                frame_path,
+                shadow_path,
+                pos,
+            );
         }
         return;
     }
 
-    walk_children(scope, ctx, el, frame_path, shadow_path, pos);
+    walk_children(
+        scope,
+        ctx,
+        cur_win,
+        cur_doc,
+        el,
+        frame_path,
+        shadow_path,
+        pos,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -602,7 +722,6 @@ impl JsRuntime {
             let seen_roots = v8::Set::new(tc);
             let mut ctx = WalkCtx {
                 global,
-                doc,
                 top_href: top_href.clone(),
                 top_origin,
                 sel_v,
@@ -614,20 +733,25 @@ impl JsRuntime {
             walk_root(
                 tc,
                 &mut ctx,
+                global,
+                doc,
                 doc,
                 &[],
                 &[],
                 WalkPos {
                     ox: 0.0,
                     oy: 0.0,
+                    sx: 1.0,
+                    sy: 1.0,
                     depth: 0,
+                    cross_origin: false,
                 },
             );
 
             let mut elements: Vec<Value> = Vec::with_capacity(ctx.collected.len());
             let mut index_map = Map::new();
             let disabled_sel = s_val(tc, ":disabled");
-            let label_cache = v8::Map::new(tc);
+            let mut label_caches: Vec<(Local<'_, v8::Object>, Local<'_, v8::Map>)> = Vec::new();
 
             for (idx, item) in ctx
                 .collected
@@ -654,7 +778,26 @@ impl JsRuntime {
                 };
                 let is_password = tag_low == "input" && el_type == "password";
                 let role = super::a11y::compute_role(tc, el);
-                let name = snapshot_name(tc, global, doc, el, &role, &tag_low, &text, label_cache);
+                let label_cache = if let Some((_, m)) = label_caches
+                    .iter()
+                    .find(|(d, _)| d.same_value(item.owner_doc.into()))
+                {
+                    *m
+                } else {
+                    let m = v8::Map::new(tc);
+                    label_caches.push((item.owner_doc, m));
+                    m
+                };
+                let name = snapshot_name(
+                    tc,
+                    item.owner_win,
+                    item.owner_doc,
+                    el,
+                    &role,
+                    &tag_low,
+                    &text,
+                    label_cache,
+                );
 
                 let mut attrs = Map::new();
                 for an in [
@@ -695,6 +838,9 @@ impl JsRuntime {
                 }
                 if !item.frame_path.is_empty() {
                     info.insert("framePath".into(), Value::from(item.frame_path));
+                }
+                if item.cross_origin {
+                    info.insert("crossOrigin".into(), Value::Bool(true));
                 }
 
                 if tag_low == "input" && (el_type == "checkbox" || el_type == "radio") {

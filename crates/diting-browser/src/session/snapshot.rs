@@ -147,6 +147,13 @@ fn format_snapshot_json(parsed: &Value) -> Value {
             {
                 obj["framePath"] = json!(fp);
             }
+            if el
+                .get("crossOrigin")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                obj["crossOrigin"] = json!(true);
+            }
             if let Some(attrs) = attrs {
                 for key in ["href", "type", "placeholder", "name", "id"] {
                     if let Some(v) = attrs.get(key)

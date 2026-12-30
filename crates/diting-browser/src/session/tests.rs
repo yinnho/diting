@@ -8253,3 +8253,189 @@ async fn session_eval_honors_explicit_subsecond_timeout_on_sync_infinite_loop() 
     assert_eq!(ok, Value::from(42));
     assert!(mgr.close_and_wait(&sid2).await);
 }
+
+#[tokio::test]
+async fn snapshot_cross_origin_iframe_elements_ref_click_input_set_files_and_isolation() {
+    let _net = crate::server::test_util::net_env_guard();
+    // Two distinct localhost ports => genuine cross-origin parent + picker iframe
+    // (mirrors Taobao seller edit page -> cross-subdomain image/video picker dialog).
+    let (child_port, _child_hits) = crate::server::test_util::recording_server(&[(
+        "GET /picker",
+        r#"<!doctype html><html><body style="margin:0;padding:8px;background:lime">
+          <label for="q">Search Media</label>
+          <input id="q" type="text" placeholder="Keyword">
+          <div id="pic-card" style="width:90px;height:40px;background:blue">WhiteBg01.jpg</div>
+          <button id="confirm-btn" type="button">Confirm Pick</button>
+          <input id="up-file" type="file">
+          <script>
+            window.__childInputEventOk = false;
+            window.__childPicked = '';
+            window.__childFileName = '';
+            window.__xoBlocked = false;
+            try {
+              void window.parent.document.title;
+            } catch (e) {
+              window.__xoBlocked = true;
+            }
+            document.getElementById('q').addEventListener('input', (e) => {
+              window.__childInputEventOk = (e instanceof window.Event);
+            });
+            document.getElementById('pic-card').addEventListener('click', () => {
+              window.__childPicked = 'WhiteBg01.jpg';
+            });
+            document.getElementById('confirm-btn').addEventListener('click', () => {
+              const kw = document.getElementById('q').value;
+              window.parent.postMessage({
+                kind: 'picked',
+                file: window.__childPicked,
+                kw,
+                evOk: window.__childInputEventOk,
+                xoBlocked: window.__xoBlocked,
+                uploaded: window.__childFileName
+              }, '*');
+            });
+            document.getElementById('up-file').addEventListener('change', (e) => {
+              const f = e.target.files && e.target.files[0];
+              window.__childFileName = f ? f.name : '';
+            });
+          </script>
+        </body></html>"#,
+    )]);
+    let parent_html = format!(
+        r#"<!doctype html><html><body style="margin:0;padding:20px">
+          <button id="outer-save">Save Draft</button>
+          <iframe id="picker-frame" src="http://127.0.0.1:{child_port}/picker"
+                  style="display:block;width:480px;height:260px;border:2px solid #333;padding:4px"></iframe>
+          <script>
+            window.__topSecret = 'TOP_ONLY';
+            window.__received = null;
+            window.addEventListener('message', (ev) => {{
+              if (ev.data && ev.data.kind === 'picked') window.__received = ev.data;
+            }});
+          </script>
+        </body></html>"#
+    );
+    let parent_html: &'static str = Box::leak(parent_html.into_boxed_str());
+    let (parent_port, _parent_hits) =
+        crate::server::test_util::recording_server(&[("GET /edit", parent_html)]);
+
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some(&format!("http://127.0.0.1:{parent_port}/edit")),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    let snap = mgr
+        .send(&sid, |reply| SessionCommand::Snapshot { reply })
+        .await
+        .unwrap();
+    let els = snap["elements"].as_array().expect("elements array");
+
+    // 1. Cross-origin iframe controls MUST be present in /snapshot with framePath,
+    //    crossOrigin: true, accessible label from the iframe document, and offset bbox.
+    let q_inp = els
+        .iter()
+        .find(|e| e["id"] == "q")
+        .unwrap_or_else(|| panic!("cross-origin iframe input missing from snapshot: {snap}"));
+    assert_eq!(q_inp["name"], serde_json::json!("Search Media"));
+    assert_eq!(q_inp["crossOrigin"], serde_json::json!(true));
+    assert_eq!(
+        q_inp["framePath"],
+        serde_json::json!(["iframe#picker-frame"])
+    );
+    assert!(
+        q_inp["bbox"]["x"].as_i64().unwrap_or(0) >= 20
+            && q_inp["bbox"]["y"].as_i64().unwrap_or(0) >= 20,
+        "cross-origin iframe bbox must include parent iframe offset: {q_inp}"
+    );
+
+    let pic_card = els
+        .iter()
+        .find(|e| e["id"] == "pic-card")
+        .unwrap_or_else(|| {
+            panic!("clickable div with addEventListener('click') inside cross-origin iframe missing: {snap}")
+        });
+    assert_eq!(pic_card["crossOrigin"], serde_json::json!(true));
+
+    let confirm_btn = els
+        .iter()
+        .find(|e| e["name"] == "Confirm Pick")
+        .unwrap_or_else(|| panic!("cross-origin iframe button missing from snapshot: {snap}"));
+    assert_eq!(confirm_btn["crossOrigin"], serde_json::json!(true));
+
+    // 2. Ref-based Input inside cross-origin iframe fires realm-local `Event`.
+    let filled = mgr
+        .send(&sid, |reply| SessionCommand::Input {
+            index: q_inp["index"].as_u64().unwrap() as usize,
+            text: "white-bg".to_string(),
+            full_events: false,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(filled["filled"], serde_json::json!(true));
+    assert_eq!(filled["value"], serde_json::json!("white-bg"));
+
+    // 3. SetFiles reaches <input type="file"> inside the cross-origin iframe.
+    let uploaded = mgr
+        .send(&sid, |reply| SessionCommand::SetFiles {
+            selector: Some("#up-file".to_string()),
+            files: vec![serde_json::json!({
+                "name": "hero.png",
+                "mime_type": "image/png",
+                "content_base64": "iVBORw0KGgo="
+            })],
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(uploaded["set"], serde_json::json!(true));
+
+    // 4. Ref-based Click on clickable <div> and <button> inside cross-origin iframe
+    //    succeeds and delivers postMessage back to the parent draft page, while
+    //    preserving cross-origin DOM isolation (`xoBlocked === true`).
+    let c_card = mgr
+        .send(&sid, |reply| SessionCommand::Click {
+            index: pic_card["index"].as_u64().unwrap() as usize,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(c_card.clicked, "cross-origin card click failed: {c_card:?}");
+
+    let c_confirm = mgr
+        .send(&sid, |reply| SessionCommand::Click {
+            index: confirm_btn["index"].as_u64().unwrap() as usize,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(
+        c_confirm.clicked,
+        "cross-origin confirm button click failed: {c_confirm:?}"
+    );
+
+    let received = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "JSON.stringify(window.__received)".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_str(received.as_str().unwrap()).unwrap();
+    assert_eq!(parsed["file"], serde_json::json!("WhiteBg01.jpg"));
+    assert_eq!(parsed["kw"], serde_json::json!("white-bg"));
+    assert_eq!(parsed["evOk"], serde_json::json!(true));
+    assert_eq!(parsed["xoBlocked"], serde_json::json!(true));
+    assert_eq!(parsed["uploaded"], serde_json::json!("hero.png"));
+
+    assert!(mgr.close_and_wait(&sid).await);
+}

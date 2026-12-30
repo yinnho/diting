@@ -127,6 +127,21 @@ pub(super) fn in_frame_scope<R>(
     let Some((fdoc, fwin)) = frame else {
         return f(scope, global);
     };
+    // For cross-origin/sandboxed iframes, enter the isolated child `v8::Context`
+    // directly so constructed events, prototype setters, focus, and click
+    // handlers execute in the iframe's own realm without mutating `top_global`
+    // or leaking top-realm objects across origins. Same-origin iframes keep
+    // the `__ditingWinSlot` swap below so top-realm listeners attached to
+    // same-origin child nodes still observe `document === f.contentDocument`.
+    let mut f_opt = Some(f);
+    if let Some(res) = diting_webidl::with_iframe_win_context(scope, global, fwin, true, |cscope| {
+        let child_global = cscope.get_current_context().global(cscope);
+        let func = f_opt.take().expect("in_frame_scope closure runs once");
+        func(cscope, child_global)
+    }) {
+        return res;
+    }
+    let f = f_opt.expect("in_frame_scope closure unconsumed on None");
     let sl = get_obj(scope, global, "__ditingWinSlot");
     let saved_slot = sl.map(|s| {
         (
@@ -593,6 +608,184 @@ fn set_input_value_with_tracker(
     }
 }
 
+const MAX_DEEP_SELECTOR_DEPTH: usize = 8;
+
+/// Query `selector` inside `root` (`Document` or `ShadowRoot`), falling back to
+/// open shadow roots and same-origin/cross-origin `<iframe>` subdocuments via
+/// the engine-private `diting#iframeDoc` handle.
+fn find_selector_deep<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root: Local<'_, v8::Object>,
+    selector: Local<'_, v8::String>,
+    depth: usize,
+) -> Option<Local<'s, v8::Object>> {
+    if depth > MAX_DEEP_SELECTOR_DEPTH {
+        return None;
+    }
+    {
+        v8::tc_scope!(let tc, scope);
+        let direct = call_method(tc, root, "querySelector", &[selector.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if tc.has_caught() {
+            diting_runtime::tc_reset_safe!(tc);
+        } else if let Some(el) = direct {
+            return Some(Local::new(tc, el));
+        }
+    }
+    if depth >= MAX_DEEP_SELECTOR_DEPTH {
+        return None;
+    }
+    let ifr_sel = s_val(scope, "iframe, frame");
+    let frames = {
+        v8::tc_scope!(let tc, scope);
+        let r = call_method(tc, root, "querySelectorAll", &[ifr_sel.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if tc.has_caught() {
+            diting_runtime::tc_reset_safe!(tc);
+            None
+        } else {
+            r
+        }
+    };
+    if let Some(frames) = frames {
+        let len = get_prop(scope, frames, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0)
+            .min(32);
+        for i in 0..len {
+            let Some(f) = frames
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                continue;
+            };
+            let idoc = diting_webidl::get_iframe_doc(scope, f)
+                .or_else(|| get_obj(scope, f, "contentDocument"));
+            if let Some(idoc) = idoc
+                && let Some(hit) = find_selector_deep(scope, idoc, selector, depth + 1)
+            {
+                return Some(hit);
+            }
+        }
+    }
+    let star = s_val(scope, "*");
+    let all = {
+        v8::tc_scope!(let tc, scope);
+        let r = call_method(tc, root, "querySelectorAll", &[star.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if tc.has_caught() {
+            diting_runtime::tc_reset_safe!(tc);
+            None
+        } else {
+            r
+        }
+    };
+    if let Some(all) = all {
+        let len = get_prop(scope, all, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0)
+            .min(2048);
+        for i in 0..len {
+            let Some(el) = all
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                continue;
+            };
+            let sr = get_obj(scope, el, "shadowRoot");
+            if let Some(sr) = sr
+                && let Some(hit) = find_selector_deep(scope, sr, selector, depth + 1)
+            {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn read_chooser_on_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    win: Local<'_, v8::Object>,
+) -> Option<(Local<'s, v8::Object>, f64)> {
+    let rec = get_obj(scope, win, "__ditingFileChooser")?;
+    let el = get_obj(scope, rec, "el")?;
+    let at_ms = get_prop(scope, rec, "at")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    Some((el, at_ms))
+}
+
+fn find_latest_file_chooser_in_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    depth: usize,
+    best: &mut Option<(Local<'s, v8::Object>, f64)>,
+) {
+    if depth >= MAX_DEEP_SELECTOR_DEPTH {
+        return;
+    }
+    let ifr_sel = s_val(scope, "iframe, frame");
+    let frames = {
+        v8::tc_scope!(let tc, scope);
+        let r = call_method(tc, doc, "querySelectorAll", &[ifr_sel.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if tc.has_caught() {
+            diting_runtime::tc_reset_safe!(tc);
+            None
+        } else {
+            r
+        }
+    };
+    let Some(frames) = frames else {
+        return;
+    };
+    let len = get_prop(scope, frames, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+        .min(32);
+    for i in 0..len {
+        let Some(f) = frames
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if let Some(fwin) = diting_webidl::get_iframe_win(scope, f) {
+            if let Some(cand) = read_chooser_on_win(scope, fwin)
+                && best.as_ref().is_none_or(|(_, bt)| cand.1 >= *bt)
+            {
+                *best = Some(cand);
+            }
+            let mut nested_cand: Option<(v8::Global<v8::Object>, f64)> = None;
+            let _ = diting_webidl::with_iframe_win_context(scope, top_global, fwin, true, |cs| {
+                let cg = cs.get_current_context().global(cs);
+                if let Some((el, at)) = read_chooser_on_win(cs, cg) {
+                    nested_cand = Some((v8::Global::new(cs, el), at));
+                }
+            });
+            if let Some((el_g, at)) = nested_cand
+                && best.as_ref().is_none_or(|(_, bt)| at >= *bt)
+            {
+                *best = Some((Local::new(scope, &el_g), at));
+            }
+        }
+        if let Some(idoc) = diting_webidl::get_iframe_doc(scope, f) {
+            find_latest_file_chooser_in_doc(scope, top_global, idoc, depth + 1, best);
+        }
+    }
+}
+
+fn find_latest_file_chooser<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_global: Local<'_, v8::Object>,
+    top_doc: Local<'_, v8::Object>,
+) -> Option<(Local<'s, v8::Object>, f64)> {
+    let mut best = read_chooser_on_win(scope, top_global);
+    find_latest_file_chooser_in_doc(scope, top_global, top_doc, 0, &mut best);
+    best
+}
+
 impl JsRuntime {
     /// Direct scroll-into-view + `el.click()` on a DOM element by nid natively
     /// via V8 APIs (replaces `Page::click_element`'s `globalThis._wrap` evals).
@@ -605,6 +798,7 @@ impl JsRuntime {
             let Some(el) = wrap_nid(tc, global, nid) else {
                 return false;
             };
+            let frame_scope = frame_scope_of(tc, global, el);
             let opts = v8::Object::new(tc);
             let cv = s_val(tc, "center");
             set_prop(tc, opts, "block", cv.into());
@@ -612,7 +806,9 @@ impl JsRuntime {
             if tc.has_caught() {
                 diting_runtime::tc_reset_safe!(tc);
             }
-            let _ = call_method(tc, el, "click", &[]);
+            in_frame_scope(tc, global, frame_scope, |tc, _| {
+                let _ = call_method(tc, el, "click", &[]);
+            });
             if tc.has_caught() {
                 diting_runtime::tc_reset_safe!(tc);
             }
@@ -675,17 +871,18 @@ impl JsRuntime {
                 .map(|(d, _)| d)
                 .or_else(|| get_obj(tc, el, "ownerDocument"))
                 .or(main_doc);
-            let gcs = frame_scope
-                .and_then(|(_, w)| get_fn(tc, w, "getComputedStyle"))
+            let (gcs, gcs_recv) = frame_scope
+                .and_then(|(_, w)| get_fn(tc, w, "getComputedStyle").map(|f| (f, w)))
                 .or_else(|| {
                     owner_doc
                         .and_then(|d| get_obj(tc, d, "defaultView"))
-                        .and_then(|w| get_fn(tc, w, "getComputedStyle"))
+                        .and_then(|w| get_fn(tc, w, "getComputedStyle").map(|f| (f, w)))
                 })
-                .or_else(|| get_fn(tc, global, "getComputedStyle"));
+                .or_else(|| get_fn(tc, global, "getComputedStyle").map(|f| (f, global)))
+                .map_or((None, global), |(f, r)| (Some(f), r));
             if let Some(f) = gcs {
                 if let Some(cs) = f
-                    .call(tc, global.into(), &[el.into()])
+                    .call(tc, gcs_recv.into(), &[el.into()])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
                     let disp = get_str_opt(tc, cs, "display").unwrap_or_default();
@@ -852,7 +1049,7 @@ impl JsRuntime {
                 return json!({"filled": false, "reason": "disabled"});
             }
             let frame_scope = frame_scope_of(tc, global, el);
-            let out = in_frame_scope(tc, global, frame_scope, |tc, _| {
+            let out = in_frame_scope(tc, global, frame_scope, |tc, frame_win| {
                 if tag_raw == "SELECT" {
                     if get_bool(tc, el, "disabled") {
                         return json!({"filled": false, "reason": "disabled"});
@@ -896,8 +1093,8 @@ impl JsRuntime {
                     set_prop(tc, *opt_el, "selected", tv.into());
                     let ov_v = s_val(tc, opt_val);
                     set_prop(tc, el, "value", ov_v.into());
-                    dispatch_bubbles_event(tc, global, el, "input");
-                    dispatch_bubbles_event(tc, global, el, "change");
+                    dispatch_bubbles_event(tc, frame_win, el, "input");
+                    dispatch_bubbles_event(tc, frame_win, el, "change");
                     return json!({
                         "filled": true,
                         "tag": "select",
@@ -923,7 +1120,7 @@ impl JsRuntime {
                 }
                 let _ = call_method(tc, el, "focus", &[]);
                 if full_events {
-                    let ke_ctor = get_fn(tc, global, "KeyboardEvent");
+                    let ke_ctor = get_fn(tc, frame_win, "KeyboardEvent");
                     let mut cur = String::new();
                     for ch in text.chars() {
                         if ch == '\r' {
@@ -951,7 +1148,7 @@ impl JsRuntime {
                             set_prop(tc, init, "bubbles", tv.into());
                             set_prop(tc, init, "cancelable", tv.into());
                             if let Some(ev) = ctor.new_instance(tc, &[kv.into(), init.into()]) {
-                                dispatch_native_event(tc, global, el, ev)
+                                dispatch_native_event(tc, frame_win, el, ev)
                             } else {
                                 true
                             }
@@ -959,8 +1156,8 @@ impl JsRuntime {
                         let kd = dispatch_ke(tc, "keydown");
                         if !enter || tag_raw == "TEXTAREA" {
                             cur.push(ch);
-                            set_input_value_with_tracker(tc, global, el, &tag_raw, &cur);
-                            dispatch_bubbles_event(tc, global, el, "input");
+                            set_input_value_with_tracker(tc, frame_win, el, &tag_raw, &cur);
+                            dispatch_bubbles_event(tc, frame_win, el, "input");
                         }
                         let kp = dispatch_ke(tc, "keypress");
                         if enter && tag_raw != "TEXTAREA" && kd && kp {
@@ -968,12 +1165,12 @@ impl JsRuntime {
                         }
                         let _ = dispatch_ke(tc, "keyup");
                     }
-                    dispatch_bubbles_event(tc, global, el, "change");
+                    dispatch_bubbles_event(tc, frame_win, el, "change");
                     let _ = call_method(tc, el, "blur", &[]);
                 } else {
-                    set_input_value_with_tracker(tc, global, el, &tag_raw, text);
-                    dispatch_bubbles_event(tc, global, el, "input");
-                    dispatch_bubbles_event(tc, global, el, "change");
+                    set_input_value_with_tracker(tc, frame_win, el, &tag_raw, text);
+                    dispatch_bubbles_event(tc, frame_win, el, "input");
+                    dispatch_bubbles_event(tc, frame_win, el, "change");
                 }
                 json!({
                     "filled": true,
@@ -1013,22 +1210,14 @@ impl JsRuntime {
             };
             let (el, mode, armed_ago_ms) = if !selector.is_empty() {
                 let sv = s_val(tc, selector);
-                let Some(el) = call_method(tc, doc, "querySelector", &[sv.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                else {
+                let Some(el) = find_selector_deep(tc, doc, sv, 0) else {
                     return json!({"set": false, "error": "selector matched no element"});
                 };
                 (el, "selector", None)
             } else {
-                let Some(rec) = get_obj(tc, global, "__ditingFileChooser") else {
+                let Some((el, at_ms)) = find_latest_file_chooser(tc, global, doc) else {
                     return json!({"set": false, "error": "no pending file chooser — a page-side INPUT[type=file].click() arms it (upload widgets do this inside their own click handler)"});
                 };
-                let Some(el) = get_obj(tc, rec, "el") else {
-                    return json!({"set": false, "error": "no pending file chooser — a page-side INPUT[type=file].click() arms it (upload widgets do this inside their own click handler)"});
-                };
-                let at_ms = get_prop(tc, rec, "at")
-                    .and_then(|v| v.number_value(tc))
-                    .unwrap_or(0.0);
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as f64)
@@ -1042,84 +1231,102 @@ impl JsRuntime {
             if tag != "INPUT" || ty != "file" {
                 return json!({"set": false, "error": "not a file input"});
             }
-            let Some(file_ctor) = get_fn(tc, global, "File") else {
-                return json!({"set": false, "error": "File constructor unavailable"});
-            };
-            let out_arr = v8::Array::new(tc, files.len() as i32);
-            let mut meta_out: Vec<Value> = Vec::with_capacity(files.len());
-            for (i, spec) in files.iter().enumerate() {
-                let b64 = spec
-                    .get("content_base64")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let name = spec.get("name").and_then(Value::as_str).unwrap_or("blob");
-                let Ok(bytes) = BASE64.decode(b64) else {
-                    let err_name = spec
-                        .get("name")
+            let frame_scope = frame_scope_of(tc, global, el);
+            let make_fl_top = get_fn(tc, global, "_makeFileList");
+            let resp = in_frame_scope(tc, global, frame_scope, |tc, frame_win| {
+                let Some(file_ctor) =
+                    get_fn(tc, frame_win, "File").or_else(|| get_fn(tc, global, "File"))
+                else {
+                    return json!({"set": false, "error": "File constructor unavailable"});
+                };
+                let out_arr = v8::Array::new(tc, files.len() as i32);
+                let mut meta_out: Vec<Value> = Vec::with_capacity(files.len());
+                for (i, spec) in files.iter().enumerate() {
+                    let b64 = spec
+                        .get("content_base64")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let name = spec.get("name").and_then(Value::as_str).unwrap_or("blob");
+                    let Ok(bytes) = BASE64.decode(b64) else {
+                        let err_name = spec
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("file {i}"));
+                        return json!({"set": false, "error": format!("invalid base64 for {err_name}")});
+                    };
+                    let mime = spec
+                        .get("mime_type")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("file {i}"));
-                    return json!({"set": false, "error": format!("invalid base64 for {err_name}")});
-                };
-                let mime = spec
-                    .get("mime_type")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| diting_env::mime::from_filename(name));
-                let len = bytes.len();
-                let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-                let ab = v8::ArrayBuffer::with_backing_store(tc, &store);
-                let Some(u8a) = v8::Uint8Array::new(tc, ab, 0, len) else {
-                    return json!({"set": false, "error": "failed to build Uint8Array"});
-                };
-                let parts = v8::Array::new(tc, 1);
-                parts.set_index(tc, 0, u8a.into());
-                let name_v = s_val(tc, name);
-                let opts = v8::Object::new(tc);
-                let mv = s_val(tc, mime);
-                set_prop(tc, opts, "type", mv.into());
-                if let Some(lm) = spec.get("last_modified").and_then(Value::as_f64) {
-                    let lmv = v8::Number::new(tc, lm);
-                    set_prop(tc, opts, "lastModified", lmv.into());
+                        .unwrap_or_else(|| diting_env::mime::from_filename(name));
+                    let len = bytes.len();
+                    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+                    let ab = v8::ArrayBuffer::with_backing_store(tc, &store);
+                    let Some(u8a) = v8::Uint8Array::new(tc, ab, 0, len) else {
+                        return json!({"set": false, "error": "failed to build Uint8Array"});
+                    };
+                    let parts = v8::Array::new(tc, 1);
+                    parts.set_index(tc, 0, u8a.into());
+                    let name_v = s_val(tc, name);
+                    let opts = v8::Object::new(tc);
+                    let mv = s_val(tc, mime);
+                    set_prop(tc, opts, "type", mv.into());
+                    if let Some(lm) = spec.get("last_modified").and_then(Value::as_f64) {
+                        let lmv = v8::Number::new(tc, lm);
+                        set_prop(tc, opts, "lastModified", lmv.into());
+                    }
+                    let Some(file_obj) =
+                        file_ctor.new_instance(tc, &[parts.into(), name_v.into(), opts.into()])
+                    else {
+                        return json!({"set": false, "error": "File constructor threw"});
+                    };
+                    out_arr.set_index(tc, i as u32, file_obj.into());
+                    meta_out.push(json!({
+                        "name": get_str_opt(tc, file_obj, "name").unwrap_or_else(|| name.to_string()),
+                        "size": get_prop(tc, file_obj, "size").and_then(|v| v.uint32_value(tc)).unwrap_or(len as u32),
+                        "type": get_str_opt(tc, file_obj, "type").unwrap_or_else(|| mime.to_string()),
+                    }));
                 }
-                let Some(file_obj) =
-                    file_ctor.new_instance(tc, &[parts.into(), name_v.into(), opts.into()])
-                else {
-                    return json!({"set": false, "error": "File constructor threw"});
-                };
-                out_arr.set_index(tc, i as u32, file_obj.into());
-                meta_out.push(json!({
-                    "name": get_str_opt(tc, file_obj, "name").unwrap_or_else(|| name.to_string()),
-                    "size": get_prop(tc, file_obj, "size").and_then(|v| v.uint32_value(tc)).unwrap_or(len as u32),
-                    "type": get_str_opt(tc, file_obj, "type").unwrap_or_else(|| mime.to_string()),
-                }));
-            }
-            let file_list = get_fn(tc, global, "_makeFileList")
-                .and_then(|f| f.call(tc, global.into(), &[out_arr.into()]))
-                .unwrap_or_else(|| out_arr.into());
-            set_prop(tc, el, "files", file_list);
-            dispatch_bubbles_event(tc, global, el, "input");
-            dispatch_bubbles_event(tc, global, el, "change");
-            let mut resp = serde_json::Map::new();
-            resp.insert("set".into(), Value::Bool(true));
-            resp.insert("mode".into(), Value::String(mode.into()));
-            resp.insert("count".into(), Value::from(meta_out.len() as u64));
-            resp.insert(
-                "value".into(),
-                Value::String(get_str_opt(tc, el, "value").unwrap_or_default()),
-            );
-            resp.insert("files".into(), Value::Array(meta_out));
-            if mode == "selector" {
-                resp.insert("selector".into(), Value::String(selector.to_string()));
-            }
-            if let Some(ago) = armed_ago_ms {
-                resp.insert("armed_ms_ago".into(), Value::from(ago));
-            }
+                let file_list = get_fn(tc, frame_win, "_makeFileList")
+                    .and_then(|f| f.call(tc, frame_win.into(), &[out_arr.into()]))
+                    .or_else(|| {
+                        make_fl_top.and_then(|f| {
+                            let fl = f.call(tc, global.into(), &[out_arr.into()])?;
+                            if let Some((_, fwin)) = frame_scope
+                                && let Ok(fl_obj) = Local::<v8::Object>::try_from(fl)
+                            {
+                                diting_webidl::reproto_host_obj_to_iframe(tc, global, fwin, fl_obj);
+                            }
+                            Some(fl)
+                        })
+                    })
+                    .unwrap_or_else(|| out_arr.into());
+                set_prop(tc, el, "files", file_list);
+                dispatch_bubbles_event(tc, frame_win, el, "input");
+                dispatch_bubbles_event(tc, frame_win, el, "change");
+                let mut resp = serde_json::Map::new();
+                resp.insert("set".into(), Value::Bool(true));
+                resp.insert("mode".into(), Value::String(mode.into()));
+                resp.insert("count".into(), Value::from(meta_out.len() as u64));
+                resp.insert(
+                    "value".into(),
+                    Value::String(get_str_opt(tc, el, "value").unwrap_or_default()),
+                );
+                resp.insert("files".into(), Value::Array(meta_out));
+                if mode == "selector" {
+                    resp.insert("selector".into(), Value::String(selector.to_string()));
+                }
+                if let Some(ago) = armed_ago_ms {
+                    resp.insert("armed_ms_ago".into(), Value::from(ago));
+                }
+                Value::Object(resp)
+            });
             if tc.has_caught() {
                 diting_runtime::tc_reset_safe!(tc);
             }
-            Value::Object(resp)
+            resp
         });
         let fired = self.disarm_watchdog(token);
         if fired {

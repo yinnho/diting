@@ -78,25 +78,9 @@ fn collect_in_doc(
         return;
     }
 
-    let sel = s_val(scope, "iframe");
-    let list = {
-        v8::tc_scope!(let tc, scope);
-        let res = call_method(tc, doc, "querySelectorAll", &[sel.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        if tc.has_caught() {
-            diting_runtime::tc_reset_safe!(tc);
-            None
-        } else {
-            res
-        }
-    };
-    let Some(list) = list else {
-        return;
-    };
-    let len = get_prop(scope, list, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    if len == 0 {
+    let mut iframes: Vec<Local<'_, v8::Object>> = Vec::new();
+    collect_iframe_elements_in_root(scope, doc, 0, &mut iframes);
+    if iframes.is_empty() {
         return;
     }
 
@@ -136,16 +120,10 @@ fn collect_in_doc(
     let gcs_fn = get_fn(scope, parent_win, "getComputedStyle")
         .or_else(|| get_fn(scope, top_global, "getComputedStyle"));
 
-    for i in 0..len {
+    for f in iframes {
         if out.len() >= MAX_VISIBLE_IFRAMES {
             break;
         }
-        let Some(f) = list
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            continue;
-        };
 
         // Privileged SOP-bypassing handle first so cross-origin iframes are
         // never skipped when `f.contentDocument` returns `null`.
@@ -262,6 +240,98 @@ fn collect_in_doc(
             depth + 1,
             out,
         );
+    }
+}
+
+const MAX_SHADOW_DEPTH: usize = 8;
+
+/// Collect `<iframe>` elements within `root` (a `Document` or `ShadowRoot`)
+/// plus any open `ShadowRoot`s attached to elements under `root`, capped at
+/// [`MAX_VISIBLE_IFRAMES`].
+fn collect_iframe_elements_in_root<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root: Local<'_, v8::Object>,
+    shadow_depth: usize,
+    out: &mut Vec<Local<'s, v8::Object>>,
+) {
+    if shadow_depth > MAX_SHADOW_DEPTH || out.len() >= MAX_VISIBLE_IFRAMES {
+        return;
+    }
+    let sel = s_val(scope, "iframe");
+    let list = {
+        v8::tc_scope!(let tc, scope);
+        let res = call_method(tc, root, "querySelectorAll", &[sel.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if tc.has_caught() {
+            diting_runtime::tc_reset_safe!(tc);
+            None
+        } else {
+            res
+        }
+    };
+    if let Some(list) = list {
+        let len = get_prop(scope, list, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            if out.len() >= MAX_VISIBLE_IFRAMES {
+                break;
+            }
+            if let Some(f) = list
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                out.push(f);
+            }
+        }
+    }
+    if shadow_depth >= MAX_SHADOW_DEPTH || out.len() >= MAX_VISIBLE_IFRAMES {
+        return;
+    }
+    // Also probe elements under `root` for open shadow roots so iframes
+    // mounted inside Web Components are composited in screenshots too.
+    let star = s_val(scope, "*");
+    let all = {
+        v8::tc_scope!(let tc, scope);
+        let res = call_method(tc, root, "querySelectorAll", &[star.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if tc.has_caught() {
+            diting_runtime::tc_reset_safe!(tc);
+            None
+        } else {
+            res
+        }
+    };
+    let Some(all) = all else {
+        return;
+    };
+    let all_len = get_prop(scope, all, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+        .min(4096);
+    for i in 0..all_len {
+        if out.len() >= MAX_VISIBLE_IFRAMES {
+            break;
+        }
+        let Some(el) = all
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let sr = {
+            v8::tc_scope!(let tc, scope);
+            let r = get_obj(tc, el, "shadowRoot");
+            if tc.has_caught() {
+                diting_runtime::tc_reset_safe!(tc);
+                None
+            } else {
+                r
+            }
+        };
+        if let Some(sr) = sr {
+            collect_iframe_elements_in_root(scope, sr, shadow_depth + 1, out);
+        }
     }
 }
 

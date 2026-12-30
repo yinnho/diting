@@ -164,6 +164,30 @@ pub fn with_iframe_child_context<R>(
     webidl::iframe::iframe_context::with_iframe_child_context(scope, nid, f)
 }
 
+/// Execute `f` inside `win`'s dedicated child iframe `v8::Context` (with
+/// incumbent window and cross-origin guard armed). When `xo_only` is true,
+/// enters the isolated child context only for cross-origin/sandboxed iframes,
+/// returning `None` for same-origin iframes.
+pub fn with_iframe_win_context<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: v8::Local<'_, v8::Object>,
+    win: v8::Local<'_, v8::Object>,
+    xo_only: bool,
+    f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R,
+) -> Option<R> {
+    webidl::iframe::iframe_context::with_iframe_win_context(scope, top_global, win, xo_only, f)
+}
+
+/// True when `target` currently has at least one non-removed, non-internal
+/// native `EventTarget` listener registered for `event_type` (e.g. `"click"`).
+pub fn has_event_listener(
+    scope: &mut v8::PinScope<'_, '_>,
+    target: v8::Local<'_, v8::Object>,
+    event_type: &str,
+) -> bool {
+    native::event_target_cdp::has_event_listener(scope, target, event_type)
+}
+
 fn collect_external_references() -> Vec<v8::ExternalReference> {
     let mut v = Vec::new();
     v.extend(native::external_refs());
