@@ -137,12 +137,12 @@ pub(crate) async fn attach_classic_session(
     contexts.insert(handle.clone(), slot);
 
     let session = BidiSession {
-        id: sid.clone(),
         is_standalone: false,
         default_user_context: DEFAULT_USER_CONTEXT.to_string(),
         user_contexts,
         contexts,
         context_order: vec![handle],
+        in_flight_contexts: Default::default(),
         clients: HashMap::new(),
         intercepts: HashMap::new(),
         bidi_init_scripts: HashMap::new(),

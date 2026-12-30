@@ -391,33 +391,28 @@ pub(crate) async fn fetch_file_url_with_jail(
 #[cfg(test)]
 pub(crate) mod file_access_test {
     use std::sync::atomic::Ordering;
-    static FILE_ACCESS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[allow(dead_code)] // holding the guard is the effect
     struct FileAccessGuard(std::sync::MutexGuard<'static, ()>, bool);
     impl Drop for FileAccessGuard {
         fn drop(&mut self) {
             super::FILE_ACCESS_FLAG.store(self.1, Ordering::Relaxed);
-            // SAFETY: serialized test-only process env mutation.
+            // SAFETY: serialized under `crate::ENV_LOCK`.
             unsafe { std::env::remove_var("DITING_ALLOW_FILE_ACCESS") };
         }
     }
     pub(crate) fn file_access_guard(enabled: bool) -> impl Drop {
-        let guard = FILE_ACCESS_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = super::FILE_ACCESS_FLAG.load(Ordering::Relaxed);
         super::FILE_ACCESS_FLAG.store(enabled, Ordering::Relaxed);
-        // SAFETY: serialized test-only process env mutation.
+        // SAFETY: serialized under `crate::ENV_LOCK`.
         unsafe { std::env::remove_var("DITING_ALLOW_FILE_ACCESS") };
         FileAccessGuard(guard, prev)
     }
 
     #[test]
     fn validate_url_blocks_trailing_dot_localhost_fqdn() {
-        let _guard = crate::PRIVATE_NET_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // SAFETY: serialized test-only process env mutation.
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized under `crate::ENV_LOCK`.
         unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
         assert!(
             super::validate_url(&url::Url::parse("http://localhost./").unwrap(), false).is_err()

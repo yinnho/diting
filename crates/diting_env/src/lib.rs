@@ -21,3 +21,8 @@ pub mod route_table;
 // Proxy routing policy (DITING_PROXY_MODE), NO_PROXY bypass, CN direct
 // classification, and CN geo-redirect detection.
 pub mod routing;
+
+/// Serializes all tests in `diting_env` that read or mutate process
+/// environment variables (`set_var` / `remove_var`).
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

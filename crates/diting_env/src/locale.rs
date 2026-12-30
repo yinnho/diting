@@ -35,10 +35,16 @@ pub fn default_timezone_from_env() -> Option<String> {
 }
 
 /// Validate and normalize an IANA timezone identifier (e.g. `Asia/Shanghai`,
-/// `:Asia/Shanghai`, `Etc/GMT-8`), rejecting control characters or oversized values.
+/// `:Asia/Shanghai`, `Etc/GMT-8`), rejecting leading/trailing slashes, empty
+/// path segments, control characters, or oversized values.
 pub fn normalize_timezone_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_start_matches(':').trim();
-    if trimmed.is_empty() || trimmed.len() > 80 {
+    if trimmed.is_empty()
+        || trimmed.len() > 80
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains("//")
+    {
         return None;
     }
     if !trimmed
@@ -195,15 +201,16 @@ pub fn accept_language_from_posix_locale(raw: &str) -> Option<String> {
     if !lang.chars().all(|c| c.is_ascii_alphabetic()) || !(2..=3).contains(&lang.len()) {
         return None;
     }
-    if let Some(region) = parts.next()
-        && region.chars().all(|c| c.is_ascii_alphanumeric())
-        && (2..=4).contains(&region.len())
+    if let Some(sub2) = parts.next()
+        && sub2.chars().all(|c| c.is_ascii_alphanumeric())
+        && (2..=4).contains(&sub2.len())
     {
-        let region_fmt = if region.len() == 2 {
-            region.to_ascii_uppercase()
+        let sub2_is_script = sub2.len() == 4 && sub2.chars().all(|c| c.is_ascii_alphabetic());
+        let sub2_fmt = if sub2.len() == 2 || sub2.chars().all(|c| c.is_ascii_digit()) {
+            sub2.to_ascii_uppercase()
         } else {
-            // Script subtag like Hans/Hant -> Title case.
-            let mut chs = region.chars();
+            // Script subtag like Hans/Hant/Latn -> Title case.
+            let mut chs = sub2.chars();
             match chs.next() {
                 Some(first) => {
                     format!(
@@ -215,7 +222,15 @@ pub fn accept_language_from_posix_locale(raw: &str) -> Option<String> {
                 None => String::new(),
             }
         };
-        return Some(format!("{lang}-{region_fmt},{lang};q=0.9"));
+        if sub2_is_script
+            && let Some(sub3) = parts.next()
+            && ((sub3.len() == 2 && sub3.chars().all(|c| c.is_ascii_alphabetic()))
+                || (sub3.len() == 3 && sub3.chars().all(|c| c.is_ascii_digit())))
+        {
+            let region_fmt = sub3.to_ascii_uppercase();
+            return Some(format!("{lang}-{sub2_fmt}-{region_fmt},{lang};q=0.9"));
+        }
+        return Some(format!("{lang}-{sub2_fmt},{lang};q=0.9"));
     }
     Some(lang)
 }
@@ -274,6 +289,86 @@ mod tests {
         );
         assert_eq!(normalize_timezone_id("Asia/Shanghai;evil"), None);
         assert_eq!(normalize_timezone_id(""), None);
+    }
+
+    #[test]
+    fn preserves_three_subtag_bcp47_locales_and_rejects_leading_slash_timezones() {
+        assert_eq!(
+            accept_language_from_posix_locale("zh-Hans-CN").as_deref(),
+            Some("zh-Hans-CN,zh;q=0.9")
+        );
+        assert_eq!(
+            accept_language_from_posix_locale("zh_hans_cn.UTF-8").as_deref(),
+            Some("zh-Hans-CN,zh;q=0.9")
+        );
+        assert_eq!(
+            accept_language_from_posix_locale("zh-Hant-TW").as_deref(),
+            Some("zh-Hant-TW,zh;q=0.9")
+        );
+        assert_eq!(
+            accept_language_from_posix_locale("sr-Latn-RS").as_deref(),
+            Some("sr-Latn-RS,sr;q=0.9")
+        );
+        assert_eq!(
+            accept_language_from_posix_locale("zh-Hans").as_deref(),
+            Some("zh-Hans,zh;q=0.9")
+        );
+        assert_eq!(
+            accept_language_from_posix_locale("es-419").as_deref(),
+            Some("es-419,es;q=0.9")
+        );
+        assert_eq!(
+            normalize_locale_override("zh-Hans-CN"),
+            Some(("zh-Hans-CN".to_string(), "zh-Hans-CN,zh;q=0.9".to_string()))
+        );
+        assert_eq!(
+            normalize_locale_override("zh-Hant-TW"),
+            Some(("zh-Hant-TW".to_string(), "zh-Hant-TW,zh;q=0.9".to_string()))
+        );
+        assert_eq!(
+            normalize_locale_override("en-US"),
+            Some(("en-US".to_string(), "en-US,en;q=0.9".to_string()))
+        );
+        assert_eq!(
+            normalize_locale_override("zh-Hans-CN,zh;q=0.9,en;q=0.8"),
+            Some((
+                "zh-Hans-CN".to_string(),
+                "zh-Hans-CN,zh;q=0.9,en;q=0.8".to_string()
+            ))
+        );
+
+        assert_eq!(normalize_timezone_id("/etc/passwd"), None);
+        assert_eq!(normalize_timezone_id("/UTC"), None);
+        assert_eq!(normalize_timezone_id(":/etc/passwd"), None);
+        assert_eq!(normalize_timezone_id("Asia/"), None);
+        assert_eq!(normalize_timezone_id("Asia//Shanghai"), None);
+        assert_eq!(
+            normalize_timezone_id("America/Argentina/Buenos_Aires").as_deref(),
+            Some("America/Argentina/Buenos_Aires")
+        );
+
+        // Verify env-backed timezone lookup under the crate-wide ENV_LOCK.
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct TzRestore(Option<std::ffi::OsString>);
+        impl Drop for TzRestore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    // SAFETY: serialized under `crate::ENV_LOCK`.
+                    Some(v) => unsafe { std::env::set_var("TZ", v) },
+                    None => unsafe { std::env::remove_var("TZ") },
+                }
+            }
+        }
+        let _restore = TzRestore(std::env::var_os("TZ"));
+        // SAFETY: serialized under `crate::ENV_LOCK`.
+        unsafe { std::env::set_var("TZ", "/etc/passwd") };
+        assert_eq!(default_timezone_from_env(), None);
+        // SAFETY: serialized under `crate::ENV_LOCK`.
+        unsafe { std::env::set_var("TZ", ":Asia/Shanghai") };
+        assert_eq!(
+            default_timezone_from_env().as_deref(),
+            Some("Asia/Shanghai")
+        );
     }
 
     #[test]

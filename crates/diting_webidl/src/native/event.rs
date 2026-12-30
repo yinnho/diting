@@ -631,11 +631,13 @@ crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
     match m.name {
         "composedPath" => {
             let raw_path = idx(scope, st, S_PATH);
-            if raw_path.is_int32()
-                && let Some(token) = raw_path.int32_value(scope)
-                && let Some(arr) =
-                    super::event_target_shadow::materialize_active_path(scope, token)
-            {
+            if raw_path.is_int32() {
+                let arr = raw_path
+                    .int32_value(scope)
+                    .and_then(|token| {
+                        super::event_target_shadow::materialize_active_path(scope, token)
+                    })
+                    .unwrap_or_else(|| v8::Array::new(scope, 0));
                 rv.set(arr.into());
                 return;
             }
@@ -837,11 +839,13 @@ crate::webidl::core::v8_util::webidl_cb!(
     if val.is_undefined() {
         let cur = idx(scope, st, i);
         if i == S_PATH {
-            if cur.is_int32()
-                && let Some(token) = cur.int32_value(scope)
-                && let Some(arr) =
-                    super::event_target_shadow::materialize_active_path(scope, token)
-            {
+            if cur.is_int32() {
+                let arr = cur
+                    .int32_value(scope)
+                    .and_then(|token| {
+                        super::event_target_shadow::materialize_active_path(scope, token)
+                    })
+                    .unwrap_or_else(|| v8::Array::new(scope, 0));
                 rv.set(arr.into());
             } else if cur.is_null_or_undefined() {
                 rv.set(v8::Array::new(scope, 0).into());

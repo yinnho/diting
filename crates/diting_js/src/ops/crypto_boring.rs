@@ -20,6 +20,30 @@ pub(crate) fn clear_err() {
     unsafe { btls_sys::ERR_clear_error() };
 }
 
+/// Zero secret bytes with BoringSSL's `OPENSSL_cleanse` so the compiler cannot
+/// dead-store-eliminate the wipe.
+#[inline]
+pub(crate) fn cleanse_bytes(buf: &mut [u8]) {
+    if !buf.is_empty() {
+        // SAFETY: `buf` is valid for `buf.len()` writable bytes.
+        unsafe { btls_sys::OPENSSL_cleanse(buf.as_mut_ptr().cast(), buf.len()) };
+    }
+}
+
+/// Zero an opaque C POD struct in place with BoringSSL's `OPENSSL_cleanse`.
+///
+/// # Safety
+/// The all-zero bit pattern must be valid for `T`.
+#[inline]
+pub(crate) unsafe fn cleanse_struct<T>(val: &mut T) {
+    let len = std::mem::size_of::<T>();
+    if len > 0 {
+        // SAFETY: `val` is exclusively borrowed for `len` bytes and caller
+        // guarantees all-zero bytes are valid for `T`.
+        unsafe { btls_sys::OPENSSL_cleanse((val as *mut T).cast(), len) };
+    }
+}
+
 #[inline]
 pub(crate) fn check_ok(ret: c_int) -> Option<()> {
     if ret == 1 {
@@ -188,7 +212,13 @@ impl OpenSslBuf {
     pub(crate) fn alloc(len: usize) -> Option<Self> {
         ensure_init();
         // SAFETY: allocates `len` bytes with BoringSSL's allocator.
-        NonNull::new(unsafe { btls_sys::OPENSSL_malloc(len) } as *mut u8).map(|p| Self(Some(p)))
+        match NonNull::new(unsafe { btls_sys::OPENSSL_malloc(len) } as *mut u8) {
+            Some(p) => Some(Self(Some(p))),
+            None => {
+                clear_err();
+                None
+            }
+        }
     }
 
     pub(crate) fn as_ptr(&self) -> *mut u8 {
@@ -231,7 +261,10 @@ impl CbbGuard {
         let mut len: usize = 0;
         // SAFETY: `self.0` was initialized by `CBB_init`.
         check_ok(unsafe { btls_sys::CBB_finish(&mut self.0, &mut ptr, &mut len) })?;
-        let guard = NonNull::new(ptr).map(|p| OpenSslBuf(Some(p)))?;
+        let Some(guard) = NonNull::new(ptr).map(|p| OpenSslBuf(Some(p))) else {
+            clear_err();
+            return None;
+        };
         // SAFETY: `CBB_finish` populated `ptr[..len]` on success.
         Some(unsafe { std::slice::from_raw_parts(guard.as_ptr(), len) }.to_vec())
     }
@@ -619,8 +652,8 @@ impl AesEncryptKey {
 
 impl Drop for AesEncryptKey {
     fn drop(&mut self) {
-        // SAFETY: `AES_KEY` is POD; zeroing wipes round keys.
-        unsafe { ptr::write_bytes(&mut self.0 as *mut btls_sys::AES_KEY, 0, 1) };
+        // SAFETY: `AES_KEY` is C POD; `OPENSSL_cleanse` wipes round keys without DSE.
+        unsafe { cleanse_struct(&mut self.0) };
     }
 }
 
@@ -652,8 +685,8 @@ impl AesDecryptKey {
 
 impl Drop for AesDecryptKey {
     fn drop(&mut self) {
-        // SAFETY: `AES_KEY` is POD; zeroing wipes round keys.
-        unsafe { ptr::write_bytes(&mut self.0 as *mut btls_sys::AES_KEY, 0, 1) };
+        // SAFETY: `AES_KEY` is C POD; `OPENSSL_cleanse` wipes round keys without DSE.
+        unsafe { cleanse_struct(&mut self.0) };
     }
 }
 
@@ -1156,6 +1189,7 @@ pub(crate) fn ecdh_derive_raw(curve: EcCurve, scalar: &[u8], peer_sec1: &[u8]) -
             None,
         );
         if n < 0 || n as usize != coord_len {
+            cleanse_bytes(&mut out);
             clear_err();
             return None;
         }
@@ -1224,5 +1258,25 @@ mod tests {
         assert!(hkdf("SHA-256", b"ikm", b"salt", b"info", 8161).is_err());
         assert_eq!(pbkdf2_hmac("SHA-256", b"", b"", 1, 0).unwrap(), b"");
         assert_eq!(pbkdf2_hmac("SHA-256", b"", b"", 1, 16).unwrap().len(), 16);
+    }
+
+    #[test]
+    fn cleanse_helpers_and_openssl_malloc_oom_clear_err() {
+        let mut empty: [u8; 0] = [];
+        cleanse_bytes(&mut empty);
+
+        let mut secret = [0xA5u8; 64];
+        cleanse_bytes(&mut secret);
+        assert!(secret.iter().all(|&b| b == 0));
+
+        let mut pod = [0x5Au64; 4];
+        // SAFETY: `[u64; 4]` accepts all-zero bit pattern.
+        unsafe { cleanse_struct(&mut pod) };
+        assert_eq!(pod, [0u64; 4]);
+
+        // OOM allocation failure returns None and clears BoringSSL's error queue.
+        assert!(OpenSslBuf::alloc(usize::MAX).is_none());
+        // SAFETY: `ERR_peek_error` reads the current thread's BoringSSL error queue.
+        assert_eq!(unsafe { btls_sys::ERR_peek_error() }, 0);
     }
 }

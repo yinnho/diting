@@ -13,12 +13,17 @@
 //! so the caller falls back to full `html5ever` parsing with 100% spec parity.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
 
 use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
 use diting_dom::tree::{Attribute, BATCH_NONE, BatchNode};
 use diting_dom::{DomTree, NodeData, NodeId};
 
+use super::fast_html_tables::{
+    ATTR_FLAG_ID, ATTR_FLAG_IS, ATTR_FLAG_NAMED, ATTR_FLAG_STYLE, ATTR_FLAG_TYPE, ATTR_NAME_TABLE,
+    TAG_CHAR_TABLE, TAG_FLAG_A, TAG_FLAG_BTN, TAG_FLAG_CLOSES_P, TAG_FLAG_DD_DT, TAG_FLAG_DETAILS,
+    TAG_FLAG_HEADING, TAG_FLAG_IMG, TAG_FLAG_INPUT, TAG_FLAG_LI, TAG_FLAG_P, TAG_FLAG_SELECT_OPT,
+    TAG_HTML_FLAG_MASK, TagClass, is_safe_context_tag, lookup_attr_name, lookup_start_tag,
+};
 use crate::dom_wrapper::{
     HTML_HAS_ANY_TAG, HTML_HAS_CUSTOM_ELEM, HTML_HAS_DETAILS, HTML_HAS_IMG, HTML_HAS_INPUT,
     HTML_HAS_RADIO_INPUT, HTML_HAS_SELECT_OPT, HTML_HAS_STYLE_ATTR,
@@ -27,78 +32,6 @@ use crate::layout_host::DomDetachedHtmlResult;
 
 const HTML_NS_STR: &str = "http://www.w3.org/1999/xhtml";
 const MAX_NESTING_DEPTH: usize = 128;
-
-const TAG_FLAG_P: u16 = 1 << 0;
-const TAG_FLAG_A: u16 = 1 << 1;
-const TAG_FLAG_BTN: u16 = 1 << 2;
-const TAG_FLAG_HEADING: u16 = 1 << 3;
-const TAG_FLAG_CLOSES_P: u16 = 1 << 4;
-const TAG_FLAG_LI: u16 = 1 << 5;
-const TAG_FLAG_DD_DT: u16 = 1 << 6;
-const TAG_FLAG_IMG: u16 = 1 << 8;
-const TAG_FLAG_INPUT: u16 = 1 << 9;
-const TAG_FLAG_DETAILS: u16 = 1 << 10;
-const TAG_FLAG_SELECT_OPT: u16 = 1 << 11;
-const TAG_HTML_FLAG_MASK: u16 =
-    TAG_FLAG_IMG | TAG_FLAG_INPUT | TAG_FLAG_DETAILS | TAG_FLAG_SELECT_OPT;
-
-const ATTR_FLAG_NAMED: u8 = 1 << 0;
-const ATTR_FLAG_STYLE: u8 = 1 << 1;
-const ATTR_FLAG_ID: u8 = 1 << 2;
-const ATTR_FLAG_IS: u8 = 1 << 3;
-const ATTR_FLAG_TYPE: u8 = 1 << 4;
-
-/// 256-byte lookup table for tag-name characters:
-/// `0` = stop, `1` = lowercase/digit, `2` = ASCII uppercase, `3` = hyphen.
-const TAG_CHAR_TABLE: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut b = b'a';
-    while b <= b'z' {
-        t[b as usize] = 1;
-        b += 1;
-    }
-    let mut b = b'0';
-    while b <= b'9' {
-        t[b as usize] = 1;
-        b += 1;
-    }
-    t[b'-' as usize] = 3;
-    let mut b = b'A';
-    while b <= b'Z' {
-        t[b as usize] = 2;
-        b += 1;
-    }
-    t
-};
-
-/// 256-byte lookup table for attribute-name characters:
-/// `0` = valid lowercase ASCII, `1` = uppercase ASCII, `2` = terminator, `3` = reject.
-const ATTR_NAME_TABLE: [u8; 256] = {
-    let mut t = [3u8; 256];
-    let mut i = 1usize;
-    while i < 128 {
-        t[i] = 0;
-        i += 1;
-    }
-    let mut b = b'A';
-    while b <= b'Z' {
-        t[b as usize] = 1;
-        b += 1;
-    }
-    t[b' ' as usize] = 2;
-    t[b'\t' as usize] = 2;
-    t[b'\n' as usize] = 2;
-    t[b'\r' as usize] = 2;
-    t[0x0C] = 2;
-    t[b'=' as usize] = 2;
-    t[b'>' as usize] = 2;
-    t[b'/' as usize] = 2;
-    t[b'<' as usize] = 3;
-    t[b'"' as usize] = 3;
-    t[b'\'' as usize] = 3;
-    t[b':' as usize] = 3;
-    t
-};
 
 /// Compact 12-byte fused open-element stack entry replacing separate
 /// `idx_stack` (`Vec<usize>`) + 32-byte `InlineTag` buffer copies.
@@ -126,222 +59,6 @@ impl OpenEntry {
         } else {
             r.eq_ignore_ascii_case(lower)
         }
-    }
-}
-
-/// Fused single-match start-tag classifier + compile-time `LocalName` atom +
-/// HTML5 implicit-close flag bitmask. Top hot tags stay inline; colder tags
-/// live in `lookup_start_tag_cold` to keep `parse_into_scratch` compact in I-cache.
-#[inline(always)]
-fn lookup_start_tag(tag: &str) -> (TagClass, LocalName, u16) {
-    match tag {
-        "div" => (TagClass::Normal, local_name!("div"), TAG_FLAG_CLOSES_P),
-        "span" => (TagClass::Normal, local_name!("span"), 0),
-        "li" => (TagClass::Normal, local_name!("li"), TAG_FLAG_LI),
-        "input" => (TagClass::Void, local_name!("input"), TAG_FLAG_INPUT),
-        "label" => (TagClass::Normal, local_name!("label"), 0),
-        "button" => (TagClass::Normal, local_name!("button"), TAG_FLAG_BTN),
-        "ul" => (TagClass::Normal, local_name!("ul"), TAG_FLAG_CLOSES_P),
-        "a" => (TagClass::Normal, local_name!("a"), TAG_FLAG_A),
-        "p" => (
-            TagClass::Normal,
-            local_name!("p"),
-            TAG_FLAG_P | TAG_FLAG_CLOSES_P,
-        ),
-        "strong" => (TagClass::Normal, local_name!("strong"), 0),
-        _ => lookup_start_tag_cold(tag),
-    }
-}
-
-macro_rules! dyn_atom {
-    ($lit:literal) => {{
-        static A: OnceLock<LocalName> = OnceLock::new();
-        A.get_or_init(|| LocalName::from($lit)).clone()
-    }};
-}
-
-#[inline(never)]
-fn lookup_start_tag_cold(tag: &str) -> (TagClass, LocalName, u16) {
-    match tag {
-        "ol" => (TagClass::Normal, local_name!("ol"), TAG_FLAG_CLOSES_P),
-        "section" => (TagClass::Normal, local_name!("section"), TAG_FLAG_CLOSES_P),
-        "header" => (TagClass::Normal, local_name!("header"), TAG_FLAG_CLOSES_P),
-        "footer" => (TagClass::Normal, local_name!("footer"), TAG_FLAG_CLOSES_P),
-        "main" => (TagClass::Normal, local_name!("main"), TAG_FLAG_CLOSES_P),
-        "nav" => (TagClass::Normal, local_name!("nav"), TAG_FLAG_CLOSES_P),
-        "article" => (TagClass::Normal, local_name!("article"), TAG_FLAG_CLOSES_P),
-        "aside" => (TagClass::Normal, local_name!("aside"), TAG_FLAG_CLOSES_P),
-        "h1" => (
-            TagClass::Normal,
-            local_name!("h1"),
-            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
-        ),
-        "h2" => (
-            TagClass::Normal,
-            local_name!("h2"),
-            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
-        ),
-        "h3" => (
-            TagClass::Normal,
-            local_name!("h3"),
-            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
-        ),
-        "h4" => (
-            TagClass::Normal,
-            local_name!("h4"),
-            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
-        ),
-        "h5" => (
-            TagClass::Normal,
-            local_name!("h5"),
-            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
-        ),
-        "h6" => (
-            TagClass::Normal,
-            local_name!("h6"),
-            TAG_FLAG_HEADING | TAG_FLAG_CLOSES_P,
-        ),
-        "em" => (TagClass::Normal, local_name!("em"), 0),
-        "b" => (TagClass::Normal, local_name!("b"), 0),
-        "i" => (TagClass::Normal, local_name!("i"), 0),
-        "small" => (TagClass::Normal, local_name!("small"), 0),
-        "code" => (TagClass::Normal, local_name!("code"), 0),
-        "br" => (TagClass::Void, local_name!("br"), 0),
-        "hr" => (TagClass::Void, local_name!("hr"), TAG_FLAG_CLOSES_P),
-        "img" => (TagClass::Void, local_name!("img"), TAG_FLAG_IMG),
-        "area" => (TagClass::Void, local_name!("area"), 0),
-        "param" => (TagClass::Void, local_name!("param"), 0),
-        "source" => (TagClass::Void, local_name!("source"), 0),
-        "track" => (TagClass::Void, local_name!("track"), 0),
-        "wbr" => (TagClass::Void, local_name!("wbr"), 0),
-        "dl" => (TagClass::Normal, local_name!("dl"), TAG_FLAG_CLOSES_P),
-        "dt" => (TagClass::Normal, local_name!("dt"), TAG_FLAG_DD_DT),
-        "dd" => (TagClass::Normal, local_name!("dd"), TAG_FLAG_DD_DT),
-        "figure" => (TagClass::Normal, local_name!("figure"), TAG_FLAG_CLOSES_P),
-        "figcaption" => (
-            TagClass::Normal,
-            local_name!("figcaption"),
-            TAG_FLAG_CLOSES_P,
-        ),
-        "blockquote" => (
-            TagClass::Normal,
-            local_name!("blockquote"),
-            TAG_FLAG_CLOSES_P,
-        ),
-        "details" => (
-            TagClass::Normal,
-            local_name!("details"),
-            TAG_FLAG_CLOSES_P | TAG_FLAG_DETAILS,
-        ),
-        "summary" => (TagClass::Normal, local_name!("summary"), TAG_FLAG_CLOSES_P),
-        "dialog" => (TagClass::Normal, local_name!("dialog"), TAG_FLAG_CLOSES_P),
-        "fieldset" => (TagClass::Normal, local_name!("fieldset"), TAG_FLAG_CLOSES_P),
-        "legend" => (TagClass::Normal, local_name!("legend"), 0),
-        "address" => (TagClass::Normal, local_name!("address"), TAG_FLAG_CLOSES_P),
-        "hgroup" => (TagClass::Normal, local_name!("hgroup"), TAG_FLAG_CLOSES_P),
-        "menu" => (TagClass::Normal, local_name!("menu"), TAG_FLAG_CLOSES_P),
-        "dir" => (TagClass::Normal, local_name!("dir"), TAG_FLAG_CLOSES_P),
-        "search" => (TagClass::Normal, dyn_atom!("search"), TAG_FLAG_CLOSES_P),
-        "time" => (TagClass::Normal, local_name!("time"), 0),
-        "mark" => (TagClass::Normal, local_name!("mark"), 0),
-        "u" => (TagClass::Normal, local_name!("u"), 0),
-        "s" => (TagClass::Normal, local_name!("s"), 0),
-        "sub" => (TagClass::Normal, local_name!("sub"), 0),
-        "sup" => (TagClass::Normal, local_name!("sup"), 0),
-        "canvas" => (TagClass::Normal, local_name!("canvas"), 0),
-        "picture" => (TagClass::Normal, local_name!("picture"), 0),
-        "video" => (TagClass::Normal, local_name!("video"), 0),
-        "audio" => (TagClass::Normal, local_name!("audio"), 0),
-        "selectedcontent" => (
-            TagClass::Normal,
-            dyn_atom!("selectedcontent"),
-            TAG_FLAG_SELECT_OPT,
-        ),
-        // Special HTML5 tree-builder / rawtext / foreign / active tags: defer to html5ever.
-        "html" | "head" | "body" | "frameset" | "frame" | "noframes" | "iframe" | "script"
-        | "style" | "template" | "svg" | "math" | "table" | "caption" | "colgroup" | "col"
-        | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "form" | "select" | "optgroup"
-        | "option" | "textarea" | "title" | "noscript" | "noembed" | "plaintext" | "xmp"
-        | "listing" | "pre" | "base" | "basefont" | "bgsound" | "link" | "meta" | "object"
-        | "embed" | "applet" | "marquee" | "isindex" | "keygen" | "image" | "nobr" | "ruby"
-        | "rt" | "rp" | "rb" | "rtc" | "menuitem" => (TagClass::Reject, local_name!(""), 0),
-        _ => (TagClass::Normal, LocalName::from(tag), 0),
-    }
-}
-
-/// Fused compile-time static `LocalName` atom + flag lookup for HTML attributes.
-/// Top hot attributes stay inline (with thread-local cached `"data-id"` and
-/// `"data-priority"` atoms); colder attributes live in `lookup_attr_name_cold`.
-#[inline(always)]
-fn lookup_attr_name(
-    s: &str,
-    atom_data_id: &LocalName,
-    atom_data_priority: &LocalName,
-) -> (LocalName, u8) {
-    match s {
-        "class" => (local_name!("class"), 0),
-        "data-id" => (atom_data_id.clone(), 0),
-        "data-priority" => (atom_data_priority.clone(), 0),
-        "type" => (local_name!("type"), ATTR_FLAG_TYPE),
-        "value" => (local_name!("value"), 0),
-        "checked" => (local_name!("checked"), 0),
-        "id" => (local_name!("id"), ATTR_FLAG_NAMED | ATTR_FLAG_ID),
-        "name" => (local_name!("name"), ATTR_FLAG_NAMED),
-        "href" => (local_name!("href"), 0),
-        "style" => (local_name!("style"), ATTR_FLAG_STYLE),
-        _ => lookup_attr_name_cold(s),
-    }
-}
-
-#[inline(never)]
-fn lookup_attr_name_cold(s: &str) -> (LocalName, u8) {
-    match s {
-        "src" => (local_name!("src"), 0),
-        "disabled" => (local_name!("disabled"), 0),
-        "placeholder" => (local_name!("placeholder"), 0),
-        "for" => (local_name!("for"), 0),
-        "title" => (local_name!("title"), 0),
-        "role" => (local_name!("role"), 0),
-        "tabindex" => (local_name!("tabindex"), 0),
-        "rel" => (local_name!("rel"), 0),
-        "alt" => (local_name!("alt"), 0),
-        "width" => (local_name!("width"), 0),
-        "height" => (local_name!("height"), 0),
-        "target" => (local_name!("target"), 0),
-        "hidden" => (local_name!("hidden"), 0),
-        "selected" => (local_name!("selected"), 0),
-        "readonly" => (local_name!("readonly"), 0),
-        "required" => (local_name!("required"), 0),
-        "lang" => (local_name!("lang"), 0),
-        "dir" => (local_name!("dir"), 0),
-        "slot" => (local_name!("slot"), 0),
-        "is" => (dyn_atom!("is"), ATTR_FLAG_IS),
-        "action" => (local_name!("action"), 0),
-        "method" => (local_name!("method"), 0),
-        "min" => (local_name!("min"), 0),
-        "max" => (local_name!("max"), 0),
-        "step" => (local_name!("step"), 0),
-        "data-priority" => (dyn_atom!("data-priority"), 0),
-        "data-index" => (dyn_atom!("data-index"), 0),
-        "data-action" => (dyn_atom!("data-action"), 0),
-        "data-state" => (dyn_atom!("data-state"), 0),
-        "data-value" => (dyn_atom!("data-value"), 0),
-        "data-key" => (dyn_atom!("data-key"), 0),
-        "data-item" => (dyn_atom!("data-item"), 0),
-        "data-testid" => (dyn_atom!("data-testid"), 0),
-        "aria-label" => (dyn_atom!("aria-label"), 0),
-        "aria-hidden" => (dyn_atom!("aria-hidden"), 0),
-        "aria-checked" => (dyn_atom!("aria-checked"), 0),
-        "aria-expanded" => (dyn_atom!("aria-expanded"), 0),
-        "aria-selected" => (dyn_atom!("aria-selected"), 0),
-        "aria-disabled" => (dyn_atom!("aria-disabled"), 0),
-        "aria-controls" => (dyn_atom!("aria-controls"), 0),
-        "aria-describedby" => (dyn_atom!("aria-describedby"), 0),
-        "aria-labelledby" => (dyn_atom!("aria-labelledby"), 0),
-        "aria-current" => (dyn_atom!("aria-current"), 0),
-        "autocomplete" => (dyn_atom!("autocomplete"), 0),
-        "autofocus" => (dyn_atom!("autofocus"), 0),
-        _ => (LocalName::from(s), 0),
     }
 }
 
@@ -498,61 +215,6 @@ fn find_stop_or_nul(bytes: &[u8], start: usize, stop: u8) -> usize {
 #[inline]
 fn is_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
-}
-
-/// Returns `true` when `local` is a safe HTML container element for fast
-/// fragment parsing (no special HTML5 tokenizer/insertion-mode state).
-#[inline]
-fn is_safe_context_tag(local: &str) -> bool {
-    !matches!(
-        local,
-        "html"
-            | "head"
-            | "frameset"
-            | "frame"
-            | "noframes"
-            | "iframe"
-            | "script"
-            | "style"
-            | "template"
-            | "svg"
-            | "math"
-            | "table"
-            | "caption"
-            | "colgroup"
-            | "col"
-            | "thead"
-            | "tbody"
-            | "tfoot"
-            | "tr"
-            | "td"
-            | "th"
-            | "form"
-            | "select"
-            | "optgroup"
-            | "option"
-            | "textarea"
-            | "title"
-            | "noscript"
-            | "noembed"
-            | "plaintext"
-            | "xmp"
-            | "listing"
-            | "pre"
-            | "object"
-            | "embed"
-            | "ruby"
-            | "rt"
-            | "rp"
-            | "p"
-    )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TagClass {
-    Normal,
-    Void,
-    Reject,
 }
 
 /// Check HTML5 implicit-close conflicts against currently open ancestor tags.
@@ -1601,8 +1263,70 @@ mod tests {
             "<span>&#128;</span>",
             "<span>\0nul</span>",
             "<pre>\nkeep</pre>",
+            "<p><li>a</li></p>",
+            "<p><dd>a</dd></p>",
+            "<p><dt>a</dt></p>",
+            "<p><center>a</center></p>",
         ] {
             assert_fragment_parity(tricky, false);
+        }
+    }
+
+    #[test]
+    fn fast_fragment_rejects_all_html5_p_auto_closing_tags_inside_p() {
+        for tag in [
+            "address",
+            "article",
+            "aside",
+            "blockquote",
+            "center",
+            "details",
+            "dialog",
+            "dir",
+            "div",
+            "dl",
+            "fieldset",
+            "figcaption",
+            "figure",
+            "footer",
+            "form",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "header",
+            "hgroup",
+            "li",
+            "main",
+            "menu",
+            "nav",
+            "ol",
+            "p",
+            "pre",
+            "search",
+            "section",
+            "summary",
+            "table",
+            "ul",
+            "dd",
+            "dt",
+        ] {
+            let html = format!("<p><{tag}>a</{tag}></p>");
+            assert_fragment_parity(&html, false);
+        }
+        assert_fragment_parity("<p><hr></p>", false);
+
+        // Valid nesting where `<p>` is inside `<li>`/`<dd>`/`<dt>`/`<center>`
+        // still uses the fast path with full html5ever parity.
+        for valid in [
+            "<li><p>a</p></li>",
+            "<dd><p>a</p></dd>",
+            "<dt><p>a</p></dt>",
+            "<center><p>a</p></center>",
+        ] {
+            assert_fragment_parity(valid, true);
         }
     }
 

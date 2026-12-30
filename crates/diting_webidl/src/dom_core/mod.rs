@@ -7,6 +7,7 @@
 //! execute directly in `diting_webidl` with ZERO `LayoutStyleHost` vtable dispatch.
 
 pub(crate) mod fast_html_parse;
+mod fast_html_tables;
 pub(crate) mod mo;
 pub(crate) mod mutate;
 mod mutate_bulk;

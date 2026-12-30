@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 use crate::session::{PageOp, SESSIONS, SessionCommand, send_command};
 
 use super::hub::{
-    BidiEngineCancelGuard, BidiHub, BidiQuotaGuard, MAX_BIDI_TOTAL_CONTEXTS,
-    build_armed_context_slot, emit_event_locked, install_bidi_init_script_on_context,
-    realm_info_json, resolve_user_context_jar, teardown_context_slot,
+    BidiEngineCancelGuard, BidiHub, BidiQuotaGuard, MAX_BIDI_CONTEXTS_PER_SESSION,
+    MAX_BIDI_TOTAL_CONTEXTS, build_armed_context_slot, emit_event_locked,
+    install_bidi_init_script_on_context, realm_info_json, resolve_user_context_jar,
+    teardown_context_slot,
 };
 
 /// Asynchronous BiDi side-effect triggered by a DOM hook envelope
@@ -192,7 +193,7 @@ async fn open_popup_context(
         let Some(iso) = guard.contexts_reg.get(reg_key) else {
             return Ok(());
         };
-        let quota = BidiQuotaGuard::reserve_context(&guard)?;
+        let quota = BidiQuotaGuard::reserve_context(&guard, session)?;
         let opener_cw = if opener_slot.meta.client_window.is_empty() {
             opener_slot.context_id.clone()
         } else {
@@ -334,46 +335,50 @@ async fn open_popup_context(
         if guard.total_contexts() >= MAX_BIDI_TOTAL_CONTEXTS {
             Err(slot)
         } else if let Some(session) = guard.sessions.get_mut(sid) {
-            let _ = engine_guard.disarm();
-            for existing in session.contexts.values_mut() {
-                if existing.meta.client_window == prep.client_window {
-                    existing.meta.active = false;
+            if session.contexts.len() >= MAX_BIDI_CONTEXTS_PER_SESSION {
+                Err(slot)
+            } else {
+                let _ = engine_guard.disarm();
+                for existing in session.contexts.values_mut() {
+                    if existing.meta.client_window == prep.client_window {
+                        existing.meta.active = false;
+                    }
                 }
-            }
-            let uc = slot.user_context.clone();
-            let created_info = json!({
-                "context": popup_id,
-                "url": "about:blank",
-                "userContext": uc,
-                "parent": Value::Null,
-                "children": Value::Null,
-                "originalOpener": opener_id,
-                "clientWindow": prep.client_window,
-                "hasPlannedNavigation": has_planned,
-            });
-            let r_info = realm_info_json(&slot, None);
-            session.contexts.insert(popup_id.clone(), slot);
-            session.context_order.push(popup_id.clone());
-            for (sc_id, eng_sc_id) in installed_scripts {
-                if let Some(sc) = session.bidi_init_scripts.get_mut(&sc_id) {
-                    sc.engine_script_ids.insert(popup_id.clone(), eng_sc_id);
+                let uc = slot.user_context.clone();
+                let created_info = json!({
+                    "context": popup_id,
+                    "url": "about:blank",
+                    "userContext": uc,
+                    "parent": Value::Null,
+                    "children": Value::Null,
+                    "originalOpener": opener_id,
+                    "clientWindow": prep.client_window,
+                    "hasPlannedNavigation": has_planned,
+                });
+                let r_info = realm_info_json(&slot, None);
+                session.contexts.insert(popup_id.clone(), slot);
+                session.context_order.push(popup_id.clone());
+                for (sc_id, eng_sc_id) in installed_scripts {
+                    if let Some(sc) = session.bidi_init_scripts.get_mut(&sc_id) {
+                        sc.engine_script_ids.insert(popup_id.clone(), eng_sc_id);
+                    }
                 }
+                emit_event_locked(
+                    session,
+                    Some(&popup_id),
+                    Some(&uc),
+                    "browsingContext.contextCreated",
+                    created_info,
+                );
+                emit_event_locked(
+                    session,
+                    Some(&popup_id),
+                    Some(&uc),
+                    "script.realmCreated",
+                    r_info,
+                );
+                Ok(())
             }
-            emit_event_locked(
-                session,
-                Some(&popup_id),
-                Some(&uc),
-                "browsingContext.contextCreated",
-                created_info,
-            );
-            emit_event_locked(
-                session,
-                Some(&popup_id),
-                Some(&uc),
-                "script.realmCreated",
-                r_info,
-            );
-            Ok(())
         } else {
             Err(slot)
         }

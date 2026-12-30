@@ -79,6 +79,7 @@ pub(crate) fn collect_citation_ids(markdown: &str) -> Vec<usize> {
         }
         let bytes = segment.as_bytes();
         let len = bytes.len();
+        let code_spans = bytes.contains(&b'`').then(|| CodeSpanIndex::new(bytes));
         let mut i = 0usize;
         while i < len {
             let b = bytes[i];
@@ -88,7 +89,9 @@ pub(crate) fn collect_citation_ids(markdown: &str) -> Vec<usize> {
             }
             if b == b'`' {
                 let run = count_byte(bytes, i, b'`');
-                if let Some(close_end) = find_code_span_end(bytes, i + run, run) {
+                if let Some(close_end) =
+                    code_spans.as_ref().and_then(|cs| cs.find_end(i + run, run))
+                {
                     i = close_end;
                 } else {
                     i += run;
@@ -119,7 +122,8 @@ pub(crate) fn collect_citation_ids(markdown: &str) -> Vec<usize> {
 }
 
 /// Parse a single Markdown reference definition line (`[N]: url` or
-/// `[N]: <url> "title"`). Returns `None` for non-numeric or malformed lines.
+/// `[N]: <url> "title"`). Returns `None` for non-numeric, malformed, or
+/// plain-prose lines such as `[1]: see section 2`.
 pub(crate) fn parse_reference_def_line(line: &str) -> Option<LinkReference> {
     let t = line.trim();
     let rest = t.strip_prefix('[')?;
@@ -133,34 +137,117 @@ pub(crate) fn parse_reference_def_line(line: &str) -> Option<LinkReference> {
         return None;
     }
     let (url, rem) = if let Some(inner) = after.strip_prefix('<') {
-        let (u, r) = inner.split_once('>')?;
-        (u.to_string(), r.trim())
-    } else {
-        match after.find(char::is_whitespace) {
-            Some(ws) => (after[..ws].to_string(), after[ws..].trim()),
-            None => (after.to_string(), ""),
+        let mut url_out = String::new();
+        let bytes = inner.as_bytes();
+        let mut p = 0usize;
+        let mut closed = false;
+        while p < bytes.len() {
+            let b = bytes[p];
+            if b == b'<' || b == b'\r' || b == b'\n' {
+                return None;
+            }
+            if b == b'\\' && p + 1 < bytes.len() {
+                let end = next_char_end(inner, p + 1);
+                url_out.push_str(&inner[p + 1..end]);
+                p = end;
+            } else if b == b'>' {
+                p += 1;
+                closed = true;
+                break;
+            } else {
+                let end = next_char_end(inner, p);
+                url_out.push_str(&inner[p..end]);
+                p = end;
+            }
         }
+        if !closed {
+            return None;
+        }
+        let tail = &inner[p..];
+        if !tail.is_empty() && !tail.starts_with([' ', '\t']) {
+            return None;
+        }
+        (url_out, tail.trim())
+    } else {
+        let (dest_raw, tail) = match after.find(char::is_whitespace) {
+            Some(ws) => (&after[..ws], after[ws..].trim()),
+            None => (after, ""),
+        };
+        if !is_valid_bare_link_destination(dest_raw) {
+            return None;
+        }
+        (dest_raw.to_string(), tail)
     };
     if url.is_empty() {
         return None;
     }
-    let title = if let Some(inner) = rem.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\'
-                && let Some(next) = chars.next()
-            {
-                out.push(next);
-            } else {
-                out.push(c);
-            }
-        }
-        Some(out)
-    } else {
+    let title = if rem.is_empty() {
         None
+    } else {
+        Some(parse_reference_title(rem)?)
     };
     Some(LinkReference { id, url, title })
+}
+
+fn is_valid_bare_link_destination(dest: &str) -> bool {
+    let bytes = dest.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut paren_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7f {
+            return false;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i = next_char_end(dest, i + 1);
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+        } else if b == b')' {
+            if paren_depth == 0 {
+                return false;
+            }
+            paren_depth -= 1;
+        }
+        i += 1;
+    }
+    paren_depth == 0
+}
+
+fn parse_reference_title(rem: &str) -> Option<String> {
+    let (open, close, inner) = match rem.as_bytes().first()? {
+        b'"' => ('"', '"', &rem[1..]),
+        b'\'' => ('\'', '\'', &rem[1..]),
+        b'(' => ('(', ')', &rem[1..]),
+        _ => return None,
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    let mut closed = false;
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(next) = chars.next()
+        {
+            out.push(next);
+            continue;
+        }
+        if c == close {
+            closed = true;
+            break;
+        }
+        if open == '(' && c == '(' {
+            return None;
+        }
+        out.push(c);
+    }
+    if !closed || chars.next().is_some() {
+        return None;
+    }
+    Some(out)
 }
 
 /// Convert inline Markdown links `[label](url)` to numbered citations `[label][N]`.
@@ -237,8 +324,14 @@ fn fold_line(
     refs: &mut Vec<LinkReference>,
     index: &mut HashMap<(String, Option<String>), usize>,
 ) {
+    if !line.contains("](") {
+        out.push_str(line);
+        return;
+    }
+
     let bytes = line.as_bytes();
     let len = bytes.len();
+    let mut line_idx = LineIndex::new(line);
     let mut i = 0usize;
 
     while i < len {
@@ -253,7 +346,7 @@ fn fold_line(
         // Inline code span: preserve matching backtick run verbatim.
         if b == b'`' {
             let run = count_byte(bytes, i, b'`');
-            if let Some(close_end) = find_code_span_end(bytes, i + run, run) {
+            if let Some(close_end) = line_idx.code_spans.find_end(i + run, run) {
                 out.push_str(&line[i..close_end]);
                 i = close_end;
                 continue;
@@ -270,7 +363,7 @@ fn fold_line(
         }
         // Candidate inline link `[label](dest)`.
         if b == b'['
-            && let Some(parsed) = parse_inline_link(line, i)
+            && let Some(parsed) = parse_inline_link(line, i, &mut line_idx)
         {
             let url_trim = parsed.url.trim();
             if !url_trim.is_empty() && !url_trim.starts_with('#') {
@@ -307,43 +400,145 @@ struct ParsedInlineLink<'a> {
     end: usize,
 }
 
-fn parse_inline_link(line: &str, start: usize) -> Option<ParsedInlineLink<'_>> {
+struct CodeSpanIndex {
+    runs_by_len: HashMap<usize, Vec<usize>>,
+}
+
+impl CodeSpanIndex {
+    fn new(bytes: &[u8]) -> Self {
+        let mut runs_by_len: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let run = count_byte(bytes, i, b'`');
+                runs_by_len.entry(run).or_default().push(i);
+                i += run;
+            } else {
+                i += 1;
+            }
+        }
+        Self { runs_by_len }
+    }
+
+    fn find_end(&self, after_open: usize, run: usize) -> Option<usize> {
+        let positions = self.runs_by_len.get(&run)?;
+        let idx = positions.partition_point(|&pos| pos < after_open);
+        positions.get(idx).map(|&pos| pos + run)
+    }
+}
+
+struct LineIndex {
+    code_spans: CodeSpanIndex,
+    close_brackets: HashMap<usize, usize>,
+    bare_url_ends: HashMap<usize, usize>,
+    no_gt_from: usize,
+    no_dquote_from: usize,
+    no_squote_from: usize,
+}
+
+impl LineIndex {
+    fn new(line: &str) -> Self {
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let code_spans = if bytes.contains(&b'`') {
+            CodeSpanIndex::new(bytes)
+        } else {
+            CodeSpanIndex {
+                runs_by_len: HashMap::new(),
+            }
+        };
+
+        // Pass 1: match `[` to `]` in O(N) skipping escapes and inline code spans.
+        let mut close_brackets = HashMap::new();
+        let mut bracket_stack: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while i < len {
+            match bytes[i] {
+                b'\\' if i + 1 < len => i = next_char_end(line, i + 1),
+                b'`' => {
+                    let run = count_byte(bytes, i, b'`');
+                    i = code_spans.find_end(i + run, run).unwrap_or(i + run);
+                }
+                b'[' => {
+                    bracket_stack.push(i);
+                    i += 1;
+                }
+                b']' => {
+                    if let Some(open) = bracket_stack.pop() {
+                        close_brackets.insert(open, i);
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+
+        // Pass 2: precompute balanced `(` / `)` bare-URL end offsets per
+        // unescaped-whitespace-delimited token in O(N).
+        let mut bare_url_ends = HashMap::new();
+        let mut paren_stack: Vec<usize> = Vec::new();
+        let mut p = 0usize;
+        while p < len {
+            while p < len && matches!(bytes[p], b' ' | b'\t' | b'\r' | b'\n') {
+                p += 1;
+            }
+            if p >= len {
+                break;
+            }
+            paren_stack.clear();
+            paren_stack.push(p);
+            while p < len {
+                let b = bytes[p];
+                if b == b'\\' && p + 1 < len {
+                    p = next_char_end(line, p + 1);
+                    continue;
+                }
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                if b == b'(' {
+                    paren_stack.push(p + 1);
+                } else if b == b')'
+                    && let Some(start_pos) = paren_stack.pop()
+                {
+                    bare_url_ends.insert(start_pos, p);
+                }
+                p += 1;
+            }
+            if let Some(start_pos) = paren_stack.pop() {
+                bare_url_ends.insert(start_pos, p);
+            }
+        }
+
+        Self {
+            code_spans,
+            close_brackets,
+            bare_url_ends,
+            no_gt_from: len + 1,
+            no_dquote_from: len + 1,
+            no_squote_from: len + 1,
+        }
+    }
+}
+
+fn parse_inline_link<'a>(
+    line: &'a str,
+    start: usize,
+    idx: &mut LineIndex,
+) -> Option<ParsedInlineLink<'a>> {
     let bytes = line.as_bytes();
     let len = bytes.len();
     debug_assert_eq!(bytes[start], b'[');
 
-    // Find matching `]` allowing nested `[...]` (e.g. `[![img](src)](href)`) and code spans.
-    let mut i = start + 1;
-    let mut depth = 1usize;
-    while i < len && depth > 0 {
-        match bytes[i] {
-            b'\\' if i + 1 < len => i = next_char_end(line, i + 1),
-            b'`' => {
-                let run = count_byte(bytes, i, b'`');
-                i = find_code_span_end(bytes, i + run, run).unwrap_or(i + run);
-            }
-            b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' => {
-                depth -= 1;
-                i += 1;
-            }
-            _ => i = next_char_end(line, i),
-        }
-    }
-    if depth != 0 {
-        return None;
-    }
-    let close_bracket = i - 1;
-    if i >= len || bytes[i] != b'(' {
+    let close_bracket = *idx.close_brackets.get(&start)?;
+    let open_paren = close_bracket + 1;
+    if open_paren >= len || bytes[open_paren] != b'(' {
         return None;
     }
     let label = &line[start + 1..close_bracket];
 
     // Parse `(destination [title])`.
-    let mut pos = i + 1;
+    let mut pos = open_paren + 1;
     while pos < len && matches!(bytes[pos], b' ' | b'\t') {
         pos += 1;
     }
@@ -351,57 +546,27 @@ fn parse_inline_link(line: &str, start: usize) -> Option<ParsedInlineLink<'_>> {
         return None;
     }
 
-    let (url, after_url) = if bytes[pos] == b'<' {
-        let mut p = pos + 1;
-        let mut u = String::new();
+    let (url_start, url_end, after_url) = if bytes[pos] == b'<' {
+        let scan_start = pos + 1;
+        if scan_start >= idx.no_gt_from {
+            return None;
+        }
+        let mut p = scan_start;
         while p < len && bytes[p] != b'>' {
             if bytes[p] == b'\\' && p + 1 < len {
-                let ch_end = next_char_end(line, p + 1);
-                u.push_str(&line[p + 1..ch_end]);
-                p = ch_end;
+                p = next_char_end(line, p + 1);
             } else {
-                let ch_end = next_char_end(line, p);
-                u.push_str(&line[p..ch_end]);
-                p = ch_end;
+                p = next_char_end(line, p);
             }
         }
         if p >= len || bytes[p] != b'>' {
+            idx.no_gt_from = idx.no_gt_from.min(scan_start);
             return None;
         }
-        (u, p + 1)
+        (scan_start, p, p + 1)
     } else {
-        let mut p = pos;
-        let mut paren_depth = 0usize;
-        let mut u = String::new();
-        while p < len {
-            let b = bytes[p];
-            if b == b'\\' && p + 1 < len {
-                let ch_end = next_char_end(line, p + 1);
-                u.push_str(&line[p + 1..ch_end]);
-                p = ch_end;
-            } else if b == b'(' {
-                paren_depth += 1;
-                u.push('(');
-                p += 1;
-            } else if b == b')' {
-                if paren_depth == 0 {
-                    break;
-                }
-                paren_depth -= 1;
-                u.push(')');
-                p += 1;
-            } else if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                break;
-            } else {
-                let ch_end = next_char_end(line, p);
-                u.push_str(&line[p..ch_end]);
-                p = ch_end;
-            }
-        }
-        if paren_depth != 0 {
-            return None;
-        }
-        (u, p)
+        let end = *idx.bare_url_ends.get(&pos)?;
+        (pos, end, end)
     };
 
     pos = after_url;
@@ -409,27 +574,32 @@ fn parse_inline_link(line: &str, start: usize) -> Option<ParsedInlineLink<'_>> {
         pos += 1;
     }
 
-    let mut title = None;
+    let mut title_span: Option<(usize, usize)> = None;
     if pos < len && matches!(bytes[pos], b'"' | b'\'') {
         let quote = bytes[pos];
-        pos += 1;
-        let mut t = String::new();
-        while pos < len && bytes[pos] != quote {
-            if bytes[pos] == b'\\' && pos + 1 < len {
-                let ch_end = next_char_end(line, pos + 1);
-                t.push_str(&line[pos + 1..ch_end]);
-                pos = ch_end;
-            } else {
-                let ch_end = next_char_end(line, pos);
-                t.push_str(&line[pos..ch_end]);
-                pos = ch_end;
-            }
-        }
-        if pos >= len || bytes[pos] != quote {
+        let frontier = if quote == b'"' {
+            &mut idx.no_dquote_from
+        } else {
+            &mut idx.no_squote_from
+        };
+        let t_start = pos + 1;
+        if t_start >= *frontier {
             return None;
         }
-        pos += 1;
-        title = Some(t);
+        let mut p = t_start;
+        while p < len && bytes[p] != quote {
+            if bytes[p] == b'\\' && p + 1 < len {
+                p = next_char_end(line, p + 1);
+            } else {
+                p = next_char_end(line, p);
+            }
+        }
+        if p >= len || bytes[p] != quote {
+            *frontier = (*frontier).min(t_start);
+            return None;
+        }
+        title_span = Some((t_start, p));
+        pos = p + 1;
         while pos < len && matches!(bytes[pos], b' ' | b'\t') {
             pos += 1;
         }
@@ -439,6 +609,15 @@ fn parse_inline_link(line: &str, start: usize) -> Option<ParsedInlineLink<'_>> {
         return None;
     }
 
+    // Skip empty or `#fragment` links before allocating unescaped buffers so
+    // deeply nested `#` links never cause quadratic re-allocations.
+    if url_slice_is_empty_or_fragment(&line[url_start..url_end]) {
+        return None;
+    }
+
+    let url = unescape_slice(&line[url_start..url_end]);
+    let title = title_span.map(|(s, e)| unescape_slice(&line[s..e]));
+
     Some(ParsedInlineLink {
         label,
         url,
@@ -447,27 +626,50 @@ fn parse_inline_link(line: &str, start: usize) -> Option<ParsedInlineLink<'_>> {
     })
 }
 
+fn url_slice_is_empty_or_fragment(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut p = 0usize;
+    while p < bytes.len() {
+        let ch_start = if bytes[p] == b'\\' && p + 1 < bytes.len() {
+            p + 1
+        } else {
+            p
+        };
+        let Some(ch) = raw[ch_start..].chars().next() else {
+            return true;
+        };
+        if !ch.is_whitespace() {
+            return ch == '#';
+        }
+        p = ch_start + ch.len_utf8();
+    }
+    true
+}
+
+fn unescape_slice(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut p = 0usize;
+    while p < bytes.len() {
+        if bytes[p] == b'\\' && p + 1 < bytes.len() {
+            let ch_end = next_char_end(raw, p + 1);
+            out.push_str(&raw[p + 1..ch_end]);
+            p = ch_end;
+        } else {
+            let ch_end = next_char_end(raw, p);
+            out.push_str(&raw[p..ch_end]);
+            p = ch_end;
+        }
+    }
+    out
+}
+
 fn count_byte(bytes: &[u8], start: usize, target: u8) -> usize {
     let mut n = 0usize;
     while start + n < bytes.len() && bytes[start + n] == target {
         n += 1;
     }
     n
-}
-
-fn find_code_span_end(bytes: &[u8], mut i: usize, run: usize) -> Option<usize> {
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let found = count_byte(bytes, i, b'`');
-            if found == run {
-                return Some(i + found);
-            }
-            i += found;
-        } else {
-            i += 1;
-        }
-    }
-    None
 }
 
 fn next_char_end(s: &str, idx: usize) -> usize {
@@ -544,6 +746,124 @@ mod tests {
             cited
                 .body
                 .contains("[![badge](https://img.example/a.svg)][1]")
+        );
+    }
+
+    #[test]
+    fn adversarial_100kb_unclosed_brackets_and_parens_finish_linearly() {
+        let cases: Vec<(&str, String, usize)> = vec![
+            ("unclosed_brackets", "[".repeat(100_000), 0),
+            (
+                "unclosed_brackets_plus_link",
+                format!("{}a](https://example.com)", "[".repeat(50_000)),
+                1,
+            ),
+            (
+                "nested_matched_brackets_no_paren",
+                format!(
+                    "{}{}[x](https://example.com)",
+                    "[".repeat(50_000),
+                    "]".repeat(50_000)
+                ),
+                1,
+            ),
+            ("unclosed_angle_dest", "[a](<".repeat(20_000), 0),
+            ("unclosed_bare_dest", "[a](foo".repeat(20_000), 0),
+            (
+                "unclosed_paren_dest",
+                format!("{}{}", "[a]((".repeat(20_000), "))"),
+                1,
+            ),
+            (
+                "nested_fragment_links",
+                format!("{}{}", "[a](#".repeat(10_000), ")".repeat(10_000)),
+                0,
+            ),
+        ];
+
+        for (name, input, expected_refs) in cases {
+            let start = std::time::Instant::now();
+            let cited = fold_reference_links(&input);
+            let elapsed = start.elapsed();
+            assert_eq!(
+                cited.references.len(),
+                expected_refs,
+                "{name}: unexpected reference count"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_millis(200),
+                "{name}: took {elapsed:?} (must stay linear < 200ms)"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_reference_def_line_rejects_trailing_prose_and_accepts_commonmark_titles() {
+        // Plain prose must never be misclassified as a link reference definition.
+        assert_eq!(parse_reference_def_line("[1]: see section 2"), None);
+        assert_eq!(
+            parse_reference_def_line("[1]: see \"section 2\" for details"),
+            None
+        );
+        assert_eq!(
+            parse_reference_def_line("[1]: https://example.com \"a\" \"b\""),
+            None
+        );
+        assert_eq!(
+            parse_reference_def_line("[1]: <https://example.com>\"NoSpace\""),
+            None
+        );
+        assert_eq!(
+            parse_reference_def_line("[1]: https://example.com/unbalanced(paren"),
+            None
+        );
+        assert_eq!(
+            parse_reference_def_line("[1]: https://example.com (nested (paren))"),
+            None
+        );
+
+        // Valid CommonMark definitions still parse cleanly.
+        assert_eq!(
+            parse_reference_def_line("[1]: https://example.com"),
+            Some(LinkReference {
+                id: 1,
+                url: "https://example.com".to_string(),
+                title: None,
+            })
+        );
+        assert_eq!(
+            parse_reference_def_line("[2]: https://example.com \"Rust \\\"Lang\\\"\""),
+            Some(LinkReference {
+                id: 2,
+                url: "https://example.com".to_string(),
+                title: Some("Rust \"Lang\"".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_reference_def_line("[3]: https://example.com 'Single Title'"),
+            Some(LinkReference {
+                id: 3,
+                url: "https://example.com".to_string(),
+                title: Some("Single Title".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_reference_def_line("[4]: <https://example.com/a b> (Paren Title)"),
+            Some(LinkReference {
+                id: 4,
+                url: "https://example.com/a b".to_string(),
+                title: Some("Paren Title".to_string()),
+            })
+        );
+
+        // End-to-end: chunk_markdown preserves `[1]: see section 2` verbatim.
+        let md = "# Notes\n\nBody paragraph.\n\n[1]: see section 2\n";
+        let chunks = crate::chunks::chunk_markdown(md, 1000);
+        assert_eq!(chunks.len(), 1);
+        assert!(
+            chunks[0].text.contains("[1]: see section 2"),
+            "trailing prose must not be stripped: {}",
+            chunks[0].text
         );
     }
 }

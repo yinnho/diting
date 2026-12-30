@@ -1139,8 +1139,6 @@ pub(crate) async fn check_beforeunload_prompt(
             if let Ok(mut pending) = ctx.pending_dialog.lock() {
                 *pending = Some(super::hub::BidiPendingDialog {
                     kind: "beforeunload".to_string(),
-                    message: String::new(),
-                    default_prompt: String::new(),
                     resolver: tx,
                 });
             }

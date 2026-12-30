@@ -1415,12 +1415,12 @@ mod tests {
         guard.sessions.insert(
             sid.to_string(),
             BidiSession {
-                id: sid.to_string(),
                 is_standalone: true,
                 default_user_context: DEFAULT_USER_CONTEXT.to_string(),
                 user_contexts,
                 contexts,
                 context_order: vec![ctx_id.to_string()],
+                in_flight_contexts: Default::default(),
                 clients: HashMap::new(),
                 intercepts: HashMap::new(),
                 bidi_init_scripts: HashMap::new(),
@@ -1448,10 +1448,8 @@ mod tests {
         slot.pending_fetches.lock().unwrap().insert(
             req_id.to_string(),
             BidiPendingFetch {
-                request_id: req_id.to_string(),
                 context_id: ctx_id.to_string(),
                 phase: phase.to_string(),
-                intercepts: vec!["intercept-1".to_string()],
                 request: InterceptedRequest {
                     url: url.to_string(),
                     method: "GET".to_string(),

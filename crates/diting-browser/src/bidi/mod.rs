@@ -108,7 +108,6 @@ pub(crate) async fn ws_session(
                         session.clients.insert(
                             cid,
                             BidiClient {
-                                id: cid,
                                 outbox: outbox.clone(),
                                 subscriptions: HashMap::new(),
                             },

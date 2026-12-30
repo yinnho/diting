@@ -625,19 +625,26 @@ mod pool_tests {
 
     #[test]
     fn wave_a7_default_stealth_os_matches_default_ua() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct UaRestore(Option<std::ffi::OsString>);
+        impl Drop for UaRestore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    // SAFETY: serialized under `crate::ENV_LOCK`.
+                    Some(v) => unsafe { std::env::set_var("DITING_UA", v) },
+                    None => unsafe { std::env::remove_var("DITING_UA") },
+                }
+            }
+        }
         let default_ua = diting_env::chrome_target::UA_DEFAULT;
         assert_eq!(
             emulation_os_for_ua(default_ua),
             diting_profiles::Platform::MacOS
         );
-        let prev = std::env::var_os("DITING_UA");
-        // SAFETY: serialized test-only process env mutation.
+        let _restore = UaRestore(std::env::var_os("DITING_UA"));
+        // SAFETY: serialized under `crate::ENV_LOCK`.
         unsafe { std::env::remove_var("DITING_UA") };
         let resolved = wreq_client_profile::effective_env_ua();
-        if let Some(v) = prev {
-            // SAFETY: serialized test-only process env mutation.
-            unsafe { std::env::set_var("DITING_UA", v) };
-        }
         assert_eq!(resolved, default_ua);
         assert_eq!(
             emulation_os_for_ua(&resolved),

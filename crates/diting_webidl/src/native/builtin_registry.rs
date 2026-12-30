@@ -534,41 +534,62 @@ pub(crate) static REGISTRY: WebIdlRegistry = WebIdlRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webidl::core::install::{
+        RESERVED_PACKED_FIELD_COUNTS, is_reserved_packed_field_count, safe_non_packed_field_count,
+    };
 
     #[test]
     fn no_non_dom_interface_collides_with_reserved_packed_field_counts() {
-        assert_ne!(
-            crate::dom_wrapper::DOM_PACKED_FIELD_COUNT,
-            crate::dom_wrapper::NL_PACKED_FIELD_COUNT,
-            "DOM_PACKED_FIELD_COUNT and NL_PACKED_FIELD_COUNT must be distinct"
+        for (i, &(name_a, count_a)) in RESERVED_PACKED_FIELD_COUNTS.iter().enumerate() {
+            assert!(
+                is_reserved_packed_field_count(count_a),
+                "{name_a} ({count_a}) must be marked reserved"
+            );
+            for &(name_b, count_b) in &RESERVED_PACKED_FIELD_COUNTS[i + 1..] {
+                assert_ne!(
+                    count_a, count_b,
+                    "{name_a} and {name_b} must have distinct internal-field counts"
+                );
+            }
+        }
+        assert!(is_reserved_packed_field_count(
+            crate::webidl::canvas::canvas2d_raster::C2D_PACKED_FIELD_COUNT
+        ));
+        assert!(is_reserved_packed_field_count(
+            crate::dom_wrapper::HC_PACKED_FIELD_COUNT
+        ));
+        assert_eq!(
+            crate::webidl::canvas::canvas2d_raster::C2D_PACKED_FIELD_COUNT,
+            6
         );
-        assert_ne!(
-            crate::native::matrix_conv::NFIELDS,
-            crate::dom_wrapper::DOM_PACKED_FIELD_COUNT
-        );
-        assert_ne!(
-            crate::native::matrix_conv::NFIELDS,
-            crate::dom_wrapper::NL_PACKED_FIELD_COUNT
+        assert_eq!(crate::dom_wrapper::HC_PACKED_FIELD_COUNT, 8);
+        assert_eq!(safe_non_packed_field_count(1), 1);
+        assert_eq!(safe_non_packed_field_count(2), 2);
+        assert_eq!(safe_non_packed_field_count(3), 4);
+        assert_eq!(safe_non_packed_field_count(4), 4);
+        assert_eq!(safe_non_packed_field_count(5), 5);
+        assert_eq!(safe_non_packed_field_count(6), 9);
+        assert_eq!(safe_non_packed_field_count(7), 9);
+        assert_eq!(safe_non_packed_field_count(8), 9);
+        assert_eq!(safe_non_packed_field_count(9), 9);
+
+        assert!(
+            !is_reserved_packed_field_count(crate::native::matrix_conv::NFIELDS),
+            "DOMMatrix NFIELDS ({}) must not collide with reserved packed field counts",
+            crate::native::matrix_conv::NFIELDS
         );
         for iface in IFACES
             .iter()
             .chain(crate::webapi::tables_gen::REGISTRY.ifaces.iter())
         {
             let count = usize::from(iface.internal_fields.max(1));
-            assert_ne!(
-                count,
-                crate::dom_wrapper::DOM_PACKED_FIELD_COUNT,
-                "interface '{}' must not use DOM_PACKED_FIELD_COUNT ({})",
-                iface.name,
-                crate::dom_wrapper::DOM_PACKED_FIELD_COUNT
-            );
-            assert_ne!(
-                count,
-                crate::dom_wrapper::NL_PACKED_FIELD_COUNT,
-                "interface '{}' must not use NL_PACKED_FIELD_COUNT ({})",
-                iface.name,
-                crate::dom_wrapper::NL_PACKED_FIELD_COUNT
-            );
+            for &(reserved_name, reserved_count) in &RESERVED_PACKED_FIELD_COUNTS {
+                assert_ne!(
+                    count, reserved_count,
+                    "interface '{}' must not use {reserved_name} ({reserved_count})",
+                    iface.name
+                );
+            }
         }
     }
 }

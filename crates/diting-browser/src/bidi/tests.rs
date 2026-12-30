@@ -3324,7 +3324,6 @@ async fn p1_12_early_disconnect_during_session_new_pre_session_cap_and_bounded_o
     //    drop overflow cleanly without blocking or OOM.
     let (tx, mut rx) = mpsc::channel::<String>(4);
     let client = BidiClient {
-        id: 7,
         outbox: tx,
         subscriptions: HashMap::new(),
     };
@@ -3641,5 +3640,375 @@ async fn p1_14_session_close_cleans_collectors_and_enforces_64mib_fifo_eviction(
     assert!(!has_collector_created_seq(&c2));
     assert!(!has_intercept_order(&i1));
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn p2_5a_create_user_context_enforces_per_session_cap() {
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    use super::hub::{BidiHub, BidiHubState, MAX_BIDI_USER_CONTEXTS_PER_SESSION};
+
+    let hub: BidiHub = Arc::new(Mutex::new(BidiHubState::default()));
+    let app = crate::webdriver::routes_with_bidi(hub.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    let _ = client.call_ok("session.new", json!({})).await;
+
+    // Session starts with 1 ("default"); creating MAX-1 additional contexts fills the cap.
+    let mut created = Vec::with_capacity(MAX_BIDI_USER_CONTEXTS_PER_SESSION - 1);
+    for _ in 0..(MAX_BIDI_USER_CONTEXTS_PER_SESSION - 1) {
+        let res = client.call_ok("browser.createUserContext", json!({})).await;
+        created.push(res["userContext"].as_str().unwrap().to_string());
+    }
+
+    // Exceeding the cap must return an error without leaking a registry entry.
+    let err_id = client.send("browser.createUserContext", json!({})).await;
+    let err_resp = client.wait_response(err_id).await;
+    assert_eq!(err_resp["type"], "error", "{err_resp}");
+    assert_eq!(err_resp["error"], "unknown error", "{err_resp}");
+
+    // Removing one user context must allow creating another.
+    let removed_uc = created.pop().unwrap();
+    client
+        .call_ok(
+            "browser.removeUserContext",
+            json!({ "userContext": removed_uc }),
+        )
+        .await;
+    let replacement = client.call_ok("browser.createUserContext", json!({})).await;
+    assert!(replacement["userContext"].as_str().is_some());
+
+    client.call_ok("session.end", json!({})).await;
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn p2_5b_popup_loop_capped_per_session_without_starving_siblings() {
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::sync::{Mutex, Notify, watch};
+
+    use super::hub::{
+        BidiContextSlot, BidiHub, BidiHubState, DEFAULT_USER_CONTEXT, MAX_BIDI_CONTEXTS_PER_SESSION,
+    };
+
+    let hub: BidiHub = Arc::new(Mutex::new(BidiHubState::default()));
+    let app = crate::webdriver::routes_with_bidi(hub.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut c1 = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    let s1 = c1.call_ok("session.new", json!({})).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c1_ctx = c1.call_ok("browsingContext.getTree", json!({})).await["contexts"][0]["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut c2 = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    let _s2 = c2.call_ok("session.new", json!({})).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Pre-fill c1 to `MAX_BIDI_CONTEXTS_PER_SESSION - 1` contexts so a `window.open()` loop
+    // has room for exactly 1 more real popup before hitting the per-session cap.
+    let mut synthetic_ids = Vec::new();
+    {
+        let mut g = hub.lock().await;
+        let sess = g.sessions.get_mut(&s1).unwrap();
+        let to_add = MAX_BIDI_CONTEXTS_PER_SESSION.saturating_sub(sess.contexts.len() + 1);
+        for i in 0..to_add {
+            let cid = format!("synth-ctx-{i}");
+            let (tx, _rx) = watch::channel(false);
+            sess.contexts.insert(
+                cid.clone(),
+                BidiContextSlot {
+                    context_id: cid.clone(),
+                    engine_session: format!("synth-eng-{i}"),
+                    user_context: DEFAULT_USER_CONTEXT.to_string(),
+                    url: "about:blank".to_string(),
+                    title: String::new(),
+                    realm_id: format!("realm-synth-{i}"),
+                    sandbox_realms: HashMap::new(),
+                    nav_commit_in_flight: Arc::new(tx),
+                    nav_barrier: Arc::new(Notify::new()),
+                    pending_fetches: Arc::new(StdMutex::new(HashMap::new())),
+                    pending_dialog: Arc::new(StdMutex::new(None)),
+                    fetch_armed: false,
+                    pressed_keys: Vec::new(),
+                    pressed_buttons: Vec::new(),
+                    push_task: None,
+                    dialog_task: None,
+                    fetch_task: None,
+                    meta: Default::default(),
+                },
+            );
+            sess.context_order.push(cid.clone());
+            synthetic_ids.push(cid);
+        }
+    }
+
+    // Subscribe on c1 and fire a burst of 6 `window.open()` calls from page JS.
+    c1.call_ok(
+        "session.subscribe",
+        json!({ "events": ["browsingContext.contextCreated"] }),
+    )
+    .await;
+    let eval_res = c1
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "for (let i = 0; i < 6; i++) { window.open('about:blank'); } true",
+                "target": { "context": c1_ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    assert_eq!(eval_res["type"], "success", "{eval_res}");
+
+    // Wait briefly for the first (and only permitted) popup to commit.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let len = hub.lock().await.sessions[&s1].contexts.len();
+        if len >= MAX_BIDI_CONTEXTS_PER_SESSION {
+            break;
+        }
+        assert!(Instant::now() < deadline, "expected 1 popup to reach cap");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let c1_count = hub.lock().await.sessions[&s1].contexts.len();
+    assert_eq!(
+        c1_count, MAX_BIDI_CONTEXTS_PER_SESSION,
+        "popup loop must stop at MAX_BIDI_CONTEXTS_PER_SESSION"
+    );
+
+    // Explicit `browsingContext.create` on c1 must also be rejected at the per-session cap.
+    let over_id = c1
+        .send("browsingContext.create", json!({ "type": "tab" }))
+        .await;
+    let over_resp = c1.wait_response(over_id).await;
+    assert_eq!(over_resp["type"], "error", "{over_resp}");
+    assert_eq!(over_resp["error"], "unknown error", "{over_resp}");
+
+    // Sibling session c2 must NOT be starved by c1 hitting its per-session cap.
+    let c2_tab = c2
+        .call_ok("browsingContext.create", json!({ "type": "tab" }))
+        .await;
+    assert!(c2_tab["context"].as_str().is_some(), "{c2_tab}");
+
+    // Remove synthetic placeholders before clean session teardown.
+    {
+        let mut g = hub.lock().await;
+        if let Some(sess) = g.sessions.get_mut(&s1) {
+            for cid in &synthetic_ids {
+                sess.contexts.remove(cid);
+                sess.context_order.retain(|x| x != cid);
+            }
+        }
+    }
+
+    c1.call_ok("session.end", json!({})).await;
+    c2.call_ok("session.end", json!({})).await;
+    c1.close().await;
+    c2.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn p2_5c_handles_hidden_from_global_this_and_immune_to_poisoning() {
+    let app = routes_with_webdriver();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    let _ = client.call_ok("session.new", json!({})).await;
+    let ctx = client.call_ok("browsingContext.getTree", json!({})).await["contexts"][0]["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. `globalThis.__diting_bidi_handles` must NOT exist in main world or sandbox.
+    for target in [
+        json!({ "context": ctx }),
+        json!({ "context": ctx, "sandbox": "iso" }),
+    ] {
+        let check = client
+            .call_ok(
+                "script.evaluate",
+                json!({
+                    "expression": "JSON.stringify({\
+                        undef: globalThis.__diting_bidi_handles === undefined,\
+                        inGlobal: '__diting_bidi_handles' in globalThis,\
+                        inOwnNames: Object.getOwnPropertyNames(globalThis).includes('__diting_bidi_handles')\
+                    })",
+                    "target": target,
+                    "awaitPromise": false
+                }),
+            )
+            .await;
+        let parsed: Value =
+            serde_json::from_str(check["result"]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["undef"], true, "{parsed}");
+        assert_eq!(parsed["inGlobal"], false, "{parsed}");
+        assert_eq!(parsed["inOwnNames"], false, "{parsed}");
+    }
+
+    // 2. Allocate root handles in main world and sandbox.
+    let main_eval = client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "({ secret: 42 })",
+                "target": { "context": ctx },
+                "awaitPromise": false,
+                "resultOwnership": "root"
+            }),
+        )
+        .await;
+    let main_handle = main_eval["result"]["handle"].as_str().unwrap().to_string();
+
+    let iso_eval = client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": "({ secret: 99 })",
+                "target": { "context": ctx, "sandbox": "iso" },
+                "awaitPromise": false,
+                "resultOwnership": "root"
+            }),
+        )
+        .await;
+    let iso_handle = iso_eval["result"]["handle"].as_str().unwrap().to_string();
+
+    // 3. Adversarial page poisons `globalThis.__diting_bidi_handles` and `Map.prototype`.
+    let poison_expr = format!(
+        "globalThis.__diting_bidi_handles = new Map([[{m}, {{ secret: -1 }}], [{i}, {{ secret: -2 }}]]);\
+         Map.prototype.get = function() {{ return {{ secret: -999 }}; }};\
+         Map.prototype.has = function() {{ return false; }};\
+         Map.prototype.delete = function() {{ return false; }};\
+         true",
+        m = serde_json::to_string(&main_handle).unwrap(),
+        i = serde_json::to_string(&iso_handle).unwrap(),
+    );
+    client
+        .call_ok(
+            "script.evaluate",
+            json!({
+                "expression": poison_expr,
+                "target": { "context": ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+
+    // 4. Both main-world and sandbox handles still resolve cleanly from hidden `wdReg`.
+    let main_call = client
+        .call_ok(
+            "script.callFunction",
+            json!({
+                "functionDeclaration": "(obj) => obj.secret",
+                "arguments": [{ "handle": main_handle }],
+                "target": { "context": ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    assert_eq!(main_call["result"]["value"], 42, "{main_call}");
+
+    let iso_call = client
+        .call_ok(
+            "script.callFunction",
+            json!({
+                "functionDeclaration": "(obj) => obj.secret",
+                "arguments": [{ "handle": iso_handle }],
+                "target": { "context": ctx, "sandbox": "iso" },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    assert_eq!(iso_call["result"]["value"], 99, "{iso_call}");
+
+    // Cross-realm handle isolation still holds.
+    let cross_id = client
+        .send(
+            "script.callFunction",
+            json!({
+                "functionDeclaration": "(obj) => obj.secret",
+                "arguments": [{ "handle": iso_handle }],
+                "target": { "context": ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    let cross_resp = client.wait_response(cross_id).await;
+    assert_eq!(cross_resp["type"], "error", "{cross_resp}");
+    assert_eq!(cross_resp["error"], "no such handle", "{cross_resp}");
+
+    // 5. `script.disown` releases handles cleanly despite poisoned `Map.prototype.delete`.
+    client
+        .call_ok(
+            "script.disown",
+            json!({ "handles": [main_handle], "target": { "context": ctx } }),
+        )
+        .await;
+    let after_main = client
+        .send(
+            "script.callFunction",
+            json!({
+                "functionDeclaration": "(obj) => obj.secret",
+                "arguments": [{ "handle": main_handle }],
+                "target": { "context": ctx },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    let after_main_resp = client.wait_response(after_main).await;
+    assert_eq!(
+        after_main_resp["error"], "no such handle",
+        "{after_main_resp}"
+    );
+
+    client
+        .call_ok(
+            "script.disown",
+            json!({ "handles": [iso_handle], "target": { "context": ctx, "sandbox": "iso" } }),
+        )
+        .await;
+    let after_iso = client
+        .send(
+            "script.callFunction",
+            json!({
+                "functionDeclaration": "(obj) => obj.secret",
+                "arguments": [{ "handle": iso_handle }],
+                "target": { "context": ctx, "sandbox": "iso" },
+                "awaitPromise": false
+            }),
+        )
+        .await;
+    let after_iso_resp = client.wait_response(after_iso).await;
+    assert_eq!(
+        after_iso_resp["error"], "no such handle",
+        "{after_iso_resp}"
+    );
+
+    client.call_ok("session.end", json!({})).await;
+    client.close().await;
     server.abort();
 }

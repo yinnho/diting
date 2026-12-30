@@ -161,7 +161,7 @@ async fn file_url_rejects_remote_hosts() {
 // runs under the crate-wide env lock with the variable cleared.
 #[tokio::test]
 async fn validate_url_ssrf_rules() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
@@ -194,7 +194,7 @@ async fn validate_url_ssrf_rules() {
 /// Drop-guard fixture for the scoped allow-network knob: clears
 /// `DITING_ALLOW_NETWORK` and the CLI list even on panic, so the
 /// deny-set-by-default contract can't leak across tests (1f7486c
-/// pattern). Hold `PRIVATE_NET_ENV_LOCK` while asserting.
+/// pattern). Hold `ENV_LOCK` while asserting.
 struct AllowNetworkGuard;
 impl Drop for AllowNetworkGuard {
     fn drop(&mut self) {
@@ -236,7 +236,7 @@ fn parse_scoped_cidrs_bare_ip_and_bounds() {
 #[test]
 fn scoped_allow_network_opens_only_listed_cidrs() {
     use std::str::FromStr;
-    let _lock = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _lock = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = AllowNetworkGuard;
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_NETWORK", "10.20.0.0/16, 127.0.0.1, ::1") };
@@ -275,7 +275,7 @@ fn scoped_allow_network_opens_only_listed_cidrs() {
 
 #[test]
 fn validate_url_honors_scoped_allow_network() {
-    let _lock = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _lock = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = AllowNetworkGuard;
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_NETWORK", "10.20.0.0/16") };
@@ -295,7 +295,7 @@ fn validate_url_honors_scoped_allow_network() {
 #[test]
 fn cli_allow_network_flag_and_clear_restore_gate() {
     use std::str::FromStr;
-    let _lock = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _lock = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = AllowNetworkGuard;
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::remove_var("DITING_ALLOW_NETWORK") };
@@ -309,6 +309,7 @@ fn cli_allow_network_flag_and_clear_restore_gate() {
 #[test]
 fn is_forbidden_ip_covers_mapped_and_unspecified() {
     use std::str::FromStr;
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for bad in [
         "127.0.0.1",
         "10.1.2.3",
@@ -341,6 +342,7 @@ fn is_forbidden_ip_covers_mapped_and_unspecified() {
 #[test]
 fn is_forbidden_ip_covers_iana_special_purposes() {
     use std::str::FromStr;
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for bad in [
         "0.0.0.0",
         "0.1.2.3", // 0.0.0.0/8 "this network"
@@ -449,7 +451,7 @@ fn is_forbidden_ip_unwraps_teredo_embedded_ipv4() {
 
 #[test]
 fn validate_url_rejects_embedded_ipv6_literal_hosts() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
@@ -542,7 +544,7 @@ async fn standard_proxy_env_cannot_hijack_engine_clients() {
         eprintln!("skip: no non-loopback local address to serve on");
         return;
     };
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     set_dead_standard_proxy_env();
 
     // proxy_url None + private-network allowed (the LAN fixture address is
@@ -570,7 +572,7 @@ async fn dead_upstream_proxy_error_names_the_proxy() {
         eprintln!("skip: no non-loopback local address to serve on");
         return;
     };
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_standard_proxy_env();
 
     let client = HttpClient::with_options(

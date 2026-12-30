@@ -94,7 +94,12 @@ fn build_v8_path_array<'a>(
 // Active dispatch path stack for zero-allocation lazy `composedPath()`
 // ---------------------------------------------------------------------------
 
+/// Largest positive 31-bit signed V8 Smi (`2^30 - 1`) so path tokens never
+/// allocate a `HeapNumber` while avoiding 0-based slot reuse.
+const MAX_ACTIVE_PATH_TOKEN: i32 = 0x3FFF_FFFF;
+
 struct ActiveDispatchPathEntry {
+    token: i32,
     first_override: Option<v8::Global<v8::Object>>,
     nids: Vec<i32>,
     append_global: bool,
@@ -104,10 +109,33 @@ struct ActiveDispatchPathEntry {
 thread_local! {
     static ACTIVE_DISPATCH_PATHS: std::cell::RefCell<Vec<ActiveDispatchPathEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static NEXT_ACTIVE_PATH_TOKEN: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
+}
+
+fn alloc_active_path_token(stack: &[ActiveDispatchPathEntry]) -> i32 {
+    NEXT_ACTIVE_PATH_TOKEN.with(|next| {
+        let mut tok = next.get();
+        loop {
+            let candidate = if !(1..=MAX_ACTIVE_PATH_TOKEN).contains(&tok) {
+                1
+            } else {
+                tok
+            };
+            tok = if candidate == MAX_ACTIVE_PATH_TOKEN {
+                1
+            } else {
+                candidate + 1
+            };
+            if !stack.iter().any(|e| e.token == candidate) {
+                next.set(tok);
+                return candidate;
+            }
+        }
+    })
 }
 
 pub(super) struct ActivePathGuard {
-    active: bool,
+    token: i32,
 }
 
 impl ActivePathGuard {
@@ -123,24 +151,31 @@ impl ActivePathGuard {
             tail.iter().map(|o| v8::Global::new(scope, *o)).collect();
         let token = ACTIVE_DISPATCH_PATHS.with(|cell| {
             let mut stack = cell.borrow_mut();
-            let idx = stack.len() as i32;
+            let tok = alloc_active_path_token(&stack);
             stack.push(ActiveDispatchPathEntry {
+                token: tok,
                 first_override: fo_g,
                 nids,
                 append_global,
                 tail: tail_g,
             });
-            idx
+            tok
         });
-        (Self { active: true }, token)
+        (Self { token }, token)
     }
 }
 
 impl Drop for ActivePathGuard {
     fn drop(&mut self) {
-        if self.active {
+        let tok = self.token;
+        if tok > 0 {
             ACTIVE_DISPATCH_PATHS.with(|cell| {
-                let _ = cell.borrow_mut().pop();
+                let mut stack = cell.borrow_mut();
+                if stack.last().is_some_and(|e| e.token == tok) {
+                    let _ = stack.pop();
+                } else if let Some(pos) = stack.iter().rposition(|e| e.token == tok) {
+                    stack.remove(pos);
+                }
             });
         }
     }
@@ -152,12 +187,12 @@ pub(crate) fn materialize_active_path<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     token: i32,
 ) -> Option<Local<'s, v8::Array>> {
-    if token < 0 {
+    if token <= 0 {
         return None;
     }
     let (first_override, nids, append_global, tail) = ACTIVE_DISPATCH_PATHS.with(|cell| {
         let stack = cell.borrow();
-        let entry = stack.get(token as usize)?;
+        let entry = stack.iter().rev().find(|e| e.token == token)?;
         let fo = entry.first_override.as_ref().map(|g| Local::new(scope, g));
         let tail_l: Vec<Local<'s, v8::Object>> =
             entry.tail.iter().map(|g| Local::new(scope, g)).collect();
@@ -1256,7 +1291,7 @@ pub(super) fn dispatch_shadow<'a>(
     //      listeners on shadow hosts per DOM §2.9).
     if any_capture {
         for i in (1..len).rev() {
-            if ev.truthy(scope, S_STOPPED) {
+            if scope.is_execution_terminating() || ev.truthy(scope, S_STOPPED) {
                 break;
             }
             if check_suppressed(scope, i) {
@@ -1286,6 +1321,9 @@ pub(super) fn dispatch_shadow<'a>(
                 active_cache,
                 any_listener_ran,
             );
+            if scope.is_execution_terminating() {
+                break;
+            }
             if at_host_target[i] && !bubbles && !ev.truthy(scope, S_STOPPED) {
                 invoke(
                     scope,
@@ -1310,7 +1348,7 @@ pub(super) fn dispatch_shadow<'a>(
             if !at_host_target[i] {
                 continue;
             }
-            if ev.truthy(scope, S_STOPPED) {
+            if scope.is_execution_terminating() || ev.truthy(scope, S_STOPPED) {
                 break;
             }
             if check_suppressed(scope, i) {
@@ -1343,7 +1381,10 @@ pub(super) fn dispatch_shadow<'a>(
     }
 
     // 2. Target phase: path[0].
-    if !ev.truthy(scope, S_STOPPED) && !check_suppressed(scope, 0) {
+    if !scope.is_execution_terminating()
+        && !ev.truthy(scope, S_STOPPED)
+        && !check_suppressed(scope, 0)
+    {
         let scope_root = fast_meta.map_or(-1, |m| m[0].scope_root_nid);
         let kind0 = kinds
             .first()
@@ -1367,7 +1408,7 @@ pub(super) fn dispatch_shadow<'a>(
                 any_listener_ran,
             );
         }
-        if !ev.truthy(scope, S_STOPPED) {
+        if !scope.is_execution_terminating() && !ev.truthy(scope, S_STOPPED) {
             invoke(
                 scope,
                 ctx,
@@ -1388,9 +1429,9 @@ pub(super) fn dispatch_shadow<'a>(
     }
 
     // 3. Bubble phase: path[1..len].
-    if bubbles {
+    if bubbles && !scope.is_execution_terminating() {
         for i in 1..len {
-            if ev.truthy(scope, S_STOPPED) {
+            if scope.is_execution_terminating() || ev.truthy(scope, S_STOPPED) {
                 break;
             }
             if check_suppressed(scope, i) {
@@ -1423,7 +1464,9 @@ pub(super) fn dispatch_shadow<'a>(
         }
     }
 
-    if let Some(&final_rt) = rt_objs.last() {
+    if !scope.is_execution_terminating()
+        && let Some(&final_rt) = rt_objs.last()
+    {
         ev.set(scope, S_TARGET, final_rt.into());
     }
 

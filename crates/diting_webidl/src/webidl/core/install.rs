@@ -241,6 +241,47 @@ fn install_static_member<'s>(
     }
 }
 
+/// All V8 internal-field counts reserved exclusively for native packed wrappers
+/// that store raw aligned-pointer payloads (`DOM_PTR_TAG`) and identify their
+/// layout via `internal_field_count()`.
+pub(crate) const RESERVED_PACKED_FIELD_COUNTS: [(&str, usize); 4] = [
+    (
+        "DOM_PACKED_FIELD_COUNT",
+        crate::dom_wrapper::DOM_PACKED_FIELD_COUNT,
+    ),
+    (
+        "C2D_PACKED_FIELD_COUNT",
+        crate::webidl::canvas::canvas2d_raster::C2D_PACKED_FIELD_COUNT,
+    ),
+    (
+        "NL_PACKED_FIELD_COUNT",
+        crate::dom_wrapper::NL_PACKED_FIELD_COUNT,
+    ),
+    (
+        "HC_PACKED_FIELD_COUNT",
+        crate::dom_wrapper::HC_PACKED_FIELD_COUNT,
+    ),
+];
+
+/// True when `n` matches any reserved native packed internal-field count.
+#[inline]
+pub(crate) fn is_reserved_packed_field_count(n: usize) -> bool {
+    RESERVED_PACKED_FIELD_COUNTS
+        .iter()
+        .any(|&(_, count)| count == n)
+}
+
+/// Return the smallest valid internal-field count `>= requested.max(1)` that
+/// does not collide with any reserved native packed internal-field count.
+#[inline]
+pub(crate) fn safe_non_packed_field_count(requested: usize) -> usize {
+    let mut safe = requested.max(1);
+    while is_reserved_packed_field_count(safe) {
+        safe += 1;
+    }
+    safe
+}
+
 /// Install a single [`WebIdlRegistry`] segment onto `global` in the current context.
 pub fn install_segment(
     scope: &mut v8::PinScope<'_, '_>,
@@ -273,20 +314,13 @@ pub fn install_segment(
             t.inherit(pt);
         }
         let field_count = usize::from(it.internal_fields.max(1));
-        let is_reserved_packed = |n: usize| {
-            n == crate::dom_wrapper::DOM_PACKED_FIELD_COUNT
-                || n == crate::dom_wrapper::NL_PACKED_FIELD_COUNT
-        };
         debug_assert!(
-            !is_reserved_packed(field_count),
+            !is_reserved_packed_field_count(field_count),
             "non-DOM WebIDL interface '{}' must not collide with reserved packed internal-field count ({})",
             it.name,
             field_count
         );
-        let mut safe_field_count = field_count;
-        while is_reserved_packed(safe_field_count) {
-            safe_field_count += 1;
-        }
+        let safe_field_count = safe_non_packed_field_count(field_count);
         t.instance_template(scope)
             .set_internal_field_count(safe_field_count);
         t.read_only_prototype();

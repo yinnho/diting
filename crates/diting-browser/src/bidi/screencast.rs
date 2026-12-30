@@ -847,7 +847,6 @@ mod tests {
             meta: Default::default(),
         };
         let mut sess = BidiSession {
-            id: sid.clone(),
             is_standalone: true,
             default_user_context: DEFAULT_USER_CONTEXT.to_string(),
             user_contexts: HashMap::from([(
@@ -856,6 +855,7 @@ mod tests {
             )]),
             contexts: HashMap::from([(cid.clone(), slot)]),
             context_order: vec![cid.clone()],
+            in_flight_contexts: Default::default(),
             clients: HashMap::new(),
             intercepts: HashMap::new(),
             bidi_init_scripts: HashMap::new(),

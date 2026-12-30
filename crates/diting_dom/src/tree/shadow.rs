@@ -248,7 +248,12 @@ fn classify_child_node(inner: &DomTreeInner, child: NodeId, node: &Node) -> (u8,
             };
             (kind, false, false, false)
         }
-        NodeData::DocumentFragment => (DomTree::MUTATION_LEAF_COMPLEX, true, true, false),
+        NodeData::DocumentFragment => (
+            DomTree::MUTATION_LEAF_COMPLEX,
+            true,
+            true,
+            node.first_child.is_some(),
+        ),
         NodeData::Element {
             name,
             attrs,
@@ -749,6 +754,9 @@ impl DomTree {
         parent: NodeId,
         child: NodeId,
     ) -> bool {
+        if parent == child {
+            return true;
+        }
         let child_can_be_ancestor = inner
             .nodes
             .get(child.index())
@@ -1299,5 +1307,85 @@ mod template_hierarchy_tests {
             assert_eq!(rv.root_default_realm(new_frag), 0);
             assert_eq!(rv.effective_node_realm(new_frag), 9);
         }
+    }
+
+    #[test]
+    fn p2_11_cycle_leaf_self_loop_fragment_slottable_and_splice_invariants() {
+        use super::{DomTree, NodeData, ShadowRootMode};
+        use diting_html5ever::LocalName;
+
+        let tree = crate::parse_html("<html><body><div id='host'></div></body></html>");
+        let host = tree.get_element_by_id("host").unwrap();
+
+        // 1) Leaf self-loop must be detected directly by `would_create_host_including_cycle`.
+        let leaf = tree.new_plain_html_element(LocalName::from("span"), false);
+        assert!(
+            DomTree::would_create_host_including_cycle(&tree.inner.borrow(), leaf, leaf),
+            "leaf self-loop must return true"
+        );
+
+        // 2) Non-empty DocumentFragment inserted into a shadow host must snapshot the host's
+        //    shadow root slots; empty DocumentFragment skips the snapshot.
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let slot = tree.new_plain_html_element(LocalName::from("slot"), false);
+        tree.append_child(sr, slot);
+
+        let empty_frag = tree.new_node(NodeData::DocumentFragment);
+        let (_, _, _, _, before_empty) = tree.probe_child_insert(host, empty_frag, false);
+        assert!(before_empty.is_empty());
+
+        let filled_frag = tree.new_node(NodeData::DocumentFragment);
+        let frag_span = tree.new_plain_html_element(LocalName::from("span"), false);
+        tree.append_child(filled_frag, frag_span);
+        let (_, _, _, _, before_filled) = tree.probe_child_insert(host, filled_frag, false);
+        assert_eq!(
+            before_filled.len(),
+            1,
+            "non-empty DocumentFragment targeting shadow host must snapshot shadow slots"
+        );
+
+        // 3) Direct `splice_fragment_children` rejects descendant cycles (including across
+        //    shadow-root and `<template>` boundaries) and dead parents even for empty fragments.
+        let cyc_frag = tree.new_node(NodeData::DocumentFragment);
+        let a = tree.new_plain_html_element(LocalName::from("div"), false);
+        let b = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.append_child(cyc_frag, a);
+        tree.append_child(a, b);
+        assert!(
+            !tree.splice_fragment_children(b, cyc_frag),
+            "splicing fragment into its own descendant must be rejected"
+        );
+        assert_eq!(tree.children(cyc_frag), vec![a]);
+        assert_eq!(tree.children(b), Vec::<super::NodeId>::new());
+
+        let sh_frag = tree.new_node(NodeData::DocumentFragment);
+        let sh_host = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.append_child(sh_frag, sh_host);
+        let sh_sr = tree
+            .attach_shadow_root(sh_host, ShadowRootMode::Open)
+            .unwrap();
+        let sh_inner = tree.new_plain_html_element(LocalName::from("span"), false);
+        tree.append_child(sh_sr, sh_inner);
+        assert!(
+            !tree.splice_fragment_children(sh_inner, sh_frag),
+            "splicing fragment across shadow host into shadow descendant must be rejected"
+        );
+        assert_eq!(tree.children(sh_frag), vec![sh_host]);
+
+        let tmpl_tree = crate::parse_html("<template id='t'><div id='inside'></div></template>");
+        let tmpl = tmpl_tree.get_element_by_id("t").unwrap();
+        let tmpl_content = tmpl_tree.template_contents(tmpl).unwrap();
+        let tmpl_inside = tmpl_tree.children(tmpl_content)[0];
+        let tmpl_frag = tmpl_tree.new_node(NodeData::DocumentFragment);
+        tmpl_tree.append_child(tmpl_frag, tmpl);
+        assert!(
+            !tmpl_tree.splice_fragment_children(tmpl_inside, tmpl_frag),
+            "splicing fragment across template host into template descendant must be rejected"
+        );
+
+        // Dead parent must be rejected even when fragment is empty.
+        let dead = tree.new_plain_html_element(LocalName::from("div"), false);
+        assert!(tree.free_detached_subtrees_bulk_stats(&[dead]).0);
+        assert!(!tree.splice_fragment_children(dead, empty_frag));
     }
 }

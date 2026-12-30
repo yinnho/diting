@@ -691,6 +691,7 @@ mod tests {
     // shows up in this test too.
     #[test]
     fn en_variant_table_matches_its_domains_and_stays_direct() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for url in [
             "https://www.shopify.com/",
             "https://canva.com/",
@@ -714,6 +715,7 @@ mod tests {
 
     #[test]
     fn auto_proxy_follows_dynamic_route_table() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let host = "dyn-learn-env.invalid";
         let url = format!("https://{host}/page");
         crate::route_table::note_route_win(host, false, 20);
@@ -735,13 +737,28 @@ mod tests {
         unsafe { std::env::remove_var(k) };
     }
 
+    struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+    impl EnvRestore {
+        fn take(name: &'static str) -> Self {
+            let prev = std::env::var_os(name);
+            remove_env(name);
+            Self(name, prev)
+        }
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => set_env(self.0, v),
+                None => remove_env(self.0),
+            }
+        }
+    }
+
     #[test]
     fn ephemeral_parses_env_truthiness() {
-        let _env = super::EPHEMERAL_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _r_ephemeral = EnvRestore::take("DITING_EPHEMERAL");
 
-        remove_env("DITING_EPHEMERAL");
         assert!(!ephemeral());
         for truthy in ["1", "true", "TRUE", "Yes", "on", " 1 "] {
             set_env("DITING_EPHEMERAL", truthy);
@@ -755,11 +772,9 @@ mod tests {
         assert!(!ephemeral());
     }
 
-    static DATA_DIR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn app_data_dir_lands_under_platform_location() {
-        let _guard = DATA_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var_os("HOME").is_none() && std::env::var_os("XDG_DATA_HOME").is_none() {
             return; // no platform anchor; callers fall back to "."
         }
@@ -774,24 +789,7 @@ mod tests {
 
     #[test]
     fn diting_data_dir_override_and_empty_home_guard() {
-        struct EnvRestore(&'static str, Option<std::ffi::OsString>);
-        impl EnvRestore {
-            fn take(name: &'static str) -> Self {
-                let prev = std::env::var_os(name);
-                remove_env(name);
-                Self(name, prev)
-            }
-        }
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                match &self.1 {
-                    Some(v) => set_env(self.0, v),
-                    None => remove_env(self.0),
-                }
-            }
-        }
-
-        let _guard = DATA_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _r_data = EnvRestore::take("DITING_DATA_DIR");
         let _r_storage = EnvRestore::take("DITING_STORAGE_DIR");
         let _r_cookie = EnvRestore::take("DITING_COOKIE_STORE_DIR");
@@ -929,25 +927,7 @@ mod tests {
 
     #[test]
     fn js_v8_tuning_knobs_parse_defaults_caps_and_disable() {
-        static V8_KNOBS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct EnvRestore(&'static str, Option<std::ffi::OsString>);
-        impl EnvRestore {
-            fn take(name: &'static str) -> Self {
-                let prev = std::env::var_os(name);
-                remove_env(name);
-                Self(name, prev)
-            }
-        }
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                match &self.1 {
-                    Some(v) => set_env(self.0, v),
-                    None => remove_env(self.0),
-                }
-            }
-        }
-
-        let _guard = V8_KNOBS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _r1 = EnvRestore::take("DITING_JS_INITIAL_HEAP_MB");
         let _r2 = EnvRestore::take("DITING_JS_MAGLEV_INVOCATION_COUNT");
 

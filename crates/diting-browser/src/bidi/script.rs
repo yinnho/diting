@@ -638,11 +638,8 @@ pub(crate) async fn handle_add_preload_script(
         BidiInitScript {
             id: script_id.clone(),
             engine_script_ids,
-            function_decl,
-            arguments: raw_args,
             contexts,
             user_contexts,
-            sandbox,
             compiled_source,
             needs_priv,
         },
@@ -726,7 +723,7 @@ pub(crate) async fn handle_disown(
     let bucket_lit = js_string_literal(&target_handle_bucket(&target));
     let handles_json = serde_json::to_string(&handles).unwrap_or_else(|_| "[]".to_string());
     let decl = format!(
-        "function(){{var __c=globalThis.__diting_cdp;var __w=__c&&__c.wdReg;var __B=__w&&__w.__bidiBuiltins;var __m=(__w&&typeof __w.__bidiGetRealmHandles==='function')?__w.__bidiGetRealmHandles({bucket_lit}):globalThis.__diting_bidi_handles;var __hs={handles_json};if(__m){{for(var i=0;i<__hs.length;i++){{if(__B&&__B.MapDelete)__B.MapDelete.call(__m,__hs[i]);else if(typeof __m.delete==='function')__m.delete(__hs[i]);}}}}return true;}}"
+        "function(){{var __c=globalThis.__diting_cdp;var __w=__c&&__c.wdReg;var __B=__w&&__w.__bidiBuiltins;var __m=(__w&&typeof __w.__bidiGetRealmHandles==='function')?__w.__bidiGetRealmHandles({bucket_lit}):(__w&&__w.__bidiHandleMaps&&__w.__bidiHandleMaps[{bucket_lit}]);var __hs={handles_json};if(__m){{for(var i=0;i<__hs.length;i++){{if(__B&&__B.MapDelete)__B.MapDelete.call(__m,__hs[i]);else if(typeof __m.delete==='function')__m.delete(__hs[i]);}}}}return true;}}"
     );
     let _ = call_on_cmd(
         &target.engine_session,

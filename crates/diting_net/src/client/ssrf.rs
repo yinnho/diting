@@ -615,9 +615,7 @@ mod fake_ip_tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn non_fake_ranges_stay_blocked_whatever_the_dns_looks_like() {
-        let _guard = crate::PRIVATE_NET_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // These never reach the probe: loopback/RFC1918/metadata are not
         // 198.18/15, so the exemption cannot apply to them.
         for bad in [
@@ -634,9 +632,7 @@ mod fake_ip_tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn round61_auto_proxy_vet_blocks_local_ssrf_and_downgrades_hedge() {
-        let _guard = crate::PRIVATE_NET_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var("DITING_ALLOW_PRIVATE_NETWORK").ok();
         // SAFETY: serialized test-only process env mutation.
         unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
@@ -680,9 +676,7 @@ mod fake_ip_tests {
 
     #[test]
     fn round65_auto_proxy_deferred_dns_downgrades_proxy_primary_and_single() {
-        let _guard = crate::PRIVATE_NET_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_mode = std::env::var("DITING_PROXY_MODE").ok();
         // SAFETY: serialized test-only process env mutation.
         unsafe { std::env::remove_var("DITING_PROXY_MODE") };

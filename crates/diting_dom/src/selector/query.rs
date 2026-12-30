@@ -1168,9 +1168,11 @@ impl DomTree {
         let Some(Some(raw_parent)) = raw_parent else {
             return Vec::new();
         };
-        if !index.root_only.is_empty()
-            && raw_parent.is_some_and(|p| self.with_node(p, |pn| pn.is_document()).unwrap_or(false))
-        {
+        let is_root = match raw_parent {
+            Some(p) => self.with_node(p, |pn| pn.is_document()).unwrap_or(false),
+            None => self.is_subdoc_root(nid),
+        };
+        if !index.root_only.is_empty() && is_root {
             if !need_sort
                 && let Some(&last) = candidates.last()
                 && (index.root_only[0] as usize) <= last
@@ -1674,5 +1676,46 @@ mod tests {
             dom.query_selector_from(sr, ".toggle").unwrap(),
             Some(inner_div)
         );
+    }
+
+    #[test]
+    fn match_indexed_selectors_matches_root_for_iframe_subdoc_roots() {
+        let dom = crate::parse_html("<!doctype html><html><body></body></html>");
+        let sub_html = dom.new_plain_html_element(diting_html5ever::LocalName::from("html"), false);
+        let sub_body = dom.new_plain_html_element(diting_html5ever::LocalName::from("body"), false);
+        dom.append_child(sub_html, sub_body);
+
+        // Unregistered detached `<html>` is not `:root`.
+        assert!(!dom.matches_selector(sub_html, ":root").unwrap());
+        let unreg = dom.match_indexed_selectors(
+            sub_html,
+            0x51B0_0001,
+            2,
+            || vec![":root", "body"],
+            |_| true,
+        );
+        assert!(unreg.is_empty());
+
+        // Registered iframe subdoc root MUST match `:root` in indexed selector matching too.
+        dom.set_subdoc_root(sub_html, true);
+        assert!(dom.matches_selector(sub_html, ":root").unwrap());
+        let matched = dom.match_indexed_selectors(
+            sub_html,
+            0x51B0_0001,
+            2,
+            || vec![":root", "body"],
+            |_| true,
+        );
+        assert_eq!(matched, vec![0]);
+
+        // Descendant inside the subdoc root matches `body`, NOT `:root`.
+        let body_matched = dom.match_indexed_selectors(
+            sub_body,
+            0x51B0_0001,
+            2,
+            || vec![":root", "body"],
+            |_| true,
+        );
+        assert_eq!(body_matched, vec![1]);
     }
 }

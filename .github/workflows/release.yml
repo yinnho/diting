@@ -118,10 +118,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev
       - name: Install musl build tools
         if: matrix.zig
+        env:
+          ZIG_VER: "0.16.0"
+          # Official SHA-256 from https://ziglang.org/download/index.json
+          ZIG_AARCH64_SHA256: "ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17"
         run: |
           sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
-          curl -fsSL https://ziglang.org/download/0.16.0/zig-aarch64-linux-0.16.0.tar.xz | sudo tar -xJ -C /opt
-          echo "/opt/zig-aarch64-linux-0.16.0" >> "$GITHUB_PATH"
+          curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-aarch64-linux-${ZIG_VER}.tar.xz"
+          echo "${ZIG_AARCH64_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+          sudo tar -xJ -f /tmp/zig.tar.xz -C /opt
+          rm -f /tmp/zig.tar.xz
+          echo "/opt/zig-aarch64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         if: matrix.zig
         with:
@@ -147,11 +154,25 @@ jobs:
           done
       - name: Build
         shell: bash
+        env:
+          ZIG_VER: "0.16.0"
+          # Official SHA-256 from https://ziglang.org/download/index.json
+          ZIG_X86_64_SHA256: "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+          CARGO_ZIGBUILD_VER: "v0.25.1"
+          # Official SHA-256 from rust-cross/cargo-zigbuild v0.25.1 release .sha256
+          CARGO_ZIGBUILD_X86_64_SHA256: "20a4b392889ff06823585df5df214db0ba10d083763efe2aa52f097f3fbb6715"
         run: |
           if [ "${{ matrix.alpine }}" = "true" ]; then
-            curl -fsSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz | sudo tar -xJ -C /opt
-            curl -fsSL https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz \
-              | sudo tar -xJ -C /opt/zig-x86_64-linux-0.16.0 --strip-components=1 cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
+            curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+            echo "${ZIG_X86_64_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+            sudo tar -xJ -f /tmp/zig.tar.xz -C /opt
+            rm -f /tmp/zig.tar.xz
+            curl -fsSL -o /tmp/cargo-zigbuild.tar.xz \
+              "https://github.com/rust-cross/cargo-zigbuild/releases/download/${CARGO_ZIGBUILD_VER}/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
+            echo "${CARGO_ZIGBUILD_X86_64_SHA256}  /tmp/cargo-zigbuild.tar.xz" | sha256sum -c -
+            sudo tar -xJ -f /tmp/cargo-zigbuild.tar.xz -C "/opt/zig-x86_64-linux-${ZIG_VER}" \
+              --strip-components=1 cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
+            rm -f /tmp/cargo-zigbuild.tar.xz
             docker run --rm \
               -v "$PWD:/work" \
               -v /opt/zig-x86_64-linux-0.16.0:/opt/zig:ro \
@@ -261,7 +282,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: diting-${{ matrix.target }}
-          path: diting-*.tar.gz
+          path: |
+            diting-*.tar.gz
+            diting-*.zip
+            diting-*.sha256
           retention-days: 7
 
   build-arm64-gpu:
@@ -327,5 +351,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: diting-aarch64-unknown-linux-gnu-gpu
-          path: diting-*.tar.gz
+          path: |
+            diting-*.tar.gz
+            diting-*.sha256
           retention-days: 7

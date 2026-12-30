@@ -978,8 +978,6 @@ pub(crate) fn spawn_dialog_listener(
                     if let Ok(mut pending) = pending_dialog.lock() {
                         *pending = Some(BidiPendingDialog {
                             kind: pause.kind.clone(),
-                            message: pause.message.clone(),
-                            default_prompt: pause.default_prompt.clone(),
                             resolver: pause.resolver.clone(),
                         });
                     }
@@ -1330,10 +1328,8 @@ pub(crate) fn spawn_fetch_listener(
                             map.insert(
                                 request_id.clone(),
                                 BidiPendingFetch {
-                                    request_id: request_id.clone(),
                                     context_id: context_id.clone(),
                                     phase: phase.to_string(),
-                                    intercepts: matched_ids,
                                     request: req,
                                 },
                             );

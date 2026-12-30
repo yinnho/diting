@@ -754,11 +754,8 @@ fn store_collected_data_at(
         collected_key(data_type, request_id),
         BidiCollectedBody {
             collector_ids,
-            context_id: context_id.to_string(),
             user_context: user_context.to_string(),
-            data_type: data_type.to_string(),
             body,
-            is_utf8,
         },
     );
 }

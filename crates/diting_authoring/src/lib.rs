@@ -13,6 +13,8 @@ pub mod ooxml;
 #[cfg(feature = "screenshot")]
 pub mod pages;
 #[cfg(feature = "screenshot")]
+mod pages_ttf;
+#[cfg(feature = "screenshot")]
 pub mod pptx_native;
 #[cfg(feature = "screenshot")]
 pub mod video;

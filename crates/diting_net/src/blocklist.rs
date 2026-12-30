@@ -110,19 +110,23 @@ mod tests {
         assert!(blocklist().len() > 3500);
     }
 
-    struct BlockTrackersGuard;
+    struct BlockTrackersGuard(Option<std::ffi::OsString>);
 
     impl Drop for BlockTrackersGuard {
         fn drop(&mut self) {
-            // SAFETY: serialized test-only process env mutation.
-            unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") };
+            match &self.0 {
+                // SAFETY: serialized under `crate::ENV_LOCK`.
+                Some(v) => unsafe { std::env::set_var("DITING_BLOCK_TRACKERS", v) },
+                None => unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") },
+            }
         }
     }
 
     #[test]
     fn block_trackers_env_off_values_release_the_gate() {
-        let _guard = BlockTrackersGuard;
-        // SAFETY: serialized test-only process env mutation.
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = BlockTrackersGuard(std::env::var_os("DITING_BLOCK_TRACKERS"));
+        // SAFETY: serialized under `crate::ENV_LOCK`.
         unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") };
         assert!(
             block_trackers_from_env(),
@@ -130,7 +134,7 @@ mod tests {
         );
 
         for off in ["0", "false", "no", "off", " OFF ", "No"] {
-            // SAFETY: serialized test-only process env mutation.
+            // SAFETY: serialized under `crate::ENV_LOCK`.
             unsafe { std::env::set_var("DITING_BLOCK_TRACKERS", off) };
             assert!(
                 !block_trackers_from_env(),
@@ -138,7 +142,7 @@ mod tests {
             );
         }
         for on in ["1", "yes", "true", "on"] {
-            // SAFETY: serialized test-only process env mutation.
+            // SAFETY: serialized under `crate::ENV_LOCK`.
             unsafe { std::env::set_var("DITING_BLOCK_TRACKERS", on) };
             assert!(block_trackers_from_env(), "value {on:?} keeps blocking");
         }

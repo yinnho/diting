@@ -10,6 +10,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -59,7 +62,7 @@ jobs:
         # root package runs, silently dropping the engine crate's tests.
         # Local gate (AGENTS.md) stays cargo test — same face, no extra
         # tooling required to contribute.
-        run: cargo nextest run --workspace --features screenshot --profile ci
+        run: cargo nextest run --locked --workspace --features screenshot --profile ci
       - name: Doctests
         # nextest doesn't run doctests. The face lives in exactly two
         # crates: diting_swash 17 + diting_taffy 4 — upstream doc examples
@@ -70,7 +73,7 @@ jobs:
         # target flag — a --workspace --doc leg would force cssparser's
         # examples into compiling against a crate name that no longer
         # exists.
-        run: cargo test -p diting_swash -p diting_taffy --doc
+        run: cargo test --locked -p diting_swash -p diting_taffy --doc
 
   webplatform-fresh:
     # Generated WebIDL Rust tables and font artifacts must equal what the
@@ -125,17 +128,17 @@ jobs:
           fi
       - name: Clippy
         run: |
-          cargo clippy --workspace --all-targets --features stealth,screenshot -- -D warnings
-          cargo clippy --workspace --all-targets --features stealth,screenshot,gpu -- -D warnings
+          cargo clippy --locked --workspace --all-targets --features stealth,screenshot -- -D warnings
+          cargo clippy --locked --workspace --all-targets --features stealth,screenshot,gpu -- -D warnings
       - name: Feature-combination compile gates
         # ARCHITECTURE.md R6: `--no-default-features` is the documented
         # acquisition-only face, and default features (with `authoring` and
         # without `screenshot`) must compile and pass unit tests cleanly too.
         run: |
-          cargo check --workspace --all-targets
-          cargo check -p diting-browser --no-default-features
-          cargo check -p diting-browser --no-default-features --features screenshot
-          cargo test --workspace --lib --no-run
+          cargo check --locked --workspace --all-targets
+          cargo check --locked -p diting-browser --no-default-features
+          cargo check --locked -p diting-browser --no-default-features --features screenshot
+          cargo test --locked --workspace --lib --no-run
 
   fmt:
     # #64: format gate over every house crate. Vendored trees keep upstream

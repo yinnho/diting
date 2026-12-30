@@ -16,7 +16,7 @@ use crate::cookies::CookieJar;
 async fn wreq_ssrf_guard_resolver_blocks_loopback_resolution() {
     use diting_wire::dns::Resolve as _;
 
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
@@ -183,7 +183,7 @@ async fn gzip_fixture() -> u16 {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // the env guard must span the fixture — that's the serialization
 async fn stealth_client_decodes_gzip_response() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let port = gzip_fixture().await;
@@ -200,7 +200,7 @@ async fn stealth_client_decodes_gzip_response() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // the env guard must span the fetch — that's the serialization
 async fn stealth_fetch_rejects_loopback() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
@@ -217,7 +217,7 @@ async fn stealth_fetch_rejects_loopback() {
 // readable at construction time.
 #[test]
 fn stealth_client_block_trackers_defaults_on_env_releases() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") };
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
@@ -277,7 +277,7 @@ async fn probe_blocklist_gate_live() {
         "the neutered document/body shape is empty — nothing executed"
     );
 
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_BLOCK_TRACKERS", "0") };
     let released = StealthHttpClient::new(Arc::new(CookieJar::new()))
@@ -295,7 +295,7 @@ async fn probe_blocklist_gate_live() {
 #[allow(clippy::await_holding_lock)] // env-lock guard spans the fixture fetch, as above
 #[tokio::test]
 async fn stealth_fetch_honors_context_private_flag() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     let (port, _heads) = head_recording_fixture().await;
@@ -322,7 +322,7 @@ async fn stealth_fetch_honors_context_private_flag() {
 #[ignore = "live network (needs a blackholed 10/8 address); run explicitly with --ignored"]
 #[allow(clippy::await_holding_lock)] // env-lock guard spans the fetch, same as above
 async fn connect_timeout_caps_syn_sent() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
@@ -355,7 +355,7 @@ async fn connect_timeout_caps_syn_sent() {
 #[allow(clippy::await_holding_lock)] // env-lock guard spans the fixture fetch, as above
 #[tokio::test]
 async fn stealth_subresource_carries_trimmed_referrer() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, heads) = head_recording_fixture().await;
@@ -509,7 +509,7 @@ async fn method_recording_fixture() -> (u16, Arc<std::sync::Mutex<Vec<String>>>)
 #[allow(clippy::await_holding_lock)] // env-lock guard spans the fixture fetch, as above
 #[tokio::test]
 async fn stealth_post_rides_method_body_and_content_type() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, log) = method_recording_fixture().await;
@@ -554,7 +554,7 @@ async fn stealth_post_rides_method_body_and_content_type() {
 #[allow(clippy::await_holding_lock)] // env-lock guard spans the fixture fetch, as above
 #[tokio::test]
 async fn stealth_post_redirect_downgrades_301_preserves_307() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, log) = method_recording_fixture().await;
@@ -629,7 +629,7 @@ async fn stealth_post_redirect_downgrades_301_preserves_307() {
 #[tokio::test]
 async fn scripted_request_headers_ride_and_credentials_gate_cookies() {
     use std::collections::HashMap;
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, log) = method_recording_fixture().await;
@@ -710,7 +710,7 @@ async fn scripted_request_headers_ride_and_credentials_gate_cookies() {
 #[allow(clippy::await_holding_lock)] // env-lock guard spans the fixture fetch, as above
 #[tokio::test]
 async fn stealth_fetch_metadata_matches_resource_class() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, log) = method_recording_fixture().await;
@@ -790,7 +790,7 @@ async fn stealth_fetch_metadata_matches_resource_class() {
 #[allow(clippy::await_holding_lock)] // env-lock guard spans the fixture fetch, as above
 #[tokio::test]
 async fn credentials_policy_gates_response_set_cookie_absorption() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, _log) = method_recording_fixture().await;
@@ -846,7 +846,7 @@ async fn credentials_policy_gates_response_set_cookie_absorption() {
 #[allow(clippy::await_holding_lock)] // env-lock guard held for the fixture fetch, as above
 #[tokio::test]
 async fn set_extra_headers_reach_the_wire() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, heads) = head_recording_fixture().await;
@@ -1071,9 +1071,7 @@ fn neutered_image_pixel_is_a_decodable_gif() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn scripted_initiator_enforces_cross_site_samesite_without_synthesizing_referer() {
-    let _guard = crate::PRIVATE_NET_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, log) = method_recording_fixture().await;

@@ -82,11 +82,12 @@ pub(super) fn poll_load_once(
     }
 }
 
-/// Convert a failed V8 `TryCatch` scope into `LoopError` (`has_terminated()`
-/// is the precise signal: the termination interrupt carries no message).
+/// Convert a failed V8 `TryCatch` scope into `LoopError` (`has_terminated()` /
+/// `is_execution_terminating()` is the precise signal: the termination
+/// interrupt carries no message).
 macro_rules! tc_to_loop_error {
     ($tc:expr) => {
-        if $tc.has_terminated() {
+        if $tc.has_terminated() || $tc.is_execution_terminating() {
             crate::vm::LoopError::Terminated
         } else {
             let msg = match $tc.message() {
@@ -296,6 +297,10 @@ pub(super) fn deliver_batch(
         v8::tc_scope!(let tc, cs);
         let f = v8::Local::new(tc, settle_fn);
         for t in batch {
+            if tc.is_execution_terminating() {
+                failure = Some(LoopError::Terminated);
+                break;
+            }
             let id = v8::Integer::new(tc, t.promise_id);
             let ok = v8::Boolean::new(tc, t.ok);
             let payload: v8::Local<v8::Value> = match &t.v8_payload {
@@ -350,6 +355,9 @@ pub(super) fn read_rejection_handler<'s>(
 }
 
 pub(super) fn set_ready_state_in(scope: &mut v8::PinScope<'_, '_>, state: &str) {
+    if scope.is_execution_terminating() {
+        return;
+    }
     v8::tc_scope!(let tc, scope);
     let global = tc.get_current_context().global(tc);
     if let (Some(k), Some(v)) = (
@@ -358,9 +366,7 @@ pub(super) fn set_ready_state_in(scope: &mut v8::PinScope<'_, '_>, state: &str) 
     ) {
         let _ = global.set(tc, k.into(), v.into());
     }
-    if tc.has_caught() && !tc.has_terminated() {
-        tc.reset();
-    }
+    crate::tc_reset_safe!(tc);
 }
 
 pub(super) fn dispatch_lifecycle_event_in(
@@ -370,18 +376,28 @@ pub(super) fn dispatch_lifecycle_event_in(
     bubbles: bool,
     cancelable: bool,
 ) {
+    if scope.is_execution_terminating() {
+        return;
+    }
     v8::tc_scope!(let tc, scope);
     let global = tc.get_current_context().global(tc);
     let Some(ev_k) = v8::String::new(tc, "Event") else {
+        crate::tc_reset_safe!(tc);
         return;
     };
     let Some(ev_ctor) = global
         .get(tc, ev_k.into())
         .and_then(|v| v.try_cast::<v8::Function>().ok())
     else {
+        crate::tc_reset_safe!(tc);
         return;
     };
+    if tc.has_terminated() || tc.is_execution_terminating() || !tc.can_continue() {
+        crate::tc_reset_safe!(tc);
+        return;
+    }
     let Some(ty_v) = v8::String::new(tc, event_type) else {
+        crate::tc_reset_safe!(tc);
         return;
     };
     let init = v8::Object::new(tc);
@@ -394,11 +410,13 @@ pub(super) fn dispatch_lifecycle_event_in(
         let _ = init.set(tc, ck.into(), cv.into());
     }
     let Some(ev) = ev_ctor.new_instance(tc, &[ty_v.into(), init.into()]) else {
-        if tc.has_caught() && !tc.has_terminated() {
-            tc.reset();
-        }
+        crate::tc_reset_safe!(tc);
         return;
     };
+    if tc.has_terminated() || tc.is_execution_terminating() || !tc.can_continue() {
+        crate::tc_reset_safe!(tc);
+        return;
+    }
     if let Some(mk) =
         v8::String::new_from_one_byte(tc, b"diting#g:markTrusted", v8::NewStringType::Internalized)
     {
@@ -410,60 +428,96 @@ pub(super) fn dispatch_lifecycle_event_in(
             let _ = mf.call(tc, global.into(), &[ev.into()]);
         }
     }
+    if tc.has_terminated() || tc.is_execution_terminating() || !tc.can_continue() {
+        crate::tc_reset_safe!(tc);
+        return;
+    }
     let target_obj = match target {
         super::LifecycleTarget::Window => Some(global),
         super::LifecycleTarget::Document => v8::String::new(tc, "document")
             .and_then(|k| global.get(tc, k.into()))
             .and_then(|v| v.try_cast::<v8::Object>().ok()),
     };
+    if tc.has_terminated() || tc.is_execution_terminating() || !tc.can_continue() {
+        crate::tc_reset_safe!(tc);
+        return;
+    }
     if let (Some(t_obj), Some(dk)) = (target_obj, v8::String::new(tc, "dispatchEvent"))
         && let Some(df) = t_obj
             .get(tc, dk.into())
             .and_then(|v| v.try_cast::<v8::Function>().ok())
+        && !tc.is_execution_terminating()
+        && tc.can_continue()
     {
         let _ = df.call(tc, t_obj.into(), &[ev.into()]);
     }
-    if tc.has_caught() && !tc.has_terminated() {
-        tc.reset();
-    }
+    crate::tc_reset_safe!(tc);
 }
 
 pub(super) fn call_global_void_in(scope: &mut v8::PinScope<'_, '_>, fn_name: &str) {
+    if scope.is_execution_terminating() {
+        return;
+    }
     v8::tc_scope!(let tc, scope);
     let global = tc.get_current_context().global(tc);
     if let Some(k) = v8::String::new(tc, fn_name)
         && let Some(f) = global
             .get(tc, k.into())
             .and_then(|v| v.try_cast::<v8::Function>().ok())
+        && !tc.is_execution_terminating()
+        && tc.can_continue()
     {
         let _ = f.call(tc, global.into(), &[]);
     }
-    if tc.has_caught() && !tc.has_terminated() {
-        tc.reset();
-    }
+    crate::tc_reset_safe!(tc);
 }
 
 pub(super) fn set_global_i32_in(scope: &mut v8::PinScope<'_, '_>, prop: &str, value: i32) {
+    if scope.is_execution_terminating() {
+        return;
+    }
     v8::tc_scope!(let tc, scope);
     let global = tc.get_current_context().global(tc);
     if let Some(k) = v8::String::new(tc, prop) {
         let v = v8::Integer::new(tc, value);
         let _ = global.set(tc, k.into(), v.into());
     }
-    if tc.has_caught() && !tc.has_terminated() {
-        tc.reset();
-    }
+    crate::tc_reset_safe!(tc);
 }
 
 pub(super) fn document_charset_in(scope: &mut v8::PinScope<'_, '_>) -> Option<String> {
+    if scope.is_execution_terminating() {
+        return None;
+    }
     v8::tc_scope!(let tc, scope);
     let global = tc.get_current_context().global(tc);
-    let dk = v8::String::new(tc, "document")?;
-    let doc = global
+    let Some(dk) = v8::String::new(tc, "document") else {
+        crate::tc_reset_safe!(tc);
+        return None;
+    };
+    let Some(doc) = global
         .get(tc, dk.into())
-        .and_then(|v| v.try_cast::<v8::Object>().ok())?;
-    let ck = v8::String::new(tc, "characterSet")?;
-    let val = doc.get(tc, ck.into())?;
+        .and_then(|v| v.try_cast::<v8::Object>().ok())
+    else {
+        crate::tc_reset_safe!(tc);
+        return None;
+    };
+    if tc.has_terminated() || tc.is_execution_terminating() || !tc.can_continue() {
+        crate::tc_reset_safe!(tc);
+        return None;
+    }
+    let Some(ck) = v8::String::new(tc, "characterSet") else {
+        crate::tc_reset_safe!(tc);
+        return None;
+    };
+    let Some(val) = doc.get(tc, ck.into()) else {
+        crate::tc_reset_safe!(tc);
+        return None;
+    };
+    if tc.has_terminated() || tc.is_execution_terminating() || !tc.can_continue() {
+        crate::tc_reset_safe!(tc);
+        return None;
+    }
     if !val.is_string() {
         return None;
     }
@@ -555,5 +609,161 @@ mod entry_hardening_tests {
             matches!(err, LoopError::TickThrew(ref msg) if msg.contains("boom")),
             "expected TickThrew(boom), got {err:?}"
         );
+    }
+
+    #[test]
+    fn native_entry_helpers_propagate_termination_without_swallowing() {
+        fn cb_terminate(
+            scope: &mut v8::PinScope<'_, '_>,
+            _args: v8::FunctionCallbackArguments<'_>,
+            _rv: v8::ReturnValue<'_, v8::Value>,
+        ) {
+            scope.terminate_execution();
+        }
+
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let f = v8::Function::new(scope, cb_terminate).unwrap();
+            let k = v8::String::new(scope, "__term").unwrap();
+            global.set(scope, k.into(), f.into());
+        });
+
+        // 1) `set_ready_state_in` must propagate termination triggered by its setter.
+        vm.eval_string(
+            r#"
+            globalThis.__afterReady = false;
+            Object.defineProperty(globalThis, '__documentReadyState__', {
+                configurable: true,
+                set() { __term(); while (true) {} globalThis.__afterReady = true; }
+            });
+            "#,
+        )
+        .unwrap();
+        let terminated = vm.with_scope(|scope| {
+            v8::tc_scope!(let outer, scope);
+            set_ready_state_in(outer, "complete");
+            outer.has_terminated() || outer.is_execution_terminating()
+        });
+        assert!(
+            terminated,
+            "set_ready_state_in must not swallow TerminateExecution"
+        );
+        vm.revive();
+        assert_eq!(
+            vm.eval_string("String(globalThis.__afterReady)").unwrap(),
+            "false"
+        );
+
+        // 2) `call_global_void_in` must propagate termination.
+        vm.eval_string(
+            r#"
+            globalThis.__afterVoid = false;
+            globalThis.__voidTerm = () => { __term(); while (true) {} globalThis.__afterVoid = true; };
+            "#,
+        )
+        .unwrap();
+        let terminated = vm.with_scope(|scope| {
+            v8::tc_scope!(let outer, scope);
+            call_global_void_in(outer, "__voidTerm");
+            outer.has_terminated() || outer.is_execution_terminating()
+        });
+        assert!(
+            terminated,
+            "call_global_void_in must not swallow TerminateExecution"
+        );
+        vm.revive();
+        assert_eq!(
+            vm.eval_string("String(globalThis.__afterVoid)").unwrap(),
+            "false"
+        );
+
+        // 3) `dispatch_lifecycle_event_in` must stop immediately if Event ctor terminates
+        //    (without calling dispatchEvent) AND propagate termination from dispatchEvent.
+        vm.eval_string(
+            r#"
+            globalThis.__dispatchCalls = 0;
+            globalThis.Event = function() { __term(); while (true) {} };
+            globalThis.dispatchEvent = () => { globalThis.__dispatchCalls++; };
+            "#,
+        )
+        .unwrap();
+        let terminated = vm.with_scope(|scope| {
+            v8::tc_scope!(let outer, scope);
+            dispatch_lifecycle_event_in(outer, LifecycleTarget::Window, "load", false, false);
+            outer.has_terminated() || outer.is_execution_terminating()
+        });
+        assert!(
+            terminated,
+            "dispatch_lifecycle_event_in must propagate termination from Event ctor"
+        );
+        vm.revive();
+        assert_eq!(
+            vm.eval_string("String(globalThis.__dispatchCalls)")
+                .unwrap(),
+            "0"
+        );
+
+        vm.eval_string(
+            r#"
+            globalThis.Event = function(t) { this.type = t; };
+            globalThis.dispatchEvent = () => { globalThis.__dispatchCalls++; __term(); while (true) {} };
+            "#,
+        )
+        .unwrap();
+        let terminated = vm.with_scope(|scope| {
+            v8::tc_scope!(let outer, scope);
+            dispatch_lifecycle_event_in(outer, LifecycleTarget::Window, "load", false, false);
+            outer.has_terminated() || outer.is_execution_terminating()
+        });
+        assert!(
+            terminated,
+            "dispatch_lifecycle_event_in must propagate termination from dispatchEvent"
+        );
+        vm.revive();
+        assert_eq!(
+            vm.eval_string("String(globalThis.__dispatchCalls)")
+                .unwrap(),
+            "1"
+        );
+
+        // 4) `set_global_i32_in` and `document_charset_in` propagate termination too.
+        vm.eval_string(
+            r#"
+            Object.defineProperty(globalThis, '__termI32', {
+                configurable: true,
+                set() { __term(); while (true) {} }
+            });
+            globalThis.document = {
+                get characterSet() { __term(); while (true) {} return 'UTF-8'; }
+            };
+            "#,
+        )
+        .unwrap();
+        let terminated_i32 = vm.with_scope(|scope| {
+            v8::tc_scope!(let outer, scope);
+            set_global_i32_in(outer, "__termI32", 7);
+            outer.has_terminated() || outer.is_execution_terminating()
+        });
+        assert!(
+            terminated_i32,
+            "set_global_i32_in must propagate termination"
+        );
+        vm.revive();
+
+        let (cs_val, terminated_cs) = vm.with_scope(|scope| {
+            v8::tc_scope!(let outer, scope);
+            let res = document_charset_in(outer);
+            (
+                res,
+                outer.has_terminated() || outer.is_execution_terminating(),
+            )
+        });
+        assert!(cs_val.is_none());
+        assert!(
+            terminated_cs,
+            "document_charset_in must propagate termination"
+        );
+        vm.revive();
     }
 }

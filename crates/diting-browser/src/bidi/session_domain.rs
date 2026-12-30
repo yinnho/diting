@@ -208,7 +208,6 @@ pub(crate) async fn handle_new(
         clients.insert(
             client_id,
             BidiClient {
-                id: client_id,
                 outbox: outbox.clone(),
                 subscriptions: HashMap::new(),
             },
@@ -216,12 +215,12 @@ pub(crate) async fn handle_new(
         guard.sessions.insert(
             sid.clone(),
             BidiSession {
-                id: sid.clone(),
                 is_standalone: true,
                 default_user_context: DEFAULT_USER_CONTEXT.to_string(),
                 user_contexts,
                 contexts: HashMap::new(),
                 context_order: Vec::new(),
+                in_flight_contexts: Default::default(),
                 clients,
                 intercepts: HashMap::new(),
                 bidi_init_scripts: HashMap::new(),
@@ -423,7 +422,6 @@ pub(crate) async fn handle_subscribe(
         ));
     }
     let new_sub = BidiSubscription {
-        id: sub_id.clone(),
         events,
         contexts: normalized_contexts,
         user_contexts,

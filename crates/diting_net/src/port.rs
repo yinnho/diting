@@ -107,7 +107,7 @@ mod tests {
     fn a_url_refused_twice_keeps_the_private_network_words_and_the_ports_kind() {
         use crate::client::validate_url;
         // The switch is process-wide: hold it off for the assertions.
-        let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: serialized test-only process env mutation.
         unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
         // Loopback is refused by the private-network policy; port 9 by the

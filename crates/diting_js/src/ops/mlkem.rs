@@ -6,6 +6,7 @@
 //! one call. What crosses back to JS is the 64-byte seed and the encoded
 //! public key.
 
+use super::crypto_boring::{cleanse_bytes, cleanse_struct, clear_err};
 use super::crypto_secret::crypto_err;
 
 const SEED: usize = 64;
@@ -18,8 +19,8 @@ fn ensure_init() {
 
 fn wipe<T>(key: &mut T) {
     // SAFETY: BoringSSL ML-KEM key structs are opaque C byte buffers whose
-    // all-zero bit pattern is valid; `key` is uniquely borrowed here.
-    unsafe { std::ptr::write_bytes(key as *mut T, 0, 1) };
+    // all-zero bit pattern is valid; `OPENSSL_cleanse` prevents dead-store elimination.
+    unsafe { cleanse_struct(key) };
 }
 
 fn zeroed_box<T>() -> Box<T> {
@@ -49,6 +50,7 @@ where
 }
 
 fn bad() -> diting_runtime::JsErrorBox {
+    clear_err();
     crypto_err("ML-KEM operation failed")
 }
 
@@ -63,7 +65,7 @@ macro_rules! kem_generate {
         wipe(&mut *sk);
         let mut out = Vec::with_capacity(SEED + $pub_len);
         out.extend_from_slice(&seed);
-        seed.fill(0);
+        cleanse_bytes(&mut seed);
         out.extend_from_slice(&encoded);
         out
     }};
@@ -113,7 +115,7 @@ macro_rules! kem_encap {
         // (32), and `pk` was successfully parsed above.
         unsafe { $encap(ct.as_mut_ptr(), shared.as_mut_ptr(), &*pk) };
         ct.extend_from_slice(&shared);
-        shared.fill(0);
+        cleanse_bytes(&mut shared);
         ct
     }};
 }
@@ -143,9 +145,12 @@ macro_rules! kem_decap {
         };
         wipe(&mut *sk);
         if ok != 1 {
+            cleanse_bytes(&mut shared);
             return Err(bad());
         }
-        shared.to_vec()
+        let out = shared.to_vec();
+        cleanse_bytes(&mut shared);
+        out
     }};
 }
 

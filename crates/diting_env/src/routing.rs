@@ -210,6 +210,7 @@ mod tests {
 
     #[test]
     fn matches_no_proxy_and_loopback() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(is_no_proxy_host("127.0.0.1"));
         assert!(is_no_proxy_host("localhost"));
         assert!(is_no_proxy_host("192.168.1.5"));
@@ -255,6 +256,7 @@ mod tests {
 
     #[test]
     fn subresource_inherits_proxy_from_learned_proxied_initiator() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let init_host = "proxied-init.invalid";
         let direct_cdn = "learned-direct-cdn.invalid";
         crate::route_table::note_proxy_win(init_host);
@@ -288,6 +290,7 @@ mod tests {
 
     #[test]
     fn no_proxy_handles_trailing_dot_localhost() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(is_no_proxy_host("localhost."));
         assert!(is_no_proxy_host("sub.localhost."));
         assert!(is_no_proxy_host("printer.local."));

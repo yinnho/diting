@@ -17,7 +17,7 @@ use crate::context_registry::BrowserContextRegistry;
 use super::envelope::BidiError;
 use super::hub::{
     BidiClientWindow, BidiContextSlot, BidiHub, BidiSession, DEFAULT_USER_CONTEXT,
-    close_bidi_session, teardown_context_slot,
+    MAX_BIDI_USER_CONTEXTS_PER_SESSION, close_bidi_session, teardown_context_slot,
 };
 
 const DEFAULT_WINDOW_WIDTH: u64 = 800;
@@ -692,8 +692,13 @@ pub(crate) async fn handle_create_user_context(
     let reg_key = format!("bidi:{sid}:{uc_id}");
 
     let mut guard = hub.lock().await;
-    if !guard.sessions.contains_key(&sid) {
+    let Some(session) = guard.sessions.get(&sid) else {
         return Err(BidiError::invalid_session_id("session not found"));
+    };
+    if session.user_contexts.len() >= MAX_BIDI_USER_CONTEXTS_PER_SESSION {
+        return Err(BidiError::unknown_error(format!(
+            "maximum user contexts per session reached ({MAX_BIDI_USER_CONTEXTS_PER_SESSION})"
+        )));
     }
     let mut iso = BrowserContextRegistry::new_isolated(
         reg_key.clone(),

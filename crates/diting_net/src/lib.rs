@@ -269,10 +269,11 @@ pub fn url_pattern_matches(pattern: &str, url: &str) -> bool {
     true
 }
 
-/// Serializes tests that read or mutate `DITING_ALLOW_PRIVATE_NETWORK`,
-/// since process env is shared across parallel test threads.
+/// Serializes all tests in `diting_net` that read or mutate process
+/// environment variables (`set_var` / `remove_var`), since process env is
+/// shared across parallel test threads.
 #[cfg(test)]
-pub(crate) static PRIVATE_NET_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Serializes tests that inspect or clear process-global connection pools
 /// (`STEALTH_POOLS` / `shared_pool::POOLS`) via [`flush_idle_pools`].

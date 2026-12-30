@@ -33,6 +33,11 @@ pub(crate) use super::lifecycle::{
 
 pub(crate) const MAX_BIDI_SESSIONS: usize = 64;
 pub(crate) const MAX_BIDI_TOTAL_CONTEXTS: usize = 48;
+/// Per-session top-level browsing-context cap (strictly below global 48 so a
+/// single session or untrusted `window.open()` loop cannot starve siblings).
+pub(crate) const MAX_BIDI_CONTEXTS_PER_SESSION: usize = 16;
+/// Per-session `browser.createUserContext` cap (including `"default"`).
+pub(crate) const MAX_BIDI_USER_CONTEXTS_PER_SESSION: usize = 64;
 pub(crate) const BIDI_OUTBOX_CAPACITY: usize = 4096;
 pub(crate) const DEFAULT_USER_CONTEXT: &str = "default";
 
@@ -60,8 +65,6 @@ pub(crate) type PendingDialogSlot = Arc<StdMutex<Option<BidiPendingDialog>>>;
 /// One subscription registered by a BiDi WebSocket client via `session.subscribe`.
 #[derive(Debug, Clone)]
 pub(crate) struct BidiSubscription {
-    #[allow(dead_code)] // Retained alongside map key for diagnostics.
-    pub id: String,
     pub events: Vec<String>,
     pub contexts: Option<Vec<String>>,
     pub user_contexts: Option<Vec<String>>,
@@ -69,8 +72,6 @@ pub(crate) struct BidiSubscription {
 
 /// One connected WebSocket client attached to a BiDi session.
 pub(crate) struct BidiClient {
-    #[allow(dead_code)] // Retained alongside map key for client diagnostics.
-    pub id: u64,
     pub outbox: mpsc::Sender<String>,
     pub subscriptions: HashMap<String, BidiSubscription>,
 }
@@ -104,14 +105,8 @@ pub(crate) struct BidiNetworkIntercept {
 pub(crate) struct BidiInitScript {
     pub id: String,
     pub engine_script_ids: HashMap<String, String>,
-    #[allow(dead_code)] // Retained registration metadata for diagnostics.
-    pub function_decl: String,
-    #[allow(dead_code)] // Retained registration metadata for diagnostics.
-    pub arguments: Vec<Value>,
     pub contexts: Option<Vec<String>>,
     pub user_contexts: Option<Vec<String>>,
-    #[allow(dead_code)] // Retained registration metadata for diagnostics.
-    pub sandbox: Option<String>,
     pub compiled_source: String,
     pub needs_priv: bool,
 }
@@ -119,22 +114,14 @@ pub(crate) struct BidiInitScript {
 /// Off-actor pending intercepted request waiting for `network.continueRequest` /
 /// `continueResponse` / `provideResponse` / `failRequest` / `continueWithAuth`.
 pub(crate) struct BidiPendingFetch {
-    #[allow(dead_code)] // Retained alongside map key for diagnostics.
-    pub request_id: String,
     pub context_id: String,
     pub phase: String,
-    #[allow(dead_code)] // Matched intercept ids recorded at pause time.
-    pub intercepts: Vec<String>,
     pub request: diting::diting_net::InterceptedRequest,
 }
 
 /// Off-actor pending JavaScript dialog waiting for `browsingContext.handleUserPrompt`.
 pub(crate) struct BidiPendingDialog {
     pub kind: String,
-    #[allow(dead_code)] // Dialog text recorded at pause time.
-    pub message: String,
-    #[allow(dead_code)] // Prompt default value recorded at pause time.
-    pub default_prompt: String,
     pub resolver: std::sync::mpsc::SyncSender<(bool, Option<String>)>,
 }
 
@@ -178,15 +165,8 @@ pub(crate) struct BidiDataCollector {
 #[derive(Debug, Clone)]
 pub(crate) struct BidiCollectedBody {
     pub collector_ids: Vec<String>,
-    #[allow(dead_code)] // Retained provenance metadata for diagnostics.
-    pub context_id: String,
-    #[allow(dead_code)] // Retained provenance metadata for diagnostics.
     pub user_context: String,
-    #[allow(dead_code)] // Retained alongside map key for diagnostics.
-    pub data_type: String,
     pub body: Vec<u8>,
-    #[allow(dead_code)] // Retained encoding classification metadata.
-    pub is_utf8: bool,
 }
 
 /// Extensible per-session state for BiDi domains (child frames, client windows,
@@ -305,14 +285,8 @@ pub(crate) struct BidiContextRef {
     pub engine_session: String,
     pub user_context: String,
     pub url: String,
-    #[allow(dead_code)] // Snapshot field retained for context handle completeness.
-    pub title: String,
-    #[allow(dead_code)] // Snapshot field retained for context handle completeness.
-    pub realm_id: String,
     pub nav_commit_in_flight: Arc<watch::Sender<bool>>,
     pub nav_barrier: Arc<Notify>,
-    #[allow(dead_code)] // Snapshot field retained for off-actor fetch access.
-    pub pending_fetches: Arc<StdMutex<HashMap<String, BidiPendingFetch>>>,
     pub pending_dialog: Arc<StdMutex<Option<BidiPendingDialog>>>,
 }
 
@@ -331,8 +305,6 @@ pub(crate) struct BidiTargetRef {
 /// One WebDriver BiDi session (either standalone via `session.new` or upgraded
 /// from Classic `POST /session` with `webSocketUrl: true`).
 pub(crate) struct BidiSession {
-    #[allow(dead_code)] // Retained alongside map key for diagnostics.
-    pub id: String,
     pub is_standalone: bool,
     pub default_user_context: String,
     /// BiDi `userContext` id -> key in `BidiHubState::contexts_reg`.
@@ -340,6 +312,8 @@ pub(crate) struct BidiSession {
     /// BiDi `context` id (== Classic window handle) -> context slot.
     pub contexts: HashMap<String, BidiContextSlot>,
     pub context_order: Vec<String>,
+    /// Concurrent top-level context creations in flight for this session.
+    pub in_flight_contexts: Arc<AtomicUsize>,
     pub clients: HashMap<u64, BidiClient>,
     pub intercepts: HashMap<String, BidiNetworkIntercept>,
     pub bidi_init_scripts: HashMap<String, BidiInitScript>,
@@ -432,6 +406,7 @@ impl BidiHubState {
 pub(crate) struct BidiQuotaGuard {
     sessions: Option<Arc<AtomicUsize>>,
     contexts: Arc<AtomicUsize>,
+    session_contexts: Option<Arc<AtomicUsize>>,
 }
 
 impl BidiQuotaGuard {
@@ -453,10 +428,23 @@ impl BidiQuotaGuard {
         Ok(Self {
             sessions: Some(Arc::clone(&guard.in_flight_sessions)),
             contexts: Arc::clone(&guard.in_flight_contexts),
+            session_contexts: None,
         })
     }
 
-    pub(crate) fn reserve_context(guard: &BidiHubState) -> Result<Self, BidiError> {
+    pub(crate) fn reserve_context(
+        guard: &BidiHubState,
+        session: &BidiSession,
+    ) -> Result<Self, BidiError> {
+        let cur_session_contexts = session
+            .contexts
+            .len()
+            .saturating_add(session.in_flight_contexts.load(Ordering::Acquire));
+        if cur_session_contexts >= MAX_BIDI_CONTEXTS_PER_SESSION {
+            return Err(BidiError::unknown_error(format!(
+                "maximum WebDriver BiDi browsing contexts per session reached ({MAX_BIDI_CONTEXTS_PER_SESSION})"
+            )));
+        }
         let cur_contexts = guard
             .total_contexts()
             .saturating_add(guard.in_flight_contexts.load(Ordering::Acquire));
@@ -466,9 +454,11 @@ impl BidiQuotaGuard {
             ));
         }
         guard.in_flight_contexts.fetch_add(1, Ordering::AcqRel);
+        session.in_flight_contexts.fetch_add(1, Ordering::AcqRel);
         Ok(Self {
             sessions: None,
             contexts: Arc::clone(&guard.in_flight_contexts),
+            session_contexts: Some(Arc::clone(&session.in_flight_contexts)),
         })
     }
 }
@@ -477,6 +467,9 @@ impl Drop for BidiQuotaGuard {
     fn drop(&mut self) {
         if let Some(ref s) = self.sessions {
             s.fetch_sub(1, Ordering::AcqRel);
+        }
+        if let Some(ref sc) = self.session_contexts {
+            sc.fetch_sub(1, Ordering::AcqRel);
         }
         self.contexts.fetch_sub(1, Ordering::AcqRel);
     }

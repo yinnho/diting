@@ -1114,20 +1114,24 @@ impl DomTree {
             return false;
         }
         let mut inner = self.inner.borrow_mut();
-        if (!inner.shadow_roots.is_empty()
-            && (inner.shadow_roots_by_host.contains_key(&parent_id)
-                || inner.shadow_roots.contains_key(&parent_id)
-                || inner.shadow_roots.contains_key(&frag_id)))
+        if !super::dirty_bits::is_live_slot(&inner, parent_id)
+            || !super::dirty_bits::is_live_slot(&inner, frag_id)
+            || (!inner.shadow_roots.is_empty()
+                && (inner.shadow_roots_by_host.contains_key(&parent_id)
+                    || inner.shadow_roots.contains_key(&parent_id)
+                    || inner.shadow_roots.contains_key(&frag_id)))
             || (!inner.template_hosts_by_contents.is_empty()
                 && inner.template_hosts_by_contents.contains_key(&frag_id))
-            || inner.generations.get(parent_id.index()).copied() != Some(parent_id.generation())
-            || inner.generations.get(frag_id.index()).copied() != Some(frag_id.generation())
+            || Self::would_create_host_including_cycle(&inner, parent_id, frag_id)
         {
             return false;
         }
         let (first_kid, last_kid, moved_count) =
             match inner.nodes.get(frag_id.index()).and_then(|n| n.as_ref()) {
-                Some(f) if matches!(f.data, super::NodeData::DocumentFragment) => {
+                Some(f)
+                    if matches!(f.data, super::NodeData::DocumentFragment)
+                        && f.parent.is_none() =>
+                {
                     (f.first_child, f.last_child, f.child_count)
                 }
                 _ => return false,

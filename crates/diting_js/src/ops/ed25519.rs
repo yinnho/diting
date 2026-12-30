@@ -4,7 +4,7 @@
 
 use diting_ops::diting_op;
 
-use super::crypto_boring::{self, BigNum, BnCtx, check_ok, clear_err, ensure_init};
+use super::crypto_boring::{self, BigNum, BnCtx, check_ok, cleanse_bytes, clear_err, ensure_init};
 use super::crypto_secret::crypto_err;
 
 /// All 7 possible 255-bit little-endian y-coordinates (5 canonical + 2 non-canonical)
@@ -147,7 +147,7 @@ fn seed_bytes(seed: &[u8]) -> Result<[u8; 32], diting_runtime::JsErrorBox> {
 pub(crate) fn op_subtle_ed25519_public(
     #[buffer] seed: &[u8],
 ) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
-    let seed = seed_bytes(seed)?;
+    let mut seed = seed_bytes(seed)?;
     ensure_init();
     let (mut pub_key, mut priv_key) = ([0u8; 32], [0u8; 64]);
     // SAFETY: exact fixed-size buffers required by BoringSSL.
@@ -158,7 +158,8 @@ pub(crate) fn op_subtle_ed25519_public(
             seed.as_ptr(),
         );
     }
-    priv_key.fill(0);
+    cleanse_bytes(&mut priv_key);
+    cleanse_bytes(&mut seed);
     Ok(pub_key.to_vec())
 }
 
@@ -177,7 +178,7 @@ pub(crate) fn op_subtle_ed25519_sign(
     #[buffer] seed: &[u8],
     #[buffer] data: &[u8],
 ) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
-    let seed = seed_bytes(seed)?;
+    let mut seed = seed_bytes(seed)?;
     ensure_init();
     let (mut pub_key, mut priv_key, mut sig) = ([0u8; 32], [0u8; 64], [0u8; 64]);
     // SAFETY: fixed-size buffers match BoringSSL's `ED25519_*` contract.
@@ -194,7 +195,8 @@ pub(crate) fn op_subtle_ed25519_sign(
             priv_key.as_ptr(),
         )
     };
-    priv_key.fill(0);
+    cleanse_bytes(&mut priv_key);
+    cleanse_bytes(&mut seed);
     check_ok(ok).ok_or_else(|| crypto_err("Ed25519 sign failed"))?;
     Ok(sig.to_vec())
 }
@@ -236,10 +238,12 @@ pub(crate) fn op_subtle_ed25519_verify(
 pub(crate) fn op_subtle_x25519_public(
     #[buffer] secret: &[u8],
 ) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
-    let sk: [u8; 32] = secret
+    let mut sk: [u8; 32] = secret
         .try_into()
         .map_err(|_| crypto_err("X25519 secret must be 32 bytes"))?;
-    Ok(crypto_boring::x25519_public(&sk).to_vec())
+    let pk = crypto_boring::x25519_public(&sk).to_vec();
+    cleanse_bytes(&mut sk);
+    Ok(pk)
 }
 
 /// X25519 shared secret (32 bytes) per RFC 7748 §6.1 / WebCrypto §27.5;
@@ -250,13 +254,15 @@ pub(crate) fn op_subtle_x25519_derive(
     #[buffer] secret: &[u8],
     #[buffer] peer_public: &[u8],
 ) -> Result<Vec<u8>, diting_runtime::JsErrorBox> {
-    let sk: [u8; 32] = secret
+    let mut sk: [u8; 32] = secret
         .try_into()
         .map_err(|_| crypto_err("X25519 secret must be 32 bytes"))?;
     let pk: [u8; 32] = peer_public
         .try_into()
         .map_err(|_| crypto_err("X25519 public key must be 32 bytes"))?;
-    crypto_boring::x25519_derive(&sk, &pk)
+    let derived = crypto_boring::x25519_derive(&sk, &pk);
+    cleanse_bytes(&mut sk);
+    derived
         .map(|s| s.to_vec())
         .ok_or_else(|| crypto_err("The X25519 shared secret is all zeros"))
 }

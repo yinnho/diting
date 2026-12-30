@@ -23,9 +23,10 @@ use super::super::browsing_context_frames::{
 use super::super::envelope::BidiError;
 use super::super::hub::{
     BidiClientWindow, BidiContextRef, BidiEngineCancelGuard, BidiHub, BidiQuotaGuard,
-    MAX_BIDI_TOTAL_CONTEXTS, build_armed_context_slot, child_realm_info_json_hub,
-    emit_console_calls, emit_event_locked, install_bidi_init_script_on_context, new_context_id,
-    new_realm_id, now_millis, realm_info_json, resolve_context, teardown_context_slot,
+    MAX_BIDI_CONTEXTS_PER_SESSION, MAX_BIDI_TOTAL_CONTEXTS, build_armed_context_slot,
+    child_realm_info_json_hub, emit_console_calls, emit_event_locked,
+    install_bidi_init_script_on_context, new_context_id, new_realm_id, now_millis, realm_info_json,
+    resolve_context, teardown_context_slot,
 };
 use super::super::remote_value::BIDI_SERIALIZE_HELPER_JS;
 #[cfg(feature = "screenshot")]
@@ -73,7 +74,7 @@ pub(super) async fn create_bidi_context_ex(
                 "missing context registry entry: {user_context}"
             ))
         })?;
-        let quota = BidiQuotaGuard::reserve_context(&guard)?;
+        let quota = BidiQuotaGuard::reserve_context(&guard, session)?;
         let init_scripts: Vec<(String, String, bool)> = session
             .bidi_init_scripts
             .values()
@@ -224,65 +225,77 @@ pub(super) async fn create_bidi_context_ex(
                 Vec::new(),
             )
         } else if let Some(session) = guard.sessions.get_mut(sid) {
-            let _ = engine_guard.disarm();
-            let mut demotes = Vec::new();
-            if !background {
-                for other in session.contexts.values_mut() {
-                    other.meta.active = false;
-                    demotes.push((other.engine_session.clone(), effective_cw(other) == cw));
-                }
-                for w in session.extras.client_windows.values_mut() {
-                    w.active = false;
-                }
-            }
-            if let Some(w) = session.extras.client_windows.get_mut(&cw) {
-                if !background {
-                    w.active = true;
-                }
+            if session.contexts.len() >= MAX_BIDI_CONTEXTS_PER_SESSION {
+                (
+                    Some((
+                        slot,
+                        BidiError::unknown_error(format!(
+                            "maximum WebDriver BiDi browsing contexts per session reached ({MAX_BIDI_CONTEXTS_PER_SESSION})"
+                        )),
+                    )),
+                    Vec::new(),
+                )
             } else {
-                session.extras.client_windows.insert(
-                    cw.clone(),
-                    BidiClientWindow {
-                        id: cw.clone(),
-                        active: !background,
-                        state: "normal".to_string(),
-                        x: 0,
-                        y: 0,
-                        width: 1280,
-                        height: 720,
-                    },
-                );
-                session.extras.client_window_order.push(cw.clone());
-            }
-            let info = json!({
-                "context": slot.context_id, "url": slot.url, "userContext": slot.user_context,
-                "parent": Value::Null, "children": Value::Null, "originalOpener": Value::Null,
-                "clientWindow": cw, "hasPlannedNavigation": false,
-            });
-            let r_info = realm_info_json(&slot, None);
-            let uc = slot.user_context.clone();
-            session.contexts.insert(context_id.clone(), slot);
-            session.context_order.push(context_id.clone());
-            for (sc_id, eng_sc_id) in installed_scripts {
-                if let Some(sc) = session.bidi_init_scripts.get_mut(&sc_id) {
-                    sc.engine_script_ids.insert(context_id.clone(), eng_sc_id);
+                let _ = engine_guard.disarm();
+                let mut demotes = Vec::new();
+                if !background {
+                    for other in session.contexts.values_mut() {
+                        other.meta.active = false;
+                        demotes.push((other.engine_session.clone(), effective_cw(other) == cw));
+                    }
+                    for w in session.extras.client_windows.values_mut() {
+                        w.active = false;
+                    }
                 }
+                if let Some(w) = session.extras.client_windows.get_mut(&cw) {
+                    if !background {
+                        w.active = true;
+                    }
+                } else {
+                    session.extras.client_windows.insert(
+                        cw.clone(),
+                        BidiClientWindow {
+                            id: cw.clone(),
+                            active: !background,
+                            state: "normal".to_string(),
+                            x: 0,
+                            y: 0,
+                            width: 1280,
+                            height: 720,
+                        },
+                    );
+                    session.extras.client_window_order.push(cw.clone());
+                }
+                let info = json!({
+                    "context": slot.context_id, "url": slot.url, "userContext": slot.user_context,
+                    "parent": Value::Null, "children": Value::Null, "originalOpener": Value::Null,
+                    "clientWindow": cw, "hasPlannedNavigation": false,
+                });
+                let r_info = realm_info_json(&slot, None);
+                let uc = slot.user_context.clone();
+                session.contexts.insert(context_id.clone(), slot);
+                session.context_order.push(context_id.clone());
+                for (sc_id, eng_sc_id) in installed_scripts {
+                    if let Some(sc) = session.bidi_init_scripts.get_mut(&sc_id) {
+                        sc.engine_script_ids.insert(context_id.clone(), eng_sc_id);
+                    }
+                }
+                emit_event_locked(
+                    session,
+                    Some(&context_id),
+                    Some(&uc),
+                    "browsingContext.contextCreated",
+                    info,
+                );
+                emit_event_locked(
+                    session,
+                    Some(&context_id),
+                    Some(&uc),
+                    "script.realmCreated",
+                    r_info,
+                );
+                (None, demotes)
             }
-            emit_event_locked(
-                session,
-                Some(&context_id),
-                Some(&uc),
-                "browsingContext.contextCreated",
-                info,
-            );
-            emit_event_locked(
-                session,
-                Some(&context_id),
-                Some(&uc),
-                "script.realmCreated",
-                r_info,
-            );
-            (None, demotes)
         } else {
             (Some((slot, no_sess())), Vec::new())
         }

@@ -21,17 +21,6 @@ if (__c) {
     __c.wdReg.__bidiEmit = __c.mintEventEmitter();
   }
 }
-if (!(globalThis.__diting_bidi_handles instanceof Map)) {
-  var __m = new Map();
-  __m.__next = 1;
-  try {
-    Object.defineProperty(globalThis, '__diting_bidi_handles', {
-      value: __m, writable: true, enumerable: false, configurable: true
-    });
-  } catch (e) {
-    globalThis.__diting_bidi_handles = __m;
-  }
-}
 if (!__c || !__c.wdReg || __c.wdReg.__bidiBooted) return;
 var __wd = __c.wdReg;
 __wd.__bidiBooted = true;
@@ -223,12 +212,10 @@ __B.reportError = _ReportError;
 __B.proxies = _proxies;
 __wd.__bidiBuiltins = __B;
 
-var __hMaps = _OCreate(null);
-__wd.__bidiHandleMaps = __hMaps;
-__wd.__bidiHandleSeq = 1;
+var __hMaps = __wd.__bidiHandleMaps || (__wd.__bidiHandleMaps = _OCreate(null));
+if (typeof __wd.__bidiHandleSeq !== 'number') __wd.__bidiHandleSeq = 1;
 function __getRealmHandles(bucket) {
   var key = bucket || '__main__';
-  if (key === '__main__') return globalThis.__diting_bidi_handles;
   var m = __hMaps[key];
   if (!m) { m = new _Map(); __hMaps[key] = m; }
   return m;
@@ -1284,19 +1271,17 @@ pub(crate) const BIDI_SERIALIZE_HELPER_JS: &str = r#"
 var __bidiC = globalThis.__diting_cdp;
 var __bidiWd = (__bidiC && __bidiC.wdReg) || (__bidiC && (__bidiC.wdReg = { next: 1, map: Object.create(null), rev: new WeakMap() })) || { next: 1, map: Object.create(null), rev: new WeakMap() };
 function __bidiHandles(bucket) {
+  var key = bucket || '__main__';
   if (__bidiWd && typeof __bidiWd.__bidiGetRealmHandles === 'function') {
-    return __bidiWd.__bidiGetRealmHandles(bucket || '__main__');
+    return __bidiWd.__bidiGetRealmHandles(key);
   }
-  if (!(globalThis.__diting_bidi_handles instanceof Map)) {
-    var m = new Map();
-    m.__next = 1;
-    try {
-      Object.defineProperty(globalThis, '__diting_bidi_handles', { value: m, writable: true, enumerable: false, configurable: true });
-    } catch (e) {
-      globalThis.__diting_bidi_handles = m;
-    }
+  var maps = __bidiWd.__bidiHandleMaps || (__bidiWd.__bidiHandleMaps = Object.create(null));
+  var m = maps[key];
+  if (!m) {
+    m = new Map();
+    maps[key] = m;
   }
-  return globalThis.__diting_bidi_handles;
+  return m;
 }
 function __bidiRegNode(el) {
   if (__bidiWd && typeof __bidiWd.__bidiRegNode === 'function') return __bidiWd.__bidiRegNode(el);
@@ -1325,8 +1310,8 @@ function __bidiAllocHandle(v, bucket) {
     return __bidiWd.__bidiAllocHandle(v, bucket || '__main__');
   }
   var m = __bidiHandles(bucket);
-  var seq = m.__next || 1;
-  m.__next = seq + 1;
+  var seq = (typeof __bidiWd.__bidiHandleSeq === 'number') ? __bidiWd.__bidiHandleSeq : 1;
+  __bidiWd.__bidiHandleSeq = seq + 1;
   var id = 'bh-' + seq;
   m.set(id, v);
   return id;

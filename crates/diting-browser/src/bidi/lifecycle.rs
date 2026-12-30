@@ -16,9 +16,9 @@ use super::envelope::BidiError;
 use super::hub::{
     BidiChildFrame, BidiContextRef, BidiContextSlot, BidiEngineCancelGuard, BidiHub,
     BidiPendingDialog, BidiPendingFetch, BidiQuotaGuard, BidiSession, BidiTargetRef,
-    MAX_BIDI_TOTAL_CONTEXTS, context_info_json, context_info_with_children,
-    emit_and_buffer_log_locked, emit_event_locked, new_context_id, new_realm_id, now_millis,
-    realm_info_json,
+    MAX_BIDI_CONTEXTS_PER_SESSION, MAX_BIDI_TOTAL_CONTEXTS, context_info_json,
+    context_info_with_children, emit_and_buffer_log_locked, emit_event_locked, new_context_id,
+    new_realm_id, now_millis, realm_info_json,
 };
 use super::remote_value::{BIDI_CHANNEL_PREFIX, BIDI_EV_PREFIX, bidi_bootstrap_script};
 
@@ -33,15 +33,9 @@ pub(crate) async fn resolve_context(
         .sessions
         .get(sid)
         .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
-    let (slot, frame_id, effective_ctx_id, effective_url, effective_realm) =
+    let (slot, frame_id, effective_ctx_id, effective_url) =
         if let Some(slot) = session.contexts.get(context_id) {
-            (
-                slot,
-                None,
-                slot.context_id.clone(),
-                slot.url.clone(),
-                slot.realm_id.clone(),
-            )
+            (slot, None, slot.context_id.clone(), slot.url.clone())
         } else if let Some(child) = session.extras.child_frames.get(context_id) {
             let slot = session.contexts.get(&child.top_context_id).ok_or_else(|| {
                 BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
@@ -51,7 +45,6 @@ pub(crate) async fn resolve_context(
                 Some(child.frame_id.clone()),
                 child.frame_id.clone(),
                 child.url.clone(),
-                child.realm_id.clone(),
             )
         } else {
             return Err(BidiError::no_such_frame(format!(
@@ -65,11 +58,8 @@ pub(crate) async fn resolve_context(
         engine_session: slot.engine_session.clone(),
         user_context: slot.user_context.clone(),
         url: effective_url,
-        title: slot.title.clone(),
-        realm_id: effective_realm,
         nav_commit_in_flight: Arc::clone(&slot.nav_commit_in_flight),
         nav_barrier: Arc::clone(&slot.nav_barrier),
-        pending_fetches: Arc::clone(&slot.pending_fetches),
         pending_dialog: Arc::clone(&slot.pending_dialog),
     })
 }
@@ -779,7 +769,7 @@ pub(crate) async fn create_bidi_context(
                 "missing context registry entry: {user_context}"
             ))
         })?;
-        let quota = BidiQuotaGuard::reserve_context(&guard)?;
+        let quota = BidiQuotaGuard::reserve_context(&guard, session)?;
         let init_scripts: Vec<(String, String, bool)> = session
             .bidi_init_scripts
             .values()
@@ -890,32 +880,41 @@ pub(crate) async fn create_bidi_context(
                 BidiError::unknown_error("maximum WebDriver BiDi browsing contexts reached"),
             ))
         } else if let Some(session) = guard.sessions.get_mut(sid) {
-            let _ = engine_guard.disarm();
-            let info = context_info_json(&slot);
-            let r_info = realm_info_json(&slot, None);
-            let uc = slot.user_context.clone();
-            session.contexts.insert(context_id.clone(), slot);
-            session.context_order.push(context_id.clone());
-            for (sc_id, eng_sc_id) in installed_scripts {
-                if let Some(sc) = session.bidi_init_scripts.get_mut(&sc_id) {
-                    sc.engine_script_ids.insert(context_id.clone(), eng_sc_id);
+            if session.contexts.len() >= MAX_BIDI_CONTEXTS_PER_SESSION {
+                Some((
+                    slot,
+                    BidiError::unknown_error(format!(
+                        "maximum WebDriver BiDi browsing contexts per session reached ({MAX_BIDI_CONTEXTS_PER_SESSION})"
+                    )),
+                ))
+            } else {
+                let _ = engine_guard.disarm();
+                let info = context_info_json(&slot);
+                let r_info = realm_info_json(&slot, None);
+                let uc = slot.user_context.clone();
+                session.contexts.insert(context_id.clone(), slot);
+                session.context_order.push(context_id.clone());
+                for (sc_id, eng_sc_id) in installed_scripts {
+                    if let Some(sc) = session.bidi_init_scripts.get_mut(&sc_id) {
+                        sc.engine_script_ids.insert(context_id.clone(), eng_sc_id);
+                    }
                 }
+                emit_event_locked(
+                    session,
+                    Some(&context_id),
+                    Some(&uc),
+                    "browsingContext.contextCreated",
+                    info,
+                );
+                emit_event_locked(
+                    session,
+                    Some(&context_id),
+                    Some(&uc),
+                    "script.realmCreated",
+                    r_info,
+                );
+                None
             }
-            emit_event_locked(
-                session,
-                Some(&context_id),
-                Some(&uc),
-                "browsingContext.contextCreated",
-                info,
-            );
-            emit_event_locked(
-                session,
-                Some(&context_id),
-                Some(&uc),
-                "script.realmCreated",
-                r_info,
-            );
-            None
         } else {
             Some((slot, BidiError::invalid_session_id("session not found")))
         }

@@ -94,6 +94,14 @@ impl ChildKind<'_> {
     }
 }
 
+/// True iff every byte in `s` is CSS ASCII whitespace (`SP`, `HT`, `LF`, `CR`, `FF`).
+/// Preserves non-ASCII characters such as `&nbsp;` (`U+00A0`), which `str::trim()` strips.
+#[inline]
+fn is_css_ascii_whitespace(s: &str) -> bool {
+    s.bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
+}
+
 pub(crate) fn classify_child<'a, S: StyleLookup>(
     tree: &DomTree,
     child: NodeId,
@@ -110,7 +118,7 @@ pub(crate) fn classify_child<'a, S: StyleLookup>(
     if n.is_text() {
         let raw = n.text_content_of_text_node().unwrap_or("");
         let style = styles.get_style(&child);
-        if skip_empty_ws && style.is_none() && raw.trim().is_empty() {
+        if skip_empty_ws && style.is_none() && is_css_ascii_whitespace(raw) {
             let next_flushes = match next_child {
                 None => true,
                 Some(nc) => view.get(nc).is_some_and(|nn| {
@@ -309,7 +317,7 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
         };
         let has_break_marker =
             matches!(owner, RunOwner::Element { .. }) && text.contains('\u{2028}');
-        if text.trim().is_empty() && !has_break_marker && !preserves_ws {
+        if is_css_ascii_whitespace(&text) && !has_break_marker && !preserves_ws {
             return;
         }
         let (fs, bold, color, lh, deco, vs, mono, wsp, sc, han) =
@@ -491,5 +499,35 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
             run_wrappers.insert(wrapper);
             direct.push(wrapper);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn classify_child_preserves_nbsp_and_skips_css_ascii_whitespace() {
+        let tree = diting_dom::parse_html("<div>&nbsp;</div>");
+        let div = tree.query_selector("div").unwrap().unwrap();
+        let nbsp_node = tree.children(div)[0];
+        let styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
+
+        let ck = classify_child(&tree, nbsp_node, &styles, true, false, None);
+        assert!(
+            ck.is_text,
+            "&nbsp; (U+00A0) must not be stripped as whitespace"
+        );
+        assert_eq!(ck.text.as_deref(), Some("\u{00A0}"));
+
+        // Pure CSS ASCII whitespace before end-of-container is still skipped.
+        let ws_tree = diting_dom::parse_html("<div> \t\n\r\x0C </div>");
+        let ws_div = ws_tree.query_selector("div").unwrap().unwrap();
+        let ws_node = ws_tree.children(ws_div)[0];
+        let ws_ck = classify_child(&ws_tree, ws_node, &styles, true, false, None);
+        assert!(!ws_ck.is_text);
+        assert!(ws_ck.text.is_none());
+        assert_eq!(ws_ck.display, Some(CssDisplay::None));
     }
 }

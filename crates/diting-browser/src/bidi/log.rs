@@ -893,12 +893,12 @@ mod tests {
     fn internal_dom_envelopes_parse_popup_close_file_dialog_and_cookie() {
         use super::super::popup::BidiAsyncAction;
         let mut session = BidiSession {
-            id: "s1".to_string(),
             is_standalone: true,
             default_user_context: "default".to_string(),
             user_contexts: Default::default(),
             contexts: Default::default(),
             context_order: Vec::new(),
+            in_flight_contexts: Default::default(),
             clients: Default::default(),
             intercepts: Default::default(),
             bidi_init_scripts: Default::default(),

@@ -812,12 +812,12 @@ mod tests {
         guard.sessions.insert(
             sid.to_string(),
             BidiSession {
-                id: sid.to_string(),
                 is_standalone: true,
                 default_user_context: DEFAULT_USER_CONTEXT.to_string(),
                 user_contexts,
                 contexts,
                 context_order: vec!["c1".to_string(), "c2".to_string()],
+                in_flight_contexts: Default::default(),
                 clients: HashMap::new(),
                 intercepts: HashMap::new(),
                 bidi_init_scripts: HashMap::new(),

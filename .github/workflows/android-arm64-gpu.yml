@@ -36,7 +36,12 @@ permissions:
 
 env:
   RUSTY_V8_TAG: v158.1.0
+  # Official SHA-256 digests from denoland/rusty_v8 v158.1.0 GitHub release metadata.
+  RUSTY_V8_LINUX_ARM64_LIB_SHA256: cba08428385cbcd7f62e0ebd47646a65656372d6e762356f7212cb0d5dfafbe7
+  RUSTY_V8_LINUX_ARM64_BINDING_SHA256: b983a214c4ae807bb3cf733ac77f252c2c21f00ec32fd145036dc429db21021f
   ANDROID_NDK_VER: r27c
+  # Verified SHA-256 for android-ndk-r27c-linux.zip (size 663987688, official SHA-1 090e8083a715fdb1a3e402d0763c388abb03fb4e).
+  ANDROID_NDK_LINUX_SHA256: 59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc
 
 jobs:
   build-rusty-v8-android:
@@ -60,7 +65,7 @@ jobs:
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
             | gpg --dearmor \
             | sudo tee /etc/apt/trusted.gpg.d/llvm-snapshot.gpg >/dev/null
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+          echo "deb [signed-by=/etc/apt/trusted.gpg.d/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-21.list >/dev/null
           sudo apt-get update
           sudo apt-get install -yq --no-install-suggests --no-install-recommends \
@@ -89,6 +94,7 @@ jobs:
           mkdir -p third_party/android_toolchain
           curl -fL --retry 5 -o /tmp/ndk.zip \
             "https://dl.google.com/android/repository/android-ndk-${{ env.ANDROID_NDK_VER }}-linux.zip"
+          echo "${{ env.ANDROID_NDK_LINUX_SHA256 }}  /tmp/ndk.zip" | sha256sum -c -
           unzip -q /tmp/ndk.zip -d third_party/android_toolchain
           mv "third_party/android_toolchain/android-ndk-${{ env.ANDROID_NDK_VER }}" \
             third_party/android_toolchain/ndk
@@ -239,6 +245,10 @@ jobs:
             "${BASE}/librusty_v8_release_aarch64-unknown-linux-gnu.a.gz"
           curl -fL --retry 5 -o /tmp/rusty-v8-dir/src_binding_release_aarch64-unknown-linux-gnu.rs \
             "${BASE}/src_binding_release_aarch64-unknown-linux-gnu.rs"
+          printf '%s  %s\n' \
+            "${{ env.RUSTY_V8_LINUX_ARM64_LIB_SHA256 }}" "/tmp/rusty-v8-dir/librusty_v8_release_aarch64-unknown-linux-gnu.a.gz" \
+            "${{ env.RUSTY_V8_LINUX_ARM64_BINDING_SHA256 }}" "/tmp/rusty-v8-dir/src_binding_release_aarch64-unknown-linux-gnu.rs" \
+            | sha256sum -c -
           ls -lh /tmp/rusty-v8-dir
 
       - name: Install Android NDK ${{ env.ANDROID_NDK_VER }} sysroot with native ARM64 clang-18 wrappers
@@ -248,6 +258,7 @@ jobs:
           NDK_ROOT="/tmp/android-ndk-${{ env.ANDROID_NDK_VER }}"
           curl -fL --retry 5 -o /tmp/ndk.zip \
             "https://dl.google.com/android/repository/android-ndk-${{ env.ANDROID_NDK_VER }}-linux.zip"
+          echo "${{ env.ANDROID_NDK_LINUX_SHA256 }}  /tmp/ndk.zip" | sha256sum -c -
           unzip -q /tmp/ndk.zip -d /tmp \
             "android-ndk-${{ env.ANDROID_NDK_VER }}/build/cmake/*" \
             "android-ndk-${{ env.ANDROID_NDK_VER }}/source.properties" \

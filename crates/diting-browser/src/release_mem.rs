@@ -65,6 +65,10 @@ unsafe extern "C" {
 
 /// Prefix of Apple's ABI-frozen `struct malloc_introspection_t` through
 /// `reinit_lock` (`<malloc/malloc.h>`, version >= 9).
+///
+/// `reinit_lock` is modeled as `AtomicPtr<c_void>` (layout-identical to a C
+/// function pointer) so concurrent `configure_allocator()` and `pthread_atfork`
+/// callers patch it via lock-free atomic CAS without data races.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct MacosMallocIntrospection {
@@ -81,8 +85,20 @@ struct MacosMallocIntrospection {
     disable_discharge_checking: *const std::ffi::c_void,
     discharge: *const std::ffi::c_void,
     enumerate_discharged_pointers: *const std::ffi::c_void,
-    reinit_lock: *const std::ffi::c_void,
+    reinit_lock: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
 }
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(
+        std::mem::size_of::<std::sync::atomic::AtomicPtr<std::ffi::c_void>>()
+            == std::mem::size_of::<*const std::ffi::c_void>()
+    );
+    assert!(
+        std::mem::align_of::<std::sync::atomic::AtomicPtr<std::ffi::c_void>>()
+            == std::mem::align_of::<*const std::ffi::c_void>()
+    );
+};
 
 /// Prefix of Apple's ABI-frozen `struct _malloc_zone_t` through `version`
 /// (`<malloc/malloc.h>`).
@@ -123,14 +139,59 @@ struct MacosMallocZone {
 /// so the module initializer registers a lightweight `pthread_atfork` `prepare`
 /// hook that patches the zone before the first `fork()` (before
 /// `_malloc_fork_child` ever runs), while [`configure_allocator`] also patches
-/// eagerly at daemon boot. Both paths share an `AtomicBool` fast path.
+/// eagerly at daemon boot. Both paths synchronize lock-free via `AtomicPtr`
+/// CAS (`AcqRel`/`Acquire` on `mi_introspect.reinit_lock` and `Release`/`Acquire`
+/// on `MIMALLOC_REINIT_LOCK`), avoiding data races and `pthread_atfork` deadlocks.
 #[cfg(target_os = "macos")]
-static MIMALLOC_ZONE_PATCHED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static MIMALLOC_REINIT_LOCK: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Atomically install `introspect->force_unlock` into `introspect->reinit_lock`
+/// if it is still `NULL`, returning the non-null function pointer observed or
+/// published (`NULL` only if both pointers are `NULL`).
+///
+/// # Safety
+/// `introspect` must be a valid, aligned pointer to a live
+/// `MacosMallocIntrospection` whose `reinit_lock` slot resides in writable
+/// memory.
+#[cfg(target_os = "macos")]
+unsafe fn patch_introspect_reinit_lock(
+    introspect: *mut MacosMallocIntrospection,
+) -> *mut std::ffi::c_void {
+    if introspect.is_null() || !introspect.is_aligned() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees `introspect` points to a valid, aligned
+    // `MacosMallocIntrospection` in writable memory; taking `&(*introspect).reinit_lock`
+    // projects directly to the `AtomicPtr` field without forming a whole-struct `&`.
+    let reinit_lock = unsafe { &(*introspect).reinit_lock };
+    let current = reinit_lock.load(std::sync::atomic::Ordering::Acquire);
+    if !current.is_null() {
+        return current;
+    }
+    // SAFETY: `force_unlock` is initialized statically by `libmimalloc-sys`
+    // before zone registration and never mutated afterward.
+    let force_unlock = unsafe { (*introspect).force_unlock as *mut std::ffi::c_void };
+    if force_unlock.is_null() {
+        return std::ptr::null_mut();
+    }
+    match reinit_lock.compare_exchange(
+        std::ptr::null_mut(),
+        force_unlock,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => force_unlock,
+        Err(existing) => existing,
+    }
+}
 
 #[cfg(target_os = "macos")]
 fn patch_mimalloc_zone_reinit_lock() {
-    if MIMALLOC_ZONE_PATCHED.load(std::sync::atomic::Ordering::Acquire) {
+    if !MIMALLOC_REINIT_LOCK
+        .load(std::sync::atomic::Ordering::Acquire)
+        .is_null()
+    {
         return;
     }
     let mut zones: *const *mut MacosMallocZone = std::ptr::null();
@@ -141,6 +202,7 @@ fn patch_mimalloc_zone_reinit_lock() {
     if kr != 0 || zones.is_null() || count == 0 {
         return;
     }
+    let mut installed: *mut std::ffi::c_void = std::ptr::null_mut();
     // SAFETY: `zones` points to `count` valid zone pointers returned by
     // `malloc_get_all_zones`, and `mi_introspect` lives in mutable `__DATA`.
     unsafe {
@@ -154,15 +216,19 @@ fn patch_mimalloc_zone_reinit_lock() {
                 continue;
             }
             let introspect = (*zone).introspect;
-            if !introspect.is_null() {
-                if (*introspect).reinit_lock.is_null() && !(*introspect).force_unlock.is_null() {
-                    (*introspect).reinit_lock = (*introspect).force_unlock;
-                }
-                if !(*introspect).reinit_lock.is_null() {
-                    MIMALLOC_ZONE_PATCHED.store(true, std::sync::atomic::Ordering::Release);
-                }
+            let ptr = patch_introspect_reinit_lock(introspect);
+            if !ptr.is_null() {
+                installed = ptr;
             }
         }
+    }
+    if !installed.is_null() {
+        let _ = MIMALLOC_REINIT_LOCK.compare_exchange(
+            std::ptr::null_mut(),
+            installed,
+            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }
 
@@ -510,6 +576,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn configure_allocator_concurrent_calls_are_idempotent() {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..16 {
+                    configure_allocator();
+                }
+            }));
+        }
+        for h in handles {
+            h.join()
+                .expect("concurrent configure_allocator thread panicked");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn patch_mimalloc_zone_reinit_lock_concurrent_calls_are_race_free() {
+        extern "C" fn dummy_force_unlock(_zone: *mut std::ffi::c_void) {}
+        let expected_fn = dummy_force_unlock as *const () as *mut std::ffi::c_void;
+
+        // 1. Concurrent atomic CAS against a fresh synthetic introspection table.
+        let introspect = Box::new(MacosMallocIntrospection {
+            enumerator: std::ptr::null(),
+            good_size: std::ptr::null(),
+            check: std::ptr::null(),
+            print: std::ptr::null(),
+            log: std::ptr::null(),
+            force_lock: std::ptr::null(),
+            force_unlock: expected_fn.cast_const(),
+            statistics: std::ptr::null(),
+            zone_locked: std::ptr::null(),
+            enable_discharge_checking: std::ptr::null(),
+            disable_discharge_checking: std::ptr::null(),
+            discharge: std::ptr::null(),
+            enumerate_discharged_pointers: std::ptr::null(),
+            reinit_lock: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+        });
+        let raw_addr = std::ptr::from_ref(introspect.as_ref()) as usize;
+        let expected_addr = expected_fn as usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                // SAFETY: `introspect` lives until all threads join below.
+                let ptr = unsafe {
+                    patch_introspect_reinit_lock(raw_addr as *mut MacosMallocIntrospection)
+                };
+                assert_eq!(ptr as usize, expected_addr);
+            }));
+        }
+        for h in handles {
+            h.join().expect("synthetic patch thread panicked");
+        }
+        assert_eq!(
+            introspect
+                .reinit_lock
+                .load(std::sync::atomic::Ordering::Acquire),
+            expected_fn
+        );
+
+        // 2. Concurrent idempotent calls against the real process mimalloc zone.
+        let barrier2 = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let mut handles2 = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let b = std::sync::Arc::clone(&barrier2);
+            handles2.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..32 {
+                    patch_mimalloc_zone_reinit_lock();
+                }
+            }));
+        }
+        for h in handles2 {
+            h.join().expect("real zone patch thread panicked");
+        }
+        assert!(
+            !MIMALLOC_REINIT_LOCK
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null(),
+            "mimalloc zone reinit_lock pointer must be published after patching"
+        );
     }
 
     #[cfg(target_os = "macos")]

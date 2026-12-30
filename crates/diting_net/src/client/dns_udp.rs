@@ -8,9 +8,11 @@
 //! follows up to 4 CNAME hops, and upgrades to RFC 1035 TCP when `TC=1`.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -23,6 +25,7 @@ const QCLASS_IN: u16 = 1;
 const MAX_CNAME_HOPS: usize = 4;
 const MAX_NAME_POINTER_JUMPS: usize = 16;
 const UDP_RECV_BUF: usize = 4096;
+const RESOLV_CACHE_TTL: Duration = Duration::from_secs(5);
 
 static NEXT_TXID: AtomicU16 = AtomicU16::new(0x4242);
 
@@ -71,7 +74,7 @@ pub(crate) async fn resolve_host(host: &str, timeout: Duration) -> io::Result<Ve
 
     let lookup_name = unbracketed.trim_end_matches('.');
     if lookup_name.eq_ignore_ascii_case("localhost") {
-        let mut local = lookup_etc_hosts(lookup_name);
+        let mut local = lookup_etc_hosts_async(lookup_name).await;
         if local.is_empty() {
             local.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
             local.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
@@ -79,7 +82,7 @@ pub(crate) async fn resolve_host(host: &str, timeout: Duration) -> io::Result<Ve
         return Ok(local.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect());
     }
 
-    let from_hosts = lookup_etc_hosts(lookup_name);
+    let from_hosts = lookup_etc_hosts_async(lookup_name).await;
     if !from_hosts.is_empty() {
         return Ok(from_hosts
             .into_iter()
@@ -87,7 +90,7 @@ pub(crate) async fn resolve_host(host: &str, timeout: Duration) -> io::Result<Ve
             .collect());
     }
 
-    let servers = load_nameservers();
+    let servers = load_nameservers_async().await;
     resolve_with_servers(lookup_name, &servers, timeout).await
 }
 
@@ -342,23 +345,234 @@ fn next_txid() -> u16 {
     (hasher.finish() & 0xffff) as u16
 }
 
-fn load_nameservers() -> Vec<SocketAddr> {
-    let parsed = std::fs::read_to_string("/etc/resolv.conf")
-        .map(|s| parse_resolv_conf(&s))
-        .unwrap_or_default();
-    if !parsed.is_empty() {
-        return parsed;
-    }
+fn default_fallback_nameservers() -> Vec<SocketAddr> {
     vec![
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), DNS_PORT),
     ]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+}
+
+struct ResolvCacheEntry {
+    loaded_at: Instant,
+    stamp: Option<FileStamp>,
+    servers: Vec<SocketAddr>,
+}
+
+struct ResolvCache {
+    ttl: Duration,
+    entry: Mutex<Option<ResolvCacheEntry>>,
+}
+
+impl ResolvCache {
+    const fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entry: Mutex::new(None),
+        }
+    }
+
+    async fn load_from(&self, path: &Path) -> Vec<SocketAddr> {
+        let (cached_stamp, cached_servers) = {
+            let guard = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref() {
+                if entry.loaded_at.elapsed() < self.ttl {
+                    return entry.servers.clone();
+                }
+                (entry.stamp, Some(entry.servers.clone()))
+            } else {
+                (None, None)
+            }
+        };
+
+        let stamp = tokio::fs::metadata(path).await.ok().and_then(|m| {
+            let mtime = m.modified().ok()?;
+            Some(FileStamp {
+                mtime,
+                len: m.len(),
+            })
+        });
+        if stamp.is_some()
+            && stamp == cached_stamp
+            && let Some(servers) = cached_servers
+        {
+            let mut guard = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_mut() {
+                entry.loaded_at = Instant::now();
+            }
+            return servers;
+        }
+
+        let parsed = match tokio::fs::read_to_string(path).await {
+            Ok(contents) => parse_resolv_conf_async(&contents).await,
+            Err(_) => Vec::new(),
+        };
+        let servers = if !parsed.is_empty() {
+            parsed
+        } else {
+            default_fallback_nameservers()
+        };
+        {
+            let mut guard = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ResolvCacheEntry {
+                loaded_at: Instant::now(),
+                stamp,
+                servers: servers.clone(),
+            });
+        }
+        servers
+    }
+}
+
+static RESOLV_CONF_CACHE: ResolvCache = ResolvCache::new(RESOLV_CACHE_TTL);
+
+async fn load_nameservers_async() -> Vec<SocketAddr> {
+    RESOLV_CONF_CACHE
+        .load_from(Path::new("/etc/resolv.conf"))
+        .await
+}
+
+struct HostsCacheEntry {
+    loaded_at: Instant,
+    stamp: Option<FileStamp>,
+    contents: String,
+}
+
+static ETC_HOSTS_CACHE: Mutex<Option<HostsCacheEntry>> = Mutex::new(None);
+
+async fn lookup_etc_hosts_async(host: &str) -> Vec<IpAddr> {
+    let (cached_stamp, cached_contents) = {
+        let guard = ETC_HOSTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.as_ref() {
+            if entry.loaded_at.elapsed() < RESOLV_CACHE_TTL {
+                return parse_etc_hosts(&entry.contents, host);
+            }
+            (entry.stamp, Some(entry.contents.clone()))
+        } else {
+            (None, None)
+        }
+    };
+
+    let path = Path::new("/etc/hosts");
+    let stamp = tokio::fs::metadata(path).await.ok().and_then(|m| {
+        let mtime = m.modified().ok()?;
+        Some(FileStamp {
+            mtime,
+            len: m.len(),
+        })
+    });
+    if stamp.is_some()
+        && stamp == cached_stamp
+        && let Some(contents) = cached_contents
+    {
+        let mut guard = ETC_HOSTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.as_mut() {
+            entry.loaded_at = Instant::now();
+        }
+        return parse_etc_hosts(&contents, host);
+    }
+
+    let contents = tokio::fs::read_to_string(path).await.unwrap_or_default();
+    let addrs = parse_etc_hosts(&contents, host);
+    {
+        let mut guard = ETC_HOSTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(HostsCacheEntry {
+            loaded_at: Instant::now(),
+            stamp,
+            contents,
+        });
+    }
+    addrs
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn is_valid_iface_name(zone: &str) -> bool {
+    !zone.is_empty()
+        && zone.len() <= 15
+        && zone != "."
+        && zone != ".."
+        && zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+#[cfg(test)]
+fn resolve_scope_id_sync(zone: &str) -> Option<u32> {
+    if let Ok(id) = zone.parse::<u32>() {
+        return (id != 0).then_some(id);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if is_valid_iface_name(zone) {
+        let path = format!("/sys/class/net/{zone}/ifindex");
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(id) = raw.trim().parse::<u32>()
+            && id != 0
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+async fn parse_resolv_conf_async(contents: &str) -> Vec<SocketAddr> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut iface_ids = std::collections::HashMap::<String, u32>::new();
+        for line in contents.lines() {
+            let stripped = line.split(['#', ';']).next().unwrap_or("").trim();
+            let mut parts = stripped.split_whitespace();
+            if parts.next() != Some("nameserver") {
+                continue;
+            }
+            if let Some(addr_raw) = parts.next()
+                && let Some((_, zone)) = addr_raw.split_once('%')
+                && !zone.contains('%')
+                && zone.parse::<u32>().is_err()
+                && is_valid_iface_name(zone)
+                && !iface_ids.contains_key(zone)
+            {
+                let path = format!("/sys/class/net/{zone}/ifindex");
+                if let Ok(raw) = tokio::fs::read_to_string(&path).await
+                    && let Ok(id) = raw.trim().parse::<u32>()
+                    && id != 0
+                {
+                    iface_ids.insert(zone.to_string(), id);
+                }
+            }
+        }
+        parse_resolv_conf_with(contents, |zone| {
+            zone.parse::<u32>()
+                .ok()
+                .filter(|&id| id != 0)
+                .or_else(|| iface_ids.get(zone).copied())
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        parse_resolv_conf_with(contents, |zone| {
+            zone.parse::<u32>().ok().filter(|&id| id != 0)
+        })
+    }
+}
+
+#[cfg(test)]
 fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
+    parse_resolv_conf_with(contents, resolve_scope_id_sync)
+}
+
+fn parse_resolv_conf_with(
+    contents: &str,
+    mut resolve_scope: impl FnMut(&str) -> Option<u32>,
+) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for line in contents.lines() {
-        let stripped = line.split('#').next().unwrap_or("").trim();
+        // resolv.conf(5): both `#` and `;` introduce comments.
+        let stripped = line.split(['#', ';']).next().unwrap_or("").trim();
         let mut parts = stripped.split_whitespace();
         if parts.next() != Some("nameserver") {
             continue;
@@ -366,22 +580,36 @@ fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
         let Some(addr_raw) = parts.next() else {
             continue;
         };
-        // Strip IPv6 zone IDs (e.g. `fe80::1%eth0`) that `IpAddr::parse` rejects.
-        let addr_clean = addr_raw.split('%').next().unwrap_or(addr_raw);
-        if let Ok(ip) = addr_clean.parse::<IpAddr>() {
-            let sa = SocketAddr::new(ip, DNS_PORT);
-            if !out.contains(&sa) {
-                out.push(sa);
-            }
+        if let Some(sa) = parse_resolv_conf_addr(addr_raw, &mut resolve_scope)
+            && !out.contains(&sa)
+        {
+            out.push(sa);
         }
     }
     out
 }
 
-fn lookup_etc_hosts(host: &str) -> Vec<IpAddr> {
-    std::fs::read_to_string("/etc/hosts")
-        .map(|s| parse_etc_hosts(&s, host))
-        .unwrap_or_default()
+fn parse_resolv_conf_addr(
+    addr_raw: &str,
+    mut resolve_scope: impl FnMut(&str) -> Option<u32>,
+) -> Option<SocketAddr> {
+    if let Some((ip_part, zone)) = addr_raw.split_once('%') {
+        if zone.is_empty() || zone.contains('%') {
+            return None;
+        }
+        let v6 = ip_part.parse::<Ipv6Addr>().ok()?;
+        if let Some(scope_id) = resolve_scope(zone).filter(|&id| id != 0) {
+            return Some(SocketAddr::V6(SocketAddrV6::new(v6, DNS_PORT, 0, scope_id)));
+        }
+        if v6.is_unicast_link_local() {
+            // Link-local IPv6 requires a non-zero scope_id; dropping `%zone`
+            // to 0 would always fail `connect()` with EINVAL.
+            return None;
+        }
+        return Some(SocketAddr::V6(SocketAddrV6::new(v6, DNS_PORT, 0, 0)));
+    }
+    let ip = addr_raw.parse::<IpAddr>().ok()?;
+    Some(SocketAddr::new(ip, DNS_PORT))
 }
 
 fn parse_etc_hosts(contents: &str, host: &str) -> Vec<IpAddr> {
@@ -733,11 +961,19 @@ mod tests {
     #[test]
     fn parses_resolv_conf_and_etc_hosts() {
         let resolv = "\
-# comment
+# hash comment
+; semicolon comment
 search localdomain
 nameserver 223.5.5.5 # alidns
+nameserver 114.114.114.114 ; inline semicolon comment
 nameserver 2001:4860:4860::8888
-nameserver fe80::1%wlan0
+nameserver 2001:4860:4860::8844%eth0
+nameserver fe80::1%7
+nameserver fe80::1%nonexistent_iface_xyz
+nameserver 1.2.3.4%eth0
+nameserver fe80::1%
+nameserver fe80::1%eth0%extra
+nameserver fe80::1%0
 nameserver 223.5.5.5
 nameserver not-an-ip
 ";
@@ -746,10 +982,30 @@ nameserver not-an-ip
             ns,
             vec![
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114)), 53),
                 SocketAddr::new(IpAddr::V6("2001:4860:4860::8888".parse().unwrap()), 53),
-                SocketAddr::new(IpAddr::V6("fe80::1".parse().unwrap()), 53),
+                SocketAddr::new(IpAddr::V6("2001:4860:4860::8844".parse().unwrap()), 53),
+                SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 53, 0, 7)),
             ]
         );
+
+        // Named IPv6 interface zones preserve resolved non-zero scope_id.
+        let with_iface = parse_resolv_conf_with(
+            "; lead comment\nnameserver fe80::1%wlan0 ; router\nnameserver fe80::2%missing\n",
+            |zone| (zone == "wlan0").then_some(5),
+        );
+        assert_eq!(
+            with_iface,
+            vec![SocketAddr::V6(SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                53,
+                0,
+                5
+            ))]
+        );
+        assert!(is_valid_iface_name("wlan0"));
+        assert!(!is_valid_iface_name("../etc"));
+        assert!(!is_valid_iface_name("eth0/foo"));
 
         let hosts = "\
 # local hosts
@@ -767,6 +1023,51 @@ nameserver not-an-ip
         assert_eq!(
             parse_etc_hosts(hosts, "BAIZE.LAN."),
             vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8))]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolv_cache_serves_within_ttl_and_reloads_after_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        tokio::fs::write(&path, "; initial\nnameserver 198.51.100.1\n")
+            .await
+            .unwrap();
+
+        let cache = ResolvCache::new(Duration::from_millis(60));
+        let first = cache.load_from(&path).await;
+        assert_eq!(
+            first,
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                53
+            )]
+        );
+
+        // Overwrite immediately with different length; within TTL, cache hit wins.
+        tokio::fs::write(&path, "; updated\nnameserver 198.51.100.22\n")
+            .await
+            .unwrap();
+        let cached = cache.load_from(&path).await;
+        assert_eq!(cached, first, "within TTL should return cached nameservers");
+
+        // After TTL expires, changed stamp triggers async reload.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let reloaded = cache.load_from(&path).await;
+        assert_eq!(
+            reloaded,
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 22)),
+                53
+            )]
+        );
+
+        // Missing file falls back to default public resolvers.
+        let missing = dir.path().join("missing-resolv.conf");
+        let fallback_cache = ResolvCache::new(Duration::from_millis(60));
+        assert_eq!(
+            fallback_cache.load_from(&missing).await,
+            default_fallback_nameservers()
         );
     }
 

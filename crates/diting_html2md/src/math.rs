@@ -151,20 +151,38 @@ fn percent_decode(input: &str, plus_as_space: bool) -> String {
     }
 }
 
-const BARE_MATH_ENVS: &[&str] = &[
-    "align",
-    "align*",
-    "equation",
-    "equation*",
-    "eqnarray",
-    "eqnarray*",
-    "gather",
-    "gather*",
-    "multline",
-    "multline*",
+const BARE_MATH_ENVS: &[(&str, &str)] = &[
+    ("align", "\\end{align}"),
+    ("align*", "\\end{align*}"),
+    ("equation", "\\end{equation}"),
+    ("equation*", "\\end{equation*}"),
+    ("eqnarray", "\\end{eqnarray}"),
+    ("eqnarray*", "\\end{eqnarray*}"),
+    ("gather", "\\end{gather}"),
+    ("gather*", "\\end{gather*}"),
+    ("multline", "\\end{multline}"),
+    ("multline*", "\\end{multline*}"),
 ];
 
-fn match_bare_math_env(text: &str, start: usize, missing_envs: &mut u16) -> Option<usize> {
+#[derive(Clone, Copy)]
+enum EnvEndCache {
+    Unknown,
+    At(usize),
+    Missing,
+}
+
+#[derive(Clone, Copy)]
+enum NextResource {
+    Unknown,
+    At { pos: usize, len: usize },
+    None,
+}
+
+fn match_bare_math_env(
+    text: &str,
+    start: usize,
+    end_cache: &mut [EnvEndCache; BARE_MATH_ENVS.len()],
+) -> Option<usize> {
     let rest = text.get(start..)?;
     let after_begin = rest.strip_prefix("\\begin{")?;
     // Longest name in BARE_MATH_ENVS is 9 bytes ("equation*"); bound the `}`
@@ -176,18 +194,59 @@ fn match_bare_math_env(text: &str, start: usize, missing_envs: &mut u16) -> Opti
         .take(16)
         .position(|&b| b == b'}')?;
     let env = &after_begin[..close];
-    let env_idx = BARE_MATH_ENVS.iter().position(|&e| e == env)?;
-    let bit = 1u16 << env_idx;
-    if (*missing_envs & bit) != 0 {
-        return None;
+    let env_idx = BARE_MATH_ENVS.iter().position(|&(e, _)| e == env)?;
+    let end_marker = BARE_MATH_ENVS[env_idx].1;
+    let body_start = start + "\\begin{".len() + close + 1;
+
+    match end_cache[env_idx] {
+        EnvEndCache::Missing => return None,
+        EnvEndCache::At(pos) if pos >= body_start => return Some(pos + end_marker.len()),
+        _ => {}
     }
-    let end_marker = format!("\\end{{{env}}}");
-    let body_offset = "\\begin{".len() + close + 1;
-    let Some(rel_end) = rest[body_offset..].find(&end_marker) else {
-        *missing_envs |= bit;
+
+    let Some(rel_end) = text.get(body_start..)?.find(end_marker) else {
+        end_cache[env_idx] = EnvEndCache::Missing;
         return None;
     };
-    Some(start + body_offset + rel_end + end_marker.len())
+    let abs_pos = body_start + rel_end;
+    end_cache[env_idx] = EnvEndCache::At(abs_pos);
+    Some(abs_pos + end_marker.len())
+}
+
+fn find_next_markdown_resource(bytes: &[u8], mut i: usize) -> Option<(usize, usize)> {
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b']' if matches!(bytes[i + 1], b'(' | b'[') => return Some((i, 2)),
+            b'!' if i + 2 < bytes.len() && bytes[i + 1] == b'[' && bytes[i + 2] == b'[' => {
+                return Some((i, 3));
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn contains_markdown_resource_cached(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    cache: &mut NextResource,
+) -> bool {
+    match *cache {
+        NextResource::None => return false,
+        NextResource::At { pos, len } if pos >= start => return pos + len <= end,
+        _ => {}
+    }
+    match find_next_markdown_resource(bytes, start) {
+        Some((pos, len)) => {
+            *cache = NextResource::At { pos, len };
+            pos + len <= end
+        }
+        None => {
+            *cache = NextResource::None;
+            false
+        }
+    }
 }
 
 fn spans_counted(text: &str, steps: &mut usize) -> Vec<(usize, usize, String)> {
@@ -198,7 +257,8 @@ fn spans_counted(text: &str, steps: &mut usize) -> Vec<(usize, usize, String)> {
     let mut double_dollar = None;
     let mut paren = None;
     let mut bracket = None;
-    let mut missing_envs = 0u16;
+    let mut env_end_cache = [EnvEndCache::Unknown; BARE_MATH_ENVS.len()];
+    let mut next_resource = NextResource::Unknown;
     let mut candidates = Vec::new();
     while index < bytes.len() {
         *steps += 1;
@@ -251,10 +311,10 @@ fn spans_counted(text: &str, steps: &mut usize) -> Vec<(usize, usize, String)> {
             && paren.is_none()
             && bracket.is_none()
             && text[index..].starts_with("\\begin{")
-            && let Some(end) = match_bare_math_env(text, index, &mut missing_envs)
+            && let Some(end) = match_bare_math_env(text, index, &mut env_end_cache)
         {
             let raw_env = &text[index..end];
-            if !contains_markdown_resource(raw_env)
+            if !contains_markdown_resource_cached(bytes, index, end, &mut next_resource)
                 && let Some(formatted) = format_tex(raw_env, true)
             {
                 candidates.push((index, end, Some(formatted)));
@@ -573,5 +633,51 @@ mod tests {
             "{steps} steps for {} bytes",
             text.len()
         );
+    }
+
+    #[test]
+    fn adversarial_100kb_begin_env_with_markdown_resource_is_linear() {
+        let cases = [
+            (
+                "many_begins_one_tail_end",
+                format!("{}](x)\\end{{align}}", "\\begin{align}".repeat(8_000)),
+            ),
+            (
+                "repeated_rejected_envs",
+                "\\begin{align}](x)\\end{align}".repeat(4_000),
+            ),
+            (
+                "interleaved_envs_and_resources",
+                format!(
+                    "{}][y\\end{{equation}}\\end{{align}}",
+                    "\\begin{align}\\begin{equation}".repeat(3_500)
+                ),
+            ),
+        ];
+
+        for (name, text) in cases {
+            let start = std::time::Instant::now();
+            let mut steps = 0;
+            let spans = spans_counted(&text, &mut steps);
+            let elapsed = start.elapsed();
+            assert!(spans.is_empty(), "{name}: expected rejected env spans");
+            assert!(
+                steps <= text.len(),
+                "{name}: {steps} steps for {} bytes",
+                text.len()
+            );
+            assert!(
+                elapsed < std::time::Duration::from_millis(200),
+                "{name}: took {elapsed:?} (must stay linear < 200ms)"
+            );
+        }
+
+        // Valid sequential bare math environments still extract properly after cache advances.
+        let valid = "a \\begin{align}x = 1\\end{align} b \\begin{align}y = 2\\end{align} c";
+        let mut steps = 0;
+        let spans = spans_counted(valid, &mut steps);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].2, "$$\\begin{align}x = 1\\end{align}$$");
+        assert_eq!(spans[1].2, "$$\\begin{align}y = 2\\end{align}$$");
     }
 }

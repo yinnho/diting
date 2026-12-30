@@ -374,25 +374,48 @@ fn walk_geom_only<'a>(
             } else {
                 (len_x("rx").unwrap_or(0.0), len_y("ry").unwrap_or(0.0))
             };
-            if rx <= 0.0 || ry <= 0.0 {
+            if !cx.is_finite()
+                || !cy.is_finite()
+                || !rx.is_finite()
+                || !ry.is_finite()
+                || rx <= 0.0
+                || ry <= 0.0
+            {
                 if let Some(idx) = box_slot {
                     node_boxes.remove(idx);
                 }
                 return None;
             }
             if !rotated {
-                let p0 = apply(&m, (cx - rx, cy - ry));
-                let p1 = apply(&m, (cx + rx, cy + ry));
-                let (min_x, max_x) = (p0.0.min(p1.0), p0.0.max(p1.0));
-                let (min_y, max_y) = (p0.1.min(p1.1), p0.1.max(p1.1));
-                Some([min_x, min_y, max_x - min_x, max_y - min_y])
+                let (x0, y0) = (cx - rx, cy - ry);
+                let (x1, y1) = (cx + rx, cy + ry);
+                if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+                    let p0 = apply(&m, (x0, y0));
+                    let p1 = apply(&m, (x1, y1));
+                    if p0.0.is_finite() && p0.1.is_finite() && p1.0.is_finite() && p1.1.is_finite()
+                    {
+                        let (min_x, max_x) = (p0.0.min(p1.0), p0.0.max(p1.0));
+                        let (min_y, max_y) = (p0.1.min(p1.1), p0.1.max(p1.1));
+                        let (w, h) = (max_x - min_x, max_y - min_y);
+                        (min_x.is_finite() && min_y.is_finite() && w.is_finite() && h.is_finite())
+                            .then_some([min_x, min_y, w, h])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 let segs = if rx <= 2.0 && ry <= 2.0 { 12 } else { 48 };
                 let pts: Vec<(f32, f32)> = unit_circle(segs)
                     .iter()
                     .map(|&(ux, uy)| apply(&m, (cx + ux * rx, cy + uy * ry)))
                     .collect();
-                pts_bbox(&pts)
+                if pts.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
+                    pts_bbox(&pts).filter(|b| b.iter().all(|v| v.is_finite()))
+                } else {
+                    None
+                }
             }
         }
         "line" => {
@@ -727,4 +750,70 @@ pub fn compute_svg_descendant_geoms<'a>(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circle_and_ellipse_reject_non_finite_or_overflowing_geometry() {
+        let html = r#"<!doctype html><html><body>
+            <svg id="s" width="100" height="100">
+                <circle id="c_ok" cx="50" cy="50" r="10" />
+                <circle id="c_nan" cx="50" cy="50" r="NaN" />
+                <circle id="c_inf" cx="50" cy="50" r="Infinity" />
+                <circle id="c_ovf" cx="3e38" cy="0" r="3e38" />
+                <circle id="c_rot_ovf" cx="3e38" cy="0" r="3e38" transform="rotate(30)" />
+                <circle id="c_scale_ovf" cx="10" cy="10" r="1e30" transform="scale(1e20)" />
+                <ellipse id="e_ok" cx="20" cy="30" rx="5" ry="10" />
+                <ellipse id="e_nan" cx="20" cy="30" rx="NaN" ry="10" />
+                <ellipse id="e_inf" cx="20" cy="30" rx="5" ry="Infinity" />
+                <ellipse id="e_ovf" cx="3e38" cy="3e38" rx="3e38" ry="3e38" />
+                <ellipse id="e_rot_ovf" cx="3e38" cy="3e38" rx="3e38" ry="3e38" transform="rotate(45)" />
+            </svg>
+        </body></html>"#;
+        let tree = diting_dom::parse_html(html);
+        let svg = tree.get_element_by_id("s").unwrap();
+        let fonts = crate::diting_fonts::font_book();
+        let geoms = compute_svg_descendant_geoms(
+            &tree,
+            &|_| None,
+            &fonts,
+            svg,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            IDENTITY,
+            (800.0, 600.0),
+        );
+
+        let c_ok = tree.get_element_by_id("c_ok").unwrap();
+        let e_ok = tree.get_element_by_id("e_ok").unwrap();
+        let rc = geoms.rects.get(&c_ok).expect("finite circle has rect");
+        assert!((rc.x - 40.0).abs() < 0.01 && (rc.width - 20.0).abs() < 0.01);
+        let re = geoms.rects.get(&e_ok).expect("finite ellipse has rect");
+        assert!((re.x - 15.0).abs() < 0.01 && (re.height - 20.0).abs() < 0.01);
+
+        for bad_id in [
+            "c_nan",
+            "c_inf",
+            "c_ovf",
+            "c_rot_ovf",
+            "c_scale_ovf",
+            "e_nan",
+            "e_inf",
+            "e_ovf",
+            "e_rot_ovf",
+        ] {
+            let nid = tree.get_element_by_id(bad_id).unwrap();
+            assert!(
+                !geoms.rects.contains_key(&nid),
+                "non-finite/overflowing SVG shape '{bad_id}' must be rejected cleanly"
+            );
+        }
+    }
 }

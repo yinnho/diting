@@ -362,7 +362,7 @@ fn local_value_inner(
         let hid_lit = js_string_literal(hid);
         let bkt_lit = js_string_literal(handle_bucket);
         let expr = format!(
-            "(function(){{ var __c = globalThis.__diting_cdp; var __w = __c && __c.wdReg; var __B = __w && __w.__bidiBuiltins; var __m = (__w && typeof __w.__bidiGetRealmHandles === 'function') ? __w.__bidiGetRealmHandles({bkt_lit}) : globalThis.__diting_bidi_handles; var __has = __m && (__B ? __B.MapHas.call(__m, {hid_lit}) : (__m instanceof Map && __m.has({hid_lit}))); if (!__has) throw new Error('__DITING_BIDI_NO_SUCH_HANDLE__'); return __B ? __B.MapGet.call(__m, {hid_lit}) : __m.get({hid_lit}); }})()"
+            "(function(){{ var __c = globalThis.__diting_cdp; var __w = __c && __c.wdReg; var __B = __w && __w.__bidiBuiltins; var __m = (__w && typeof __w.__bidiGetRealmHandles === 'function') ? __w.__bidiGetRealmHandles({bkt_lit}) : (__w && __w.__bidiHandleMaps && __w.__bidiHandleMaps[{bkt_lit}]); var __has = __m && (__B ? __B.MapHas.call(__m, {hid_lit}) : (__m instanceof Map && __m.has({hid_lit}))); if (!__has) throw new Error('__DITING_BIDI_NO_SUCH_HANDLE__'); return __B ? __B.MapGet.call(__m, {hid_lit}) : __m.get({hid_lit}); }})()"
         );
         return Ok(push_ref_or_inline(expr, &mut refs_out));
     }

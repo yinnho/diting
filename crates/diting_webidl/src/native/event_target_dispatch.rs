@@ -1,15 +1,20 @@
 //! Event dispatch algorithm (DOM Standard §2.9) split out of `event_target.rs`.
 
-use std::borrow::Cow;
-
 use super::event_target::{
     E_CAPTURE, E_CB, E_INCUMBENT, E_ON_PROP, E_ONCE, E_PASSIVE, E_REMOVED, F_CAPTURE, F_HAS_INC,
     F_ONCE, F_PASSIVE, F_REMOVED, ListenerSnap, flag, handler_incumbent, hook_fn, intern_ascii_ty,
-    list, private, receiver, remove_entry, s, skip_fallback_handler_fast, store, throw_dom,
-    throw_type,
+    list, receiver, s, skip_fallback_handler_fast, store, throw_dom, throw_type,
 };
 use super::event_target_cdp::maybe_pause_event_listener;
-use crate::webidl::core::v8_util::{as_fn, as_obj, istr, priv_get_bool, prop_bool};
+use super::event_target_dispatch_helpers::{
+    activate_window_user_activation, apply_on_prop_return, call_hook_noarg, call_on_error_5args,
+    cb_iframe_win_and_ctx, fast_dispatch_realm_info, has_click_in_progress,
+    inline_handler_key_fast, is_error_event_obj, legacy_event_type_alias,
+    lookup_iframe_win_fallback_fast, mql_owner_type_error, push_cb_win_event,
+    push_incumbent_override, remove_entry_by, report_listener_exc, restore_cb_win_event,
+    restore_incumbent_override, stamp_caught_err_loc,
+};
+use crate::webidl::core::v8_util::{as_fn, as_obj, istr, priv_get_bool};
 use crate::webidl::dom::event_hooks::{self, PathTargetKind};
 use crate::webidl::iframe::iframe_context as ictx;
 use v8::Local;
@@ -55,7 +60,7 @@ impl<'a> EventView<'a> {
     pub(super) fn truthy(&self, scope: &mut v8::PinScope<'a, '_>, i: u32) -> bool {
         self.get(scope, i).is_true()
     }
-    fn set_bool(&self, scope: &mut v8::PinScope<'a, '_>, i: u32, v: bool) {
+    pub(super) fn set_bool(&self, scope: &mut v8::PinScope<'a, '_>, i: u32, v: bool) {
         self.set(scope, i, v8::Boolean::new(scope, v).into());
     }
     fn set_phase(
@@ -70,99 +75,9 @@ impl<'a> EventView<'a> {
     }
 }
 
-fn stamp_caught_err_loc<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    err: Local<'a, v8::Value>,
-    msg_opt: Option<Local<'a, v8::Message>>,
-) {
-    let (Ok(err_obj), Some(m)) = (Local::<v8::Object>::try_from(err), msg_opt) else {
-        return;
-    };
-    let fk = private(scope, "diting#err_file");
-    if err_obj
-        .get_private(scope, fk)
-        .is_some_and(|v| v.is_string() && v.boolean_value(scope))
-    {
-        return;
-    }
-    if let Some(res) = m
-        .get_script_resource_name(scope)
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty() && s != "<anonymous>" && s != "undefined")
-    {
-        let fv = s(scope, &res);
-        let _ = err_obj.set_private(scope, fk, fv.into());
-    }
-    let line = (m.get_line_number(scope).unwrap_or(1) as i32).max(1);
-    let col = (m.get_start_column() as i32 + 1).max(1);
-    let (lk, ck) = (
-        private(scope, "diting#err_line"),
-        private(scope, "diting#err_col"),
-    );
-    let _ = err_obj.set_private(scope, lk, v8::Integer::new(scope, line).into());
-    let _ = err_obj.set_private(scope, ck, v8::Integer::new(scope, col).into());
-}
-
-#[inline]
-fn report_listener_exc<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    global: Local<'a, v8::Object>,
-    h: Option<Local<'a, v8::Object>>,
-    child_win: Option<Local<'a, v8::Object>>,
-    exc: Local<'a, v8::Value>,
-) {
-    if let Some(cw) = child_win {
-        crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(scope, global, cw, exc);
-    } else {
-        report(scope, h, exc);
-    }
-}
-
-type SavedInc<'a> = (
-    Local<'a, v8::Private>,
-    Local<'a, v8::Value>,
-    Local<'a, v8::Value>,
-);
-
-#[inline]
-fn restore_incumbent_override<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    global: Local<'a, v8::Object>,
-    prev_inc: Option<SavedInc<'a>>,
-) {
-    if let Some((ipk, prev_prop, prev_cont)) = prev_inc {
-        global.set_private(scope, ipk, prev_prop);
-        scope.set_continuation_preserved_embedder_data(prev_cont);
-    }
-}
-
-#[inline]
-fn push_incumbent_override<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    global: Local<'a, v8::Object>,
-    inc_priv: &mut Option<Local<'a, v8::Private>>,
-    inc_override: Option<Local<'a, v8::Value>>,
-) -> Option<SavedInc<'a>> {
-    let inc = inc_override?;
-    let ipk = *inc_priv.get_or_insert_with(|| {
-        let ik = istr(scope, b"diting#g:incumbentWindow");
-        v8::Private::for_api(scope, Some(ik))
-    });
-    let prev_prop = global
-        .get_private(scope, ipk)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let prev_cont = scope.get_continuation_preserved_embedder_data();
-    if prev_prop.strict_equals(inc) && prev_cont.strict_equals(inc) {
-        return None;
-    }
-    global.set_private(scope, ipk, inc);
-    scope.set_continuation_preserved_embedder_data(inc);
-    Some((ipk, prev_prop, prev_cont))
-}
-
 enum CbOutcome {
     Done,
+    Terminated,
     CrossRealmExc(v8::Global<v8::Value>),
     MissingHandleEventCtx(v8::Global<v8::Context>),
 }
@@ -178,6 +93,9 @@ fn call_listener_cb<'a>(
     cb_iwin: Option<Local<'a, v8::Object>>,
     flags: u8,
 ) -> CbOutcome {
+    if scope.is_execution_terminating() {
+        return CbOutcome::Terminated;
+    }
     let (is_on_prop, is_beforeunload, same_realm) =
         ((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0);
     v8::tc_scope!(let tc, scope);
@@ -186,7 +104,11 @@ fn call_listener_cb<'a>(
     if let Ok(f) = Local::<v8::Function>::try_from(cb) {
         maybe_pause_event_listener(tc, target, ctx.ty, cb);
         let ret = diting_runtime::vm::without_cdp_bridge_privileged(|| f.call(tc, recv, &[evv]));
-        if is_on_prop && let Some(r) = ret {
+        if is_on_prop
+            && let Some(r) = ret
+            && !tc.is_execution_terminating()
+            && tc.can_continue()
+        {
             apply_on_prop_return(tc, ev, is_beforeunload, r);
         }
     } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
@@ -196,7 +118,7 @@ fn call_listener_cb<'a>(
             diting_runtime::vm::without_cdp_bridge_privileged(|| {
                 hf.call(tc, o.into(), &[evv]);
             });
-        } else if !tc.has_caught() {
+        } else if !tc.has_caught() && !tc.is_execution_terminating() && tc.can_continue() {
             if same_realm
                 && let Some(octx) = o
                     .get_creation_context(tc)
@@ -215,325 +137,26 @@ fn call_listener_cb<'a>(
             }
         }
     }
-    if tc.has_caught() && !tc.has_terminated() {
+    if tc.has_terminated() || tc.is_execution_terminating() || !tc.can_continue() {
+        diting_runtime::tc_reset_safe!(tc);
+        return CbOutcome::Terminated;
+    }
+    if tc.has_caught() {
         let (exc, msg) = (tc.exception(), tc.message());
-        tc.reset();
+        diting_runtime::tc_reset_safe!(tc);
         if let Some(exc) = exc {
             stamp_caught_err_loc(tc, exc, msg);
             if same_realm {
                 report_listener_exc(tc, ctx.global, ctx.h, cb_iwin, exc);
+                if tc.is_execution_terminating() {
+                    return CbOutcome::Terminated;
+                }
             } else {
                 return CbOutcome::CrossRealmExc(v8::Global::new(tc, exc));
             }
         }
     }
     missing_ctx.map_or(CbOutcome::Done, CbOutcome::MissingHandleEventCtx)
-}
-
-fn mql_owner_type_error<'a>(
-    tc: &mut v8::PinScope<'a, '_>,
-    global: Local<'a, v8::Object>,
-    target: Local<'a, v8::Object>,
-    m: Local<'a, v8::String>,
-) -> Option<Local<'a, v8::Value>> {
-    let w = crate::webidl::core::v8_util::priv_get(tc, target, b"diting#mql:ownerWin")
-        .and_then(as_obj)?;
-    let raw_w = ictx::unwrap_iframe_win(tc, w);
-    let g = ictx::existing_child_global_for_win(tc, raw_w)
-        .or_else(|| ictx::child_global_for_win(tc, global, raw_w))
-        .unwrap_or(w);
-    let te = g.get(tc, istr(tc, b"TypeError").into()).and_then(as_fn)?;
-    te.new_instance(tc, &[m.into()]).map(Into::into)
-}
-
-fn report<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    h: Option<Local<'a, v8::Object>>,
-    err: Local<'a, v8::Value>,
-) {
-    if let Some(h) = h
-        && let Some(f) = hook_fn(scope, h, "report")
-    {
-        let u = v8::undefined(scope);
-        f.call(scope, u.into(), &[err]);
-    }
-}
-
-/// Run the listeners of `target` registered for the event's type that match
-/// `phase`. `capture_pass`: Some(true) = only capture listeners, Some(false)
-/// = only non-capture, None never happens.
-fn activate_window_user_activation(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    target: Local<'_, v8::Object>,
-) {
-    let (nav_k, ua_k, hba_k, ia_k, par_k) = (
-        istr(scope, b"navigator"),
-        istr(scope, b"userActivation"),
-        istr(scope, b"_hasBeenActive"),
-        istr(scope, b"_isActive"),
-        istr(scope, b"parent"),
-    );
-    let tr: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-    let mut cur: Option<Local<v8::Object>> =
-        crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, target)
-            .and_then(|doc| {
-                let dvk = istr(scope, b"defaultView");
-                doc.get(scope, dvk.into())
-            })
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .or(Some(global));
-    for _ in 0..32 {
-        let Some(win) = cur else { break };
-        if let Some(ua) = win
-            .get(scope, nav_k.into())
-            .and_then(as_obj)
-            .and_then(|nav| nav.get(scope, ua_k.into()))
-            .and_then(as_obj)
-        {
-            let _ = ua.set(scope, hba_k.into(), tr);
-            let _ = ua.set(scope, ia_k.into(), tr);
-        }
-        if win.strict_equals(global.into()) {
-            break;
-        }
-        let next = win
-            .get(scope, par_k.into())
-            .and_then(as_obj)
-            .filter(|p| !p.strict_equals(win.into()));
-        cur = next.or(Some(global));
-    }
-}
-
-fn is_error_event_obj(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    evo: Local<'_, v8::Object>,
-) -> bool {
-    let (ek, pk) = (istr(scope, b"ErrorEvent"), istr(scope, b"prototype"));
-    let Some(ee_proto) = global
-        .get(scope, ek.into())
-        .and_then(as_obj)
-        .and_then(|c| c.get(scope, pk.into()))
-    else {
-        return false;
-    };
-    let mut cur = evo.get_prototype(scope);
-    for _ in 0..16 {
-        let Some(p) = cur else { break };
-        if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, ee_proto) {
-            return true;
-        }
-        cur = as_obj(p).and_then(|o| o.get_prototype(scope));
-    }
-    false
-}
-
-fn call_on_error_5args<'s>(
-    tc: &mut v8::PinScope<'s, '_>,
-    handler: Local<'_, v8::Function>,
-    target: Local<'_, v8::Object>,
-    evo: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Value>> {
-    let empty: Local<v8::Value> = s(tc, "").into();
-    let zero: Local<v8::Value> = v8::Integer::new(tc, 0).into();
-    let nul: Local<v8::Value> = v8::null(tc).into();
-    let get_or =
-        |k: &[u8], def: Local<'s, v8::Value>| evo.get(tc, istr(tc, k).into()).unwrap_or(def);
-    let args = [
-        get_or(b"message", empty),
-        get_or(b"filename", empty),
-        get_or(b"lineno", zero),
-        get_or(b"colno", zero),
-        get_or(b"error", nul),
-    ];
-    handler.call(tc, target.into(), &args)
-}
-
-fn push_cb_win_event<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ctx: DispatchCtx<'s, '_>,
-    hide_win_event: bool,
-    cb_iwin: Option<Local<'s, v8::Object>>,
-    evo: Local<'_, v8::Object>,
-) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Value>)> {
-    let ev_win = cb_iwin.or_else(|| ctx.has_win_event.then_some(ctx.global))?;
-    let prev = ev_win
-        .get_private(scope, ctx.cur_ev_priv)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let next: Local<v8::Value> = if hide_win_event {
-        v8::undefined(scope).into()
-    } else {
-        evo.into()
-    };
-    (!prev.strict_equals(next)).then(|| {
-        let _ = ev_win.set_private(scope, ctx.cur_ev_priv, next);
-        (ev_win, prev)
-    })
-}
-
-fn restore_cb_win_event(
-    scope: &mut v8::PinScope<'_, '_>,
-    cur_ev_priv: Local<'_, v8::Private>,
-    saved: Option<(Local<'_, v8::Object>, Local<'_, v8::Value>)>,
-) {
-    if let Some((ev_win, prev)) = saved {
-        let _ = ev_win.set_private(scope, cur_ev_priv, prev);
-    }
-}
-
-type RealmEvInfo<'a> = ([Local<'a, v8::Private>; 4], bool, bool);
-
-/// Zero-TLS single-borrow resolution of hot per-realm event private keys and flags.
-#[inline]
-fn fast_dispatch_realm_info<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    global: Local<'a, v8::Object>,
-) -> RealmEvInfo<'a> {
-    let mut fast_res = None;
-    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
-        let rp = fp.realm_state.get();
-        if !rp.is_null() {
-            // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live on this isolate.
-            let st = unsafe { &*rp };
-            let cache = st.ev_priv_cache.borrow();
-            if let [Some(p0), Some(p1), Some(p2), Some(p3), _] = &*cache {
-                fast_res = Some((
-                    [
-                        Local::new(scope, p0),
-                        Local::new(scope, p1),
-                        Local::new(scope, p2),
-                        Local::new(scope, p3),
-                    ],
-                    st.is_window_realm.get(),
-                    st.has_stamped_incumbent.get(),
-                ));
-            }
-        }
-    }
-    let (privs, win_cached, has_stamped) = fast_res.unwrap_or_else(|| {
-        let ps = [
-            crate::realm_state::cached_ev_priv(scope, 0, b"diting#ev-state"),
-            crate::realm_state::cached_ev_priv(scope, 1, b"diting#et-listeners"),
-            crate::realm_state::cached_ev_priv(scope, 2, b"diting#event-hooks"),
-            crate::realm_state::cached_ev_priv(scope, 3, b"diting#current-event"),
-        ];
-        let (wc, hs) = crate::realm_state::with_active_realm_ref(scope, |st| {
-            (st.is_window_realm.get(), st.has_stamped_incumbent.get())
-        })
-        .unwrap_or((-1, true));
-        (ps, wc, hs)
-    });
-    let has_win = if win_cached >= 0 {
-        win_cached != 0
-    } else {
-        let wkey = istr(scope, b"Window");
-        let has = global.has_own_property(scope, wkey.into()) == Some(true);
-        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
-            st.is_window_realm.set(i8::from(has));
-        });
-        has
-    };
-    (privs, has_win, has_stamped)
-}
-
-#[rustfmt::skip]
-#[inline]
-fn inline_handler_key_fast(ty_s: &str) -> Option<Cow<'static, str>> {
-    let k = match ty_s {
-        "click" => "onclick", "dblclick" => "ondblclick",
-        "mousedown" => "onmousedown", "mouseup" => "onmouseup", "mousemove" => "onmousemove",
-        "mouseover" => "onmouseover", "mouseout" => "onmouseout",
-        "mouseenter" => "onmouseenter", "mouseleave" => "onmouseleave",
-        "pointerdown" => "onpointerdown", "pointerup" => "onpointerup", "pointermove" => "onpointermove",
-        "input" => "oninput", "change" => "onchange",
-        "keydown" => "onkeydown", "keyup" => "onkeyup", "keypress" => "onkeypress",
-        "focus" => "onfocus", "blur" => "onblur", "focusin" => "onfocusin", "focusout" => "onfocusout",
-        "submit" => "onsubmit", "reset" => "onreset", "scroll" => "onscroll", "resize" => "onresize",
-        "load" => "onload", "error" => "onerror", "message" => "onmessage", "wheel" => "onwheel",
-        "contextmenu" => "oncontextmenu", "beforeunload" => "onbeforeunload",
-        "touchstart" => "ontouchstart", "touchend" => "ontouchend", "touchmove" => "ontouchmove",
-        "hashchange" => "onhashchange", "popstate" => "onpopstate", "select" => "onselect",
-        "toggle" => "ontoggle", "close" => "onclose", "cancel" => "oncancel",
-        "transitionend" => "ontransitionend", "animationend" => "onanimationend",
-        "animationstart" => "onanimationstart", "animationiteration" => "onanimationiteration",
-        "webkitAnimationEnd" => "onwebkitanimationend", "webkitTransitionEnd" => "onwebkittransitionend",
-        "webkitAnimationStart" => "onwebkitanimationstart", "webkitAnimationIteration" => "onwebkitanimationiteration",
-        _ => return crate::webidl::dom::event_hooks::eh_inline_handler_key(ty_s).map(Cow::Owned),
-    };
-    Some(Cow::Borrowed(k))
-}
-
-fn legacy_event_type_alias(ty: &str) -> Option<&'static str> {
-    Some(match ty {
-        "animationstart" => "webkitAnimationStart",
-        "animationiteration" => "webkitAnimationIteration",
-        "animationend" => "webkitAnimationEnd",
-        "transitionend" => "webkitTransitionEnd",
-        _ => return None,
-    })
-}
-
-fn apply_on_prop_return<'a>(
-    tc: &mut v8::PinScope<'a, '_>,
-    ev: &EventView<'a>,
-    is_beforeunload: bool,
-    r: Local<'a, v8::Value>,
-) {
-    if is_beforeunload {
-        if !r.is_null_or_undefined()
-            && let Some(coerced) = r.to_string(tc)
-        {
-            let rvk = s(tc, "returnValue");
-            let cur_rv = ev
-                .obj
-                .get(tc, rvk.into())
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(tc))
-                .unwrap_or_default();
-            if cur_rv.is_empty() {
-                let _ = ev.obj.set(tc, rvk.into(), coerced.into());
-            }
-            if ev.truthy(tc, S_CANCELABLE) && !ev.truthy(tc, S_PASSIVE) {
-                ev.set_bool(tc, S_PREVENTED, true);
-            }
-        }
-    } else if r.is_boolean()
-        && !r.is_true()
-        && ev.truthy(tc, S_CANCELABLE)
-        && !ev.truthy(tc, S_PASSIVE)
-    {
-        ev.set_bool(tc, S_PREVENTED, true);
-    }
-}
-
-/// Resolve both a callback object's iframe window AND its non-current realm
-/// `v8::Context` in a SINGLE `get_creation_context` call (non-proxy fast path).
-#[inline]
-fn cb_iframe_win_and_ctx<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    cbo: Local<'_, v8::Object>,
-) -> (
-    Option<Local<'s, v8::Object>>,
-    Option<Local<'s, v8::Context>>,
-) {
-    if cbo.is_proxy() {
-        let cur = scope.get_current_context();
-        let cw = ictx::object_iframe_win(scope, global, cbo);
-        let ctx = ictx::object_realm_context(scope, global, cbo).filter(|c| *c != cur);
-        return (cw, ctx);
-    }
-    let Some(ctx) = cbo.get_creation_context(scope) else {
-        return (None, None);
-    };
-    if ctx == scope.get_current_context() {
-        return (None, None);
-    }
-    (
-        ictx::win_for_child_global(scope, ctx.global(scope)),
-        Some(ctx),
-    )
 }
 
 /// Invariant per-dispatch context shared across every `invoke()` call in a
@@ -567,65 +190,6 @@ enum ListLookupCache<'a, 'b> {
     None,
     Record(&'b mut Option<Local<'a, v8::Array>>, &'b mut bool),
     Reuse(Option<Local<'a, v8::Array>>),
-}
-
-#[inline]
-fn lookup_iframe_win_fallback_fast<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    global: Local<'a, v8::Object>,
-    raw_iwin: Local<'a, v8::Object>,
-    ty_str: &str,
-    on_key: Option<&str>,
-) -> Option<Local<'a, v8::Function>> {
-    let key = on_key?;
-    if ty_str == "error"
-        && (priv_get_bool(scope, global, b"diting#g:reporting")
-            || prop_bool(scope, raw_iwin, "_ditingIframeReportingError"))
-    {
-        return None;
-    }
-    let ks = if key.is_ascii() {
-        istr(scope, key.as_bytes())
-    } else {
-        s(scope, key)
-    };
-    let own_fn = |sc: &mut v8::PinScope<'a, '_>, o: Local<'a, v8::Object>| {
-        o.get(sc, ks.into())
-            .and_then(as_fn)
-            .filter(|_| o.has_own_property(sc, ks.into()) == Some(true))
-    };
-    let fo_pk = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#frameOn");
-    if let Some(m) = raw_iwin.get_private(scope, fo_pk).and_then(as_obj)
-        && let Some(f) = own_fn(scope, m)
-    {
-        return Some(f);
-    }
-    let wh_k = istr(scope, b"__windowOnHandlers");
-    if let Some(st) = raw_iwin
-        .get(scope, wh_k.into())
-        .and_then(as_obj)
-        .filter(|_| raw_iwin.has_own_property(scope, wh_k.into()) == Some(true))
-        && let Some(f) = own_fn(scope, st)
-    {
-        return Some(f);
-    }
-    (!crate::webidl::dom::events_handlers::is_window_event_name(ty_str))
-        .then(|| own_fn(scope, raw_iwin))
-        .flatten()
-}
-
-#[inline]
-fn call_hook_noarg<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    h: Option<Local<'a, v8::Object>>,
-    name: &str,
-) {
-    if let Some(h) = h
-        && let Some(f) = hook_fn(scope, h, name)
-    {
-        let u = v8::undefined(scope);
-        f.call(scope, u.into(), &[]);
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -682,8 +246,12 @@ fn invoke_with_cache<'a>(
     run: &mut RunState<'a, '_, '_>,
     list_cache: ListLookupCache<'a, '_>,
 ) {
+    if scope.is_execution_terminating() {
+        return;
+    }
     let found = invoke_for_type(scope, ctx, ev, step, run, list_cache);
     if !found
+        && !scope.is_execution_terminating()
         && let Some(legacy) = legacy_event_type_alias(ctx.ty_s)
         && ev.truthy(scope, S_TRUSTED)
         && !ev.truthy(scope, S_IMMEDIATE)
@@ -698,7 +266,9 @@ fn invoke_with_cache<'a>(
         };
         ev.set(scope, S_TYPE, legacy_ty.into());
         let _ = invoke_for_type(scope, legacy_ctx, ev, step, run, ListLookupCache::None);
-        ev.set(scope, S_TYPE, ctx.ty.into());
+        if !scope.is_execution_terminating() {
+            ev.set(scope, S_TYPE, ctx.ty.into());
+        }
     }
 }
 
@@ -856,6 +426,7 @@ fn invoke_for_type<'a>(
                 let saved_ev =
                     push_cb_win_event(scope, ctx, step.hide_win_event, handler_iwin, ev.obj);
                 let use_5args = is_win_error && is_error_event_obj(scope, global, ev.obj);
+                let mut terminated = false;
                 {
                     v8::tc_scope!(let tc, scope);
                     maybe_pause_event_listener(tc, target, ty, handler.into());
@@ -868,29 +439,46 @@ fn invoke_for_type<'a>(
                     });
                     *run.any_listener_ran = true;
                     run.active_cache.invalidate();
-                    if let Some(r) = ret {
-                        if use_5args {
-                            if r.is_true()
-                                && ev.truthy(tc, S_CANCELABLE)
-                                && !ev.truthy(tc, S_PASSIVE)
-                            {
-                                ev.set_bool(tc, S_PREVENTED, true);
+                    if tc.has_terminated() || tc.is_execution_terminating() || !tc.can_continue() {
+                        diting_runtime::tc_reset_safe!(tc);
+                        terminated = true;
+                    } else {
+                        if let Some(r) = ret {
+                            if use_5args {
+                                if r.is_true()
+                                    && ev.truthy(tc, S_CANCELABLE)
+                                    && !ev.truthy(tc, S_PASSIVE)
+                                {
+                                    ev.set_bool(tc, S_PREVENTED, true);
+                                }
+                            } else {
+                                apply_on_prop_return(tc, ev, is_beforeunload, r);
                             }
-                        } else {
-                            apply_on_prop_return(tc, ev, is_beforeunload, r);
                         }
-                    }
-                    if tc.has_caught() && !tc.has_terminated() {
-                        let (exc, msg) = (tc.exception(), tc.message());
-                        tc.reset();
-                        if let Some(exc) = exc {
-                            stamp_caught_err_loc(tc, exc, msg);
-                            report_listener_exc(tc, global, h, handler_iwin, exc);
+                        if tc.has_terminated()
+                            || tc.is_execution_terminating()
+                            || !tc.can_continue()
+                        {
+                            diting_runtime::tc_reset_safe!(tc);
+                            terminated = true;
+                        } else if tc.has_caught() {
+                            let (exc, msg) = (tc.exception(), tc.message());
+                            diting_runtime::tc_reset_safe!(tc);
+                            if let Some(exc) = exc {
+                                stamp_caught_err_loc(tc, exc, msg);
+                                report_listener_exc(tc, global, h, handler_iwin, exc);
+                                if tc.is_execution_terminating() {
+                                    terminated = true;
+                                }
+                            }
                         }
                     }
                 }
                 restore_cb_win_event(scope, ctx.cur_ev_priv, saved_ev);
                 restore_incumbent_override(scope, global, prev_inc);
+                if terminated || scope.is_execution_terminating() {
+                    return found_listener;
+                }
             }
         }
     }
@@ -915,6 +503,9 @@ fn invoke_for_type<'a>(
             | PathTargetKind::IframeDoc
     );
     for (entry_idx, &(e, f)) in snap_slice.iter().enumerate() {
+        if scope.is_execution_terminating() {
+            break;
+        }
         let (is_on_prop, is_once, passive, has_inc) = if f >= 0 {
             let removed = (f & F_REMOVED) != 0
                 || ((entry_idx > 0 || !skip_fallback_handler)
@@ -997,10 +588,15 @@ fn invoke_for_type<'a>(
         };
         *run.any_listener_ran = true;
         run.active_cache.invalidate();
+        let mut terminated = false;
         match outcome {
             CbOutcome::Done => {}
+            CbOutcome::Terminated => {
+                terminated = true;
+            }
             CbOutcome::CrossRealmExc(exc_g) => {
                 report_listener_exc(scope, global, h, cb_iwin, Local::new(scope, &exc_g));
+                terminated = scope.is_execution_terminating();
             }
             CbOutcome::MissingHandleEventCtx(octx_g) => {
                 let ex_g: v8::Global<v8::Value> = {
@@ -1015,12 +611,16 @@ fn invoke_for_type<'a>(
                 let cg = Local::new(scope, &octx_g).global(scope);
                 let child_win = ictx::win_for_child_global(scope, cg);
                 report_listener_exc(scope, global, h, child_win, Local::new(scope, &ex_g));
+                terminated = scope.is_execution_terminating();
             }
         }
         restore_cb_win_event(scope, ctx.cur_ev_priv, saved_ev);
         restore_incumbent_override(scope, global, prev_inc);
-        if passive {
+        if passive && !terminated && !scope.is_execution_terminating() {
             ev.set_bool(scope, S_PASSIVE, false);
+        }
+        if terminated || scope.is_execution_terminating() {
+            break;
         }
         if need_host_mt_checkpoint
             && !scope.is_execution_terminating()
@@ -1031,6 +631,9 @@ fn invoke_for_type<'a>(
             let prev_mt = push_incumbent_override(scope, global, &mut inc_priv, Some(u));
             diting_runtime::vm::perform_current_microtask_checkpoint(scope);
             restore_incumbent_override(scope, global, prev_mt);
+            if scope.is_execution_terminating() {
+                break;
+            }
         }
         if entry_idx + 1 < snap_slice.len() && ev.truthy(scope, S_IMMEDIATE) {
             break;
@@ -1038,30 +641,10 @@ fn invoke_for_type<'a>(
     }
     if native_hooks {
         event_hooks::eh_exit_direct(scope, global_for_ty);
-    } else {
+    } else if !scope.is_execution_terminating() {
         call_hook_noarg(scope, h, "exit");
     }
     found_listener
-}
-
-fn remove_entry_by<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    target: Local<'a, v8::Object>,
-    ty: Local<'a, v8::String>,
-    entry: Local<'a, v8::Array>,
-) {
-    if let (Some(cb), cap) = (entry.get_index(scope, E_CB), flag(scope, entry, E_CAPTURE)) {
-        remove_entry(scope, target, ty, cb, cap);
-    }
-}
-
-#[inline]
-fn has_click_in_progress(scope: &mut v8::PinScope<'_, '_>, target: Local<'_, v8::Object>) -> bool {
-    let k = istr(scope, b"_ditingClickInProgress");
-    target.has_own_property(scope, k.into()) == Some(true)
-        && target
-            .get(scope, k.into())
-            .is_some_and(|v| v.boolean_value(scope))
 }
 
 pub(super) fn dispatch_direct<'a>(
@@ -1069,6 +652,9 @@ pub(super) fn dispatch_direct<'a>(
     target: Local<'a, v8::Object>,
     evo: Local<'a, v8::Object>,
 ) -> Option<bool> {
+    if scope.is_execution_terminating() {
+        return None;
+    }
     let prefix = "Failed to execute 'dispatchEvent' on 'EventTarget'";
     let global = scope.get_current_context().global(scope);
     let (
@@ -1331,6 +917,9 @@ pub(super) fn dispatch_direct<'a>(
             let mut cap_empty_mask = 0u64;
             let mut cap_lists: [Option<Local<'a, v8::Array>>; 32] = [None; 32];
             let mut fire = |sc: &mut v8::PinScope<'a, '_>, idx: usize, phase: i32, cap: bool| {
+                if sc.is_execution_terminating() {
+                    return true;
+                }
                 let cur = if used_fast_path {
                     resolve_lazy_target(
                         sc,
@@ -1374,6 +963,9 @@ pub(super) fn dispatch_direct<'a>(
                     any_listener_ran: &mut any_listener_ran,
                 };
                 invoke_with_cache(sc, dctx, &ev, step, &mut run, mode);
+                if sc.is_execution_terminating() {
+                    return true;
+                }
                 if any_listener_ran {
                     cap_cache_valid = false;
                 } else if cap && is_empty && idx < 32 {
@@ -1381,10 +973,15 @@ pub(super) fn dispatch_direct<'a>(
                 }
                 (any_listener_ran || prev_ran) && ev.truthy(sc, S_STOPPED)
             };
-            if any_capture && !stopped {
+            if any_capture && !stopped && !scope.is_execution_terminating() {
                 stopped = (1..n).rev().any(|i| fire(scope, i, 1, true)) || fire(scope, 0, 2, true);
             }
-            if !stopped && !fire(scope, 0, 2, false) && bubbles {
+            if !stopped
+                && !scope.is_execution_terminating()
+                && !fire(scope, 0, 2, false)
+                && bubbles
+                && !scope.is_execution_terminating()
+            {
                 let _ = (1..n).any(|i| fire(scope, i, 3, false));
             }
         } else {
@@ -1424,6 +1021,10 @@ pub(super) fn dispatch_direct<'a>(
             final_rel_override = outcome.final_rel_override;
         }
     } // !dead_unload
+    drop(active_path_guard);
+    if scope.is_execution_terminating() {
+        return None;
+    }
     let nul = v8::null(scope);
     ev.set_phase(scope, 0, nul.into());
     for (slot, val) in [
@@ -1435,7 +1036,6 @@ pub(super) fn dispatch_direct<'a>(
     ] {
         ev.set(scope, slot, val);
     }
-    drop(active_path_guard);
     if clear_targets {
         ev.set(scope, S_TARGET, nul.into());
         event_hooks::set_event_related_target(scope, evo, nul.into());
@@ -1497,3 +1097,157 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
         rv.set_bool(ret);
     }
 });
+
+#[cfg(test)]
+mod tests {
+    use super::super::event_target_shadow::{ActivePathGuard, materialize_active_path};
+    use super::*;
+
+    #[test]
+    fn active_path_guard_monotonic_tokens_prevent_stale_slot_resurrection() {
+        let mut vm = diting_runtime::Vm::new();
+        vm.with_scope(|scope| {
+            let obj_a = v8::Object::new(scope);
+            let obj_b = v8::Object::new(scope);
+            let obj_c = v8::Object::new(scope);
+
+            let (guard_a, tok_a) =
+                ActivePathGuard::push(scope, Some(obj_a), Vec::new(), false, &[]);
+            assert!(tok_a > 0, "tokens must be strictly positive");
+            let arr_a = materialize_active_path(scope, tok_a).expect("active token resolves");
+            assert_eq!(arr_a.length(), 1);
+            assert!(
+                arr_a
+                    .get_index(scope, 0)
+                    .unwrap()
+                    .strict_equals(obj_a.into())
+            );
+
+            // Drop guard_a, then push guard_b at slot 0: stale tok_a must NOT resurrect guard_b.
+            drop(guard_a);
+            assert!(materialize_active_path(scope, tok_a).is_none());
+
+            let (guard_b, tok_b) =
+                ActivePathGuard::push(scope, Some(obj_b), Vec::new(), false, &[]);
+            assert_ne!(
+                tok_a, tok_b,
+                "monotonic generation tokens must not reuse 0-based slot"
+            );
+            assert!(
+                materialize_active_path(scope, tok_a).is_none(),
+                "stale token must never resolve to a newer dispatch at slot 0"
+            );
+            let arr_b = materialize_active_path(scope, tok_b).expect("tok_b resolves");
+            assert!(
+                arr_b
+                    .get_index(scope, 0)
+                    .unwrap()
+                    .strict_equals(obj_b.into())
+            );
+
+            // Out-of-order drop removes only its own token and preserves sibling tokens.
+            let (guard_c, tok_c) =
+                ActivePathGuard::push(scope, Some(obj_c), Vec::new(), false, &[]);
+            assert_ne!(tok_b, tok_c);
+            drop(guard_b);
+            assert!(materialize_active_path(scope, tok_b).is_none());
+            let arr_c = materialize_active_path(scope, tok_c)
+                .expect("out-of-order drop of guard_b must not pop guard_c");
+            assert!(
+                arr_c
+                    .get_index(scope, 0)
+                    .unwrap()
+                    .strict_equals(obj_c.into())
+            );
+            drop(guard_c);
+            assert!(materialize_active_path(scope, tok_c).is_none());
+            assert!(materialize_active_path(scope, 0).is_none());
+            assert!(materialize_active_path(scope, -1).is_none());
+        });
+    }
+
+    #[test]
+    fn dispatch_propagates_termination_and_never_resurrects_aborted_path_token() {
+        fn cb_terminate(
+            scope: &mut v8::PinScope<'_, '_>,
+            _args: v8::FunctionCallbackArguments<'_>,
+            _rv: v8::ReturnValue<'_, v8::Value>,
+        ) {
+            scope.terminate_execution();
+        }
+
+        let mut vm = diting_runtime::Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            super::super::install(scope, global);
+            let f = v8::Function::new(scope, cb_terminate).unwrap();
+            let k = v8::String::new(scope, "__term").unwrap();
+            global.set(scope, k.into(), f.into());
+        });
+
+        vm.eval_string(
+            r#"
+            globalThis.__ran1 = 0;
+            globalThis.__ran2 = 0;
+            globalThis.__target = new EventTarget();
+            globalThis.__target.addEventListener('ping', () => {
+                globalThis.__ran1++;
+                __term();
+                while (true) {}
+            });
+            globalThis.__target.addEventListener('ping', () => {
+                globalThis.__ran2++;
+            });
+            globalThis.__abortedEv = new Event('ping');
+            "#,
+        )
+        .unwrap();
+
+        let err = vm
+            .eval_string("globalThis.__target.dispatchEvent(globalThis.__abortedEv)")
+            .unwrap_err();
+        assert!(
+            matches!(err, diting_runtime::LoopError::Terminated),
+            "dispatchEvent must propagate TerminateExecution, got {err:?}"
+        );
+        vm.revive();
+
+        assert_eq!(vm.eval_string("String(globalThis.__ran1)").unwrap(), "1");
+        assert_eq!(
+            vm.eval_string("String(globalThis.__ran2)").unwrap(),
+            "0",
+            "listeners queued after a terminating listener must not execute"
+        );
+
+        // Even while a fresh EventTarget dispatch is active, inspecting the
+        // aborted event's composedPath() (or a stale Int32 S_PATH token) must
+        // return [] instead of resurrecting the new dispatch's path.
+        let stale_len = vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let obj_live = v8::Object::new(scope);
+            let (guard_old, tok_old) =
+                ActivePathGuard::push(scope, Some(obj_live), Vec::new(), false, &[]);
+            drop(guard_old);
+
+            let ev_k = v8::String::new(scope, "__abortedEv").unwrap();
+            let ev_obj =
+                Local::<v8::Object>::try_from(global.get(scope, ev_k.into()).unwrap()).unwrap();
+            let ev_priv = crate::realm_state::cached_ev_priv(scope, 0, b"diting#ev-state");
+            let ev_view = EventView::new_with_key(scope, ev_obj, ev_priv).unwrap();
+            let stale_tv: Local<v8::Value> = v8::Integer::new(scope, tok_old).into();
+            ev_view.set(scope, S_PATH, stale_tv);
+
+            let (_guard_live, _tok_live) =
+                ActivePathGuard::push(scope, Some(obj_live), Vec::new(), false, &[]);
+            let cp_k = v8::String::new(scope, "composedPath").unwrap();
+            let cp_fn =
+                Local::<v8::Function>::try_from(ev_obj.get(scope, cp_k.into()).unwrap()).unwrap();
+            let res = cp_fn.call(scope, ev_obj.into(), &[]).unwrap();
+            Local::<v8::Array>::try_from(res).unwrap().length()
+        });
+        assert_eq!(
+            stale_len, 0,
+            "stale S_PATH token must yield empty composedPath() even during another active dispatch"
+        );
+    }
+}

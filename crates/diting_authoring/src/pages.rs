@@ -13,7 +13,34 @@
 //! short last viewport makes the clamp land exactly on the page's start
 //! offset instead of pulling it back into the previous page's content.
 
+use crate::pages_ttf::subset_ttf_inner;
+#[cfg(test)]
+use crate::pages_ttf::subset_ttf_preserve_gids;
 use diting::diting_browser::Page;
+
+/// JS helper used by `print_bands` and `slide_bands` to detect whether an
+/// element sits inside a viewport-fixed subtree (`position: fixed` with no
+/// containing-block transform/filter/perspective ancestor). Viewport-fixed
+/// elements are not shifted by `-window.scrollX/-window.scrollY` in
+/// `getBoundingClientRect()`.
+const JS_IS_FIXED: &str = "const isFixed = (el) => { \
+    let fixed = false; \
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) { \
+      try { \
+        const cs = getComputedStyle(cur); \
+        if (!cs) continue; \
+        if (fixed) { \
+          if ((cs.transform && cs.transform !== 'none') || \
+              (cs.filter && cs.filter !== 'none') || \
+              (cs.backdropFilter && cs.backdropFilter !== 'none') || \
+              (cs.perspective && cs.perspective !== 'none')) return false; \
+        } else if (cs.position === 'fixed') { \
+          fixed = true; \
+        } \
+      } catch (_) {} \
+    } \
+    return fixed; \
+  };";
 
 /// How the page set is cut.
 #[derive(Debug, Clone)]
@@ -245,36 +272,50 @@ fn print_bands(
     if !(page_w.is_finite() && page_w > 0.0 && page_h.is_finite() && page_h > 0.0) {
         return Err(PageError::EmptyDocument);
     }
-    // Bottoms of body's direct children (document coords — gBCR reads the
-    // same Rust layout cache the band paint uses), forced CSS page-break
+    // Bottoms of body's direct children (document coords — add `window.scrollY`
+    // to viewport-relative `getBoundingClientRect()` for non-fixed elements so
+    // scrolled pages never shift pagination cuts), forced CSS page-break
     // positions across body descendants, plus scroll/viewport extents in one probe.
     let probe = diting::diting_layout::without_classic_scrollbars(|| {
         page.evaluate_with_timeout(
-            "(() => { const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','LINK','META']); \
-             const forced = new Set(['always','page','left','right','recto','verso']); \
-             const kids = (document.body && document.body.children) || []; \
-             const out = []; \
-             for (const e of kids) { if (skip.has(e.tagName)) continue; out.push(e.getBoundingClientRect().bottom); } \
-             const brk = []; let maxB = 0; \
-             if (document.body && typeof document.body.querySelectorAll === 'function') { \
-               const all = document.body.querySelectorAll('*'); \
-               const lim = Math.min(all.length, 4096); \
-               for (let i = 0; i < lim; i++) { \
-                 const el = all[i]; if (skip.has(el.tagName)) continue; \
-                 const r = el.getBoundingClientRect(); \
-                 if (r && isFinite(r.bottom) && r.height > 0 && r.bottom > maxB) maxB = r.bottom; \
-                 try { \
-                   const cs = getComputedStyle(el); \
-                   if (!cs || cs.display === 'none') continue; \
-                   const bb = String(cs.breakBefore || cs.pageBreakBefore || '').trim().toLowerCase(); \
-                   const ba = String(cs.breakAfter || cs.pageBreakAfter || '').trim().toLowerCase(); \
-                   if (forced.has(bb) && isFinite(r.top) && r.top > 0.5) brk.push(r.top); \
-                   if (forced.has(ba) && isFinite(r.bottom) && r.bottom > 0.5) brk.push(r.bottom); \
-                 } catch (_) {} \
-               } \
-             } \
-             const d = document.documentElement; \
-             return { b: out, f: brk, mb: maxB, sh: d.scrollHeight, ih: window.innerHeight }; })()",
+            &format!(
+                "(() => {{ \
+                 const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','LINK','META']); \
+                 const forced = new Set(['always','page','left','right','recto','verso']); \
+                 const sy = Number(window.scrollY || window.pageYOffset || 0) || 0; \
+                 {JS_IS_FIXED} \
+                 const kids = (document.body && document.body.children) || []; \
+                 const out = []; \
+                 for (const e of kids) {{ \
+                   if (skip.has(e.tagName)) continue; \
+                   const r = e.getBoundingClientRect(); \
+                   const addY = sy && !isFixed(e) ? sy : 0; \
+                   out.push(r.bottom + addY); \
+                 }} \
+                 const brk = []; let maxB = 0; \
+                 if (document.body && typeof document.body.querySelectorAll === 'function') {{ \
+                   const all = document.body.querySelectorAll('*'); \
+                   const lim = Math.min(all.length, 4096); \
+                   for (let i = 0; i < lim; i++) {{ \
+                     const el = all[i]; if (skip.has(el.tagName)) continue; \
+                     const r = el.getBoundingClientRect(); \
+                     const addY = sy && !isFixed(el) ? sy : 0; \
+                     const top = r ? r.top + addY : NaN; \
+                     const bot = r ? r.bottom + addY : NaN; \
+                     if (r && isFinite(bot) && r.height > 0 && bot > maxB) maxB = bot; \
+                     try {{ \
+                       const cs = getComputedStyle(el); \
+                       if (!cs || cs.display === 'none') continue; \
+                       const bb = String(cs.breakBefore || cs.pageBreakBefore || '').trim().toLowerCase(); \
+                       const ba = String(cs.breakAfter || cs.pageBreakAfter || '').trim().toLowerCase(); \
+                       if (forced.has(bb) && isFinite(top) && top > 0.5) brk.push(top); \
+                       if (forced.has(ba) && isFinite(bot) && bot > 0.5) brk.push(bot); \
+                     }} catch (_) {{}} \
+                   }} \
+                 }} \
+                 const d = document.documentElement; \
+                 return {{ b: out, f: brk, mb: maxB, sh: d.scrollHeight, ih: window.innerHeight }}; }})()"
+            ),
             PAGE_EVAL_TIMEOUT,
         )
     });
@@ -449,10 +490,14 @@ fn slide_bands(page: &mut Page, selector: &str, max_pages: usize) -> Result<Vec<
         &format!(
             "(() => {{ const nodes = document.querySelectorAll({lit}); \
              if (nodes.length > {max_scan}) return {{ overflow: nodes.length }}; \
+             const sx = Number(window.scrollX || window.pageXOffset || 0) || 0; \
+             const sy = Number(window.scrollY || window.pageYOffset || 0) || 0; \
+             {JS_IS_FIXED} \
              const out = []; \
              for (const e of nodes) {{ \
                const r = e.getBoundingClientRect(); \
-               out.push([r.x, r.y, r.width, r.height]); \
+               const fixed = (sx || sy) ? isFixed(e) : false; \
+               out.push([r.x + (fixed ? 0 : sx), r.y + (fixed ? 0 : sy), r.width, r.height]); \
                if (out.length > {effective_cap} + 16) break; \
              }} \
              return {{ rects: out, total: nodes.length }}; }})()"
@@ -658,362 +703,6 @@ pub fn rle_rgb_or_solid_of(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u
     rle_rgb_of(width, height, rgba)
 }
 
-/// Pure-Rust TrueType subsetter for PDF `FontFile2`: keeps `.notdef` (GID 0),
-/// every GID in `used_gids`, and composite glyph components recursively. When
-/// `remap_dense` is true, kept GIDs are packed densely into `0..keep.len()`
-/// (updating composite component references and emitting a 32-byte `post` v3.0
-/// table) so sparse high GIDs (e.g. digits at GID 8050+) do not inflate
-/// `loca`/`hmtx` by 64 KB+.
-fn subset_ttf_inner<'a>(
-    bytes: &'a [u8],
-    used_gids: &std::collections::BTreeSet<u16>,
-    remap_dense: bool,
-) -> (
-    std::borrow::Cow<'a, [u8]>,
-    Option<std::collections::BTreeMap<u16, u16>>,
-) {
-    use std::borrow::Cow;
-    use std::collections::{BTreeMap, BTreeSet};
-
-    let rb_u16 = |buf: &[u8], off: usize| -> Option<u16> {
-        let s = buf.get(off..off + 2)?;
-        Some(u16::from_be_bytes([s[0], s[1]]))
-    };
-    let rb_u32 = |buf: &[u8], off: usize| -> Option<u32> {
-        let s = buf.get(off..off + 4)?;
-        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-    };
-    if bytes.len() < 12 || rb_u32(bytes, 0) != Some(0x0001_0000) {
-        return (Cow::Borrowed(bytes), None);
-    }
-    let Some(num_tables) = rb_u16(bytes, 4).map(usize::from) else {
-        return (Cow::Borrowed(bytes), None);
-    };
-    if bytes.len() < 12 + num_tables * 16 {
-        return (Cow::Borrowed(bytes), None);
-    }
-    let mut tables: BTreeMap<[u8; 4], &[u8]> = BTreeMap::new();
-    for i in 0..num_tables {
-        let rec = 12 + i * 16;
-        let tag: [u8; 4] = bytes[rec..rec + 4].try_into().unwrap_or([0; 4]);
-        let (Some(off), Some(len)) = (rb_u32(bytes, rec + 8), rb_u32(bytes, rec + 12)) else {
-            return (Cow::Borrowed(bytes), None);
-        };
-        let (off, len) = (off as usize, len as usize);
-        let Some(slice) = bytes.get(off..off.saturating_add(len)) else {
-            return (Cow::Borrowed(bytes), None);
-        };
-        tables.insert(tag, slice);
-    }
-    let (
-        Some(&orig_head),
-        Some(&orig_maxp),
-        Some(&orig_hhea),
-        Some(&orig_hmtx),
-        Some(&orig_loca),
-        Some(&orig_glyf),
-    ) = (
-        tables.get(b"head"),
-        tables.get(b"maxp"),
-        tables.get(b"hhea"),
-        tables.get(b"hmtx"),
-        tables.get(b"loca"),
-        tables.get(b"glyf"),
-    )
-    else {
-        return (Cow::Borrowed(bytes), None);
-    };
-    if orig_head.len() < 54 || orig_maxp.len() < 6 || orig_hhea.len() < 36 {
-        return (Cow::Borrowed(bytes), None);
-    }
-    let Some(loc_fmt) = rb_u16(orig_head, 50) else {
-        return (Cow::Borrowed(bytes), None);
-    };
-    let Some(orig_ng) = rb_u16(orig_maxp, 4).map(usize::from) else {
-        return (Cow::Borrowed(bytes), None);
-    };
-    let Some(orig_nhm) = rb_u16(orig_hhea, 34).map(usize::from) else {
-        return (Cow::Borrowed(bytes), None);
-    };
-    if orig_ng == 0 || orig_nhm == 0 || orig_nhm > orig_ng {
-        return (Cow::Borrowed(bytes), None);
-    }
-    let mut offsets: Vec<usize> = Vec::with_capacity(orig_ng + 1);
-    match loc_fmt {
-        0 => {
-            if orig_loca.len() < (orig_ng + 1) * 2 {
-                return (Cow::Borrowed(bytes), None);
-            }
-            for i in 0..=orig_ng {
-                offsets.push(usize::from(rb_u16(orig_loca, i * 2).unwrap_or(0)) * 2);
-            }
-        }
-        1 => {
-            if orig_loca.len() < (orig_ng + 1) * 4 {
-                return (Cow::Borrowed(bytes), None);
-            }
-            for i in 0..=orig_ng {
-                offsets.push(rb_u32(orig_loca, i * 4).unwrap_or(0) as usize);
-            }
-        }
-        _ => return (Cow::Borrowed(bytes), None),
-    }
-
-    // Expand composite glyph components transitively starting from {0} U used_gids.
-    let mut keep: BTreeSet<u16> = BTreeSet::new();
-    let mut stack: Vec<u16> = Vec::with_capacity(used_gids.len() + 1);
-    keep.insert(0);
-    stack.push(0);
-    for &g in used_gids {
-        if (g as usize) < orig_ng && keep.insert(g) {
-            stack.push(g);
-        }
-    }
-    while let Some(gid) = stack.pop() {
-        let g = gid as usize;
-        let (start, end) = (offsets[g], offsets[g + 1]);
-        if end <= start || end > orig_glyf.len() || end - start < 10 {
-            continue;
-        }
-        let n_contours = i16::from_be_bytes([orig_glyf[start], orig_glyf[start + 1]]);
-        if n_contours >= 0 {
-            continue;
-        }
-        let mut pos = start + 10;
-        while pos + 4 <= end {
-            let flags = u16::from_be_bytes([orig_glyf[pos], orig_glyf[pos + 1]]);
-            let comp = u16::from_be_bytes([orig_glyf[pos + 2], orig_glyf[pos + 3]]);
-            if (comp as usize) < orig_ng && keep.insert(comp) {
-                stack.push(comp);
-            }
-            pos += 4;
-            pos += if flags & 0x0001 != 0 { 4 } else { 2 };
-            pos += if flags & 0x0008 != 0 {
-                2
-            } else if flags & 0x0040 != 0 {
-                4
-            } else if flags & 0x0080 != 0 {
-                8
-            } else {
-                0
-            };
-            if flags & 0x0020 == 0 {
-                break;
-            }
-        }
-    }
-
-    let dense_map: Option<BTreeMap<u16, u16>> = if remap_dense {
-        Some(
-            keep.iter()
-                .enumerate()
-                .map(|(idx, &old)| (old, idx as u16))
-                .collect(),
-        )
-    } else {
-        None
-    };
-    let kept_list: Vec<u16> = keep.iter().copied().collect();
-    let new_ng = if dense_map.is_some() {
-        kept_list.len().max(1)
-    } else {
-        (keep.iter().next_back().copied().unwrap_or(0) as usize + 1)
-            .min(orig_ng)
-            .max(1)
-    };
-    let mut new_glyf: Vec<u8> = Vec::new();
-    let mut new_loca: Vec<u8> = Vec::with_capacity((new_ng + 1) * 4);
-    let append_glyph = |old_gid: usize, dst: &mut Vec<u8>, map: Option<&BTreeMap<u16, u16>>| {
-        let (start, end) = (offsets[old_gid], offsets[old_gid + 1]);
-        if start < end && end <= orig_glyf.len() {
-            let base = dst.len();
-            dst.extend_from_slice(&orig_glyf[start..end]);
-            if let Some(m) = map
-                && end - start >= 10
-                && i16::from_be_bytes([dst[base], dst[base + 1]]) < 0
-            {
-                let mut pos = base + 10;
-                let end_dst = base + (end - start);
-                while pos + 4 <= end_dst {
-                    let flags = u16::from_be_bytes([dst[pos], dst[pos + 1]]);
-                    let comp = u16::from_be_bytes([dst[pos + 2], dst[pos + 3]]);
-                    let mapped = m.get(&comp).copied().unwrap_or(0);
-                    dst[pos + 2..pos + 4].copy_from_slice(&mapped.to_be_bytes());
-                    pos += 4;
-                    pos += if flags & 0x0001 != 0 { 4 } else { 2 };
-                    pos += if flags & 0x0008 != 0 {
-                        2
-                    } else if flags & 0x0040 != 0 {
-                        4
-                    } else if flags & 0x0080 != 0 {
-                        8
-                    } else {
-                        0
-                    };
-                    if flags & 0x0020 == 0 {
-                        break;
-                    }
-                }
-            }
-            while !dst.len().is_multiple_of(4) {
-                dst.push(0);
-            }
-        }
-    };
-    if dense_map.is_some() {
-        for &old_gid in &kept_list {
-            new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
-            append_glyph(old_gid as usize, &mut new_glyf, dense_map.as_ref());
-        }
-    } else {
-        for g in 0..new_ng {
-            new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
-            if keep.contains(&(g as u16)) {
-                append_glyph(g, &mut new_glyf, None);
-            }
-        }
-    }
-    new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
-    if new_glyf.is_empty() {
-        new_glyf.extend_from_slice(&[0u8; 4]);
-    }
-
-    let mut new_head = orig_head.to_vec();
-    new_head[8..12].copy_from_slice(&[0, 0, 0, 0]);
-    new_head[50..52].copy_from_slice(&1u16.to_be_bytes());
-
-    let mut new_maxp = orig_maxp.to_vec();
-    new_maxp[4..6].copy_from_slice(&(new_ng as u16).to_be_bytes());
-
-    let mut new_hhea = orig_hhea.to_vec();
-    new_hhea[34..36].copy_from_slice(&(new_ng as u16).to_be_bytes());
-
-    let mut new_hmtx: Vec<u8> = Vec::with_capacity(new_ng * 4);
-    let last_adv = orig_hmtx
-        .get((orig_nhm - 1) * 4..(orig_nhm - 1) * 4 + 2)
-        .unwrap_or(&[0, 0]);
-    let push_hmtx = |old_g: usize, dst: &mut Vec<u8>| {
-        if old_g < orig_nhm {
-            if let Some(ent) = orig_hmtx.get(old_g * 4..old_g * 4 + 4) {
-                dst.extend_from_slice(ent);
-            } else {
-                dst.extend_from_slice(&[0, 0, 0, 0]);
-            }
-        } else {
-            let lsb_off = orig_nhm * 4 + (old_g - orig_nhm) * 2;
-            let lsb = orig_hmtx.get(lsb_off..lsb_off + 2).unwrap_or(&[0, 0]);
-            dst.extend_from_slice(last_adv);
-            dst.extend_from_slice(lsb);
-        }
-    };
-    if dense_map.is_some() {
-        for &old_gid in &kept_list {
-            push_hmtx(old_gid as usize, &mut new_hmtx);
-        }
-    } else {
-        for g in 0..new_ng {
-            push_hmtx(g, &mut new_hmtx);
-        }
-    }
-
-    // Minimal valid format-4 cmap (single sentinel segment 0xFFFF).
-    let minimal_cmap: Vec<u8> = vec![
-        0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12, // header + record (3,1 -> 12)
-        0, 4, 0, 24, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, // format 4, len 24, segCountX2=2
-        0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 1, 0, 0, // end, pad, start, delta, rangeOff
-    ];
-
-    let mut out_tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
-    out_tables.insert(*b"cmap", minimal_cmap);
-    out_tables.insert(*b"glyf", new_glyf);
-    out_tables.insert(*b"head", new_head);
-    out_tables.insert(*b"hhea", new_hhea);
-    out_tables.insert(*b"hmtx", new_hmtx);
-    out_tables.insert(*b"loca", new_loca);
-    out_tables.insert(*b"maxp", new_maxp);
-    for tag in [b"OS/2", b"cvt ", b"fpgm", b"name", b"post", b"prep"] {
-        if tag == b"post" && dense_map.is_some() {
-            // Emit compact 32-byte post format 3.0 so glyphNameIndex never
-            // mismatches the compacted `maxp.numGlyphs`.
-            let mut post3 = vec![0u8; 32];
-            post3[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
-            if let Some(&orig_post) = tables.get(b"post")
-                && orig_post.len() >= 32
-            {
-                post3[4..32].copy_from_slice(&orig_post[4..32]);
-            }
-            out_tables.insert(*tag, post3);
-        } else if let Some(&data) = tables.get(tag) {
-            out_tables.insert(*tag, data.to_vec());
-        }
-    }
-
-    let nt = out_tables.len() as u16;
-    let mut entry_sel = 0u16;
-    let mut max_pow2 = 1u16;
-    while max_pow2.saturating_mul(2) <= nt {
-        max_pow2 *= 2;
-        entry_sel += 1;
-    }
-    let search_range = max_pow2 * 16;
-    let range_shift = nt * 16 - search_range;
-
-    let checksum = |buf: &[u8]| -> u32 {
-        let mut sum = 0u32;
-        let mut idx = 0usize;
-        while idx < buf.len() {
-            let b0 = *buf.get(idx).unwrap_or(&0);
-            let b1 = *buf.get(idx + 1).unwrap_or(&0);
-            let b2 = *buf.get(idx + 2).unwrap_or(&0);
-            let b3 = *buf.get(idx + 3).unwrap_or(&0);
-            sum = sum.wrapping_add(u32::from_be_bytes([b0, b1, b2, b3]));
-            idx += 4;
-        }
-        sum
-    };
-
-    let mut out = Vec::new();
-    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-    out.extend_from_slice(&nt.to_be_bytes());
-    out.extend_from_slice(&search_range.to_be_bytes());
-    out.extend_from_slice(&entry_sel.to_be_bytes());
-    out.extend_from_slice(&range_shift.to_be_bytes());
-
-    let mut cur_off = 12 + (nt as usize) * 16;
-    let mut head_off = None;
-    for (tag, data) in &out_tables {
-        if tag == b"head" {
-            head_off = Some(cur_off);
-        }
-        out.extend_from_slice(tag);
-        out.extend_from_slice(&checksum(data).to_be_bytes());
-        out.extend_from_slice(&(cur_off as u32).to_be_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        cur_off += (data.len() + 3) & !3;
-    }
-    for data in out_tables.values() {
-        out.extend_from_slice(data);
-        while !out.len().is_multiple_of(4) {
-            out.push(0);
-        }
-    }
-    if let Some(ho) = head_off
-        && ho + 12 <= out.len()
-    {
-        let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
-        out[ho + 8..ho + 12].copy_from_slice(&adj.to_be_bytes());
-    }
-    (Cow::Owned(out), dense_map)
-}
-
-#[cfg(test)]
-fn subset_ttf_preserve_gids<'a>(
-    bytes: &'a [u8],
-    used_gids: &std::collections::BTreeSet<u16>,
-) -> std::borrow::Cow<'a, [u8]> {
-    subset_ttf_inner(bytes, used_gids, false).0
-}
-
 /// Encode an RGBA frame as PNG (the standalone-pages path).
 pub fn png_of(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     diting::diting_layout::image::encode_png_rgba(width.max(1), height.max(1), rgba)
@@ -1032,6 +721,99 @@ pub struct PdfPageLayout {
     pub margin_left_pt: f64,
     pub margin_top_pt: f64,
     pub scale: f64,
+}
+
+impl PdfPageLayout {
+    /// Validate that paper dimensions, margins, and scale are finite and
+    /// geometrically valid (positive paper size & scale, non-negative margins
+    /// strictly smaller than the corresponding paper dimension).
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.paper_width_pt.is_finite() && self.paper_width_pt > 0.0) {
+            return Err(format!(
+                "invalid PDF paper_width_pt: {} (must be finite and > 0)",
+                self.paper_width_pt
+            ));
+        }
+        if !(self.paper_height_pt.is_finite() && self.paper_height_pt > 0.0) {
+            return Err(format!(
+                "invalid PDF paper_height_pt: {} (must be finite and > 0)",
+                self.paper_height_pt
+            ));
+        }
+        if !(self.margin_left_pt.is_finite()
+            && self.margin_left_pt >= 0.0
+            && self.margin_left_pt < self.paper_width_pt)
+        {
+            return Err(format!(
+                "invalid PDF margin_left_pt: {} for paper_width_pt {}",
+                self.margin_left_pt, self.paper_width_pt
+            ));
+        }
+        if !(self.margin_top_pt.is_finite()
+            && self.margin_top_pt >= 0.0
+            && self.margin_top_pt < self.paper_height_pt)
+        {
+            return Err(format!(
+                "invalid PDF margin_top_pt: {} for paper_height_pt {}",
+                self.margin_top_pt, self.paper_height_pt
+            ));
+        }
+        if !(self.scale.is_finite() && self.scale > 0.0) {
+            return Err(format!(
+                "invalid PDF scale: {} (must be finite and > 0)",
+                self.scale
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate this layout together with opposite right/bottom margins so the
+    /// sum of opposite margins stays strictly smaller than the paper size.
+    pub fn validate_margins(
+        &self,
+        margin_right_pt: f64,
+        margin_bottom_pt: f64,
+    ) -> Result<(), String> {
+        self.validate()?;
+        if !(margin_right_pt.is_finite() && margin_right_pt >= 0.0) {
+            return Err(format!(
+                "invalid PDF margin_right_pt: {margin_right_pt} (must be finite and >= 0)"
+            ));
+        }
+        if !(margin_bottom_pt.is_finite() && margin_bottom_pt >= 0.0) {
+            return Err(format!(
+                "invalid PDF margin_bottom_pt: {margin_bottom_pt} (must be finite and >= 0)"
+            ));
+        }
+        let h_margins = self.margin_left_pt + margin_right_pt;
+        if !(h_margins.is_finite() && h_margins < self.paper_width_pt) {
+            return Err(format!(
+                "invalid PDF horizontal margins ({} + {} >= paper_width_pt {})",
+                self.margin_left_pt, margin_right_pt, self.paper_width_pt
+            ));
+        }
+        let v_margins = self.margin_top_pt + margin_bottom_pt;
+        if !(v_margins.is_finite() && v_margins < self.paper_height_pt) {
+            return Err(format!(
+                "invalid PDF vertical margins ({} + {} >= paper_height_pt {})",
+                self.margin_top_pt, margin_bottom_pt, self.paper_height_pt
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Checked variant of [`pdf_of_pages_with_layout`] that rejects non-finite,
+/// non-positive, or geometrically inconsistent paper/margin settings with a
+/// clean error instead of emitting broken coordinates.
+pub fn try_pdf_of_pages_with_layout(
+    pages: &[(u32, u32, &[u8], &[diting::diting_layout::paint::PdfOp])],
+    layout: Option<PdfPageLayout>,
+) -> Result<Vec<u8>, String> {
+    if let Some(l) = layout {
+        l.validate()?;
+    }
+    Ok(pdf_of_pages_with_layout(pages, layout))
 }
 
 /// Pack per-page JPEGs + vector text layers as a PDF 1.4: each page embeds
@@ -1223,12 +1005,8 @@ pub fn pdf_of_pages_with_layout(
     for (i, &(w, h, jpeg, text_ops)) in pages.iter().enumerate() {
         let (px_to_pt, media_w, media_h, offset_x, band_top_pt, img_w_pt, img_h_pt, img_bottom_pt) =
             match layout {
-                Some(l) => {
-                    let s = if l.scale.is_finite() && l.scale > 0.0 {
-                        PX_TO_PT * l.scale
-                    } else {
-                        PX_TO_PT
-                    };
+                Some(l) if l.validate().is_ok() => {
+                    let s = PX_TO_PT * l.scale;
                     let iw = w as f64 * s;
                     let ih = h as f64 * s;
                     let top = l.paper_height_pt - l.margin_top_pt;
@@ -1243,7 +1021,7 @@ pub fn pdf_of_pages_with_layout(
                         top - ih,
                     )
                 }
-                None => {
+                _ => {
                     let iw = w as f64 * PX_TO_PT;
                     let ih = h as f64 * PX_TO_PT;
                     (PX_TO_PT, iw, ih, 0.0, ih, iw, ih, 0.0)
@@ -2606,5 +2384,246 @@ div { page-break-after: always; }
             })
             .collect();
         assert_eq!(page_texts, vec!["Page 1", "Page 2", "Page 3"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scrolled_print_and_slide_bands_preserve_document_coordinates() {
+        const SCROLLED_PRINT_HTML: &str = r#"<!doctype html><html><head><style>
+html,body{margin:0;padding:0}
+#hdr{position:fixed;top:0;left:0;width:400px;height:40px;background:#111}
+.blk{width:400px;height:200px}
+</style></head><body>
+<div id="hdr"></div>
+<div class="blk" style="background:#c0392b"></div>
+<div class="blk" style="background:#27ae60"></div>
+<div class="blk" style="background:#2980b9"></div>
+<div class="blk" style="background:#8e44ad"></div>
+</body></html>"#;
+
+        let mut page = navigated(SCROLLED_PRINT_HTML, "scrolled-print.html").await;
+        // Shrink viewport so scrollY can advance well past the first two blocks.
+        page.set_viewport_override(400.0, 300.0, false, Some(1.0));
+        let _ = page.evaluate("window.scrollTo(0, 350)");
+        let sy = page.evaluate("window.scrollY").as_f64().unwrap_or(0.0);
+        assert!(sy >= 300.0, "expected scrolled page, got scrollY={sy}");
+
+        let opts = PagePumpOptions {
+            mode: PageMode::Print,
+            page_size: (400.0, 300.0),
+            max_pages: 10,
+            collect_text: false,
+        };
+        let set = render_page_set(&mut page, &opts)
+            .await
+            .expect("scrolled print renders");
+        let shape: Vec<(f32, u32)> = set.pages.iter().map(|p| (p.origin_y, p.height)).collect();
+        assert_eq!(
+            shape,
+            vec![(0.0, 200), (200.0, 200), (400.0, 200), (600.0, 200)],
+            "scrolled print pagination must match unscrolled document-space breaks"
+        );
+
+        let mut slide_page = navigated(SLIDES_HTML, "scrolled-slides.html").await;
+        slide_page.set_viewport_override(400.0, 200.0, false, Some(1.0));
+        let _ = slide_page.evaluate("window.scrollTo(0, 250)");
+        let slide_sy = slide_page
+            .evaluate("window.scrollY")
+            .as_f64()
+            .unwrap_or(0.0);
+        assert!(
+            slide_sy >= 200.0,
+            "expected scrolled slides page, got scrollY={slide_sy}"
+        );
+        let slide_opts = PagePumpOptions {
+            mode: PageMode::Slides(".slide".to_string()),
+            page_size: (400.0, 300.0),
+            max_pages: 10,
+            collect_text: false,
+        };
+        let slide_set = render_page_set(&mut slide_page, &slide_opts)
+            .await
+            .expect("scrolled slides render");
+        let slide_shape: Vec<(f32, u32)> = slide_set
+            .pages
+            .iter()
+            .map(|p| (p.origin_y, p.height))
+            .collect();
+        assert_eq!(
+            slide_shape,
+            vec![(0.0, 120), (200.0, 200), (400.0, 160)],
+            "scrolled slide bands must keep document-space origins"
+        );
+    }
+
+    #[test]
+    fn ttf_subset_emits_post_v3_whenever_num_glyphs_changes_without_dense_remap() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        fn read_table<'a>(ttf: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
+            let nt = usize::from(u16::from_be_bytes([ttf[4], ttf[5]]));
+            for i in 0..nt {
+                let rec = 12 + i * 16;
+                if &ttf[rec..rec + 4] == want {
+                    let off = u32::from_be_bytes(ttf[rec + 8..rec + 12].try_into().ok()?) as usize;
+                    let len = u32::from_be_bytes(ttf[rec + 12..rec + 16].try_into().ok()?) as usize;
+                    return ttf.get(off..off + len);
+                }
+            }
+            None
+        }
+
+        // Build a minimal valid TTF with 10 glyphs and a `post` v2.0 table
+        // whose `numberOfGlyphs` is 10 and header bytes [4..32] carry a sentinel.
+        let orig_ng = 10u16;
+        let mut head = vec![0u8; 54];
+        head[50..52].copy_from_slice(&1u16.to_be_bytes()); // long loca
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&orig_ng.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[34..36].copy_from_slice(&orig_ng.to_be_bytes());
+        let hmtx = vec![0u8; usize::from(orig_ng) * 4];
+        let loca = vec![0u8; (usize::from(orig_ng) + 1) * 4];
+        let glyf = vec![0u8; 4];
+        let mut post = vec![0u8; 34 + usize::from(orig_ng) * 2];
+        post[0..4].copy_from_slice(&0x0002_0000u32.to_be_bytes()); // post v2.0
+        post[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes()); // sentinel italicAngle
+        post[32..34].copy_from_slice(&orig_ng.to_be_bytes()); // numberOfGlyphs = 10
+
+        let mut tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
+        tables.insert(*b"glyf", glyf);
+        tables.insert(*b"head", head);
+        tables.insert(*b"hhea", hhea);
+        tables.insert(*b"hmtx", hmtx);
+        tables.insert(*b"loca", loca);
+        tables.insert(*b"maxp", maxp);
+        tables.insert(*b"post", post);
+
+        let mut synth = Vec::new();
+        let nt = tables.len() as u16;
+        synth.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        synth.extend_from_slice(&nt.to_be_bytes());
+        synth.extend_from_slice(&[0u8; 6]);
+        let mut off = 12 + usize::from(nt) * 16;
+        for (tag, data) in &tables {
+            synth.extend_from_slice(tag);
+            synth.extend_from_slice(&0u32.to_be_bytes());
+            synth.extend_from_slice(&(off as u32).to_be_bytes());
+            synth.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            off += (data.len() + 3) & !3;
+        }
+        for data in tables.values() {
+            synth.extend_from_slice(data);
+            while !synth.len().is_multiple_of(4) {
+                synth.push(0);
+            }
+        }
+
+        // Subset keeping GIDs {0, 3} with remap_dense = false (max_gid = 3 <= 2048):
+        // new_ng = 4 != orig_ng = 10, so `post` must downgrade to 32-byte v3.0.
+        let used: BTreeSet<u16> = [3].into_iter().collect();
+        let sub = subset_ttf_preserve_gids(&synth, &used);
+        let sub_maxp = read_table(&sub, b"maxp").expect("maxp present");
+        assert_eq!(u16::from_be_bytes([sub_maxp[4], sub_maxp[5]]), 4);
+        let sub_post = read_table(&sub, b"post").expect("post present");
+        assert_eq!(sub_post.len(), 32, "post v3.0 must be 32 bytes");
+        assert_eq!(
+            u32::from_be_bytes(sub_post[0..4].try_into().unwrap()),
+            0x0003_0000,
+            "post must be upgraded to format 3.0 when numGlyphs shrinks"
+        );
+        assert_eq!(
+            &sub_post[4..8],
+            &0x1234_5678u32.to_be_bytes(),
+            "post v3.0 must preserve metric header fields [4..32]"
+        );
+
+        // Bundled font with small GIDs (<= 2048) also gets a 32-byte post v3.0 table.
+        let fonts = diting::diting_fonts::font_book();
+        let orig = fonts.pdf_face_bytes(diting::diting_layout::text::PdfFace::Regular);
+        let sub_bundled = subset_ttf_preserve_gids(orig, &[3, 36, 55].into_iter().collect());
+        let bundled_post = read_table(&sub_bundled, b"post").expect("bundled post present");
+        assert_eq!(bundled_post.len(), 32);
+        assert_eq!(
+            u32::from_be_bytes(bundled_post[0..4].try_into().unwrap()),
+            0x0003_0000
+        );
+    }
+
+    #[test]
+    fn pdf_page_layout_rejects_invalid_paper_and_margins() {
+        let valid = PdfPageLayout {
+            paper_width_pt: 612.0,
+            paper_height_pt: 792.0,
+            margin_left_pt: 36.0,
+            margin_top_pt: 36.0,
+            scale: 1.0,
+        };
+        assert!(valid.validate().is_ok());
+        assert!(valid.validate_margins(36.0, 36.0).is_ok());
+
+        let j1 = [0xFFu8, 0xD8, 0xFF, 0xD9];
+        assert!(try_pdf_of_pages_with_layout(&[(100, 100, &j1, &[])], Some(valid)).is_ok());
+
+        let invalid_cases = [
+            PdfPageLayout {
+                paper_width_pt: f64::NAN,
+                ..valid
+            },
+            PdfPageLayout {
+                paper_height_pt: f64::INFINITY,
+                ..valid
+            },
+            PdfPageLayout {
+                paper_width_pt: 0.0,
+                ..valid
+            },
+            PdfPageLayout {
+                paper_height_pt: -100.0,
+                ..valid
+            },
+            PdfPageLayout {
+                margin_left_pt: -1.0,
+                ..valid
+            },
+            PdfPageLayout {
+                margin_top_pt: f64::NAN,
+                ..valid
+            },
+            PdfPageLayout {
+                margin_left_pt: 612.0,
+                ..valid
+            },
+            PdfPageLayout {
+                margin_top_pt: 800.0,
+                ..valid
+            },
+            PdfPageLayout {
+                scale: f64::NEG_INFINITY,
+                ..valid
+            },
+            PdfPageLayout {
+                scale: 0.0,
+                ..valid
+            },
+        ];
+        for bad in invalid_cases {
+            assert!(bad.validate().is_err(), "expected Err for {bad:?}");
+            assert!(
+                try_pdf_of_pages_with_layout(&[(100, 100, &j1, &[])], Some(bad)).is_err(),
+                "try_pdf_of_pages_with_layout must reject {bad:?}"
+            );
+            let fallback_pdf = pdf_of_pages_with_layout(&[(100, 100, &j1, &[])], Some(bad));
+            let s = String::from_utf8_lossy(&fallback_pdf);
+            assert!(!s.contains("NaN") && !s.contains("inf"));
+            assert!(s.contains("/MediaBox [0 0 75.00 75.00]"));
+        }
+
+        // Opposite margins summing to >= paper size must also be rejected.
+        assert!(valid.validate_margins(576.0, 36.0).is_err());
+        assert!(valid.validate_margins(36.0, 756.0).is_err());
+        assert!(valid.validate_margins(-1.0, 36.0).is_err());
+        assert!(valid.validate_margins(36.0, f64::NAN).is_err());
+        assert!(valid.validate_margins(f64::INFINITY, 36.0).is_err());
     }
 }
