@@ -9,8 +9,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 #[cfg(feature = "screenshot")]
-use diting_css::Display;
-#[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
 #[cfg(feature = "screenshot")]
 use diting_webidl::layout_host::IframeVpLookup;
@@ -44,235 +42,10 @@ fn canonical_iframe_root(dom: &DomTree, root: NodeId) -> NodeId {
     }
 }
 
-/// Update `gs.css_extent` and clear focus when the focused node or a flat-tree
-/// ancestor became `display: none` during an incremental main-doc cascade.
 #[cfg(feature = "screenshot")]
-fn apply_main_extent_and_focus(
-    gs: &JsState,
-    dom: &DomTree,
-    styles: &diting_layout::SharedStyleMap,
-) {
-    let mut css_extent = 0.0f64;
-    let mut endless_cycle = 0.0f64;
-    for cs in styles.values() {
-        if let Some(a) = cs.animation.as_ref() {
-            if a.iterations.is_finite() {
-                css_extent = css_extent.max((a.delay + a.duration * a.iterations) as f64);
-            } else {
-                endless_cycle = endless_cycle.max((a.delay + a.duration) as f64);
-            }
-        }
-    }
-    for tr in gs.css_transitions.borrow().iter() {
-        css_extent = css_extent.max(tr.start + (tr.delay + tr.duration) as f64);
-    }
-    if css_extent <= 0.0 {
-        css_extent = endless_cycle;
-    }
-    gs.css_extent.set(css_extent);
-    if let Some(focused) = dom.focused_node() {
-        let mut cur = Some(focused);
-        let mut hidden = false;
-        while let Some(id) = cur {
-            if styles
-                .get(&id)
-                .is_some_and(|st| st.display == Some(Display::None))
-            {
-                hidden = true;
-                break;
-            }
-            cur = super::flat_parent(dom, id);
-        }
-        if hidden {
-            dom.set_focus_visible(None, false, None);
-        }
-    }
-}
-
-/// Run main-document `PersistentLayoutSession::sync_styles` (for either
-/// `StyleOnly` or the style phase of `GeometryOnly`).
-#[cfg(feature = "screenshot")]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_main_inc_styles(
-    gs: &JsState,
-    dom: &DomTree,
-    rules: &[diting_css::ParsedRule],
-    keyframes: &diting_css::KeyframesMap,
-    viewport: (f32, f32),
-    css_key: u64,
-    doc_base_str: Option<&str>,
-    anim_custom_ov: Option<std::sync::Arc<diting_layout::AnimCustomOverrides>>,
-    layout_env: Option<(bool, u64)>,
-    materialize: bool,
-) -> Option<diting_layout::SharedStyleMap> {
-    let base_url_hash = {
-        use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
-        doc_base_str.hash(&mut h);
-        h.finish()
-    };
-    let mut sessions = gs.incremental_sessions.borrow_mut();
-    let slot = sessions.main_slot_mut();
-    match layout_env {
-        Some((sb_hidden, web_fonts_key)) => {
-            slot.ensure_full_env(sb_hidden, web_fonts_key, base_url_hash)
-        }
-        None => slot.ensure_style_env(base_url_hash),
-    }
-    diting_css::with_doc_base_url(doc_base_str, || {
-        diting_layout::with_anim_custom_overrides(anim_custom_ov, || {
-            slot.session.sync_styles(
-                dom,
-                rules,
-                keyframes,
-                gs.effective_css_time(),
-                &gs.css_transitions.borrow(),
-                viewport,
-                Some(css_key),
-            );
-        })
-    });
-    apply_main_extent_and_focus(gs, dom, slot.session.styles());
-    materialize.then(|| materialize_shared_styles(slot.session.styles(), None))
-}
-
-/// Run main-document `PersistentLayoutSession::sync_layout_incremental_with_network`
-/// after `run_main_inc_styles`, update `gs.solves`, and pack output.
-#[cfg(feature = "screenshot")]
-pub(super) fn run_main_inc_solve(
-    gs: &JsState,
-    dom: &DomTree,
-    viewport: (f32, f32),
-    sb_hidden: bool,
-    doc_base_str: Option<&str>,
-) -> (
-    super::incremental::PackedIncrementalOutput,
-    &'static str,
-    usize,
-    usize,
-) {
-    let fonts = diting_layout::diting_fonts::font_book();
-    let mut sessions = gs.incremental_sessions.borrow_mut();
-    let slot = sessions.main_slot_mut();
-    let had_solved = slot.session.solved_geometry().is_some();
-    let prev_lrev = slot.last_solved_layout_rev;
-    let dom_layout_dirty =
-        dom.has_dirty_in_subtree(dom.document(), diting_dom::tree::DIRTY_LAYOUT_MASK);
-    diting_layout::with_scrollbars_hidden(sb_hidden, || {
-        slot.session.sync_layout_incremental_with_network(
-            dom,
-            &fonts,
-            viewport,
-            &gs.image_decode_cache,
-            diting_layout::ImageDecodeMode::DimensionsOnly,
-            None,
-            doc_base_str,
-        );
-    });
-    let inc_used = slot.session.last_used_incremental_solve();
-    let cur_lrev = slot.session.style_tree().layout_revision;
-    let ran_taffy = !had_solved || !inc_used || dom_layout_dirty || prev_lrev != Some(cur_lrev);
-    if ran_taffy {
-        gs.solves.set(gs.solves.get() + 1);
-    }
-    let solve_src = if !ran_taffy {
-        "inc-paint"
-    } else if inc_used {
-        "inc-layout"
-    } else {
-        "inc-cold"
-    };
-    let output_unchanged = had_solved && !ran_taffy && !dom_layout_dirty;
-    let packed = slot.pack_output(
-        dom.main_doc_layout_epoch(),
-        viewport.0.to_bits(),
-        viewport.1.to_bits(),
-        output_unchanged,
-    );
-    let dirty_cnt = slot.dirty_visual_rects.len();
-    let cache_cnt = slot.session.live_taffy_cache_count();
-    (packed, solve_src, dirty_cnt, cache_cnt)
-}
-
-/// Lazily collect paint items for a fresh main-doc geometry-only layout run
-/// against either `gs.geometry_cache` or `gs.incremental_sessions.main`.
-#[cfg(feature = "screenshot")]
-pub(super) fn lazy_upgrade_main_paint(
-    gs: &JsState,
-    dom: &DomTree,
-    epoch: u64,
-    geom_fresh: bool,
-) -> Option<u64> {
-    let (vw, vh) = gs.viewport;
-    let inc_geom_fresh = !geom_fresh
-        && gs
-            .incremental_sessions
-            .borrow()
-            .main
-            .as_ref()
-            .is_some_and(|slot| {
-                slot.last_epoch == epoch
-                    && slot.last_viewport == (vw.to_bits(), vh.to_bits())
-                    && slot
-                        .session
-                        .solved_geometry()
-                        .is_some_and(|s| !s.needs_paint_images())
-            });
-    if !geom_fresh && !inc_geom_fresh {
-        return None;
-    }
-    let (e, (_, _, styles_map, _, _, _, _)) = gs.layout_cache.borrow_mut().take()?;
-    let fonts = diting_layout::diting_fonts::font_book();
-    let font_hint = gs
-        .web_fonts
-        .borrow()
-        .doc0_hint_for(epoch, gs.layout_rev.get());
-    let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) =
-        super::super::fonts::with_doc_web_fonts_keyed(gs, dom, 0, font_hint, || {
-            let collect = |solved: &diting_layout::SolvedGeometry| {
-                let canvases = gs.canvas_images.borrow();
-                diting_layout::layout_collect_with_images(
-                    dom,
-                    &styles_map,
-                    &fonts,
-                    solved,
-                    vw,
-                    Some(&canvases),
-                )
-            };
-            if geom_fresh {
-                {
-                    let mut guard = gs.geometry_cache.borrow_mut();
-                    let (_, solved, _) = guard.as_mut().expect("freshness checked above");
-                    super::upgrade_solved_images(gs, solved);
-                }
-                let guard = gs.geometry_cache.borrow();
-                collect(&guard.as_ref().expect("freshness checked above").1)
-            } else {
-                let guard = gs.incremental_sessions.borrow();
-                let solved = guard
-                    .main
-                    .as_ref()
-                    .and_then(|slot| slot.session.solved_geometry())
-                    .expect("freshness checked above");
-                collect(solved)
-            }
-        });
-    let ink = diting_layout::paint::text_ink_extent(&items);
-    let upgraded = (
-        pack_rects_rc(rects),
-        paint_order,
-        styles_map,
-        items,
-        pack_local_geom_rc(local_geom),
-        sticky_spans,
-        scroller_spans,
-    );
-    *gs.layout_cache.borrow_mut() = Some((e, upgraded));
-    gs.layout_paint_ready.set(true);
-    gs.layout_text_ink_extent.set(ink);
-    Some(e)
-}
+pub(super) use super::session_slot::{
+    lazy_upgrade_main_paint, run_main_inc_solve, run_main_inc_styles,
+};
 
 /// Pure-Rust iframe viewport lookup keyed on `(iframe_root, host_layout_epoch,
 /// host_layout_rev, host_viewport)`.
@@ -396,6 +169,7 @@ struct IframeGeomCacheEntry {
     vhb: u32,
     sb_hidden: bool,
     web_fonts_key: u64,
+    eff_base: String,
     ident: LayoutIdentity,
     solved: diting_layout::SolvedGeometry,
     cached_geom: Option<CachedIframePackedGeom>,
@@ -762,13 +536,11 @@ pub(crate) fn has_warm_iframe_layout_shared(
     let root = canonical_iframe_root(dom, root);
     let epoch = dom.within_epoch();
     let (vwb, vhb) = (if no_scroll { -vw } else { vw }.to_bits(), vh.to_bits());
-    let cache_fresh =
-        gs.iframe_layout_cache
-            .borrow()
-            .as_ref()
-            .is_some_and(|(e, r, cw, ch, _, _, _)| {
-                *e == epoch && *r == root && *cw == vwb && *ch == vhb
-            });
+    let cache_fresh = gs
+        .iframe_layout_cache
+        .borrow()
+        .as_ref()
+        .is_some_and(|(e, r, cw, ch, ..)| *e == epoch && *r == root && *cw == vwb && *ch == vhb);
     if !cache_fresh {
         return false;
     }
@@ -802,7 +574,7 @@ fn ensure_iframe_styles_inc(
         .iframe_layout_cache
         .borrow()
         .as_ref()
-        .is_some_and(|(e, r, cw, ch, _, _, run)| {
+        .is_some_and(|(e, r, cw, ch, _, _, run, _)| {
             *e == epoch && *r == root && *cw == vwb && *ch == vhb && !is_empty_layout_marker(run)
         })
     {
@@ -900,7 +672,7 @@ fn ensure_iframe_layout_inc(
         .iframe_layout_cache
         .borrow()
         .as_ref()
-        .is_some_and(|(e, r, cw, ch, _, _, run)| {
+        .is_some_and(|(e, r, cw, ch, _, _, run, _)| {
             *e == epoch && *r == root && *cw == vwb && *ch == vhb && !is_empty_layout_marker(run)
         })
     {
@@ -957,6 +729,13 @@ fn ensure_iframe_layout_inc(
             });
             let d_ly = t_ly.map(|t| t.elapsed());
             let t_pk = trace.then(std::time::Instant::now);
+            slot.solve_gen = slot.solve_gen.wrapping_add(1);
+            if !slot.session.last_used_incremental_solve()
+                || slot.session.last_size_changed()
+                || !slot.packed_matches_prev(vwb, vhb)
+            {
+                slot.invalidate_packed();
+            }
             slot.session.sync_style_overrides();
             slot.last_epoch = epoch;
             slot.last_viewport = (vwb, vhb);
@@ -1002,7 +781,8 @@ fn ensure_iframe_layout_inc(
         Vec::new(),
         Vec::new(),
     ));
-    *gs.iframe_layout_cache.borrow_mut() = Some((epoch, root, vwb, vhb, false, ink, marker));
+    *gs.iframe_layout_cache.borrow_mut() =
+        Some((epoch, root, vwb, vhb, false, ink, marker, String::new()));
     true
 }
 
@@ -1044,7 +824,7 @@ pub(crate) fn cached_iframe_layout_run(
     gs.iframe_layout_cache
         .borrow()
         .as_ref()
-        .and_then(|(e, r, cw, ch, _, _, run)| {
+        .and_then(|(e, r, cw, ch, _, _, run, _)| {
             (*e == epoch && *r == root && *cw == vwb && *ch == vhb && !is_empty_layout_marker(run))
                 .then(|| std::rc::Rc::clone(run))
         })
@@ -1171,24 +951,33 @@ fn iframe_layout_run_inner(
     let root = canonical_iframe_root(dom, root);
     let epoch = dom.within_epoch();
     let (vwb, vhb) = (if no_scroll { -vw } else { vw }.to_bits(), vh.to_bits());
-    if let Some(hit) =
-        gs.iframe_layout_cache
-            .borrow()
-            .as_ref()
-            .and_then(|(e, r, cw, ch, has_paint, ink, run)| {
-                (*e == epoch
-                    && *r == root
-                    && *cw == vwb
-                    && *ch == vhb
-                    && !is_empty_layout_marker(run)
-                    && (!need_paint || *has_paint)
-                    && (!need_ink || ink.0 >= 0.0))
-                    .then(|| (std::rc::Rc::clone(run), *ink))
-            })
-    {
+    let doc_fallback = base_url
+        .filter(|u| !u.is_empty())
+        .is_none()
+        .then(|| gs.document.url());
+    let eff_base = base_url
+        .filter(|u| !u.is_empty())
+        .or(doc_fallback.as_deref());
+    let eff_base_key = eff_base.unwrap_or("");
+    if let Some(hit) = gs.iframe_layout_cache.borrow().as_ref().and_then(
+        |(e, r, cw, ch, has_paint, ink, run, cb)| {
+            (*e == epoch
+                && *r == root
+                && *cw == vwb
+                && *ch == vhb
+                && !is_empty_layout_marker(run)
+                && (!need_paint || *has_paint)
+                && (!need_ink || ink.0 >= 0.0)
+                && cb.as_str() == eff_base_key)
+                .then(|| (std::rc::Rc::clone(run), *ink))
+        },
+    ) {
         return hit;
     }
-    if !need_paint && ensure_iframe_layout_inc(gs, dom, root, vw, vh, no_scroll) {
+    if !need_paint
+        && base_url.is_none_or(str::is_empty)
+        && ensure_iframe_layout_inc(gs, dom, root, vw, vh, no_scroll)
+    {
         let (rects_packed, paint_order, styles_map, local_packed, ink) = {
             let mut sessions = gs.incremental_sessions.borrow_mut();
             let slot = sessions.iframe_slot_mut(root);
@@ -1203,13 +992,30 @@ fn iframe_layout_run_inner(
             Vec::new(),
             Vec::new(),
         ));
-        *gs.iframe_layout_cache.borrow_mut() =
-            Some((epoch, root, vwb, vhb, false, ink, std::rc::Rc::clone(&run)));
+        *gs.iframe_layout_cache.borrow_mut() = Some((
+            epoch,
+            root,
+            vwb,
+            vhb,
+            false,
+            ink,
+            std::rc::Rc::clone(&run),
+            eff_base_key.to_string(),
+        ));
         return (run, ink);
     }
     if need_paint
+        && base_url.is_none_or(str::is_empty)
         && let Some(hit) = super::svg_geom::try_upgrade_warm_iframe_paint(
-            gs, dom, root, epoch, vw, vwb, vhb, need_ink,
+            gs,
+            dom,
+            root,
+            epoch,
+            vw,
+            vwb,
+            vhb,
+            need_ink,
+            eff_base_key,
         )
     {
         return hit;
@@ -1321,6 +1127,7 @@ fn iframe_layout_run_inner(
                             && e.vhb == vhb
                             && e.sb_hidden == sb_hidden
                             && e.web_fonts_key == web_fonts_key
+                            && e.eff_base == eff_base_key
                             && e.ident == ident
                     })
                 });
@@ -1399,13 +1206,6 @@ fn iframe_layout_run_inner(
                     };
                     let bytes_map = gs.image_bytes.borrow();
                     let net_bytes = (!bytes_map.is_empty()).then_some(&*bytes_map);
-                    let doc_fallback = base_url
-                        .filter(|u| !u.is_empty())
-                        .is_none()
-                        .then(|| gs.document.url());
-                    let eff_base = base_url
-                        .filter(|u| !u.is_empty())
-                        .or(doc_fallback.as_deref());
                     let solved = diting_layout::with_scrollbars_hidden(sb_hidden, || {
                         diting_layout::layout_solve_rooted_with_cache(
                             dom,
@@ -1441,6 +1241,7 @@ fn iframe_layout_run_inner(
                             vhb,
                             sb_hidden,
                             web_fonts_key,
+                            eff_base: eff_base_key.to_string(),
                             ident,
                             solved,
                             cached_geom,
@@ -1467,6 +1268,189 @@ fn iframe_layout_run_inner(
         need_paint,
         ink,
         std::rc::Rc::clone(&run),
+        eff_base_key.to_string(),
     ));
     (run, ink)
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod tests {
+    use super::*;
+    use diting_dom::{NodeData, parse_html};
+    use diting_html5ever::{LocalName, QualName, ns};
+
+    fn make_el(dom: &DomTree, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
+        let id = dom.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from(tag)),
+            attrs: Vec::new(),
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        for &(k, v) in attrs {
+            dom.set_attribute_noted(id, k, v);
+        }
+        id
+    }
+
+    #[test]
+    fn p1_34_iframe_pack_output_after_shared_solve_has_no_ghost_rects_or_dropped_nodes() {
+        let dom = parse_html("<!doctype html><html><body></body></html>");
+        let root = make_el(&dom, "html", &[("style", "margin:0;padding:0")]);
+        let body = make_el(&dom, "body", &[("style", "margin:0;padding:0")]);
+        dom.append_child(root, body);
+        let keep = make_el(
+            &dom,
+            "div",
+            &[("style", "width:100px;height:30px;background:#111")],
+        );
+        let to_remove = make_el(
+            &dom,
+            "div",
+            &[("style", "width:100px;height:40px;background:#222")],
+        );
+        let leaf = make_el(
+            &dom,
+            "div",
+            &[("style", "width:100px;height:20px;color:#333")],
+        );
+        dom.append_child(body, keep);
+        dom.append_child(body, to_remove);
+        dom.append_child(body, leaf);
+
+        let gs = JsState::new();
+
+        // E1: pack_output populates `slot.cached_rects` / `slot.packed_revs`.
+        {
+            let run1 = iframe_layout_run_opts(&gs, &dom, root, 400.0, 300.0, true);
+            assert!(run1.0.contains_key(&keep));
+            assert!(run1.0.contains_key(&to_remove));
+            assert!(run1.0.contains_key(&leaf));
+            assert_eq!(run1.0[&keep][2], 100.0);
+        }
+        // Drop iframe_layout_cache so `Rc::strong_count` on `slot.cached_rects` returns to 1.
+        gs.drop_iframe_layout();
+
+        // E2: mutate DOM (remove `to_remove`, add `added`, resize `keep`) and solve via
+        // `with_iframe_layout_shared` (which does NOT call `pack_output`).
+        dom.remove_child(to_remove);
+        dom.set_attribute_noted(keep, "style", "width:220px;height:55px;background:#111");
+        let added = make_el(
+            &dom,
+            "div",
+            &[("style", "width:150px;height:45px;background:#444")],
+        );
+        dom.append_child(body, added);
+        let e2_ok = with_iframe_layout_shared(&gs, &dom, root, 400.0, 300.0, true, |out, _| {
+            assert!(!out.rects.contains_key(&to_remove));
+            assert!(out.rects.contains_key(&added));
+            assert_eq!(out.rects[&keep].width, 220.0);
+            true
+        });
+        assert_eq!(e2_ok, Some(true));
+        gs.drop_iframe_layout();
+
+        // E3: single-node non-sizing incremental mutation on `leaf`, then `iframe_layout_run_opts`
+        // (`pack_output`). Must repack fresh rather than patching E2->E3 onto stale E1 map!
+        dom.set_attribute_noted(leaf, "style", "width:100px;height:20px;color:#999");
+        let run3 = iframe_layout_run_opts(&gs, &dom, root, 400.0, 300.0, true);
+        assert!(
+            !run3.0.contains_key(&to_remove),
+            "deleted E2 node must not survive as a ghost rect in E3 packed output"
+        );
+        assert!(
+            run3.0.contains_key(&added),
+            "added E2 node must not be missing from E3 packed output"
+        );
+        assert_eq!(
+            run3.0[&added][2..4],
+            [150.0, 45.0],
+            "added E2 node must carry accurate E2 dimensions"
+        );
+        assert_eq!(
+            run3.0[&keep][2..4],
+            [220.0, 55.0],
+            "resized E2 node must not revert to stale E1 rect"
+        );
+    }
+
+    #[test]
+    fn p1_35_iframe_none_base_url_does_not_poison_subsequent_some_base_url_render() {
+        // Valid 1x1 solid bright-red (#eb1919) PNG.
+        const RED_PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 120, 45,
+            41, 9, 0, 3, 16, 1, 30, 56, 130, 246, 148, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+
+        clear_thread_iframe_caches();
+        let dom = parse_html("<!doctype html><html><body></body></html>");
+        let root = make_el(&dom, "html", &[("style", "margin:0;padding:0")]);
+        let body = make_el(
+            &dom,
+            "body",
+            &[("style", "margin:0;padding:0;background:#ffffff")],
+        );
+        let img = make_el(
+            &dom,
+            "img",
+            &[
+                ("src", "/red.png"),
+                ("width", "40"),
+                ("height", "40"),
+                ("style", "display:block"),
+            ],
+        );
+        dom.append_child(root, body);
+        dom.append_child(body, img);
+
+        let mut gs = JsState::new();
+        gs.document.set_url("http://host.example/index.html");
+        gs.dom = Some(dom);
+        super::super::super::storage::store_image_bytes(
+            &mut gs,
+            "http://iframe-cdn.example/red.png".to_string(),
+            RED_PNG.to_vec(),
+        );
+        let dom_ref = gs.dom.as_ref().unwrap();
+
+        // Step 1: query geometry AND paint with `base_url = None` (populates both
+        // `IFRAME_GEOM_CACHE` and `gs.iframe_layout_cache` under host fallback base).
+        let _geom = iframe_layout_run_opts(&gs, dom_ref, root, 80.0, 80.0, false);
+        let _paint_none = iframe_layout_run_paint(&gs, dom_ref, root, 80.0, 80.0, None);
+        let frame_none = super::super::super::band::band_frame_subdoc_with_base(
+            &gs,
+            root.raw(),
+            None,
+            (80.0, 80.0),
+            1.0,
+        )
+        .expect("subdoc frame with None base");
+        let idx_none = (20usize * frame_none.width as usize + 20usize) * 4;
+        let px_none = &frame_none.rgba[idx_none..idx_none + 4];
+        assert!(
+            !(px_none[0] > 210 && px_none[1] < 50 && px_none[2] < 50),
+            "None base resolves /red.png against host.example (absent), so it should not be red: {px_none:?}"
+        );
+
+        // Step 2: WITHOUT mutating DOM, render with `Some("http://iframe-cdn.example/frame.html")`.
+        // Must miss the `None`-keyed caches and decode the real red bitmap!
+        let frame_some = super::super::super::band::band_frame_subdoc_with_base(
+            &gs,
+            root.raw(),
+            Some("http://iframe-cdn.example/frame.html"),
+            (80.0, 80.0),
+            1.0,
+        )
+        .expect("subdoc frame with iframe doc_url base");
+        let idx = (20usize * frame_some.width as usize + 20usize) * 4;
+        let px = &frame_some.rgba[idx..idx + 4];
+        assert!(
+            px[0] > 210 && px[1] < 50 && px[2] < 50,
+            "base_url=None cache entry must not poison subsequent Some(iframe_doc_url) paint; got {px:?}"
+        );
+    }
 }

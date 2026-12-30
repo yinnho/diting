@@ -29,8 +29,24 @@ use crate::ws_upgrade::{Message, WebSocket};
 use serde::Deserialize;
 #[cfg(any(feature = "screenshot", test))]
 use serde_json::json;
+#[cfg(feature = "screenshot")]
+use std::collections::HashMap;
+#[cfg(feature = "screenshot")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "screenshot")]
+use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(any(feature = "screenshot", test))]
 use std::time::{Duration, Instant};
+
+/// Maximum concurrent `/session/:id/live/ws` viewers across the entire process (P1-15).
+#[cfg(any(feature = "screenshot", test))]
+const MAX_LIVE_WS_GLOBAL: usize = 32;
+/// Maximum concurrent `/session/:id/live/ws` viewers attached to one session (P1-15).
+#[cfg(any(feature = "screenshot", test))]
+const MAX_LIVE_WS_PER_SESSION: usize = 8;
+/// Bounded per-viewer outbound queue capacity to prevent slow viewers from causing OOM.
+#[cfg(feature = "screenshot")]
+const LIVE_VIEWER_QUEUE_CAPACITY: usize = 64;
 
 /// Fast post-input visual feedback interval (~60 Hz ceiling when settling).
 #[cfg(feature = "screenshot")]
@@ -85,8 +101,21 @@ pub(crate) async fn session_live_ws_handler(
             Ok(upgrade) => upgrade,
             Err(rejection) => return rejection.into_response(),
         };
+        let (guard, rx) = match try_reserve_live_viewer(&id) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({
+                        "error": msg,
+                        "error_kind": "too_many_connections",
+                    })),
+                )
+                    .into_response();
+            }
+        };
         ws.max_message_size(MAX_WS_MESSAGE_BYTES)
-            .on_upgrade(move |socket| run_live_ws(socket, id))
+            .on_upgrade(move |socket| run_live_ws(socket, id, guard, rx))
     }
 }
 
@@ -149,23 +178,349 @@ struct LiveMetaSnapshot {
 }
 
 #[cfg(feature = "screenshot")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PollOutcome {
-    FrameSent,
-    Unchanged,
-    Close,
+#[derive(Clone)]
+struct LiveFramePacket {
+    dirty_x: u32,
+    dirty_y: u32,
+    dirty_w: u32,
+    dirty_h: u32,
+    render_ms: u32,
+    is_full: bool,
+    png: Arc<Vec<u8>>,
 }
 
 #[cfg(feature = "screenshot")]
-async fn run_live_ws(mut socket: WebSocket, session_id: String) {
-    let mut seq: u32 = 0;
-    let mut held_buttons: u64 = 0;
-    let mut last_meta: Option<LiveMetaSnapshot> = None;
+#[derive(Clone)]
+enum LiveHubMsg {
+    Meta(LiveMetaSnapshot),
+    Frame(LiveFramePacket),
+    Error {
+        code: &'static str,
+        message: String,
+        fatal: bool,
+    },
+}
 
-    // Send initial full frame + meta immediately on connect.
-    if poll_and_emit_frame(&mut socket, &session_id, true, &mut seq, &mut last_meta).await
-        == PollOutcome::Close
+#[cfg(feature = "screenshot")]
+struct LiveViewerSlot {
+    tx: tokio::sync::mpsc::Sender<LiveHubMsg>,
+    synced: bool,
+    last_meta: Option<LiveMetaSnapshot>,
+}
+
+#[cfg(feature = "screenshot")]
+struct LiveHubInner {
+    viewers: HashMap<u64, LiveViewerSlot>,
+    poller_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Per-session broadcast hub owning the single `LiveFrameDiff` poller so
+/// multiple `/session/:id/live/ws` viewers never destructively steal each
+/// other's `BandDiffState` dirty rectangles (P1-15).
+#[cfg(feature = "screenshot")]
+struct LiveSessionHub {
+    session_id: String,
+    inner: Mutex<LiveHubInner>,
+    full_reset_requested: AtomicBool,
+    input_burst: AtomicBool,
+    activity_notify: tokio::sync::Notify,
+}
+
+#[cfg(feature = "screenshot")]
+#[derive(Default)]
+struct LiveWsRegistry {
+    total_viewers: usize,
+    next_viewer_id: u64,
+    sessions: HashMap<String, Arc<LiveSessionHub>>,
+}
+
+#[cfg(feature = "screenshot")]
+static LIVE_WS_REGISTRY: LazyLock<Mutex<LiveWsRegistry>> =
+    LazyLock::new(|| Mutex::new(LiveWsRegistry::default()));
+
+/// RAII viewer registration guard: decrements global + per-session viewer
+/// counts and stops the per-session poller when the last viewer leaves.
+#[cfg(feature = "screenshot")]
+struct LiveViewerGuard {
+    session_id: String,
+    viewer_id: u64,
+    hub: Arc<LiveSessionHub>,
+    registry: &'static Mutex<LiveWsRegistry>,
+}
+
+#[cfg(feature = "screenshot")]
+impl LiveViewerGuard {
+    fn activate_poller(&self) {
+        let mut inner = self.hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_sync = inner
+            .viewers
+            .get(&self.viewer_id)
+            .is_some_and(|v| !v.synced);
+        if needs_sync {
+            self.hub.full_reset_requested.store(true, Ordering::Release);
+        }
+        let need_spawn = inner.poller_task.as_ref().is_none_or(|h| h.is_finished());
+        if need_spawn {
+            let hub_bg = Arc::clone(&self.hub);
+            inner.poller_task = Some(tokio::spawn(run_session_live_poller(hub_bg)));
+        }
+        drop(inner);
+        self.hub.activity_notify.notify_one();
+    }
+
+    fn note_input_activity(&self) {
+        self.hub.input_burst.store(true, Ordering::Release);
+        self.hub.activity_notify.notify_one();
+    }
+
+    fn request_refresh(&self) {
+        {
+            let mut inner = self.hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = inner.viewers.get_mut(&self.viewer_id) {
+                slot.synced = false;
+            }
+        }
+        self.hub.full_reset_requested.store(true, Ordering::Release);
+        self.hub.activity_notify.notify_one();
+    }
+}
+
+#[cfg(feature = "screenshot")]
+impl Drop for LiveViewerGuard {
+    fn drop(&mut self) {
+        // Strict lock order: registry -> hub.inner.
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.viewers.remove(&self.viewer_id).is_some() {
+            reg.total_viewers = reg.total_viewers.saturating_sub(1);
+        }
+        if inner.viewers.is_empty() {
+            if let Some(task) = inner.poller_task.take() {
+                task.abort();
+            }
+            drop(inner);
+            if reg
+                .sessions
+                .get(&self.session_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.hub))
+            {
+                reg.sessions.remove(&self.session_id);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "screenshot")]
+fn try_reserve_live_viewer_in(
+    registry: &'static Mutex<LiveWsRegistry>,
+    session_id: &str,
+    max_per_session: usize,
+    max_global: usize,
+) -> Result<(LiveViewerGuard, tokio::sync::mpsc::Receiver<LiveHubMsg>), String> {
+    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.total_viewers >= max_global {
+        return Err(format!(
+            "too many active live WebSocket viewers (max {max_global} global)"
+        ));
+    }
+    let hub = reg
+        .sessions
+        .entry(session_id.to_string())
+        .or_insert_with(|| {
+            Arc::new(LiveSessionHub {
+                session_id: session_id.to_string(),
+                inner: Mutex::new(LiveHubInner {
+                    viewers: HashMap::new(),
+                    poller_task: None,
+                }),
+                full_reset_requested: AtomicBool::new(true),
+                input_burst: AtomicBool::new(false),
+                activity_notify: tokio::sync::Notify::new(),
+            })
+        })
+        .clone();
+    let mut inner = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if inner.viewers.len() >= max_per_session {
+        let empty = inner.viewers.is_empty();
+        drop(inner);
+        if empty {
+            reg.sessions.remove(session_id);
+        }
+        return Err(format!(
+            "too many live WebSocket viewers for session (max {max_per_session} per session)"
+        ));
+    }
+    reg.next_viewer_id = reg.next_viewer_id.wrapping_add(1).max(1);
+    let viewer_id = reg.next_viewer_id;
+    reg.total_viewers += 1;
+    let (tx, rx) = tokio::sync::mpsc::channel(LIVE_VIEWER_QUEUE_CAPACITY);
+    inner.viewers.insert(
+        viewer_id,
+        LiveViewerSlot {
+            tx,
+            synced: false,
+            last_meta: None,
+        },
+    );
+    hub.full_reset_requested.store(true, Ordering::Release);
+    drop(inner);
+    drop(reg);
+    hub.activity_notify.notify_one();
+    Ok((
+        LiveViewerGuard {
+            session_id: session_id.to_string(),
+            viewer_id,
+            hub,
+            registry,
+        },
+        rx,
+    ))
+}
+
+#[cfg(feature = "screenshot")]
+fn try_reserve_live_viewer(
+    session_id: &str,
+) -> Result<(LiveViewerGuard, tokio::sync::mpsc::Receiver<LiveHubMsg>), String> {
+    try_reserve_live_viewer_in(
+        &LIVE_WS_REGISTRY,
+        session_id,
+        MAX_LIVE_WS_PER_SESSION,
+        MAX_LIVE_WS_GLOBAL,
+    )
+}
+
+#[cfg(feature = "screenshot")]
+enum BroadcastOutcome {
+    FrameSent,
+    Unchanged,
+    Stop,
+}
+
+#[cfg(feature = "screenshot")]
+async fn poll_and_broadcast_once(hub: &LiveSessionHub, reset: bool) -> BroadcastOutcome {
+    let payload = match session::send_command_readonly(&hub.session_id, |reply| {
+        SessionCommand::LiveFrameDiff { reset, reply }
+    })
+    .await
     {
+        Ok(frame) => frame,
+        Err(err) => {
+            let fatal =
+                is_fatal_session_error(&err) || matches!(err, session::SessionError::Dormant(_));
+            let code = session_error_code(&err);
+            let msg = err.to_string();
+            let inner = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut any_alive = false;
+            for slot in inner.viewers.values() {
+                if !slot.tx.is_closed() {
+                    any_alive = true;
+                    let _ = slot.tx.try_send(LiveHubMsg::Error {
+                        code,
+                        message: msg.clone(),
+                        fatal,
+                    });
+                }
+            }
+            return if fatal || !any_alive {
+                BroadcastOutcome::Stop
+            } else {
+                BroadcastOutcome::Unchanged
+            };
+        }
+    };
+
+    let meta = LiveMetaSnapshot {
+        url: payload.url,
+        width: payload.width,
+        height: payload.height,
+        mobile: payload.mobile,
+        challenge_active: payload.challenge_active,
+        challenge_box: payload.challenge_box,
+    };
+    let frame_pkt = if !payload.unchanged && !payload.png.is_empty() {
+        let is_full = payload.dirty_x == 0
+            && payload.dirty_y == 0
+            && payload.dirty_w == payload.width
+            && payload.dirty_h == payload.height;
+        Some(LiveFramePacket {
+            dirty_x: payload.dirty_x,
+            dirty_y: payload.dirty_y,
+            dirty_w: payload.dirty_w,
+            dirty_h: payload.dirty_h,
+            render_ms: payload.render_ms,
+            is_full,
+            png: Arc::new(payload.png),
+        })
+    } else {
+        None
+    };
+
+    let mut need_followup_full = false;
+    let mut any_alive = false;
+    {
+        let mut inner = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in inner.viewers.values_mut() {
+            if slot.tx.is_closed() {
+                continue;
+            }
+            any_alive = true;
+            if slot.last_meta.as_ref() != Some(&meta) {
+                match slot.tx.try_send(LiveHubMsg::Meta(meta.clone())) {
+                    Ok(()) => {
+                        slot.last_meta = Some(meta.clone());
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        slot.synced = false;
+                        need_followup_full = true;
+                        continue;
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => continue,
+                }
+            }
+            if let Some(ref pkt) = frame_pkt {
+                if !slot.synced && !pkt.is_full {
+                    need_followup_full = true;
+                    continue;
+                }
+                match slot.tx.try_send(LiveHubMsg::Frame(pkt.clone())) {
+                    Ok(()) => {
+                        if pkt.is_full {
+                            slot.synced = true;
+                        }
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        // Slow viewer dropped a frame: mark unsynced so it
+                        // recovers cleanly on a full frame instead of applying
+                        // later dirty rects over stale pixels.
+                        slot.synced = false;
+                        need_followup_full = true;
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                }
+            } else if !slot.synced {
+                need_followup_full = true;
+            }
+        }
+    }
+    if need_followup_full {
+        hub.full_reset_requested.store(true, Ordering::Release);
+    }
+    if !any_alive {
+        BroadcastOutcome::Stop
+    } else if frame_pkt.is_some() {
+        BroadcastOutcome::FrameSent
+    } else {
+        BroadcastOutcome::Unchanged
+    }
+}
+
+#[cfg(feature = "screenshot")]
+async fn run_session_live_poller(hub: Arc<LiveSessionHub>) {
+    let initial_reset = hub.full_reset_requested.swap(false, Ordering::AcqRel);
+    if matches!(
+        poll_and_broadcast_once(&hub, initial_reset).await,
+        BroadcastOutcome::Stop
+    ) {
         return;
     }
 
@@ -173,10 +528,18 @@ async fn run_live_ws(mut socket: WebSocket, session_id: String) {
     let mut last_frame_poll_at = now;
     let mut last_activity_at = now;
     let mut fast_burst_pending = false;
-    let mut reset_next = false;
 
     loop {
-        let interval = if reset_next {
+        let has_viewers = {
+            let inner = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.viewers.values().any(|v| !v.tx.is_closed())
+        };
+        if !has_viewers {
+            break;
+        }
+
+        let reset_now = hub.full_reset_requested.load(Ordering::Acquire);
+        let interval = if reset_now {
             Duration::ZERO
         } else if fast_burst_pending {
             BURST_POLL_INTERVAL
@@ -187,7 +550,116 @@ async fn run_live_ws(mut socket: WebSocket, session_id: String) {
         };
         let next_poll_at = last_frame_poll_at + interval;
 
+        let poll_now = if reset_now {
+            true
+        } else {
+            let notified = hub.activity_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if hub.full_reset_requested.load(Ordering::Acquire) {
+                true
+            } else if hub.input_burst.swap(false, Ordering::AcqRel) {
+                last_activity_at = Instant::now();
+                fast_burst_pending = true;
+                last_frame_poll_at.elapsed() >= DRAG_FRAME_MIN_INTERVAL
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        if hub.full_reset_requested.load(Ordering::Acquire) {
+                            true
+                        } else if hub.input_burst.swap(false, Ordering::AcqRel) {
+                            last_activity_at = Instant::now();
+                            fast_burst_pending = true;
+                            last_frame_poll_at.elapsed() >= DRAG_FRAME_MIN_INTERVAL
+                        } else {
+                            false
+                        }
+                    }
+                    _ = tokio::time::sleep_until(next_poll_at.into()) => {
+                        fast_burst_pending = false;
+                        true
+                    }
+                }
+            }
+        };
+
+        if !poll_now {
+            continue;
+        }
+        let reset = hub.full_reset_requested.swap(false, Ordering::AcqRel);
+        if reset {
+            fast_burst_pending = false;
+            last_activity_at = Instant::now();
+        }
+        let out = poll_and_broadcast_once(&hub, reset).await;
+        last_frame_poll_at = Instant::now();
+        match out {
+            BroadcastOutcome::FrameSent => {
+                last_activity_at = Instant::now();
+            }
+            BroadcastOutcome::Unchanged => {}
+            BroadcastOutcome::Stop => break,
+        }
+    }
+}
+
+#[cfg(feature = "screenshot")]
+async fn run_live_ws(
+    mut socket: WebSocket,
+    session_id: String,
+    guard: LiveViewerGuard,
+    mut rx: tokio::sync::mpsc::Receiver<LiveHubMsg>,
+) {
+    let mut seq: u32 = 0;
+    let mut held_buttons: u64 = 0;
+    guard.activate_poller();
+
+    loop {
         tokio::select! {
+            biased;
+            maybe_hub = rx.recv() => {
+                let Some(hub_msg) = maybe_hub else { break };
+                match hub_msg {
+                    LiveHubMsg::Meta(meta) => {
+                        let meta_txt = json!({
+                            "event": "meta",
+                            "session": session_id,
+                            "url": meta.url,
+                            "width": meta.width,
+                            "height": meta.height,
+                            "mobile": meta.mobile,
+                            "challenge_active": meta.challenge_active,
+                            "challenge_box": meta.challenge_box,
+                        })
+                        .to_string();
+                        if socket.send(Message::Text(meta_txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    LiveHubMsg::Frame(pkt) => {
+                        seq = seq.wrapping_add(1);
+                        let bin = encode_binary_frame(
+                            seq,
+                            pkt.dirty_x,
+                            pkt.dirty_y,
+                            pkt.dirty_w,
+                            pkt.dirty_h,
+                            pkt.render_ms,
+                            &pkt.png,
+                        );
+                        if socket.send(Message::Binary(bin.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    LiveHubMsg::Error { code, message, fatal } => {
+                        let ok = send_ws_error(&mut socket, &session_id, code, &message).await;
+                        if fatal || !ok {
+                            break;
+                        }
+                    }
+                }
+            }
             maybe_msg = socket.recv() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
@@ -200,44 +672,10 @@ async fn run_live_ws(mut socket: WebSocket, session_id: String) {
                             InputAction::Close => break,
                             InputAction::Ignored => {}
                             InputAction::RefreshNow => {
-                                last_activity_at = Instant::now();
-                                let out = poll_and_emit_frame(
-                                    &mut socket,
-                                    &session_id,
-                                    true,
-                                    &mut seq,
-                                    &mut last_meta,
-                                ).await;
-                                last_frame_poll_at = Instant::now();
-                                reset_next = false;
-                                fast_burst_pending = false;
-                                if out == PollOutcome::Close {
-                                    break;
-                                }
+                                guard.request_refresh();
                             }
                             InputAction::Dispatched => {
-                                last_activity_at = Instant::now();
-                                fast_burst_pending = true;
-                                // Continuous-drag anti-starvation: while pointer
-                                // moves arrive at 60 Hz, flush a dirty-rect frame
-                                // every ~33 ms (~30 FPS) so visual drag feedback
-                                // streams live without waiting for mouseup.
-                                if last_frame_poll_at.elapsed() >= DRAG_FRAME_MIN_INTERVAL {
-                                    let out = poll_and_emit_frame(
-                                        &mut socket,
-                                        &session_id,
-                                        false,
-                                        &mut seq,
-                                        &mut last_meta,
-                                    ).await;
-                                    last_frame_poll_at = Instant::now();
-                                    if out == PollOutcome::Close {
-                                        break;
-                                    }
-                                    // Keep fast_burst_pending armed so any rAF
-                                    // follow-up right after the drag settles is
-                                    // captured within 16 ms.
-                                }
+                                guard.note_input_activity();
                             }
                         }
                     }
@@ -250,29 +688,9 @@ async fn run_live_ws(mut socket: WebSocket, session_id: String) {
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 }
             }
-
-            _ = tokio::time::sleep_until(next_poll_at.into()) => {
-                let reset = reset_next;
-                reset_next = false;
-                fast_burst_pending = false;
-                let out = poll_and_emit_frame(
-                    &mut socket,
-                    &session_id,
-                    reset,
-                    &mut seq,
-                    &mut last_meta,
-                ).await;
-                last_frame_poll_at = Instant::now();
-                match out {
-                    PollOutcome::FrameSent => {
-                        last_activity_at = Instant::now();
-                    }
-                    PollOutcome::Unchanged => {}
-                    PollOutcome::Close => break,
-                }
-            }
         }
     }
+    drop(guard);
 }
 
 #[cfg(feature = "screenshot")]
@@ -383,79 +801,6 @@ async fn handle_client_text(
         }
     }
     InputAction::Dispatched
-}
-
-#[cfg(feature = "screenshot")]
-async fn poll_and_emit_frame(
-    socket: &mut WebSocket,
-    session_id: &str,
-    reset: bool,
-    seq: &mut u32,
-    last_meta: &mut Option<LiveMetaSnapshot>,
-) -> PollOutcome {
-    let payload = match session::send_command_readonly(session_id, |reply| {
-        SessionCommand::LiveFrameDiff { reset, reply }
-    })
-    .await
-    {
-        Ok(frame) => frame,
-        Err(err) => {
-            let fatal =
-                is_fatal_session_error(&err) || matches!(err, session::SessionError::Dormant(_));
-            let code = session_error_code(&err);
-            let _ = send_ws_error(socket, session_id, code, &err.to_string()).await;
-            return if fatal {
-                PollOutcome::Close
-            } else {
-                PollOutcome::Unchanged
-            };
-        }
-    };
-
-    let meta = LiveMetaSnapshot {
-        url: payload.url,
-        width: payload.width,
-        height: payload.height,
-        mobile: payload.mobile,
-        challenge_active: payload.challenge_active,
-        challenge_box: payload.challenge_box,
-    };
-    if last_meta.as_ref() != Some(&meta) {
-        let meta_txt = json!({
-            "event": "meta",
-            "session": session_id,
-            "url": meta.url,
-            "width": meta.width,
-            "height": meta.height,
-            "mobile": meta.mobile,
-            "challenge_active": meta.challenge_active,
-            "challenge_box": meta.challenge_box,
-        })
-        .to_string();
-        if socket.send(Message::Text(meta_txt.into())).await.is_err() {
-            return PollOutcome::Close;
-        }
-        *last_meta = Some(meta);
-    }
-
-    if payload.unchanged || payload.png.is_empty() {
-        return PollOutcome::Unchanged;
-    }
-
-    *seq = seq.wrapping_add(1);
-    let bin = encode_binary_frame(
-        *seq,
-        payload.dirty_x,
-        payload.dirty_y,
-        payload.dirty_w,
-        payload.dirty_h,
-        payload.render_ms,
-        &payload.png,
-    );
-    if socket.send(Message::Binary(bin.into())).await.is_err() {
-        return PollOutcome::Close;
-    }
-    PollOutcome::FrameSent
 }
 
 #[cfg(feature = "screenshot")]
@@ -1133,7 +1478,8 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(90)).await;
 
-        let mount_script = r##"(() => {
+        let mount_script = r##"
+(() => {
             const ifr = document.createElement('iframe');
             ifr.id = 'xo';
             ifr.setAttribute('sandbox', 'allow-scripts');
@@ -1460,5 +1806,333 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "DELETE /session must interrupt timer spin loop promptly, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn p1_9_delete_session_interrupts_initial_start_url_and_cross_doc_busy_loops() {
+        use axum::Router;
+        use axum::response::Html;
+        use axum::routing::get;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        diting::diting_net::client::set_allow_private_network(true);
+        let spin1_served = Arc::new(Notify::new());
+        let spin2_served = Arc::new(Notify::new());
+        let s1 = Arc::clone(&spin1_served);
+        let s2 = Arc::clone(&spin2_served);
+
+        let fixture = Router::new()
+            .route(
+                "/spin-initial",
+                get(move || {
+                    let s1 = Arc::clone(&s1);
+                    async move {
+                        s1.notify_waiters();
+                        Html("<!doctype html><html><body><script>while(true){}</script></body></html>")
+                    }
+                }),
+            )
+            .route(
+                "/page1",
+                get(|| async {
+                    Html("<!doctype html><html><body><div id='ok'>ready</div></body></html>")
+                }),
+            )
+            .route(
+                "/spin-cross-doc",
+                get(move || {
+                    let s2 = Arc::clone(&s2);
+                    async move {
+                        s2.notify_waiters();
+                        Html("<!doctype html><html><body><script>while(true){}</script></body></html>")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, fixture).await;
+        });
+
+        // 1. Busy loop inside initial `start_url` on a 1:1 dedicated worker (`persistent = true`).
+        let notified1 = spin1_served.notified();
+        tokio::pin!(notified1);
+        notified1.as_mut().enable();
+        let spin1_url = format!("http://{addr}/spin-initial");
+        let sid1 = {
+            let mut mgr = crate::session::SESSIONS.lock().await;
+            mgr.create(
+                Some(spin1_url.as_str()),
+                false,
+                Vec::new(),
+                None,
+                Some(120),
+                None,
+                false,
+                true,
+                None,
+            )
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), notified1).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let t0 = Instant::now();
+        let closed1 = crate::session::close_session_and_wait(&sid1).await;
+        let elapsed1 = t0.elapsed();
+        assert!(
+            closed1,
+            "DELETE /session must terminate busy loop during initial start_url"
+        );
+        assert!(
+            elapsed1 < Duration::from_secs(2),
+            "DELETE /session during initial start_url busy loop took too long: {elapsed1:?}"
+        );
+
+        // 2. Cross-document navigation on a 1:1 dedicated worker (`persistent = true`)
+        //    where `Page::init_js` creates a brand-new V8 Isolate and immediately
+        //    runs an inline busy-loop `<script>`.
+        let page1_url = format!("http://{addr}/page1");
+        let sid2 = {
+            let mut mgr = crate::session::SESSIONS.lock().await;
+            mgr.create(
+                Some(page1_url.as_str()),
+                false,
+                Vec::new(),
+                None,
+                Some(120),
+                None,
+                false,
+                true,
+                None,
+            )
+        };
+        let ok_val = crate::session::send_command(&sid2, |reply| SessionCommand::Eval {
+            script: "document.getElementById('ok').textContent".to_string(),
+            timeout_ms: Some(5_000),
+            reply,
+        })
+        .await
+        .expect("page1 ready on initial isolate");
+        assert_eq!(ok_val, json!("ready"));
+
+        let notified2 = spin2_served.notified();
+        tokio::pin!(notified2);
+        notified2.as_mut().enable();
+        let sid2_nav = sid2.clone();
+        let nav_url = format!("http://{addr}/spin-cross-doc");
+        let nav_task = tokio::spawn(async move {
+            let _ = crate::session::send_command(&sid2_nav, |reply| SessionCommand::Navigate {
+                url: nav_url,
+                wait_until: None,
+                reply,
+            })
+            .await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(5), notified2).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let t1 = Instant::now();
+        let closed2 = crate::session::close_session_and_wait(&sid2).await;
+        let elapsed2 = t1.elapsed();
+        let _ = tokio::time::timeout(Duration::from_secs(2), nav_task).await;
+        assert!(
+            closed2,
+            "DELETE /session must terminate busy loop during cross-doc navigation on 1:1 worker"
+        );
+        assert!(
+            elapsed2 < Duration::from_secs(2),
+            "DELETE /session during cross-doc busy loop took too long: {elapsed2:?}"
+        );
+
+        server.abort();
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[test]
+    fn p1_15_live_ws_registry_caps_per_session_and_global_with_raii_cleanup() {
+        static TEST_REG: LazyLock<Mutex<LiveWsRegistry>> =
+            LazyLock::new(|| Mutex::new(LiveWsRegistry::default()));
+
+        let (g1, _rx1) = try_reserve_live_viewer_in(&TEST_REG, "sess-a", 2, 3).unwrap();
+        let (g2, _rx2) = try_reserve_live_viewer_in(&TEST_REG, "sess-a", 2, 3).unwrap();
+        assert!(
+            try_reserve_live_viewer_in(&TEST_REG, "sess-a", 2, 3).is_err(),
+            "3rd viewer on same session must hit per-session cap (2)"
+        );
+
+        let (g3, _rx3) = try_reserve_live_viewer_in(&TEST_REG, "sess-b", 2, 3).unwrap();
+        assert!(
+            try_reserve_live_viewer_in(&TEST_REG, "sess-c", 2, 3).is_err(),
+            "4th global viewer must hit global cap (3)"
+        );
+
+        drop(g2);
+        let (g4, _rx4) = try_reserve_live_viewer_in(&TEST_REG, "sess-c", 2, 3)
+            .expect("dropping a viewer guard must release global & per-session capacity");
+        assert_eq!(TEST_REG.lock().unwrap().total_viewers, 3);
+
+        drop(g1);
+        drop(g3);
+        drop(g4);
+        let reg = TEST_REG.lock().unwrap();
+        assert_eq!(reg.total_viewers, 0);
+        assert!(
+            reg.sessions.is_empty(),
+            "empty session hubs must be removed when last viewer drops"
+        );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn p1_15_live_ws_multi_viewer_broadcast_and_per_session_http_cap() {
+        use futures_util::StreamExt as _;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let decode_rgba = |png_bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let img = diting::diting_layout::image::decode_bytes(png_bytes).expect("valid png");
+            (img.width, img.height, img.rgba.to_vec())
+        };
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::build_core_router()).await;
+        });
+
+        let sid = {
+            let mut mgr = crate::session::SESSIONS.lock().await;
+            mgr.create(
+                None,
+                false,
+                Vec::new(),
+                None,
+                Some(120),
+                Some((Some(240), Some(180), false)),
+                false,
+                false,
+                None,
+            )
+        };
+        let html = r##"<!doctype html>
+<html>
+<head><style>
+  html, body { margin: 0; padding: 0; width: 240px; height: 180px; background: #ffffff; overflow: hidden; }
+  #box { position: absolute; left: 40px; top: 40px; width: 80px; height: 80px; background: #e02020; }
+</style></head>
+<body><div id="box"></div></body>
+</html>"##;
+        crate::session::send_command(&sid, |reply| SessionCommand::SetContent {
+            html: html.to_string(),
+            reply,
+        })
+        .await
+        .expect("set_content");
+
+        let ws_url = format!("ws://{addr}/session/{sid}/live/ws");
+        let (mut ws1, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("viewer 1 connect");
+        let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("viewer 2 connect");
+
+        async fn wait_frame_color(
+            ws: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            decode_rgba: impl Fn(&[u8]) -> (u32, u32, Vec<u8>),
+            pred: fn(&[u8; 4]) -> bool,
+            label: &str,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(600), ws.next()).await {
+                    Ok(Some(Ok(WsMsg::Binary(bin)))) if bin.len() > 24 => {
+                        let (_, _, rgba) = decode_rgba(&bin[24..]);
+                        if rgba.as_chunks::<4>().0.iter().any(pred) {
+                            return;
+                        }
+                    }
+                    Ok(Some(Ok(WsMsg::Text(_)))) => continue,
+                    other => panic!("unexpected ws state waiting for {label}: {other:?}"),
+                }
+            }
+            panic!("timed out waiting for {label}");
+        }
+
+        // Both viewers must receive the initial red frame.
+        let is_red: fn(&[u8; 4]) -> bool = |p| p[0] > 180 && p[1] < 60 && p[2] < 60;
+        let is_green: fn(&[u8; 4]) -> bool = |p| p[1] > 180 && p[0] < 60 && p[2] < 90;
+        let is_blue: fn(&[u8; 4]) -> bool = |p| p[2] > 180 && p[0] < 60 && p[1] < 90;
+        wait_frame_color(&mut ws1, decode_rgba, is_red, "viewer 1 initial red").await;
+        wait_frame_color(&mut ws2, decode_rgba, is_red, "viewer 2 initial red").await;
+
+        // Mutate `#box` to green: BOTH viewers must receive the dirty-rect green update
+        // (no destructive BandDiffState stealing).
+        crate::session::send_command(&sid, |reply| SessionCommand::Eval {
+            script: "document.getElementById('box').style.background = '#20d040'; true".to_string(),
+            timeout_ms: Some(5_000),
+            reply,
+        })
+        .await
+        .expect("mutate to green");
+        wait_frame_color(&mut ws1, decode_rgba, is_green, "viewer 1 green update").await;
+        wait_frame_color(&mut ws2, decode_rgba, is_green, "viewer 2 green update").await;
+
+        // Fill remaining per-session viewer slots up to MAX_LIVE_WS_PER_SESSION (8),
+        // then verify the next handshake gets HTTP 503 Service Unavailable.
+        let mut extras = Vec::new();
+        for _ in 2..MAX_LIVE_WS_PER_SESSION {
+            let (ws_extra, _) = tokio_tungstenite::connect_async(&ws_url)
+                .await
+                .expect("extra viewer within per-session cap");
+            extras.push(ws_extra);
+        }
+        match tokio_tungstenite::connect_async(&ws_url).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(
+                    resp.status(),
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "exceeding MAX_LIVE_WS_PER_SESSION must return HTTP 503"
+                );
+            }
+            other => panic!("expected HTTP 503 when per-session cap reached, got {other:?}"),
+        }
+
+        // Disconnect viewer 2 + extras, then verify viewer 1 continues receiving blue updates
+        // and a fresh viewer can reconnect once slots are released.
+        let _ = ws2.close(None).await;
+        for mut w in extras {
+            let _ = w.close(None).await;
+        }
+        drop(ws2);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let (mut ws_rejoin, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("rejoin after closing viewers must succeed");
+
+        crate::session::send_command(&sid, |reply| SessionCommand::Eval {
+            script: "document.getElementById('box').style.background = '#2040e0'; true".to_string(),
+            timeout_ms: Some(5_000),
+            reply,
+        })
+        .await
+        .expect("mutate to blue");
+        wait_frame_color(&mut ws1, decode_rgba, is_blue, "viewer 1 blue update").await;
+        wait_frame_color(
+            &mut ws_rejoin,
+            decode_rgba,
+            is_blue,
+            "rejoined viewer blue frame",
+        )
+        .await;
+
+        let _ = ws1.close(None).await;
+        let _ = ws_rejoin.close(None).await;
+        crate::session::close_session_and_wait(&sid).await;
+        server_task.abort();
     }
 }

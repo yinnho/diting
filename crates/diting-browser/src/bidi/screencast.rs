@@ -51,6 +51,12 @@ impl BidiScreencast {
     }
 }
 
+impl Drop for BidiScreencast {
+    fn drop(&mut self) {
+        self.abort_task();
+    }
+}
+
 fn bad_arg(msg: impl Into<String>) -> BidiError {
     BidiError::invalid_argument(msg)
 }
@@ -512,6 +518,27 @@ pub(crate) async fn handle_start_screencast(
         ));
     }
 
+    // Validate session presence, context presence, and screencast quota BEFORE
+    // touching the filesystem or spawning any background capture task (P1-13).
+    {
+        let guard = hub.lock().await;
+        let session = guard
+            .sessions
+            .get(sid)
+            .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
+        if !session.contexts.contains_key(&ctx.context_id) {
+            return Err(BidiError::no_such_frame(format!(
+                "unknown browsing context: {}",
+                ctx.context_id
+            )));
+        }
+        if session.extras.screencasts.len() >= MAX_ACTIVE_SCREENCASTS {
+            return Err(BidiError::unknown_error(
+                "maximum active screencasts reached",
+            ));
+        }
+    }
+
     let screencast_id = uuid::Uuid::new_v4().to_string();
     let filename = format!("diting-screencast-{screencast_id}.{ext}");
     let file_path = display_folder.join(&filename);
@@ -545,52 +572,58 @@ pub(crate) async fn handle_start_screencast(
         g.push(first);
     }
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let bg_stop = Arc::clone(&stop_flag);
-    let bg_frames = Arc::clone(&frames);
-    let bg_engine = ctx.engine_session.clone();
-    let period = Duration::from_millis((1000 / u64::from(fps.max(1))).clamp(50, 500));
-    let task = tokio::spawn(async move {
-        while !bg_stop.load(Ordering::Acquire) {
-            tokio::time::sleep(period).await;
-            if bg_stop.load(Ordering::Acquire) {
-                break;
-            }
-            if let Some(frame) = capture_one_frame(&bg_engine).await
-                && let Ok(mut g) = bg_frames.lock()
-            {
-                if g.len() >= MAX_BUFFERED_FRAMES {
-                    g.remove(0);
-                }
-                g.push(frame);
-            }
-        }
-    });
-
     let path_str = file_path.to_string_lossy().into_owned();
     let cleanup_path = canon_path.clone();
-    let entry = BidiScreencast {
-        context_id: ctx.context_id,
-        engine_session: ctx.engine_session,
-        path: file_path,
-        canon_path,
-        mime_type,
-        target_width: req_w,
-        target_height: req_h,
-        fps,
-        stop_flag,
-        frames,
-        task: Some(task),
-    };
+    let period = Duration::from_millis((1000 / u64::from(fps.max(1))).clamp(50, 500));
 
+    // Re-check session, context, and quota under `hub.lock()` BEFORE spawning
+    // the background capture task so failed calls never spawn a leaked task.
     let inserted = {
         let mut guard = hub.lock().await;
         if let Some(session) = guard.sessions.get_mut(sid) {
-            if session.extras.screencasts.len() >= MAX_ACTIVE_SCREENCASTS {
+            if !session.contexts.contains_key(&ctx.context_id) {
+                Err(BidiError::no_such_frame(format!(
+                    "unknown browsing context: {}",
+                    ctx.context_id
+                )))
+            } else if session.extras.screencasts.len() >= MAX_ACTIVE_SCREENCASTS {
                 Err(BidiError::unknown_error(
                     "maximum active screencasts reached",
                 ))
             } else {
+                let stop_flag = Arc::new(AtomicBool::new(false));
+                let bg_stop = Arc::clone(&stop_flag);
+                let bg_frames = Arc::clone(&frames);
+                let bg_engine = ctx.engine_session.clone();
+                let task = tokio::spawn(async move {
+                    while !bg_stop.load(Ordering::Acquire) {
+                        tokio::time::sleep(period).await;
+                        if bg_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Some(frame) = capture_one_frame(&bg_engine).await
+                            && let Ok(mut g) = bg_frames.lock()
+                        {
+                            if g.len() >= MAX_BUFFERED_FRAMES {
+                                g.remove(0);
+                            }
+                            g.push(frame);
+                        }
+                    }
+                });
+                let entry = BidiScreencast {
+                    context_id: ctx.context_id,
+                    engine_session: ctx.engine_session,
+                    path: file_path,
+                    canon_path,
+                    mime_type,
+                    target_width: req_w,
+                    target_height: req_h,
+                    fps,
+                    stop_flag,
+                    frames,
+                    task: Some(task),
+                };
                 session
                     .extras
                     .screencasts
@@ -745,5 +778,128 @@ mod tests {
             write_screencast_file(&ok_target, "video/webm", 10, &[], Some(64), Some(64)).unwrap();
             assert!(std::fs::metadata(&ok_target).unwrap().len() > 30);
         }
+    }
+
+    #[tokio::test]
+    async fn p1_13_screencast_drop_aborts_task_and_quota_checked_before_spawn() {
+        use super::super::hub::{BidiContextSlot, BidiHubState, BidiSession, DEFAULT_USER_CONTEXT};
+        use std::collections::HashMap;
+        use std::sync::Mutex as StdMutex;
+        use tokio::sync::{Mutex, Notify, watch};
+
+        // 1. Dropping `BidiScreencast` must set `stop_flag` and abort its background task.
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (probe_tx, probe_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _hold = probe_tx;
+            std::future::pending::<()>().await;
+        });
+        let sc = BidiScreencast {
+            context_id: "c1".to_string(),
+            engine_session: "eng-1".to_string(),
+            path: PathBuf::from("/tmp/sc-drop-test.webm"),
+            canon_path: PathBuf::from("/tmp/sc-drop-test.webm"),
+            mime_type: "video/webm".to_string(),
+            target_width: None,
+            target_height: None,
+            fps: 10,
+            stop_flag: Arc::clone(&stop_flag),
+            frames: Arc::new(StdMutex::new(Vec::new())),
+            task: Some(task),
+        };
+        drop(sc);
+        assert!(
+            stop_flag.load(Ordering::Acquire),
+            "Drop must set stop_flag on BidiScreencast"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), probe_rx)
+                .await
+                .expect("task abort must drop probe_tx promptly")
+                .is_err(),
+            "Drop must abort the background capture task"
+        );
+
+        // 2. When `MAX_ACTIVE_SCREENCASTS` is already reached, `handle_start_screencast`
+        //    must fail BEFORE touching disk or spawning any background task.
+        let hub: BidiHub = Arc::new(Mutex::new(BidiHubState::default()));
+        let sid = "s-sc-quota".to_string();
+        let cid = "c-sc-quota".to_string();
+        let (nav_tx, _nav_rx) = watch::channel(false);
+        let slot = BidiContextSlot {
+            context_id: cid.clone(),
+            engine_session: "eng-quota".to_string(),
+            user_context: DEFAULT_USER_CONTEXT.to_string(),
+            url: "about:blank".to_string(),
+            title: String::new(),
+            realm_id: "realm-q".to_string(),
+            sandbox_realms: HashMap::new(),
+            nav_commit_in_flight: Arc::new(nav_tx),
+            nav_barrier: Arc::new(Notify::new()),
+            pending_fetches: Arc::new(StdMutex::new(HashMap::new())),
+            pending_dialog: Arc::new(StdMutex::new(None)),
+            fetch_armed: false,
+            pressed_keys: Vec::new(),
+            pressed_buttons: Vec::new(),
+            push_task: None,
+            dialog_task: None,
+            fetch_task: None,
+            meta: Default::default(),
+        };
+        let mut sess = BidiSession {
+            id: sid.clone(),
+            is_standalone: true,
+            default_user_context: DEFAULT_USER_CONTEXT.to_string(),
+            user_contexts: HashMap::from([(
+                DEFAULT_USER_CONTEXT.to_string(),
+                "bidi:s-sc-quota:default".to_string(),
+            )]),
+            contexts: HashMap::from([(cid.clone(), slot)]),
+            context_order: vec![cid.clone()],
+            clients: HashMap::new(),
+            intercepts: HashMap::new(),
+            bidi_init_scripts: HashMap::new(),
+            accept_insecure_certs: false,
+            unhandled_prompt_behavior: Value::Null,
+            cache_behavior_global: "default".to_string(),
+            extras: Default::default(),
+        };
+        for i in 0..MAX_ACTIVE_SCREENCASTS {
+            sess.extras.screencasts.insert(
+                format!("sc-{i}"),
+                BidiScreencast {
+                    context_id: cid.clone(),
+                    engine_session: "eng-quota".to_string(),
+                    path: PathBuf::from(format!("/tmp/sc-{i}.webm")),
+                    canon_path: PathBuf::from(format!("/tmp/sc-{i}.webm")),
+                    mime_type: "video/webm".to_string(),
+                    target_width: None,
+                    target_height: None,
+                    fps: 10,
+                    stop_flag: Arc::new(AtomicBool::new(false)),
+                    frames: Arc::new(StdMutex::new(Vec::new())),
+                    task: None,
+                },
+            );
+        }
+        hub.lock().await.sessions.insert(sid.clone(), sess);
+
+        let dest_dir = tempfile::tempdir().unwrap();
+        let err = handle_start_screencast(
+            &hub,
+            &sid,
+            &json!({
+                "context": cid,
+                "destinationFolder": dest_dir.path().to_str().unwrap(),
+            }),
+        )
+        .await
+        .expect_err("startScreencast above MAX_ACTIVE_SCREENCASTS must fail");
+        assert_eq!(err.error, "unknown error");
+        assert_eq!(
+            std::fs::read_dir(dest_dir.path()).unwrap().count(),
+            0,
+            "quota failure must happen BEFORE creating any file on disk or spawning a task"
+        );
     }
 }

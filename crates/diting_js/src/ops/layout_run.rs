@@ -13,6 +13,7 @@ use super::JsState;
 
 pub(super) mod iframe_run;
 pub(super) mod incremental;
+pub(super) mod session_slot;
 pub(super) mod sheet_cache;
 pub(super) mod svg_geom;
 

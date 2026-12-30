@@ -299,16 +299,16 @@ pub(crate) fn unblock_context_pauses(
 }
 
 /// Tear down a removed context slot outside `BidiHub` lock.
-pub(crate) async fn teardown_context_slot(slot: BidiContextSlot, close_engine: bool) {
+pub(crate) async fn teardown_context_slot(mut slot: BidiContextSlot, close_engine: bool) {
     unblock_context_pauses(&slot.pending_fetches, &slot.pending_dialog);
     slot.nav_barrier.notify_waiters();
-    if let Some(h) = slot.push_task {
+    if let Some(h) = slot.push_task.take() {
         h.abort();
     }
-    if let Some(h) = slot.dialog_task {
+    if let Some(h) = slot.dialog_task.take() {
         h.abort();
     }
-    if let Some(h) = slot.fetch_task {
+    if let Some(h) = slot.fetch_task.take() {
         h.abort();
     }
     if close_engine {
@@ -957,7 +957,10 @@ fn build_destroyed_children(
     Value::Array(out)
 }
 
-fn emit_destroyed_context_and_realms_locked(session: &mut BidiSession, slot: &BidiContextSlot) {
+pub(crate) fn emit_destroyed_context_and_realms_locked(
+    session: &mut BidiSession,
+    slot: &BidiContextSlot,
+) {
     let cid = slot.context_id.as_str();
     let uc = slot.user_context.clone();
     let cw = if slot.meta.client_window.is_empty() {
@@ -979,6 +982,10 @@ fn emit_destroyed_context_and_realms_locked(session: &mut BidiSession, slot: &Bi
         .extras
         .log_buffer
         .retain(|(c, _, _)| c != cid && !kid_ids.contains(c.as_str()));
+    session.extras.extra_headers_by_ctx.remove(cid);
+    for cf in &kids {
+        session.extras.child_frame_last_nav.remove(&cf.frame_id);
+    }
     let children_val = build_destroyed_children(cid, cw, &uc, &kids, 0);
     let info = context_info_with_children(slot, children_val);
     session
@@ -1096,11 +1103,17 @@ pub(crate) async fn close_bidi_context(
 /// Tear down an entire BiDi session: close all engine tabs, clear all registered
 /// storage partitions, and drop all client outboxes.
 pub(crate) async fn close_bidi_session(hub: &BidiHub, sid: &str) -> bool {
-    let (slots, disposed_ctxs, existed) = {
+    let (slots, closed_context_ids, disposed_ctxs, existed) = {
         let mut guard = hub.lock().await;
         let Some(mut session) = guard.sessions.remove(sid) else {
             return false;
         };
+        let mut closed_context_ids: Vec<String> = session
+            .contexts
+            .keys()
+            .chain(session.extras.child_frames.keys())
+            .cloned()
+            .collect();
         let mut slots = Vec::with_capacity(session.contexts.len());
         let order = std::mem::take(&mut session.context_order);
         for cid in order {
@@ -1109,9 +1122,19 @@ pub(crate) async fn close_bidi_session(hub: &BidiHub, sid: &str) -> bool {
                 slots.push(slot);
             }
         }
-        for (_, slot) in session.contexts.drain() {
+        let stray: Vec<BidiContextSlot> = session.contexts.drain().map(|(_, s)| s).collect();
+        for slot in stray {
+            if !closed_context_ids.iter().any(|c| c == &slot.context_id) {
+                closed_context_ids.push(slot.context_id.clone());
+            }
+            emit_destroyed_context_and_realms_locked(&mut session, &slot);
             slots.push(slot);
         }
+        for sc in session.extras.screencasts.values_mut() {
+            sc.abort_task();
+        }
+        session.extras.screencasts.clear();
+        super::network::cleanup_session_network_state(&mut session, &closed_context_ids);
         let mut disposed_ctxs = Vec::new();
         for (_, reg_key) in session.user_contexts.drain() {
             if let Some(iso) = guard.contexts_reg.remove_non_default(&reg_key) {
@@ -1119,8 +1142,11 @@ pub(crate) async fn close_bidi_session(hub: &BidiHub, sid: &str) -> bool {
             }
         }
         session.clients.clear();
-        (slots, disposed_ctxs, true)
+        (slots, closed_context_ids, disposed_ctxs, true)
     };
+    if !closed_context_ids.is_empty() {
+        super::input::clear_input_state_for_contexts(sid, &closed_context_ids);
+    }
     for slot in slots {
         teardown_context_slot(slot, true).await;
     }

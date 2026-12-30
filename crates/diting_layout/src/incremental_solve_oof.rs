@@ -908,15 +908,26 @@ impl PartialEq for OverrideStamp {
 /// Persistent incremental sparse style-override cache (`used_scrollbars` +
 /// `::before`/`::after` `overflow_extent`), avoiding O(all_pseudo_nodes)
 /// 1.7 KB `ComputedStyle::clone()` calls on incremental frames.
+///
+/// Accumulates pending dirty/removed/size-changed/full-resync state across
+/// layout frames and drains them only when [`Self::sync`] runs, so skipping
+/// `sync_style_overrides()` on Frame N never loses Frame N's updates after a
+/// clean Frame N+1.
 #[derive(Default)]
 pub(crate) struct IncrementalStyleOverrides {
     map: FxHashMap<NodeId, Arc<ComputedStyle>>,
     stamps: FxHashMap<NodeId, OverrideStamp>,
     initialized: bool,
     last_sync_revs: Option<(u64, u64)>,
+    pending_dirty: Vec<NodeId>,
+    pending_removed: Vec<NodeId>,
+    pending_size_changed: bool,
+    pending_full_resync: bool,
 }
 
 impl IncrementalStyleOverrides {
+    const PENDING_CAP: usize = 4096;
+
     #[inline]
     pub(crate) fn as_map(&self) -> &FxHashMap<NodeId, Arc<ComputedStyle>> {
         &self.map
@@ -927,6 +938,36 @@ impl IncrementalStyleOverrides {
         self.stamps.clear();
         self.initialized = false;
         self.last_sync_revs = None;
+        self.pending_dirty.clear();
+        self.pending_removed.clear();
+        self.pending_size_changed = false;
+        self.pending_full_resync = false;
+    }
+
+    pub(crate) fn mark_full_resync(&mut self) {
+        self.pending_full_resync = true;
+        self.pending_dirty.clear();
+        self.pending_removed.clear();
+        self.pending_size_changed = false;
+    }
+
+    pub(crate) fn record_incremental(
+        &mut self,
+        dirty_doms: &[NodeId],
+        removed_doms: &[NodeId],
+        size_changed: bool,
+    ) {
+        if !self.initialized || self.pending_full_resync {
+            return;
+        }
+        self.pending_size_changed |= size_changed;
+        self.pending_dirty.extend_from_slice(dirty_doms);
+        self.pending_removed.extend_from_slice(removed_doms);
+        if self.pending_dirty.len() > Self::PENDING_CAP
+            || self.pending_removed.len() > Self::PENDING_CAP
+        {
+            self.mark_full_resync();
+        }
     }
 
     fn refresh_one(
@@ -980,7 +1021,6 @@ impl IncrementalStyleOverrides {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync(
         &mut self,
         solved: Option<&SolvedGeometry>,
@@ -988,24 +1028,21 @@ impl IncrementalStyleOverrides {
         pseudo_nodes: &FxHashSet<NodeId>,
         dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
         revs: (u64, u64),
-        incremental: bool,
-        size_changed: bool,
-        dirty_doms: &[NodeId],
-        removed_doms: &[NodeId],
     ) {
         let Some(solved) = solved else {
             self.clear();
             return;
         };
         if self.initialized
-            && incremental
-            && dirty_doms.is_empty()
-            && removed_doms.is_empty()
+            && !self.pending_full_resync
+            && !self.pending_size_changed
+            && self.pending_dirty.is_empty()
+            && self.pending_removed.is_empty()
             && self.last_sync_revs == Some(revs)
         {
             return;
         }
-        if !self.initialized || !incremental {
+        if !self.initialized || self.pending_full_resync {
             // Cold rebuild (or first sync): still reuse unchanged `Arc` entries
             // via `stamps` when keys overlap, pruning anything no longer active.
             let mut live_keys: FxHashSet<NodeId> = FxHashSet::default();
@@ -1023,27 +1060,36 @@ impl IncrementalStyleOverrides {
                 self.stamps.retain(|k, _| live_keys.contains(k));
             }
             self.initialized = true;
+            self.pending_dirty.clear();
+            self.pending_removed.clear();
+            self.pending_size_changed = false;
+            self.pending_full_resync = false;
             self.last_sync_revs = Some(revs);
             return;
         }
 
-        for &rm in removed_doms {
+        let had_deltas = !self.pending_removed.is_empty() || !self.pending_dirty.is_empty();
+        let mut removed_buf = std::mem::take(&mut self.pending_removed);
+        for &rm in &removed_buf {
             self.map.remove(&rm);
             self.stamps.remove(&rm);
         }
-        if !size_changed {
-            // O(dirty) fast path: no spliced box changed size, so no clean
-            // pseudo host outside `dirty_doms` can change internal pseudo layout.
-            for &dom_id in dirty_doms {
-                self.refresh_one(solved, shared, dom_to_taffy, dom_id);
-            }
-        } else {
-            // Spliced box changed size (e.g. flex/grid sibling may have resized):
-            // verify each pseudo/scrollbar host with zero `ComputedStyle::clone()`
-            // on unchanged stamps.
-            for &dom_id in dirty_doms {
-                self.refresh_one(solved, shared, dom_to_taffy, dom_id);
-            }
+        removed_buf.clear();
+        self.pending_removed = removed_buf;
+
+        let mut dirty_buf = std::mem::take(&mut self.pending_dirty);
+        for &dom_id in &dirty_buf {
+            self.refresh_one(solved, shared, dom_to_taffy, dom_id);
+        }
+        dirty_buf.clear();
+        self.pending_dirty = dirty_buf;
+
+        let size_changed = std::mem::take(&mut self.pending_size_changed);
+        if size_changed || (!had_deltas && self.last_sync_revs != Some(revs)) {
+            // Spliced box changed size (e.g. flex/grid sibling may have resized)
+            // or styles advanced without a recorded layout delta: verify each
+            // pseudo/scrollbar host with zero `ComputedStyle::clone()` on
+            // unchanged stamps.
             for &id in solved.used_scrollbars.keys() {
                 self.refresh_one(solved, shared, dom_to_taffy, id);
             }

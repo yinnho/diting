@@ -970,12 +970,16 @@ impl DomTree {
         } else {
             0
         };
-        let need_old_vec = has_match_cache
-            && !(if anc.connected {
-                inner.match_dirty.full
-            } else {
-                inner.within_match_dirty.full
-            });
+        let need_old_vec = if anc.connected {
+            (inner.match_cache.is_some() && !inner.match_dirty.full)
+                || (inner
+                    .within_match_cache
+                    .as_ref()
+                    .is_some_and(|w| !w.root_is_detached)
+                    && !inner.within_match_dirty.full)
+        } else {
+            inner.within_match_cache.is_some() && !inner.within_match_dirty.full
+        };
         let mut old_children: Vec<NodeId> = Vec::new();
         let (old_inline_styles, old_stylesheet_elems, old_has_id) = if target_first_child.is_some()
         {
@@ -2052,5 +2056,69 @@ mod tests {
         assert!(freed_one);
         let reused = make_el(&tree, "li", &[]);
         assert_eq!(reused.index(), low_idx);
+    }
+
+    #[test]
+    fn p1_31_materialize_replace_evicts_deleted_nodes_from_connected_within_cache_when_main_full() {
+        let tree = parse_html(
+            "<html><body><div id='sub'><ul id='list'><li class='item'>a</li><li class='item'>b</li></ul></div></body></html>",
+        );
+        let sub = tree.get_element_by_id("sub").unwrap();
+        let list = tree.get_element_by_id("list").unwrap();
+        let rules = [".item"];
+
+        // Warm both main match_cache and connected within_match_cache.
+        let main_s = tree.rule_match_sets_incremental(&rules, 1);
+        assert_eq!(main_s.hits.get(&0).map(Vec::len), Some(2));
+        let within_s = tree.rule_match_sets_within_incremental(&rules, sub, 1);
+        assert_eq!(within_s.hits.get(&0).map(Vec::len), Some(2));
+
+        // Force main match_dirty.full = true while within_match_dirty remains incremental.
+        tree.note_match_full();
+        assert!(tree.inner.borrow().match_dirty.full);
+        assert!(!tree.inner.borrow().within_match_dirty.full);
+
+        // Replace `list`'s children via fast materialize path with pre-scanned summary.
+        let mut nodes = vec![BatchNode {
+            parent: BATCH_NONE,
+            first_child: BATCH_NONE,
+            last_child: BATCH_NONE,
+            prev_sibling: BATCH_NONE,
+            next_sibling: BATCH_NONE,
+            child_count: 0,
+            data: NodeData::Element {
+                name: QualName::new(None, ns!(html), LocalName::from("span")),
+                attrs: vec![crate::tree::Attribute {
+                    name: QualName::new(None, ns!(), LocalName::from("class")),
+                    value: "other".to_string(),
+                }],
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            },
+        }];
+        let mut ids = Vec::new();
+        let mut roots = Vec::new();
+        assert!(tree.materialize_and_replace_children_fast(
+            list,
+            &mut nodes,
+            &mut ids,
+            &mut roots,
+            0,
+            false,
+            false,
+            true,
+            Some((0, 0, false)),
+        ));
+
+        // Connected within_match_cache must evict both deleted `<li class='item'>` nodes.
+        let within_after = tree.rule_match_sets_within_incremental(&rules, sub, 1);
+        assert!(
+            within_after.hits.get(&0).is_none_or(Vec::is_empty),
+            "deleted children must be evicted from warm connected within_match_cache, got {:?}",
+            within_after.hits.get(&0)
+        );
     }
 }

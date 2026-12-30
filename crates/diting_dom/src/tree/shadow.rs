@@ -420,11 +420,12 @@ impl DomTree {
     ) -> Result<NodeId, AttachShadowError> {
         {
             let inner = self.inner.borrow();
-            let host_is_element = inner
-                .nodes
-                .get(host.index())
-                .and_then(|node| node.as_ref())
-                .is_some_and(Node::is_element);
+            let host_is_element = super::dirty_bits::is_live_slot(&inner, host)
+                && inner
+                    .nodes
+                    .get(host.index())
+                    .and_then(|node| node.as_ref())
+                    .is_some_and(Node::is_element);
             if !host_is_element {
                 return Err(AttachShadowError::HostIsNotElement);
             }
@@ -453,11 +454,12 @@ impl DomTree {
         mode: ShadowRootMode,
     ) -> Result<(), AttachShadowError> {
         let mut inner = self.inner.borrow_mut();
-        let host_is_element = inner
-            .nodes
-            .get(host.index())
-            .and_then(|node| node.as_ref())
-            .is_some_and(Node::is_element);
+        let host_is_element = super::dirty_bits::is_live_slot(&inner, host)
+            && inner
+                .nodes
+                .get(host.index())
+                .and_then(|node| node.as_ref())
+                .is_some_and(Node::is_element);
         if !host_is_element {
             return Err(AttachShadowError::HostIsNotElement);
         }
@@ -466,6 +468,7 @@ impl DomTree {
         }
 
         let valid_root = root != inner.document
+            && super::dirty_bits::is_live_slot(&inner, root)
             && !inner.shadow_roots.contains_key(&root)
             && inner
                 .nodes
@@ -514,6 +517,7 @@ impl DomTree {
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
             inner.within_stylesheet_epoch_gen = inner.within_stylesheet_epoch_gen.wrapping_add(1);
         }
+        super::bulk_free::on_node_attached(&mut inner, host, root, anc.connected);
         Ok(())
     }
 
@@ -1223,5 +1227,77 @@ mod template_hierarchy_tests {
             tree.diff_shadow_root_slots(attr_before),
             vec![slot.raw() as i32]
         );
+    }
+
+    #[test]
+    fn p1_33_attach_shadow_root_validates_live_generation_and_tracks_orphan_attach() {
+        use super::{AttachShadowError, NodeData, ShadowRootMode};
+        use diting_html5ever::LocalName;
+
+        let tree = crate::parse_html("<html><body></body></html>");
+
+        // 1) Stale host NodeId after slot reuse must be rejected (no ABA corruption).
+        let old_host = tree.new_plain_html_element(LocalName::from("div"), false);
+        let (freed, _) = tree.free_detached_subtrees_bulk_stats(&[old_host]);
+        assert!(freed);
+        let new_host = tree.new_plain_html_element(LocalName::from("div"), false);
+        assert_eq!(old_host.index(), new_host.index());
+        assert_ne!(old_host, new_host);
+
+        assert_eq!(
+            tree.attach_shadow_root(old_host, ShadowRootMode::Open),
+            Err(AttachShadowError::HostIsNotElement)
+        );
+        assert_eq!(tree.shadow_root(new_host), None);
+        assert_eq!(tree.shadow_root_count(), 0);
+
+        // Stale root NodeId after slot reuse must also be rejected by attach_shadow_root_node.
+        let old_frag = tree.new_node(NodeData::DocumentFragment);
+        let (freed_f, _) = tree.free_detached_subtrees_bulk_stats(&[old_frag]);
+        assert!(freed_f);
+        let new_frag = tree.new_node(NodeData::DocumentFragment);
+        assert_eq!(old_frag.index(), new_frag.index());
+        assert_ne!(old_frag, new_frag);
+        assert_eq!(
+            tree.attach_shadow_root_node(new_host, old_frag, ShadowRootMode::Open),
+            Err(AttachShadowError::InvalidShadowRoot)
+        );
+        assert_eq!(tree.shadow_root(new_host), None);
+
+        // 2) Orphan host shadow attachment bumps `detached_orphan_attach_gen` and
+        //    updates `root_default_realms` / cross-realm overrides cleanly.
+        tree.stamp_subtree_realm(new_host, 9, true);
+        let gen0 = tree.read_view().detached_orphan_attach_gen();
+        let sr = tree
+            .attach_shadow_root(new_host, ShadowRootMode::Open)
+            .expect("live orphan host accepts shadow root");
+        {
+            let rv = tree.read_view();
+            assert!(
+                rv.detached_orphan_attach_gen() > gen0,
+                "attaching shadow root to orphan host must bump detached_orphan_attach_gen"
+            );
+            assert_eq!(rv.effective_node_realm(new_host), 9);
+            assert_eq!(
+                rv.effective_node_realm(sr),
+                0,
+                "shadow root created in realm 0 must preserve realm 0 under realm-9 orphan host"
+            );
+        }
+
+        // Same-realm fragment attached via attach_shadow_root_node drops redundant root_default_realm.
+        let host2 = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.stamp_subtree_realm(host2, 9, true);
+        tree.stamp_subtree_realm(new_frag, 9, true);
+        assert_eq!(tree.read_view().root_default_realm(new_frag), 9);
+        let gen1 = tree.read_view().detached_orphan_attach_gen();
+        tree.attach_shadow_root_node(host2, new_frag, ShadowRootMode::Closed)
+            .expect("live same-realm fragment attaches");
+        {
+            let rv = tree.read_view();
+            assert!(rv.detached_orphan_attach_gen() > gen1);
+            assert_eq!(rv.root_default_realm(new_frag), 0);
+            assert_eq!(rv.effective_node_realm(new_frag), 9);
+        }
     }
 }

@@ -895,6 +895,7 @@ pub(super) fn try_upgrade_warm_iframe_paint(
     vwb: u32,
     vhb: u32,
     need_ink: bool,
+    eff_base: &str,
 ) -> Option<(Rc<LayoutRun>, (f32, f32))> {
     let styles_map = {
         let sessions = gs.incremental_sessions.borrow();
@@ -949,8 +950,16 @@ pub(super) fn try_upgrade_warm_iframe_paint(
         sticky_spans,
         scroller_spans,
     ));
-    *gs.iframe_layout_cache.borrow_mut() =
-        Some((epoch, root, vwb, vhb, true, ink, Rc::clone(&run)));
+    *gs.iframe_layout_cache.borrow_mut() = Some((
+        epoch,
+        root,
+        vwb,
+        vhb,
+        true,
+        ink,
+        Rc::clone(&run),
+        eff_base.to_string(),
+    ));
     Some((run, ink))
 }
 

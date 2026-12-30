@@ -279,9 +279,13 @@ impl CachedNodeBuckets {
         if has_any_pseudo_hit {
             let mut checked = vec![0u8; rules.len()];
             let mut any_content = false;
-            for map in &mut node_pseudo {
-                map.retain(|_, vec| {
-                    let mut elem_has = false;
+            // Retain all matched pseudo-element rules (even those without
+            // `content`) so dynamic pseudo activation (e.g. `.box::before {
+            // color: red }` cold + `.box.active::before { content: "hi" }`
+            // incrementally patched later) keeps earlier non-content rules.
+            // Cascade time gates pseudo-element generation on `pseudo_content_rule`.
+            for map in &node_pseudo {
+                for vec in map.values() {
                     for &(ri, _) in vec.iter() {
                         let h = match checked[ri] {
                             0 => {
@@ -292,14 +296,10 @@ impl CachedNodeBuckets {
                             s => s == 2,
                         };
                         if h {
-                            elem_has = true;
+                            any_content = true;
                         }
                     }
-                    if elem_has {
-                        any_content = true;
-                    }
-                    elem_has
-                });
+                }
             }
             if any_content {
                 has_pseudo = true;
@@ -1914,5 +1914,50 @@ mod tests {
                 "iframe {i} should stay warm in 4-slot LRU (hits={hits}, misses={misses})"
             );
         }
+    }
+
+    #[test]
+    fn p1_28_dynamic_pseudo_activation_preserves_cold_non_content_rules() {
+        let html = r#"<html><body><div id="b" class="box">x</div></body></html>"#;
+        let tree = parse_html(html);
+        let b = tree.get_element_by_id("b").unwrap();
+        let vp = (800.0, 600.0);
+        let css = r#"
+            .box::before { color: rgb(255, 0, 0); }
+            .box.active::before { content: "hi"; }
+        "#;
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+
+        // Cold build: only non-content `.box::before` matches; no pseudo generated yet.
+        let s1 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(28));
+        assert!(s1[&b].pseudos.is_none());
+
+        // Dynamically add `.active` -> incremental patch adds `content: "hi"` rule.
+        // Cold `.box::before { color: red }` MUST NOT have been pruned from CachedNodeBuckets.
+        tree.set_attribute_noted(b, "class", "box active");
+        let s2 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(28));
+        let before = s2[&b]
+            .pseudos
+            .as_deref()
+            .and_then(|p| p.before.as_ref())
+            .expect("activating .active must generate ::before");
+        assert_eq!(before.content_resolved.as_deref(), Some("hi"));
+        assert_eq!(
+            before.color,
+            Some(diting_css::Color(255, 0, 0, 255)),
+            "cold non-content ::before rule must survive incremental pseudo activation"
+        );
+
+        // Toggle off and back on: still preserves color: red and matches cold oracle.
+        tree.set_attribute_noted(b, "class", "box");
+        let s3 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(28));
+        assert!(s3[&b].pseudos.is_none());
+
+        tree.set_attribute_noted(b, "class", "box active");
+        let s4 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(28));
+        clear_style_memo(&tree);
+        let cold = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, None);
+        assert_eq!(s4[&b], cold[&b]);
     }
 }

@@ -826,6 +826,7 @@ impl ComputedStyle {
     }
 
     pub fn strip_paint_for_solve_eq(&mut self) {
+        let fixed_cb = self.creates_fixed_containing_block();
         self.scrollbar_color = None;
         self.accent_color = None;
         self.used_scrollbar = None;
@@ -897,6 +898,20 @@ impl ComputedStyle {
         self.rare_layout = None;
         self.custom = Default::default();
         self.raw_custom_with_var = None;
+        if fixed_cb && !self.creates_fixed_containing_block() {
+            // Preserve the 1-bit fixed/absolute containing-block boundary
+            // (from transform / backdrop-filter) so styles with differing
+            // `creates_fixed_containing_block()` never compare equal, matching
+            // `hash_layout_fields`.
+            self.transform = Some(Transform2D {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: Length::Px(0.0),
+                ty: Length::Px(0.0),
+            });
+        }
         if let Some(pair) = self.pseudos.as_mut() {
             pair.overflow_extent = None;
             if let Some(before) = pair.before.as_mut() {
@@ -1139,6 +1154,7 @@ impl ComputedStyle {
             | (gutter_bits << 16)
             | (fvc_bits << 19)
             | (lspi_bits << 21)
+            | ((self.creates_fixed_containing_block() as u64) << 23)
             | ((zoom_bits as u64) << 32);
 
         let w1: u64 = (border_style.is_some() as u64)
@@ -1575,5 +1591,68 @@ mod tests {
                 "layout_fingerprint must detect change in {label}"
             );
         }
+    }
+
+    #[test]
+    fn p1_26_fixed_containing_block_toggles_change_layout_fingerprint_and_solve_eq() {
+        let mut base = ComputedStyle::default();
+        let mut tf1 = ComputedStyle {
+            transform: Some(Transform2D {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: Length::Px(10.0),
+                ty: Length::Px(0.0),
+            }),
+            ..ComputedStyle::default()
+        };
+        let mut tf2 = ComputedStyle {
+            transform: Some(Transform2D {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: Length::Px(50.0),
+                ty: Length::Px(0.0),
+            }),
+            ..ComputedStyle::default()
+        };
+        let mut bd = ComputedStyle {
+            backdrop_blur: Some(6.0),
+            ..ComputedStyle::default()
+        };
+        let mut flt = ComputedStyle {
+            filter: Some("blur(2px)".into()),
+            ..ComputedStyle::default()
+        };
+        let mut ind_tr = ComputedStyle {
+            translate_prop: Some(Box::new((Length::Px(12.0), Length::Px(0.0)))),
+            ..ComputedStyle::default()
+        };
+
+        // Toggling CB creation off <-> on MUST change layout_fingerprint and solve_eq.
+        assert_ne!(base.layout_fingerprint(), tf1.layout_fingerprint());
+        assert_ne!(base.layout_fingerprint(), bd.layout_fingerprint());
+        assert_ne!(base.layout_fingerprint(), flt.layout_fingerprint());
+        assert_ne!(base.layout_fingerprint(), ind_tr.layout_fingerprint());
+
+        // Changing transform while staying a fixed CB stays paint-only.
+        assert_eq!(tf1.layout_fingerprint(), tf2.layout_fingerprint());
+
+        base.strip_paint_for_solve_eq();
+        tf1.strip_paint_for_solve_eq();
+        tf2.strip_paint_for_solve_eq();
+        bd.strip_paint_for_solve_eq();
+        flt.strip_paint_for_solve_eq();
+        ind_tr.strip_paint_for_solve_eq();
+
+        assert_ne!(base, tf1);
+        assert_ne!(base, bd);
+        assert_ne!(base, flt);
+        assert_ne!(base, ind_tr);
+        assert_eq!(tf1, tf2);
+        assert_eq!(tf1, bd);
+        assert_eq!(tf1, ind_tr);
     }
 }

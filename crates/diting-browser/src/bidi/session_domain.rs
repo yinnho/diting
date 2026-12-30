@@ -20,6 +20,7 @@ use super::hub::{
     DEFAULT_USER_CONTEXT, MAX_BIDI_SESSIONS, MAX_BIDI_TOTAL_CONTEXTS, child_realm_info_json_hub,
     close_bidi_session, create_bidi_context, parse_accept_insecure_certs,
     parse_unhandled_prompt_behavior, realm_info_json, subscription_matches_in_session,
+    try_send_outbox,
 };
 
 /// Known W3C WebDriver BiDi module-level subscription prefixes.
@@ -115,7 +116,7 @@ pub(crate) async fn dispatch(
     hub: &BidiHub,
     client_id: u64,
     socket_sid: &Arc<RwLock<Option<String>>>,
-    outbox: &mpsc::UnboundedSender<String>,
+    outbox: &mpsc::Sender<String>,
     method: &str,
     params: &Value,
 ) -> Result<Value, BidiError> {
@@ -155,9 +156,14 @@ pub(crate) async fn handle_new(
     hub: &BidiHub,
     client_id: u64,
     socket_sid: &Arc<RwLock<Option<String>>>,
-    outbox: &mpsc::UnboundedSender<String>,
+    outbox: &mpsc::Sender<String>,
     params: &Value,
 ) -> Result<Value, BidiError> {
+    if outbox.is_closed() {
+        return Err(BidiError::session_not_created(
+            "BiDi WebSocket closed before session creation",
+        ));
+    }
     if socket_sid.read().await.is_some() {
         return Err(BidiError::session_not_created(
             "a BiDi session is already active on this connection",
@@ -229,12 +235,58 @@ pub(crate) async fn handle_new(
         // `create_bidi_context` reserves its own context quota slot below.
     }
 
-    if let Err(err) = create_bidi_context(hub, &sid, DEFAULT_USER_CONTEXT, false).await {
+    // Publish session ownership BEFORE awaiting `create_bidi_context`,
+    // linearized against `run_bidi_socket`'s `drop(inbox); socket_sid.write().take()`.
+    // If the WebSocket already closed or raced with another `session.new`,
+    // immediately roll back the session shell without leaking anything (P1-12).
+    {
+        let mut w = socket_sid.write().await;
+        if w.is_some() {
+            drop(w);
+            close_bidi_session(hub, &sid).await;
+            return Err(BidiError::session_not_created(
+                "a BiDi session is already active on this connection",
+            ));
+        }
+        if outbox.is_closed() {
+            drop(w);
+            close_bidi_session(hub, &sid).await;
+            return Err(BidiError::session_not_created(
+                "BiDi WebSocket closed during session creation",
+            ));
+        }
+        *w = Some(sid.clone());
+    }
+
+    let create_res = tokio::select! {
+        biased;
+        _ = outbox.closed() => Err(BidiError::session_not_created(
+            "BiDi WebSocket closed during session creation",
+        )),
+        res = create_bidi_context(hub, &sid, DEFAULT_USER_CONTEXT, false) => res,
+    };
+    if let Err(err) = create_res {
+        {
+            let mut w = socket_sid.write().await;
+            if w.as_deref() == Some(sid.as_str()) {
+                *w = None;
+            }
+        }
         close_bidi_session(hub, &sid).await;
         return Err(BidiError::session_not_created(err.message));
     }
-
-    *socket_sid.write().await = Some(sid.clone());
+    if outbox.is_closed() {
+        {
+            let mut w = socket_sid.write().await;
+            if w.as_deref() == Some(sid.as_str()) {
+                *w = None;
+            }
+        }
+        close_bidi_session(hub, &sid).await;
+        return Err(BidiError::session_not_created(
+            "BiDi WebSocket closed during session creation",
+        ));
+    }
 
     let platform = if cfg!(target_os = "macos") {
         "mac"
@@ -590,12 +642,10 @@ pub(crate) async fn handle_subscribe(
         .ok_or_else(|| BidiError::invalid_session_id("client not attached to session"))?;
     client.subscriptions.insert(sub_id.clone(), new_sub);
     for (ev_method, ev_params) in replay_frames {
-        let _ = client.outbox.send(event_frame(ev_method, ev_params));
+        let _ = try_send_outbox(&client.outbox, event_frame(ev_method, ev_params));
     }
     for entry_params in replayed_logs {
-        let _ = client
-            .outbox
-            .send(event_frame("log.entryAdded", entry_params));
+        let _ = try_send_outbox(&client.outbox, event_frame("log.entryAdded", entry_params));
     }
     Ok(json!({ "subscription": sub_id }))
 }

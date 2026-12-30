@@ -6,7 +6,6 @@
 //! closePath(); fill(); stroke();` workloads (e.g. Chart.js scatter plots).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 
 use super::canvas2d_clip::{
     C2dClip, clear_polys_clipped, clear_rect_device_clipped, fill_polys_clipped,
@@ -1370,7 +1369,9 @@ pub(super) fn try_fast_clear_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, r
 /// Native snapshot of the 5 hot style properties mirrored in [`NativeC2dState`],
 /// letting `c2d_save_impl` / `c2d_restore_impl` skip 5 V8 getter/setter FFI calls
 /// and CSS color re-parsing per `save()`/`restore()` pair.
-pub(super) struct NativeStyleSnap {
+/// Stored inline on [`NativeC2dState::style_stack`] so canvas teardown/reset/batch
+/// removal automatically reclaims every unpaired `save()` snapshot with zero leak.
+pub(crate) struct NativeStyleSnap {
     pub(super) depth: usize,
     pub(super) fill_str: String,
     pub(super) fill_rgba: Option<[u8; 4]>,
@@ -1386,19 +1387,8 @@ pub(super) struct NativeStyleSnap {
     pub(super) global_composite_default: bool,
 }
 
-thread_local! {
-    static NATIVE_STYLE_STACKS: RefCell<HashMap<u64, Vec<NativeStyleSnap>>> =
-        RefCell::new(HashMap::new());
-}
-
-pub(super) fn clear_native_style_stack(c2d_id: u64) {
-    NATIVE_STYLE_STACKS.with(|m| {
-        m.borrow_mut().remove(&c2d_id);
-    });
-}
-
 #[inline]
-pub(super) fn push_native_style_snap(c2d_id: u64, ns: &NativeC2dState, depth: usize) {
+pub(super) fn push_native_style_snap(ns: &mut NativeC2dState, depth: usize) {
     let entry = NativeStyleSnap {
         depth,
         fill_str: if ns.fill_is_obj {
@@ -1422,36 +1412,27 @@ pub(super) fn push_native_style_snap(c2d_id: u64, ns: &NativeC2dState, depth: us
         global_composite_op: ns.global_composite_op,
         global_composite_default: ns.global_composite_default,
     };
-    NATIVE_STYLE_STACKS.with(|m| {
-        let mut map = m.borrow_mut();
-        let v = map.entry(c2d_id).or_default();
-        if depth == 1 || v.last().is_some_and(|last| last.depth >= depth) {
-            v.retain(|e| e.depth < depth);
-        }
-        v.push(entry);
-    });
+    let v = &mut ns.style_stack;
+    if depth == 1 || v.last().is_some_and(|last| last.depth >= depth) {
+        v.retain(|e| e.depth < depth);
+    }
+    v.push(entry);
 }
 
 #[inline]
 pub(super) fn pop_restore_native_style_snap(
-    c2d_id: u64,
     ns: &mut NativeC2dState,
     expected_depth: usize,
 ) -> Option<(bool, bool)> {
-    let ss = NATIVE_STYLE_STACKS.with(|m| {
-        let mut map = m.borrow_mut();
-        let popped = map.get_mut(&c2d_id).and_then(|v| {
-            if v.last().is_some_and(|e| e.depth == expected_depth) {
-                v.pop()
-            } else {
-                None
-            }
-        });
-        if map.get(&c2d_id).is_some_and(Vec::is_empty) {
-            map.remove(&c2d_id);
-        }
-        popped
-    })?;
+    let ss = if ns
+        .style_stack
+        .last()
+        .is_some_and(|e| e.depth == expected_depth)
+    {
+        ns.style_stack.pop()?
+    } else {
+        return None;
+    };
     ns.global_alpha = ss.global_alpha;
     ns.line_width = ss.line_width;
     ns.global_composite_op = ss.global_composite_op;
@@ -2136,5 +2117,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn p1_16_remove_c2d_native_batch_reclaims_unpaired_save_style_stacks() {
+        use crate::webidl::canvas::canvas_api::install_canvas_api;
+        use crate::webidl::canvas::canvas2d_elem::install_canvas2d;
+        use crate::webidl::canvas::canvas2d_raster::{
+            c2d_id_of, remove_c2d_native_batch, reset_c2d_native, with_c2d_native,
+        };
+        use crate::webidl::core::v8_util::priv_get_fn;
+        use diting_runtime::vm::Vm;
+
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            install_canvas2d(scope, global);
+            install_canvas_api(scope, global);
+
+            let get_ctx = priv_get_fn(scope, global, b"diting#g:canvasGetContext")
+                .expect("canvasGetContext installed");
+            let mk_ctx = |sc: &mut v8::PinScope<'_, '_>, name: &str| {
+                let canvas = v8::Object::new(sc);
+                let wk = v8::String::new(sc, "width").unwrap();
+                let hk = v8::String::new(sc, "height").unwrap();
+                let _ = canvas.set(sc, wk.into(), v8::Integer::new(sc, 32).into());
+                let _ = canvas.set(sc, hk.into(), v8::Integer::new(sc, 32).into());
+                let mode = v8::String::new(sc, "2d").unwrap();
+                let ctx = v8::Local::<v8::Object>::try_from(
+                    get_ctx.call(sc, canvas.into(), &[mode.into()]).unwrap(),
+                )
+                .unwrap();
+                let k = v8::String::new(sc, name).unwrap();
+                let _ = global.set(sc, k.into(), ctx.into());
+                c2d_id_of(sc, ctx).expect("packed c2d_id")
+            };
+            let id1 = mk_ctx(scope, "__c1");
+            let id2 = mk_ctx(scope, "__c2");
+
+            let src = v8::String::new(
+                scope,
+                r#"
+                __c1.fillStyle = '#112233';
+                __c1.save();
+                __c1.fillStyle = '#445566';
+                __c1.save();
+                __c1.fillStyle = '#778899';
+                __c1.save();
+
+                __c2.fillStyle = '#aa0000';
+                __c2.save();
+                __c2.fillStyle = '#00aa00';
+                "#,
+            )
+            .unwrap();
+            let script = v8::Script::compile(scope, src, None).unwrap();
+            script.run(scope).unwrap();
+
+            assert_eq!(with_c2d_native(id1, |ns| ns.style_stack.len()), Some(3));
+            assert_eq!(with_c2d_native(id2, |ns| ns.style_stack.len()), Some(1));
+
+            // Batch removal drops id1's NativeC2dState + its inline style_stack
+            // with zero orphaned thread-local HashMap entries left behind.
+            remove_c2d_native_batch(&[id1]);
+            assert!(
+                with_c2d_native(id1, |ns| ns.style_stack.len()).is_none(),
+                "id1 state and style_stack must be reclaimed by remove_c2d_native_batch"
+            );
+
+            // Sibling id2 keeps its saved style stack and restores cleanly.
+            assert_eq!(with_c2d_native(id2, |ns| ns.style_stack.len()), Some(1));
+            let restore_src = v8::String::new(scope, "__c2.restore(); __c2.fillStyle;").unwrap();
+            let restore_script = v8::Script::compile(scope, restore_src, None).unwrap();
+            let restored = restore_script
+                .run(scope)
+                .unwrap()
+                .to_rust_string_lossy(scope);
+            assert_eq!(restored, "#aa0000");
+            assert_eq!(with_c2d_native(id2, |ns| ns.style_stack.len()), Some(0));
+
+            // Reset clears unpaired save stacks, and batch removal drops id2 cleanly.
+            let save_again = v8::String::new(scope, "__c2.save(); __c2.save();").unwrap();
+            v8::Script::compile(scope, save_again, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+            assert_eq!(with_c2d_native(id2, |ns| ns.style_stack.len()), Some(2));
+            reset_c2d_native(id2);
+            assert_eq!(with_c2d_native(id2, |ns| ns.style_stack.len()), Some(0));
+            remove_c2d_native_batch(&[id2]);
+            assert!(with_c2d_native(id2, |_| ()).is_none());
+        });
     }
 }

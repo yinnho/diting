@@ -444,6 +444,16 @@ impl Page {
         }
 
         self.js = Some(rt);
+        // Publish the freshly constructed isolate handle BEFORE any page
+        // storage/override replay or inline `<script>` executes so an external
+        // close/terminate signal during initial or cross-document navigation
+        // interrupts the new isolate immediately rather than targeting a
+        // destroyed predecessor (P1-9).
+        if let Some(hook) = self.on_isolate_ready.clone()
+            && let Some(js) = self.js.as_mut()
+        {
+            hook(js);
+        }
         // Fresh document ⇒ fresh JS accounting: a busy-freeze from the
         // previous realm must not follow the operator into the new page
         // (#66 — Navigate/SetContent is the documented unfreeze path).

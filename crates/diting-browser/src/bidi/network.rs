@@ -2,6 +2,8 @@
 //! request/response/auth interception commands, cache behavior control,
 //! extra HTTP headers, and network data collection.
 
+#[path = "network_auth.rs"]
+mod network_auth;
 #[path = "network_extra.rs"]
 mod network_extra;
 
@@ -21,18 +23,26 @@ use super::envelope::BidiError;
 use super::hub::{BidiHub, BidiNetworkIntercept, BidiPendingFetch, BidiUrlPattern};
 use super::storage::{parse_bytes_value, parse_bytes_value_string};
 
+use network_auth::{
+    build_request_cookies_with_override, canonical_status_text, parse_auth_challenges,
+    resource_type_dest_and_initiator, split_auth_header_values,
+};
+#[cfg(test)]
+pub(crate) use network_extra::{
+    MAX_COLLECTED_DATA_TOTAL_BYTES, active_collector_count, has_collector_created_seq,
+    has_intercept_order,
+};
 pub(crate) use network_extra::{
     PHASE_AUTH_REQUIRED, PHASE_BEFORE_REQUEST, PHASE_RESPONSE_STARTED,
-    fetch_response_bytes_from_engine, has_emitted_phase, has_matching_collector,
-    intercept_order_seq, mark_emitted_phase, mark_request_body_collected,
-    merge_extra_headers_for_slot, store_collected_data_locked, was_request_body_collected,
+    cleanup_session_network_state, fetch_response_bytes_from_engine, has_emitted_phase,
+    has_matching_collector, intercept_order_seq, mark_emitted_phase, mark_request_body_collected,
+    merge_extra_headers_for_slot, prune_collectors_for_user_context, store_collected_data_locked,
+    was_request_body_collected,
 };
 use network_extra::{
-    build_request_cookies_with_override, canonical_status_text, note_projected_nav_row,
-    parse_auth_challenges, register_intercept_order, remember_cookie_override,
-    remember_reason_phrase, resource_type_dest_and_initiator, split_auth_header_values,
-    take_cookie_override, take_emitted_phases, take_reason_phrase, unregister_intercept_order,
-    update_doc_emitted_url,
+    note_projected_nav_row, register_intercept_order, remember_cookie_override,
+    remember_reason_phrase, take_cookie_override, take_emitted_phases, take_reason_phrase,
+    unregister_intercept_order, update_doc_emitted_url,
 };
 
 const MAX_INTERCEPTS_PER_SESSION: usize = 128;

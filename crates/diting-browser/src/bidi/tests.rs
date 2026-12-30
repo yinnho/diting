@@ -3167,3 +3167,479 @@ async fn bidi_round4_p0_3_async_eval_csp_isolated_from_untrusted_page_timers() {
     fserver.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn p1_12_early_disconnect_during_session_new_pre_session_cap_and_bounded_outbox() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::{Mutex, RwLock, mpsc};
+
+    use super::MAX_BIDI_CLIENTS;
+    use super::hub::{
+        BIDI_OUTBOX_CAPACITY, BidiClient, BidiClientPermit, BidiHub, BidiHubState, try_send_outbox,
+    };
+
+    // 1. Deterministic early disconnect during `session.new`: dropping `inbox`
+    //    while `handle_new` awaits `create_bidi_context` must roll back cleanly
+    //    with 0 leaked sessions/contexts in `BidiHub`.
+    let hub: BidiHub = Arc::new(Mutex::new(BidiHubState::default()));
+    let (outbox, inbox) = mpsc::channel(BIDI_OUTBOX_CAPACITY);
+    let socket_sid = Arc::new(RwLock::new(None));
+    let hub_c = hub.clone();
+    let sid_c = socket_sid.clone();
+    let new_task = tokio::spawn(async move {
+        super::session_domain::handle_new(&hub_c, 1, &sid_c, &outbox, &json!({})).await
+    });
+    // Drop receiver immediately to simulate abrupt WS disconnect mid-session.new.
+    drop(inbox);
+    let res = tokio::time::timeout(Duration::from_secs(10), new_task)
+        .await
+        .expect("handle_new must finish promptly on disconnect")
+        .expect("task join");
+    assert!(
+        res.is_err(),
+        "handle_new must return Err when WS disconnects early"
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let g = hub.lock().await;
+        assert!(
+            g.sessions.is_empty(),
+            "early disconnect during session.new must leave 0 leaked sessions"
+        );
+        assert_eq!(
+            g.total_contexts(),
+            0,
+            "early disconnect during session.new must leave 0 leaked contexts"
+        );
+    }
+    assert!(socket_sid.read().await.is_none());
+
+    // 2. Real WS early-disconnect loop + pre-session `MAX_BIDI_CLIENTS` cap
+    //    (including verification that attaching via `session.new` does not double-count).
+    let live_hub: BidiHub = Arc::new(Mutex::new(BidiHubState::default()));
+    let app = crate::webdriver::routes_with_bidi(live_hub.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    for _ in 0..3 {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/session"))
+            .await
+            .expect("connect standalone BiDi WS");
+        let _ = ws
+            .send(WsMsg::Text(
+                json!({"id": 1, "method": "session.new", "params": {}})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        // Drop TCP/WS immediately without awaiting response.
+        drop(ws);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (sessions_n, ctx_n, ws_n) = {
+            let g = live_hub.lock().await;
+            (
+                g.sessions.len(),
+                g.total_contexts(),
+                g.active_ws_clients.load(Ordering::Acquire),
+            )
+        };
+        if sessions_n == 0 && ctx_n == 0 && ws_n == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "early-disconnect BiDi WS leaked state: sessions={sessions_n}, contexts={ctx_n}, ws={ws_n}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Reserve MAX_BIDI_CLIENTS - 1 permits so 1 pre-session WS fills the cap.
+    let mut held_permits = Vec::with_capacity(MAX_BIDI_CLIENTS - 1);
+    {
+        let g = live_hub.lock().await;
+        for _ in 0..(MAX_BIDI_CLIENTS - 1) {
+            held_permits.push(
+                BidiClientPermit::try_acquire(&g, MAX_BIDI_CLIENTS)
+                    .expect("permit within MAX_BIDI_CLIENTS"),
+            );
+        }
+    }
+    let mut pre_ws = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    // Wait until the pre-session WS has claimed the final slot.
+    assert_eq!(
+        live_hub
+            .lock()
+            .await
+            .active_ws_clients
+            .load(Ordering::Acquire),
+        MAX_BIDI_CLIENTS
+    );
+    // Next pre-session WS must be rejected with HTTP 503 Service Unavailable.
+    match tokio_tungstenite::connect_async(format!("ws://{addr}/session")).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "pre-session WS beyond MAX_BIDI_CLIENTS must return 503"
+            );
+        }
+        other => panic!("expected HTTP 503 when MAX_BIDI_CLIENTS reached, got {other:?}"),
+    }
+    // Promoting that pre-session WS via `session.new` must NOT double-count it.
+    pre_ws.call_ok("session.new", json!({})).await;
+    assert_eq!(
+        live_hub
+            .lock()
+            .await
+            .active_ws_clients
+            .load(Ordering::Acquire),
+        MAX_BIDI_CLIENTS,
+        "attaching a pre-session WS to a session must not double-count active_ws_clients"
+    );
+    pre_ws.call_ok("session.end", json!({})).await;
+    pre_ws.close().await;
+    drop(held_permits);
+    let wait_zero = Instant::now() + Duration::from_secs(3);
+    while live_hub
+        .lock()
+        .await
+        .active_ws_clients
+        .load(Ordering::Acquire)
+        != 0
+    {
+        assert!(
+            Instant::now() < wait_zero,
+            "active_ws_clients did not return to 0"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 3. Bounded per-client outbox backpressure: filling without draining must
+    //    drop overflow cleanly without blocking or OOM.
+    let (tx, mut rx) = mpsc::channel::<String>(4);
+    let client = BidiClient {
+        id: 7,
+        outbox: tx,
+        subscriptions: HashMap::new(),
+    };
+    let mut delivered = 0usize;
+    let mut dropped = 0usize;
+    for i in 0..20 {
+        if try_send_outbox(&client.outbox, format!("ev-{i}")) {
+            delivered += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    assert_eq!(delivered, 4, "bounded outbox must accept up to capacity");
+    assert_eq!(
+        dropped, 16,
+        "overflow frames must drop cleanly without blocking"
+    );
+    let mut drained = Vec::new();
+    while let Ok(f) = rx.try_recv() {
+        drained.push(f);
+    }
+    assert_eq!(drained, vec!["ev-0", "ev-1", "ev-2", "ev-3"]);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn p1_13_remove_user_context_cleans_screencasts_child_frames_headers_and_collectors() {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::sync::Mutex;
+
+    use super::hub::{BidiChildFrame, BidiHub, BidiHubState};
+    use super::screencast::BidiScreencast;
+
+    let hub: BidiHub = Arc::new(Mutex::new(BidiHubState::default()));
+    let app = crate::webdriver::routes_with_bidi(hub.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    let new_res = client.call_ok("session.new", json!({})).await;
+    let sid = new_res["sessionId"].as_str().unwrap().to_string();
+
+    client
+        .call_ok(
+            "session.subscribe",
+            json!({"events": ["browsingContext.contextDestroyed", "script.realmDestroyed"]}),
+        )
+        .await;
+
+    let uc_res = client.call_ok("browser.createUserContext", json!({})).await;
+    let uc_id = uc_res["userContext"].as_str().unwrap().to_string();
+    let ctx_res = client
+        .call_ok(
+            "browsingContext.create",
+            json!({"type": "tab", "userContext": uc_id}),
+        )
+        .await;
+    let uc_cid = ctx_res["context"].as_str().unwrap().to_string();
+
+    // Set extra headers scoped to both `uc_id` and `uc_cid`, and register a
+    // data collector scoped to `uc_id`.
+    client
+        .call_ok(
+            "network.setExtraHeaders",
+            json!({
+                "headers": [{"name": "x-uc", "value": {"type": "string", "value": "1"}}],
+                "userContexts": [uc_id],
+            }),
+        )
+        .await;
+    client
+        .call_ok(
+            "network.setExtraHeaders",
+            json!({
+                "headers": [{"name": "x-ctx", "value": {"type": "string", "value": "2"}}],
+                "contexts": [uc_cid],
+            }),
+        )
+        .await;
+    let base_collectors = super::network::active_collector_count();
+    let col_res = client
+        .call_ok(
+            "network.addDataCollector",
+            json!({
+                "dataTypes": ["response"],
+                "maxEncodedDataSize": 1024,
+                "userContexts": [uc_id],
+            }),
+        )
+        .await;
+    let col_id = col_res["collector"].as_str().unwrap().to_string();
+    assert_eq!(
+        super::network::active_collector_count(),
+        base_collectors + 1
+    );
+    assert!(super::network::has_collector_created_seq(&col_id));
+
+    // Attach a synthetic child frame and active screencast task to `uc_cid`.
+    let sc_stop = Arc::new(AtomicBool::new(false));
+    let (sc_probe_tx, sc_probe_rx) = tokio::sync::oneshot::channel::<()>();
+    let sc_task = tokio::spawn(async move {
+        let _hold = sc_probe_tx;
+        std::future::pending::<()>().await;
+    });
+    {
+        let mut g = hub.lock().await;
+        let sess = g.sessions.get_mut(&sid).unwrap();
+        sess.extras.child_frames.insert(
+            "child-uc-1".to_string(),
+            BidiChildFrame {
+                frame_id: "child-uc-1".to_string(),
+                parent_context_id: uc_cid.clone(),
+                top_context_id: uc_cid.clone(),
+                user_context: uc_id.clone(),
+                url: "about:blank".to_string(),
+                realm_id: "realm-child-uc-1".to_string(),
+                sandbox_realms: HashMap::new(),
+                pending_nav: None,
+            },
+        );
+        sess.extras
+            .child_frame_last_nav
+            .insert("child-uc-1".to_string(), "nav-1".to_string());
+        sess.extras
+            .http_cache_mirror
+            .insert(uc_id.clone(), HashMap::new());
+        sess.extras.screencasts.insert(
+            "sc-uc-1".to_string(),
+            BidiScreencast {
+                context_id: uc_cid.clone(),
+                engine_session: "eng-uc".to_string(),
+                path: PathBuf::from("/tmp/sc-uc-1.webm"),
+                canon_path: PathBuf::from("/tmp/sc-uc-1.webm"),
+                mime_type: "video/webm".to_string(),
+                target_width: None,
+                target_height: None,
+                fps: 10,
+                stop_flag: Arc::clone(&sc_stop),
+                frames: Arc::new(StdMutex::new(Vec::new())),
+                task: Some(sc_task),
+            },
+        );
+    }
+
+    let mark = client.event_mark();
+    client
+        .call_ok("browser.removeUserContext", json!({"userContext": uc_id}))
+        .await;
+
+    // Must emit BOTH `script.realmDestroyed` (child + top) and `browsingContext.contextDestroyed`
+    // carrying the destroyed child frame tree.
+    let _child_realm_ev = client
+        .wait_event_since(mark, "child realmDestroyed", |e| {
+            e["method"] == "script.realmDestroyed" && e["params"]["realm"] == "realm-child-uc-1"
+        })
+        .await;
+    let ctx_destroyed = client
+        .wait_event_since(mark, "uc contextDestroyed", |e| {
+            e["method"] == "browsingContext.contextDestroyed" && e["params"]["context"] == uc_cid
+        })
+        .await;
+    assert_eq!(
+        ctx_destroyed["params"]["children"][0]["context"],
+        json!("child-uc-1")
+    );
+
+    // Screencast task must be aborted and all maps cleaned up.
+    assert!(sc_stop.load(Ordering::Acquire));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), sc_probe_rx)
+            .await
+            .expect("screencast task must abort on removeUserContext")
+            .is_err()
+    );
+    assert_eq!(super::network::active_collector_count(), base_collectors);
+    assert!(!super::network::has_collector_created_seq(&col_id));
+    {
+        let g = hub.lock().await;
+        let sess = g.sessions.get(&sid).unwrap();
+        assert!(sess.extras.screencasts.is_empty());
+        assert!(!sess.extras.child_frames.contains_key("child-uc-1"));
+        assert!(!sess.extras.child_frame_last_nav.contains_key("child-uc-1"));
+        assert!(!sess.extras.extra_headers_by_uc.contains_key(&uc_id));
+        assert!(!sess.extras.extra_headers_by_ctx.contains_key(&uc_cid));
+        assert!(!sess.extras.http_cache_mirror.contains_key(&uc_id));
+        assert!(!sess.extras.data_collectors.contains_key(&col_id));
+    }
+
+    client.call_ok("session.end", json!({})).await;
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn p1_14_session_close_cleans_collectors_and_enforces_64mib_fifo_eviction() {
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    use super::hub::{BidiHub, BidiHubState};
+    use super::network::{
+        MAX_COLLECTED_DATA_TOTAL_BYTES, active_collector_count, has_collector_created_seq,
+        has_intercept_order, store_collected_data_locked,
+    };
+
+    let hub: BidiHub = Arc::new(Mutex::new(BidiHubState::default()));
+    let app = crate::webdriver::routes_with_bidi(hub.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let baseline = active_collector_count();
+    let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
+    let new_res = client.call_ok("session.new", json!({})).await;
+    let sid = new_res["sessionId"].as_str().unwrap().to_string();
+
+    // Register 2 data collectors (max 16 MiB each) + 1 network intercept.
+    let c1 = client
+        .call_ok(
+            "network.addDataCollector",
+            json!({"dataTypes": ["response"], "maxEncodedDataSize": 16 * 1024 * 1024}),
+        )
+        .await["collector"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c2 = client
+        .call_ok(
+            "network.addDataCollector",
+            json!({"dataTypes": ["response"], "maxEncodedDataSize": 16 * 1024 * 1024}),
+        )
+        .await["collector"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let i1 = client
+        .call_ok(
+            "network.addIntercept",
+            json!({"phases": ["beforeRequestSent"]}),
+        )
+        .await["intercept"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(active_collector_count(), baseline + 2);
+    assert!(has_collector_created_seq(&c1));
+    assert!(has_collector_created_seq(&c2));
+    assert!(has_intercept_order(&i1));
+
+    // Insert six 15 MiB bodies (90 MiB total > 64 MiB cap): 4 fit (60 MiB),
+    // and the 5th & 6th must FIFO-evict `req-1` and `req-2` in order.
+    const CHUNK: usize = 15 * 1024 * 1024;
+    {
+        let mut g = hub.lock().await;
+        let sess = g.sessions.get_mut(&sid).unwrap();
+        let cid = sess.context_order[0].clone();
+        for idx in 1..=6usize {
+            let body = vec![b'a' + (idx as u8); CHUNK];
+            store_collected_data_locked(
+                sess,
+                &format!("req-{idx}"),
+                &cid,
+                "default",
+                "response",
+                body,
+            );
+        }
+        assert!(
+            sess.extras.collected_data_bytes <= MAX_COLLECTED_DATA_TOTAL_BYTES,
+            "aggregate collected_data_bytes {} exceeded 64 MiB cap {}",
+            sess.extras.collected_data_bytes,
+            MAX_COLLECTED_DATA_TOTAL_BYTES
+        );
+        assert_eq!(sess.extras.collected_data_bytes, 4 * CHUNK);
+        assert!(!sess.extras.collected_data.contains_key("response:req-1"));
+        assert!(!sess.extras.collected_data.contains_key("response:req-2"));
+        for idx in 3..=6usize {
+            assert!(
+                sess.extras
+                    .collected_data
+                    .contains_key(&format!("response:req-{idx}")),
+                "expected FIFO-retained entry response:req-{idx}"
+            );
+        }
+    }
+
+    // Disconnecting the standalone WS WITHOUT calling `removeDataCollector` or
+    // `removeIntercept` must invoke `close_bidi_session` and return
+    // `ACTIVE_COLLECTOR_COUNT`, `collector_created_seq`, and `intercept_orders`
+    // back to baseline cleanly.
+    client.close().await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hub.lock().await.sessions.contains_key(&sid) {
+        assert!(
+            Instant::now() < deadline,
+            "standalone BiDi session did not close"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        active_collector_count(),
+        baseline,
+        "close_bidi_session must decrement ACTIVE_COLLECTOR_COUNT back to baseline"
+    );
+    assert!(!has_collector_created_seq(&c1));
+    assert!(!has_collector_created_seq(&c2));
+    assert!(!has_intercept_order(&i1));
+
+    server.abort();
+}

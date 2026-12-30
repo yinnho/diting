@@ -670,15 +670,25 @@ pub(super) static IDB_STORAGE_LOADED: std::sync::LazyLock<std::sync::Mutex<HashS
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
 /// Dirty disk-backed buckets evicted from the in-memory LRU cache while still
-/// awaiting background flush. Keeps V8 threads 100% free of synchronous disk
-/// writes while `storage_load_locked` / `idb_load_locked` read them back first
-/// to preserve read-your-own-writes consistency.
-static PENDING_EVICTED_LOCAL: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<std::path::PathBuf, HashMap<String, String>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-static PENDING_EVICTED_IDB: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<std::path::PathBuf, HashMap<String, String>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// awaiting background flush (plus in-flight flush snapshots). Each entry carries
+/// a monotonic sequence number so a completing flush never deletes a newer
+/// eviction. Keeps V8 threads 100% free of synchronous disk writes while
+/// `storage_load_locked` / `idb_load_locked` read them back first to preserve
+/// read-your-own-writes consistency.
+pub(super) type PendingEvictedMap =
+    HashMap<std::path::PathBuf, (u64, std::sync::Arc<HashMap<String, String>>)>;
+
+static NEXT_PENDING_EVICTED_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+pub(super) fn next_pending_evicted_seq() -> u64 {
+    NEXT_PENDING_EVICTED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+static PENDING_EVICTED_LOCAL: std::sync::LazyLock<std::sync::Mutex<PendingEvictedMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static PENDING_EVICTED_IDB: std::sync::LazyLock<std::sync::Mutex<PendingEvictedMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 const LEGACY_IDB_PREFIX: &str = "__diting_idb__";
 
@@ -783,72 +793,46 @@ fn storage_key_allowed_for_doc(doc_url: &str, requested: &str) -> bool {
     schemeful_site(requested).as_deref() == Some(doc_site.as_str())
 }
 
-fn finalize_evicted_local(evicted: Vec<(String, HashMap<String, String>)>, drop_from_loaded: bool) {
-    if evicted.is_empty() {
-        return;
+/// Atomically hand off LRU-evicted dirty buckets into `PENDING_EVICTED_*` and
+/// optionally mark an active origin dirty while the caller still holds
+/// `*_STORAGE`. Enforces the global lock hierarchy:
+/// `STORAGE_FLUSH_IO -> *_STORAGE -> *_LOADED -> *_DIRTY -> PENDING_EVICTED_*`.
+fn handoff_evicted_locked(
+    loaded_lock: &std::sync::Mutex<HashSet<String>>,
+    dirty_lock: &std::sync::Mutex<HashMap<String, std::path::PathBuf>>,
+    pending_lock: &std::sync::Mutex<PendingEvictedMap>,
+    evicted: EvictedOrigins,
+    drop_from_loaded: bool,
+    mark_dirty: Option<(&str, std::path::PathBuf)>,
+) -> bool {
+    if evicted.is_empty() && mark_dirty.is_none() {
+        return false;
     }
-    if drop_from_loaded {
-        let mut loaded = LOCAL_STORAGE_LOADED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    if drop_from_loaded && !evicted.is_empty() {
+        let mut loaded = loaded_lock.lock().unwrap_or_else(PoisonError::into_inner);
         for (k, _) in &evicted {
             loaded.remove(k);
         }
     }
-    let mut to_queue = Vec::new();
-    {
-        let mut dirty = STORAGE_DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut schedule = false;
+    let mut dirty = dirty_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if !evicted.is_empty() {
+        let mut pending = pending_lock.lock().unwrap_or_else(PoisonError::into_inner);
         for (k, entries) in evicted {
             if let Some(path) = dirty.remove(&k) {
-                to_queue.push((path, entries));
+                pending.insert(
+                    path,
+                    (next_pending_evicted_seq(), std::sync::Arc::new(entries)),
+                );
+                schedule = true;
             }
         }
     }
-    if !to_queue.is_empty() {
-        {
-            let mut pending = PENDING_EVICTED_LOCAL
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (path, entries) in to_queue {
-                pending.insert(path, entries);
-            }
-        }
-        schedule_storage_flush();
+    if let Some((origin, path)) = mark_dirty {
+        dirty.insert(origin.to_string(), path);
+        schedule = true;
     }
-}
-
-fn finalize_evicted_idb(evicted: Vec<(String, HashMap<String, String>)>, drop_from_loaded: bool) {
-    if evicted.is_empty() {
-        return;
-    }
-    if drop_from_loaded {
-        let mut loaded = IDB_STORAGE_LOADED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for (k, _) in &evicted {
-            loaded.remove(k);
-        }
-    }
-    let mut to_queue = Vec::new();
-    {
-        let mut dirty = IDB_DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
-        for (k, entries) in evicted {
-            if let Some(path) = dirty.remove(&k) {
-                to_queue.push((path, entries));
-            }
-        }
-    }
-    if !to_queue.is_empty() {
-        {
-            let mut pending = PENDING_EVICTED_IDB
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (path, entries) in to_queue {
-                pending.insert(path, entries);
-            }
-        }
-        schedule_storage_flush();
-    }
+    schedule
 }
 
 pub(super) fn storage_load_locked(origin: &str) {
@@ -867,76 +851,94 @@ pub(super) fn storage_load_locked(origin: &str) {
         loaded.insert(origin.to_string());
         return;
     };
-    // Read outside `LOCAL_STORAGE_LOADED` so concurrent V8 threads never block
-    // behind disk I/O for another origin. Peek `PENDING_EVICTED_LOCAL` first
-    // (without removing yet) so a losing concurrent loader never discards a
-    // dirty evicted bucket; the winning loader atomically drains it and
-    // re-marks `STORAGE_DIRTY` so the reloaded writes still flush to disk.
+    // Read outside locks so concurrent V8 threads never block behind disk I/O
+    // for another origin. Peek `PENDING_EVICTED_LOCAL` first; if a concurrent
+    // flush finishes writing and clears the pending entry before we acquire the
+    // table locks, fall back to reading from disk BEFORE marking `origin` loaded.
     let has_pending = PENDING_EVICTED_LOCAL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .contains_key(&path);
-    let disk_entries = if has_pending {
+    let mut disk_entries = if has_pending {
         None
     } else {
         read_storage_entries(&path)
     };
-    let (evicted_local, evicted_idb, reloaded_dirty) = {
-        let mut loaded = LOCAL_STORAGE_LOADED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if loaded.len() >= MAX_STORAGE_LOADED && !loaded.contains(origin) {
-            let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-            loaded.retain(|k| map.contains_key(k));
-        }
-        if !loaded.insert(origin.to_string()) {
-            return;
-        }
-        let from_pending = PENDING_EVICTED_LOCAL
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&path);
-        let from_pending_hit = from_pending.is_some();
-        let Some(mut entries) = from_pending.or(disk_entries) else {
-            return;
-        };
+    let mut disk_read_done = !has_pending;
+    loop {
+        let mut need_disk_fallback = false;
         let mut migrated_idb = HashMap::new();
-        entries.retain(|k, v| {
-            if let Some(db_name) = k.strip_prefix(LEGACY_IDB_PREFIX) {
-                migrated_idb.insert(db_name.to_string(), v.clone());
-                false
-            } else {
-                true
+        let mut schedule = false;
+        {
+            let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut loaded = LOCAL_STORAGE_LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if loaded.contains(origin) {
+                return;
             }
-        });
-        // `overwrite_existing = false` so any concurrent in-memory write that
-        // landed while we were reading disk is preserved.
-        let evicted_local = LOCAL_STORAGE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .merge_loaded(origin.to_string(), entries, false);
-        for (k, _) in &evicted_local {
-            loaded.remove(k);
-        }
-        let evicted_idb = if !migrated_idb.is_empty() {
-            IDB_STORAGE
+            let from_pending = PENDING_EVICTED_LOCAL
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .merge_loaded(origin.to_string(), migrated_idb, false)
-        } else {
-            Vec::new()
-        };
-        (evicted_local, evicted_idb, from_pending_hit)
-    };
-    if reloaded_dirty {
-        STORAGE_DIRTY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(origin.to_string(), path);
-        schedule_storage_flush();
+                .remove(&path)
+                .map(|(_, entries)| (*entries).clone());
+            if from_pending.is_none() && !disk_read_done {
+                need_disk_fallback = true;
+            } else {
+                if loaded.len() >= MAX_STORAGE_LOADED {
+                    loaded.retain(|k| map.contains_key(k));
+                }
+                loaded.insert(origin.to_string());
+                let from_pending_hit = from_pending.is_some();
+                if let Some(mut entries) = from_pending.or_else(|| disk_entries.take()) {
+                    entries.retain(|k, v| {
+                        if let Some(db_name) = k.strip_prefix(LEGACY_IDB_PREFIX) {
+                            migrated_idb.insert(db_name.to_string(), v.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    // `overwrite_existing = false` preserves any concurrent in-memory
+                    // write that landed while we were reading disk.
+                    let evicted_local = map.merge_loaded(origin.to_string(), entries, false);
+                    for (k, _) in &evicted_local {
+                        loaded.remove(k);
+                    }
+                    drop(loaded);
+                    schedule |= handoff_evicted_locked(
+                        &LOCAL_STORAGE_LOADED,
+                        &STORAGE_DIRTY,
+                        &PENDING_EVICTED_LOCAL,
+                        evicted_local,
+                        false,
+                        from_pending_hit.then(|| (origin, path.clone())),
+                    );
+                }
+            }
+        }
+        if need_disk_fallback {
+            disk_entries = read_storage_entries(&path);
+            disk_read_done = true;
+            continue;
+        }
+        if !migrated_idb.is_empty() {
+            let mut idb_map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            let evicted_idb = idb_map.merge_loaded(origin.to_string(), migrated_idb, false);
+            schedule |= handoff_evicted_locked(
+                &IDB_STORAGE_LOADED,
+                &IDB_DIRTY,
+                &PENDING_EVICTED_IDB,
+                evicted_idb,
+                true,
+                None,
+            );
+        }
+        if schedule {
+            schedule_storage_flush();
+        }
+        return;
     }
-    finalize_evicted_local(evicted_local, false);
-    finalize_evicted_idb(evicted_idb, true);
 }
 
 fn idb_load_locked(origin: &str) {
@@ -960,47 +962,63 @@ fn idb_load_locked(origin: &str) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .contains_key(&path);
-    let disk_entries = if has_pending {
+    let mut disk_entries = if has_pending {
         None
     } else {
         read_storage_entries(&path)
     };
-    let (evicted_idb, reloaded_dirty) = {
-        let mut loaded = IDB_STORAGE_LOADED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if loaded.len() >= MAX_STORAGE_LOADED && !loaded.contains(origin) {
-            let map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-            loaded.retain(|k| map.contains_key(k));
+    let mut disk_read_done = !has_pending;
+    loop {
+        let mut need_disk_fallback = false;
+        let mut schedule = false;
+        {
+            let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut loaded = IDB_STORAGE_LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if loaded.contains(origin) {
+                return;
+            }
+            let from_pending = PENDING_EVICTED_IDB
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&path)
+                .map(|(_, entries)| (*entries).clone());
+            if from_pending.is_none() && !disk_read_done {
+                need_disk_fallback = true;
+            } else {
+                if loaded.len() >= MAX_STORAGE_LOADED {
+                    loaded.retain(|k| map.contains_key(k));
+                }
+                loaded.insert(origin.to_string());
+                let from_pending_hit = from_pending.is_some();
+                if let Some(entries) = from_pending.or_else(|| disk_entries.take()) {
+                    let evicted = map.merge_loaded(origin.to_string(), entries, false);
+                    for (k, _) in &evicted {
+                        loaded.remove(k);
+                    }
+                    drop(loaded);
+                    schedule |= handoff_evicted_locked(
+                        &IDB_STORAGE_LOADED,
+                        &IDB_DIRTY,
+                        &PENDING_EVICTED_IDB,
+                        evicted,
+                        false,
+                        from_pending_hit.then(|| (origin, path.clone())),
+                    );
+                }
+            }
         }
-        if !loaded.insert(origin.to_string()) {
-            return;
+        if need_disk_fallback {
+            disk_entries = read_storage_entries(&path);
+            disk_read_done = true;
+            continue;
         }
-        let from_pending = PENDING_EVICTED_IDB
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&path);
-        let from_pending_hit = from_pending.is_some();
-        let Some(entries) = from_pending.or(disk_entries) else {
-            return;
-        };
-        let evicted = IDB_STORAGE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .merge_loaded(origin.to_string(), entries, false);
-        for (k, _) in &evicted {
-            loaded.remove(k);
+        if schedule {
+            schedule_storage_flush();
         }
-        (evicted, from_pending_hit)
-    };
-    if reloaded_dirty {
-        IDB_DIRTY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(origin.to_string(), path);
-        schedule_storage_flush();
+        return;
     }
-    finalize_evicted_idb(evicted_idb, false);
 }
 
 pub(super) struct StorageEntriesObj(HashMap<String, String>);
@@ -1233,17 +1251,25 @@ pub(super) fn op_storage_write(
     } else {
         storage_file(origin)
     };
-    let (next_epoch, evicted) = {
+    let (next_epoch, schedule) = {
         let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
         let (ok, evicted) = map.apply_write(&key, &write);
         if !ok {
             return 0.0;
         }
-        (map.epoch_for(&key), evicted)
+        let ep = map.epoch_for(&key);
+        let sched = handoff_evicted_locked(
+            &LOCAL_STORAGE_LOADED,
+            &STORAGE_DIRTY,
+            &PENDING_EVICTED_LOCAL,
+            evicted,
+            true,
+            storage_path.map(|p| (key.as_str(), p)),
+        );
+        (ep, sched)
     };
-    finalize_evicted_local(evicted, true);
-    if let Some(path) = storage_path {
-        mark_storage_dirty(&key, path);
+    if schedule {
+        schedule_storage_flush();
     }
     next_epoch as f64
 }
@@ -1301,17 +1327,23 @@ pub(super) fn op_idb_write(
     } else {
         idb_storage_file(origin)
     };
-    let evicted = {
+    let schedule = {
         let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
         let (ok, evicted) = map.apply_write(&key, &write);
         if !ok {
             return;
         }
-        evicted
+        handoff_evicted_locked(
+            &IDB_STORAGE_LOADED,
+            &IDB_DIRTY,
+            &PENDING_EVICTED_IDB,
+            evicted,
+            true,
+            storage_path.map(|p| (key.as_str(), p)),
+        )
     };
-    finalize_evicted_idb(evicted, true);
-    if let Some(path) = storage_path {
-        mark_idb_dirty(&key, path);
+    if schedule {
+        schedule_storage_flush();
     }
 }
 
@@ -1336,7 +1368,9 @@ mod persist;
 
 pub(crate) use persist::flush_and_evict_idle_storage;
 pub use persist::flush_local_storage_now;
-use persist::{mark_idb_dirty, mark_storage_dirty, schedule_storage_flush};
+use persist::schedule_storage_flush;
+#[cfg(test)]
+use persist::{flush_local_storage_now_checked, mark_idb_dirty, mark_storage_dirty};
 
 /// Drop every in-memory localStorage entry whose key begins with `prefix`
 /// (called when a CDP BrowserContext is disposed or a CDP socket closes).
@@ -1392,6 +1426,7 @@ pub(crate) fn reset_local_storage_for_tests() {
 mod tests {
     use super::{StorageWrite, apply_storage_write};
     use std::collections::HashMap;
+    use std::sync::PoisonError;
 
     #[test]
     fn storage_delta_set_preserves_keys_written_by_other_realms() {
@@ -1700,7 +1735,6 @@ mod tests {
             idb_storage_file, mark_idb_dirty, mark_storage_dirty, storage_file,
             storage_load_locked,
         };
-        use std::sync::PoisonError;
 
         struct EnvGuard {
             prev_dir: Option<std::ffi::OsString>,
@@ -1950,7 +1984,6 @@ mod tests {
         // immediately on storage_load_locked (read-your-own-writes without blocking
         // V8 threads on disk flush).
         use super::{storage_file, storage_load_locked};
-        use std::sync::PoisonError;
         let _ephemeral = diting_env::env_knobs::EPHEMERAL_ENV_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -1986,7 +2019,13 @@ mod tests {
             PENDING_EVICTED_LOCAL
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(ls_path.clone(), entries);
+                .insert(
+                    ls_path.clone(),
+                    (
+                        super::next_pending_evicted_seq(),
+                        std::sync::Arc::new(entries),
+                    ),
+                );
         }
         storage_load_locked(origin);
         assert_eq!(
@@ -2037,5 +2076,356 @@ mod tests {
             None => unsafe { std::env::remove_var("DITING_EPHEMERAL") },
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    struct StorageTestEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev_dir: Option<std::ffi::OsString>,
+        prev_eph: Option<std::ffi::OsString>,
+        temp_dir: std::path::PathBuf,
+    }
+
+    impl StorageTestEnv {
+        fn new(tag: &str) -> Self {
+            let lock = diting_env::env_knobs::EPHEMERAL_ENV_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let temp_dir = std::env::temp_dir().join(format!(
+                "diting-p1-11-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            std::fs::create_dir_all(&temp_dir).unwrap();
+            let prev_dir = std::env::var_os("DITING_STORAGE_DIR");
+            let prev_eph = std::env::var_os("DITING_EPHEMERAL");
+            // SAFETY: serialized under `EPHEMERAL_ENV_LOCK`.
+            unsafe { std::env::remove_var("DITING_EPHEMERAL") };
+            // SAFETY: serialized under `EPHEMERAL_ENV_LOCK`.
+            unsafe { std::env::set_var("DITING_STORAGE_DIR", &temp_dir) };
+            super::reset_local_storage_for_tests();
+            Self {
+                _lock: lock,
+                prev_dir,
+                prev_eph,
+                temp_dir,
+            }
+        }
+    }
+
+    impl Drop for StorageTestEnv {
+        fn drop(&mut self) {
+            super::reset_local_storage_for_tests();
+            match &self.prev_dir {
+                Some(v) => unsafe { std::env::set_var("DITING_STORAGE_DIR", v) },
+                None => unsafe { std::env::remove_var("DITING_STORAGE_DIR") },
+            }
+            match &self.prev_eph {
+                Some(v) => unsafe { std::env::set_var("DITING_EPHEMERAL", v) },
+                None => unsafe { std::env::remove_var("DITING_EPHEMERAL") },
+            }
+            let _ = std::fs::remove_dir_all(&self.temp_dir);
+        }
+    }
+
+    #[test]
+    fn p1_11_concurrent_dirty_eviction_and_flush_never_drops_local_or_idb_data() {
+        use super::{
+            IDB_DIRTY, IDB_STORAGE, IDB_STORAGE_LOADED, LOCAL_STORAGE, LOCAL_STORAGE_LOADED,
+            MAX_STORAGE_ORIGINS, PENDING_EVICTED_IDB, PENDING_EVICTED_LOCAL, STORAGE_DIRTY,
+            flush_local_storage_now, handoff_evicted_locked, idb_storage_file, storage_file,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _env = StorageTestEnv::new("concurrent-evict");
+        let total_origins = MAX_STORAGE_ORIGINS + 32;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flusher = Arc::clone(&stop);
+
+        // Concurrent flusher thread hammering flush while writers trigger heavy LRU eviction.
+        let flusher = std::thread::spawn(move || {
+            while !stop_flusher.load(Ordering::Relaxed) {
+                flush_local_storage_now();
+                std::thread::yield_now();
+            }
+        });
+
+        for i in 0..total_origins {
+            let origin = format!("https://p1-11-evict-{i}.example");
+            let ls_path = storage_file(&origin).expect("ls path");
+            let idb_path = idb_storage_file(&origin).expect("idb path");
+            {
+                let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+                let (ok, evicted) = map.apply_write(&origin, &set_w("v", format!("ls-{i}")));
+                assert!(ok);
+                let _ = handoff_evicted_locked(
+                    &LOCAL_STORAGE_LOADED,
+                    &STORAGE_DIRTY,
+                    &PENDING_EVICTED_LOCAL,
+                    evicted,
+                    true,
+                    Some((origin.as_str(), ls_path)),
+                );
+            }
+            {
+                let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+                let (ok, evicted) = map.apply_write(&origin, &set_w("db", format!("idb-{i}")));
+                assert!(ok);
+                let _ = handoff_evicted_locked(
+                    &IDB_STORAGE_LOADED,
+                    &IDB_DIRTY,
+                    &PENDING_EVICTED_IDB,
+                    evicted,
+                    true,
+                    Some((origin.as_str(), idb_path)),
+                );
+            }
+            if i % 4 == 0 {
+                std::thread::yield_now();
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        flusher.join().unwrap();
+        flush_local_storage_now();
+
+        for i in 0..total_origins {
+            let origin = format!("https://p1-11-evict-{i}.example");
+            let ls_path = storage_file(&origin).expect("ls path");
+            let idb_path = idb_storage_file(&origin).expect("idb path");
+            let ls_disk =
+                crate::storage_disk::read_storage_entries(&ls_path).unwrap_or_else(|| {
+                    panic!("lost localStorage origin {origin} during concurrent eviction+flush")
+                });
+            assert_eq!(
+                ls_disk.get("v").map(String::as_str),
+                Some(format!("ls-{i}").as_str())
+            );
+            let idb_disk =
+                crate::storage_disk::read_storage_entries(&idb_path).unwrap_or_else(|| {
+                    panic!("lost IndexedDB origin {origin} during concurrent eviction+flush")
+                });
+            assert_eq!(
+                idb_disk.get("db").map(String::as_str),
+                Some(format!("idb-{i}").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn p1_11_load_falls_back_to_disk_when_pending_evicted_flushes_mid_load() {
+        use super::{
+            IDB_STORAGE, IDB_STORAGE_LOADED, LOCAL_STORAGE, LOCAL_STORAGE_LOADED,
+            PENDING_EVICTED_IDB, PENDING_EVICTED_LOCAL, idb_load_locked, idb_storage_file,
+            next_pending_evicted_seq, storage_file, storage_load_locked,
+        };
+        use std::sync::Arc;
+
+        let _env = StorageTestEnv::new("pending-toctou");
+        let origin = "https://p1-11-toctou.example";
+        let ls_path = storage_file(origin).expect("ls path");
+        let idb_path = idb_storage_file(origin).expect("idb path");
+
+        // Write authoritative data to disk first (as if flush just wrote it).
+        assert!(crate::storage_disk::write_storage_entries(
+            &ls_path,
+            &HashMap::from([("secret".to_string(), "disk-ls".to_string())])
+        ));
+        assert!(crate::storage_disk::write_storage_entries(
+            &idb_path,
+            &HashMap::from([("store".to_string(), "disk-idb".to_string())])
+        ));
+
+        // 1. localStorage TOCTOU: seed PENDING_EVICTED_LOCAL and hold LOCAL_STORAGE
+        // so the loader observes `has_pending == true`, then clear pending before
+        // releasing LOCAL_STORAGE. Loader must fall back to disk instead of marking
+        // `origin` loaded with an empty bucket!
+        PENDING_EVICTED_LOCAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                ls_path.clone(),
+                (
+                    next_pending_evicted_seq(),
+                    Arc::new(HashMap::from([(
+                        "secret".to_string(),
+                        "pending".to_string(),
+                    )])),
+                ),
+            );
+        {
+            let _hold_map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            let loader = std::thread::spawn(move || storage_load_locked(origin));
+            // Wait until the loader has peeked `PENDING_EVICTED_LOCAL` and is waiting
+            // on `LOCAL_STORAGE` (brief yield/sleep is deterministic because `hold_map`
+            // blocks the loader right after its peek).
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            PENDING_EVICTED_LOCAL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&ls_path);
+            drop(_hold_map);
+            loader.join().unwrap();
+        }
+        assert!(
+            LOCAL_STORAGE_LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(origin)
+        );
+        assert_eq!(
+            LOCAL_STORAGE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(origin)
+                .and_then(|m| m.get("secret"))
+                .map(String::as_str),
+            Some("disk-ls"),
+            "storage_load_locked must fall back to disk when pending entry vanishes mid-load"
+        );
+
+        // 2. IndexedDB TOCTOU: same race on IDB_STORAGE + PENDING_EVICTED_IDB.
+        PENDING_EVICTED_IDB
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                idb_path.clone(),
+                (
+                    next_pending_evicted_seq(),
+                    Arc::new(HashMap::from([(
+                        "store".to_string(),
+                        "pending".to_string(),
+                    )])),
+                ),
+            );
+        {
+            let _hold_map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            let loader = std::thread::spawn(move || idb_load_locked(origin));
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            PENDING_EVICTED_IDB
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&idb_path);
+            drop(_hold_map);
+            loader.join().unwrap();
+        }
+        assert!(
+            IDB_STORAGE_LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(origin)
+        );
+        assert_eq!(
+            IDB_STORAGE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(origin)
+                .and_then(|m| m.get("store"))
+                .map(String::as_str),
+            Some("disk-idb"),
+            "idb_load_locked must fall back to disk when pending entry vanishes mid-load"
+        );
+    }
+
+    #[test]
+    fn p1_11_evicted_flush_failure_reports_retry_and_recovers_once_writable() {
+        use super::{
+            PENDING_EVICTED_IDB, PENDING_EVICTED_LOCAL, flush_local_storage_now_checked,
+            next_pending_evicted_seq,
+        };
+        use std::sync::Arc;
+
+        let env = StorageTestEnv::new("evicted-retry");
+        // Block parent directories with regular files so atomic writes fail deterministically.
+        let blocker_ls = env.temp_dir.join("blocked-ls");
+        let blocker_idb = env.temp_dir.join("blocked-idb");
+        std::fs::write(&blocker_ls, b"not-a-dir").unwrap();
+        std::fs::write(&blocker_idb, b"not-a-dir").unwrap();
+        let ls_path = blocker_ls.join("origin.json");
+        let idb_path = blocker_idb.join("origin.json");
+
+        PENDING_EVICTED_LOCAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                ls_path.clone(),
+                (
+                    next_pending_evicted_seq(),
+                    Arc::new(HashMap::from([("k".to_string(), "evicted-ls".to_string())])),
+                ),
+            );
+        assert!(
+            flush_local_storage_now_checked(),
+            "failed evicted localStorage flush must return true so retry is scheduled"
+        );
+        assert!(
+            PENDING_EVICTED_LOCAL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&ls_path),
+            "failed evicted localStorage entry must remain queued for retry"
+        );
+
+        // Unblock localStorage path and verify retry succeeds and clears pending queue.
+        std::fs::remove_file(&blocker_ls).unwrap();
+        assert!(
+            !flush_local_storage_now_checked(),
+            "retry flush should succeed once directory is writable"
+        );
+        assert!(
+            !PENDING_EVICTED_LOCAL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&ls_path)
+        );
+        assert_eq!(
+            crate::storage_disk::read_storage_entries(&ls_path)
+                .and_then(|m| m.get("k").cloned())
+                .as_deref(),
+            Some("evicted-ls")
+        );
+
+        // Same check for evicted IndexedDB bucket failure -> retry flag -> recovery.
+        PENDING_EVICTED_IDB
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                idb_path.clone(),
+                (
+                    next_pending_evicted_seq(),
+                    Arc::new(HashMap::from([(
+                        "d".to_string(),
+                        "evicted-idb".to_string(),
+                    )])),
+                ),
+            );
+        assert!(
+            flush_local_storage_now_checked(),
+            "failed evicted IndexedDB flush must return true so retry is scheduled"
+        );
+        assert!(
+            PENDING_EVICTED_IDB
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&idb_path)
+        );
+        std::fs::remove_file(&blocker_idb).unwrap();
+        assert!(!flush_local_storage_now_checked());
+        assert!(
+            !PENDING_EVICTED_IDB
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&idb_path)
+        );
+        assert_eq!(
+            crate::storage_disk::read_storage_entries(&idb_path)
+                .and_then(|m| m.get("d").cloned())
+                .as_deref(),
+            Some("evicted-idb")
+        );
     }
 }

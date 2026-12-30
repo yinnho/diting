@@ -1409,3 +1409,50 @@ fn round22_form_owner_attr_input_value_modes_sanitization_and_temporal_validatio
     );
     assert_eq!(v["tStepMsgHasNearest"], true, "{v}");
 }
+
+#[test]
+fn p1_37_hot_turbofan_textarea_text_content_set_clamps_selection() {
+    let mut rt = setup_runtime(
+        "<!doctype html><html><body><textarea id='ta'>initial text value</textarea></body></html>",
+    );
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                const ta = document.getElementById('ta');
+                // Warm the textContent setter so V8 TurboFan tiers it up to the
+                // Fast API (`FAST_TT_NODE_TEXT_CONTENT_SET`) on a non-dirty textarea.
+                function setTc(el, s) { el.textContent = s; }
+                for (let i = 0; i < 12000; i++) {
+                    setTc(ta, 'abcdefghij');
+                }
+                ta.setSelectionRange(4, 9);
+                const before = [ta.selectionStart, ta.selectionEnd];
+                setTc(ta, 'x');
+                const after = [ta.selectionStart, ta.selectionEnd, ta.value];
+
+                // Also test hot loop where selection is set & textContent shortened repeatedly.
+                let leakedOob = 0;
+                for (let i = 0; i < 3000; i++) {
+                    setTc(ta, '0123456789');
+                    ta.setSelectionRange(5, 10);
+                    setTc(ta, 'x');
+                    if (ta.selectionStart > ta.value.length || ta.selectionEnd > ta.value.length) {
+                        leakedOob++;
+                    }
+                }
+                return JSON.stringify({ before, after, leakedOob });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(res.as_str().unwrap()).unwrap();
+    assert_eq!(v["before"], serde_json::json!([4, 9]), "{v}");
+    assert_eq!(
+        v["after"],
+        serde_json::json!([0, 0, "x"]),
+        "hot textContent assignment on non-dirty <textarea> must clamp/reset selection: {v}"
+    );
+    assert_eq!(
+        v["leakedOob"], 0,
+        "TurboFan fast path must never leave out-of-bounds textarea selectionStart/End: {v}"
+    );
+}

@@ -11,7 +11,7 @@ use super::canvas_font::PRIV_C2D_FONT;
 pub(crate) use super::canvas2d_blit::{
     c2d_blit_rgba_tile, c2d_blit_rgba_u8_tile, c2d_draw_image_blit, c2d_put_image_data,
 };
-use super::canvas2d_circle::{FastCircle, is_full_circle_arc};
+use super::canvas2d_circle::{FastCircle, NativeStyleSnap, is_full_circle_arc};
 use super::canvas2d_clip::C2dClip;
 use super::canvas2d_elem::parse_css_color;
 pub(crate) use super::path2d::{
@@ -86,6 +86,7 @@ pub(crate) struct NativeC2dState {
     pub(crate) global_composite_default: bool,
     pub(crate) has_line_dash: bool,
     pub(crate) has_line_dash_stack: Vec<bool>,
+    pub(crate) style_stack: Vec<NativeStyleSnap>,
     pub(crate) cached_fill_lut: Option<Box<CachedBlendLut>>,
     pub(crate) cached_stroke_lut: Option<Box<CachedBlendLut>>,
     pub(crate) font: Option<CachedC2dFont>,
@@ -132,6 +133,7 @@ impl NativeC2dState {
             global_composite_default: true,
             has_line_dash: false,
             has_line_dash_stack: Vec::new(),
+            style_stack: Vec::new(),
             cached_fill_lut: None,
             cached_stroke_lut: None,
             font: None,
@@ -488,6 +490,7 @@ pub(crate) fn reset_c2d_native(id: u64) {
         ns.global_composite_default = true;
         ns.has_line_dash = false;
         ns.has_line_dash_stack.clear();
+        ns.style_stack.clear();
         ns.font = None;
     });
 }

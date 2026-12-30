@@ -17,7 +17,7 @@ use crate::context_registry::BrowserContextRegistry;
 use super::envelope::BidiError;
 use super::hub::{
     BidiClientWindow, BidiContextSlot, BidiHub, BidiSession, DEFAULT_USER_CONTEXT,
-    close_bidi_session, context_info_json, emit_event_locked, teardown_context_slot,
+    close_bidi_session, teardown_context_slot,
 };
 
 const DEFAULT_WINDOW_WIDTH: u64 = 800;
@@ -744,7 +744,7 @@ pub(crate) async fn handle_remove_user_context(
         ));
     }
 
-    let (removed_slots, disposed_iso) = {
+    let (removed_slots, cleared_ids, disposed_iso) = {
         let mut guard = hub.lock().await;
         let session = guard
             .sessions
@@ -758,6 +758,8 @@ pub(crate) async fn handle_remove_user_context(
         session.extras.uc_accept_insecure.remove(uc_id);
         session.extras.uc_unhandled_prompt.remove(uc_id);
         session.extras.download_behavior_by_uc.remove(uc_id);
+        session.extras.extra_headers_by_uc.remove(uc_id);
+        session.extras.http_cache_mirror.remove(uc_id);
         let doomed_cids: Vec<String> = session
             .context_order
             .iter()
@@ -769,29 +771,36 @@ pub(crate) async fn handle_remove_user_context(
             })
             .cloned()
             .collect();
+        let mut cleared_ids: Vec<String> = Vec::with_capacity(doomed_cids.len());
         let mut slots = Vec::with_capacity(doomed_cids.len());
-        for cid in doomed_cids {
-            session.context_order.retain(|x| x != &cid);
-            if let Some(slot) = session.contexts.remove(&cid) {
+        for cid in &doomed_cids {
+            session.context_order.retain(|x| x != cid);
+            if let Some(slot) = session.contexts.remove(cid) {
                 for sc in session.bidi_init_scripts.values_mut() {
-                    sc.engine_script_ids.remove(&cid);
+                    sc.engine_script_ids.remove(cid);
                 }
-                let info = context_info_json(&slot);
-                emit_event_locked(
-                    session,
-                    Some(&cid),
-                    Some(uc_id),
-                    "browsingContext.contextDestroyed",
-                    info,
-                );
+                for cf in session
+                    .extras
+                    .child_frames
+                    .values()
+                    .filter(|cf| cf.top_context_id == *cid)
+                {
+                    cleared_ids.push(cf.frame_id.clone());
+                }
+                cleared_ids.push(cid.clone());
+                super::lifecycle::emit_destroyed_context_and_realms_locked(session, &slot);
                 slots.push(slot);
             }
         }
+        super::network::prune_collectors_for_user_context(session, uc_id, &cleared_ids);
         sync_client_windows(session);
         let iso = guard.contexts_reg.remove_non_default(&reg_key);
-        (slots, iso)
+        (slots, cleared_ids, iso)
     };
 
+    if !cleared_ids.is_empty() {
+        super::input::clear_input_state_for_contexts(&sid, &cleared_ids);
+    }
     for slot in removed_slots {
         super::classic_bridge::sync_bidi_window_removed(hub, &sid, &slot.context_id).await;
         teardown_context_slot(slot, true).await;

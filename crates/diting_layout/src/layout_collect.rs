@@ -1158,7 +1158,7 @@ impl FlattenedOwners {
     }
 
     #[inline]
-    fn extend_into(&self, out: &mut FxHashSet<NodeId>) {
+    pub(crate) fn extend_into(&self, out: &mut FxHashSet<NodeId>) {
         match self {
             FlattenedOwners::One(a) => {
                 out.insert(*a);

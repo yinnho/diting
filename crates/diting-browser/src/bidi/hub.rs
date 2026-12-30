@@ -7,7 +7,7 @@
 //! (`bidi_init_scripts`) and delegates execution via `PageOp::AddInitScript` /
 //! `PageOp::RemoveInitScript`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,7 +33,25 @@ pub(crate) use super::lifecycle::{
 
 pub(crate) const MAX_BIDI_SESSIONS: usize = 64;
 pub(crate) const MAX_BIDI_TOTAL_CONTEXTS: usize = 48;
+pub(crate) const BIDI_OUTBOX_CAPACITY: usize = 4096;
 pub(crate) const DEFAULT_USER_CONTEXT: &str = "default";
+
+/// Non-blocking bounded delivery for one BiDi event frame. Drops overflow
+/// frames cleanly with a warning rather than allowing unbounded memory growth
+/// on slow WebSocket clients (P1-12).
+pub(crate) fn try_send_outbox(outbox: &mpsc::Sender<String>, frame: String) -> bool {
+    match outbox.try_send(frame) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(
+                capacity = BIDI_OUTBOX_CAPACITY,
+                "BiDi client outbox full; dropping event frame for slow client"
+            );
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
 
 pub(crate) type BidiHub = Arc<Mutex<BidiHubState>>;
 pub(crate) type PendingFetchMap = Arc<StdMutex<HashMap<String, BidiPendingFetch>>>;
@@ -53,7 +71,7 @@ pub(crate) struct BidiSubscription {
 pub(crate) struct BidiClient {
     #[allow(dead_code)] // Retained alongside map key for client diagnostics.
     pub id: u64,
-    pub outbox: mpsc::UnboundedSender<String>,
+    pub outbox: mpsc::Sender<String>,
     pub subscriptions: HashMap<String, BidiSubscription>,
 }
 
@@ -185,6 +203,10 @@ pub(crate) struct BidiSessionExtras {
     pub extra_headers_by_ctx: HashMap<String, Vec<(String, String)>>,
     pub data_collectors: HashMap<String, BidiDataCollector>,
     pub collected_data: HashMap<String, BidiCollectedBody>,
+    /// FIFO insertion order of keys in `collected_data` for bounded byte eviction.
+    pub collected_data_order: VecDeque<String>,
+    /// Aggregate payload bytes currently retained in `collected_data`.
+    pub collected_data_bytes: usize,
     pub log_buffer: Vec<(String, String, Value)>,
     pub uc_accept_insecure: HashMap<String, bool>,
     pub uc_unhandled_prompt: HashMap<String, Value>,
@@ -259,6 +281,21 @@ pub(crate) struct BidiContextSlot {
     pub meta: BidiContextMeta,
 }
 
+impl Drop for BidiContextSlot {
+    fn drop(&mut self) {
+        self.nav_barrier.notify_waiters();
+        if let Some(h) = self.push_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.dialog_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.fetch_task.take() {
+            h.abort();
+        }
+    }
+}
+
 /// Cloned lock-free handle to one browsing context for async domain commands.
 #[derive(Clone)]
 pub(crate) struct BidiContextRef {
@@ -321,6 +358,53 @@ pub(crate) struct BidiHubState {
     pub next_sub_id: u64,
     pub in_flight_sessions: Arc<AtomicUsize>,
     pub in_flight_contexts: Arc<AtomicUsize>,
+    /// Live WebSocket connections (both pre-session standalone sockets and
+    /// attached session sockets) counted once per socket via [`BidiClientPermit`].
+    pub active_ws_clients: Arc<AtomicUsize>,
+}
+
+/// RAII connection permit counting every BiDi WebSocket socket (including
+/// pre-session standalone sockets before `session.new`) against `MAX_BIDI_CLIENTS`
+/// without double-counting once the socket attaches to a session (P1-12).
+pub(crate) struct BidiClientPermit {
+    counter: Arc<AtomicUsize>,
+}
+
+impl BidiClientPermit {
+    pub(crate) fn try_acquire(state: &BidiHubState, max_clients: usize) -> Option<Self> {
+        // Also respect any attached clients injected directly without WS upgrade
+        // (e.g., synthetic tests), while avoiding double-counting normal sockets
+        // whose permit is already reflected in `active_ws_clients`.
+        let attached: usize = state.sessions.values().map(|s| s.clients.len()).sum();
+        if attached >= max_clients {
+            return None;
+        }
+        let mut cur = state.active_ws_clients.load(Ordering::Acquire);
+        loop {
+            if cur >= max_clients {
+                return None;
+            }
+            match state.active_ws_clients.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(&state.active_ws_clients),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for BidiClientPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl BidiHubState {
@@ -671,7 +755,7 @@ pub(crate) fn emit_event_locked(
         });
         if matched {
             let frame = encoded.get_or_insert_with(|| event_frame(method, params.clone()));
-            let _ = client.outbox.send(frame.clone());
+            let _ = try_send_outbox(&client.outbox, frame.clone());
         }
     }
 }

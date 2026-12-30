@@ -313,6 +313,24 @@ pub(crate) fn is_active_js(engine_session: &str) -> bool {
 }
 
 pub(crate) fn terminate_execution(engine_session: &str) -> bool {
+    terminate_execution_inner(engine_session, false)
+}
+
+/// Force-interrupt V8 execution during permanent session teardown (`DELETE /session`).
+///
+/// Unlike CDP `Runtime.terminateExecution` (which leaves the session alive and
+/// therefore requires `active_js == true` to avoid leaving a pending termination
+/// on an idle realm), teardown still acquires the worker's `active_session_id`
+/// mutex so it NEVER touches a sibling session on a shared isolate or an
+/// awaiting/idle worker, while ensuring inline `<script>` tags running inside
+/// `with_scope` during initial `start_url` or cross-document navigations are
+/// interrupted immediately (P1-9). `ActiveSessionGuard::drop` clears any stray
+/// shared-isolate termination before yielding to a sibling.
+pub(crate) fn terminate_execution_for_close(engine_session: &str) -> bool {
+    terminate_execution_inner(engine_session, true)
+}
+
+fn terminate_execution_inner(engine_session: &str, force_if_on_turn: bool) -> bool {
     let is_paused = PAUSE_HANDLES
         .read()
         .ok()
@@ -357,10 +375,20 @@ pub(crate) fn terminate_execution(engine_session: &str) -> bool {
         None
     };
     let terminated = if let Some((handle, active_js, flag, inspector, _)) = entry {
-        if !active_js.load(Ordering::Acquire) && !is_paused {
+        let on_worker_turn = _worker_turn_guard.is_some();
+        if !active_js.load(Ordering::Acquire) && !is_paused && !(force_if_on_turn && on_worker_turn)
+        {
             false
         } else if let Some(insp) = inspector {
-            insp.terminate_execution()
+            if insp.terminate_execution() {
+                true
+            } else if force_if_on_turn && on_worker_turn {
+                flag.store(true, Ordering::SeqCst);
+                handle.terminate_execution();
+                true
+            } else {
+                false
+            }
         } else {
             flag.store(true, Ordering::SeqCst);
             handle.terminate_execution();

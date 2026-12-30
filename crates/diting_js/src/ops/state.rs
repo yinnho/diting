@@ -26,8 +26,8 @@ pub struct DialogPause {
 }
 
 /// (epoch, subtree root, viewport w bits, viewport h bits, has_paint,
-/// text_ink_extent, run) — the iframe sub-run memo key, see
-/// `JsState::iframe_layout_cache`.
+/// text_ink_extent, run, normalized eff_base) — the iframe sub-run memo key,
+/// see `JsState::iframe_layout_cache`.
 #[cfg(feature = "screenshot")]
 type IframeLayoutCache = std::cell::RefCell<
     Option<(
@@ -38,6 +38,7 @@ type IframeLayoutCache = std::cell::RefCell<
         bool,
         (f32, f32),
         std::rc::Rc<LayoutRun>,
+        String,
     )>,
 >;
 /// (epoch, subtree root, viewport w bits, viewport h bits, styles) — style-only

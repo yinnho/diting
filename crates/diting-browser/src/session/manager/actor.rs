@@ -180,6 +180,33 @@ pub(crate) async fn run_session_actor_task(
                 if strict_direct && !use_proxy && proxy_url.is_none() {
                     page.inner.http_client.set_disable_auto_proxy(true);
                 }
+                // Publish every freshly mounted V8 Isolate handle BEFORE inline
+                // `<script>` tags execute (including during initial `start_url`
+                // and cross-document navigations on 1:1 dedicated workers), so
+                // `DELETE /session/{id}` interrupts busy loops immediately (P1-9).
+                let last_registered_realm =
+                    std::sync::Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN));
+                {
+                    let sid_hook = session_id.clone();
+                    let nav_hook = std::sync::Arc::clone(&nav_shared);
+                    let last_reg_hook = std::sync::Arc::clone(&last_registered_realm);
+                    let close_req_hook = std::sync::Arc::clone(&close_requested);
+                    page.inner
+                        .set_on_isolate_ready(Some(std::sync::Arc::new(move |js| {
+                            let realm_id = network::register_runtime_isolate_handle(
+                                &sid_hook, actor_gen, &nav_hook, js,
+                            );
+                            last_reg_hook.store(realm_id, std::sync::atomic::Ordering::Release);
+                            if close_req_hook.load(std::sync::atomic::Ordering::Acquire) {
+                                // Session close already raced ahead of `init_js`:
+                                // tighten script termination reporting so any
+                                // inline script that starts before the next
+                                // await boundary aborts cleanly on the first
+                                // termination pulse.
+                                js.set_strict_script_timeout(true);
+                            }
+                        })));
+                }
                 let resp_capture = super::super::state::ResponseMetaRing::default();
                 {
                     let cap = resp_capture.clone();
@@ -255,45 +282,76 @@ pub(crate) async fn run_session_actor_task(
                     // host-auto-mounted.
                     let user = page.inner.user_preload_scripts().to_vec();
                     page.inner.set_preload_scripts(user);
-                    match page.goto(&url).await {
-                        Ok(()) => pages_loaded += 1,
-                        Err(e) => {
-                            last_nav_error = Some(format!("navigation failed: {}", e));
-                            // session_create is fire-and-forget by design (the
-                            // id returns before the thread starts navigating),
-                            // so a failed initial navigation must not be
-                            // silent: the agent sees it in session_console as
-                            // an error entry — same observability contract as
-                            // page console output (feedback ⑦ family). The
-                            // session stays alive; navigating elsewhere works.
-                            tracing::warn!("session: initial navigation failed: {}", e);
-                            let ts_ms = crate::now_millis();
-                            console_ring.push_back(serde_json::json!({
-                                "ts_ms": ts_ms,
-                                "level": "error",
-                                "text": format!("initial navigation failed: {}", e),
-                                "url": url,
-                            }));
-                            // A failed navigation leaves the page with no JS
-                            // runtime (js: None) — every eval would silently
-                            // return null while document.URL still serves the
-                            // stub string, which reads as "logged-in but
-                            // scriptless". Chrome keeps a working JS context
-                            // on its error page; land on about:blank for the
-                            // same guarantee (live-reproven 2026-09-15: an
-                            // x.com session behind an unreachable network
-                            // returned Null for every flow script). A deadline
-                            // after the document committed is different: the
-                            // live page is already usable, so resetting it to
-                            // about:blank would discard exactly the document
-                            // the caller asked for (the fetch route already
-                            // treats that shape as a readable page).
-                            if failure::should_blank_after_initial_nav_error(&e.to_string()) {
-                                let _ = page.goto("about:blank").await;
+                    let initial_res = {
+                        let close_fut = close_notify.notified();
+                        tokio::pin!(close_fut);
+                        close_fut.as_mut().enable();
+                        if close_requested.load(std::sync::atomic::Ordering::Acquire) {
+                            Err(crate::error::Error::Navigation("session closed".into()))
+                        } else {
+                            let mut goto = std::pin::pin!(page.goto(&url));
+                            tokio::select! {
+                                biased;
+                                _ = &mut close_fut => {
+                                    Err(crate::error::Error::Navigation("session closed".into()))
+                                }
+                                res = &mut goto => res,
+                            }
+                        }
+                    };
+                    if !close_requested.load(std::sync::atomic::Ordering::Acquire) {
+                        match initial_res {
+                            Ok(()) => pages_loaded += 1,
+                            Err(e) => {
+                                last_nav_error = Some(format!("navigation failed: {}", e));
+                                // session_create is fire-and-forget by design (the
+                                // id returns before the thread starts navigating),
+                                // so a failed initial navigation must not be
+                                // silent: the agent sees it in session_console as
+                                // an error entry — same observability contract as
+                                // page console output (feedback ⑦ family). The
+                                // session stays alive; navigating elsewhere works.
+                                tracing::warn!("session: initial navigation failed: {}", e);
+                                let ts_ms = crate::now_millis();
+                                console_ring.push_back(serde_json::json!({
+                                    "ts_ms": ts_ms,
+                                    "level": "error",
+                                    "text": format!("initial navigation failed: {}", e),
+                                    "url": url,
+                                }));
+                                // A failed navigation leaves the page with no JS
+                                // runtime (js: None) — every eval would silently
+                                // return null while document.URL still serves the
+                                // stub string, which reads as "logged-in but
+                                // scriptless". Chrome keeps a working JS context
+                                // on its error page; land on about:blank for the
+                                // same guarantee (live-reproven 2026-09-15: an
+                                // x.com session behind an unreachable network
+                                // returned Null for every flow script). A deadline
+                                // after the document committed is different: the
+                                // live page is already usable, so resetting it to
+                                // about:blank would discard exactly the document
+                                // the caller asked for (the fetch route already
+                                // treats that shape as a readable page).
+                                if failure::should_blank_after_initial_nav_error(&e.to_string())
+                                    && !close_requested.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    let close_fut = close_notify.notified();
+                                    tokio::pin!(close_fut);
+                                    close_fut.as_mut().enable();
+                                    if !close_requested.load(std::sync::atomic::Ordering::Acquire) {
+                                        let mut blank = std::pin::pin!(page.goto("about:blank"));
+                                        tokio::select! {
+                                            biased;
+                                            _ = &mut close_fut => {}
+                                            _ = &mut blank => {}
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                } else {
+                } else if !close_requested.load(std::sync::atomic::Ordering::Acquire) {
                     // A real browser tab is never runtime-less: about:blank
                     // carries a full JS context. A never-navigated Page has
                     // `js: None`, and eval fell back to a stub that returned
@@ -302,7 +360,17 @@ pub(crate) async fn run_session_actor_task(
                     // agent evaluating right after session_create saw silent
                     // nulls (the 0.4.1 report's intermittent `result: null`).
                     // Land on about:blank so the runtime exists from birth.
-                    let _ = page.goto("about:blank").await;
+                    let close_fut = close_notify.notified();
+                    tokio::pin!(close_fut);
+                    close_fut.as_mut().enable();
+                    if !close_requested.load(std::sync::atomic::Ordering::Acquire) {
+                        let mut blank = std::pin::pin!(page.goto("about:blank"));
+                        tokio::select! {
+                            biased;
+                            _ = &mut close_fut => {}
+                            _ = &mut blank => {}
+                        }
+                    }
                 }
                 nav_shared.set_live_url(&page.url());
                 crate::release_mem::release_to_os();
@@ -380,7 +448,7 @@ pub(crate) async fn run_session_actor_task(
                     next_await_id: 1,
                     cache_disabled: false,
                     touch_emulated: false,
-                    last_registered_realm: None,
+                    last_registered_realm,
                     #[cfg(feature = "screenshot")]
                     live_stream: live::LiveStreamState::default(),
                     close_requested,
@@ -1096,7 +1164,7 @@ struct SessionActor {
     next_await_id: u64,
     cache_disabled: bool,
     touch_emulated: bool,
-    last_registered_realm: Option<i64>,
+    last_registered_realm: std::sync::Arc<std::sync::atomic::AtomicI64>,
     #[cfg(feature = "screenshot")]
     live_stream: live::LiveStreamState,
     actor_gen: u64,
@@ -1195,6 +1263,8 @@ impl SessionActor {
             last_nav_error,
             element_map,
             nav_shared,
+            close_requested,
+            close_notify,
             ..
         } = self;
         // Local bytes on the same load path as a
@@ -1214,7 +1284,21 @@ impl SessionActor {
         // navigation, so publish + flag around it too.
         #[cfg(feature = "screenshot")]
         nav_shared.begin(page.url(), page.band_frame_cache.clone());
-        let nav_res = page.goto(&url).await;
+        let nav_res = {
+            let close_fut = close_notify.notified();
+            tokio::pin!(close_fut);
+            close_fut.as_mut().enable();
+            if close_requested.load(std::sync::atomic::Ordering::Acquire) {
+                Err(crate::error::Error::Navigation("session closed".into()))
+            } else {
+                let mut goto = std::pin::pin!(page.goto(&url));
+                tokio::select! {
+                    biased;
+                    _ = &mut close_fut => Err(crate::error::Error::Navigation("session closed".into())),
+                    res = &mut goto => res,
+                }
+            }
+        };
         drop(url);
         let result = match nav_res {
             Ok(()) => {

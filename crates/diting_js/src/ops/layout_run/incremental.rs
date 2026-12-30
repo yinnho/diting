@@ -5,15 +5,11 @@
 
 #[cfg(feature = "screenshot")]
 use std::collections::HashMap;
-#[cfg(feature = "screenshot")]
-use std::rc::Rc;
 
 #[cfg(feature = "screenshot")]
 use diting_css::{Display, Overflow, PositionMode};
 #[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeData, NodeId};
-#[cfg(feature = "screenshot")]
-use diting_layout::PersistentLayoutSession;
 #[cfg(feature = "screenshot")]
 use diting_webidl::layout_host::{IoBatchRequest, IoBatchTargetResult, IoBatchTargetSpace};
 #[cfg(feature = "screenshot")]
@@ -23,9 +19,8 @@ use rustc_hash::FxHashMap;
 use super::super::JsState;
 #[cfg(feature = "screenshot")]
 use super::super::dom_style::{
-    LocalGeomMapRc, RectMapView, SharedStylesRef, StyleMapView, border_sides_px,
-    is_element_scroller_view, is_in_viewport_fixed_subtree_view, is_non_replaced_inline,
-    materialize_shared_styles, pack_fx_local_geom_rc, pack_fx_rects_rc, root_html_node,
+    RectMapView, StyleMapView, border_sides_px, is_element_scroller_view,
+    is_in_viewport_fixed_subtree_view, is_non_replaced_inline, root_html_node,
 };
 #[cfg(feature = "screenshot")]
 pub(crate) use super::super::dom_style_custom::{
@@ -42,243 +37,8 @@ use super::ensure_layout_run;
 #[cfg(feature = "screenshot")]
 use super::iframe_run::{iframe_layout_run_opts, with_iframe_layout_shared};
 
-/// Maximum number of concurrent per-iframe incremental layout sessions kept warm.
 #[cfg(feature = "screenshot")]
-pub(crate) const MAX_IFRAME_SESSIONS: usize = 4;
-
-/// Packed geometry + styles bundle extracted from an [`IncrementalSessionSlot`].
-#[cfg(feature = "screenshot")]
-pub(crate) type PackedIncrementalOutput = (
-    Rc<HashMap<NodeId, [f32; 4]>>,
-    Vec<NodeId>,
-    diting_layout::SharedStyleMap,
-    LocalGeomMapRc,
-    (f32, f32),
-);
-
-/// Per-document persistent style + Taffy layout session slot backed by
-/// [`PersistentLayoutSession`].
-#[cfg(feature = "screenshot")]
-pub(crate) struct IncrementalSessionSlot {
-    pub(crate) session: PersistentLayoutSession,
-    pub(crate) last_epoch: u64,
-    pub(crate) last_viewport: (u32, u32),
-    pub(crate) layout_ready: bool,
-    pub(crate) style_epoch: u64,
-    pub(crate) style_viewport: (u32, u32),
-    has_styles_env: bool,
-    has_layout_env: bool,
-    sb_hidden: bool,
-    web_fonts_key: u64,
-    base_url_hash: u64,
-    pub(crate) last_solved_layout_rev: Option<u64>,
-    packed_revs: Option<(u64, u64)>,
-    cached_rects: Option<Rc<HashMap<NodeId, [f32; 4]>>>,
-    cached_local: Option<LocalGeomMapRc>,
-    pub(crate) dirty_visual_rects: Vec<[f32; 4]>,
-}
-
-#[cfg(feature = "screenshot")]
-impl IncrementalSessionSlot {
-    pub(crate) fn new(within_root: Option<NodeId>) -> Self {
-        Self {
-            session: PersistentLayoutSession::new(within_root),
-            last_epoch: u64::MAX,
-            last_viewport: (0, 0),
-            layout_ready: false,
-            style_epoch: u64::MAX,
-            style_viewport: (0, 0),
-            has_styles_env: false,
-            has_layout_env: false,
-            sb_hidden: false,
-            web_fonts_key: 0,
-            base_url_hash: 0,
-            last_solved_layout_rev: None,
-            packed_revs: None,
-            cached_rects: None,
-            cached_local: None,
-            dirty_visual_rects: Vec::new(),
-        }
-    }
-
-    pub(crate) fn reset_all(&mut self) {
-        self.session.clear();
-        self.last_epoch = u64::MAX;
-        self.last_viewport = (0, 0);
-        self.layout_ready = false;
-        self.style_epoch = u64::MAX;
-        self.style_viewport = (0, 0);
-        self.has_styles_env = false;
-        self.has_layout_env = false;
-        self.last_solved_layout_rev = None;
-        self.packed_revs = None;
-        self.cached_rects = None;
-        self.cached_local = None;
-        self.dirty_visual_rects.clear();
-    }
-
-    #[inline]
-    pub(crate) fn shared_styles(&self) -> SharedStylesRef<'_> {
-        SharedStylesRef::new(
-            self.session.styles(),
-            Some(self.session.cached_style_overrides()),
-        )
-    }
-
-    #[inline]
-    pub(crate) fn styles_for_epoch(&self, epoch: u64) -> SharedStylesRef<'_> {
-        let ov = (self.layout_ready && self.last_epoch == epoch)
-            .then_some(self.session.cached_style_overrides());
-        SharedStylesRef::new(self.session.styles(), ov)
-    }
-
-    pub(crate) fn ensure_style_env(&mut self, base_url_hash: u64) {
-        if self.has_styles_env && self.base_url_hash != base_url_hash {
-            self.reset_all();
-        }
-        self.has_styles_env = true;
-        self.base_url_hash = base_url_hash;
-    }
-
-    pub(crate) fn ensure_full_env(
-        &mut self,
-        sb_hidden: bool,
-        web_fonts_key: u64,
-        base_url_hash: u64,
-    ) {
-        let style_changed = self.has_styles_env && self.base_url_hash != base_url_hash;
-        let layout_changed = self.has_layout_env
-            && (self.sb_hidden != sb_hidden || self.web_fonts_key != web_fonts_key);
-        if style_changed || layout_changed {
-            self.reset_all();
-        }
-        self.has_styles_env = true;
-        self.has_layout_env = true;
-        self.sb_hidden = sb_hidden;
-        self.web_fonts_key = web_fonts_key;
-        self.base_url_hash = base_url_hash;
-    }
-
-    /// Pack or reuse zero-repack `Rc` geometry maps from `self.session.output()`
-    /// and materialize annotated `ComputedStyle`s.
-    pub(crate) fn pack_output(
-        &mut self,
-        epoch: u64,
-        vwb: u32,
-        vhb: u32,
-        output_unchanged: bool,
-    ) -> PackedIncrementalOutput {
-        let st = self.session.style_tree();
-        let revs = (st.style_revision, st.layout_revision);
-        let out = self.session.output();
-        let (rects_rc, local_rc) = if output_unchanged
-            && self.packed_revs == Some(revs)
-            && self.last_viewport == (vwb, vhb)
-            && let (Some(r), Some(l)) = (&self.cached_rects, &self.cached_local)
-        {
-            (Rc::clone(r), Rc::clone(l))
-        } else if self.session.last_used_incremental_solve()
-            && !self.session.last_size_changed()
-            && self.packed_revs.is_some()
-            && self.last_viewport == (vwb, vhb)
-            && let (Some(r_rc), Some(l_rc)) = (&mut self.cached_rects, &mut self.cached_local)
-            && let (Some(rmap), Some(lmap)) = (Rc::get_mut(r_rc), Rc::get_mut(l_rc))
-        {
-            let (dirty_doms, removed_doms) = self.session.last_dirty_output_doms();
-            out.patch_packed_maps(dirty_doms, removed_doms, rmap, lmap);
-            self.packed_revs = Some(revs);
-            (Rc::clone(r_rc), Rc::clone(l_rc))
-        } else {
-            let r = pack_fx_rects_rc(&out.rects);
-            let l = pack_fx_local_geom_rc(&out.local_geom);
-            self.packed_revs = Some(revs);
-            self.cached_rects = Some(Rc::clone(&r));
-            self.cached_local = Some(Rc::clone(&l));
-            (r, l)
-        };
-        let paint_order = out.paint_order.clone();
-        let ink = out.text_ink_extent;
-        self.dirty_visual_rects.clear();
-        self.dirty_visual_rects.extend(
-            out.dirty_visual_rects
-                .iter()
-                .map(|r| [r.x, r.y, r.width, r.height]),
-        );
-        self.last_epoch = epoch;
-        self.last_viewport = (vwb, vhb);
-        self.last_solved_layout_rev = Some(revs.1);
-        let styles =
-            materialize_shared_styles(self.session.styles(), self.session.solved_geometry());
-        (rects_rc, paint_order, styles, local_rc, ink)
-    }
-}
-
-/// Realm-scoped holder for main-document and bounded-LRU iframe incremental
-/// layout sessions.
-#[cfg(feature = "screenshot")]
-#[derive(Default)]
-pub(crate) struct IncrementalLayoutSessions {
-    pub(crate) main: Option<IncrementalSessionSlot>,
-    pub(crate) iframes: Vec<(NodeId, IncrementalSessionSlot)>,
-}
-
-#[cfg(feature = "screenshot")]
-impl IncrementalLayoutSessions {
-    pub(crate) fn main_slot_mut(&mut self) -> &mut IncrementalSessionSlot {
-        self.main
-            .get_or_insert_with(|| IncrementalSessionSlot::new(None))
-    }
-
-    pub(crate) fn clear_main(&mut self) {
-        if let Some(mut slot) = self.main.take() {
-            slot.reset_all();
-        }
-    }
-
-    #[inline]
-    pub(crate) fn iframe_slot(&self, root: NodeId) -> Option<&IncrementalSessionSlot> {
-        self.iframes
-            .iter()
-            .find(|(r, _)| *r == root)
-            .map(|(_, s)| s)
-    }
-
-    pub(crate) fn iframe_slot_mut(&mut self, root: NodeId) -> &mut IncrementalSessionSlot {
-        if let Some(pos) = self.iframes.iter().position(|(r, _)| *r == root) {
-            let last = self.iframes.len() - 1;
-            if pos != last {
-                let entry = self.iframes.remove(pos);
-                self.iframes.push(entry);
-            }
-            return &mut self.iframes.last_mut().expect("non-empty").1;
-        }
-        if self.iframes.len() >= MAX_IFRAME_SESSIONS {
-            let (_, mut evicted) = self.iframes.remove(0);
-            evicted.reset_all();
-        }
-        self.iframes
-            .push((root, IncrementalSessionSlot::new(Some(root))));
-        &mut self.iframes.last_mut().expect("just pushed").1
-    }
-
-    pub(crate) fn purge_iframe(&mut self, root: NodeId) {
-        if let Some(pos) = self.iframes.iter().position(|(r, _)| *r == root) {
-            let (_, mut slot) = self.iframes.remove(pos);
-            slot.reset_all();
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.clear_main();
-        for (_, mut slot) in self.iframes.drain(..) {
-            slot.reset_all();
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.main.is_none() && self.iframes.is_empty()
-    }
-}
+pub(crate) use super::session_slot::IncrementalLayoutSessions;
 
 /// Walk `parent` and `shadow_host` links to find the owning document or
 /// fabricated iframe root (`<html>`) of `nid` in pure Rust.

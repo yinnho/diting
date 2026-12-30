@@ -296,7 +296,10 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
             && nid >= 0
         {
             let tid = dom_brand_tag_id(brand);
-            if tid != HTML_TAG_SCRIPT && tid != crate::dom_wrapper::HTML_TAG_STYLE {
+            if tid != HTML_TAG_SCRIPT
+                && tid != crate::dom_wrapper::HTML_TAG_STYLE
+                && tid != crate::dom_wrapper::HTML_TAG_TEXTAREA
+            {
                 // SAFETY: `opts` belongs to the currently entered isolate on this thread.
                 let isolate = unsafe { opts.isolate_unchecked() };
                 let mut buf = [0u8; 256];
@@ -326,6 +329,7 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
                                     diting_dom::NodeData::Element { name, .. }
                                         if !name.local.as_str().eq_ignore_ascii_case("script")
                                             && !name.local.as_str().eq_ignore_ascii_case("style")
+                                            && !name.local.as_str().eq_ignore_ascii_case("textarea")
                                 )
                             }) != Some(true)
                         {

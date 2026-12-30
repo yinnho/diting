@@ -85,6 +85,111 @@ pub(crate) fn mark_taffy_ancestors(
     taffy_ancestor_matches(taffy_tree, Some(start), |id| !out.insert(id));
 }
 
+/// Mark `start`, its Taffy ancestors, and any direct `TextLeaf::Pseudo`
+/// children of `start` so `SubtreeCollectCache` never serves stale `PseudoHit`
+/// rects when a host's `::before`/`::after` paint-only properties (such as
+/// `transform`) change.
+pub(crate) fn mark_taffy_ancestors_and_pseudos(
+    taffy_tree: &FlowTree<TextLeaf>,
+    start: diting_taffy::tree::NodeId,
+    out: &mut FxHashSet<diting_taffy::tree::NodeId>,
+) {
+    mark_taffy_ancestors(taffy_tree, start, out);
+    for &c in taffy_tree.children_slice(start) {
+        if matches!(
+            taffy_tree.get_node_context(c),
+            Some(TextLeaf::Pseudo { .. })
+        ) {
+            out.insert(c);
+        }
+    }
+}
+
+/// Mark Taffy ancestors (and direct `TextLeaf::Pseudo` children) for every DOM
+/// node in `paint_dirty_set`, optionally recording each DOM ID into `out_doms`.
+pub(crate) fn mark_paint_dirty_taffy(
+    tree: &DomTree,
+    solved: &SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    paint_dirty_set: &FxHashSet<NodeId>,
+    dirty_taffy: &mut FxHashSet<diting_taffy::tree::NodeId>,
+    mut out_doms: Option<&mut Vec<NodeId>>,
+    fallback_composed_parent: bool,
+) {
+    for &dom_id in paint_dirty_set {
+        if let Some(ref mut v) = out_doms {
+            v.push(dom_id);
+        }
+        if let Some(&t) = dom_to_taffy.get(&dom_id) {
+            mark_taffy_ancestors_and_pseudos(&solved.taffy_tree, t, dirty_taffy);
+        } else if let Some(kids) = solved.flattened.get(&dom_id) {
+            for &k in kids {
+                mark_taffy_ancestors(&solved.taffy_tree, k, dirty_taffy);
+            }
+        } else if fallback_composed_parent
+            && let Some(t) =
+                composed_parent_of(tree, dom_id).and_then(|p| dom_to_taffy.get(&p).copied())
+        {
+            mark_taffy_ancestors(&solved.taffy_tree, t, dirty_taffy);
+        }
+    }
+}
+
+/// Snapshot previous `local_geom` transform matrices for paint-dirty DOM nodes
+/// so post-collect propagation can detect `transform` / `transform-origin`
+/// changes (including `transform: X -> none` under `will-change`/`filter`).
+pub(crate) fn snapshot_paint_dirty_xfs(
+    paint_dirty: &FxHashSet<NodeId>,
+    local_geom: &FxHashMap<NodeId, (crate::Rect, [f32; 6])>,
+) -> Vec<(NodeId, [f32; 6])> {
+    let mut out = Vec::new();
+    for &dom_id in paint_dirty {
+        if let Some(&(_, xf)) = local_geom.get(&dom_id) {
+            out.push((dom_id, xf));
+        }
+    }
+    out
+}
+
+/// For any paint-dirty DOM node whose effective `local_geom` transform matrix
+/// changed during `collect_into_output`, add all descendant DOM IDs (both
+/// Taffy-boxed and flattened inline owners) to `dirty_doms` so
+/// `IncrementalLayoutOutput::patch_packed_maps` updates every descendant rect.
+pub(crate) fn propagate_transformed_subtree_doms(
+    prev_xfs: &[(NodeId, [f32; 6])],
+    solved: &SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    collect_cache: &crate::layout_collect::SubtreeCollectCache,
+    local_geom: &FxHashMap<NodeId, (crate::Rect, [f32; 6])>,
+    dirty_doms: &mut Vec<NodeId>,
+) {
+    let mut flattened_owners: FxHashSet<NodeId> = FxHashSet::default();
+    for &(dom_id, old_xf) in prev_xfs {
+        let changed = local_geom
+            .get(&dom_id)
+            .is_none_or(|&(_, new_xf)| new_xf != old_xf);
+        if !changed {
+            continue;
+        }
+        let Some(&tnid) = dom_to_taffy.get(&dom_id) else {
+            continue;
+        };
+        for t in collect_taffy_subtree(&solved.taffy_tree, tnid) {
+            if let Some(&d) = solved.node_map.get(&t)
+                && d != dom_id
+            {
+                dirty_doms.push(d);
+            }
+            if collect_cache.flattened_index_ready
+                && let Some(owners) = collect_cache.kid_to_flattened.get(&t)
+            {
+                owners.extend_into(&mut flattened_owners);
+            }
+        }
+    }
+    dirty_doms.extend(flattened_owners);
+}
+
 pub(crate) fn collect_taffy_subtree(
     taffy_tree: &FlowTree<TextLeaf>,
     root: diting_taffy::tree::NodeId,

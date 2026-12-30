@@ -512,6 +512,36 @@ fn band_frame_inner(
     Some((frame, missing))
 }
 
+/// Compute the effective scale and backing-buffer pixel dimensions for an
+/// iframe subdocument capture, proportionally reducing `scale` so neither axis
+/// exceeds 4096 px (preventing right/bottom cropping on wide or tall scaled
+/// iframes) and capping total pixels at 16M px (`MAX_SUBDOC_CAPTURE_PIXELS`).
+#[cfg(feature = "screenshot")]
+fn cap_subdoc_scale_and_dims(vw: f32, vh: f32, scale: f32) -> (f32, usize, usize) {
+    const MAX_SUBDOC_CAPTURE_DIM: f32 = 4096.0;
+    const MAX_SUBDOC_CAPTURE_PIXELS: u64 = 16_777_216;
+    let mut scale = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.1, 4.0)
+    } else {
+        1.0
+    };
+    if vw > 0.0 && vh > 0.0 {
+        scale = scale
+            .min(MAX_SUBDOC_CAPTURE_DIM / vw)
+            .min(MAX_SUBDOC_CAPTURE_DIM / vh)
+            .max(0.1);
+    }
+    let raw_w = (vw * scale).round().max(1.0) as u64;
+    let raw_h = (vh * scale).round().max(1.0) as u64;
+    if raw_w.saturating_mul(raw_h) > MAX_SUBDOC_CAPTURE_PIXELS {
+        let factor = (MAX_SUBDOC_CAPTURE_PIXELS as f64 / (raw_w as f64 * raw_h as f64)).sqrt();
+        scale = (scale as f64 * factor).max(0.1) as f32;
+    }
+    let cw_px = ((vw * scale).round().max(1.0) as usize).min(MAX_SUBDOC_CAPTURE_DIM as usize);
+    let ch_px = ((vh * scale).round().max(1.0) as usize).min(MAX_SUBDOC_CAPTURE_DIM as usize);
+    (scale, cw_px, ch_px)
+}
+
 /// Paint the live viewport band of an `<iframe>` orphan subdocument rooted at
 /// `root_nid` (`_IframeDocument._root`), preserving its live scroll offsets and
 /// classic scrollbar items (`scrollbar_items::splice`).
@@ -570,22 +600,7 @@ pub fn band_frame_subdoc_with_base(
         (scroll_x, scroll_y),
         true,
     );
-    let mut scale = if scale.is_finite() && scale > 0.0 {
-        scale.clamp(0.1, 4.0)
-    } else {
-        1.0
-    };
-    // Cap total rasterized pixels per subdocument to prevent 16384x16384 (1 GiB)
-    // allocations per iframe (N7 OOM guard).
-    const MAX_SUBDOC_CAPTURE_PIXELS: u64 = 16_777_216;
-    let raw_w = (vw * scale).round().max(1.0) as u64;
-    let raw_h = (vh * scale).round().max(1.0) as u64;
-    if raw_w.saturating_mul(raw_h) > MAX_SUBDOC_CAPTURE_PIXELS {
-        let factor = (MAX_SUBDOC_CAPTURE_PIXELS as f64 / (raw_w as f64 * raw_h as f64)).sqrt();
-        scale = (scale as f64 * factor).max(0.1) as f32;
-    }
-    let cw_px = ((vw * scale).round().max(1.0) as usize).min(4096);
-    let ch_px = ((vh * scale).round().max(1.0) as usize).min(4096);
+    let (scale, cw_px, ch_px) = cap_subdoc_scale_and_dims(vw, vh, scale);
     let root_st = html.and_then(|h| styles.get(&h));
     let body_bg = html.and_then(|h| {
         dom.children(h)
@@ -1067,5 +1082,93 @@ fn composite_root_bg_rgba(
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod p2_9_tests {
+    use super::{band_frame_subdoc_with_base, cap_subdoc_scale_and_dims};
+    use crate::ops::JsState;
+    use diting_dom::{NodeData, parse_html};
+    use diting_html5ever::{LocalName, QualName, ns};
+
+    #[test]
+    fn p2_9_cap_subdoc_scale_and_dims_scales_proportionally_without_cropping() {
+        // Wide scaled iframe: 3000 x 400 @ 2.0 -> scale drops proportionally to 4096/3000.
+        let (s_wide, w_wide, h_wide) = cap_subdoc_scale_and_dims(3000.0, 400.0, 2.0);
+        assert!(
+            (s_wide - (4096.0 / 3000.0)).abs() < 1e-5,
+            "got scale={s_wide}"
+        );
+        assert_eq!(w_wide, 4096);
+        assert_eq!(h_wide, (400.0 * s_wide).round() as usize);
+        assert!(
+            h_wide < 800,
+            "height must scale proportionally, got {h_wide}"
+        );
+
+        // Tall scaled iframe: 400 x 3000 @ 2.0 -> scale drops proportionally to 4096/3000.
+        let (s_tall, w_tall, h_tall) = cap_subdoc_scale_and_dims(400.0, 3000.0, 2.0);
+        assert!(
+            (s_tall - (4096.0 / 3000.0)).abs() < 1e-5,
+            "got scale={s_tall}"
+        );
+        assert_eq!(h_tall, 4096);
+        assert_eq!(w_tall, (400.0 * s_tall).round() as usize);
+
+        // Normal iframe stays at requested scale untouched.
+        let (s_norm, w_norm, h_norm) = cap_subdoc_scale_and_dims(300.0, 200.0, 2.0);
+        assert_eq!(s_norm, 2.0);
+        assert_eq!((w_norm, h_norm), (600, 400));
+    }
+
+    #[test]
+    fn p2_9_wide_scaled_subdoc_paints_right_edge_without_cropping() {
+        let dom = parse_html("<!doctype html><html><body></body></html>");
+        let make_el = |tag: &str, style: &str| {
+            let id = dom.new_node(NodeData::Element {
+                name: QualName::new(None, ns!(html), LocalName::from(tag)),
+                attrs: Vec::new(),
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            });
+            dom.set_attribute_noted(id, "style", style);
+            id
+        };
+        let root = make_el("html", "margin:0;padding:0;overflow:hidden");
+        let body = make_el(
+            "body",
+            "margin:0;padding:0;position:relative;width:3000px;height:200px;background:#ffffff",
+        );
+        let right_marker = make_el(
+            "div",
+            "position:absolute;left:2850px;top:0;width:150px;height:200px;background:#ff0000",
+        );
+        dom.append_child(root, body);
+        dom.append_child(body, right_marker);
+
+        let mut gs = JsState::new();
+        gs.dom = Some(dom);
+        let frame = band_frame_subdoc_with_base(&gs, root.raw(), None, (3000.0, 200.0), 2.0)
+            .expect("wide subdoc frame");
+        assert_eq!(frame.width, 4096);
+        assert_eq!(
+            frame.height,
+            (200.0 * (4096.0 / 3000.0_f32)).round() as u32,
+            "height must scale proportionally with width cap"
+        );
+        // Sample near right edge of the 4096-wide canvas (x = 4000, y = frame.height / 2):
+        // previously cropped off at x > 2048 CSS px, now painted red!
+        let sy = (frame.height / 2) as usize;
+        let sx = 4000usize;
+        let idx = (sy * frame.width as usize + sx) * 4;
+        let px = &frame.rgba[idx..idx + 4];
+        assert!(
+            px[0] > 210 && px[1] < 50 && px[2] < 50,
+            "far-right marker in wide scaled iframe must not be cropped off, got {px:?}"
+        );
     }
 }

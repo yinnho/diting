@@ -33,6 +33,47 @@ fn in_flight_row(f: &diting::diting_net::InFlightScripted, now_ms: u64) -> serde
     })
 }
 
+/// Publish `js`'s `(IsolateHandle, active_js, cdp_terminated, inspector)` and
+/// worker isolate hook into `ISOLATE_INTERRUPTS` immediately upon realm mount
+/// (called both from `Page::init_js`'s `on_isolate_ready` hook and lazily from
+/// `SessionActor::sync_isolate_handle`).
+pub(super) fn register_runtime_isolate_handle(
+    session_id: &str,
+    actor_gen: u64,
+    nav_shared: &super::super::super::state::NavFrameShared,
+    js: &mut diting::diting_js::runtime::JsRuntime,
+) -> i64 {
+    let realm_id = js.realm_id();
+    nav_shared.set_realm_id(js.vm_realm_id());
+    super::super::pause_eval::clear_session_worker_handles_if_gen(session_id, actor_gen);
+    let (handle, active_js, cdp_terminated) = js.isolate_interrupt_state();
+    let inspector = js.inspector_interrupt_handle();
+    super::super::pause_eval::register_isolate_handle_gen(
+        session_id,
+        actor_gen,
+        realm_id,
+        handle,
+        active_js,
+        cdp_terminated,
+        inspector,
+    );
+    let sid = session_id.to_string();
+    js.set_worker_isolate_hook(Some(std::sync::Arc::new(move |wid, state| {
+        let key = format!("{sid}#worker:{wid}");
+        match state {
+            Some((wh, wactive, wcdp)) => {
+                super::super::pause_eval::register_isolate_handle_gen(
+                    &key, actor_gen, 1, wh, wactive, wcdp, None,
+                );
+            }
+            None => {
+                super::super::pause_eval::clear_isolate_handle_if_gen(&key, actor_gen);
+            }
+        }
+    })));
+    realm_id
+}
+
 /// `url` without its `#fragment`.
 fn without_fragment(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
@@ -333,22 +374,46 @@ impl SessionActor {
     /// the rows claimed exactly as a fresh navigation's are.
     pub(super) async fn on_navigate_history_cdp(&mut self, index: usize, reply: NavigateCdpReply) {
         self.last_nav_failure = None;
-        let nav = match self.page.inner.jump_history_to_detailed(index).await {
-            Ok(jump) => Ok(SessionNavResponse {
-                url: self.page.url(),
-                title: Some(self.page.inner.title()),
-                challenge: None,
-                redirected_from: self.page.inner.navigation_record().redirect_chain.clone(),
-                preloads: Vec::new(),
-                same_document: jump == diting::diting_browser::page::HistoryJump::SameDocument,
-                post_load_same_doc: None,
-                has_inflight_iframes: false,
-                has_pending_parser_media: false,
-                parser_parked: false,
-            }),
-            Err(e) => {
-                self.last_nav_failure = Some(e.failure());
-                Err(format!("navigation failed: {e}"))
+        let nav = {
+            let close_notify = std::sync::Arc::clone(&self.close_notify);
+            let close_fut = close_notify.notified();
+            tokio::pin!(close_fut);
+            close_fut.as_mut().enable();
+            if self
+                .close_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                Err("navigation failed: session closed".to_string())
+            } else {
+                let jump_res = {
+                    let mut jump_fut =
+                        std::pin::pin!(self.page.inner.jump_history_to_detailed(index));
+                    tokio::select! {
+                        biased;
+                        _ = &mut close_fut => None,
+                        res = &mut jump_fut => Some(res),
+                    }
+                };
+                match jump_res {
+                    None => Err("navigation failed: session closed".to_string()),
+                    Some(Ok(jump)) => Ok(SessionNavResponse {
+                        url: self.page.url(),
+                        title: Some(self.page.inner.title()),
+                        challenge: None,
+                        redirected_from: self.page.inner.navigation_record().redirect_chain.clone(),
+                        preloads: Vec::new(),
+                        same_document: jump
+                            == diting::diting_browser::page::HistoryJump::SameDocument,
+                        post_load_same_doc: None,
+                        has_inflight_iframes: false,
+                        has_pending_parser_media: false,
+                        parser_parked: false,
+                    }),
+                    Some(Err(e)) => {
+                        self.last_nav_failure = Some(e.failure());
+                        Err(format!("navigation failed: {e}"))
+                    }
+                }
             }
         };
         let mut rows = self.page.inner.network_events_since(self.net_seen);
@@ -435,38 +500,19 @@ impl SessionActor {
         if let Some(js) = self.page.inner.js.as_mut() {
             let realm_id = js.realm_id();
             self.nav_shared.set_realm_id(js.vm_realm_id());
-            if self.last_registered_realm != Some(realm_id) {
-                super::super::pause_eval::clear_session_worker_handles_if_gen(
+            if self
+                .last_registered_realm
+                .load(std::sync::atomic::Ordering::Acquire)
+                != realm_id
+            {
+                register_runtime_isolate_handle(
                     &self.session_id,
                     self.actor_gen,
+                    &self.nav_shared,
+                    js,
                 );
-                let (handle, active_js, cdp_terminated) = js.isolate_interrupt_state();
-                let inspector = js.inspector_interrupt_handle();
-                super::super::pause_eval::register_isolate_handle_gen(
-                    &self.session_id,
-                    self.actor_gen,
-                    realm_id,
-                    handle,
-                    active_js,
-                    cdp_terminated,
-                    inspector,
-                );
-                let sid = self.session_id.clone();
-                let agen = self.actor_gen;
-                js.set_worker_isolate_hook(Some(std::sync::Arc::new(move |wid, state| {
-                    let key = format!("{sid}#worker:{wid}");
-                    match state {
-                        Some((wh, wactive, wcdp)) => {
-                            super::super::pause_eval::register_isolate_handle_gen(
-                                &key, agen, 1, wh, wactive, wcdp, None,
-                            );
-                        }
-                        None => {
-                            super::super::pause_eval::clear_isolate_handle_if_gen(&key, agen);
-                        }
-                    }
-                })));
-                self.last_registered_realm = Some(realm_id);
+                self.last_registered_realm
+                    .store(realm_id, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -523,7 +569,25 @@ impl SessionActor {
         #[cfg(feature = "screenshot")]
         self.nav_shared
             .begin(self.page.url(), self.page.band_frame_cache.clone());
-        let ran = self.page.process_pending_navigation().await;
+        let ran = {
+            let close_notify = std::sync::Arc::clone(&self.close_notify);
+            let close_fut = close_notify.notified();
+            tokio::pin!(close_fut);
+            close_fut.as_mut().enable();
+            if self
+                .close_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                Err(crate::error::Error::Navigation("session closed".into()))
+            } else {
+                let mut nav_fut = std::pin::pin!(self.page.process_pending_navigation());
+                tokio::select! {
+                    biased;
+                    _ = &mut close_fut => Err(crate::error::Error::Navigation("session closed".into())),
+                    res = &mut nav_fut => res,
+                }
+            }
+        };
         self.nav_shared.end();
         if matches!(ran, Ok(true)) {
             self.last_nav_error = None;

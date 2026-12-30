@@ -2083,7 +2083,7 @@ mod tests {
             st.iframe_layout_cache
                 .borrow()
                 .as_ref()
-                .is_some_and(|(_, _, _, _, has_paint, _, _)| *has_paint)
+                .is_some_and(|(_, _, _, _, has_paint, _, _, _)| *has_paint)
         });
         assert!(
             !iframe_upgraded_paint,
@@ -2227,7 +2227,7 @@ mod tests {
             st.iframe_layout_cache
                 .borrow()
                 .as_ref()
-                .map(|(_, _, _, _, hp, _, run)| (*hp, run.2.len()))
+                .map(|(_, _, _, _, hp, _, run, _)| (*hp, run.2.len()))
                 .unwrap_or((false, 0))
         });
         assert!(

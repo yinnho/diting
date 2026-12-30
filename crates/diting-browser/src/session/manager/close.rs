@@ -37,7 +37,7 @@ impl CloseWait {
                         res = &mut rx => break matches!(res, Ok(()) | Err(_)),
                         _ = tokio::time::sleep_until(deadline) => break false,
                         _ = tick.tick() => {
-                            pause_eval::terminate_execution(&session_id);
+                            pause_eval::terminate_execution_for_close(&session_id);
                         }
                     }
                 };
@@ -109,7 +109,7 @@ impl SessionManager {
                 session.drop_snapshot_on_close.store(true, Ordering::SeqCst);
             }
             session.close_notify.notify_waiters();
-            pause_eval::terminate_execution(session_id);
+            pause_eval::terminate_execution_for_close(session_id);
             let (tx, rx) = oneshot::channel();
             match session.cmd_tx.try_send(SessionCommand::Close { reply: tx }) {
                 Ok(()) => Some(rx),
@@ -128,7 +128,7 @@ impl SessionManager {
                 }
             }
         } else {
-            pause_eval::terminate_execution(session_id);
+            pause_eval::terminate_execution_for_close(session_id);
             pause_eval::clear_pause_handle(session_id);
             pause_eval::clear_isolate_handle(session_id);
             pause_eval::clear_session_worker_handles(session_id);
@@ -172,7 +172,7 @@ impl SessionManager {
             session.close_requested.store(true, Ordering::SeqCst);
             session.drop_snapshot_on_close.store(true, Ordering::SeqCst);
             session.close_notify.notify_waiters();
-            pause_eval::terminate_execution(session_id);
+            pause_eval::terminate_execution_for_close(session_id);
             if delete_snapshot_inline {
                 self.snapshots.delete(session_id);
             }

@@ -1071,7 +1071,6 @@ webidl_cb!(fn cb_ctx_reset(scope, args) -> Option<()> {
         }
         if let Some(c2d_id) = super::canvas2d_raster::c2d_id_of(scope, this) {
             super::canvas2d_raster::reset_c2d_native(c2d_id);
-            super::canvas2d_fast_api::clear_native_style_stack(c2d_id);
         }
         let null_v: Local<v8::Value> = v8::null(scope).into();
         set_istr(scope, c2d_st, b"attrSnap", null_v);

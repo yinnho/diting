@@ -270,23 +270,25 @@ fn stamp_attr_dirty_direct(
     new: Option<&str>,
     is_svg_desc: bool,
 ) {
-    if !(is_svg_desc && is_svg_non_style_attr(name)) {
-        let flags = attr_dirty_flags(name);
-        let cur_bits = inner.dirty_bits.get(id.index()).copied().unwrap_or(0);
-        let mut prop = 0u8;
-        if (flags & DIRTY_STYLE_MASK) != 0 {
-            prop |= DIRTY_STYLE_DESCENDANT;
-        }
-        if (flags & DIRTY_LAYOUT_MASK) != 0 {
-            prop |= DIRTY_LAYOUT_DESCENDANT;
-        }
-        let parent_ready = match parent {
-            Some(p) => (inner.dirty_bits.get(p.index()).copied().unwrap_or(0) & prop) == prop,
-            None => inner.shadow_roots.is_empty() || !inner.shadow_roots.contains_key(&id),
-        };
-        if (cur_bits & flags) != flags || !parent_ready {
-            super::dirty_bits::mark_dirty_inner(inner, id, flags);
-        }
+    let flags = if is_svg_desc && is_svg_non_style_attr(name) {
+        DIRTY_LAYOUT_SELF
+    } else {
+        attr_dirty_flags(name)
+    };
+    let cur_bits = inner.dirty_bits.get(id.index()).copied().unwrap_or(0);
+    let mut prop = 0u8;
+    if (flags & DIRTY_STYLE_MASK) != 0 {
+        prop |= DIRTY_STYLE_DESCENDANT;
+    }
+    if (flags & DIRTY_LAYOUT_MASK) != 0 {
+        prop |= DIRTY_LAYOUT_DESCENDANT;
+    }
+    let parent_ready = match parent {
+        Some(p) => (inner.dirty_bits.get(p.index()).copied().unwrap_or(0) & prop) == prop,
+        None => inner.shadow_roots.is_empty() || !inner.shadow_roots.contains_key(&id),
+    };
+    if (cur_bits & flags) != flags || !parent_ready {
+        super::dirty_bits::mark_dirty_inner(inner, id, flags);
     }
     let has_main = conn && inner.match_cache.is_some();
     let has_within = if conn {
@@ -1109,15 +1111,17 @@ mod tests {
         tree.clear_dirty_subtree(tree.document(), DIRTY_ALL_MASK);
 
         // 5,000 SVG geometry writes must NOT overflow MatchDirty::attrs to `full`
-        // and must NOT stamp DIRTY_STYLE_SELF/DIRTY_LAYOUT_SELF on SVG descendants.
+        // and must stamp DIRTY_LAYOUT_SELF (for repaint) WITHOUT DIRTY_STYLE_SELF.
         for i in 0..5_000 {
             let d = format!("M0 {i}");
             let _ = tree.set_attribute_fast(path, "d", &d, false, false);
             let w = format!("{}", 10 + (i % 50));
             let _ = tree.set_attribute_fast(rect, "width", &w, false, false);
         }
-        assert_eq!(tree.dirty_bits(path), 0);
-        assert_eq!(tree.dirty_bits(rect), 0);
+        assert_eq!(tree.dirty_bits(path), DIRTY_LAYOUT_SELF);
+        assert_eq!(tree.dirty_bits(rect), DIRTY_LAYOUT_SELF);
+        assert_ne!(tree.dirty_bits(svg) & DIRTY_LAYOUT_DESCENDANT, 0);
+        assert_eq!(tree.dirty_bits(svg) & DIRTY_STYLE_MASK, 0);
         assert!(
             !tree.inner.borrow().match_dirty.full,
             "deduped attrs must not overflow to full"

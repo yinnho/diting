@@ -204,6 +204,12 @@ impl WorkerActiveSessionReg {
 
 impl Drop for WorkerActiveSessionReg {
     fn drop(&mut self) {
+        super::super::pause_eval::clear_pause_handle_if_gen(&self.session_id, self.actor_gen);
+        super::super::pause_eval::clear_isolate_handle_if_gen(&self.session_id, self.actor_gen);
+        super::super::pause_eval::clear_session_worker_handles_if_gen(
+            &self.session_id,
+            self.actor_gen,
+        );
         super::super::pause_eval::clear_worker_active_session_if_gen(
             &self.session_id,
             self.actor_gen,

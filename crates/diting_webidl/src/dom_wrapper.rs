@@ -648,6 +648,7 @@ pub const DOM_TAG_ID_MASK: i32 = 0xFF << DOM_TAG_ID_SHIFT;
 pub(crate) const HTML_TAG_INPUT: u8 = 9;
 pub(crate) const HTML_TAG_FORM: u8 = 11;
 pub(crate) const HTML_TAG_SELECT: u8 = 12;
+pub(crate) const HTML_TAG_TEXTAREA: u8 = 15;
 pub(crate) const HTML_TAG_SCRIPT: u8 = 17;
 pub(crate) const HTML_TAG_STYLE: u8 = 18;
 pub(crate) const HTML_TAG_LINK: u8 = 19;

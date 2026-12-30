@@ -1143,10 +1143,17 @@ pub(crate) fn collect_geometry_shared(
                 },
             );
         }
+        let mapped = p_xf.map_rect(raw_rect);
+        if !cx.dirty_paint_dom.is_empty()
+            && cx.dirty_paint_dom.contains(&host)
+            && (mapped.width > 0.0 || mapped.height > 0.0)
+        {
+            out.dirty_visual_rects.push(mapped);
+        }
         out.pseudo_hits.push(PseudoHit {
             host,
             before,
-            rect: p_xf.map_rect(raw_rect),
+            rect: mapped,
             paint_rank: out.paint_order.len(),
         });
     }

@@ -224,38 +224,52 @@ async fn prepare_send_global(
         } else if let Some(session) = mgr.sessions.get_mut(session_id) {
             if session.cmd_tx.is_closed() || session.is_expired() {
                 let was_dead = session.cmd_tx.is_closed();
-                let revive = session.persistent;
-                let acct_shell = revive
+                let keep_snapshot = session.persistent;
+                let revive = keep_snapshot && renew;
+                let acct_shell = keep_snapshot
                     .then(|| mgr.build_account_shell_from_live(session_id, false))
                     .flatten();
                 let snapshots = mgr.snapshots.clone();
-                let _ = mgr.close_inner_with_wait_inner(session_id, !revive, false);
-                if !revive {
+                let _ = mgr.close_inner_with_wait_inner(session_id, !keep_snapshot, false);
+                if let Some(shell) = acct_shell {
+                    mgr.insert_dormant_bounded(session_id.to_string(), shell);
+                    if revive {
+                        if mgr.revive_dormant_account(session_id, skip_start_url) {
+                            match mgr.sessions.get(session_id) {
+                                Some(s) => PrepareGlobalStep::Ready((
+                                    s.cmd_tx.clone(),
+                                    s.thread,
+                                    std::sync::Arc::clone(&s.nav_frame),
+                                )),
+                                None => PrepareGlobalStep::Err(SessionError::NotFound(format!(
+                                    "session not found: {}",
+                                    session_id
+                                ))),
+                            }
+                        } else {
+                            PrepareGlobalStep::Err(SessionError::NotFound(format!(
+                                "session not found: {}",
+                                session_id
+                            )))
+                        }
+                    } else {
+                        let err = if was_dead {
+                            SessionError::ThreadDied("session thread died".to_string())
+                        } else {
+                            SessionError::Expired(format!("session expired: {}", session_id))
+                        };
+                        PrepareGlobalStep::Err(err)
+                    }
+                } else if !revive {
                     let err = if was_dead {
                         SessionError::ThreadDied("session thread died".to_string())
                     } else {
                         SessionError::Expired(format!("session expired: {}", session_id))
                     };
-                    PrepareGlobalStep::ErrWithDelete(snapshots, err)
-                } else if let Some(shell) = acct_shell {
-                    mgr.insert_dormant_bounded(session_id.to_string(), shell);
-                    if mgr.revive_dormant_account(session_id, skip_start_url) {
-                        match mgr.sessions.get(session_id) {
-                            Some(s) => PrepareGlobalStep::Ready((
-                                s.cmd_tx.clone(),
-                                s.thread,
-                                std::sync::Arc::clone(&s.nav_frame),
-                            )),
-                            None => PrepareGlobalStep::Err(SessionError::NotFound(format!(
-                                "session not found: {}",
-                                session_id
-                            ))),
-                        }
+                    if keep_snapshot {
+                        PrepareGlobalStep::Err(err)
                     } else {
-                        PrepareGlobalStep::Err(SessionError::NotFound(format!(
-                            "session not found: {}",
-                            session_id
-                        )))
+                        PrepareGlobalStep::ErrWithDelete(snapshots, err)
                     }
                 } else {
                     PrepareGlobalStep::NeedRevive(snapshots)
@@ -270,8 +284,13 @@ async fn prepare_send_global(
                     std::sync::Arc::clone(&session.nav_frame),
                 ))
             }
-        } else {
+        } else if renew {
             PrepareGlobalStep::NeedRevive(mgr.snapshots.clone())
+        } else {
+            PrepareGlobalStep::Err(SessionError::NotFound(format!(
+                "session not found: {}",
+                session_id
+            )))
         }
     };
 
@@ -991,33 +1010,41 @@ impl SessionManager {
         if let Some(session) = self.sessions.get_mut(session_id) {
             if session.cmd_tx.is_closed() || session.is_expired() {
                 let was_dead = session.cmd_tx.is_closed();
-                let revive = session.persistent;
-                let acct_shell = revive
+                let keep_snapshot = session.persistent;
+                let revive = keep_snapshot && renew;
+                let acct_shell = keep_snapshot
                     .then(|| self.build_account_shell_from_live(session_id, false))
                     .flatten();
-                self.close_inner(session_id, !revive);
-                if !revive {
+                self.close_inner(session_id, !keep_snapshot);
+                if let Some(shell) = acct_shell {
+                    self.insert_dormant_bounded(session_id.to_string(), shell);
+                    if revive {
+                        if self.revive_dormant_account(session_id, false)
+                            && let Some(s) = self.sessions.get(session_id)
+                        {
+                            return Ok((
+                                s.cmd_tx.clone(),
+                                s.thread,
+                                std::sync::Arc::clone(&s.nav_frame),
+                            ));
+                        }
+                        return Err(SessionError::NotFound(format!(
+                            "session not found: {}",
+                            session_id
+                        )));
+                    }
                     return Err(if was_dead {
                         SessionError::ThreadDied("session thread died".to_string())
                     } else {
                         SessionError::Expired(format!("session expired: {}", session_id))
                     });
                 }
-                if let Some(shell) = acct_shell {
-                    self.insert_dormant_bounded(session_id.to_string(), shell);
-                    if self.revive_dormant_account(session_id, false)
-                        && let Some(s) = self.sessions.get(session_id)
-                    {
-                        return Ok((
-                            s.cmd_tx.clone(),
-                            s.thread,
-                            std::sync::Arc::clone(&s.nav_frame),
-                        ));
-                    }
-                    return Err(SessionError::NotFound(format!(
-                        "session not found: {}",
-                        session_id
-                    )));
+                if !revive {
+                    return Err(if was_dead {
+                        SessionError::ThreadDied("session thread died".to_string())
+                    } else {
+                        SessionError::Expired(format!("session expired: {}", session_id))
+                    });
                 }
             } else {
                 if renew {
@@ -1030,7 +1057,8 @@ impl SessionManager {
                 ));
             }
         }
-        if self.revive_session(session_id)
+        if renew
+            && self.revive_session(session_id)
             && let Some(session) = self.sessions.get(session_id)
         {
             return Ok((
@@ -1400,5 +1428,170 @@ mod evict_idle_tests {
         mgr.sessions.insert("cdp_tab_1".to_string(), s_cdp);
         let listed: Vec<String> = mgr.list().into_iter().map(|e| e.session_id).collect();
         assert_eq!(listed, vec!["s_rest".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn p1_10_readonly_probe_does_not_revive_expired_persistent_session() {
+        // 1. Isolated SessionManager::prepare_send: expired live persistent
+        //    non-account session + snapshot in store.
+        let mut mgr = SessionManager {
+            sessions: HashMap::new(),
+            snapshots: SnapshotStore::Memory(std::sync::Arc::new(std::sync::Mutex::new(
+                HashMap::new(),
+            ))),
+            dormant: HashMap::new(),
+        };
+        let sid = "s_p1_10_local".to_string();
+        let snap = serde_json::json!({
+            "version": 1,
+            "url": "about:blank",
+            "cookies": [],
+            "persistent": true,
+            "use_proxy": false,
+            "timeout_secs": 120,
+            "saved_at_secs": crate::now_secs(),
+        })
+        .to_string();
+        mgr.snapshots.save(&sid, &snap);
+
+        let (mut s_exp, _rx) = stub_session(true);
+        s_exp.persistent = true;
+        mgr.sessions.insert(sid.clone(), s_exp);
+
+        // Read-only probe (`renew = false`) on expired live persistent session
+        // must reap the expired live actor without reviving and preserve its snapshot.
+        let err1 = mgr
+            .prepare_send(&sid, false)
+            .err()
+            .expect("expected Expired error");
+        assert!(
+            matches!(err1, SessionError::Expired(_)),
+            "expected Expired on expired live persistent session, got {err1:?}"
+        );
+        assert!(
+            !mgr.sessions.contains_key(&sid),
+            "read-only probe must NOT revive expired live persistent session"
+        );
+        assert!(
+            mgr.snapshots.load(&sid).is_some(),
+            "persistent snapshot must remain preserved for a later working command"
+        );
+
+        // Second read-only probe when session only exists in snapshot store must
+        // return NotFound without reviving.
+        let err2 = mgr
+            .prepare_send(&sid, false)
+            .err()
+            .expect("expected NotFound error");
+        assert!(
+            matches!(err2, SessionError::NotFound(_)),
+            "expected NotFound on snapshot-only persistent session with renew=false, got {err2:?}"
+        );
+        assert!(
+            !mgr.sessions.contains_key(&sid),
+            "read-only probe must NOT revive snapshot-only persistent session"
+        );
+
+        // Working command (`renew = true`) revives cleanly from the preserved snapshot.
+        assert!(
+            mgr.prepare_send(&sid, true).is_ok(),
+            "working command (renew=true) must still revive persistent session"
+        );
+        assert!(mgr.sessions.contains_key(&sid));
+        assert!(mgr.close_and_wait(&sid).await);
+
+        // 2. Expired live persistent account session: read-only probe parks a
+        //    dormant account shell without reviving it.
+        let acct_sid = "s_p1_10_acct".to_string();
+        let (mut s_acct, _rx_acct) = stub_session(true);
+        s_acct.persistent = true;
+        s_acct.account = Some(("owner_p1_10".to_string(), "acct_p1_10".to_string()));
+        mgr.sessions.insert(acct_sid.clone(), s_acct);
+
+        let err_acct = mgr
+            .prepare_send(&acct_sid, false)
+            .err()
+            .expect("expected Expired account error");
+        assert!(
+            matches!(err_acct, SessionError::Expired(_)),
+            "expected Expired on expired live persistent account session, got {err_acct:?}"
+        );
+        assert!(
+            !mgr.sessions.contains_key(&acct_sid),
+            "read-only probe must NOT revive expired persistent account session"
+        );
+        assert!(
+            mgr.dormant.contains_key(&acct_sid),
+            "expired persistent account session should park as dormant shell"
+        );
+        let err_dormant = mgr
+            .prepare_send(&acct_sid, false)
+            .err()
+            .expect("expected Dormant account error");
+        assert!(
+            matches!(err_dormant, SessionError::Dormant(_)),
+            "subsequent read-only probe on parked account shell must return Dormant, got {err_dormant:?}"
+        );
+
+        // 3. Global `prepare_send_global` / `send_command_readonly` path backed
+        //    by SQLite: read-only probe must NOT revive either an expired live
+        //    persistent session or a persisted-in-SQLite session, while working
+        //    `send_command` (`renew = true`) still revives cleanly.
+        let gsid = {
+            let mut gmgr = SESSIONS.lock().await;
+            gmgr.create(
+                None,
+                false,
+                Vec::new(),
+                None,
+                Some(120),
+                None,
+                false,
+                true,
+                None,
+            )
+        };
+        send_command(&gsid, |reply| SessionCommand::SetContent {
+            html: "<html><body>p1-10-persistent</body></html>".to_string(),
+            reply,
+        })
+        .await
+        .expect("seed persistent session snapshot");
+
+        // Backdate `last_active` so the live persistent session is expired.
+        {
+            let mut gmgr = SESSIONS.lock().await;
+            let s = gmgr.sessions.get_mut(&gsid).expect("live global session");
+            s.last_active = Instant::now()
+                .checked_sub(Duration::from_secs(600))
+                .unwrap_or_else(Instant::now);
+        }
+
+        let ro_live = send_command_readonly(&gsid, |reply| SessionCommand::Url { reply }).await;
+        assert!(
+            matches!(ro_live, Err(SessionError::Expired(_))),
+            "global readonly probe on expired live persistent session must return Expired, got {ro_live:?}"
+        );
+        assert!(
+            !SESSIONS.lock().await.sessions.contains_key(&gsid),
+            "global readonly probe must NOT revive expired live persistent session"
+        );
+
+        let ro_sqlite = send_command_readonly(&gsid, |reply| SessionCommand::Url { reply }).await;
+        assert!(
+            matches!(ro_sqlite, Err(SessionError::NotFound(_))),
+            "global readonly probe on SQLite-persisted session must return NotFound, got {ro_sqlite:?}"
+        );
+        assert!(
+            !SESSIONS.lock().await.sessions.contains_key(&gsid),
+            "global readonly probe must NOT revive SQLite-persisted session"
+        );
+
+        let revived = send_command(&gsid, |reply| SessionCommand::Url { reply }).await;
+        assert!(
+            revived.is_ok(),
+            "global working command (renew=true) must revive persistent session from SQLite: {revived:?}"
+        );
+        assert!(super::close_session_and_wait(&gsid).await);
     }
 }

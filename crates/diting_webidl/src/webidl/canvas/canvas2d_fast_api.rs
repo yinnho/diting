@@ -14,7 +14,6 @@ use v8::Local;
 
 use super::canvas_api::{PRIV_C2D_ATTR, set_hot_style_val, set_native_paint_str};
 use super::canvas_font::PRIV_C2D_FONT;
-pub(super) use super::canvas2d_circle::clear_native_style_stack;
 use super::canvas2d_circle::{
     fill_native_path_into, pop_restore_native_style_snap, push_native_style_snap,
     stroke_native_path_into, stroke_subs_ref, try_fast_clear_rect_native, try_fast_fill_native,
@@ -763,7 +762,8 @@ pub(super) fn c2d_save_impl(
         ns.clip_stack.push(ns.clip.clone());
         ns.attr_ver_stack.push(ns.attr_ver);
         ns.has_line_dash_stack.push(ns.has_line_dash);
-        push_native_style_snap(c2d_id, ns, ns.mat_stack.len());
+        let depth = ns.mat_stack.len();
+        push_native_style_snap(ns, depth);
         (
             ns.attr_ver,
             ns.cached_attr_snap_ver,
@@ -866,7 +866,7 @@ pub(super) fn c2d_restore_impl(
                 .attr_ver_stack
                 .pop()
                 .is_some_and(|saved_ver| saved_ver == ns.attr_ver);
-            match pop_restore_native_style_snap(c2d_id, ns, expected_depth) {
+            match pop_restore_native_style_snap(ns, expected_depth) {
                 Some((fo, so)) => (attrs_ok, true, fo, so),
                 None => (attrs_ok, false, false, false),
             }

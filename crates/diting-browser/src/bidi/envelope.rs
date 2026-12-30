@@ -364,7 +364,7 @@ impl BidiSocketDispatcher {
         hub: BidiHub,
         client_id: u64,
         socket_sid: Arc<RwLock<Option<String>>>,
-        outbox: mpsc::UnboundedSender<String>,
+        outbox: mpsc::Sender<String>,
         results_tx: mpsc::Sender<BidiOut>,
         text: String,
     ) {

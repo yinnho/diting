@@ -191,8 +191,55 @@ pub(crate) fn inherited_fields_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool 
         && a.border_spacing == b.border_spacing
         && a.caption_side_bottom == b.caption_side_bottom
         && (a.custom.ptr_eq(&b.custom)
-            || (a.custom.content_digest() == b.custom.content_digest()
-                && (a.custom.len() > 32 || a.custom == b.custom)))
+            || (a.custom.content_digest() == b.custom.content_digest() && a.custom == b.custom))
+}
+
+/// True when `old_cs` and `new_cs` differ in layout hash solely because
+/// `creates_fixed_containing_block()` flipped (e.g. `transform: none <-> rotate(...)`
+/// or `backdrop-filter: none <-> blur(...)`) on an element with no element
+/// descendants and no shadow root, so no out-of-flow descendant can be
+/// re-parented or shifted by static-position harvesting.
+pub(crate) fn is_pure_childless_fixed_cb_toggle(
+    tree: &DomTree,
+    has_shadows: bool,
+    nid: NodeId,
+    old_cs: &ComputedStyle,
+    new_cs: &ComputedStyle,
+) -> bool {
+    if old_cs.creates_fixed_containing_block() == new_cs.creates_fixed_containing_block() {
+        return false;
+    }
+    {
+        let view = tree.read_view();
+        if has_shadows && view.shadow_root(nid).is_some() {
+            return false;
+        }
+        let Some(node) = view.get(nid) else {
+            return false;
+        };
+        let mut c = node.first_child;
+        let mut steps = 0usize;
+        while let Some(cid) = c {
+            steps += 1;
+            if steps > 64 {
+                return false;
+            }
+            let Some(cn) = view.get(cid) else {
+                return false;
+            };
+            if cn.is_element() {
+                return false;
+            }
+            c = cn.next_sibling;
+        }
+    }
+    let mut a = old_cs.clone();
+    let mut b = new_cs.clone();
+    a.strip_paint_for_solve_eq();
+    b.strip_paint_for_solve_eq();
+    a.transform = None;
+    b.transform = None;
+    a == b
 }
 
 /// True iff CSS `name: inherit` reads only fields covered by [`inherited_fields_eq`].
@@ -321,6 +368,20 @@ pub(crate) fn is_attached_under_root(
 pub(crate) fn contains_inherit_ascii_ci(s: &str) -> bool {
     let bytes = s.as_bytes();
     const NEEDLE: &[u8; 7] = b"inherit";
+    if bytes.len() < NEEDLE.len() {
+        return false;
+    }
+    bytes
+        .windows(NEEDLE.len())
+        .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+}
+
+/// Zero-allocation ASCII case-insensitive check for `"var("` inside an inline
+/// `style` attribute value.
+#[inline]
+pub(crate) fn contains_var_ascii_ci(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    const NEEDLE: &[u8; 4] = b"var(";
     if bytes.len() < NEEDLE.len() {
         return false;
     }
@@ -635,7 +696,8 @@ impl StyleShareCache {
         parent_has_var_inherit: bool,
     ) -> bool {
         if let Some(s) = inline_style
-            && (contains_inherit_ascii_ci(s) || (parent_has_var_inherit && s.contains("var(")))
+            && (contains_inherit_ascii_ci(s)
+                || (parent_has_var_inherit && contains_var_ascii_ci(s)))
         {
             return false;
         }

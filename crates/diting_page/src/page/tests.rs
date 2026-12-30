@@ -8087,3 +8087,190 @@ async fn accept_language_nul_does_not_panic_and_two_pages_keep_independent_intl_
         .await
         .expect("pure-NUL acceptLanguage must not panic");
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn p1_36_scrolled_page_resized_and_selector_all_captures_keep_iframe_aligned() {
+    let _g = net_test_guard();
+    let port_b = local_http_server_typed(vec![(
+        "/frame.html",
+        200,
+        "text/html",
+        r#"<!doctype html><html><body style="margin:0;background:#ff0000"></body></html>"#.into(),
+    )]);
+    let port_a = local_http_server_typed(vec![(
+        "/",
+        200,
+        "text/html",
+        format!(
+            r#"<!doctype html><html><body style="margin:0;width:240px;height:1200px;background:#ffffff">
+            <div id="marker" style="position:absolute;left:10px;top:10px;width:40px;height:20px;background:#00ff00"></div>
+            <iframe id="ifr" src="http://127.0.0.1:{port_b}/frame.html" style="position:absolute;left:20px;top:100px;width:100px;height:100px;border:0"></iframe>
+            </body></html>"#
+        ),
+    )]);
+
+    let mut page = test_page();
+    page.set_viewport_override(240.0, 240.0, false, Some(1.0));
+    page.navigate(&format!("http://127.0.0.1:{port_a}/"))
+        .await
+        .expect("navigate origin A");
+
+    // Scroll well past the iframe (y=100..200) so subtracting live scrollY would shift it off-screen.
+    page.evaluate("window.scrollTo(0, 400)");
+    assert_eq!(page.evaluate("window.scrollY").as_f64(), Some(400.0));
+
+    // 1. Capture with explicit width/height (`resized == true`): base capture zeros scroll to (0, 0),
+    // so iframe at document (20, 100) must composite at (70, 150) — NOT shifted by -400.
+    let resized_frame = page
+        .capture_rgba(crate::page::CaptureRgbaRequest {
+            width: Some(240),
+            height: Some(240),
+            scale: 1.0,
+            full_page: false,
+            selector: None,
+            selector_all: false,
+            clip: None,
+        })
+        .await
+        .expect("resized capture_rgba");
+    let idx = (150usize * resized_frame.width as usize + 70usize) * 4;
+    let px = &resized_frame.rgba[idx..idx + 4];
+    assert!(
+        px[0] > 210 && px[1] < 50 && px[2] < 50,
+        "resized capture on scrolled page must composite iframe at document (70,150), got {px:?}"
+    );
+
+    // 2. Capture with `selector_all: true` (no width/height resize): base capture also zeros scroll,
+    // so iframe must still composite at document (70, 150).
+    let sel_all_frame = page
+        .capture_rgba(crate::page::CaptureRgbaRequest {
+            width: None,
+            height: None,
+            scale: 1.0,
+            full_page: false,
+            selector: Some("#marker"),
+            selector_all: true,
+            clip: None,
+        })
+        .await
+        .expect("selector_all capture_rgba");
+    let idx2 = (150usize * sel_all_frame.width as usize + 70usize) * 4;
+    let px2 = &sel_all_frame.rgba[idx2..idx2 + 4];
+    assert!(
+        px2[0] > 210 && px2[1] < 50 && px2[2] < 50,
+        "selector_all capture on scrolled page must composite iframe at document (70,150), got {px2:?}"
+    );
+}
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn p2_9_cross_origin_iframe_img_prefetch_sends_iframe_referer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _g = net_test_guard();
+    const RED_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 120, 45, 41, 9, 0,
+        3, 16, 1, 30, 56, 130, 246, 148, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let red_png = Arc::new(RED_PNG.to_vec());
+    let seen_img_referer = Arc::new(std::sync::Mutex::new(None::<String>));
+
+    // Origin B (CAPTCHA-style CDN): rejects `/puzzle.png` with 403 unless `Referer`
+    // matches Origin B's iframe document URL (`http://127.0.0.1:{port_b}/widget.html`).
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_b = listener_b.local_addr().unwrap().port();
+    let expected_ref = format!("http://127.0.0.1:{port_b}/widget.html");
+    let red_png_b = Arc::clone(&red_png);
+    let seen_ref_b = Arc::clone(&seen_img_referer);
+    let expected_ref_srv = expected_ref.clone();
+    let srv_b = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut s, _)) = listener_b.accept().await else {
+                break;
+            };
+            let png = Arc::clone(&red_png_b);
+            let seen_ref = Arc::clone(&seen_ref_b);
+            let exp_ref = expected_ref_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path.starts_with("/puzzle.png") {
+                    let referer = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("referer")
+                            .then(|| v.trim().to_string())
+                    });
+                    *seen_ref.lock().unwrap() = referer.clone();
+                    if referer.as_deref() == Some(exp_ref.as_str()) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(&png).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                } else {
+                    let body = r#"<!doctype html><html><body style="margin:0;background:#ffffff"><img src="/puzzle.png" width="64" height="64" style="display:block"></body></html>"#;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(body.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let port_a = local_http_server_typed(vec![(
+        "/",
+        200,
+        "text/html",
+        format!(
+            r#"<!doctype html><html><body style="margin:0;width:240px;height:240px;background:#ffffff"><iframe id="xo" src="http://127.0.0.1:{port_b}/widget.html" style="position:absolute;left:20px;top:20px;width:120px;height:120px;border:0"></iframe></body></html>"#
+        ),
+    )]);
+
+    let mut page = test_page();
+    page.set_viewport_override(240.0, 240.0, false, Some(1.0));
+    page.navigate(&format!("http://127.0.0.1:{port_a}/"))
+        .await
+        .expect("navigate origin A");
+
+    let frame = page
+        .capture_rgba(crate::page::CaptureRgbaRequest {
+            width: Some(240),
+            height: Some(240),
+            scale: 1.0,
+            full_page: false,
+            selector: None,
+            selector_all: false,
+            clip: None,
+        })
+        .await
+        .expect("capture_rgba");
+    assert_eq!(
+        seen_img_referer.lock().unwrap().as_deref(),
+        Some(expected_ref.as_str()),
+        "cross-origin iframe <img> prefetch must send iframe doc_url as Referer, not host page URL"
+    );
+    let idx = (52usize * frame.width as usize + 52usize) * 4;
+    let px = &frame.rgba[idx..idx + 4];
+    assert!(
+        px[0] > 210 && px[1] < 50 && px[2] < 50,
+        "Referer-gated iframe <img> must paint real red bitmap, got {px:?}"
+    );
+    srv_b.abort();
+}

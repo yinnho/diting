@@ -431,33 +431,42 @@ impl Page {
 
         // Collect missing `<img>` resources inside visible iframes once before
         // rasterizing so CAPTCHA / embedded iframe graphics never paint blank.
-        let mut missing_urls: Vec<String> = Vec::new();
+        // Each fetch carries the owning iframe's `doc_url` as Referer (not the
+        // host page URL) so slider/CAPTCHA CDNs checking iframe Referer succeed.
+        let host_url = self.url_string();
+        let mut missing_items: Vec<(String, Option<String>, Option<String>)> = Vec::new();
         let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
         if let Some(js) = &self.js {
             for ifr in iframes.iter().take(MAX_COMPOSITED_IFRAMES) {
                 if !ifr.cw.is_finite() || ifr.cw <= 0.0 {
                     continue;
                 }
-                let urls = js.with_state(|st| {
-                    diting_js::ops::collect_missing_subdoc_images(
+                let (urls, ref_policy) = js.with_state(|st| {
+                    let urls = diting_js::ops::collect_missing_subdoc_images(
                         st,
                         ifr.root_nid,
                         &ifr.doc_url,
                         ifr.cw as f32,
-                    )
+                    );
+                    let policy = (!urls.is_empty())
+                        .then(|| subdoc_meta_referrer_policy(st, ifr.root_nid))
+                        .flatten();
+                    (urls, policy)
                 });
+                let referer =
+                    select_iframe_image_referer(&ifr.doc_url, &host_url).map(str::to_string);
                 for u in urls {
-                    if missing_urls.len() >= 32 {
+                    if missing_items.len() >= 32 {
                         break;
                     }
                     if seen_urls.insert(u.clone()) {
-                        missing_urls.push(u);
+                        missing_items.push((u, referer.clone(), ref_policy.clone()));
                     }
                 }
             }
         }
-        if !missing_urls.is_empty() {
-            self.fetch_band_images(missing_urls).await;
+        if !missing_items.is_empty() {
+            self.fetch_band_images_with_referers(missing_items).await;
         }
 
         let mut composited = 0usize;
@@ -595,13 +604,8 @@ impl Page {
             } else {
                 req.scale.clamp(1.0, 3.0) as f64
             };
-            let is_cropped = req.clip.is_some() || (req.selector.is_some() && !req.selector_all);
-            let whole_document = req.full_page || is_cropped;
-            let origin_css = if whole_document {
-                (frame.dx as f64, frame.dy as f64)
-            } else {
-                (0.0, 0.0)
-            };
+            let (whole_document, origin_css) =
+                capture_iframe_space(req, resized, frame.dx, frame.dy);
             let iframes = self.collect_visible_iframes(whole_document);
             if !iframes.is_empty() {
                 self.composite_iframes_into(
@@ -690,14 +694,27 @@ impl Page {
     /// placeholder — a frame beats a stall.
     #[cfg(feature = "screenshot")]
     pub async fn fetch_band_images(&self, urls: Vec<String>) {
+        let base = self.url_string();
+        let items = urls
+            .into_iter()
+            .map(|u| (u, Some(base.clone()), None))
+            .collect();
+        self.fetch_band_images_with_referers(items).await;
+    }
+
+    #[cfg(feature = "screenshot")]
+    async fn fetch_band_images_with_referers(
+        &self,
+        items: Vec<(String, Option<String>, Option<String>)>,
+    ) {
         const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
         const PER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
         // Same hard block the static script/stylesheet loaders enforce: a
         // `Network.setBlockedURLs` match must not reach the wire from the
         // render path either (the frame keeps its placeholder).
-        let urls: Vec<String> = urls
+        let items: Vec<(String, Option<String>, Option<String>)> = items
             .into_iter()
-            .filter(|u| {
+            .filter(|(u, _, _)| {
                 if self.url_blocked(u) {
                     tracing::info!("Blocked band image by Network.setBlockedURLs: {}", u);
                     false
@@ -706,13 +723,11 @@ impl Page {
                 }
             })
             .collect();
-        let base = self.url_string();
         let page_url = self.url.clone();
         let has_file_jail = self.http_client.file_jail_root().is_some();
         let transport = self.subresource_transport();
-        let futs = urls.into_iter().map(|u| {
+        let futs = items.into_iter().map(|(u, referer, ref_policy)| {
             let transport = transport.clone();
-            let base = base.clone();
             let page_url = page_url.clone();
             async move {
                 let Ok(parsed) = url::Url::parse(&u) else {
@@ -724,18 +739,34 @@ impl Page {
                 if !allow_jailed_file && diting_js::ops::validate_fetch_url(&parsed).is_err() {
                     return None;
                 }
-                let resp = tokio::time::timeout(
-                    PER_REQUEST_TIMEOUT,
-                    transport.fetch(
-                        &parsed,
-                        diting_net::ResourceType::Image,
-                        Some(base.as_str()),
-                        false,
-                    ),
-                )
-                .await
-                .ok()?
-                .ok()?;
+                let req_fut = async {
+                    if let Some(policy) = ref_policy.as_deref() {
+                        transport
+                            .fetch_with_referrer_policy(
+                                &parsed,
+                                diting_net::ResourceType::Image,
+                                referer.as_deref(),
+                                policy,
+                                None,
+                                None,
+                                false,
+                            )
+                            .await
+                    } else {
+                        transport
+                            .fetch(
+                                &parsed,
+                                diting_net::ResourceType::Image,
+                                referer.as_deref(),
+                                false,
+                            )
+                            .await
+                    }
+                };
+                let resp = tokio::time::timeout(PER_REQUEST_TIMEOUT, req_fut)
+                    .await
+                    .ok()?
+                    .ok()?;
                 if resp.status != 200 || resp.body.is_empty() || resp.body.len() > MAX_BODY_BYTES {
                     return None;
                 }
@@ -939,5 +970,169 @@ impl Page {
             js.set_viewport_emulation(w, h, mobile, dpr);
         }
         self.apply_screen_override();
+    }
+}
+
+/// Choose `(whole_document, origin_css)` for iframe compositing in
+/// [`Page::capture_rgba`]. Must stay aligned with the scroll-zeroing condition
+/// (`req.full_page || req.selector.is_some() || resized`) and explicit crop
+/// modes (`req.clip.is_some()`) so composited iframes never subtract live
+/// `window.scrollX/Y` when the base capture rendered from document origin.
+#[cfg(feature = "screenshot")]
+fn capture_iframe_space(
+    req: CaptureRgbaRequest<'_>,
+    resized: bool,
+    frame_dx: f32,
+    frame_dy: f32,
+) -> (bool, (f64, f64)) {
+    let whole_document = req.full_page || req.clip.is_some() || req.selector.is_some() || resized;
+    let origin_css = if whole_document {
+        (frame_dx as f64, frame_dy as f64)
+    } else {
+        (0.0, 0.0)
+    };
+    (whole_document, origin_css)
+}
+
+/// Choose the HTTP `Referer` source URL when prefetching missing `<img>`
+/// resources inside an `<iframe>` subdocument. Prefers the iframe's own
+/// `http(s)` document URL so cross-origin slider/CAPTCHA CDNs checking iframe
+/// Referer succeed; inherits `host_url` for `about:blank`/`about:srcdoc`/empty
+/// iframes; omits Referer for opaque schemes (`data:`, etc.).
+#[cfg(feature = "screenshot")]
+fn select_iframe_image_referer<'a>(iframe_doc_url: &'a str, host_url: &'a str) -> Option<&'a str> {
+    let trimmed = iframe_doc_url.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.eq_ignore_ascii_case("about:srcdoc")
+    {
+        let host = host_url.trim();
+        return url::Url::parse(host)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|_| host);
+    }
+    url::Url::parse(trimmed)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|_| trimmed)
+}
+
+/// Read the last valid `<meta name="referrer" content="...">` policy inside an
+/// iframe subdocument rooted at `root_nid`, if any.
+#[cfg(feature = "screenshot")]
+fn subdoc_meta_referrer_policy(st: &diting_js::ops::JsState, root_nid: u32) -> Option<String> {
+    let dom = st.dom.as_ref()?;
+    let root = diting_dom::NodeId::new(root_nid);
+    if root == dom.document() {
+        return None;
+    }
+    let metas = dom.query_selector_all_from(root, "meta[name]").ok()?;
+    let mut policy = None;
+    for nid in metas {
+        let content = dom
+            .with_node(nid, |n| {
+                let is_ref = n
+                    .get_attribute("name")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("referrer"));
+                is_ref
+                    .then(|| n.get_attribute("content").map(str::to_string))
+                    .flatten()
+            })
+            .flatten();
+        if let Some(c) = content
+            && let Some(tok) = diting_net::HttpClient::last_valid_referrer_policy_token(&c)
+        {
+            policy = Some(tok);
+        }
+    }
+    policy
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod viewport_unit_tests {
+    use super::{CaptureRgbaRequest, capture_iframe_space, select_iframe_image_referer};
+
+    fn base_req() -> CaptureRgbaRequest<'static> {
+        CaptureRgbaRequest {
+            width: None,
+            height: None,
+            full_page: false,
+            selector: None,
+            selector_all: false,
+            scale: 1.0,
+            clip: None,
+        }
+    }
+
+    #[test]
+    fn p1_36_capture_iframe_space_aligns_with_scroll_zeroing() {
+        // Plain viewport capture keeps viewport-relative iframe coordinates.
+        assert_eq!(
+            capture_iframe_space(base_req(), false, 0.0, 200.0),
+            (false, (0.0, 0.0))
+        );
+        // Resized capture zeros scroll -> must use whole_document space.
+        let mut r_resized = base_req();
+        r_resized.width = Some(800);
+        assert_eq!(
+            capture_iframe_space(r_resized, true, 0.0, 0.0),
+            (true, (0.0, 0.0))
+        );
+        // selector_all capture zeros scroll -> must use whole_document space.
+        let mut r_sel_all = base_req();
+        r_sel_all.selector = Some(".item");
+        r_sel_all.selector_all = true;
+        assert_eq!(
+            capture_iframe_space(r_sel_all, false, 0.0, 0.0),
+            (true, (0.0, 0.0))
+        );
+        // Single selector crop uses whole_document space with crop origin.
+        let mut r_sel = base_req();
+        r_sel.selector = Some("#box");
+        assert_eq!(
+            capture_iframe_space(r_sel, false, 30.0, 120.0),
+            (true, (30.0, 120.0))
+        );
+        // Explicit clip uses whole_document space with clip origin.
+        let mut r_clip = base_req();
+        r_clip.clip = Some((10.0, 40.0, 100.0, 100.0));
+        assert_eq!(
+            capture_iframe_space(r_clip, false, 10.0, 40.0),
+            (true, (10.0, 40.0))
+        );
+        // full_page uses whole_document space.
+        let mut r_full = base_req();
+        r_full.full_page = true;
+        assert_eq!(
+            capture_iframe_space(r_full, false, 0.0, 0.0),
+            (true, (0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn p2_9_select_iframe_image_referer_prefers_iframe_doc_url() {
+        let host = "https://shop.example/product/123";
+        // Cross-origin http(s) iframe sends its own doc_url as Referer.
+        assert_eq!(
+            select_iframe_image_referer("https://captcha.cdn.example/slider?id=9", host),
+            Some("https://captcha.cdn.example/slider?id=9")
+        );
+        assert_eq!(
+            select_iframe_image_referer("  http://127.0.0.1:8080/frame.html  ", host),
+            Some("http://127.0.0.1:8080/frame.html")
+        );
+        // about:blank / about:srcdoc / empty inherit host http(s) URL.
+        assert_eq!(select_iframe_image_referer("about:blank", host), Some(host));
+        assert_eq!(
+            select_iframe_image_referer("about:srcdoc", host),
+            Some(host)
+        );
+        assert_eq!(select_iframe_image_referer("", host), Some(host));
+        // Opaque schemes must not leak the host page URL as Referer.
+        assert_eq!(
+            select_iframe_image_referer("data:text/html,<img src=https://x.test/a.png>", host),
+            None
+        );
     }
 }

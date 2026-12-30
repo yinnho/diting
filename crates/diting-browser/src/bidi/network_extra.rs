@@ -11,16 +11,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use diting::diting_browser::page::NetworkEvent;
-use diting::diting_net::CookieJar;
-use diting::diting_net::cookies::{CookieInfo, domain_matches_host};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
-use url::Url;
 
 use crate::session::{PageOp, SessionCommand, send_command};
 
@@ -37,6 +34,7 @@ use super::{
 const MAX_DATA_COLLECTORS_PER_SESSION: usize = 64;
 const MAX_COLLECTOR_ENCODED_DATA_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_COLLECTED_DATA_ENTRIES: usize = 2048;
+pub(crate) const MAX_COLLECTED_DATA_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TRACKED_AUX_ENTRIES: usize = 1024;
 
 pub(crate) const PHASE_BEFORE_REQUEST: u8 = 1 << 0;
@@ -50,6 +48,179 @@ fn next_seq() -> u64 {
     MONOTONIC_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
+fn decrement_active_collectors(count: usize) {
+    if count == 0 {
+        return;
+    }
+    let _ = ACTIVE_COLLECTOR_COUNT.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        Some(n.saturating_sub(count))
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn active_collector_count() -> usize {
+    ACTIVE_COLLECTOR_COUNT.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn has_collector_created_seq(collector_id: &str) -> bool {
+    collector_aux()
+        .lock()
+        .ok()
+        .is_some_and(|st| st.collector_created_seq.contains_key(collector_id))
+}
+
+#[cfg(test)]
+pub(crate) fn has_intercept_order(intercept_id: &str) -> bool {
+    intercept_orders()
+        .lock()
+        .ok()
+        .is_some_and(|map| map.contains_key(intercept_id))
+}
+
+fn remove_collected_entry(extras: &mut BidiSessionExtras, key: &str) {
+    if let Some(old) = extras.collected_data.remove(key) {
+        extras.collected_data_bytes = extras.collected_data_bytes.saturating_sub(old.body.len());
+        extras.collected_data_order.retain(|k| k != key);
+    }
+}
+
+fn evict_oldest_collected(extras: &mut BidiSessionExtras) -> bool {
+    while let Some(old_key) = extras.collected_data_order.pop_front() {
+        if let Some(old) = extras.collected_data.remove(&old_key) {
+            extras.collected_data_bytes =
+                extras.collected_data_bytes.saturating_sub(old.body.len());
+            return true;
+        }
+    }
+    false
+}
+
+fn insert_collected_entry(extras: &mut BidiSessionExtras, key: String, entry: BidiCollectedBody) {
+    let new_bytes = entry.body.len();
+    if new_bytes > MAX_COLLECTED_DATA_TOTAL_BYTES {
+        return;
+    }
+    if extras.collected_data.contains_key(&key) {
+        remove_collected_entry(extras, &key);
+    }
+    while extras.collected_data.len() >= MAX_COLLECTED_DATA_ENTRIES
+        || extras.collected_data_bytes.saturating_add(new_bytes) > MAX_COLLECTED_DATA_TOTAL_BYTES
+    {
+        if !evict_oldest_collected(extras) {
+            break;
+        }
+    }
+    extras.collected_data_bytes = extras.collected_data_bytes.saturating_add(new_bytes);
+    extras.collected_data_order.push_back(key.clone());
+    extras.collected_data.insert(key, entry);
+}
+
+fn retain_collected_data<F>(extras: &mut BidiSessionExtras, mut keep: F)
+where
+    F: FnMut(&mut BidiCollectedBody) -> bool,
+{
+    let mut dropped: HashSet<String> = HashSet::new();
+    extras.collected_data.retain(|k, entry| {
+        if keep(entry) {
+            true
+        } else {
+            extras.collected_data_bytes =
+                extras.collected_data_bytes.saturating_sub(entry.body.len());
+            dropped.insert(k.clone());
+            false
+        }
+    });
+    if !dropped.is_empty() {
+        extras.collected_data_order.retain(|k| !dropped.contains(k));
+    }
+}
+
+/// Clean up all collector and intercept global auxiliary state owned by a
+/// closing BiDi session (`ACTIVE_COLLECTOR_COUNT`, `collector_created_seq`,
+/// `intercept_orders`, and `recent_nav_rows` for its contexts) (P1-14).
+pub(crate) fn cleanup_session_network_state(
+    session: &mut BidiSession,
+    closed_context_ids: &[String],
+) {
+    let removed_collectors: Vec<String> = session
+        .extras
+        .data_collectors
+        .drain()
+        .map(|(id, _)| id)
+        .collect();
+    decrement_active_collectors(removed_collectors.len());
+    if let Ok(mut st) = collector_aux().lock() {
+        for cid in &removed_collectors {
+            st.collector_created_seq.remove(cid);
+        }
+        if !closed_context_ids.is_empty() {
+            st.recent_nav_rows
+                .retain(|r| !closed_context_ids.iter().any(|c| c == &r.context_id));
+        }
+    }
+    let removed_intercepts: Vec<String> = session.intercepts.drain().map(|(id, _)| id).collect();
+    if !removed_intercepts.is_empty()
+        && let Ok(mut map) = intercept_orders().lock()
+    {
+        for iid in &removed_intercepts {
+            map.remove(iid);
+        }
+    }
+    session.extras.collected_data.clear();
+    session.extras.collected_data_order.clear();
+    session.extras.collected_data_bytes = 0;
+}
+
+/// Prune data collectors and collected payloads scoped exclusively to a removed
+/// `userContext` (and its destroyed contexts), updating `ACTIVE_COLLECTOR_COUNT`
+/// and `collector_created_seq` accurately (P1-13 / P1-14).
+pub(crate) fn prune_collectors_for_user_context(
+    session: &mut BidiSession,
+    uc_id: &str,
+    destroyed_cids: &[String],
+) {
+    let mut removed_collectors: Vec<String> = Vec::new();
+    session.extras.data_collectors.retain(|id, collector| {
+        if let Some(ref mut ucs) = collector.user_contexts {
+            ucs.retain(|u| u != uc_id);
+            if ucs.is_empty() {
+                removed_collectors.push(id.clone());
+                return false;
+            }
+        }
+        if let Some(ref mut ctxs) = collector.contexts {
+            ctxs.retain(|c| !destroyed_cids.iter().any(|d| d == c));
+            if ctxs.is_empty() {
+                removed_collectors.push(id.clone());
+                return false;
+            }
+        }
+        true
+    });
+    decrement_active_collectors(removed_collectors.len());
+    if let Ok(mut st) = collector_aux().lock() {
+        for cid in &removed_collectors {
+            st.collector_created_seq.remove(cid);
+        }
+        if !destroyed_cids.is_empty() {
+            st.recent_nav_rows
+                .retain(|r| !destroyed_cids.iter().any(|c| c == &r.context_id));
+        }
+    }
+    retain_collected_data(&mut session.extras, |entry| {
+        if entry.user_context == uc_id {
+            return false;
+        }
+        if !removed_collectors.is_empty() {
+            entry
+                .collector_ids
+                .retain(|c| !removed_collectors.iter().any(|r| r == c));
+        }
+        !entry.collector_ids.is_empty()
+    });
+}
+
 fn no_such_collector(msg: impl Into<String>) -> BidiError {
     BidiError::new("no such network collector", msg)
 }
@@ -60,290 +231,6 @@ fn no_such_data(msg: impl Into<String>) -> BidiError {
 
 fn collected_key(data_type: &str, request_id: &str) -> String {
     format!("{data_type}:{request_id}")
-}
-
-/// Map an HTTP status code to its RFC 9110 / WPT canonical reason phrase.
-pub(crate) fn canonical_status_text(status: u16) -> &'static str {
-    if status == 203 {
-        return "Non-Authoritative Information";
-    }
-    axum::http::StatusCode::from_u16(status)
-        .ok()
-        .and_then(|s| s.canonical_reason())
-        .unwrap_or("")
-}
-
-/// Map Diting's `resource_type` string to W3C BiDi `RequestData`'s
-/// `(destination, initiatorType)` pair.
-pub(crate) fn resource_type_dest_and_initiator(rt: &str) -> (&'static str, Option<&'static str>) {
-    match rt {
-        "Document" => ("document", None),
-        "Script" => ("script", Some("script")),
-        "Stylesheet" => ("style", Some("link")),
-        "Image" => ("image", Some("img")),
-        "Font" => ("font", Some("css")),
-        "Media" => ("video", Some("video")),
-        "TextTrack" => ("track", Some("track")),
-        "Fetch" => ("", Some("fetch")),
-        "XHR" => ("", Some("xmlhttprequest")),
-        "Manifest" => ("manifest", Some("link")),
-        "Iframe" | "SubDocument" => ("iframe", Some("iframe")),
-        _ => ("", None),
-    }
-}
-
-/// Split a combined `WWW-Authenticate` or `Proxy-Authenticate` header string
-/// into individual challenge strings, respecting quoted strings and params.
-pub(crate) fn split_auth_header_values(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        let bytes = line.as_bytes();
-        let (mut start, mut in_quotes, mut escaped) = (0usize, false, false);
-        for (i, &b) in bytes.iter().enumerate() {
-            if in_quotes {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_quotes = false;
-                }
-            } else if b == b'"' {
-                in_quotes = true;
-            } else if b == b',' && starts_with_auth_scheme(line[i + 1..].trim_start()) {
-                let seg = line[start..i].trim();
-                if !seg.is_empty() {
-                    out.push(seg.to_string());
-                }
-                start = i + 1;
-            }
-        }
-        let tail = line[start..].trim();
-        if !tail.is_empty() {
-            out.push(tail.to_string());
-        }
-    }
-    out
-}
-
-fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
-}
-
-fn starts_with_auth_scheme(rest: &str) -> bool {
-    let tok_end = rest
-        .char_indices()
-        .find(|(_, c)| !is_token_char(*c))
-        .map_or(rest.len(), |(i, _)| i);
-    if tok_end == 0 {
-        return false;
-    }
-    let after = &rest[tok_end..];
-    after.is_empty()
-        || (!after.trim_start_matches([' ', '\t']).starts_with('=')
-            && after.starts_with([' ', '\t']))
-}
-
-/// Parse `WWW-Authenticate` (401) or `Proxy-Authenticate` (407) headers into
-/// W3C BiDi `network.AuthChallenge` objects (`{ scheme, realm }`).
-pub(crate) fn parse_auth_challenges(status: u16, headers: &HashMap<String, String>) -> Vec<Value> {
-    let target = match status {
-        401 => "www-authenticate",
-        407 => "proxy-authenticate",
-        _ => return Vec::new(),
-    };
-    let mut challenges = Vec::new();
-    for (k, v) in headers {
-        if !k.eq_ignore_ascii_case(target) {
-            continue;
-        }
-        for seg in split_auth_header_values(v) {
-            let mut parts = seg.splitn(2, |c: char| c.is_ascii_whitespace());
-            let scheme = parts.next().unwrap_or("").trim();
-            if !scheme.is_empty() {
-                let realm =
-                    extract_auth_realm(parts.next().unwrap_or("").trim()).unwrap_or_default();
-                challenges.push(json!({ "scheme": scheme, "realm": realm }));
-            }
-        }
-    }
-    challenges
-}
-
-fn extract_auth_realm(params: &str) -> Option<String> {
-    let bytes = params.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',') {
-            i += 1;
-        }
-        let ks = i;
-        while i < bytes.len() && !matches!(bytes[i], b'=' | b',' | b' ' | b'\t') {
-            i += 1;
-        }
-        let key = &params[ks..i];
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            while i < bytes.len() && bytes[i] != b',' {
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-            i += 1;
-        }
-        let val = if i < bytes.len() && bytes[i] == b'"' {
-            i += 1;
-            let (mut out, mut esc) = (String::new(), false);
-            while i < bytes.len() {
-                let c = params[i..].chars().next()?;
-                i += c.len_utf8();
-                if esc {
-                    out.push(c);
-                    esc = false;
-                } else if c == '\\' {
-                    esc = true;
-                } else if c == '"' {
-                    break;
-                } else {
-                    out.push(c);
-                }
-            }
-            out
-        } else {
-            let vs = i;
-            while i < bytes.len() && !matches!(bytes[i], b',' | b' ' | b'\t') {
-                i += 1;
-            }
-            params[vs..i].to_string()
-        };
-        if key.eq_ignore_ascii_case("realm") {
-            return Some(val);
-        }
-    }
-    None
-}
-
-fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
-    let cp = if cookie_path.is_empty() {
-        "/"
-    } else {
-        cookie_path
-    };
-    req_path == cp
-        || (req_path.starts_with(cp)
-            && (cp.ends_with('/') || req_path.as_bytes().get(cp.len()) == Some(&b'/')))
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn cookie_expiry_secs(c: &CookieInfo) -> Option<u64> {
-    c.expires_f64
-        .filter(|t| t.is_finite() && *t > 0.0)
-        .map(|t| t.floor() as u64)
-        .or_else(|| c.expires.filter(|&t| t > 0).map(|t| t as u64))
-}
-
-fn cookie_info_to_bidi_json(c: &CookieInfo) -> Value {
-    let path = if c.path.is_empty() {
-        "/"
-    } else {
-        c.path.as_str()
-    };
-    let same_site = if c.same_site.eq_ignore_ascii_case("strict") {
-        "strict"
-    } else if c.same_site.eq_ignore_ascii_case("none") {
-        "none"
-    } else {
-        "lax"
-    };
-    let mut obj = json!({
-        "name": c.name,
-        "value": { "type": "string", "value": c.value },
-        "domain": c.domain,
-        "path": path,
-        "size": c.name.len() + c.value.len(),
-        "httpOnly": c.http_only,
-        "secure": c.secure,
-        "sameSite": same_site,
-    });
-    if let Some(exp) = cookie_expiry_secs(c) {
-        obj["expiry"] = json!(exp);
-    }
-    obj
-}
-
-/// Build the W3C BiDi `request.cookies` array for `raw_url` from outbound
-/// `Cookie` header names cross-referenced against `jar` (or directly from `jar`
-/// when `fallback_to_jar` is true at `beforeRequestSent` pause time).
-pub(crate) fn build_request_cookies_with_override(
-    raw_url: &str,
-    headers: &HashMap<String, String>,
-    jar: Option<&CookieJar>,
-    fallback_to_jar: bool,
-    cookie_override: Option<&HashSet<String>>,
-) -> Vec<Value> {
-    let (Some(jar), Ok(u)) = (jar, Url::parse(raw_url)) else {
-        return Vec::new();
-    };
-    let Some(host) = u.host_str() else {
-        return Vec::new();
-    };
-    let cookie_hdr = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-        .map(|(_, v)| v.as_str());
-    let header_names: Option<HashSet<String>> = if let Some(ov) = cookie_override {
-        Some(ov.clone())
-    } else {
-        match cookie_hdr {
-            Some(raw) => Some(
-                raw.split(';')
-                    .filter_map(|p| p.trim().split_once('=').map(|(n, _)| n.trim()))
-                    .filter(|n| !n.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-            ),
-            None if fallback_to_jar => None,
-            None => return Vec::new(),
-        }
-    };
-    let (now, is_https, req_path) = (
-        now_secs(),
-        u.scheme().eq_ignore_ascii_case("https"),
-        u.path(),
-    );
-    let mut matched: Vec<CookieInfo> = jar
-        .get_all_cookies()
-        .into_iter()
-        .filter(|c| {
-            let host_ok = if c.host_only == Some(true) {
-                host.eq_ignore_ascii_case(c.domain.trim_start_matches('.'))
-            } else {
-                domain_matches_host(host, &c.domain)
-            };
-            host_ok
-                && (!c.secure || is_https)
-                && cookie_path_matches(req_path, &c.path)
-                && cookie_expiry_secs(c).is_none_or(|e| e > now)
-                && header_names.as_ref().is_none_or(|ns| ns.contains(&c.name))
-        })
-        .collect();
-    matched.sort_by(|a, b| {
-        a.name
-            .cmp(&b.name)
-            .then_with(|| a.domain.cmp(&b.domain))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    matched.iter().map(cookie_info_to_bidi_json).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -862,12 +749,8 @@ fn store_collected_data_at(
     if collector_ids.is_empty() {
         return;
     }
-    if session.extras.collected_data.len() >= MAX_COLLECTED_DATA_ENTRIES
-        && let Some(drop_key) = session.extras.collected_data.keys().next().cloned()
-    {
-        session.extras.collected_data.remove(&drop_key);
-    }
-    session.extras.collected_data.insert(
+    insert_collected_entry(
+        &mut session.extras,
         collected_key(data_type, request_id),
         BidiCollectedBody {
             collector_ids,
@@ -1154,9 +1037,9 @@ pub(super) async fn handle_add_data_collector(hub: &BidiHub, sid: &str, params: 
                 user_contexts,
             },
         );
+        ACTIVE_COLLECTOR_COUNT.fetch_add(1, Ordering::AcqRel);
         id
     };
-    ACTIVE_COLLECTOR_COUNT.fetch_add(1, Ordering::Relaxed);
     register_hub_weak(hub);
     Ok(json!({ "collector": id }))
 }
@@ -1178,7 +1061,8 @@ pub(super) async fn handle_remove_data_collector(
                 "unknown collector: {collector_id}"
             )));
         }
-        sess.extras.collected_data.retain(|_, entry| {
+        decrement_active_collectors(1);
+        retain_collected_data(&mut sess.extras, |entry| {
             entry.collector_ids.retain(|c| c != collector_id);
             !entry.collector_ids.is_empty()
         });
@@ -1186,9 +1070,6 @@ pub(super) async fn handle_remove_data_collector(
     if let Ok(mut st) = collector_aux().lock() {
         st.collector_created_seq.remove(collector_id);
     }
-    let _ = ACTIVE_COLLECTOR_COUNT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-        Some(n.saturating_sub(1))
-    });
     Ok(json!({}))
 }
 
@@ -1291,7 +1172,7 @@ pub(super) async fn handle_get_data(hub: &BidiHub, sid: &str, params: &Value) ->
     if disown && let Some(cid) = collector {
         entry.collector_ids.retain(|c| c != cid);
         if entry.collector_ids.is_empty() {
-            sess.extras.collected_data.remove(&key);
+            remove_collected_entry(&mut sess.extras, &key);
         }
     }
     Ok(json!({ "bytes": bytes_val }))
@@ -1326,7 +1207,7 @@ pub(super) async fn handle_disown_data(hub: &BidiHub, sid: &str, params: &Value)
         )));
     }
     if entry.collector_ids.is_empty() {
-        sess.extras.collected_data.remove(&key);
+        remove_collected_entry(&mut sess.extras, &key);
     }
     Ok(json!({}))
 }

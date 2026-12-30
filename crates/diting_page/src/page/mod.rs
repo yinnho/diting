@@ -185,6 +185,12 @@ pub(super) struct BusyMark {
     pub(super) exempt_elapsed: tokio::time::Duration,
 }
 
+/// Callback invoked inside [`Page::init_js`] immediately after a fresh
+/// `JsRuntime` is constructed and before any document scripts execute, so
+/// callers (e.g. session actors) can publish the new isolate interrupt handle
+/// before inline `<script>` tags run.
+pub type IsolateReadyHook = Arc<dyn Fn(&mut JsRuntime) + Send + Sync>;
+
 /// Origin-gated Web Storage seed applied inside [`Page::init_js`] before the
 /// document's own scripts run (session revive, account restore, and
 /// `session_create { storage }`).
@@ -522,6 +528,9 @@ pub struct Page {
     /// latest navigation commit (capped at 32 MiB) so `/fetch` can extract
     /// document text directly without issuing a duplicate HTTP GET.
     pub(super) last_document_binary_body: Option<Vec<u8>>,
+    /// Optional host hook invoked inside [`Page::init_js`] immediately after a
+    /// fresh `JsRuntime` is mounted and before any page `<script>` executes.
+    pub(super) on_isolate_ready: Option<IsolateReadyHook>,
 }
 
 impl Page {
@@ -619,7 +628,15 @@ impl Page {
             prefetched_document: None,
             abort_on_cn_geo_redirect: false,
             last_document_binary_body: None,
+            on_isolate_ready: None,
         }
+    }
+
+    /// Register a hook invoked inside [`Page::init_js`] immediately after a
+    /// fresh `JsRuntime` is created and before any inline/external `<script>`
+    /// tags execute.
+    pub fn set_on_isolate_ready(&mut self, hook: Option<IsolateReadyHook>) {
+        self.on_isolate_ready = hook;
     }
 
     /// Arm pre-parse abort when a direct/auto main-document navigation HTTP-

@@ -35,9 +35,9 @@ use crate::ws_upgrade::{Message, WebSocket, WebSocketUpgrade};
 
 use envelope::{BidiError, BidiOut, BidiSocketDispatcher, err_frame, ok_frame, parse_frame};
 pub(crate) use hub::BidiHub;
-use hub::{BidiClient, BidiHubState};
+use hub::{BIDI_OUTBOX_CAPACITY, BidiClient, BidiClientPermit, BidiHubState};
 
-const MAX_BIDI_CLIENTS: usize = 256;
+pub(crate) const MAX_BIDI_CLIENTS: usize = 256;
 const MAX_BIDI_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BIDI_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -49,24 +49,25 @@ pub(crate) fn routes_with_webdriver() -> Router {
     crate::webdriver::routes_with_bidi(bidi_hub)
 }
 
-fn total_bidi_clients(state: &BidiHubState) -> usize {
-    state.sessions.values().map(|s| s.clients.len()).sum()
-}
-
 /// `GET /session`: standalone W3C WebDriver BiDi WebSocket endpoint.
 /// The client sends `session.status` / `session.new` over the socket.
 pub(crate) async fn ws_standalone(
     Extension(hub): Extension<BidiHub>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if total_bidi_clients(&*hub.lock().await) >= MAX_BIDI_CLIENTS {
+    let permit = {
+        let guard = hub.lock().await;
+        BidiClientPermit::try_acquire(&guard, MAX_BIDI_CLIENTS)
+    };
+    let Some(permit) = permit else {
         return (StatusCode::SERVICE_UNAVAILABLE, "too many BiDi clients").into_response();
-    }
+    };
     ws.max_message_size(MAX_BIDI_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_BIDI_WS_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
+            let _permit = permit;
             let client_id = hub.lock().await.alloc_client_id();
-            let (outbox, inbox) = mpsc::unbounded_channel();
+            let (outbox, inbox) = mpsc::channel(BIDI_OUTBOX_CAPACITY);
             let socket_sid = Arc::new(RwLock::new(None));
             run_bidi_socket(hub, socket, client_id, socket_sid, outbox, inbox).await;
         })
@@ -83,24 +84,23 @@ pub(crate) async fn ws_session(
         let guard = hub.lock().await;
         if !guard.sessions.contains_key(&sid) {
             Err((StatusCode::NOT_FOUND, "unknown BiDi session"))
-        } else if total_bidi_clients(&guard) >= MAX_BIDI_CLIENTS {
-            Err((StatusCode::SERVICE_UNAVAILABLE, "too many BiDi clients"))
         } else {
-            Ok(())
+            BidiClientPermit::try_acquire(&guard, MAX_BIDI_CLIENTS)
+                .ok_or((StatusCode::SERVICE_UNAVAILABLE, "too many BiDi clients"))
         }
     };
-    if let Err(resp) = check {
-        return resp.into_response();
-    }
+    let permit = match check {
+        Ok(permit) => permit,
+        Err(resp) => return resp.into_response(),
+    };
     ws.max_message_size(MAX_BIDI_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_BIDI_WS_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            let (outbox, inbox) = mpsc::unbounded_channel();
+            let _permit = permit;
+            let (outbox, inbox) = mpsc::channel(BIDI_OUTBOX_CAPACITY);
             let attached = {
                 let mut guard = hub.lock().await;
-                if total_bidi_clients(&guard) >= MAX_BIDI_CLIENTS
-                    || !guard.sessions.contains_key(&sid)
-                {
+                if !guard.sessions.contains_key(&sid) {
                     None
                 } else {
                     let cid = guard.alloc_client_id();
@@ -131,8 +131,8 @@ async fn run_bidi_socket(
     mut socket: WebSocket,
     client_id: u64,
     socket_sid: Arc<RwLock<Option<String>>>,
-    outbox: mpsc::UnboundedSender<String>,
-    mut inbox: mpsc::UnboundedReceiver<String>,
+    outbox: mpsc::Sender<String>,
+    mut inbox: mpsc::Receiver<String>,
 ) {
     let (results_tx, mut results_rx) = mpsc::channel::<BidiOut>(1024);
     let mut dispatcher = BidiSocketDispatcher::default();
@@ -190,9 +190,11 @@ async fn run_bidi_socket(
         }
     }
 
-    // Detach client from its session; standalone sessions tear down on last WS close,
-    // while Classic-upgraded sessions stay alive until Classic DELETE /session/:sid or session.end.
-    let sid_opt = socket_sid.read().await.clone();
+    // Close `inbox` BEFORE acquiring `socket_sid.write()` so any concurrent
+    // `session.new` either observes `outbox.is_closed() == true` and rolls back
+    // immediately, or has already published its `sid` for teardown here (P1-12).
+    drop(inbox);
+    let sid_opt = socket_sid.write().await.take();
     if let Some(sid) = sid_opt {
         let should_teardown = {
             let mut guard = hub.lock().await;
@@ -214,7 +216,7 @@ pub(crate) async fn dispatch(
     hub: BidiHub,
     client_id: u64,
     socket_sid: Arc<RwLock<Option<String>>>,
-    outbox: mpsc::UnboundedSender<String>,
+    outbox: mpsc::Sender<String>,
     text: &str,
 ) -> BidiOut {
     let frame = match parse_frame(text) {

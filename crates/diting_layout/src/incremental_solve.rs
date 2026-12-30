@@ -33,10 +33,11 @@ use crate::incremental_solve_helpers::{
     compute_style_overrides, detect_oof_child_toggles, exceeds_mass_active_dirty_budget,
     find_icb_oof_insert_idx, find_oof_cb_dom, find_strict_ancestor_in, hydrate_subtree_imgs,
     is_descendant_of_single, is_valid_splice_root, local_floats_overlap_later_bfc,
-    mark_taffy_ancestors, node_is_incremental_safe, oof_slot_swaps_preserve_cb_order,
-    partition_raw_dirty_nodes, prune_nested_splice_roots, purge_taffy_subtree_side_maps,
-    run_incremental_taffy_solve, splice_ancestry_isolated, taffy_ancestor_matches,
-    validate_and_collect_splice_doms,
+    mark_paint_dirty_taffy, mark_taffy_ancestors, node_is_incremental_safe,
+    oof_slot_swaps_preserve_cb_order, partition_raw_dirty_nodes,
+    propagate_transformed_subtree_doms, prune_nested_splice_roots, purge_taffy_subtree_side_maps,
+    run_incremental_taffy_solve, snapshot_paint_dirty_xfs, splice_ancestry_isolated,
+    taffy_ancestor_matches, validate_and_collect_splice_doms,
 };
 use crate::layout_collect::{SubtreeCollectCache, layout_collect_geometry_incremental_shared};
 use crate::layout_solve::{
@@ -221,10 +222,6 @@ impl PersistentLayoutSession {
             self.style_tree.pseudo_nodes(),
             &self.dom_to_taffy,
             revs,
-            self.last_used_incremental_solve,
-            self.last_size_changed,
-            &self.last_override_dirty_doms,
-            &self.last_override_removed_doms,
         );
         self.cached_overrides.as_map()
     }
@@ -369,20 +366,15 @@ impl PersistentLayoutSession {
                 self.pending_dirty_paint.iter().copied().collect();
             let solved = self.solved.as_ref().expect("checked Some above");
             let mut dirty_taffy: FxHashSet<diting_taffy::tree::NodeId> = FxHashSet::default();
-            for &dom_id in &paint_dirty_set {
-                self.last_override_dirty_doms.push(dom_id);
-                if let Some(&t) = self.dom_to_taffy.get(&dom_id) {
-                    mark_taffy_ancestors(&solved.taffy_tree, t, &mut dirty_taffy);
-                } else if let Some(kids) = solved.flattened.get(&dom_id) {
-                    for &k in kids {
-                        mark_taffy_ancestors(&solved.taffy_tree, k, &mut dirty_taffy);
-                    }
-                } else if let Some(t) = composed_parent_of(tree, dom_id)
-                    .and_then(|p| self.dom_to_taffy.get(&p).copied())
-                {
-                    mark_taffy_ancestors(&solved.taffy_tree, t, &mut dirty_taffy);
-                }
-            }
+            mark_paint_dirty_taffy(
+                tree,
+                solved,
+                &self.dom_to_taffy,
+                &paint_dirty_set,
+                &mut dirty_taffy,
+                Some(&mut self.last_override_dirty_doms),
+                true,
+            );
             self.collect_into_output(
                 tree,
                 fonts,
@@ -392,6 +384,12 @@ impl PersistentLayoutSession {
                 &[],
                 &[],
                 Some(&[]),
+                true,
+            );
+            self.cached_overrides.record_incremental(
+                &self.last_override_dirty_doms,
+                &self.last_override_removed_doms,
+                false,
             );
             self.clear_pending_deltas();
             self.last_style_rev = style_rev;
@@ -420,6 +418,11 @@ impl PersistentLayoutSession {
                 root_anchor,
             )
         {
+            self.cached_overrides.record_incremental(
+                &self.last_override_dirty_doms,
+                &self.last_override_removed_doms,
+                self.last_size_changed,
+            );
             tree.clear_dirty_subtree(root_anchor, DIRTY_LAYOUT_MASK);
             self.clear_pending_deltas();
             self.last_style_rev = style_rev;
@@ -440,6 +443,7 @@ impl PersistentLayoutSession {
             base_url,
             root_id,
         );
+        self.cached_overrides.mark_full_resync();
         tree.clear_dirty_subtree(root_anchor, DIRTY_LAYOUT_MASK);
         self.clear_pending_deltas();
         self.last_dom_tree_id = dom_tree_id;
@@ -473,7 +477,13 @@ impl PersistentLayoutSession {
         removed: &[NodeId],
         newly_flattened: &[NodeId],
         candidate_stale_doms: Option<&[NodeId]>,
+        propagate_transforms: bool,
     ) {
+        let prev_xfs = if propagate_transforms {
+            snapshot_paint_dirty_xfs(paint_dirty, &self.output.local_geom)
+        } else {
+            Vec::new()
+        };
         let solved = self.solved.as_ref().expect("solved present");
         let d2t = candidate_stale_doms.map(|_| &self.dom_to_taffy);
         let ink = layout_collect_geometry_incremental_shared(
@@ -496,6 +506,16 @@ impl PersistentLayoutSession {
             &mut self.output.dirty_visual_rects,
         );
         self.output.text_ink_extent = ink;
+        if !prev_xfs.is_empty() {
+            propagate_transformed_subtree_doms(
+                &prev_xfs,
+                solved,
+                &self.dom_to_taffy,
+                &self.collect_cache,
+                &self.output.local_geom,
+                &mut self.last_override_dirty_doms,
+            );
+        }
     }
 
     fn try_incremental_solve(
@@ -561,16 +581,15 @@ impl PersistentLayoutSession {
             let paint_dirty_set: FxHashSet<NodeId> =
                 self.pending_dirty_paint.iter().copied().collect();
             let mut dirty_taffy: FxHashSet<diting_taffy::tree::NodeId> = FxHashSet::default();
-            for &dom_id in &paint_dirty_set {
-                self.last_override_dirty_doms.push(dom_id);
-                if let Some(&t) = self.dom_to_taffy.get(&dom_id) {
-                    mark_taffy_ancestors(&solved.taffy_tree, t, &mut dirty_taffy);
-                } else if let Some(kids) = solved.flattened.get(&dom_id) {
-                    for &k in kids {
-                        mark_taffy_ancestors(&solved.taffy_tree, k, &mut dirty_taffy);
-                    }
-                }
-            }
+            mark_paint_dirty_taffy(
+                tree,
+                solved,
+                &self.dom_to_taffy,
+                &paint_dirty_set,
+                &mut dirty_taffy,
+                Some(&mut self.last_override_dirty_doms),
+                true,
+            );
             self.last_override_removed_doms
                 .extend_from_slice(&pending_removed);
             if dirty_taffy.is_empty() {
@@ -589,6 +608,7 @@ impl PersistentLayoutSession {
                     &pending_removed,
                     &[],
                     Some(&[]),
+                    true,
                 );
             }
             for svg_root in svg_visual_roots {
@@ -1363,15 +1383,15 @@ impl PersistentLayoutSession {
         }
 
         let paint_dirty_set: FxHashSet<NodeId> = self.pending_dirty_paint.iter().copied().collect();
-        for &dom_id in &paint_dirty_set {
-            if let Some(&tnid) = self.dom_to_taffy.get(&dom_id) {
-                mark_taffy_ancestors(&solved_mut.taffy_tree, tnid, &mut dirty_taffy);
-            } else if let Some(kids) = solved_mut.flattened.get(&dom_id) {
-                for &k in kids {
-                    mark_taffy_ancestors(&solved_mut.taffy_tree, k, &mut dirty_taffy);
-                }
-            }
-        }
+        mark_paint_dirty_taffy(
+            tree,
+            solved_mut,
+            &self.dom_to_taffy,
+            &paint_dirty_set,
+            &mut dirty_taffy,
+            None,
+            false,
+        );
         for &t in &dirty_taffy {
             if let Some(&d) = solved_mut.node_map.get(&t) {
                 self.last_override_dirty_doms.push(d);
@@ -1397,6 +1417,7 @@ impl PersistentLayoutSession {
             &pending_removed,
             &newly_flattened,
             Some(&stale_cands),
+            !any_size_changed,
         );
         for svg_root in svg_visual_roots {
             if let Some(&r) = self.output.rects.get(&svg_root)
@@ -1449,6 +1470,7 @@ impl PersistentLayoutSession {
             &removed,
             &[],
             None,
+            false,
         );
     }
 }
@@ -3844,5 +3866,584 @@ mod tests {
                 "inserting a card with <img> must stay incremental"
             );
         });
+    }
+
+    #[test]
+    fn p1_26_toggle_transform_backdrop_filter_reparents_oof_fixed_descendant() {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="wrap" style="margin-top:80px;margin-left:60px;width:200px;height:200px;">
+                <div id="fixed" style="position:fixed;top:10px;left:15px;width:40px;height:20px;"></div>
+            </div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let wrap = tree.get_element_by_id("wrap").unwrap();
+        let fixed = tree.get_element_by_id("fixed").unwrap();
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full("", vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        let mut sess = PersistentLayoutSession::new(None);
+
+        let base_style = "margin-top:80px;margin-left:60px;width:200px;height:200px;";
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(2601),
+            "fixed-cold",
+        );
+        let r0 = sess.output().rects[&fixed];
+        assert!(
+            (r0.x - 15.0).abs() < 0.5 && (r0.y - 10.0).abs() < 0.5,
+            "got {r0:?}"
+        );
+
+        // 1) Toggle `transform`: fixed descendant re-parents under `#wrap` (+ transform).
+        tree.set_attribute_noted(
+            wrap,
+            "style",
+            &format!("{base_style}transform:translateX(5px);"),
+        );
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(2601),
+            "fixed-tf-on",
+        );
+        let r1 = sess.output().rects[&fixed];
+        assert!(
+            (r1.x - 80.0).abs() < 0.5 && (r1.y - 90.0).abs() < 0.5,
+            "got {r1:?}"
+        );
+
+        tree.set_attribute_noted(wrap, "style", base_style);
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(2601),
+            "fixed-tf-off",
+        );
+        let r2 = sess.output().rects[&fixed];
+        assert!(
+            (r2.x - 15.0).abs() < 0.5 && (r2.y - 10.0).abs() < 0.5,
+            "got {r2:?}"
+        );
+
+        // 2) Toggle `backdrop-filter`: fixed descendant re-parents under `#wrap`.
+        tree.set_attribute_noted(
+            wrap,
+            "style",
+            &format!("{base_style}backdrop-filter:blur(4px);"),
+        );
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(2601),
+            "fixed-bd-on",
+        );
+        let r3 = sess.output().rects[&fixed];
+        assert!(
+            (r3.x - 75.0).abs() < 0.5 && (r3.y - 90.0).abs() < 0.5,
+            "got {r3:?}"
+        );
+
+        tree.set_attribute_noted(wrap, "style", base_style);
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(2601),
+            "fixed-bd-off",
+        );
+        let r4 = sess.output().rects[&fixed];
+        assert!(
+            (r4.x - 15.0).abs() < 0.5 && (r4.y - 10.0).abs() < 0.5,
+            "got {r4:?}"
+        );
+
+        // 3) Toggle `filter`: fixed descendant re-parents under `#wrap`.
+        tree.set_attribute_noted(wrap, "style", &format!("{base_style}filter:blur(2px);"));
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(2601),
+            "fixed-flt-on",
+        );
+        let r5 = sess.output().rects[&fixed];
+        assert!(
+            (r5.x - 75.0).abs() < 0.5 && (r5.y - 90.0).abs() < 0.5,
+            "got {r5:?}"
+        );
+
+        tree.set_attribute_noted(wrap, "style", base_style);
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(2601),
+            "fixed-flt-off",
+        );
+        let r6 = sess.output().rects[&fixed];
+        assert!(
+            (r6.x - 15.0).abs() < 0.5 && (r6.y - 10.0).abs() < 0.5,
+            "got {r6:?}"
+        );
+    }
+
+    #[test]
+    fn p1_26_transform_and_origin_change_updates_descendants_in_patch_packed_maps() {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="parent" style="width:100px;height:100px;transform:translateX(10px);">
+                <div id="child" style="width:40px;height:20px;"><span id="inline">hi</span></div>
+            </div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let parent = tree.get_element_by_id("parent").unwrap();
+        let child = tree.get_element_by_id("child").unwrap();
+        let inline = tree.get_element_by_id("inline").unwrap();
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full("", vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        let mut sess = PersistentLayoutSession::new(None);
+
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(2602));
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        let mut rmap: HashMap<NodeId, [f32; 4]> = sess
+            .output()
+            .rects
+            .iter()
+            .map(|(&k, r)| (k, [r.x, r.y, r.width, r.height]))
+            .collect();
+        let mut lmap: HashMap<NodeId, ([f32; 4], [f32; 6])> = sess
+            .output()
+            .local_geom
+            .iter()
+            .map(|(&k, &(r, xf))| (k, ([r.x, r.y, r.width, r.height], xf)))
+            .collect();
+        assert!((rmap[&child][0] - 10.0).abs() < 0.5);
+
+        let patch_and_assert = |sess: &PersistentLayoutSession,
+                                rmap: &mut HashMap<NodeId, [f32; 4]>,
+                                lmap: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
+                                label: &str| {
+            let (dirty_doms, removed_doms) = sess.last_dirty_output_doms();
+            sess.output()
+                .patch_packed_maps(dirty_doms, removed_doms, rmap, lmap);
+            for (name, id) in [("parent", parent), ("child", child), ("inline", inline)] {
+                let want = sess.output().rects[&id];
+                assert_eq!(
+                    rmap[&id],
+                    [want.x, want.y, want.width, want.height],
+                    "[{label}] stale packed rect for {name}"
+                );
+            }
+            let (want_lr, want_xf) = sess.output().local_geom[&child];
+            assert_eq!(
+                lmap[&child],
+                (
+                    [want_lr.x, want_lr.y, want_lr.width, want_lr.height],
+                    want_xf
+                ),
+                "[{label}] stale packed local_geom for child"
+            );
+        };
+
+        // Paint-only transform change: must propagate to child + flattened inline in packed maps.
+        tree.set_attribute_noted(
+            parent,
+            "style",
+            "width:100px;height:100px;transform:translateX(60px);",
+        );
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(2602));
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        assert!(sess.last_used_incremental_solve());
+        assert!(!sess.last_size_changed());
+        patch_and_assert(&sess, &mut rmap, &mut lmap, "translate-60");
+        assert!((rmap[&child][0] - 60.0).abs() < 0.5);
+        assert!((rmap[&inline][0] - 60.0).abs() < 0.5);
+
+        // Paint-only transform-origin change with scale(2): must propagate to descendants.
+        tree.set_attribute_noted(
+            parent,
+            "style",
+            "width:100px;height:100px;transform:scale(2);transform-origin:0 0;",
+        );
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(2602));
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        assert!(sess.last_used_incremental_solve());
+        patch_and_assert(&sess, &mut rmap, &mut lmap, "scale-origin-0");
+        let child_x_origin0 = rmap[&child][0];
+
+        tree.set_attribute_noted(
+            parent,
+            "style",
+            "width:100px;height:100px;transform:scale(2);transform-origin:100% 100%;",
+        );
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(2602));
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        assert!(sess.last_used_incremental_solve());
+        patch_and_assert(&sess, &mut rmap, &mut lmap, "scale-origin-100");
+        assert!(
+            (rmap[&child][0] - child_x_origin0).abs() > 10.0,
+            "transform-origin change must move descendant rect"
+        );
+
+        // Paint-only `transform: X -> none` under `will-change: transform`: stays paint-only and updates descendants!
+        tree.set_attribute_noted(
+            parent,
+            "style",
+            "width:100px;height:100px;will-change:transform;transform:translateX(40px);",
+        );
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(2602));
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        rmap = sess
+            .output()
+            .rects
+            .iter()
+            .map(|(&k, r)| (k, [r.x, r.y, r.width, r.height]))
+            .collect();
+        lmap = sess
+            .output()
+            .local_geom
+            .iter()
+            .map(|(&k, &(r, xf))| (k, ([r.x, r.y, r.width, r.height], xf)))
+            .collect();
+        assert!((rmap[&child][0] - 40.0).abs() < 0.5);
+
+        tree.set_attribute_noted(
+            parent,
+            "style",
+            "width:100px;height:100px;will-change:transform;transform:none;",
+        );
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(2602));
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        assert!(sess.last_used_incremental_solve());
+        assert!(!sess.last_size_changed());
+        patch_and_assert(&sess, &mut rmap, &mut lmap, "will-change-tf-none");
+        assert!(rmap[&child][0].abs() < 0.5);
+    }
+
+    #[test]
+    fn p1_26_pseudo_before_transform_change_updates_pseudo_hit() {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="host" class="a"></div>
+            <div id="sib" style="width:40px;height:20px;color:red">s</div>
+        </body></html>"#;
+        let css = r#"
+            #host { width: 100px; height: 40px; }
+            #host::before { content: ""; display: block; width: 20px; height: 20px; }
+            #host.a::before { transform: translateX(10px); }
+            #host.b::before { transform: translateX(50px); }
+        "#;
+        let tree = parse_html(html);
+        let host = tree.get_element_by_id("host").unwrap();
+        let sib = tree.get_element_by_id("sib").unwrap();
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        let mut sess = PersistentLayoutSession::new(None);
+
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(2603),
+            "pseudo-cold",
+        );
+        let hit0 = sess
+            .solved_geometry()
+            .unwrap()
+            .pseudo_hits()
+            .into_iter()
+            .find(|h| h.host == host && h.before)
+            .expect("before PseudoHit present");
+        assert!((hit0.rect.x - 10.0).abs() < 0.5, "got {hit0:?}");
+
+        // Paint-only transform change on `::before`: must invalidate TextLeaf::Pseudo in SubtreeCollectCache.
+        tree.set_attribute_noted(host, "class", "b");
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(2603),
+            "pseudo-tf-50",
+        );
+        assert!(sess.last_used_incremental_solve());
+        assert!(sess.last_skipped_harvest());
+        let hit1 = sess
+            .solved_geometry()
+            .unwrap()
+            .pseudo_hits()
+            .into_iter()
+            .find(|h| h.host == host && h.before)
+            .expect("updated before PseudoHit present");
+        assert!(
+            (hit1.rect.x - 50.0).abs() < 0.5,
+            "expected x=50, got {hit1:?}"
+        );
+
+        // Unrelated sibling paint edit: SubtreeCollectCache replay must keep x=50 (not stale 10).
+        tree.set_attribute_noted(sib, "style", "width:40px;height:20px;color:blue");
+        assert_matches_cold(
+            &mut sess,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(2603),
+            "pseudo-sib-replay",
+        );
+        let hit2 = sess
+            .solved_geometry()
+            .unwrap()
+            .pseudo_hits()
+            .into_iter()
+            .find(|h| h.host == host && h.before)
+            .expect("replayed before PseudoHit present");
+        assert!(
+            (hit2.rect.x - 50.0).abs() < 0.5,
+            "replayed x must stay 50, got {hit2:?}"
+        );
+    }
+
+    #[test]
+    fn p1_29_sync_style_overrides_retains_dirty_updates_across_clean_noop_frame() {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="host" class="a"></div>
+        </body></html>"#;
+        let css = r#"
+            #host { width: 100px; height: 40px; }
+            #host::before { content: ""; display: block; width: 120px; height: 20px; color: rgb(1, 2, 3); }
+            #host.b::before { color: rgb(200, 10, 20); }
+        "#;
+        let tree = parse_html(html);
+        let host = tree.get_element_by_id("host").unwrap();
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        let mut sess = PersistentLayoutSession::new(None);
+
+        // Frame 0 (cold): warm cached_overrides.
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(2901));
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        let ov0 = sess.sync_style_overrides().clone();
+        assert_eq!(
+            ov0[&host]
+                .pseudos
+                .as_deref()
+                .and_then(|p| p.before.as_ref())
+                .and_then(|b| b.color),
+            Some(diting_css::Color(1, 2, 3, 255))
+        );
+
+        // Frame 1 (dirty paint-only on pseudo host): intentionally SKIP `sync_style_overrides()`.
+        tree.set_attribute_noted(host, "class", "b");
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(2901));
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        assert!(sess.last_used_incremental_solve());
+
+        // Frame 2 (clean no-op): clears `last_dirty_output_doms()`, MUST NOT wipe pending overrides.
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(2901));
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        assert!(sess.last_dirty_output_doms().0.is_empty());
+
+        // Now `sync_style_overrides()` must still apply Frame 1's update!
+        let ov_after = sess.sync_style_overrides().clone();
+        let fresh = sess.style_overrides();
+        assert_eq!(ov_after.len(), fresh.len());
+        assert_eq!(ov_after.get(&host), fresh.get(&host));
+        assert_eq!(
+            ov_after[&host]
+                .pseudos
+                .as_deref()
+                .and_then(|p| p.before.as_ref())
+                .and_then(|b| b.color),
+            Some(diting_css::Color(200, 10, 20, 255))
+        );
+    }
+
+    #[test]
+    fn p1_30_pure_svg_descendant_attr_mutation_emits_dirty_visual_rects_without_style_dirty() {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <svg id="s" width="200" height="100" style="display:block">
+                <path id="p" d="M 0 0 L 10 10" />
+                <rect id="r" x="0" y="0" width="20" height="20" fill="red" />
+            </svg>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let svg = tree.get_element_by_id("s").unwrap();
+        let path = tree.get_element_by_id("p").unwrap();
+        let rect = tree.get_element_by_id("r").unwrap();
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full("", vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        let mut sess = PersistentLayoutSession::new(None);
+
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(3001));
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        let style_rev0 = sess.style_tree().style_revision;
+        let svg_rect = sess.output().rects[&svg];
+        assert!(svg_rect.width > 0.0 && svg_rect.height > 0.0);
+
+        // Pure `<path d="...">` mutation (no structural DOM edit!).
+        let _ = tree.set_attribute_fast(path, "d", "M 0 0 L 80 40", false, false);
+        assert_eq!(
+            tree.dirty_bits(path) & diting_dom::tree::DIRTY_STYLE_MASK,
+            0,
+            "SVG `d` mutation must not stamp style dirty bits"
+        );
+        assert_ne!(
+            tree.dirty_bits(path) & diting_dom::tree::DIRTY_LAYOUT_SELF,
+            0,
+            "SVG `d` mutation must stamp DIRTY_LAYOUT_SELF for repaint"
+        );
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(3001));
+        assert_eq!(sess.style_tree().style_revision, style_rev0);
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        assert!(sess.last_used_incremental_solve());
+        assert!(sess.last_skipped_harvest());
+        assert!(
+            sess.output().dirty_visual_rects.contains(&svg_rect),
+            "pure SVG `<path d>` edit must emit enclosing <svg> dirty_visual_rect"
+        );
+
+        // Pure `<rect fill="...">` mutation must also emit enclosing <svg> dirty_visual_rect.
+        let _ = tree.set_attribute_fast(rect, "fill", "blue", false, false);
+        assert_eq!(
+            tree.dirty_bits(rect) & diting_dom::tree::DIRTY_STYLE_MASK,
+            0
+        );
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(3001));
+        assert_eq!(sess.style_tree().style_revision, style_rev0);
+        sess.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            ImageDecodeMode::DimensionsOnly,
+        );
+        assert!(sess.last_used_incremental_solve());
+        assert!(sess.last_skipped_harvest());
+        assert!(
+            sess.output().dirty_visual_rects.contains(&svg_rect),
+            "pure SVG `<rect fill>` edit must emit enclosing <svg> dirty_visual_rect"
+        );
     }
 }

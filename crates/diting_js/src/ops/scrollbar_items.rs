@@ -1497,7 +1497,7 @@ mod tests {
             .iframe_layout_cache
             .borrow()
             .as_ref()
-            .map(|(_, _, _, _, hp, _, run)| (*hp, run.2.len()))
+            .map(|(_, _, _, _, hp, _, run, _)| (*hp, run.2.len()))
             .expect("iframe_layout_cache should hold incremental marker");
         assert!(
             !has_paint,

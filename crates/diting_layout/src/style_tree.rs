@@ -979,7 +979,14 @@ impl StyleTree {
 
                 let (inherited_changed, non_inh_changed) = match (&existing_cs, &existing_meta) {
                     (Some(old_cs), Some(old_meta)) => {
-                        let any_diff = if old_meta.layout_hash != new_layout_hash
+                        let any_diff = if (old_meta.layout_hash != new_layout_hash
+                            && !crate::style_tree_hash::is_pure_childless_fixed_cb_toggle(
+                                tree,
+                                has_shadows,
+                                frame.nid,
+                                old_cs,
+                                &cs,
+                            ))
                             || (is_checkable
                                 && old_meta.attr_rev != live_attr_rev
                                 && (bits & DIRTY_LAYOUT_MASK) != 0)
@@ -1131,7 +1138,9 @@ impl StyleTree {
                                 || !share_cache.can_use_inherit_face(
                                     rules,
                                     storage_for_pseudo.get_normal(cid.index()),
-                                    None,
+                                    parent_has_var_inh
+                                        .then(|| cn.get_attribute("style"))
+                                        .flatten(),
                                     parent_has_var_inh,
                                 );
                             if uses_non_inh {
@@ -2373,5 +2382,124 @@ mod tests {
         for (nid, expected) in &oracle2 {
             assert_eq!(st.styles()[nid].as_ref(), expected);
         }
+    }
+
+    #[test]
+    fn p1_27_inherited_fields_eq_verifies_exact_custom_props_above_32_entries() {
+        let mut base_map = std::collections::HashMap::new();
+        for i in 0..40 {
+            base_map.insert(format!("--v{i}"), Some(format!("val-{i}")));
+        }
+        let cp_a = diting_css::CustomProps::new().with_overlay(base_map.clone());
+        let cp_b = diting_css::CustomProps::new().with_overlay(base_map);
+        assert!(!cp_a.ptr_eq(&cp_b));
+        assert_eq!(cp_a.len(), 40);
+
+        let a = ComputedStyle {
+            custom: cp_a.clone(),
+            ..ComputedStyle::default()
+        };
+        let b = ComputedStyle {
+            custom: cp_b,
+            ..ComputedStyle::default()
+        };
+        assert!(crate::style_tree_hash::inherited_fields_eq(&a, &b));
+
+        let mut delta = std::collections::HashMap::new();
+        delta.insert("--v39".to_string(), Some("changed".to_string()));
+        let cp_c = cp_a.with_overlay(delta);
+        assert_eq!(cp_c.len(), 40);
+        let c = ComputedStyle {
+            custom: cp_c,
+            ..ComputedStyle::default()
+        };
+        assert!(!crate::style_tree_hash::inherited_fields_eq(&a, &c));
+    }
+
+    #[test]
+    fn p1_28_style_tree_dynamic_pseudo_activation_preserves_cold_rules() {
+        let tree = parse_html("<html><body><div id='b' class='box'>x</div></body></html>");
+        let b = tree.get_element_by_id("b").unwrap();
+        let vp = (800.0, 600.0);
+        let css = ".box::before { color: rgb(255, 0, 0); } .box.active::before { content: 'hi'; }";
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let mut st = StyleTree::new(None);
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(2801));
+        assert!(st.styles()[&b].pseudos.is_none());
+
+        tree.set_attribute_noted(b, "class", "box active");
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(2801));
+        let before = st.styles()[&b]
+            .pseudos
+            .as_deref()
+            .and_then(|p| p.before.as_ref())
+            .expect("StyleTree incremental activation must generate ::before");
+        assert_eq!(before.content_resolved.as_deref(), Some("hi"));
+        assert_eq!(before.color, Some(diting_css::Color(255, 0, 0, 255)));
+    }
+
+    #[test]
+    fn p1_32_inline_var_inherit_and_uppercase_var_recompute_on_parent_change() {
+        // `--part: "inherit"` + `ident(var(--part))` resolves to the CSS-wide
+        // `inherit` keyword without `"inherit"` appearing in the child's own
+        // inline `style` attribute, exercising both `style_tree.rs` inline-style
+        // forwarding (`parent_has_var_inh`) and case-insensitive `VAR(` matching.
+        let html = r#"<!doctype html><html><body>
+            <div id="p1" style="--part: 'inherit'; background-color: rgb(255, 0, 0);">
+                <div id="c1" style="background-color: ident(var(--part));"></div>
+                <div id="c2" style="background-color: ident(VAR(--part));"></div>
+                <div id="c3" style="background-color: ident(Var(--part));"></div>
+            </div>
+            <div id="p2" style="--part: 'inherit'; background-color: rgb(0, 0, 255);">
+                <div id="c4" style="background-color: ident(VAR(--part));"></div>
+            </div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let p1 = tree.get_element_by_id("p1").unwrap();
+        let c1 = tree.get_element_by_id("c1").unwrap();
+        let c2 = tree.get_element_by_id("c2").unwrap();
+        let c3 = tree.get_element_by_id("c3").unwrap();
+        let c4 = tree.get_element_by_id("c4").unwrap();
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full("", vp, CssMediaType::Screen, &Default::default());
+        let mut st = StyleTree::new(None);
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(3201));
+
+        let red = Some(diting_css::Color(255, 0, 0, 255));
+        let blue = Some(diting_css::Color(0, 0, 255, 255));
+        let green = Some(diting_css::Color(0, 255, 0, 255));
+        assert_eq!(st.styles()[&c1].background_color, red);
+        assert_eq!(st.styles()[&c2].background_color, red);
+        assert_eq!(st.styles()[&c3].background_color, red);
+        // c4 under p2 must NOT wrongly share c2's inherit face despite uppercase VAR(--part).
+        assert_eq!(st.styles()[&c4].background_color, blue);
+
+        // Mutate non-inherited `background-color` on `#p1`: all three children
+        // (`var(...)`, `VAR(...)`, `Var(...)`) must recompute incrementally!
+        tree.set_attribute_noted(
+            p1,
+            "style",
+            "--part: 'inherit'; background-color: rgb(0, 255, 0);",
+        );
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(3201));
+        assert!(!st.full_rebuild_last_sync);
+        assert_eq!(st.styles()[&c1].background_color, green);
+        assert_eq!(st.styles()[&c2].background_color, green);
+        assert_eq!(st.styles()[&c3].background_color, green);
+        assert_eq!(st.styles()[&c4].background_color, blue);
+
+        let oracle = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, None);
+        for id in [c1, c2, c3, c4] {
+            assert_eq!(st.styles()[&id].as_ref(), &oracle[&id]);
+        }
+
+        // Direct unit check for `can_use_inherit_face` case-insensitive `var(`.
+        let mut sc = crate::style_tree_hash::StyleShareCache::new();
+        assert!(!sc.can_use_inherit_face(&rules, &[], Some("background: var(--a)"), true));
+        assert!(!sc.can_use_inherit_face(&rules, &[], Some("background: VAR(--a)"), true));
+        assert!(!sc.can_use_inherit_face(&rules, &[], Some("background: Var(--a)"), true));
+        assert!(sc.can_use_inherit_face(&rules, &[], Some("background: VAR(--a)"), false));
     }
 }
