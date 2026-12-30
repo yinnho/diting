@@ -1003,7 +1003,7 @@ define_fast_cfunc!(
 /// Read an own data property on a non-Proxy `v8::Object` purely via C++
 /// descriptor inspection — guaranteed NEVER to invoke any JS getter or Proxy trap.
 #[inline]
-fn own_data_prop_pure<'s>(
+pub(super) fn own_data_prop_pure<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
     key_bytes: &[u8],

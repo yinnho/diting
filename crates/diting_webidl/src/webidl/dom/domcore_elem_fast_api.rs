@@ -67,11 +67,18 @@ macro_rules! define_fast_cfunc {
 
 #[path = "dom_fast_api_extra.rs"]
 mod extra;
+#[path = "dom_fast_api_geom.rs"]
+mod geom;
 
 pub(crate) use extra::{
     FAST_CD_DATA_SET, FAST_CHILD_NODE_REMOVE, FAST_EL_RM_ATTR_NS, FAST_EL_SET_ATTR_NS,
     FAST_INPUT_CHECKED_SET, FAST_INPUT_VALUE_SET, FAST_NODE_IS_CONNECTED_GET, FAST_NODE_TYPE_GET,
     node_is_connected_pure_in_scope, remove_child_node_in_scope,
+};
+pub(crate) use geom::{
+    install_dom_exc_alloc, install_domrect_fast_getters, install_el_has_attr_fast,
+    install_el_matches_fast, install_el_scroll_fast_accessors, install_el_scroll_fast_methods,
+    install_node_contains_fast, try_throw_dom_exc_pure,
 };
 
 use v8::{Local, Name};
@@ -730,6 +737,7 @@ pub(crate) fn install_dtl_fast_add_remove(
             let _ = proto.define_property(scope, k, &desc);
         }
     }
+    geom::install_dtl_contains_fast(scope, proto);
 }
 
 pub(crate) fn push_dom_fast_api_refs(refs: &mut Vec<RawCb>) {
@@ -747,4 +755,5 @@ pub(crate) fn push_dom_fast_api_refs(refs: &mut Vec<RawCb>) {
     push_fast_cfunc_refs(refs, &FAST_INPUT_VALUE_SET);
     push_fast_cfunc_refs(refs, &FAST_NODE_TYPE_GET);
     push_fast_cfunc_refs(refs, &FAST_NODE_IS_CONNECTED_GET);
+    geom::push_geom_fast_api_refs(refs);
 }

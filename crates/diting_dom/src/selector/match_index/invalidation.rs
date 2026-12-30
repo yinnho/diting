@@ -334,6 +334,11 @@ impl FastAncestorBloom {
     }
 
     #[inline]
+    pub(super) fn stack_slice(&self) -> &[(NodeId, Bloom128, Bloom128)] {
+        &self.stack
+    }
+
+    #[inline]
     fn current_blooms(&self) -> AncBlooms {
         let len = self.stack.len();
         if len == 0 {
@@ -779,7 +784,7 @@ pub(in crate::selector) struct SelectorBloomFilter {
     pub(super) parent_mask: Bloom128,
     pub(super) gp_mask: Bloom128,
     pub(in crate::selector) ancestor: AncestorHashes,
-    pub(in crate::selector) any_anc_hashes: Vec<u32>,
+    pub(in crate::selector) any_anc_hashes: Box<[u32]>,
     pub(super) req_state_mask: u8,
     pub(in crate::selector) crosses_shadow: bool,
     pub(in crate::selector) has_part: bool,
@@ -802,8 +807,9 @@ impl SelectorBloomFilter {
         let ancestor = AncestorHashes::new(selector, quirks_mode);
         let any_anc_hashes = if !crosses_shadow && ancestor.packed_hashes == [0, 0, 0] {
             collect_disjunctive_ancestor_hashes(selector, quirks_mode == QuirksMode::Quirks)
+                .into_boxed_slice()
         } else {
-            Vec::new()
+            Box::default()
         };
         Self {
             fast_mask,
@@ -819,6 +825,20 @@ impl SelectorBloomFilter {
     }
 }
 
+/// Boxed `::before`/`::after` common Bloom masks and compiled fast plans,
+/// allocated only on rules that actually carry pseudo-element selectors (~5%
+/// of rules) to keep [`RuleAncestorHashes`] compact and L1/L2 cache-friendly.
+pub(super) struct PseudoListPlans {
+    pub(super) before_common_mask: Bloom128,
+    pub(super) before_parent_mask: Bloom128,
+    pub(super) before_gp_mask: Bloom128,
+    pub(super) after_common_mask: Bloom128,
+    pub(super) after_parent_mask: Bloom128,
+    pub(super) after_gp_mask: Bloom128,
+    pub(super) before_plan: FastListPlan,
+    pub(super) after_plan: FastListPlan,
+}
+
 /// Precomputed per-sub-selector Bloom prefilters and single-compound/chain fast
 /// plans for one rule, aligned with `CompiledRule::{plain, routing.before,
 /// routing.after}` under the index's quirks mode.
@@ -829,15 +849,8 @@ pub(in crate::selector) struct RuleAncestorHashes {
     pub(super) plain_common_mask: Bloom128,
     pub(super) plain_parent_mask: Bloom128,
     pub(super) plain_gp_mask: Bloom128,
-    pub(super) before_common_mask: Bloom128,
-    pub(super) before_parent_mask: Bloom128,
-    pub(super) before_gp_mask: Bloom128,
-    pub(super) after_common_mask: Bloom128,
-    pub(super) after_parent_mask: Bloom128,
-    pub(super) after_gp_mask: Bloom128,
     pub(super) plain_plan: FastListPlan,
-    pub(super) before_plan: FastListPlan,
-    pub(super) after_plan: FastListPlan,
+    pub(super) pseudo_plans: Option<Box<PseudoListPlans>>,
     pub(super) rule_req_state: u8,
 }
 
@@ -850,15 +863,8 @@ impl RuleAncestorHashes {
             plain_common_mask: Bloom128::ZERO,
             plain_parent_mask: Bloom128::ZERO,
             plain_gp_mask: Bloom128::ZERO,
-            before_common_mask: Bloom128::ZERO,
-            before_parent_mask: Bloom128::ZERO,
-            before_gp_mask: Bloom128::ZERO,
-            after_common_mask: Bloom128::ZERO,
-            after_parent_mask: Bloom128::ZERO,
-            after_gp_mask: Bloom128::ZERO,
             plain_plan: FastListPlan::Never,
-            before_plan: FastListPlan::Never,
-            after_plan: FastListPlan::Never,
+            pseudo_plans: None,
             rule_req_state: 0,
         }
     }

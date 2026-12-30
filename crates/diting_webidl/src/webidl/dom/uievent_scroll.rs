@@ -5,7 +5,7 @@
 //! (matching Blink's `MouseEvent::pageY()`), while preserving cross-origin iframe
 //! scroll attribution and negative-scroll (RTL / vertical-rl) fallback.
 
-use super::uievent_defs::SLOT_VIEW;
+use super::uievent_defs::UiEventCppObj;
 use crate::webidl::core::v8_util::{as_obj, istr, priv_get};
 use v8::Local;
 
@@ -194,14 +194,14 @@ fn scroll_offset_js(scope: &mut v8::PinScope<'_, '_>, x: bool) -> f64 {
 fn event_owning_win<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
-    s: Local<'_, v8::Array>,
+    ui: &UiEventCppObj,
 ) -> Option<Option<Local<'s, v8::Object>>> {
     let this = Local::new(scope, this);
     let cur_global = scope.get_current_context().global(scope);
     let top_global =
         crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur_global)
             .unwrap_or(cur_global);
-    if let Some(view_obj) = s.get_index(scope, SLOT_VIEW).and_then(as_obj) {
+    if let Some(view_obj) = ui.view.get(scope).and_then(as_obj) {
         let uw = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, view_obj);
         if uw.strict_equals(top_global.into()) {
             return Some(None);
@@ -268,7 +268,7 @@ fn event_owning_win<'s>(
 pub(super) fn scroll_offset_for_event(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
-    s: Local<'_, v8::Array>,
+    ui: &UiEventCppObj,
     x: bool,
 ) -> f64 {
     if crate::dom_wrapper::has_child_iframes(scope) {
@@ -279,7 +279,7 @@ pub(super) fn scroll_offset_for_event(
         {
             return mv;
         }
-        if let Some(owner) = event_owning_win(scope, this, s) {
+        if let Some(owner) = event_owning_win(scope, this, ui) {
             return match owner {
                 Some(iwin) => scroll_offset_on_win(scope, iwin, false, x),
                 None => {

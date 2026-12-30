@@ -124,7 +124,7 @@ pub use scrollbars::{with_scrollbars_hidden, without_classic_scrollbars};
 pub use solve_fixup::StyleLookup;
 pub use style_memo::{
     clear_style_memo, compute_layout_identity, last_cascade_has_animation,
-    last_cascade_layout_identity, last_cascade_layout_identity_within,
+    last_cascade_layout_identity, last_cascade_layout_identity_within, purge_iframe_style_memo,
 };
 pub use style_tree::{SharedStyleMap, StyleNodeMeta, StyleTree, style_inherited_hash};
 pub use svg::{SvgDescendantGeoms, compute_svg_descendant_geoms};

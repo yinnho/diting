@@ -27,6 +27,10 @@ use crate::style_tree_hash::{
 
 const COMPACT_CSS_KEY_SALT: u64 = 0x434f_4d50_4143_5431;
 const IFRAME_SHARE_LRU_CAP: usize = 24;
+/// Total canonical `ComputedStyle` budget across all parked entries in
+/// `IFRAME_SHARE_CACHE_LRU`. Keeps all 20 Speedometer suites warm (~3k styles
+/// total) while bounding worst-case RSS on heavy multi-page browsing.
+const IFRAME_SHARE_LRU_TOTAL_STYLES_CAP: usize = 12_000;
 
 type CachedCanonHashes = Vec<Option<(u64, u64, bool)>>;
 
@@ -62,15 +66,24 @@ fn take_iframe_share_cache(key: &ShareCacheEnvKey) -> Option<(StyleShareCache, C
 
 pub(super) fn put_iframe_share_cache(
     key: ShareCacheEnvKey,
-    sc: StyleShareCache,
-    ch: CachedCanonHashes,
+    mut sc: StyleShareCache,
+    mut ch: CachedCanonHashes,
 ) {
+    sc.shrink_for_lru();
+    ch.shrink_to_fit();
+    let incoming = sc.canonical_len();
     IFRAME_SHARE_CACHE_LRU.with(|c| {
         let mut v = c.borrow_mut();
         if let Some(pos) = v.iter().position(|(k, _, _)| k == &key) {
             v.remove(pos);
-        } else if v.len() >= IFRAME_SHARE_LRU_CAP {
-            v.remove(0);
+        }
+        let mut total: usize = v.iter().map(|(_, s, _)| s.canonical_len()).sum();
+        while !v.is_empty()
+            && (v.len() >= IFRAME_SHARE_LRU_CAP
+                || total.saturating_add(incoming) > IFRAME_SHARE_LRU_TOTAL_STYLES_CAP)
+        {
+            let (_, evicted, _) = v.remove(0);
+            total = total.saturating_sub(evicted.canonical_len());
         }
         v.push((key, sc, ch));
     });
@@ -777,14 +790,16 @@ impl StyleTree {
             None
         };
         if let Some(ref ek) = env_key {
-            if self.within_root.is_some()
+            let mut sc = if self.within_root.is_some()
                 && let Some((sc, ch)) = take_iframe_share_cache(ek)
             {
-                self.share_cache = Some(sc);
                 self.canon_hashes = ch;
+                sc
             } else {
-                self.share_cache = Some(StyleShareCache::new());
-            }
+                StyleShareCache::new()
+            };
+            sc.set_sheet_no_explicit_inherit(!features.has_explicit_inherit);
+            self.share_cache = Some(sc);
             self.share_cache_env = env_key;
         }
         self.rule_hashes = rule_hashes;
@@ -1352,5 +1367,86 @@ impl StyleTree {
             self.layout_revision = self.layout_revision.wrapping_add(1);
         }
         &self.styles
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diting_css::{CssMediaType, parse_stylesheet_full};
+    use diting_dom::tree_sink::parse_html;
+
+    #[test]
+    fn style_share_cache_shrink_for_lru_preserves_hits_and_respects_budget() {
+        clear_thread_iframe_share_cache();
+        let tree = parse_html(
+            "<html><body><div class='a'>x</div><div class='a'>y</div><div class='b'>z</div></body></html>",
+        );
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) = parse_stylesheet_full(
+            ".a { color: rgb(1,2,3); padding: 4px; } .b { display: flex; }",
+            vp,
+            CssMediaType::Screen,
+            &Default::default(),
+        );
+        let html = tree.query_selector("html").unwrap().unwrap();
+        let mut st = StyleTree::new(Some(html));
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(5001));
+        let prev_len = st.share_cache.as_ref().map_or(0, |c| c.canonical_len());
+        assert!(prev_len >= 2);
+        // Drop `StyleTree` -> returns cache to `IFRAME_SHARE_CACHE_LRU` via `shrink_for_lru`.
+        drop(st);
+
+        // Fresh StyleTree with identical sheet hits the parked LRU entry cleanly.
+        let mut st2 = StyleTree::new(Some(html));
+        let styles2 = st2.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(5001));
+        assert_eq!(styles2.len(), 6);
+        assert!(
+            st2.share_cache
+                .as_ref()
+                .is_some_and(|c| c.canonical_len() >= prev_len)
+        );
+        drop(st2);
+        clear_thread_iframe_share_cache();
+    }
+
+    #[test]
+    fn without_classic_scrollbars_detect_short_circuits() {
+        let tree = parse_html(
+            "<html><body><div id='sc' style='width:50px;height:50px;overflow:auto'><div style='height:400px'>x</div></div></body></html>",
+        );
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full("", vp, CssMediaType::Screen, &Default::default());
+        let fonts = crate::diting_fonts::font_book();
+        let styles = crate::compute_styles_timed(&tree, &rules, &kf, None, &[], vp, None);
+        let html = tree.query_selector("html").unwrap().unwrap();
+        let sc = tree.get_element_by_id("sc").unwrap();
+
+        let (classic_bars, overlay_bars) = (
+            crate::scrollbars::with_scrollbars_hidden(false, || {
+                let solved = crate::layout_solve(&tree, &styles, &fonts, vp.0, vp.1, None, None);
+                let out = crate::scrollbars::detect(&solved, &tree, &styles, html);
+                let _ = out;
+                solved.used_scrollbars.get(&sc).copied().unwrap_or_default()
+            }),
+            crate::scrollbars::without_classic_scrollbars(|| {
+                let solved = crate::layout_solve(&tree, &styles, &fonts, vp.0, vp.1, None, None);
+                let out = crate::scrollbars::detect(&solved, &tree, &styles, html);
+                assert!(
+                    !out.any(),
+                    "without_classic_scrollbars must short-circuit detect()"
+                );
+                solved.used_scrollbars.get(&sc).copied().unwrap_or_default()
+            }),
+        );
+        assert!(
+            classic_bars.right > 0.0,
+            "classic mode should reserve scrollbar gutter"
+        );
+        assert_eq!(
+            overlay_bars.right, 0.0,
+            "overlay mode must not reserve classic gutter"
+        );
     }
 }

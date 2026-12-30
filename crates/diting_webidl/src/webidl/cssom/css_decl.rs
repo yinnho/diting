@@ -8,6 +8,8 @@
 
 pub(crate) mod fast_api;
 pub(crate) mod helpers;
+pub(crate) mod props_fast;
+pub(crate) mod props_tmpl;
 pub(crate) mod serialize;
 
 use crate::webidl::core::v8_helpers::rv_str;
@@ -15,7 +17,7 @@ use serialize::{join_bg_pos_layers, normalize_css_prop_name};
 
 use v8::{self, Local};
 
-use crate::arena::{ArenaHandle, get_arena_handle, set_arena_handle};
+use crate::arena::ArenaHandle;
 use crate::realm_state::ensure_realm_from_scope;
 
 use super::css_rules_keyframes::{
@@ -37,9 +39,10 @@ pub(crate) fn push_css_fast_api_refs(
     refs: &mut Vec<crate::webidl::finalize::finalize_window::RawCb>,
 ) {
     fast_api::push_css_fast_api_refs_inner(refs);
+    props_tmpl::push_css_props_fast_refs(refs);
 }
 
-use crate::webidl::core::v8_util::{as_obj, prop_fn, prop_obj, prop_str, webidl_cb};
+use crate::webidl::core::v8_util::{as_obj, prop_fn, prop_obj, webidl_cb};
 
 // ============================================================================
 // 1. Native Rust CSS declaration storage (`NativeArena<CssDeclState>`)
@@ -86,11 +89,6 @@ impl CssDeclState {
     #[inline]
     pub(crate) fn key_at(&self, idx: usize) -> Option<&str> {
         self.entries.get(idx).map(|e| e.0.as_str())
-    }
-
-    #[inline]
-    pub(crate) fn contains_key(&self, k: &str) -> bool {
-        self.entries.iter().any(|e| e.0 == k)
     }
 
     #[inline]
@@ -701,21 +699,98 @@ impl CssDeclState {
 }
 
 pub(super) fn decl_rule_kind(
-    scope: &mut v8::PinScope<'_, '_>,
+    _scope: &mut v8::PinScope<'_, '_>,
     raw: Local<'_, v8::Object>,
-) -> Option<String> {
-    prop_str(scope, raw, "_ruleKind").filter(|s| !s.is_empty())
+) -> Option<&'static str> {
+    props_fast::read_decl_meta_fast(raw).and_then(|m| props_fast::rule_kind_from_code(m.rule_kind))
+}
+
+/// Shared pure-Rust CSS declaration mutation for a known, non-custom standard
+/// property with non-`!important` priority (`el.style.<prop> = val` and
+/// `setProperty(prop, val)`).
+pub(super) fn mutate_known_standard_prop(
+    st: &mut CssDeclState,
+    k_str: &str,
+    is_empty_remove: bool,
+    v_str: &str,
+    cur_base: Option<&str>,
+) -> bool {
+    mutate_decl_prop_with_prio(st, k_str, is_empty_remove, v_str, false, cur_base)
+}
+
+fn mutate_decl_prop_with_prio(
+    st: &mut CssDeclState,
+    k_str: &str,
+    is_empty_remove: bool,
+    v_str: &str,
+    is_important: bool,
+    cur_base: Option<&str>,
+) -> bool {
+    if is_empty_remove {
+        if k_str == "all" {
+            return st.remove_all_non_custom();
+        }
+        let mut ch = st.remove(k_str);
+        if let Some(lhs) = shorthand_longhands(k_str) {
+            for &lh in lhs {
+                ch |= st.remove(lh);
+            }
+        }
+        return ch;
+    }
+    if let Some(sh_changed) = st.try_expand_shorthand(k_str, v_str.trim(), is_important, false) {
+        return sh_changed;
+    }
+    let Some(canon_str) = canonicalize_css_decl_value(k_str, v_str) else {
+        return false;
+    };
+    let final_str = if k_str == "font-family" {
+        let Some(ff) = super::css_dom::canon_font_family(&canon_str) else {
+            return false;
+        };
+        ff
+    } else {
+        canon_str
+    };
+    if !super::css_dom::css_decl_accepted_rust(k_str, &final_str) {
+        return false;
+    }
+    let mut move_on_redeclare = false;
+    if contains_var_ci(&final_str) {
+        if let Some(lhs) = shorthand_longhands(k_str) {
+            for &lh in lhs {
+                st.remove(lh);
+            }
+            move_on_redeclare = true;
+        } else if matches!(
+            k_str,
+            "border"
+                | "border-top"
+                | "border-right"
+                | "border-bottom"
+                | "border-left"
+                | "background"
+                | "font"
+        ) {
+            move_on_redeclare = true;
+        }
+    }
+    let ch = st.set_one_slot(k_str, &final_str, is_important, false, move_on_redeclare);
+    if fast_api::contains_ascii_ci(&final_str, b"url(") {
+        if let Some(b) = cur_base.filter(|b| !b.is_empty()) {
+            st.url_bases.insert(k_str.to_string(), b.to_string());
+        }
+    } else if !st.url_bases.is_empty() {
+        st.url_bases.remove(k_str);
+    }
+    ch
 }
 
 // ============================================================================
 // 2. Private slots & NativeArena handle helpers
 // ============================================================================
 
-pub(super) const PRIV_DECL_HANDLE: &str = "diting:css_decl_handle";
-const PRIV_DECL_OWNER: &str = "diting:css_decl_owner";
-pub(super) const PRIV_DECL_LAST: &str = "diting:css_decl_last";
 const PRIV_DECL_PROTO: &str = "diting:css_decl_proto";
-pub(super) const PRIV_DECL_CSSTEXT: &str = "diting:decl_csstext_cache";
 
 #[inline]
 pub(super) fn decl_priv<'s>(
@@ -725,15 +800,16 @@ pub(super) fn decl_priv<'s>(
     crate::webidl::core::v8_util::priv_key_bytes(scope, name.as_bytes())
 }
 
-fn attach_decl_state(
+pub(super) fn attach_decl_state(
     scope: &mut v8::PinScope<'_, '_>,
     raw: Local<'_, v8::Object>,
     state: CssDeclState,
+    rule_kind: u8,
+    owner: Option<Local<'_, v8::Value>>,
 ) -> Option<ArenaHandle> {
     let realm = ensure_realm_from_scope(scope)?;
     let handle = realm.css_decls.borrow_mut().alloc(scope, raw, state);
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    set_arena_handle(scope, raw, pk, handle);
+    props_fast::stamp_decl_fields(scope, raw, handle, rule_kind, owner);
     Some(handle)
 }
 
@@ -747,8 +823,7 @@ pub(crate) fn with_decl_state<R>(
     } else {
         obj
     };
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    let handle = get_arena_handle(scope, raw, pk)?;
+    let handle = props_fast::read_decl_meta_fast(raw)?.handle;
     fast_api::with_realm_fast(scope, |realm| realm.css_decls.borrow().get(handle).map(f)).flatten()
 }
 
@@ -762,8 +837,7 @@ fn with_decl_state_mut<R>(
     } else {
         obj
     };
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    let handle = get_arena_handle(scope, raw, pk)?;
+    let handle = props_fast::read_decl_meta_fast(raw)?.handle;
     fast_api::with_realm_fast(scope, |realm| {
         realm.css_decls.borrow_mut().get_mut(handle).map(f)
     })
@@ -778,25 +852,25 @@ pub(crate) fn css_decl_proto<'s>(
     global.get_private(scope, pk).and_then(as_obj)
 }
 
-pub(crate) fn has_decl_state(scope: &mut v8::PinScope<'_, '_>, raw: Local<'_, v8::Object>) -> bool {
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    get_arena_handle(scope, raw, pk).is_some()
+pub(crate) fn has_decl_state(
+    _scope: &mut v8::PinScope<'_, '_>,
+    raw: Local<'_, v8::Object>,
+) -> bool {
+    props_fast::read_decl_meta_fast(raw).is_some()
 }
 
-pub(crate) fn decl_has_owner(scope: &mut v8::PinScope<'_, '_>, raw: Local<'_, v8::Object>) -> bool {
-    let pk = decl_priv(scope, PRIV_DECL_OWNER);
-    raw.get_private(scope, pk)
-        .is_some_and(|v| v.is_object() && !v.is_null())
+pub(crate) fn decl_has_owner(
+    _scope: &mut v8::PinScope<'_, '_>,
+    raw: Local<'_, v8::Object>,
+) -> bool {
+    props_fast::read_decl_meta_fast(raw).is_some_and(|m| m.has_owner)
 }
 
 pub(super) fn decl_owner_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     raw: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let pk = decl_priv(scope, PRIV_DECL_OWNER);
-    raw.get_private(scope, pk)
-        .filter(|v| v.is_object() && !v.is_null())
-        .and_then(as_obj)
+    props_fast::decl_owner_obj_fast(scope, raw)
 }
 
 // ============================================================================
@@ -812,18 +886,16 @@ pub(crate) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
     } else {
         this
     };
+    let Some(meta) = props_fast::read_decl_meta_fast(raw) else {
+        return;
+    };
+    if !meta.has_owner {
+        return;
+    }
     let Some(owner) = decl_owner_obj(scope, raw) else {
         return;
     };
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    let Some(handle) = get_arena_handle(scope, raw, pk) else {
-        return;
-    };
-    fast_api::pull_style_attr_with_handle(scope, raw, handle, owner);
-}
-
-fn decl_csstext_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    decl_priv(scope, PRIV_DECL_CSSTEXT)
+    fast_api::pull_style_attr_with_handle(scope, raw, meta.handle, owner);
 }
 
 fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) {
@@ -835,113 +907,32 @@ fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) 
     } else {
         this
     };
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    let Some(handle) = get_arena_handle(scope, raw, pk) else {
+    let Some(meta) = props_fast::read_decl_meta_fast(raw) else {
         return;
     };
-    let owner_opt = decl_owner_obj(scope, raw);
-    fast_api::push_style_attr_with_handle(scope, raw, handle, owner_opt);
+    let owner_opt = if meta.has_owner {
+        decl_owner_obj(scope, raw)
+    } else {
+        None
+    };
+    fast_api::push_style_attr_with_handle(scope, raw, meta.handle, owner_opt);
 }
 
 // ============================================================================
 // 4. Construction & WebIDL callbacks
 // ============================================================================
 
-pub(crate) fn create_rule_decl_fast<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    text: &str,
-    parent_rule: Local<'_, v8::Object>,
-    rule_kind: &str,
-) -> Option<Local<'s, v8::Object>> {
-    let proto = css_decl_proto(scope, global)?;
-    let raw = v8::Object::with_prototype_and_properties(scope, proto.into(), &[], &[]);
-    let pk_owner = decl_priv(scope, PRIV_DECL_OWNER);
-    let nl: Local<v8::Value> = v8::null(scope).into();
-    let _ = raw.set_private(scope, pk_owner, nl);
-    let rk_opt = (!rule_kind.is_empty()).then_some(rule_kind);
-    if let Some(rk) = rk_opt {
-        let rkv = v8_str(scope, rk);
-        let rkk = v8_str(scope, "_ruleKind");
-        let _ = raw.define_own_property(
-            scope,
-            rkk.into(),
-            rkv.into(),
-            v8::PropertyAttribute::DONT_ENUM,
-        );
-        if rk == "page" {
-            super::css_dom::apply_page_descriptors_proto(scope, global, raw);
-        }
-        if rk == "font-face" {
-            let tag = v8::Symbol::get_to_string_tag(scope);
-            let tv = v8_str(scope, "CSSFontFaceDescriptors");
-            let mut td = v8::PropertyDescriptor::new_from_value_writable(tv.into(), false);
-            td.set_enumerable(false);
-            td.set_configurable(true);
-            let _ = raw.define_property(scope, tag.into(), &td);
-        }
-    }
-    let mut state = CssDeclState::default();
-    if !text.is_empty() {
-        state.parse_css_str(text, rk_opt, true, None);
-    }
-    let _ = attach_decl_state(scope, raw, state);
-    let prk = v8_str(scope, "_parentRule");
-    let _ = raw.define_own_property(
-        scope,
-        prk.into(),
-        parent_rule.into(),
-        v8::PropertyAttribute::DONT_ENUM,
-    );
-    super::css_dom::wrap_style_proxy_direct(scope, global, raw)
-}
+pub(crate) use props_tmpl::{create_decl_raw_with_kind, create_rule_decl_fast};
 
-/// Direct native Rust `CSSStyleDeclaration` allocator — constructs an instance
-/// inheriting `CSSStyleDeclaration.prototype` with a fresh `NativeArena<CssDeclState>`
-/// handle and optional owning element, bypassing JS constructor minting completely.
+/// Direct native Rust `CSSStyleDeclaration` allocator — constructs a native
+/// `ObjectTemplate`-backed instance inheriting `CSSStyleDeclaration.prototype`
+/// with a fresh `NativeArena<CssDeclState>` handle and optional owning element.
 pub(crate) fn create_decl_raw<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     owner: Option<Local<'_, v8::Value>>,
 ) -> Option<Local<'s, v8::Object>> {
-    // If `owner` belongs to a child iframe document, inherit that iframe
-    // window's `CSSStyleDeclaration.prototype` so `el.style instanceof
-    // CSSStyleDeclaration` is true inside the iframe realm.
-    let iframe_proto = owner
-        .and_then(as_obj)
-        .and_then(|o| get_prop(scope, o, "ownerDocument"))
-        .and_then(as_obj)
-        .and_then(|d| get_prop(scope, d, "_win"))
-        .and_then(as_obj)
-        .and_then(|w| get_prop(scope, w, "CSSStyleDeclaration"))
-        .and_then(as_obj)
-        .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(as_obj);
-    let proto = iframe_proto.or_else(|| css_decl_proto(scope, global))?;
-    let raw = v8::Object::with_prototype_and_properties(scope, proto.into(), &[], &[]);
-    let owner_v: Local<v8::Value> = match owner {
-        Some(v) if !v.is_null_or_undefined() => v,
-        _ => v8::null(scope).into(),
-    };
-    let has_owner = !owner_v.is_null();
-    let state = CssDeclState {
-        last_attr_dom_synced: has_owner,
-        ..CssDeclState::default()
-    };
-    let _ = attach_decl_state(scope, raw, state);
-    let pk_owner = decl_priv(scope, PRIV_DECL_OWNER);
-    let _ = raw.set_private(scope, pk_owner, owner_v);
-    if has_owner {
-        let pk_last = decl_priv(scope, PRIV_DECL_LAST);
-        let nl: Local<v8::Value> = v8::null(scope).into();
-        let _ = raw.set_private(scope, pk_last, nl);
-        if let Some(owner_o) = as_obj(owner_v)
-            && super::css_dom::owner_style_has_url(scope, owner_o)
-        {
-            css_decl_pull(scope, raw);
-        }
-    }
-    Some(raw)
+    create_decl_raw_with_kind(scope, global, owner, props_fast::RK_NONE)
 }
 
 webidl_cb!(fn cb_css_decl_ctor(scope, _args) {
@@ -981,12 +972,15 @@ pub(crate) fn set_property_direct(
     name_raw: &str,
     val: Local<'_, v8::Value>,
 ) {
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    let Some(handle) = get_arena_handle(scope, raw, pk) else {
+    let Some(meta) = props_fast::read_decl_meta_fast(raw) else {
         return;
     };
-    let owner_opt = decl_owner_obj(scope, raw);
-    set_property_resolved(scope, raw, handle, owner_opt, name_raw, val, Ok(false));
+    let owner_opt = if meta.has_owner {
+        decl_owner_obj(scope, raw)
+    } else {
+        None
+    };
+    set_property_resolved(scope, raw, meta.handle, owner_opt, name_raw, val, Ok(false));
 }
 
 pub(super) fn set_property_resolved(
@@ -1009,8 +1003,8 @@ pub(super) fn set_property_resolved(
         decl_rule_kind(scope, raw)
     };
     if k_str.is_empty()
-        || !helpers::is_known_css_property(k_str, rk.as_deref())
-        || !helpers::prop_allowed_in_rule_kind(rk.as_deref(), k_str)
+        || !helpers::is_known_css_property(k_str, rk)
+        || !helpers::prop_allowed_in_rule_kind(rk, k_str)
     {
         return;
     }
@@ -1035,19 +1029,9 @@ pub(super) fn set_property_resolved(
     let changed = if is_empty_remove {
         fast_api::with_realm_fast(scope, |realm| {
             let mut decls = realm.css_decls.borrow_mut();
-            decls.get_mut(handle).is_some_and(|st| {
-                if k_str == "all" {
-                    st.remove_all_non_custom()
-                } else {
-                    let mut ch = st.remove(k_str);
-                    if let Some(lhs) = shorthand_longhands(k_str) {
-                        for &lh in lhs {
-                            ch |= st.remove(lh);
-                        }
-                    }
-                    ch
-                }
-            })
+            decls
+                .get_mut(handle)
+                .is_some_and(|st| mutate_decl_prop_with_prio(st, k_str, true, "", false, None))
         })
         .unwrap_or(false)
     } else {
@@ -1089,55 +1073,14 @@ pub(super) fn set_property_resolved(
         fast_api::with_realm_fast(scope, |realm| {
             let mut decls = realm.css_decls.borrow_mut();
             decls.get_mut(handle).is_some_and(|st| {
-                if let Some(sh_changed) =
-                    st.try_expand_shorthand(k_str, v_str.trim(), is_important, false)
-                {
-                    return sh_changed;
-                }
-                let Some(canon_str) = canonicalize_css_decl_value(k_str, v_str) else {
-                    return false;
-                };
-                let final_str = if k_str == "font-family" {
-                    let Some(ff) = super::css_dom::canon_font_family(&canon_str) else {
-                        return false;
-                    };
-                    ff
-                } else {
-                    canon_str
-                };
-                if !super::css_dom::css_decl_accepted_rust(k_str, &final_str) {
-                    return false;
-                }
-                let mut move_on_redeclare = false;
-                if contains_var_ci(&final_str) {
-                    if let Some(lhs) = shorthand_longhands(k_str) {
-                        for &lh in lhs {
-                            st.remove(lh);
-                        }
-                        move_on_redeclare = true;
-                    } else if matches!(
-                        k_str,
-                        "border"
-                            | "border-top"
-                            | "border-right"
-                            | "border-bottom"
-                            | "border-left"
-                            | "background"
-                            | "font"
-                    ) {
-                        move_on_redeclare = true;
-                    }
-                }
-                let ch = st.set_one_slot(k_str, &final_str, is_important, false, move_on_redeclare);
-                let has_url = fast_api::contains_ascii_ci(&final_str, b"url(");
-                if has_url {
-                    if let Some(b) = cur_base.as_deref().filter(|b| !b.is_empty()) {
-                        st.url_bases.insert(k_str.to_string(), b.to_string());
-                    }
-                } else if !st.url_bases.is_empty() {
-                    st.url_bases.remove(k_str);
-                }
-                ch
+                mutate_decl_prop_with_prio(
+                    st,
+                    k_str,
+                    false,
+                    v_str,
+                    is_important,
+                    cur_base.as_deref(),
+                )
             })
         })
         .unwrap_or(false)
@@ -1170,8 +1113,7 @@ webidl_cb!(pub(super) fn cb_css_decl_set_property(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let raw = require_css_decl(scope, global, this)?;
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    let handle = get_arena_handle(scope, raw, pk)?;
+    let meta = props_fast::read_decl_meta_fast(raw)?;
     let mut name_buf = [0u8; 128];
     let mut name_owned = String::new();
     let name_raw = fast_api::read_v8_str_stack(scope, args.get(0), &mut name_buf, &mut name_owned);
@@ -1193,8 +1135,20 @@ webidl_cb!(pub(super) fn cb_css_decl_set_property(scope, args) -> Option<()> {
             Err(())
         }
     };
-    let owner_opt = decl_owner_obj(scope, raw);
-    set_property_resolved(scope, raw, handle, owner_opt, name_raw, val_arg, prio_parsed);
+    let owner_opt = if meta.has_owner {
+        decl_owner_obj(scope, raw)
+    } else {
+        None
+    };
+    set_property_resolved(
+        scope,
+        raw,
+        meta.handle,
+        owner_opt,
+        name_raw,
+        val_arg,
+        prio_parsed,
+    );
 });
 
 webidl_cb!(fn cb_css_decl_remove_property(scope, args, mut rv) {
@@ -1249,12 +1203,13 @@ pub(crate) fn get_property_value_direct<'s>(
     raw_decl: Local<'_, v8::Object>,
     name_raw: &str,
 ) -> Local<'s, v8::String> {
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    let Some(handle) = get_arena_handle(scope, raw_decl, pk) else {
+    let Some(meta) = props_fast::read_decl_meta_fast(raw_decl) else {
         return v8::String::empty(scope);
     };
-    if let Some(owner) = decl_owner_obj(scope, raw_decl) {
-        fast_api::pull_style_attr_with_handle(scope, raw_decl, handle, owner);
+    if meta.has_owner
+        && let Some(owner) = decl_owner_obj(scope, raw_decl)
+    {
+        fast_api::pull_style_attr_with_handle(scope, raw_decl, meta.handle, owner);
     }
     let k_cow = fast_api::normalize_prop_name_cow(name_raw);
     let k_str = k_cow.as_ref();
@@ -1265,7 +1220,7 @@ pub(crate) fn get_property_value_direct<'s>(
         realm
             .css_decls
             .borrow()
-            .get(handle)
+            .get(meta.handle)
             .map(|st| st.read_prop_value(k_str))
     })
     .flatten() else {
@@ -1295,8 +1250,7 @@ webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) -> Option<()> 
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let raw_decl = require_css_decl(scope, global, this)?;
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    let Some(handle) = get_arena_handle(scope, raw_decl, pk) else {
+    let Some(meta) = props_fast::read_decl_meta_fast(raw_decl) else {
         if this.is_proxy()
             && let Some(f) = prop_fn(scope, this, "getPropertyValue") {
                 let proto_fn = css_decl_proto(scope, global)
@@ -1310,8 +1264,10 @@ webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) -> Option<()> 
         rv.set(v8::String::empty(scope).into());
         return None;
     };
-    if let Some(owner) = decl_owner_obj(scope, raw_decl) {
-        fast_api::pull_style_attr_with_handle(scope, raw_decl, handle, owner);
+    if meta.has_owner
+        && let Some(owner) = decl_owner_obj(scope, raw_decl)
+    {
+        fast_api::pull_style_attr_with_handle(scope, raw_decl, meta.handle, owner);
     }
     let mut name_buf = [0u8; 128];
     let mut name_owned = String::new();
@@ -1326,7 +1282,7 @@ webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) -> Option<()> 
         realm
             .css_decls
             .borrow()
-            .get(handle)
+            .get(meta.handle)
             .map(|st| st.read_prop_value(k_str))
     })
     .flatten()
@@ -1381,12 +1337,11 @@ webidl_cb!(pub(super) fn cb_css_decl_csstext_get(scope, global, args, mut rv) ->
     let raw = require_css_decl(scope, global, this)?;
     css_decl_pull(scope, raw);
     let is_rule_decl = !decl_has_owner(scope, raw);
-    if is_rule_decl {
-        let pk = decl_csstext_priv(scope);
-        if let Some(cached) = raw.get_private(scope, pk).filter(|v| v.is_string()) {
-            rv.set(cached);
-            return None;
-        }
+    if is_rule_decl
+        && let Some(cached) = props_fast::decl_cache_get(scope, raw).filter(|v| v.is_string())
+    {
+        rv.set(cached);
+        return None;
     }
     let text = with_decl_state(scope, raw, |st| {
         fast_api::serialize_css_props_fast(&st.entries)
@@ -1394,8 +1349,7 @@ webidl_cb!(pub(super) fn cb_css_decl_csstext_get(scope, global, args, mut rv) ->
     .unwrap_or_default();
     let out = v8_str(scope, &text);
     if is_rule_decl {
-        let pk = decl_csstext_priv(scope);
-        let _ = raw.set_private(scope, pk, out.into());
+        props_fast::decl_cache_set(raw, out.into());
     }
     rv.set(out.into());
 });
@@ -1403,13 +1357,16 @@ webidl_cb!(pub(super) fn cb_css_decl_csstext_get(scope, global, args, mut rv) ->
 webidl_cb!(pub(super) fn cb_css_decl_csstext_set(scope, global, args) -> Option<()> {
     let this = args.this();
     let raw = require_css_decl(scope, global, this)?;
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    let handle = get_arena_handle(scope, raw, pk)?;
+    let meta = props_fast::read_decl_meta_fast(raw)?;
     let mut stack_buf = [0u8; 256];
     let mut owned = String::new();
     let text = fast_api::read_csstext_val(scope, args.get(0), &mut stack_buf, &mut owned);
-    let owner_opt = decl_owner_obj(scope, raw);
-    fast_api::css_decl_csstext_set_with_handle(scope, raw, handle, owner_opt, text);
+    let owner_opt = if meta.has_owner {
+        decl_owner_obj(scope, raw)
+    } else {
+        None
+    };
+    fast_api::css_decl_csstext_set_with_handle(scope, raw, meta.handle, owner_opt, text);
 });
 
 webidl_cb!(fn cb_css_decl_length_get(scope, global, args, mut rv) -> Option<()> {
@@ -1464,6 +1421,7 @@ pub fn install_css_style_decl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             ]
         );
         fast_api::install_css_fast_csstext(scope, proto);
+        props_fast::install_css_fast_cssfloat(scope, proto);
         crate::webidl_accessors!(scope, proto, [("length", get = cb_css_decl_length_get)]);
         let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
     }

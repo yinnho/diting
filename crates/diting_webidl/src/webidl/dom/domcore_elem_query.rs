@@ -89,6 +89,11 @@ fn eval_matches_selector(
     match res {
         Ok(m) => Some(m),
         Err(msg) => {
+            if crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this) == 0
+                && super::domcore_elem_fast_api::try_throw_dom_exc_pure(scope, &msg, "SyntaxError")
+            {
+                return None;
+            }
             throw_dom_in_node_realm(scope, this, &msg, "SyntaxError");
             None
         }
@@ -252,11 +257,16 @@ pub(crate) fn frag_query_selector<'s>(
     sel: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let Some(r) = root else {
-        let sel_s = sel.to_string(scope)?;
+        let sel_s = super::domcore_query_fast::direct::arg_as_v8_string(scope, sel)?;
         let neg = v8::Integer::new(scope, -1);
         query_selector_on(scope, global, global, neg.into(), sel_s.into())?;
         return Some(v8::null(scope).into());
     };
+    if let Some(fast_res) =
+        super::domcore_query_fast::direct::try_frag_query_selector_fast(scope, r, sel)
+    {
+        return Some(fast_res);
+    }
     let hit = call_method(scope, r, "matches", &[sel])?;
     if hit.boolean_value(scope) {
         return Some(r.into());
@@ -327,7 +337,7 @@ pub(crate) fn query_selector_on<'s>(
     root_nid: Local<'s, v8::Value>,
     sel: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let sel_s = sel.to_string(scope)?;
+    let sel_s = super::domcore_query_fast::direct::arg_as_v8_string(scope, sel)?;
     let mut sel_buf = [0u8; 256];
     let sel_owned: String;
     let sel_trim: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, sel_s, &mut sel_buf) {
@@ -350,22 +360,25 @@ pub(crate) fn query_selector_on<'s>(
     let Some(root_i32) = root_nid.int32_value(scope) else {
         return Some(v8::null(scope).into());
     };
-    let Some(res) = super::domcore_query_fast::query_selector_in_scope(scope, root_i32, sel_trim)
+    let Some(res) =
+        super::domcore_query_fast::direct::query_selector_hit_in_scope(scope, root_i32, sel_trim)
     else {
         return Some(v8::null(scope).into());
     };
-    let id = match res {
-        Ok(id) => id,
+    let hit_opt = match res {
+        Ok(h) => h,
         Err(msg) => {
             throw_dom_in_node_realm(scope, this, &msg, "SyntaxError");
             return None;
         }
     };
-    if id < 0 {
+    let Some(hit) = hit_opt else {
         return Some(v8::null(scope).into());
-    }
-    if let Some((ceil, map_v)) = parser_script_filter(scope, global) {
-        let id_v: Local<v8::Value> = v8::Integer::new(scope, id).into();
+    };
+    if hit.is_script
+        && let Some((ceil, map_v)) = parser_script_filter(scope, global)
+    {
+        let id_v: Local<v8::Value> = v8::Integer::new(scope, hit.nid).into();
         if parser_map_idx(scope, map_v, id_v).is_some_and(|idx| idx > ceil) {
             let nl = call_method(scope, this, "querySelectorAll", &[sel_s.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
@@ -376,7 +389,9 @@ pub(crate) fn query_selector_on<'s>(
             );
         }
     }
-    Some(wrap_nid_fast(scope, global, id))
+    Some(super::domcore_query_fast::direct::wrap_query_hit_fast(
+        scope, hit,
+    ))
 }
 
 pub(crate) fn query_selector_all_on<'s>(
@@ -386,7 +401,7 @@ pub(crate) fn query_selector_all_on<'s>(
     root_nid: Local<'s, v8::Value>,
     sel: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let sel_s = sel.to_string(scope)?;
+    let sel_s = super::domcore_query_fast::direct::arg_as_v8_string(scope, sel)?;
     let mut sel_buf = [0u8; 256];
     let sel_owned: String;
     let sel_trim: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, sel_s, &mut sel_buf) {
@@ -409,13 +424,13 @@ pub(crate) fn query_selector_all_on<'s>(
     let Some(root_i32) = root_nid.int32_value(scope) else {
         return make_static_nodelist(scope, global, this, &[]);
     };
-    let Some(res) =
-        super::domcore_query_fast::query_selector_all_in_scope(scope, root_i32, sel_trim)
-    else {
+    let Some(res) = super::domcore_query_fast::direct::query_selector_all_hits_in_scope(
+        scope, root_i32, sel_trim,
+    ) else {
         return make_static_nodelist(scope, global, this, &[]);
     };
-    let ids = match res {
-        Ok(ids) => ids,
+    let (ids, any_script) = match res {
+        Ok(v) => v,
         Err(msg) => {
             throw_dom_in_node_realm(scope, this, &msg, "SyntaxError");
             return None;
@@ -424,7 +439,11 @@ pub(crate) fn query_selector_all_on<'s>(
     if ids.is_empty() {
         return make_static_nodelist(scope, global, this, &[]);
     }
-    let pfilter = parser_script_filter(scope, global);
+    let pfilter = if any_script {
+        parser_script_filter(scope, global)
+    } else {
+        None
+    };
     let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
     for id in ids {
         if id < 0 {
@@ -436,7 +455,7 @@ pub(crate) fn query_selector_all_on<'s>(
                 continue;
             }
         }
-        if let Some(hit) = crate::dom_wrapper::wrapper_get(scope, id) {
+        if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, id) {
             elems.push(hit.into());
             continue;
         }
@@ -450,7 +469,7 @@ pub(crate) fn query_selector_all_on<'s>(
 
 #[inline]
 fn receiver_node_type_fast(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> i32 {
-    if let Some((_, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+    if let Some((_, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this) {
         if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
             return 1;
         }
@@ -463,6 +482,10 @@ fn receiver_node_type_fast(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8:
         {
             return 11;
         }
+        return 0;
+    }
+    // fast-path: non-platform user Proxy objects never satisfy DOM brand checks.
+    if this.is_proxy() {
         return 0;
     }
     if let Some(id) = nid_i32(scope, this).filter(|&n| n >= 0)
@@ -498,13 +521,13 @@ fn check_elem_receiver(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Obj
 }
 
 webidl_cb!(pub(crate) fn cb_el_query_selector(scope, args, mut rv) {
-    let iface = if args.data().int32_value(scope) == Some(2) {
-        "DocumentFragment"
-    } else {
-        "Element"
-    };
     let this = args.this();
     if args.length() < 1 {
+        let iface = if args.data().int32_value(scope) == Some(2) {
+            "DocumentFragment"
+        } else {
+            "Element"
+        };
         throw_type_in_node_realm(
             scope,
             this,
@@ -512,6 +535,9 @@ webidl_cb!(pub(crate) fn cb_el_query_selector(scope, args, mut rv) {
                 "Failed to execute 'querySelector' on '{iface}': 1 argument required, but only 0 present."
             ),
         );
+        return;
+    }
+    if super::domcore_query_fast::direct::try_cb_parent_query_selector_fast(scope, &args, &mut rv) {
         return;
     }
     if !check_parent_node_receiver(scope, this) {
@@ -523,13 +549,13 @@ webidl_cb!(pub(crate) fn cb_el_query_selector(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(crate) fn cb_el_query_selector_all(scope, args, mut rv) {
-    let iface = if args.data().int32_value(scope) == Some(2) {
-        "DocumentFragment"
-    } else {
-        "Element"
-    };
     let this = args.this();
     if args.length() < 1 {
+        let iface = if args.data().int32_value(scope) == Some(2) {
+            "DocumentFragment"
+        } else {
+            "Element"
+        };
         throw_type_in_node_realm(
             scope,
             this,
@@ -537,6 +563,11 @@ webidl_cb!(pub(crate) fn cb_el_query_selector_all(scope, args, mut rv) {
                 "Failed to execute 'querySelectorAll' on '{iface}': 1 argument required, but only 0 present."
             ),
         );
+        return;
+    }
+    if super::domcore_query_fast::direct::try_cb_parent_query_selector_all_fast(
+        scope, &args, &mut rv,
+    ) {
         return;
     }
     if !check_parent_node_receiver(scope, this) {
@@ -671,7 +702,7 @@ pub(crate) fn el_matches_entry(
         nid_i32(scope, this)
     };
     let s_arg = args.get(0);
-    let Some(s_v8) = s_arg.to_string(scope) else {
+    let Some(s_v8) = super::domcore_query_fast::direct::arg_as_v8_string(scope, s_arg) else {
         return;
     };
     let mut s_buf = [0u8; 256];
@@ -1437,7 +1468,7 @@ pub(crate) fn install_element_queries_and_aria(
         cb_el_by_class_name,
         None,
     );
-    svg_dmth(scope, ep, "matches", 1, cb_el_matches, None);
+    super::domcore_elem_fast_api::install_el_matches_fast(scope, ep, cb_el_matches);
     svg_dmth(scope, ep, "closest", 1, cb_el_closest, None);
     svg_dmth(
         scope,

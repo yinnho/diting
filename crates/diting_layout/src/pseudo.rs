@@ -40,6 +40,27 @@ pub(crate) fn pseudo_leaf_style<'a, S: StyleLookup>(
     }
 }
 
+/// Splice `::before`/`::after` leaves directly into a non-replaced, non-table
+/// host's pending child list BEFORE creating the host Taffy node, avoiding
+/// post-creation `children()` cloning and O(N^2) `set_children()` reparenting.
+pub(crate) fn splice_pseudo_leaves_into_children(
+    id: NodeId,
+    style: &ComputedStyle,
+    children: &mut Vec<diting_taffy::tree::NodeId>,
+    fonts: &FontBook,
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+) {
+    let Some(pair) = style.pseudos.as_deref() else {
+        return;
+    };
+    if let Some(before) = &pair.before {
+        let _ = pseudo_leaf(id, before, taffy_tree, children, fonts, true);
+    }
+    if let Some(after) = &pair.after {
+        let _ = pseudo_leaf(id, after, taffy_tree, children, fonts, false);
+    }
+}
+
 /// ::before/::after boxes for a host whose taffy node was just built
 /// (generated-content v1). The pseudo computed styles ride the host's entry
 /// in `styles` (cascade side: pseudo_styles); here they become leaves spliced

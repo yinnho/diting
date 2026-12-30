@@ -142,6 +142,7 @@ pub(crate) fn purge_iframe_caches(gs: &JsState, old_root: NodeId) {
     purge_thread_iframe_caches_for_root(old_root);
     if let Some(dom) = gs.dom.as_ref() {
         dom.invalidate_iframe_subtree_caches(old_root);
+        diting_layout::purge_iframe_style_memo(dom, old_root);
     }
     if gs.image_decode_cache.rgba_cached_bytes() > 0 {
         gs.image_decode_cache.clear_rgba();
@@ -285,6 +286,29 @@ fn has_scroll_snap_css_fast(css: &str) -> bool {
 }
 
 #[cfg(feature = "screenshot")]
+const IFRAME_CSS_PARSE_LRU_CAP: usize = 24;
+#[cfg(feature = "screenshot")]
+const IFRAME_CSS_PARSE_LRU_MAX_TOTAL_RULES: usize = 40_000;
+
+#[cfg(feature = "screenshot")]
+fn push_iframe_css_parse_lru(entry: IframeCssParseLruEntry) {
+    let incoming_rules = entry.1.0.len();
+    IFRAME_CSS_PARSE_LRU.with(|c| {
+        let mut v = c.borrow_mut();
+        let mut total_rules: usize = v.iter().map(|(_, p, _)| p.0.len()).sum();
+        while !v.is_empty()
+            && (v.len() >= IFRAME_CSS_PARSE_LRU_CAP
+                || total_rules.saturating_add(incoming_rules)
+                    > IFRAME_CSS_PARSE_LRU_MAX_TOTAL_RULES)
+        {
+            let (_, evicted, _) = v.remove(0);
+            total_rules = total_rules.saturating_sub(evicted.0.len());
+        }
+        v.push(entry);
+    });
+}
+
+#[cfg(feature = "screenshot")]
 fn iframe_parse_css(
     gs: &JsState,
     css: &str,
@@ -343,33 +367,23 @@ fn iframe_parse_css(
         .and_then(|(k, a)| (*k == key).then(|| std::sync::Arc::clone(a)))
     {
         let has_snap = has_scroll_snap_css_fast(css);
-        IFRAME_CSS_PARSE_LRU.with(|c| {
-            let mut v = c.borrow_mut();
-            if v.len() >= 24 {
-                v.remove(0);
-            }
-            v.push((lru_key, std::sync::Arc::clone(&hit), has_snap));
-        });
+        push_iframe_css_parse_lru((lru_key, std::sync::Arc::clone(&hit), has_snap));
         return (key, hit, has_snap);
     }
     *gs.iframe_sheet_parse_cache.borrow_mut() = None;
     let has_snap = has_scroll_snap_css_fast(css);
     let parsed = diting_css::props::with_session_props(None, &[], || {
-        let (rules, keyframes) = diting_css::parse_stylesheet_timed_with(
+        let (mut rules, mut keyframes) = diting_css::parse_stylesheet_timed_with(
             css,
             (vw, vh),
             gs.media_type,
             &gs.media_overrides,
         );
+        rules.shrink_to_fit();
+        keyframes.shrink_to_fit();
         std::sync::Arc::new((rules, keyframes, diting_css::props::registry_snapshot()))
     });
-    IFRAME_CSS_PARSE_LRU.with(|c| {
-        let mut v = c.borrow_mut();
-        if v.len() >= 24 {
-            v.remove(0);
-        }
-        v.push((lru_key, std::sync::Arc::clone(&parsed), has_snap));
-    });
+    push_iframe_css_parse_lru((lru_key, std::sync::Arc::clone(&parsed), has_snap));
     *gs.iframe_sheet_parse_cache.borrow_mut() = Some((key, std::sync::Arc::clone(&parsed)));
     (key, parsed, has_snap)
 }

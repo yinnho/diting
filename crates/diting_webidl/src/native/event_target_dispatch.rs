@@ -22,56 +22,97 @@ use v8::Local;
 // ---- Event access (the only place dispatch touches event state) ---------
 
 use super::event::{
-    S_BUBBLES, S_CANCELABLE, S_COMPOSED, S_CURRENT, S_DISPATCHED, S_IMMEDIATE, S_PASSIVE, S_PATH,
-    S_PATH_DONE, S_PHASE, S_PREVENTED, S_STOPPED, S_TARGET, S_TRUSTED, S_TYPE, S_UNINITIALIZED,
-    S_WAS_DISPATCHED, state_of,
+    EventStateHandle, F_DISPATCHED, F_IMMEDIATE, F_PATH_DONE, F_PREVENTED, F_STOPPED, F_TRUSTED,
+    F_UNINITIALIZED, F_WAS_DISPATCHED, S_BUBBLES, S_CANCELABLE, S_COMPOSED, S_DISPATCHED,
+    S_IMMEDIATE, S_PASSIVE, S_PATH_DONE, S_PREVENTED, S_STOPPED, S_TARGET, S_TRUSTED, S_TYPE,
+    S_UNINITIALIZED, S_WAS_DISPATCHED, state_of,
 };
 use super::event_target_shadow::{
     ActiveCheckCache, ActivePathGuard, FastEventPath, LazyPath, build_fast_event_path,
     dispatch_shadow, resolve_lazy_target,
 };
 
-/// A branded event, viewed as its state array. Invariants are event.rs':
-/// slot presence is the brand, indices are the `S_*` constants.
+/// A branded event, viewed through its Oilpan `EventCppObj` state handle.
 pub(super) struct EventView<'a> {
     pub(super) obj: Local<'a, v8::Object>,
-    st: Local<'a, v8::Array>,
+    st: EventStateHandle<'a>,
 }
 
 impl<'a> EventView<'a> {
-    fn new_with_key(
-        scope: &mut v8::PinScope<'a, '_>,
-        obj: Local<'a, v8::Object>,
-        key: Local<'a, v8::Private>,
-    ) -> Option<Self> {
-        obj.get_private(scope, key)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .or_else(|| state_of(scope, obj))
-            .map(|st| EventView { obj, st })
+    #[inline]
+    fn new(scope: &mut v8::PinScope<'a, '_>, obj: Local<'a, v8::Object>) -> Option<Self> {
+        state_of(scope, obj).map(|st| EventView { obj, st })
     }
-    pub(super) fn get(&self, scope: &mut v8::PinScope<'a, '_>, i: u32) -> Local<'a, v8::Value> {
+    #[inline]
+    pub(super) fn get(&self, scope: &v8::PinScope<'a, '_>, i: u32) -> Local<'a, v8::Value> {
         self.st
             .get_index(scope, i)
             .unwrap_or_else(|| v8::undefined(scope).into())
     }
-    pub(super) fn set(&self, scope: &mut v8::PinScope<'a, '_>, i: u32, v: Local<'a, v8::Value>) {
+    #[inline]
+    pub(super) fn set(&self, scope: &v8::PinScope<'_, '_>, i: u32, v: Local<'_, v8::Value>) {
         self.st.set_index(scope, i, v);
     }
-    pub(super) fn truthy(&self, scope: &mut v8::PinScope<'a, '_>, i: u32) -> bool {
-        self.get(scope, i).is_true()
+    #[inline]
+    pub(super) fn truthy(&self, scope: &v8::PinScope<'_, '_>, i: u32) -> bool {
+        let ev = self.st.as_ref();
+        match i {
+            S_BUBBLES => ev.flag(super::event::F_BUBBLES),
+            S_CANCELABLE => ev.flag(super::event::F_CANCELABLE),
+            S_COMPOSED => ev.flag(super::event::F_COMPOSED),
+            S_PREVENTED => ev.flag(F_PREVENTED),
+            S_STOPPED => ev.flag(F_STOPPED),
+            S_IMMEDIATE => ev.flag(F_IMMEDIATE),
+            S_PASSIVE => ev.flag(super::event::F_PASSIVE),
+            S_TRUSTED => ev.flag(F_TRUSTED),
+            S_DISPATCHED => ev.flag(F_DISPATCHED),
+            S_PATH_DONE => ev.flag(F_PATH_DONE),
+            S_UNINITIALIZED => ev.flag(F_UNINITIALIZED),
+            S_WAS_DISPATCHED => ev.flag(F_WAS_DISPATCHED),
+            _ => self.st.get_index(scope, i).is_some_and(|v| v.is_true()),
+        }
     }
-    pub(super) fn set_bool(&self, scope: &mut v8::PinScope<'a, '_>, i: u32, v: bool) {
-        self.set(scope, i, v8::Boolean::new(scope, v).into());
+    #[inline]
+    pub(super) fn set_bool(&self, scope: &v8::PinScope<'_, '_>, i: u32, v: bool) {
+        let ev = self.st.as_ref();
+        match i {
+            S_BUBBLES => ev.set_flag(super::event::F_BUBBLES, v),
+            S_CANCELABLE => ev.set_flag(super::event::F_CANCELABLE, v),
+            S_COMPOSED => ev.set_flag(super::event::F_COMPOSED, v),
+            S_PREVENTED => ev.set_flag(F_PREVENTED, v),
+            S_STOPPED => ev.set_flag(F_STOPPED, v),
+            S_IMMEDIATE => ev.set_flag(F_IMMEDIATE, v),
+            S_PASSIVE => ev.set_flag(super::event::F_PASSIVE, v),
+            S_TRUSTED => ev.set_flag(F_TRUSTED, v),
+            S_DISPATCHED => ev.set_flag(F_DISPATCHED, v),
+            S_PATH_DONE => ev.set_flag(F_PATH_DONE, v),
+            S_UNINITIALIZED => ev.set_flag(F_UNINITIALIZED, v),
+            S_WAS_DISPATCHED => ev.set_flag(F_WAS_DISPATCHED, v),
+            _ => {
+                let bv: Local<v8::Value> = v8::Boolean::new(scope, v).into();
+                self.st.set_index(scope, i, bv);
+            }
+        }
     }
-    fn set_phase(
-        &self,
-        scope: &mut v8::PinScope<'a, '_>,
-        phase: i32,
-        current: Local<'a, v8::Value>,
-    ) {
-        let p = v8::Integer::new(scope, phase);
-        self.set(scope, S_PHASE, p.into());
-        self.set(scope, S_CURRENT, current);
+    #[inline]
+    fn set_phase(&self, scope: &v8::PinScope<'_, '_>, phase: i32, current: Local<'_, v8::Value>) {
+        let ev = self.st.as_ref();
+        ev.phase.set(phase);
+        ev.set_current_target(scope, current);
+    }
+    #[inline]
+    fn set_path_token(&self, scope: &v8::PinScope<'_, '_>, tok: i32) {
+        self.st.as_ref().set_path_token(scope, tok);
+    }
+    #[inline]
+    fn finish_dispatch(&self, scope: &v8::PinScope<'_, '_>) {
+        let ev = self.st.as_ref();
+        ev.phase.set(0);
+        ev.set_current_target(scope, v8::null(scope).into());
+        ev.clear_path(scope);
+        let f = ev.flags.get();
+        ev.flags
+            .set((f & !(F_STOPPED | F_IMMEDIATE | F_DISPATCHED)) | F_PATH_DONE);
     }
 }
 
@@ -658,12 +699,12 @@ pub(super) fn dispatch_direct<'a>(
     let prefix = "Failed to execute 'dispatchEvent' on 'EventTarget'";
     let global = scope.get_current_context().global(scope);
     let (
-        [ev_state_priv, et_listeners_priv, hooks_priv, cur_ev_priv],
+        [_ev_state_priv, et_listeners_priv, hooks_priv, cur_ev_priv],
         has_win_event,
         has_stamped_incumbent,
     ) = fast_dispatch_realm_info(scope, global);
     let h = global.get_private(scope, hooks_priv).and_then(as_obj);
-    let Some(ev) = EventView::new_with_key(scope, evo, ev_state_priv) else {
+    let Some(ev) = EventView::new(scope, evo) else {
         throw_type(
             scope,
             &format!("{prefix}: parameter 1 is not of type 'Event'."),
@@ -686,13 +727,11 @@ pub(super) fn dispatch_direct<'a>(
         );
         return None;
     }
-    let bool_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-    let bool_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     if ev.truthy(scope, S_WAS_DISPATCHED) {
-        ev.set(scope, S_TRUSTED, bool_false);
+        ev.set_bool(scope, S_TRUSTED, false);
     }
-    ev.set(scope, S_WAS_DISPATCHED, bool_true);
-    ev.set(scope, S_DISPATCHED, bool_true);
+    ev.set_bool(scope, S_WAS_DISPATCHED, true);
+    ev.set_bool(scope, S_DISPATCHED, true);
 
     let ty_raw = ev.get(scope, S_TYPE);
     let ty = Local::<v8::String>::try_from(ty_raw)
@@ -829,7 +868,7 @@ pub(super) fn dispatch_direct<'a>(
             rel_obj.is_some_and(|rt| crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, rt));
         let has_shadow = fp.has_shadow || rel_in_shadow;
 
-        ev.set(scope, S_PATH_DONE, bool_false);
+        ev.set_bool(scope, S_PATH_DONE, false);
         let bubbles = ev.truthy(scope, S_BUBBLES);
         if native_hooks {
             if ty_s == "click" {
@@ -897,8 +936,7 @@ pub(super) fn dispatch_direct<'a>(
                     &fp.tail_objs,
                 );
                 active_path_guard = Some(guard);
-                let tv: Local<v8::Value> = v8::Integer::new(scope, token).into();
-                ev.set(scope, S_PATH, tv);
+                ev.set_path_token(scope, token);
                 LazyPath::Token
             } else {
                 LazyPath::Shared {
@@ -1025,18 +1063,9 @@ pub(super) fn dispatch_direct<'a>(
     if scope.is_execution_terminating() {
         return None;
     }
-    let nul = v8::null(scope);
-    ev.set_phase(scope, 0, nul.into());
-    for (slot, val) in [
-        (S_STOPPED, bool_false),
-        (S_IMMEDIATE, bool_false),
-        (S_PATH, nul.into()),
-        (S_PATH_DONE, bool_true),
-        (S_DISPATCHED, bool_false),
-    ] {
-        ev.set(scope, slot, val);
-    }
+    ev.finish_dispatch(scope);
     if clear_targets {
+        let nul = v8::null(scope);
         ev.set(scope, S_TARGET, nul.into());
         event_hooks::set_event_related_target(scope, evo, nul.into());
     } else if let Some(rel_ov) = final_rel_override {
@@ -1232,10 +1261,8 @@ mod tests {
             let ev_k = v8::String::new(scope, "__abortedEv").unwrap();
             let ev_obj =
                 Local::<v8::Object>::try_from(global.get(scope, ev_k.into()).unwrap()).unwrap();
-            let ev_priv = crate::realm_state::cached_ev_priv(scope, 0, b"diting#ev-state");
-            let ev_view = EventView::new_with_key(scope, ev_obj, ev_priv).unwrap();
-            let stale_tv: Local<v8::Value> = v8::Integer::new(scope, tok_old).into();
-            ev_view.set(scope, S_PATH, stale_tv);
+            let ev_view = EventView::new(scope, ev_obj).unwrap();
+            ev_view.set_path_token(scope, tok_old);
 
             let (_guard_live, _tok_live) =
                 ActivePathGuard::push(scope, Some(obj_live), Vec::new(), false, &[]);

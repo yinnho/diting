@@ -425,7 +425,7 @@ pub(crate) fn detect<S: StyleLookup>(
     styles: &S,
     root: NodeId,
 ) -> DetectOutcome {
-    if HIDDEN.with(|h| h.get()) {
+    if HIDDEN.with(|h| h.get()) || !CLASSIC.with(|c| c.get()) {
         return DetectOutcome::default();
     }
     const EPS: f32 = 0.01;
@@ -711,6 +711,10 @@ impl SolvedGeometry {
     /// `pseudos.overflow_extent` update, leaving unannotated nodes as zero-copy
     /// `Arc` clones sharing storage with [`crate::StyleTree::styles`].
     pub fn annotate_styles_shared(&self, styles: &mut crate::style_tree::SharedStyleMap) {
+        let mut dedup: rustc_hash::FxHashMap<
+            (usize, Option<[u32; 2]>),
+            std::sync::Arc<ComputedStyle>,
+        > = rustc_hash::FxHashMap::default();
         for (id, u) in &self.used_scrollbars {
             if let Some(arc) = styles.get_mut(id)
                 && arc.used_scrollbar != Some(*u)
@@ -764,7 +768,15 @@ impl SolvedGeometry {
             if cur.pseudos.as_ref().and_then(|pp| pp.overflow_extent) == Some(ext) {
                 continue;
             }
-            if let Some(arc) = styles.get_mut(&dom_id) {
+            let key = (
+                std::sync::Arc::as_ptr(cur) as usize,
+                Some([ext[0].to_bits(), ext[1].to_bits()]),
+            );
+            if let Some(shared_arc) = dedup.get(&key) {
+                if let Some(slot) = styles.get_mut(&dom_id) {
+                    *slot = std::sync::Arc::clone(shared_arc);
+                }
+            } else if let Some(arc) = styles.get_mut(&dom_id) {
                 let s = std::sync::Arc::make_mut(arc);
                 if let Some(pp) = s.pseudos.as_mut() {
                     pp.overflow_extent = Some(ext);
@@ -775,6 +787,7 @@ impl SolvedGeometry {
                         overflow_extent: Some(ext),
                     }));
                 }
+                dedup.insert(key, std::sync::Arc::clone(arc));
             }
         }
     }

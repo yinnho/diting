@@ -29,6 +29,7 @@ mod async_op;
 mod bake;
 mod callbacks;
 pub mod code_cache;
+pub mod cppgc_bridge;
 mod entry;
 mod shared_isolate;
 pub use async_op::{

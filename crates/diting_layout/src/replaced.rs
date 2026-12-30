@@ -610,36 +610,31 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
             &default_style
         }
     };
-    let tag = tree
-        .with_node(id, |n| n.as_element().map(|e| e.local.to_string()))
-        .flatten()
-        .unwrap_or_default();
-    let attr = |name: &str| {
-        tree.with_node(id, |n| n.get_attribute(name).map(|v| v.to_string()))
-            .flatten()
-            .and_then(|v| v.parse::<f32>().ok())
-    };
-    let (aw, ah) = (attr("width"), attr("height"));
-    // Natural size AND whether a missing axis derives from the ratio.
-    let (nat_w, nat_h, ratio_transfer) = match tag.as_str() {
-        // Form controls (obscura#807 class): Chrome-shaped default boxes.
-        // Text-like inputs ≈ the size=20 default column; checkbox/radio are
-        // square 13px widgets; button-like inputs approximate label width
-        // from the value attribute (input has no laid-out text of its own);
-        // textarea is the cols=20/rows=2 default box. All three axes are
-        // overridable per-axis by CSS/attribute width & height below.
-        "input" => {
-            let ty = tree
-                .with_node(id, |n| {
-                    n.get_attribute("type").map(|v| v.to_ascii_lowercase())
-                })
-                .flatten()
-                .unwrap_or_default();
-            match ty.as_str() {
-                "checkbox" | "radio" => (13.0, 13.0, false),
-                // Chrome's default slider box (blitz#456).
-                "range" => (129.0, 16.0, false),
-                "image" => {
+    let (tag, parent_id, aw, ah, nat_w, nat_h, ratio_transfer) = {
+        let view = tree.read_view();
+        let node = view.get(id);
+        let parent_id = node.and_then(|n| n.parent);
+        let tag_str = node
+            .and_then(|n| n.as_element())
+            .map(|e| e.local.as_str())
+            .unwrap_or("");
+        let attr_f32 = |name: &str| {
+            node.and_then(|n| n.get_attribute(name))
+                .and_then(|v| v.parse::<f32>().ok())
+        };
+        let (aw, ah) = if tag_str == "svg" {
+            (None, None)
+        } else {
+            (attr_f32("width"), attr_f32("height"))
+        };
+        let (nat_w, nat_h, ratio_transfer) = match tag_str {
+            "input" => {
+                let ty = node.and_then(|n| n.get_attribute("type")).unwrap_or("");
+                if ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio") {
+                    (13.0, 13.0, false)
+                } else if ty.eq_ignore_ascii_case("range") {
+                    (129.0, 16.0, false)
+                } else if ty.eq_ignore_ascii_case("image") {
                     let img_ratio = images.get(&id).map(|i| i.width as f32 / i.height as f32);
                     let (w, h) = match (aw, ah) {
                         (Some(w), Some(h)) if h > 0.0 => (w, h),
@@ -652,161 +647,209 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
                         _ => (177.0, 22.0),
                     };
                     (w, h, true)
-                }
-                "button" | "submit" | "reset" => {
-                    // Same precedence as the paint run: dirty value, then the
-                    // parsed value attribute, then Chrome's default "Submit".
-                    let label = tree
-                        .with_node(id, |n| {
-                            n.live_value()
-                                .map(|v| v.to_string())
-                                .or_else(|| n.get_attribute("value").map(|v| v.to_string()))
-                        })
-                        .flatten()
-                        .unwrap_or_default();
-                    let label: String = if label.is_empty() && ty == "submit" {
-                        "Submit".to_string()
+                } else if ty.eq_ignore_ascii_case("button")
+                    || ty.eq_ignore_ascii_case("submit")
+                    || ty.eq_ignore_ascii_case("reset")
+                {
+                    let label = node
+                        .and_then(|n| n.live_value().or_else(|| n.get_attribute("value")))
+                        .unwrap_or("");
+                    let label = if label.is_empty() && ty.eq_ignore_ascii_case("submit") {
+                        "Submit"
                     } else {
                         label
                     };
                     (label.chars().count() as f32 * 8.8 + 20.0, 22.0, false)
-                }
-                _ => (177.0, 22.0, false),
-            }
-        }
-        "textarea" => {
-            let rows = tree
-                .with_node(id, |n| {
-                    n.get_attribute("rows")
-                        .and_then(|v| v.trim().parse::<i32>().ok())
-                        .filter(|&r| r > 0)
-                })
-                .flatten()
-                .unwrap_or(2) as f32;
-            let lh = match style.line_height {
-                Some(diting_css::LineHeightSpec::Px(px)) if px.is_finite() && px > 0.0 => px,
-                Some(diting_css::LineHeightSpec::Number(n)) if n.is_finite() && n > 0.0 => {
-                    n * style.font_size.unwrap_or(16.0)
-                }
-                _ => 19.0,
-            };
-            (177.0, rows * lh, false)
-        }
-        // An atomic replaced box like the others: options never lay out as
-        // page text (a closed select paints one label). Width tracks the
-        // label it will paint — the same precedence form_control_run
-        // resolves — with control padding and dropdown-arrow room added,
-        // matching how the button arm sizes from its label.
-        // Listbox `<select>` (`multiple` or `size > 1`) sizes height from
-        // visible rows (default 4 for `multiple`, else `size`) × 18px.
-        "select" => {
-            let (is_multiple, size_attr) = tree
-                .with_node(id, |n| {
-                    let mult = n.get_attribute("multiple").is_some();
-                    let sz = n
-                        .get_attribute("size")
-                        .and_then(|v| v.trim().parse::<u32>().ok())
-                        .filter(|&s| s > 0);
-                    (mult, sz)
-                })
-                .unwrap_or((false, None));
-            let is_listbox = is_multiple || size_attr.is_some_and(|s| s > 1);
-            let label = tree
-                .with_node(id, |n| n.live_value().map(|v| v.to_string()))
-                .flatten()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| selected_option_label(tree, id))
-                .unwrap_or_default();
-            let w = (label.chars().count() as f32 * 8.8 + 36.0).max(if is_listbox {
-                80.0
-            } else {
-                36.0
-            });
-            let h = if is_listbox {
-                let rows = size_attr.unwrap_or(if is_multiple { 4 } else { 1 }).max(1);
-                rows as f32 * 18.0
-            } else {
-                22.0
-            };
-            (w, h, false)
-        }
-        "canvas" => (aw.unwrap_or(300.0), ah.unwrap_or(150.0), true),
-        "audio" => {
-            let has_controls = tree
-                .with_node(id, |n| n.get_attribute("controls").is_some())
-                .unwrap_or(false);
-            if has_controls {
-                (aw.unwrap_or(300.0), ah.unwrap_or(54.0), false)
-            } else {
-                (0.0, 0.0, false)
-            }
-        }
-        "video" | "iframe" | "embed" | "object" => {
-            (aw.unwrap_or(300.0), ah.unwrap_or(150.0), false)
-        }
-        // svg: the viewBox IS the intrinsic size/ratio — the element box
-        // maps onto it at paint (that map is the zoom semantics of this
-        // batch). Attr w/h override per-axis and back-fill through the
-        // viewBox ratio; negative SVG lengths clamp to 0 (or defer to the
-        // viewBox ratio when the other axis is positive).
-        "svg" => {
-            let fs = style.font_size.unwrap_or(16.0);
-            let svg_attr = |name: &str| {
-                tree.with_node(id, |n| n.get_attribute(name).map(|v| v.to_string()))
-                    .flatten()
-                    .map(|v| svg::parse_svg_attr_len(&v, fs))
-                    .unwrap_or(svg::SvgAttrLen::Missing)
-            };
-            let (sw, sh) = (svg_attr("width"), svg_attr("height"));
-            let vb = tree
-                .with_node(id, |n| n.get_attribute("viewBox").map(|v| v.to_string()))
-                .flatten()
-                .and_then(|v| svg::parse_view_box(&v));
-            match vb {
-                Some((_, _, vw, vh)) => {
-                    let r = vw / vh;
-                    let (w, h) = match (sw, sh) {
-                        (svg::SvgAttrLen::Valid(w), svg::SvgAttrLen::Valid(h)) => (w, h),
-                        (svg::SvgAttrLen::Valid(w), _) => (w, w / r),
-                        (_, svg::SvgAttrLen::Valid(h)) => (h * r, h),
-                        (svg::SvgAttrLen::Missing, svg::SvgAttrLen::Missing) => (vw, vh),
-                        _ => (0.0, 0.0),
-                    };
-                    (w, h, true)
-                }
-                None => {
-                    let w = match sw {
-                        svg::SvgAttrLen::Valid(v) => v,
-                        svg::SvgAttrLen::Negative => 0.0,
-                        svg::SvgAttrLen::Missing => 300.0,
-                    };
-                    let h = match sh {
-                        svg::SvgAttrLen::Valid(v) => v,
-                        svg::SvgAttrLen::Negative => 0.0,
-                        svg::SvgAttrLen::Missing => 150.0,
-                    };
-                    (w, h, false)
+                } else {
+                    (177.0, 22.0, false)
                 }
             }
-        }
-        // img: attrs override the decoded image per-axis, the image ratio
-        // back-fills a free axis; with nothing at all, 300×150.
-        _ => {
-            let img_ratio = images.get(&id).map(|i| i.width as f32 / i.height as f32);
-            let (w, h) = match (aw, ah) {
-                (Some(w), Some(h)) if h > 0.0 => (w, h),
-                (Some(w), None) => (w, w / img_ratio.unwrap_or(2.0)),
-                (None, Some(h)) => (h * img_ratio.unwrap_or(2.0), h),
-                (None, None) => images
-                    .get(&id)
-                    .map(|i| (i.width as f32, i.height as f32))
-                    .unwrap_or((300.0, 150.0)),
-                // Degenerate attrs (e.g. height="0"): the CSS default box.
-                _ => (300.0, 150.0),
-            };
-            (w, h, true)
-        }
+            "textarea" => {
+                let rows = node
+                    .and_then(|n| n.get_attribute("rows"))
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .filter(|&r| r > 0)
+                    .unwrap_or(2) as f32;
+                let lh = match style.line_height {
+                    Some(diting_css::LineHeightSpec::Px(px)) if px.is_finite() && px > 0.0 => px,
+                    Some(diting_css::LineHeightSpec::Number(n)) if n.is_finite() && n > 0.0 => {
+                        n * style.font_size.unwrap_or(16.0)
+                    }
+                    _ => 19.0,
+                };
+                (177.0, rows * lh, false)
+            }
+            "select" => {
+                let is_multiple = node.is_some_and(|n| n.get_attribute("multiple").is_some());
+                let size_attr = node
+                    .and_then(|n| n.get_attribute("size"))
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|&s| s > 0);
+                let is_listbox = is_multiple || size_attr.is_some_and(|s| s > 1);
+                let live_label = node
+                    .and_then(|n| n.live_value())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                drop(view);
+                let label = live_label
+                    .or_else(|| selected_option_label(tree, id))
+                    .unwrap_or_default();
+                let w = (label.chars().count() as f32 * 8.8 + 36.0).max(if is_listbox {
+                    80.0
+                } else {
+                    36.0
+                });
+                let h = if is_listbox {
+                    let rows = size_attr.unwrap_or(if is_multiple { 4 } else { 1 }).max(1);
+                    rows as f32 * 18.0
+                } else {
+                    22.0
+                };
+                return build_replaced_leaf_finish(
+                    tree,
+                    styles,
+                    id,
+                    parent_id,
+                    style,
+                    taffy_tree,
+                    node_map,
+                    strut_descent,
+                    "select",
+                    aw,
+                    ah,
+                    w,
+                    h,
+                    false,
+                );
+            }
+            "canvas" => (aw.unwrap_or(300.0), ah.unwrap_or(150.0), true),
+            "audio" => {
+                if node.is_some_and(|n| n.get_attribute("controls").is_some()) {
+                    (aw.unwrap_or(300.0), ah.unwrap_or(54.0), false)
+                } else {
+                    (0.0, 0.0, false)
+                }
+            }
+            "video" | "iframe" | "embed" | "object" => {
+                (aw.unwrap_or(300.0), ah.unwrap_or(150.0), false)
+            }
+            "svg" => {
+                let fs = style.font_size.unwrap_or(16.0);
+                let svg_attr = |name: &str| {
+                    node.and_then(|n| n.get_attribute(name))
+                        .map(|v| svg::parse_svg_attr_len(v, fs))
+                        .unwrap_or(svg::SvgAttrLen::Missing)
+                };
+                let (sw, sh) = (svg_attr("width"), svg_attr("height"));
+                let vb = node
+                    .and_then(|n| n.get_attribute("viewBox"))
+                    .and_then(svg::parse_view_box);
+                let (w, h, rt) = match vb {
+                    Some((_, _, vw, vh)) => {
+                        let r = vw / vh;
+                        let (w, h) = match (sw, sh) {
+                            (svg::SvgAttrLen::Valid(w), svg::SvgAttrLen::Valid(h)) => (w, h),
+                            (svg::SvgAttrLen::Valid(w), _) => (w, w / r),
+                            (_, svg::SvgAttrLen::Valid(h)) => (h * r, h),
+                            (svg::SvgAttrLen::Missing, svg::SvgAttrLen::Missing) => (vw, vh),
+                            _ => (0.0, 0.0),
+                        };
+                        (w, h, true)
+                    }
+                    None => (
+                        match sw {
+                            svg::SvgAttrLen::Valid(v) => v,
+                            svg::SvgAttrLen::Negative => 0.0,
+                            svg::SvgAttrLen::Missing => 300.0,
+                        },
+                        match sh {
+                            svg::SvgAttrLen::Valid(v) => v,
+                            svg::SvgAttrLen::Negative => 0.0,
+                            svg::SvgAttrLen::Missing => 150.0,
+                        },
+                        false,
+                    ),
+                };
+                let (saw, sah) = (
+                    match sw {
+                        svg::SvgAttrLen::Valid(v) => Some(v),
+                        _ => None,
+                    },
+                    match sh {
+                        svg::SvgAttrLen::Valid(v) => Some(v),
+                        _ => None,
+                    },
+                );
+                return build_replaced_leaf_finish(
+                    tree,
+                    styles,
+                    id,
+                    parent_id,
+                    style,
+                    taffy_tree,
+                    node_map,
+                    strut_descent,
+                    "svg",
+                    saw,
+                    sah,
+                    w,
+                    h,
+                    rt,
+                );
+            }
+            _ => {
+                let img_ratio = images.get(&id).map(|i| i.width as f32 / i.height as f32);
+                let (w, h) = match (aw, ah) {
+                    (Some(w), Some(h)) if h > 0.0 => (w, h),
+                    (Some(w), None) => (w, w / img_ratio.unwrap_or(2.0)),
+                    (None, Some(h)) => (h * img_ratio.unwrap_or(2.0), h),
+                    (None, None) => images
+                        .get(&id)
+                        .map(|i| (i.width as f32, i.height as f32))
+                        .unwrap_or((300.0, 150.0)),
+                    _ => (300.0, 150.0),
+                };
+                (w, h, true)
+            }
+        };
+        let static_tag = if tag_str == "img" { "img" } else { "" };
+        (static_tag, parent_id, aw, ah, nat_w, nat_h, ratio_transfer)
     };
+    build_replaced_leaf_finish(
+        tree,
+        styles,
+        id,
+        parent_id,
+        style,
+        taffy_tree,
+        node_map,
+        strut_descent,
+        tag,
+        aw,
+        ah,
+        nat_w,
+        nat_h,
+        ratio_transfer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_replaced_leaf_finish<S: StyleLookup>(
+    tree: &DomTree,
+    styles: &S,
+    id: NodeId,
+    parent_id: Option<NodeId>,
+    style: &ComputedStyle,
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
+    strut_descent: f32,
+    tag: &str,
+    aw: Option<f32>,
+    ah: Option<f32>,
+    nat_w: f32,
+    nat_h: f32,
+    ratio_transfer: bool,
+) -> Option<diting_taffy::tree::NodeId> {
     // #120 zoom: the natural box is a declaration-class size — attrs are
     // presentational hints, decoded image dimensions and the form-control
     // default boxes are intrinsic — and Chrome renders all of them scaled
@@ -819,18 +862,8 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
     // presentational-hint DECLARATIONS, so a CSS override of one axis does
     // not re-derive the other (#cssw stays 100×200, not 100×50). Canvas
     // attrs ARE the intrinsic size and never block.
-    let (attr_dw, attr_dh) = if tag == "img" {
+    let (attr_dw, attr_dh) = if tag == "img" || tag == "svg" {
         (aw.is_some(), ah.is_some())
-    } else if tag == "svg" {
-        let fs = style.font_size.unwrap_or(16.0);
-        let has_valid = |name: &str| {
-            tree.with_node(id, |n| n.get_attribute(name).map(|v| v.to_string()))
-                .flatten()
-                .is_some_and(|v| {
-                    matches!(svg::parse_svg_attr_len(&v, fs), svg::SvgAttrLen::Valid(_))
-                })
-        };
-        (has_valid("width"), has_valid("height"))
     } else {
         (false, false)
     };
@@ -991,10 +1024,7 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
         height: crate::style_map::lpa_clamp(style.max_height, by_extra),
     };
 
-    let parent_style = tree
-        .with_node(id, |n| n.parent)
-        .flatten()
-        .and_then(|p| styles.get_style(&p));
+    let parent_style = parent_id.and_then(|p| styles.get_style(&p));
     let abspos = matches!(
         style.position,
         Some(PositionMode::Absolute | PositionMode::Fixed)
@@ -1013,7 +1043,8 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
             style.flex_basis,
             Some(Length::Px(_) | Length::Percent(_) | Length::Calc { .. })
         );
-    let pct_h_ok = pct_height_resolves(tree, styles, id);
+    let pct_h_ok = matches!(style.height, Some(Length::Percent(_) | Length::Calc { .. }))
+        && pct_height_resolves(tree, styles, id);
     let css_w_definite = matches!(style.width, Some(Length::Px(_)))
         || (matches!(style.width, Some(Length::Percent(_) | Length::Calc { .. }))
             && (abspos || cb_width_definite(tree, styles, id)))

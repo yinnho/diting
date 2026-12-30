@@ -102,7 +102,22 @@ pub(crate) fn is_viewport_root(
 ) -> bool {
     let mut tag_is_html = false;
     let mut tag_is_body = false;
-    if let Some(nid) = nid_i32(scope, el)
+    // fast-path: known non-html/body packed HTML tags cannot be the viewport root.
+    if let Some((_, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el) {
+        let tid = crate::dom_wrapper::dom_brand_tag_id(brand);
+        if tid != 0 {
+            if tid == 23 {
+                tag_is_html = true;
+            } else if tid == 22 {
+                tag_is_body = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    if !tag_is_html
+        && !tag_is_body
+        && let Some(nid) = nid_i32(scope, el)
         && let Some((h, b)) = crate::dom_direct::with_dom_tree(scope, |h| {
             let tag = h.raw_tag_name(nid);
             (
@@ -545,17 +560,19 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
                 mode == 5,
             ));
         }
-        7 => {
-            let extent_el = viewport_storage_el(scope, global, this);
-            let n = el_scroll_extent(scope, global, extent_el, true)
-                .unwrap_or_else(|| el_extent(scope, global, this, true, 100.0));
-            rv.set_double(n);
+        7 | 8 => {
+            rv.set_double(fast::cb_geom_scroll_extent(
+                scope,
+                global,
+                this,
+                nid_opt,
+                mode == 7,
+            ));
         }
         _ => {
-            let extent_el = viewport_storage_el(scope, global, this);
-            let n = el_scroll_extent(scope, global, extent_el, false)
-                .unwrap_or_else(|| el_extent(scope, global, this, false, 20.0));
-            rv.set_double(n);
+            rv.set_double(fast::cb_geom_scroll_extent(
+                scope, global, this, nid_opt, false,
+            ));
         }
     }
 });
@@ -1250,23 +1267,11 @@ pub(crate) fn install_element_box_and_mutators(
         let iv = v8::Integer::new(scope, i as i32);
         svg_dacc(scope, ep, prop, cb_el_geom_get, None, Some(iv.into()));
     }
-    let i0 = v8::Integer::new(scope, 0);
-    let i1 = v8::Integer::new(scope, 1);
-    svg_dacc(
+    super::domcore_elem_fast_api::install_el_scroll_fast_accessors(
         scope,
         ep,
-        "scrollTop",
         cb_el_scroll_pos_get,
-        Some(cb_el_scroll_pos_set),
-        Some(i0.into()),
-    );
-    svg_dacc(
-        scope,
-        ep,
-        "scrollLeft",
-        cb_el_scroll_pos_get,
-        Some(cb_el_scroll_pos_set),
-        Some(i1.into()),
+        cb_el_scroll_pos_set,
     );
     svg_dmth(scope, ep, "getBoundingClientRect", 0, cb_el_gbcr, None);
     svg_dmth(scope, ep, "getClientRects", 0, cb_el_gcr, None);
@@ -1301,9 +1306,12 @@ pub(crate) fn install_element_box_and_mutators(
         None,
     );
     svg_dmth(scope, ep, "scrollIntoView", 0, cb_el_scroll_into_view, None);
-    svg_dmth(scope, ep, "scrollTo", 0, cb_el_scroll_to, None);
-    svg_dmth(scope, ep, "scroll", 0, cb_el_scroll_to, None);
-    svg_dmth(scope, ep, "scrollBy", 0, cb_el_scroll_by, None);
+    super::domcore_elem_fast_api::install_el_scroll_fast_methods(
+        scope,
+        ep,
+        cb_el_scroll_to,
+        cb_el_scroll_by,
+    );
     install_element_anim_and_mutators(scope, global, ep);
 }
 

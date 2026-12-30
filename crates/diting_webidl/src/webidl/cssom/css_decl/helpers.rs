@@ -1167,12 +1167,10 @@ pub(crate) fn make_rule_decl<'s>(
     text: &str,
     parent_rule: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let raw_obj = super::create_decl_raw(scope, global, None)?;
-    if let Some(cname) = prop_obj(scope, parent_rule, "constructor")
+    let rk: &str = prop_obj(scope, parent_rule, "constructor")
         .and_then(|c| get_prop(scope, c, "name"))
         .map(|v| v.to_rust_string_lossy(scope))
-    {
-        let rk = match cname.as_str() {
+        .map(|cname| match cname.as_str() {
             "CSSStyleRule" => {
                 let is_constructed = prop_obj(scope, parent_rule, "parentStyleSheet")
                     .and_then(|s| get_prop(scope, s, "_constructed"))
@@ -1186,35 +1184,27 @@ pub(crate) fn make_rule_decl<'s>(
             "CSSCounterStyleRule" => "counter-style",
             "CSSFontPaletteValuesRule" => "font-palette-values",
             _ => "",
-        };
-        if !rk.is_empty() {
-            let rkv = v8_str(scope, rk);
-            crate::webidl::dom::dom_shims_core::install_hidden_val(
-                scope,
-                raw_obj,
-                "_ruleKind",
-                rkv.into(),
-            );
-            if rk == "page" {
-                crate::webidl::cssom::css_dom::apply_page_descriptors_proto(scope, global, raw_obj);
-            }
-            if rk == "font-face" {
-                let tag = v8::Symbol::get_to_string_tag(scope);
-                let tv = v8_str(scope, "CSSFontFaceDescriptors");
-                let mut td = v8::PropertyDescriptor::new_from_value_writable(tv.into(), false);
-                td.set_enumerable(false);
-                td.set_configurable(true);
-                let _ = raw_obj.define_property(scope, tag.into(), &td);
-            }
-        }
+        })
+        .unwrap_or("");
+    let rk_code = super::props_fast::rule_kind_to_code((!rk.is_empty()).then_some(rk));
+    let obj = super::create_decl_raw_with_kind(scope, global, None, rk_code)?;
+    if rk == "page" {
+        crate::webidl::cssom::css_dom::apply_page_descriptors_proto(scope, global, obj);
     }
-    let obj = crate::webidl::cssom::css_dom::wrap_style_proxy_direct(scope, global, raw_obj)?;
+    if rk == "font-face" {
+        let tag = v8::Symbol::get_to_string_tag(scope);
+        let tv = v8_str(scope, "CSSFontFaceDescriptors");
+        let mut td = v8::PropertyDescriptor::new_from_value_writable(tv.into(), false);
+        td.set_enumerable(false);
+        td.set_configurable(true);
+        let _ = obj.define_property(scope, tag.into(), &td);
+    }
     set_prop_str(scope, obj, "cssText", text);
     // Install `_parentRule` AFTER populating initial `cssText` so parsing a
     // stylesheet's rules does not mark the parent sheet as `_cssomEdited`.
     crate::webidl::dom::dom_shims_core::install_hidden_val(
         scope,
-        raw_obj,
+        obj,
         "_parentRule",
         parent_rule.into(),
     );

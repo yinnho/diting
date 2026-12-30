@@ -13,6 +13,9 @@
 //! sibling combinators, non-exact attribute operators, escapes, or invalid syntax
 //! (preserving 100% CSS Selectors Level 4 & `SyntaxError` spec fidelity).
 
+#[path = "domcore_query_direct.rs"]
+pub(super) mod direct;
+
 use std::cell::RefCell;
 
 use diting_dom::diting_html5ever::{LocalName, local_name, ns};
@@ -1056,12 +1059,7 @@ fn exec_direct_walk(
     mut on_match: impl FnMut(NodeId) -> bool,
 ) {
     match direct {
-        DirectSel::Atom(a) => {
-            let prep = a.prepare();
-            walk_elements_stackless(rv, root, |id, node| {
-                matches_prepared_atom(node, &prep) && on_match(id)
-            });
-        }
+        DirectSel::Atom(a) => direct::walk_direct_atom(rv, root, a, on_match),
         DirectSel::PresentAttr(attr_s) => {
             let attr_a = Some(static_local_name(attr_s).unwrap_or_else(|| LocalName::from(attr_s)));
             walk_elements_stackless(rv, root, |id, node| {
@@ -1446,48 +1444,6 @@ pub(crate) fn matches_fast_in_scope(
         try_matches_selector_fast(h.0, NodeId::new(id as u32), sel)
     })
     .flatten()
-}
-
-/// Scope-level `querySelector`: runs direct fast path and fallback inside a
-/// single zero-TLS `with_fast_dom_tree` borrow.
-#[inline]
-pub(crate) fn query_selector_in_scope(
-    scope: &v8::PinScope<'_, '_>,
-    root_i32: i32,
-    sel: &str,
-) -> Option<Result<i32, String>> {
-    if let Some(res) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-        if root_i32 >= 0
-            && let Some(hit) = try_query_selector_fast(h.0, NodeId::new(root_i32 as u32), sel)
-        {
-            return Ok(hit.map_or(-1, |id| id.raw() as i32));
-        }
-        h.query_selector(root_i32, sel)
-    }) {
-        return Some(res);
-    }
-    crate::dom_direct::with_dom_tree_ref(scope, |h| h.query_selector(root_i32, sel))
-}
-
-/// Scope-level `querySelectorAll`: runs direct fast path and fallback inside a
-/// single zero-TLS `with_fast_dom_tree` borrow.
-#[inline]
-pub(crate) fn query_selector_all_in_scope(
-    scope: &v8::PinScope<'_, '_>,
-    root_i32: i32,
-    sel: &str,
-) -> Option<Result<Vec<i32>, String>> {
-    if let Some(res) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-        if root_i32 >= 0
-            && let Some(hits) = try_query_selector_all_fast(h.0, NodeId::new(root_i32 as u32), sel)
-        {
-            return Ok(hits.into_iter().map(|id| id.raw() as i32).collect());
-        }
-        h.query_selector_all(root_i32, sel)
-    }) {
-        return Some(res);
-    }
-    crate::dom_direct::with_dom_tree_ref(scope, |h| h.query_selector_all(root_i32, sel))
 }
 
 #[cfg(test)]

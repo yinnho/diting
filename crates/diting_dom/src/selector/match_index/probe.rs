@@ -4,7 +4,6 @@
 //! 1,500-line god-file cap (ARCHITECTURE.md §6 P2) while keeping index
 //! assembly, temporary sub-bucket overlays, and element probing together.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -16,56 +15,26 @@ use diting_selectors::matching::{
 };
 use diting_selectors::parser::SelectorList;
 
-use super::super::bloom::AncestorBloom;
 use super::super::dirty::MatchDirty;
 use super::super::rule_compile::{CompiledRule, RuleKey, compile_rule, selector_has_part};
 use super::super::rule_deps::{RuleDepTables, RuleDepTablesBuilder};
 use super::super::{DitingSelector, DomElement};
 pub(in crate::selector) use super::fast_match::RuleBuckets;
-use super::fast_match::{FastListPlan, WithinWideCache, active_tree_state, rule_gate_masks};
-use super::invalidation::{AncBlooms, Bloom128, FastAncestorBloom, InvalidationTable};
+use super::fast_match::{
+    FastListPlan, STATE_SUBJ_FOCUS, WithinWideCache, active_tree_state, bucket_compiled_rule,
+    rule_gate_masks,
+};
+use super::invalidation::{AncBlooms, Bloom128, InvalidationTable, PseudoListPlans};
 pub(in crate::selector) use super::invalidation::{RuleAncestorHashes, SelectorBloomFilter};
 use crate::tree::{DomTree, DomTreeInner, NodeData, NodeId};
 
-fn bucket_rule(rule: &CompiledRule, ri_u32: u32, quirks: bool, buckets: &mut RuleBuckets) {
-    let mut bucketed = false;
-    let mut has_any_sel = false;
-    let mut has_unkeyed = false;
-    rule.for_each_rightmost_key(|key| {
-        has_any_sel = true;
-        match key {
-            Some(RuleKey::Id(id)) => {
-                buckets.insert_id(id, ri_u32, quirks);
-                bucketed = true;
-            }
-            Some(RuleKey::Class(class)) => {
-                buckets.insert_class(class, ri_u32, quirks);
-                bucketed = true;
-            }
-            Some(RuleKey::Attr(attr)) => {
-                buckets.insert_attr(attr.as_ref(), ri_u32);
-                bucketed = true;
-            }
-            Some(RuleKey::Tag(tag)) => {
-                buckets.insert_tag(tag, ri_u32);
-                bucketed = true;
-            }
-            Some(RuleKey::Root) => {
-                buckets.insert_root(ri_u32);
-                bucketed = true;
-            }
-            None => {
-                has_unkeyed = true;
-            }
-        }
-    });
-    if !has_any_sel {
-        return;
-    }
-    if has_unkeyed || !bucketed {
-        buckets.unkeyed.push(ri_u32);
-    }
-}
+#[path = "probe_scratch.rs"]
+mod probe_scratch;
+
+pub(super) use probe_scratch::compact_hit_maps;
+use probe_scratch::{
+    ScratchGuard, insert_hit_vec, insert_pseudo_vec, record_dense_hit, record_dense_pseudo_hit,
+};
 
 fn rule_has_part(r: &CompiledRule) -> bool {
     r.plain
@@ -305,7 +274,7 @@ impl SubBuckets {
         if parent.dup_followers.is_empty() {
             for &ri in subset {
                 let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
-                bucket_rule(&parent.rules[ri], ri_u32, parent.quirks, &mut buckets);
+                bucket_compiled_rule(&parent.rules[ri], ri_u32, parent.quirks, &mut buckets);
             }
         } else {
             let mut grouped: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
@@ -323,7 +292,7 @@ impl SubBuckets {
             leaders.sort_unstable();
             for rep in leaders {
                 let rep_u32 = u32::try_from(rep).expect("CSS rule index exceeds u32::MAX");
-                bucket_rule(&parent.rules[rep], rep_u32, parent.quirks, &mut buckets);
+                bucket_compiled_rule(&parent.rules[rep], rep_u32, parent.quirks, &mut buckets);
                 if let Some(members) = grouped.remove(&rep)
                     && (members.len() > 1 || members[0] != rep)
                 {
@@ -356,190 +325,6 @@ impl SubBuckets {
             has_part_rules: self.has_part_rules,
             dup_expansion,
         }
-    }
-}
-
-pub(super) fn compact_hit_maps(
-    hits: &mut HashMap<usize, Vec<(usize, u32)>>,
-    pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
-) {
-    for v in hits.values_mut() {
-        v.shrink_to_fit();
-    }
-    hits.shrink_to_fit();
-    for slots in pseudo_hits.values_mut() {
-        for v in slots.iter_mut() {
-            v.shrink_to_fit();
-        }
-    }
-    pseudo_hits.shrink_to_fit();
-}
-
-struct ProbeScratch {
-    caches: diting_selectors::context::SelectorCaches,
-    used_selector_caches: bool,
-    anc_bloom: AncestorBloom,
-    fast_anc_bloom: FastAncestorBloom,
-    candidates: Vec<usize>,
-    gated_hits: Vec<usize>,
-    hits_by_rule: Vec<Vec<(usize, u32)>>,
-    hits_unsorted: Vec<bool>,
-    touched_hits: Vec<usize>,
-    pseudo_by_rule: Vec<[Vec<(usize, u32)>; 2]>,
-    pseudo_unsorted: Vec<[bool; 2]>,
-    touched_pseudo: Vec<usize>,
-}
-
-impl ProbeScratch {
-    fn new() -> Self {
-        Self {
-            caches: diting_selectors::context::SelectorCaches::default(),
-            used_selector_caches: false,
-            anc_bloom: AncestorBloom::new(),
-            fast_anc_bloom: FastAncestorBloom::new(),
-            candidates: Vec::with_capacity(32),
-            gated_hits: Vec::with_capacity(8),
-            hits_by_rule: Vec::new(),
-            hits_unsorted: Vec::new(),
-            touched_hits: Vec::with_capacity(64),
-            pseudo_by_rule: Vec::new(),
-            pseudo_unsorted: Vec::new(),
-            touched_pseudo: Vec::with_capacity(16),
-        }
-    }
-
-    fn prepare_rule_slots(&mut self, rule_count: usize) {
-        if self.hits_by_rule.len() < rule_count {
-            self.hits_by_rule.resize_with(rule_count, Vec::new);
-            self.hits_unsorted.resize(rule_count, false);
-            self.pseudo_by_rule
-                .resize_with(rule_count, || [Vec::new(), Vec::new()]);
-            self.pseudo_unsorted.resize(rule_count, [false, false]);
-        }
-    }
-}
-
-thread_local! {
-    static PROBE_SCRATCH: RefCell<Option<ProbeScratch>> = const { RefCell::new(None) };
-}
-
-struct ScratchGuard(Option<ProbeScratch>);
-
-impl ScratchGuard {
-    fn take() -> Self {
-        let s = PROBE_SCRATCH.with(|cell| cell.borrow_mut().take());
-        Self(Some(s.unwrap_or_else(ProbeScratch::new)))
-    }
-}
-
-impl Drop for ScratchGuard {
-    fn drop(&mut self) {
-        if let Some(mut s) = self.0.take() {
-            if s.candidates.capacity() > 4096 {
-                s.candidates = Vec::with_capacity(32);
-            } else {
-                s.candidates.clear();
-            }
-            for ri in s.touched_hits.drain(..) {
-                s.hits_by_rule[ri].clear();
-                s.hits_unsorted[ri] = false;
-            }
-            for ri in s.touched_pseudo.drain(..) {
-                s.pseudo_by_rule[ri][0].clear();
-                s.pseudo_by_rule[ri][1].clear();
-                s.pseudo_unsorted[ri] = [false, false];
-            }
-            if s.hits_by_rule.len() > 4096 {
-                s.hits_by_rule.truncate(4096);
-                s.hits_by_rule.shrink_to_fit();
-                s.hits_unsorted.truncate(4096);
-                s.hits_unsorted.shrink_to_fit();
-                s.pseudo_by_rule.truncate(4096);
-                s.pseudo_by_rule.shrink_to_fit();
-                s.pseudo_unsorted.truncate(4096);
-                s.pseudo_unsorted.shrink_to_fit();
-            }
-            s.gated_hits.clear();
-            s.fast_anc_bloom.clear();
-            s.anc_bloom.clear();
-            if s.used_selector_caches {
-                s.caches = diting_selectors::context::SelectorCaches::default();
-                s.used_selector_caches = false;
-            }
-            PROBE_SCRATCH.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(s);
-                }
-            });
-        }
-    }
-}
-
-#[inline]
-fn record_dense_hit(
-    hits_by_rule: &mut [Vec<(usize, u32)>],
-    hits_unsorted: &mut [bool],
-    touched: &mut Vec<usize>,
-    ri: usize,
-    node_idx: usize,
-    spec: u32,
-) {
-    let slot = &mut hits_by_rule[ri];
-    if slot.is_empty() {
-        touched.push(ri);
-    } else if slot[slot.len() - 1].0 > node_idx {
-        hits_unsorted[ri] = true;
-    }
-    slot.push((node_idx, spec));
-}
-
-#[inline]
-fn record_dense_pseudo_hit(
-    pseudo_by_rule: &mut [[Vec<(usize, u32)>; 2]],
-    pseudo_unsorted: &mut [[bool; 2]],
-    touched: &mut Vec<usize>,
-    ri: usize,
-    pslot: usize,
-    node_idx: usize,
-    spec: u32,
-) {
-    let pair = &mut pseudo_by_rule[ri];
-    if pair[0].is_empty() && pair[1].is_empty() {
-        touched.push(ri);
-    }
-    let vec = &mut pair[pslot];
-    if !vec.is_empty() && vec[vec.len() - 1].0 > node_idx {
-        pseudo_unsorted[ri][pslot] = true;
-    }
-    vec.push((node_idx, spec));
-}
-
-#[inline]
-fn insert_hit_vec(map: &mut HashMap<usize, Vec<(usize, u32)>>, ri: usize, v: Vec<(usize, u32)>) {
-    if let Some(existing) = map.get_mut(&ri) {
-        existing.extend(v);
-        existing.sort_unstable_by_key(|&(i, _)| i);
-    } else {
-        map.insert(ri, v);
-    }
-}
-
-#[inline]
-fn insert_pseudo_vec(
-    map: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
-    ri: usize,
-    v: [Vec<(usize, u32)>; 2],
-) {
-    if let Some(existing) = map.get_mut(&ri) {
-        for (slot, part) in v.into_iter().enumerate() {
-            if !part.is_empty() {
-                existing[slot].extend(part);
-                existing[slot].sort_unstable_by_key(|&(i, _)| i);
-            }
-        }
-    } else {
-        map.insert(ri, v);
     }
 }
 
@@ -621,7 +406,7 @@ impl DomTree {
                 seen.insert(sel_str, ri);
             }
             leader_of.push(ri_u32);
-            bucket_rule(rule, ri_u32, quirks, &mut buckets);
+            bucket_compiled_rule(rule, ri_u32, quirks, &mut buckets);
         }
         buckets.compact();
 
@@ -676,12 +461,27 @@ impl DomTree {
                 let before = hashes_for(before_list);
                 let after = hashes_for(after_list);
                 let (plain_common_mask, plain_parent_mask, plain_gp_mask) = common_masks(&plain);
-                let (before_common_mask, before_parent_mask, before_gp_mask) =
-                    common_masks(&before);
-                let (after_common_mask, after_parent_mask, after_gp_mask) = common_masks(&after);
                 let mut plain_plan = FastListPlan::build(r.plain.as_ref(), &plain);
-                let mut before_plan = FastListPlan::build(before_list, &before);
-                let mut after_plan = FastListPlan::build(after_list, &after);
+                let mut pseudo_plans = if before_list.is_some() || after_list.is_some() {
+                    let (before_common_mask, before_parent_mask, before_gp_mask) =
+                        common_masks(&before);
+                    let (after_common_mask, after_parent_mask, after_gp_mask) =
+                        common_masks(&after);
+                    let before_plan = FastListPlan::build(before_list, &before);
+                    let after_plan = FastListPlan::build(after_list, &after);
+                    Some(Box::new(PseudoListPlans {
+                        before_common_mask,
+                        before_parent_mask,
+                        before_gp_mask,
+                        after_common_mask,
+                        after_parent_mask,
+                        after_gp_mask,
+                        before_plan,
+                        after_plan,
+                    }))
+                } else {
+                    None
+                };
                 if !quirks {
                     let (mut n_keys, mut kc, mut ki) = (0usize, None, None);
                     r.for_each_rightmost_key(|k| {
@@ -697,10 +497,12 @@ impl DomTree {
                     if n_keys == 1 && (kc.is_some() || ki.is_some()) {
                         if r.routing.is_none() {
                             plain_plan.reduce_by_single_bucket_key(kc, ki);
-                        } else if r.plain.is_none() && before_list.is_some() != after_list.is_some()
+                        } else if r.plain.is_none()
+                            && before_list.is_some() != after_list.is_some()
+                            && let Some(pp) = pseudo_plans.as_deref_mut()
                         {
-                            before_plan.reduce_by_single_bucket_key(kc, ki);
-                            after_plan.reduce_by_single_bucket_key(kc, ki);
+                            pp.before_plan.reduce_by_single_bucket_key(kc, ki);
+                            pp.after_plan.reduce_by_single_bucket_key(kc, ki);
                         }
                     }
                 }
@@ -711,15 +513,8 @@ impl DomTree {
                     plain_common_mask,
                     plain_parent_mask,
                     plain_gp_mask,
-                    before_common_mask,
-                    before_parent_mask,
-                    before_gp_mask,
-                    after_common_mask,
-                    after_parent_mask,
-                    after_gp_mask,
                     plain_plan,
-                    before_plan,
-                    after_plan,
+                    pseudo_plans,
                     rule_req_state: 0,
                 };
                 rh.rule_req_state = rule_gate_masks(&rh).map_or(0, |(_, _, _, st)| st);
@@ -811,6 +606,7 @@ impl DomTree {
     ) {
         let is_xml = self.is_xml_document();
         let active_state = active_tree_state(self);
+        let focused_node = self.focused_node();
         let inner = self.borrow_inner();
         let quirks_mode = if inner.quirks {
             QuirksMode::Quirks
@@ -827,6 +623,8 @@ impl DomTree {
         let fast_anc_bloom = &mut scratch.fast_anc_bloom;
         let candidates = &mut scratch.candidates;
         let gated_hits = &mut scratch.gated_hits;
+        let seen_gen = &mut scratch.seen_gen;
+        let seen_epoch = &mut scratch.seen_epoch;
         let hits_by_rule = &mut scratch.hits_by_rule;
         let hits_unsorted = &mut scratch.hits_unsorted;
         let touched_hits = &mut scratch.touched_hits;
@@ -912,7 +710,7 @@ impl DomTree {
                 if last_gated_parent != Some(parent_elem) {
                     gated_hits.clear();
                     for g in &index.buckets.unkeyed_gated {
-                        if (recording || (g.req_state & !active_state) == 0)
+                        if (recording || (!g.subj_focus_only && (g.req_state & !active_state) == 0))
                             && fa.matches(g.cum, g.parent, g.gp)
                         {
                             gated_hits.push(g.ri as usize);
@@ -923,10 +721,20 @@ impl DomTree {
                 if !gated_hits.is_empty() {
                     candidates.extend_from_slice(gated_hits);
                 }
+                if !recording && focused_node == Some(desc_id) {
+                    for g in &index.buckets.unkeyed_gated {
+                        if g.subj_focus_only
+                            && (g.req_state & !active_state) == 0
+                            && fa.matches(g.cum, g.parent, g.gp)
+                        {
+                            candidates.push(g.ri as usize);
+                        }
+                    }
+                }
             }
             let (need_sort, class_val, id_val) = index.buckets.probe_element_with_attrs(
                 n,
-                name.local.as_str(),
+                &name.local,
                 index.quirks,
                 is_root,
                 candidates,
@@ -935,8 +743,22 @@ impl DomTree {
                 continue;
             }
             if need_sort {
-                candidates.sort_unstable();
-                candidates.dedup();
+                *seen_epoch = seen_epoch.wrapping_add(1);
+                if *seen_epoch == 0 {
+                    seen_gen.fill(0);
+                    *seen_epoch = 1;
+                }
+                let epoch = *seen_epoch;
+                let mut write = 0usize;
+                for read in 0..candidates.len() {
+                    let ri = candidates[read];
+                    if seen_gen[ri] != epoch {
+                        seen_gen[ri] = epoch;
+                        candidates[write] = ri;
+                        write += 1;
+                    }
+                }
+                candidates.truncate(write);
             }
             if let Some(allowed) = allowed_rules {
                 match index.dup_expansion {
@@ -970,6 +792,11 @@ impl DomTree {
                 parent_elem = resolved.1;
             }
             let is_html_in_html = !is_xml && name.ns == ns!(html);
+            let elem_state = if focused_node == Some(desc_id) {
+                active_state | STATE_SUBJ_FOCUS
+            } else {
+                active_state
+            };
             let mut servo_synced_for_elem = false;
             let element = DomElement::new(self, desc_id);
             let mut elem_static_candidate = false;
@@ -1042,7 +869,7 @@ impl DomTree {
                         }
                         ch.matches_after_bloom(
                             &inner,
-                            parent_elem,
+                            fast_anc_bloom.stack_slice(),
                             name,
                             attrs,
                             class_val,
@@ -1068,6 +895,7 @@ impl DomTree {
                         if !fa.matches(common_mask, common_parent, common_gp) {
                             return None;
                         }
+                        let anc_stack = fast_anc_bloom.stack_slice();
                         for ch in chs.iter() {
                             if !fa.matches(ch.cum_mask, ch.parent_mask, ch.gp_mask) {
                                 continue;
@@ -1077,7 +905,7 @@ impl DomTree {
                             }
                             if ch.matches_after_bloom(
                                 &inner,
-                                parent_elem,
+                                anc_stack,
                                 name,
                                 attrs,
                                 class_val,
@@ -1096,7 +924,7 @@ impl DomTree {
                         needs_servo_bloom,
                         common_state_mask,
                     } => {
-                        if !recording && (common_state_mask & !active_state) != 0 {
+                        if !recording && (common_state_mask & !elem_state) != 0 {
                             return None;
                         }
                         let fa = if let Some(fa) = fast_anc_opt {
@@ -1118,7 +946,7 @@ impl DomTree {
                             }
                             if recording {
                                 elem_static_candidate = true;
-                                if (common_state_mask & !active_state) != 0 {
+                                if (common_state_mask & !elem_state) != 0 {
                                     return None;
                                 }
                             }
@@ -1134,7 +962,7 @@ impl DomTree {
                                     continue;
                                 }
                                 any_static = true;
-                                if (b.req_state_mask & !active_state) == 0 {
+                                if (b.req_state_mask & !elem_state) == 0 {
                                     first_live = Some(bi);
                                     break;
                                 }
@@ -1191,7 +1019,7 @@ impl DomTree {
                                 &slice[start_idx..],
                                 &blooms[start_idx..],
                                 fa,
-                                active_state,
+                                elem_state,
                                 element,
                                 &mut context,
                                 in_shadow_from_outer_doc,
@@ -1213,12 +1041,14 @@ impl DomTree {
                 ) {
                     record_dense_hit(hits_by_rule, hits_unsorted, touched_hits, ri, idx, spec);
                 }
-                if let Some(routing) = index.rules[ri].routing.as_ref() {
+                if let (Some(routing), Some(pp)) =
+                    (index.rules[ri].routing.as_ref(), rh.pseudo_plans.as_deref())
+                {
                     if let Some(spec) = eval_plan(
-                        &rh.before_plan,
-                        rh.before_common_mask,
-                        rh.before_parent_mask,
-                        rh.before_gp_mask,
+                        &pp.before_plan,
+                        pp.before_common_mask,
+                        pp.before_parent_mask,
+                        pp.before_gp_mask,
                         &rh.before,
                         routing.before.as_ref(),
                     ) {
@@ -1233,10 +1063,10 @@ impl DomTree {
                         );
                     }
                     if let Some(spec) = eval_plan(
-                        &rh.after_plan,
-                        rh.after_common_mask,
-                        rh.after_parent_mask,
-                        rh.after_gp_mask,
+                        &pp.after_plan,
+                        pp.after_common_mask,
+                        pp.after_parent_mask,
+                        pp.after_gp_mask,
                         &rh.after,
                         routing.after.as_ref(),
                     ) {

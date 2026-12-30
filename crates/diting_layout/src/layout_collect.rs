@@ -325,6 +325,17 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
         cache.prev_paint_order.clear();
         cache.prev_pseudo_hits.clear();
         cache.abs_by_node.clear();
+        let est = solved.node_map.len();
+        if est > 0 {
+            let est_flat = est.saturating_add(solved.flattened.len());
+            rects.reserve(est_flat.saturating_sub(rects.len()));
+            local_geom.reserve(est.saturating_sub(local_geom.len()));
+            paint_order.reserve(est);
+            cache.entries.reserve(est.saturating_mul(2));
+            if !solved.flattened.is_empty() {
+                cache.abs_by_node.reserve(est.saturating_mul(2));
+            }
+        }
     } else {
         std::mem::swap(&mut cache.prev_paint_order, paint_order);
         paint_order.clear();

@@ -125,6 +125,13 @@ pub struct WebidlRealmState {
     pub(crate) perf_coi: Cell<bool>,
     pub(crate) perf_last_now: Cell<f64>,
     pub(crate) ev_is_trusted_getter: RefCell<Option<v8::Global<v8::Function>>>,
+    /// Cached `ObjectTemplate` (`internal_field_count = 1`) for fast direct Rust
+    /// `Event` / `MouseEvent` / `FocusEvent` API wrapper allocation without
+    /// rebuilding a template on every `el.click()` / `focus()` / synthetic event.
+    pub(crate) ev_api_tmpl: RefCell<Option<v8::Global<v8::ObjectTemplate>>>,
+    /// Cached internalized `v8::String` keys for hot `Event` / `CustomEvent`
+    /// construction: `[bubbles, cancelable, composed, detail, isTrusted]`.
+    pub(crate) ev_init_keys: RefCell<Option<[v8::Global<v8::String>; 5]>>,
     pub(crate) has_stamped_incumbent: Cell<bool>,
     /// Cached `v8::Private` handles for hot Event/EventTarget paths:
     /// 0=`diting#ev-state`, 1=`diting#et-listeners`, 2=`diting#event-hooks`,
@@ -232,6 +239,8 @@ impl WebidlRealmState {
             perf_coi: Cell::new(false),
             perf_last_now: Cell::new(f64::NEG_INFINITY),
             ev_is_trusted_getter: RefCell::new(None),
+            ev_api_tmpl: RefCell::new(None),
+            ev_init_keys: RefCell::new(None),
             has_stamped_incumbent: Cell::new(false),
             ev_priv_cache: RefCell::new([const { None }; 5]),
         }
@@ -302,6 +311,8 @@ impl WebidlRealmState {
         self.perf_coi.set(false);
         self.perf_last_now.set(f64::NEG_INFINITY);
         *self.ev_is_trusted_getter.borrow_mut() = None;
+        *self.ev_api_tmpl.borrow_mut() = None;
+        *self.ev_init_keys.borrow_mut() = None;
         self.has_stamped_incumbent.set(false);
         *self.ev_priv_cache.borrow_mut() = [const { None }; 5];
         self.dom_tree.borrow_mut().take();

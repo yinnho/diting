@@ -6,18 +6,87 @@ use diting_css::{
     WhiteSpace,
 };
 use diting_dom::tree::{DomTree, NodeId};
-use diting_taffy::prelude::JustifyContent;
+use diting_taffy::prelude::{JustifyContent, Style};
+use rustc_hash::FxHashMap;
 
 use crate::float_flow;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::replaced::is_replaced_tag;
 use crate::solve_fixup::StyleLookup;
+use crate::style_map::to_taffy_style_with_display;
 use crate::text::{self, FontBook};
 use crate::text_ctx::ResolvedTextCtx;
 use crate::text_run::{
-    TextLeaf, build_word_leaves, pin_leaf_widths, run_wrapper_style_dir, ws_rank,
+    TextLeaf, build_word_leaves, font_context, leaf_descent, pin_leaf_widths,
+    run_wrapper_style_dir, ws_rank,
 };
 use crate::text_src::{self, collapse_run_whitespace, trim_run_edge_whitespace};
+
+/// Per-build memo for `to_taffy_style_with_display`, keyed by
+/// `(raw_style as *const ComputedStyle as usize, eff_display, pct_h)`.
+/// Sound for the lifetime of one `build_element_with_flags` pass because
+/// `styles` is immutably borrowed for the entire pass.
+#[derive(Default)]
+pub(crate) struct TaffyStyleCache {
+    map: FxHashMap<(usize, u8), Style>,
+}
+
+impl TaffyStyleCache {
+    #[inline]
+    pub(crate) fn get_or_build(
+        &mut self,
+        raw_style: &ComputedStyle,
+        display: CssDisplay,
+        pct_h: bool,
+    ) -> Style {
+        let tag = match display {
+            CssDisplay::Block => 0,
+            CssDisplay::Inline => 1,
+            CssDisplay::InlineBlock => 2,
+            CssDisplay::Flex => 3,
+            CssDisplay::Grid => 4,
+            CssDisplay::Table => 5,
+            CssDisplay::TableRow => 6,
+            CssDisplay::TableCell => 7,
+            CssDisplay::TableCaption => 8,
+            CssDisplay::None => 9,
+        } | ((pct_h as u8) << 6);
+        let key = (raw_style as *const ComputedStyle as usize, tag);
+        if let Some(cached) = self.map.get(&key) {
+            return cached.clone();
+        }
+        let built = to_taffy_style_with_display(raw_style, display, pct_h);
+        if self.map.len() < 1024 {
+            self.map.insert(key, built.clone());
+        }
+        built
+    }
+}
+
+#[inline(never)]
+pub(super) fn disable_flex_shrink(
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    node: diting_taffy::tree::NodeId,
+) {
+    let _ = taffy_tree.with_style_mut(node, |ls| {
+        ls.flex_shrink = 0.0;
+    });
+}
+
+/// Strut descent for an inline-level replaced atom: the descent of the
+/// element's inherited font context (the strut IS a zero-width glyph of the
+/// line's font). Block-level replaced boxes pass 0.
+pub(crate) fn strut_descent_for<S: StyleLookup>(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &S,
+    fonts: &FontBook,
+) -> f32 {
+    let (fs, bold, _) = font_context(tree, id, styles, fonts);
+    // Whole-pixel pad so the padded leaf height survives taffy's integer
+    // rounding exactly and collect's subtract-back lands on the true box.
+    leaf_descent(fonts, fs, bold).ceil()
+}
 
 // Partition children into block-level elements (direct taffy children)
 // and inline runs (text + inline elements). A PURE-text run (only text
@@ -495,7 +564,7 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
                 _ => {}
             }
         }
-        if let Ok(wrapper) = taffy_tree.new_with_children(wstyle, &leaves) {
+        if let Ok(wrapper) = taffy_tree.new_with_owned_children(wstyle, leaves) {
             run_wrappers.insert(wrapper);
             direct.push(wrapper);
         }

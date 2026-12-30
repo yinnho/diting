@@ -1,53 +1,39 @@
-//! Event / CustomEvent as native interfaces (M3 step C). Same laws as the
-//! module doc in `mod.rs`, with one storage difference: the state lives in
-//! a V8 *private slot* holding a fixed-layout array, not in internal
-//! fields - because `class T extends Event` allocates a plain JS object
-//! for `this` (no template reserved its fields), and the base constructor
-//! must be able to brand THAT too. Chrome's answer to the same subclass
-//! question is the C++ wrapper; a private slot is our wrapper.
+//! Event / CustomEvent as native interfaces backed by V8 158 `v8::cppgc`
+//! (Oilpan) [`EventCppObj`] (zero V8 JS `Array` allocations).
 //!
-//! Layout of the state array (see the `S_*` indices):
-//!   type, target, currentTarget, eventPhase, bubbles, cancelable,
-//!   composed, defaultPrevented, stopped, immediateStopped, inPassive,
-//!   timeStamp, isTrusted, dispatched, detail, path, pathDone
+//! Presence of the `TAG_EVENT` CppHeap wrapper IS the Event brand (unforgeable:
+//! page scripts can neither forge a `CppHeapPointerTag` nor inspect it). Works
+//! identically on direct construction, `class T extends Event`, `Reflect.construct`,
+//! and all `UIEvent` / native event subclasses.
 //!
-//! The dispatch flag (`S_DISPATCHED`) is the DOM spec's one flag: it makes
-//! re-entrant dispatchEvent throw InvalidStateError (event_target.rs) and
-//! initEvent inert mid-dispatch.
+//! The dispatch flag (`F_DISPATCHED`) is the DOM spec's one flag: it makes
+//! re-entrant `dispatchEvent` throw `InvalidStateError` (`event_target.rs`) and
+//! `initEvent` inert mid-dispatch.
 //!
-//! isTrusted is [LegacyUnforgeable] (Chrome truth 145): an OWN accessor
-//! `{e:true, c:false, getter-only}` installed per instance - the single
-//! own property any event object has (`Object.getOwnPropertyNames(new
-//! Event('x'))` is exactly `["isTrusted"]`).
+//! `isTrusted` is `[LegacyUnforgeable]` (Chrome truth 145): an OWN accessor
+//! `{e:true, c:false, getter-only}` installed per instance - the single own
+//! property any event object has (`Object.getOwnPropertyNames(new Event('x'))`
+//! is exactly `["isTrusted"]`).
 
-use v8::{FunctionCallbackInfo, FunctionTemplate, Local, PropertyAttribute};
+#[path = "event_state.rs"]
+mod event_state;
 
-use crate::webidl::finalize::finalize_window::{
-    RawCb, SyncCFunction, SyncCFunctionInfo, push_fast_cfunc_refs,
+pub(crate) use event_state::{
+    EventStateHandle, F_BUBBLES, F_CANCELABLE, F_COMPOSED, F_DISPATCHED, F_IMMEDIATE, F_PASSIVE,
+    F_PATH_DONE, F_PREVENTED, F_STOPPED, F_TRUSTED, F_UNINITIALIZED, F_WAS_DISPATCHED,
+    PATH_TOKEN_NONE, S_BUBBLES, S_CANCELABLE, S_COMPOSED, S_CURRENT, S_DETAIL, S_DISPATCHED,
+    S_IMMEDIATE, S_PASSIVE, S_PATH, S_PATH_DONE, S_PHASE, S_PREVENTED, S_STAMP, S_STOPPED,
+    S_TARGET, S_TRUSTED, S_TYPE, S_UNINITIALIZED, S_WAS_DISPATCHED, new_event_wrapper,
+    push_event_fast_api_refs, state_of,
 };
 
-type Cb = unsafe extern "C" fn(*const FunctionCallbackInfo);
+use event_state::{
+    FAST_EV_IS_TRUSTED_GET, cached_ev_init_keys, fast_event_getter_cfunc, fast_event_method_cfunc,
+    fast_event_setter_cfunc, wrap_new_event,
+};
+use v8::{FunctionCallbackInfo, FunctionTemplate, Local, PropertyAttribute};
 
-pub(crate) fn push_event_fast_api_refs(refs: &mut Vec<RawCb>) {
-    for cf in [
-        &FAST_EV_PREVENT_DEFAULT,
-        &FAST_EV_STOP_PROPAGATION,
-        &FAST_EV_STOP_IMMEDIATE_PROPAGATION,
-        &FAST_EV_CANCEL_BUBBLE_SET,
-        &FAST_EV_RETURN_VALUE_SET,
-        &FAST_EV_BUBBLES_GET,
-        &FAST_EV_CANCELABLE_GET,
-        &FAST_EV_COMPOSED_GET,
-        &FAST_EV_DEFAULT_PREVENTED_GET,
-        &FAST_EV_RETURN_VALUE_GET,
-        &FAST_EV_CANCEL_BUBBLE_GET,
-        &FAST_EV_IS_TRUSTED_GET,
-        &FAST_EV_EVENT_PHASE_GET,
-    ] {
-        push_fast_cfunc_refs(refs, cf);
-    }
-    super::event_target::push_event_target_fast_api_refs(refs);
-}
+type Cb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
 pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
     [
@@ -63,78 +49,6 @@ pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
     .collect()
 }
 
-// ---- state layout --------------------------------------------------------
-
-pub(crate) const S_TYPE: u32 = 0;
-pub(crate) const S_TARGET: u32 = 1;
-pub(crate) const S_CURRENT: u32 = 2;
-pub(crate) const S_PHASE: u32 = 3;
-pub(crate) const S_BUBBLES: u32 = 4;
-pub(crate) const S_CANCELABLE: u32 = 5;
-pub(crate) const S_COMPOSED: u32 = 6;
-pub(crate) const S_PREVENTED: u32 = 7;
-pub(crate) const S_STOPPED: u32 = 8;
-pub(crate) const S_IMMEDIATE: u32 = 9;
-pub(crate) const S_PASSIVE: u32 = 10;
-pub(crate) const S_STAMP: u32 = 11;
-pub(crate) const S_TRUSTED: u32 = 12;
-pub(crate) const S_DISPATCHED: u32 = 13;
-pub(crate) const S_DETAIL: u32 = 14;
-pub(crate) const S_PATH: u32 = 15;
-pub(crate) const S_PATH_DONE: u32 = 16;
-pub(crate) const S_UNINITIALIZED: u32 = 17;
-pub(crate) const S_WAS_DISPATCHED: u32 = 18;
-
-/// The private-slot key under which an object carries its event state.
-/// Presence of the slot IS the Event brand (unforgeable: page scripts can
-/// neither create for_api symbols nor see them).
-#[inline]
-pub(crate) fn state_key<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'a, v8::Private> {
-    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
-        let rp = fp.realm_state.get();
-        if !rp.is_null() {
-            // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live on this isolate.
-            let st = unsafe { &*rp };
-            if let Some(g) = st.ev_priv_cache.borrow()[0].as_ref() {
-                return Local::new(scope, g);
-            }
-        }
-    }
-    crate::realm_state::cached_ev_priv(scope, 0, b"diting#ev-state")
-}
-
-#[inline]
-fn state_of_val<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    recv: Local<'a, v8::Value>,
-) -> Option<Local<'a, v8::Array>> {
-    let obj = Local::<v8::Object>::try_from(recv).ok()?;
-    state_of(scope, obj)
-}
-
-/// An object's event state array, or None when the object is not branded.
-pub(crate) fn state_of<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    obj: Local<'a, v8::Object>,
-) -> Option<Local<'a, v8::Array>> {
-    let key = state_key(scope);
-    if let Some(arr) = obj
-        .get_private(scope, key)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        return Some(arr);
-    }
-    if (obj.is_proxy() || crate::dom_wrapper::has_membrane_objects(scope))
-        && let Some(raw) = crate::webidl::core::dispatch::unwrap_membrane_only(scope, obj)
-        && !raw.strict_equals(obj.into())
-    {
-        return raw
-            .get_private(scope, key)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok());
-    }
-    None
-}
-
 fn s<'a>(scope: &mut v8::PinScope<'a, '_>, text: &str) -> Local<'a, v8::String> {
     v8::String::new(scope, text).unwrap()
 }
@@ -148,30 +62,6 @@ fn throw_type(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
     let m = s(scope, msg);
     let e = v8::Exception::type_error(scope, m);
     scope.throw_exception(e);
-}
-
-fn idx<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    st: Local<'a, v8::Array>,
-    i: u32,
-) -> Local<'a, v8::Value> {
-    match st.get_index(scope, i) {
-        Some(v) => v,
-        None => v8::undefined(scope).into(),
-    }
-}
-
-fn put<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    st: Local<'a, v8::Array>,
-    i: u32,
-    v: Local<'a, v8::Value>,
-) {
-    st.set_index(scope, i, v);
-}
-
-fn flag<'a>(scope: &mut v8::PinScope<'a, '_>, st: Local<'a, v8::Array>, i: u32) -> bool {
-    idx(scope, st, i).is_true()
 }
 
 fn b<'a>(scope: &mut v8::PinScope<'a, '_>, x: bool) -> Local<'a, v8::Value> {
@@ -339,7 +229,9 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
         return;
     }
     let a0 = args.get(0);
-    if a0.is_symbol() {
+    let ty: Local<v8::String> = if let Ok(s) = Local::<v8::String>::try_from(a0) {
+        s
+    } else if a0.is_symbol() {
         throw_type(
             scope,
             &format!(
@@ -348,9 +240,11 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
             ),
         );
         return;
-    }
-    let Some(ty) = a0.to_string(scope) else {
-        return;
+    } else {
+        let Some(s) = a0.to_string(scope) else {
+            return;
+        };
+        s
     };
     // EventInit dictionary: members are read once, in lexicographic order
     // (bubbles, cancelable, composed[, detail]); null/undefined = defaults;
@@ -358,33 +252,30 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     let mut bubbles = false;
     let mut cancelable = false;
     let mut composed = false;
-    let mut detail: Local<v8::Value> = v8::null(scope).into();
+    let mut detail: Option<Local<v8::Value>> = None;
     let d = args.get(1);
     if !(d.is_undefined() || d.is_null()) {
         if let Ok(dict) = Local::<v8::Object>::try_from(d) {
-            let kb = crate::webidl::core::v8_util::istr(scope, b"bubbles");
+            let [kb, kc, kp, kd, _] = cached_ev_init_keys(scope);
             let Some(bv) = dict.get(scope, kb.into()) else {
                 return;
             };
             bubbles = bv.boolean_value(scope);
-            let kc = crate::webidl::core::v8_util::istr(scope, b"cancelable");
             let Some(cv) = dict.get(scope, kc.into()) else {
                 return;
             };
             cancelable = cv.boolean_value(scope);
-            let kp = crate::webidl::core::v8_util::istr(scope, b"composed");
             let Some(pv) = dict.get(scope, kp.into()) else {
                 return;
             };
             composed = pv.boolean_value(scope);
             if it.parent.is_some() {
-                let kd = crate::webidl::core::v8_util::istr(scope, b"detail");
                 // `any detail = null`: undefined reads back as null.
                 let Some(dv) = dict.get(scope, kd.into()) else {
                     return;
                 };
-                if !dv.is_undefined() {
-                    detail = dv;
+                if !dv.is_undefined() && !dv.is_null() {
+                    detail = Some(dv);
                 }
             }
         } else {
@@ -398,7 +289,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
             return;
         }
     }
-    init_event_on_obj(
+    init_event_on_obj_with_ctx(
         scope,
         args.this(),
         ty,
@@ -407,6 +298,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
         composed,
         detail,
         false,
+        None,
     );
 });
 
@@ -445,12 +337,12 @@ pub(crate) fn init_event_on_obj<'a>(
     bubbles: bool,
     cancelable: bool,
     composed: bool,
-    detail: Local<'a, v8::Value>,
+    detail: Option<Local<'a, v8::Value>>,
     trusted: bool,
-) {
+) -> Option<EventStateHandle<'a>> {
     init_event_on_obj_with_ctx(
         scope, this, ty, bubbles, cancelable, composed, detail, trusted, None,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,77 +353,54 @@ fn init_event_on_obj_with_ctx<'a>(
     bubbles: bool,
     cancelable: bool,
     composed: bool,
-    detail: Local<'a, v8::Value>,
+    detail: Option<Local<'a, v8::Value>>,
     trusted: bool,
     ctx_hint: Option<Local<'a, v8::Context>>,
-) {
+) -> Option<EventStateHandle<'a>> {
     let now = event_timestamp_now(scope);
-    let null: Local<v8::Value> = v8::null(scope).into();
-    let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-    let stamp: Local<v8::Value> = v8::Number::new(scope, now).into();
-    let f_false: Local<v8::Value> = b(scope, false);
-    let f_true: Local<v8::Value> = b(scope, true);
-    let fb: Local<v8::Value> = if bubbles { f_true } else { f_false };
-    let fc: Local<v8::Value> = if cancelable { f_true } else { f_false };
-    let fp: Local<v8::Value> = if composed { f_true } else { f_false };
-    let ft: Local<v8::Value> = if trusted { f_true } else { f_false };
-    let st = v8::Array::new_with_elements(
-        scope,
-        &[
-            ty.into(),
-            null,
-            null,
-            zero,
-            fb,
-            fc,
-            fp,
-            f_false,
-            f_false,
-            f_false,
-            f_false,
-            stamp,
-            ft,
-            f_false,
-            detail,
-            null,
-            f_false,
-            f_false,
-            f_false,
-        ],
-    );
-    let key = state_key(scope);
-    this.set_private(scope, key, st.into());
+    let mut flags = 0u32;
+    if bubbles {
+        flags |= F_BUBBLES;
+    }
+    if cancelable {
+        flags |= F_CANCELABLE;
+    }
+    if composed {
+        flags |= F_COMPOSED;
+    }
+    if trusted {
+        flags |= F_TRUSTED;
+    }
+    let st = wrap_new_event(scope, this, flags, now)?;
+    let ev = st.as_ref();
+    ev.set_ty(scope, ty.into());
+    if let Some(dv) = detail {
+        ev.set_detail(scope, dv);
+    }
     install_is_trusted_with_ctx(scope, this, ctx_hint);
+    Some(st)
 }
 
 /// Direct Rust `EventInit` reader + `Event` branding on `this`, avoiding
 /// `Reflect.construct(Event, ...)` for native subclasses (`UIEvent`, `MouseEvent`,
-/// `KeyboardEvent`, etc.). Returns `false` if reading a dictionary getter threw.
+/// `KeyboardEvent`, etc.). Returns `None` if reading a dictionary getter threw.
 pub(crate) fn init_event_from_dict_on_obj<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     this: Local<'a, v8::Object>,
     ty: Local<'a, v8::String>,
     init_obj: Option<Local<'a, v8::Object>>,
-) -> bool {
+) -> Option<EventStateHandle<'a>> {
     let mut bubbles = false;
     let mut cancelable = false;
     let mut composed = false;
     let mut view_ctx_hint: Option<Local<'a, v8::Context>> = None;
     if let Some(dict) = init_obj {
-        let kb = crate::webidl::core::v8_util::istr(scope, b"bubbles");
-        let Some(bv) = dict.get(scope, kb.into()) else {
-            return false;
-        };
+        let [kb, kc, kp, _, _] = cached_ev_init_keys(scope);
+        let bv = dict.get(scope, kb.into())?;
         bubbles = bv.boolean_value(scope);
-        let kc = crate::webidl::core::v8_util::istr(scope, b"cancelable");
-        let Some(cv) = dict.get(scope, kc.into()) else {
-            return false;
-        };
+        let cv = dict.get(scope, kc.into())?;
         cancelable = cv.boolean_value(scope);
-        let kp = crate::webidl::core::v8_util::istr(scope, b"composed");
-        let Some(pv) = dict.get(scope, kp.into()) else {
-            return false;
-        };
+        let pv = dict.get(scope, kp.into())?;
         composed = pv.boolean_value(scope);
         if crate::dom_wrapper::has_child_iframes(scope) {
             let kv = crate::webidl::core::v8_util::istr(scope, b"view");
@@ -548,7 +417,6 @@ pub(crate) fn init_event_from_dict_on_obj<'a>(
             }
         }
     }
-    let null: Local<v8::Value> = v8::null(scope).into();
     init_event_on_obj_with_ctx(
         scope,
         this,
@@ -556,11 +424,10 @@ pub(crate) fn init_event_from_dict_on_obj<'a>(
         bubbles,
         cancelable,
         composed,
-        null,
+        None,
         false,
         view_ctx_hint,
-    );
-    true
+    )
 }
 
 /// Fast direct `new Event(ty, { bubbles, cancelable, composed })` allocation in
@@ -581,9 +448,8 @@ pub(crate) fn create_native_event_direct<'a>(
         return None;
     }
     let proto = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#ev-proto")?;
-    let obj = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
-    let null: Local<v8::Value> = v8::null(scope).into();
-    init_event_on_obj(scope, obj, ty, bubbles, cancelable, composed, null, trusted);
+    let obj = new_event_wrapper(scope, proto)?;
+    init_event_on_obj(scope, obj, ty, bubbles, cancelable, composed, None, trusted)?;
     Some(obj)
 }
 
@@ -701,20 +567,34 @@ fn install_is_trusted_with_ctx<'a>(
         let _ = this.define_property(scope, name.into(), &desc);
         return;
     }
-    let getter_opt = crate::realm_state::with_active_realm_ref(scope, |st| {
-        st.ev_is_trusted_getter
-            .borrow()
-            .as_ref()
-            .map(|g| Local::new(scope, g))
-    })
-    .flatten()
-    .or_else(|| {
+    let fast_getter = if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let rp = fp.realm_state.get();
+        if !rp.is_null() {
+            // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live.
+            let st = unsafe { &*rp };
+            st.ev_is_trusted_getter
+                .borrow()
+                .as_ref()
+                .map(|g| Local::new(scope, g))
+        } else {
+            None
+        }
+    } else {
+        crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.ev_is_trusted_getter
+                .borrow()
+                .as_ref()
+                .map(|g| Local::new(scope, g))
+        })
+        .flatten()
+    };
+    let getter_opt = fast_getter.or_else(|| {
         let global = scope.get_current_context().global(scope);
         let dk = private(scope, "diting#ev-itdesc");
         let desc = global
             .get_private(scope, dk)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-        let gk = s(scope, "get");
+        let gk = crate::webidl::core::v8_util::istr(scope, b"get");
         let gf = desc
             .get(scope, gk.into())
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
@@ -728,9 +608,7 @@ fn install_is_trusted_with_ctx<'a>(
         let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef.into());
         desc.set_enumerable(true);
         desc.set_configurable(false);
-        let name =
-            v8::String::new_from_one_byte(scope, b"isTrusted", v8::NewStringType::Internalized)
-                .unwrap();
+        let [_, _, _, _, name] = cached_ev_init_keys(scope);
         let _ = this.define_property(scope, name.into(), &desc);
         return;
     }
@@ -762,29 +640,23 @@ crate::webidl::core::v8_util::webidl_cb!(fn getter(scope, args, mut rv) {
         throw_type(scope, "Illegal invocation");
         return;
     };
+    let ev = st.as_ref();
     let name = TABLE[ii].members[mi].name;
-    let out: Local<v8::Value> = match name {
-        "type" => idx(scope, st, S_TYPE),
-        "target" | "srcElement" => idx(scope, st, S_TARGET),
-        "currentTarget" => idx(scope, st, S_CURRENT),
-        "eventPhase" => idx(scope, st, S_PHASE),
-        "bubbles" => idx(scope, st, S_BUBBLES),
-        "cancelable" => idx(scope, st, S_CANCELABLE),
-        "composed" => idx(scope, st, S_COMPOSED),
-        "defaultPrevented" => idx(scope, st, S_PREVENTED),
-        "timeStamp" => idx(scope, st, S_STAMP),
-        "detail" => idx(scope, st, S_DETAIL),
-        "returnValue" => {
-            let v = !flag(scope, st, S_PREVENTED);
-            b(scope, v)
-        }
-        "cancelBubble" => {
-            let v = flag(scope, st, S_STOPPED);
-            b(scope, v)
-        }
-        _ => v8::undefined(scope).into(),
-    };
-    rv.set(out);
+    match name {
+        "type" => rv.set(ev.ty(scope)),
+        "target" | "srcElement" => rv.set(ev.target(scope)),
+        "currentTarget" => rv.set(ev.current_target(scope)),
+        "eventPhase" => rv.set_int32(ev.phase.get()),
+        "bubbles" => rv.set_bool(ev.flag(F_BUBBLES)),
+        "cancelable" => rv.set_bool(ev.flag(F_CANCELABLE)),
+        "composed" => rv.set_bool(ev.flag(F_COMPOSED)),
+        "defaultPrevented" => rv.set_bool(ev.flag(F_PREVENTED)),
+        "timeStamp" => rv.set_double(ev.timestamp.get()),
+        "detail" => rv.set(ev.detail(scope)),
+        "returnValue" => rv.set_bool(!ev.flag(F_PREVENTED)),
+        "cancelBubble" => rv.set_bool(ev.flag(F_STOPPED)),
+        _ => rv.set_undefined(),
+    }
 });
 
 crate::webidl::core::v8_util::webidl_cb!(fn setter(scope, args) {
@@ -793,22 +665,21 @@ crate::webidl::core::v8_util::webidl_cb!(fn setter(scope, args) {
         throw_type(scope, "Illegal invocation");
         return;
     };
+    let ev = st.as_ref();
     match TABLE[ii].members[mi].name {
         // Legacy pair: setting returnValue to a falsy value cancels (if
         // cancelable); setting it true does nothing.
         "returnValue" => {
-            let can = flag(scope, st, S_CANCELABLE);
-            let passive = flag(scope, st, S_PASSIVE);
-            if !args.get(0).boolean_value(scope) && can && !passive {
-                let t = b(scope, true);
-                put(scope, st, S_PREVENTED, t);
+            let f = ev.flags.get();
+            if !args.get(0).boolean_value(scope) && (f & F_CANCELABLE) != 0 && (f & F_PASSIVE) == 0
+            {
+                ev.flags.set(f | F_PREVENTED);
             }
         }
         // Legacy IE alias: truthy stopPropagation; setting it false does
         // NOT clear the flag.
         "cancelBubble" if args.get(0).boolean_value(scope) => {
-            let t = b(scope, true);
-            put(scope, st, S_STOPPED, t);
+            ev.set_flag(F_STOPPED, true);
         }
         _ => {}
     }
@@ -824,25 +695,21 @@ crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
         throw_type(scope, "Illegal invocation");
         return;
     };
+    let ev = st.as_ref();
     let prefix = format!("Failed to execute '{}' on '{}'", m.name, it.name);
     match m.name {
         "composedPath" => {
-            let raw_path = idx(scope, st, S_PATH);
-            if raw_path.is_int32() {
-                let arr = raw_path
-                    .int32_value(scope)
-                    .and_then(|token| {
-                        super::event_target_shadow::materialize_active_path(scope, token)
-                    })
+            let tok = ev.path_token.get();
+            if tok != PATH_TOKEN_NONE {
+                let arr = super::event_target_shadow::materialize_active_path(scope, tok)
                     .unwrap_or_else(|| v8::Array::new(scope, 0));
                 rv.set(arr.into());
                 return;
             }
-            let path: Local<v8::Array> = raw_path
-                .try_into()
-                .ok()
-                .unwrap_or_else(|| v8::Array::new(scope, 0));
-            if path.length() > 0 {
+            if let Some(raw_path) = ev.path_val(scope)
+                && let Ok(path) = Local::<v8::Array>::try_from(raw_path)
+                && path.length() > 0
+            {
                 // DOM §2.2: composedPath() returns a fresh Array copy each call.
                 let n = path.length();
                 let copy = v8::Array::new(scope, n as i32);
@@ -858,19 +725,19 @@ crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
             // (compute the ancestor walk, like Chrome does mid-dispatch on
             // a legacy-dispatched event) or already cleared (a dispatch
             // happened before - Chrome returns [] forever after).
-            if flag(scope, st, S_PATH_DONE) {
+            if ev.flag(F_PATH_DONE) {
                 rv.set(v8::Array::new(scope, 0).into());
                 return;
             }
-            let target = idx(scope, st, S_TARGET);
+            let target = ev.target(scope);
             let mut nodes: Vec<Local<v8::Value>> = Vec::new();
             let mut cur = target;
+            let pk = crate::webidl::core::v8_util::istr(scope, b"parentNode");
             for _ in 0..4096 {
                 let Ok(o) = Local::<v8::Object>::try_from(cur) else {
                     break;
                 };
                 nodes.push(cur);
-                let pk = s(scope, "parentNode");
                 cur = o
                     .get(scope, pk.into())
                     .unwrap_or_else(|| v8::null(scope).into());
@@ -886,7 +753,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
                 return;
             }
             let global = scope.get_current_context().global(scope);
-            let wk = s(scope, "window");
+            let wk = crate::webidl::core::v8_util::istr(scope, b"window");
             let win = global
                 .get(scope, wk.into())
                 .unwrap_or_else(|| v8::undefined(scope).into());
@@ -909,7 +776,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
                 return;
             }
             // The dispatch flag makes the legacy initializers inert.
-            if flag(scope, st, S_DISPATCHED) {
+            if ev.flag(F_DISPATCHED) {
                 return;
             }
             let a0 = args.get(0);
@@ -925,12 +792,23 @@ crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
             };
             let bv = args.get(1).boolean_value(scope);
             let cv = args.get(2).boolean_value(scope);
-            let fb = b(scope, bv);
-            let fc = b(scope, cv);
-            let f_false = b(scope, false);
-            put(scope, st, S_TYPE, ty.into());
-            put(scope, st, S_BUBBLES, fb);
-            put(scope, st, S_CANCELABLE, fc);
+            ev.set_ty(scope, ty.into());
+            let clear_mask = F_BUBBLES
+                | F_CANCELABLE
+                | F_PREVENTED
+                | F_STOPPED
+                | F_IMMEDIATE
+                | F_UNINITIALIZED
+                | F_TRUSTED
+                | F_WAS_DISPATCHED;
+            let mut next_f = ev.flags.get() & !clear_mask;
+            if bv {
+                next_f |= F_BUBBLES;
+            }
+            if cv {
+                next_f |= F_CANCELABLE;
+            }
+            ev.flags.set(next_f);
             if m.name == "initCustomEvent" {
                 let d = args.get(3);
                 // `any detail = null`: undefined reads back as null.
@@ -939,33 +817,23 @@ crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
                 } else {
                     d
                 };
-                put(scope, st, S_DETAIL, dv);
+                ev.set_detail(scope, dv);
             }
-            put(scope, st, S_PREVENTED, f_false);
-            put(scope, st, S_STOPPED, f_false);
-            put(scope, st, S_IMMEDIATE, f_false);
-            put(scope, st, S_UNINITIALIZED, f_false);
-            put(scope, st, S_TRUSTED, f_false);
-            put(scope, st, S_WAS_DISPATCHED, f_false);
             let nul: Local<v8::Value> = v8::null(scope).into();
-            put(scope, st, S_TARGET, nul);
+            ev.set_target(scope, nul);
         }
         "preventDefault" => {
-            let can = flag(scope, st, S_CANCELABLE);
-            let passive = flag(scope, st, S_PASSIVE);
-            if can && !passive {
-                let t = b(scope, true);
-                put(scope, st, S_PREVENTED, t);
+            let f = ev.flags.get();
+            if (f & F_CANCELABLE) != 0 && (f & F_PASSIVE) == 0 {
+                ev.flags.set(f | F_PREVENTED);
             }
         }
         "stopPropagation" => {
-            let t = b(scope, true);
-            put(scope, st, S_STOPPED, t);
+            ev.set_flag(F_STOPPED, true);
         }
         "stopImmediatePropagation" => {
-            let t = b(scope, true);
-            put(scope, st, S_STOPPED, t);
-            put(scope, st, S_IMMEDIATE, t);
+            let f = ev.flags.get();
+            ev.flags.set(f | F_STOPPED | F_IMMEDIATE);
         }
         _ => {}
     }
@@ -978,7 +846,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn it_get(scope, args, mut rv) {
         throw_type(scope, "Illegal invocation");
         return;
     };
-    rv.set(idx(scope, st, S_TRUSTED));
+    rv.set_bool(st.flag(F_TRUSTED));
 });
 
 // ---- the engine-internal state facade ------------------------------------
@@ -987,7 +855,7 @@ crate::webidl::core::v8_util::webidl_cb!(
     /// `__diting_event_state(obj, key[, value])` - the ONLY way engine JS
     /// touches event internals (target/currentTarget/phase pins in the legacy
     /// dispatchers, offset writes, propagation-flag reads). Branded objects
-    /// read/write the state array; anything else falls back to plain property
+    /// read/write `EventCppObj`; anything else falls back to plain property
     /// semantics so the legacy dispatchers keep tolerating hand-rolled event
     /// objects. The global is captured and deleted by bootstrap.js at bake
     /// time - page scripts never see it.
@@ -1034,265 +902,28 @@ crate::webidl::core::v8_util::webidl_cb!(
         _ => return,
     };
     if val.is_undefined() {
-        let cur = idx(scope, st, i);
         if i == S_PATH {
-            if cur.is_int32() {
-                let arr = cur
-                    .int32_value(scope)
-                    .and_then(|token| {
-                        super::event_target_shadow::materialize_active_path(scope, token)
-                    })
+            let ev = st.as_ref();
+            let tok = ev.path_token.get();
+            if tok != PATH_TOKEN_NONE {
+                let arr = super::event_target_shadow::materialize_active_path(scope, tok)
                     .unwrap_or_else(|| v8::Array::new(scope, 0));
                 rv.set(arr.into());
-            } else if cur.is_null_or_undefined() {
-                rv.set(v8::Array::new(scope, 0).into());
-            } else {
+            } else if let Some(cur) = ev.path_val(scope).filter(|v| !v.is_null_or_undefined()) {
                 rv.set(cur);
+            } else {
+                rv.set(v8::Array::new(scope, 0).into());
             }
-        } else {
+        } else if let Some(cur) = st.get_index(scope, i) {
             rv.set(cur);
         }
     } else {
-        put(scope, st, i, val);
+        st.set_index(scope, i, val);
         if i == S_TRUSTED && val.boolean_value(scope) {
-            let f = b(scope, false);
-            put(scope, st, S_WAS_DISPATCHED, f);
+            st.set_flag(F_WAS_DISPATCHED, false);
         }
     }
 });
-
-// ---- V8 158 Fast API callbacks (Event.prototype) -------------------------
-
-#[inline]
-fn fast_ev_bool_slot(
-    recv: Local<v8::Value>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-    slot: u32,
-    invert: bool,
-) -> bool {
-    diting_runtime::op_reg::guard_v8_boundary(false, || {
-        // SAFETY: `options` is valid for the duration of this V8 Fast API call.
-        let opts = unsafe { &*options };
-        // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
-        v8::callback_scope!(unsafe scope, opts);
-        let Some(st) = state_of_val(scope, recv) else {
-            throw_type(scope, "Illegal invocation");
-            return false;
-        };
-        let v = flag(scope, st, slot);
-        if invert { !v } else { v }
-    })
-}
-
-#[inline]
-fn fast_ev_void(
-    recv: Local<v8::Value>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-    f: impl for<'s> FnOnce(&mut v8::PinScope<'s, '_>, Local<'s, v8::Array>),
-) {
-    diting_runtime::op_reg::guard_v8_boundary((), || {
-        let opts = unsafe { &*options };
-        v8::callback_scope!(unsafe scope, opts);
-        let Some(st) = state_of_val(scope, recv) else {
-            throw_type(scope, "Illegal invocation");
-            return;
-        };
-        f(scope, st);
-    });
-}
-
-unsafe extern "C" fn fast_ev_prevent_default(
-    recv: Local<v8::Value>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) {
-    fast_ev_void(recv, options, |scope, st| {
-        if flag(scope, st, S_CANCELABLE) && !flag(scope, st, S_PASSIVE) {
-            let t = b(scope, true);
-            put(scope, st, S_PREVENTED, t);
-        }
-    });
-}
-
-unsafe extern "C" fn fast_ev_stop_propagation(
-    recv: Local<v8::Value>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) {
-    fast_ev_void(recv, options, |scope, st| {
-        let t = b(scope, true);
-        put(scope, st, S_STOPPED, t);
-    });
-}
-
-unsafe extern "C" fn fast_ev_stop_immediate_propagation(
-    recv: Local<v8::Value>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) {
-    fast_ev_void(recv, options, |scope, st| {
-        let t = b(scope, true);
-        put(scope, st, S_STOPPED, t);
-        put(scope, st, S_IMMEDIATE, t);
-    });
-}
-
-unsafe extern "C" fn fast_ev_cancel_bubble_set(
-    recv: Local<v8::Value>,
-    val: Local<v8::Value>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) {
-    fast_ev_void(recv, options, |scope, st| {
-        if val.boolean_value(scope) {
-            let t = b(scope, true);
-            put(scope, st, S_STOPPED, t);
-        }
-    });
-}
-
-unsafe extern "C" fn fast_ev_return_value_set(
-    recv: Local<v8::Value>,
-    val: Local<v8::Value>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) {
-    fast_ev_void(recv, options, |scope, st| {
-        if !val.boolean_value(scope) && flag(scope, st, S_CANCELABLE) && !flag(scope, st, S_PASSIVE)
-        {
-            let t = b(scope, true);
-            put(scope, st, S_PREVENTED, t);
-        }
-    });
-}
-
-unsafe extern "C" fn fast_ev_event_phase_get(
-    recv: Local<v8::Value>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) -> i32 {
-    diting_runtime::op_reg::guard_v8_boundary(0, || {
-        let opts = unsafe { &*options };
-        v8::callback_scope!(unsafe scope, opts);
-        let Some(st) = state_of_val(scope, recv) else {
-            throw_type(scope, "Illegal invocation");
-            return 0;
-        };
-        idx(scope, st, S_PHASE).int32_value(scope).unwrap_or(0)
-    })
-}
-
-const fn ev_cfunc_info(
-    ret: v8::fast_api::Type,
-    args: &'static [v8::fast_api::CTypeInfo],
-) -> SyncCFunctionInfo {
-    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-        ret.as_info(),
-        args,
-        v8::fast_api::Int64Representation::Number,
-    ))
-}
-
-const ARGS_0: &[v8::fast_api::CTypeInfo] = &[
-    v8::fast_api::Type::V8Value.as_info(),
-    v8::fast_api::Type::CallbackOptions.as_info(),
-];
-const ARGS_1VAL: &[v8::fast_api::CTypeInfo] = &[
-    v8::fast_api::Type::V8Value.as_info(),
-    v8::fast_api::Type::V8Value.as_info(),
-    v8::fast_api::Type::CallbackOptions.as_info(),
-];
-
-static INFO_EV_VOID_0: SyncCFunctionInfo = ev_cfunc_info(v8::fast_api::Type::Void, ARGS_0);
-static INFO_EV_VOID_1VAL: SyncCFunctionInfo = ev_cfunc_info(v8::fast_api::Type::Void, ARGS_1VAL);
-static INFO_EV_BOOL_0: SyncCFunctionInfo = ev_cfunc_info(v8::fast_api::Type::Bool, ARGS_0);
-static INFO_EV_I32_0: SyncCFunctionInfo = ev_cfunc_info(v8::fast_api::Type::Int32, ARGS_0);
-
-macro_rules! def_fast_ev_bool {
-    ($($fn_name:ident => $stat_name:ident ($slot:expr, $inv:expr)),* $(,)?) => {
-        $(
-            unsafe extern "C" fn $fn_name(
-                recv: Local<v8::Value>,
-                options: *mut v8::fast_api::FastApiCallbackOptions,
-            ) -> bool {
-                fast_ev_bool_slot(recv, options, $slot, $inv)
-            }
-            static $stat_name: SyncCFunction =
-                SyncCFunction::new($fn_name as *const std::ffi::c_void, &INFO_EV_BOOL_0);
-        )*
-    };
-}
-
-def_fast_ev_bool!(
-    fast_ev_bubbles_get => FAST_EV_BUBBLES_GET (S_BUBBLES, false),
-    fast_ev_cancelable_get => FAST_EV_CANCELABLE_GET (S_CANCELABLE, false),
-    fast_ev_composed_get => FAST_EV_COMPOSED_GET (S_COMPOSED, false),
-    fast_ev_default_prevented_get => FAST_EV_DEFAULT_PREVENTED_GET (S_PREVENTED, false),
-    fast_ev_return_value_get => FAST_EV_RETURN_VALUE_GET (S_PREVENTED, true),
-    fast_ev_cancel_bubble_get => FAST_EV_CANCEL_BUBBLE_GET (S_STOPPED, false),
-    fast_ev_is_trusted_get => FAST_EV_IS_TRUSTED_GET (S_TRUSTED, false),
-);
-
-static FAST_EV_PREVENT_DEFAULT: SyncCFunction = SyncCFunction::new(
-    fast_ev_prevent_default as *const std::ffi::c_void,
-    &INFO_EV_VOID_0,
-);
-static FAST_EV_STOP_PROPAGATION: SyncCFunction = SyncCFunction::new(
-    fast_ev_stop_propagation as *const std::ffi::c_void,
-    &INFO_EV_VOID_0,
-);
-static FAST_EV_STOP_IMMEDIATE_PROPAGATION: SyncCFunction = SyncCFunction::new(
-    fast_ev_stop_immediate_propagation as *const std::ffi::c_void,
-    &INFO_EV_VOID_0,
-);
-static FAST_EV_CANCEL_BUBBLE_SET: SyncCFunction = SyncCFunction::new(
-    fast_ev_cancel_bubble_set as *const std::ffi::c_void,
-    &INFO_EV_VOID_1VAL,
-);
-static FAST_EV_RETURN_VALUE_SET: SyncCFunction = SyncCFunction::new(
-    fast_ev_return_value_set as *const std::ffi::c_void,
-    &INFO_EV_VOID_1VAL,
-);
-static FAST_EV_EVENT_PHASE_GET: SyncCFunction = SyncCFunction::new(
-    fast_ev_event_phase_get as *const std::ffi::c_void,
-    &INFO_EV_I32_0,
-);
-
-#[inline]
-fn fast_event_getter_cfunc(ii: usize, name: &str) -> Option<&'static SyncCFunction> {
-    if ii != 0 {
-        return None;
-    }
-    match name {
-        "bubbles" => Some(&FAST_EV_BUBBLES_GET),
-        "cancelable" => Some(&FAST_EV_CANCELABLE_GET),
-        "composed" => Some(&FAST_EV_COMPOSED_GET),
-        "defaultPrevented" => Some(&FAST_EV_DEFAULT_PREVENTED_GET),
-        "eventPhase" => Some(&FAST_EV_EVENT_PHASE_GET),
-        "returnValue" => Some(&FAST_EV_RETURN_VALUE_GET),
-        "cancelBubble" => Some(&FAST_EV_CANCEL_BUBBLE_GET),
-        _ => None,
-    }
-}
-
-#[inline]
-fn fast_event_setter_cfunc(ii: usize, name: &str) -> Option<&'static SyncCFunction> {
-    if ii != 0 {
-        return None;
-    }
-    match name {
-        "cancelBubble" => Some(&FAST_EV_CANCEL_BUBBLE_SET),
-        "returnValue" => Some(&FAST_EV_RETURN_VALUE_SET),
-        _ => None,
-    }
-}
-
-#[inline]
-fn fast_event_method_cfunc(ii: usize, name: &str) -> Option<&'static SyncCFunction> {
-    if ii != 0 {
-        return None;
-    }
-    match name {
-        "preventDefault" => Some(&FAST_EV_PREVENT_DEFAULT),
-        "stopPropagation" => Some(&FAST_EV_STOP_PROPAGATION),
-        "stopImmediatePropagation" => Some(&FAST_EV_STOP_IMMEDIATE_PROPAGATION),
-        _ => None,
-    }
-}
 
 // ---- install -------------------------------------------------------------
 
@@ -1447,12 +1078,10 @@ pub(crate) fn set_event_timestamp<'a>(
     obj: Local<'_, v8::Object>,
     ts_ms: f64,
 ) -> bool {
-    let obj = Local::new(scope, obj);
     let Some(st) = state_of(scope, obj) else {
         return false;
     };
-    let stamp: Local<v8::Value> = v8::Number::new(scope, ts_ms).into();
-    put(scope, st, S_STAMP, stamp);
+    st.set_timestamp(ts_ms);
     true
 }
 
@@ -1461,7 +1090,6 @@ pub(crate) fn is_native_event<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     obj: Local<'_, v8::Object>,
 ) -> bool {
-    let obj = Local::new(scope, obj);
     state_of(scope, obj).is_some()
 }
 

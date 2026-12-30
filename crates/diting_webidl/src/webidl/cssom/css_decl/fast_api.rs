@@ -14,10 +14,9 @@ use std::borrow::Cow;
 
 use v8::{Local, Name, PropertyDescriptor};
 
-use crate::arena::{ArenaHandle, get_arena_handle};
+use crate::arena::ArenaHandle;
 use crate::dom_wrapper::{
     DOM_BRAND_ELEMENT, dom_node_nid_and_brand_fast, fast_ptrs_from_iso, v8_str_ascii_fast,
-    with_fast_dom_core_tree,
 };
 use crate::realm_state::realm_from_scope;
 use crate::webidl::core::convert::illegal_invocation;
@@ -28,10 +27,10 @@ use crate::webidl::finalize::finalize_window::{
     push_fast_cfunc_refs,
 };
 
+use super::props_fast::{decl_cache_clear, decl_cache_get, decl_cache_set, read_decl_meta_fast};
 use super::{
-    PRIV_DECL_CSSTEXT, PRIV_DECL_HANDLE, PRIV_DECL_LAST, cb_css_decl_csstext_get,
-    cb_css_decl_csstext_set, cb_css_decl_set_property, decl_owner_obj, decl_priv, decl_rule_kind,
-    require_css_decl, serialize, set_property_resolved,
+    cb_css_decl_csstext_get, cb_css_decl_csstext_set, cb_css_decl_set_property, decl_owner_obj,
+    decl_rule_kind, require_css_decl, serialize, set_property_resolved,
 };
 
 #[inline]
@@ -82,7 +81,7 @@ pub(super) fn with_realm_fast<R>(
 }
 
 #[inline]
-fn fast_has_surrogate_or_creation_realms(isolate: &v8::Isolate, nid: i32) -> bool {
+pub(super) fn fast_has_surrogate_or_creation_realms(isolate: &v8::Isolate, nid: i32) -> bool {
     if let Some(fp) = fast_ptrs_from_iso(isolate) {
         let w = fp.wrappers.get();
         if !w.is_null() {
@@ -251,8 +250,7 @@ pub(super) fn pull_style_attr_with_handle(
             return;
         }
     }
-    let pk_last = decl_priv(scope, PRIV_DECL_LAST);
-    let last_v = raw.get_private(scope, pk_last);
+    let last_v = decl_cache_get(scope, raw);
     let nl = v8::null(scope);
     let sk = istr(scope, b"style");
     let Some(attr) = call_method(scope, owner, "getAttributeNS", &[nl.into(), sk.into()])
@@ -279,7 +277,7 @@ pub(super) fn pull_style_attr_with_handle(
             st.last_attr_dom_synced = false;
         }
     });
-    let _ = raw.set_private(scope, pk_last, attr);
+    decl_cache_set(raw, attr);
 }
 
 /// Push an updated `CssDeclState` back to its owning element (direct Rust
@@ -294,8 +292,7 @@ pub(super) fn push_style_attr_with_handle(
     owner_opt: Option<Local<'_, v8::Object>>,
 ) {
     let Some(owner) = owner_opt else {
-        let pk = decl_priv(scope, PRIV_DECL_CSSTEXT);
-        let _ = raw.delete_private(scope, pk);
+        decl_cache_clear(scope, raw);
         if let Some(rule) = get_prop(scope, raw, "_parentRule")
             .filter(|v| !v.is_null_or_undefined())
             .and_then(crate::webidl::core::v8_util::as_obj)
@@ -325,7 +322,7 @@ pub(super) fn push_style_attr_with_handle(
     };
     // Direct Rust `DomCore::set_attribute("style", text)` fast path when no
     // MutationObserver, CustomElement, creation realm, membrane, or surrogate
-    // tracking is needed. Skips V8 string creation, `PRIV_DECL_LAST`, and JS
+    // tracking is needed. Skips V8 string creation, cache slot updates, and JS
     // `owner.setAttribute` callback bounce.
     // fast-path: falls back to `call_method(owner, "setAttribute", ...)` below.
     if !owner.is_proxy()
@@ -335,11 +332,15 @@ pub(super) fn push_style_attr_with_handle(
         && (brand & DOM_BRAND_ELEMENT) != 0
         && nid >= 0
         && !fast_has_surrogate_or_creation_realms(scope, nid)
-        && let Some(Some(w)) = with_fast_dom_core_tree(scope, |c, dom, h| {
+        && let Some(Some(w)) = with_realm_fast(scope, |realm| {
+            let c = realm.dom_core.borrow();
             if c.has_mo.get() || c.has_ce.get() {
                 return None;
             }
-            Some(c.set_attribute(dom, Some(h), nid, "style", &text, ""))
+            let dom_g = realm.dom_tree.borrow();
+            let dom = dom_g.as_ref()?;
+            let host_g = realm.layout_host.borrow();
+            Some(c.set_attribute(dom, host_g.as_deref(), nid, "style", &text, ""))
         })
     {
         let _ = with_realm_fast(scope, |realm| {
@@ -361,8 +362,7 @@ pub(super) fn push_style_attr_with_handle(
         return;
     }
     let tv = v8_str(scope, &text);
-    let pk_last = decl_priv(scope, PRIV_DECL_LAST);
-    let _ = raw.set_private(scope, pk_last, tv.into());
+    decl_cache_set(raw, tv.into());
     let _ = with_realm_fast(scope, |realm| {
         let mut decls = realm.css_decls.borrow_mut();
         if let Some(st) = decls.get_mut(handle) {
@@ -415,7 +415,7 @@ pub(super) fn css_decl_csstext_set_with_handle(
     let _ = with_realm_fast(scope, |realm| {
         let mut decls = realm.css_decls.borrow_mut();
         if let Some(st) = decls.get_mut(handle) {
-            st.parse_css_str(text, rk.as_deref(), false, cur_base.as_deref());
+            st.parse_css_str(text, rk, false, cur_base.as_deref());
         }
     });
     push_style_attr_with_handle(scope, raw, handle, owner_opt);
@@ -476,6 +476,9 @@ fn resolve_decl_fast<'s>(
         illegal_invocation(scope);
         return None;
     };
+    if let Some(meta) = read_decl_meta_fast(this_obj) {
+        return Some((this_obj, meta.handle));
+    }
     let raw = if this_obj.is_proxy() {
         crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this_obj)
     } else {
@@ -485,9 +488,8 @@ fn resolve_decl_fast<'s>(
         illegal_invocation(scope);
         return None;
     };
-    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
-    if let Some(handle) = get_arena_handle(scope, raw, pk) {
-        return Some((raw, handle));
+    if let Some(meta) = read_decl_meta_fast(raw) {
+        return Some((raw, meta.handle));
     }
     // Non-native / unbacked receiver (e.g. `getComputedStyle(el)` called via
     // `CSSStyleDeclaration.prototype.setProperty.call(cs, ...)`, `{}` or

@@ -1,6 +1,8 @@
 //! Fast-path box geometry, zoom, and iframe-viewport helpers split out of
 //! `domcore_elem_box.rs` via `#[path = "domcore_elem_box_fast.rs"]`.
 
+use std::fmt::Write as _;
+
 use v8::Local;
 
 use super::super::domcore_node::nid_i32;
@@ -364,6 +366,17 @@ pub(super) fn el_extent_with_ivp(
     .round()
 }
 
+#[inline]
+fn known_detached_no_foreign(scope: &v8::PinScope<'_, '_>, nid: i32) -> bool {
+    let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) else {
+        return false;
+    };
+    if fp.foreign_doc_state.get() != 0 {
+        return false;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| !h.is_connected(nid)).unwrap_or(false)
+}
+
 pub(super) fn cb_geom_offset_extent(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -372,12 +385,9 @@ pub(super) fn cb_geom_offset_extent(
     axis_w: bool,
 ) -> f64 {
     if let Some(nid) = nid_opt
-        && let Some(v) = crate::layout_host::with_layout_host_ref(scope, |h| {
-            h.fast_elem_box_size(nid, if axis_w { 0 } else { 1 })
-        })
-        .flatten()
+        && known_detached_no_foreign(scope, nid)
     {
-        return v;
+        return 0.0;
     }
     let (ivp, fast_conn) = match nid_opt {
         Some(nid) => {
@@ -416,14 +426,6 @@ pub(super) fn cb_geom_client_extent(
     nid_opt: Option<i32>,
     axis_w: bool,
 ) -> f64 {
-    if let Some(nid) = nid_opt
-        && let Some(v) = crate::layout_host::with_layout_host_ref(scope, |h| {
-            h.fast_elem_box_size(nid, if axis_w { 5 } else { 6 })
-        })
-        .flatten()
-    {
-        return v;
-    }
     let is_vp = is_viewport_root(scope, this);
     let (ivp, fast_conn) = match nid_opt {
         Some(nid) => {
@@ -484,4 +486,85 @@ pub(super) fn cb_geom_client_extent(
             if axis_w { 100.0 } else { 20.0 },
         )
     }
+}
+
+pub(super) fn cb_geom_scroll_extent(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    nid_opt: Option<i32>,
+    axis_w: bool,
+) -> f64 {
+    let this = Local::new(scope, this);
+    let extent_el = super::viewport_storage_el(scope, global, this);
+    let ext_nid = if extent_el.strict_equals(this.into()) {
+        nid_opt
+    } else {
+        nid_i32(scope, extent_el)
+    };
+    if let Some(ni) = ext_nid {
+        let ivp = resolve_iframe_vp_status(scope, global, extent_el, ni).vp();
+        let mut stack_buf = [0u8; 48];
+        let a2_owned: String;
+        let a2_str: &str = match ivp {
+            None => "",
+            Some((w, h, no_scroll)) => {
+                struct SliceW<'a>(&'a mut [u8], usize);
+                impl std::fmt::Write for SliceW<'_> {
+                    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                        let b = s.as_bytes();
+                        if self.1 + b.len() > self.0.len() {
+                            return Err(std::fmt::Error);
+                        }
+                        self.0[self.1..self.1 + b.len()].copy_from_slice(b);
+                        self.1 += b.len();
+                        Ok(())
+                    }
+                }
+                let mut sw = SliceW(&mut stack_buf, 0);
+                let ok = if no_scroll {
+                    write!(sw, "{w},{h},noscroll").is_ok()
+                } else {
+                    write!(sw, "{w},{h}").is_ok()
+                };
+                if ok {
+                    let len = sw.1;
+                    // SAFETY: Only valid UTF-8 written via `std::fmt::Write`.
+                    unsafe { std::str::from_utf8_unchecked(&stack_buf[..len]) }
+                } else {
+                    a2_owned = format_iframe_vp_arg(w, h, no_scroll);
+                    &a2_owned
+                }
+            }
+        };
+        if let Some(pair) =
+            crate::layout_host::with_layout_host_ref(scope, |h| h.scroll_extent(ni, a2_str))
+                .flatten()
+        {
+            let chosen = if axis_w { pair[0] } else { pair[1] };
+            let z = query_current_css_zoom_with_ivp(scope, global, extent_el, ni, ivp);
+            let unzoomed = if (z - 1.0).abs() > 1e-6 {
+                chosen / z
+            } else {
+                chosen
+            };
+            return unzoomed.round().max(0.0);
+        }
+        return el_extent_with_ivp(
+            scope,
+            global,
+            this,
+            nid_opt,
+            ivp,
+            axis_w,
+            if axis_w { 100.0 } else { 20.0 },
+        );
+    }
+    super::el_extent(
+        scope,
+        global,
+        this,
+        axis_w,
+        if axis_w { 100.0 } else { 20.0 },
+    )
 }

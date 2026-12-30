@@ -95,7 +95,7 @@ impl IncrementalSessionSlot {
         self.last_solved_layout_rev = None;
         self.solve_gen = 0;
         self.invalidate_packed();
-        self.dirty_visual_rects.clear();
+        self.dirty_visual_rects = Vec::new();
     }
 
     pub(crate) fn invalidate_packed(&mut self) {

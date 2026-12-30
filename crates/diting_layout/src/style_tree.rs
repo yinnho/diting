@@ -189,9 +189,9 @@ impl StyleTree {
     }
 
     pub fn clear(&mut self) {
-        self.styles.clear();
-        self.meta.clear();
-        self.slot_to_node.clear();
+        self.styles = FxHashMap::default();
+        self.meta = FxHashMap::default();
+        self.slot_to_node = FxHashMap::default();
         self.buckets = None;
         self.rules_len = 0;
         self.css_key = None;
@@ -201,10 +201,10 @@ impl StyleTree {
         self.tree_has_inline_url = false;
         self.share_cache = None;
         self.share_cache_env = None;
-        self.canon_hashes.clear();
-        self.fixed_cb_cache.clear();
-        self.rule_hashes.clear();
-        self.layer_ranks.clear();
+        self.canon_hashes = Vec::new();
+        self.fixed_cb_cache = FxHashMap::default();
+        self.rule_hashes = Vec::new();
+        self.layer_ranks = Vec::new();
         self.last_dom_tree_id = 0;
         self.last_mutate_gen = u64::MAX;
         self.last_layout_epoch = u64::MAX;
@@ -214,16 +214,16 @@ impl StyleTree {
         self.tree_has_counters_or_quotes = false;
         self.tree_has_slots = false;
         self.last_has_animation = false;
-        self.animated_nodes.clear();
+        self.animated_nodes = FxHashSet::default();
         self.last_had_anim_custom = false;
         self.last_had_transitions = false;
         self.has_inline_inherit = false;
-        self.always_check_nodes.clear();
-        self.pseudo_nodes.clear();
-        self.dirty_layout_nodes.clear();
-        self.dirty_paint_nodes.clear();
-        self.pure_live_check_nodes.clear();
-        self.removed_nodes.clear();
+        self.always_check_nodes = Vec::new();
+        self.pseudo_nodes = FxHashSet::default();
+        self.dirty_layout_nodes = Vec::new();
+        self.dirty_paint_nodes = Vec::new();
+        self.pure_live_check_nodes = Vec::new();
+        self.removed_nodes = Vec::new();
         self.structural_change = false;
         self.full_rebuild_last_sync = false;
         self.last_incremental_visited = 0;

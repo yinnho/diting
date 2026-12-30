@@ -270,19 +270,67 @@ fn resolve_scroll_target_and_vp<'s>(
     (el, is_vp, s_nid)
 }
 
+const TAG_ID_BODY: u8 = 22;
+const TAG_ID_HTML: u8 = 23;
+
 fn is_element_receiver(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> bool {
     crate::dom_wrapper::dom_node_nid_and_brand(scope, obj)
         .is_some_and(|(_, b)| (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0)
 }
 
+#[inline]
+fn fast_non_vp_elem_nid(obj: Local<'_, v8::Object>) -> Option<i32> {
+    // fast-path: non-packed / proxy / html / body falls back to slow path in callers.
+    let (nid, brand) = crate::dom_wrapper::dom_node_nid_and_brand_fast(obj)?;
+    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 || nid < 0 {
+        return None;
+    }
+    let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
+    (tag_id != 0 && tag_id != TAG_ID_BODY && tag_id != TAG_ID_HTML).then_some(nid)
+}
+
 // mode: 0 = scrollTop (y), 1 = scrollLeft (x)
-webidl_cb!(pub(crate) fn cb_el_scroll_pos_get(scope, global, args, mut rv) {
+webidl_cb!(pub(crate) fn cb_el_scroll_pos_get(scope, args, mut rv) {
     let this = args.this();
+    let is_x = args.data().int32_value(scope).unwrap_or(0) != 0;
+    if let Some(ni) = fast_non_vp_elem_nid(this) {
+        let pk = neg_scroll_key(scope, is_x);
+        let neg_v = this
+            .get_private(scope, pk)
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        let pos_v = crate::layout_host::with_layout_host_ref(scope, |h| {
+            let (x, y) = h.scroll_pos(ni, false);
+            if is_x { x } else { y }
+        })
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+        if neg_v == 0.0 && pos_v == 0.0 {
+            rv.set_int32(0);
+            return;
+        }
+        let global = scope.get_current_context().global(scope);
+        if has_no_layout_box(scope, global, this) {
+            rv.set_int32(0);
+            return;
+        }
+        if is_negative_scroll_axis(scope, global, this, is_x) {
+            rv.set_double(cross_frame::clamp_neg_scroll_on_read(
+                scope, global, this, false, is_x, pk, neg_v,
+            ));
+            return;
+        }
+        rv.set_double(cross_frame::clamp_pos_scroll_on_read(
+            scope, global, this, false, is_x, false, Some(ni), pos_v,
+        ));
+        return;
+    }
     if !is_element_receiver(scope, this) {
         crate::webidl::core::convert::illegal_invocation(scope);
         return;
     }
-    let is_x = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let global = scope.get_current_context().global(scope);
     let (t, is_vp, nid) = resolve_scroll_target_and_vp(scope, global, this);
     let pk = neg_scroll_key(scope, is_x);
     let neg_v = t
@@ -298,7 +346,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_get(scope, global, args, mut rv) {
     let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, t);
     let pos_v = ni_opt
         .and_then(|ni| {
-            crate::layout_host::with_layout_host(scope, |h| {
+            crate::layout_host::with_layout_host_ref(scope, |h| {
                 let (x, y) = h.scroll_pos(ni, is_main_vp);
                 if is_x { x } else { y }
             })
@@ -326,14 +374,41 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_get(scope, global, args, mut rv) {
     ));
 });
 
-webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
-    let this = args.this();
-    if !is_element_receiver(scope, this) {
+pub(crate) fn el_scroll_pos_set_f64(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    is_x: bool,
+    v: f64,
+) {
+    let this = Local::new(scope, this);
+    let fast_nid = fast_non_vp_elem_nid(this);
+    if fast_nid.is_none() && !is_element_receiver(scope, this) {
         crate::webidl::core::convert::illegal_invocation(scope);
-        return None;
+        return;
     }
-    let is_x = args.data().int32_value(scope).unwrap_or(0) != 0;
-    let v = args.get(0).number_value(scope)?;
+    // Zero-global no-op exit for writing 0/NaN/Inf to an unscrolled non-viewport element.
+    if let Some(ni) = fast_nid
+        && (!v.is_finite() || v == 0.0)
+        && !is_smooth_active(scope, this)
+    {
+        let pk = neg_scroll_key(scope, is_x);
+        let neg_v = this
+            .get_private(scope, pk)
+            .and_then(|x| x.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        if neg_v == 0.0 {
+            let pos_v = crate::layout_host::with_layout_host_ref(scope, |h| {
+                let (x, y) = h.scroll_pos(ni, false);
+                if is_x { x } else { y }
+            })
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+            if pos_v == 0.0 {
+                return;
+            }
+        }
+    }
     let global = scope.get_current_context().global(scope);
     let target = root_scroller(scope, global, this);
     if !target.strict_equals(this.into()) {
@@ -357,9 +432,9 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
         if let Some(prev) = prev_sup {
             set_prop_bool(scope, target, "_scrollSuppress", prev);
         }
-        return None;
+        return;
     }
-    let is_vp = is_viewport_root(scope, this);
+    let is_vp = fast_nid.is_none() && is_viewport_root(scope, this);
     // Writing `0` (or NaN/Inf, which clamps to 0) to an already-unscrolled
     // element with no active smooth scroll is a guaranteed no-op on both
     // positive and negative scroll axes — skip getComputedStyle & forced layout.
@@ -387,7 +462,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
                 .filter(|n| n.is_finite())
                 .unwrap_or(0.0);
             if pos_v == 0.0 {
-                return None;
+                return;
             }
         }
     }
@@ -395,20 +470,22 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
         && (has_no_layout_box(scope, global, this)
             || is_explicitly_unscrollable_box(scope, global, this))
     {
-        return None;
+        return;
     }
     let pre_suppress =
         get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
     if !pre_suppress && should_smooth_scroll(scope, global, this, "auto") {
-        let _ = perform_scroll_to_coords(
+        let _ = perform_scroll_to_coords_inner(
             scope,
             global,
             this,
             if is_x { Some(v) } else { None },
             if is_x { None } else { Some(v) },
             "auto",
+            None,
+            false,
         );
-        return None;
+        return;
     }
     if is_negative_scroll_axis(scope, global, this, is_x) {
         let nv = if v.is_finite() && v < 0.0 {
@@ -432,7 +509,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
                 fire_scroll(scope, global, this);
             }
         }
-        return None;
+        return;
     }
     let mut nv = if v.is_finite() && v > 0.0 { v } else { 0.0 };
     if nv > 0.0
@@ -440,12 +517,19 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
     {
         nv = nv.min(mx);
     }
-    let storage = if is_vp {
-        viewport_storage_el(scope, global, this)
+    let nid_i = if let Some(ni) = fast_nid {
+        ni
     } else {
-        this
+        let storage = if is_vp {
+            viewport_storage_el(scope, global, this)
+        } else {
+            this
+        };
+        let Some(ni) = crate::dom_wrapper::dom_node_nid(scope, storage) else {
+            return;
+        };
+        ni
     };
-    let nid_i = crate::dom_wrapper::dom_node_nid(scope, storage)?;
     let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, this);
     let changed = crate::layout_host::with_layout_host_ref(scope, |h| {
         h.set_scroll_axis(nid_i, is_main_vp, !is_x, nv)
@@ -461,6 +545,17 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
     if changed && !suppress {
         fire_scroll(scope, global, this);
     }
+}
+
+webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {
+    let this = args.this();
+    if fast_non_vp_elem_nid(this).is_none() && !is_element_receiver(scope, this) {
+        crate::webidl::core::convert::illegal_invocation(scope);
+        return None;
+    }
+    let is_x = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let v = args.get(0).number_value(scope)?;
+    el_scroll_pos_set_f64(scope, this, is_x, v);
 });
 
 fn smooth_gen_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
@@ -769,7 +864,8 @@ fn is_unscrolled_fast<'s>(
     (!px.is_finite() || px == 0.0) && (!py.is_finite() || py == 0.0)
 }
 
-pub(crate) fn perform_scroll_to_coords_ex<'s>(
+#[allow(clippy::too_many_arguments)]
+fn perform_scroll_to_coords_inner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'s, v8::Object>,
@@ -777,11 +873,12 @@ pub(crate) fn perform_scroll_to_coords_ex<'s>(
     top_num: Option<f64>,
     behavior: &str,
     group_entry: Option<Local<'s, v8::Value>>,
+    need_promise: bool,
 ) -> (Option<Local<'s, v8::Promise>>, (f64, f64), bool) {
     if left_num.is_none() && top_num.is_none() {
         // CSSOM View: a no-op scrollTo({}) / scrollBy({}) with neither axis
         // specified must not interrupt an ongoing smooth scroll.
-        let p = if group_entry.is_none() {
+        let p = if need_promise && group_entry.is_none() {
             promises::make_resolved_scroll_promise(scope, false)
         } else {
             None
@@ -789,7 +886,7 @@ pub(crate) fn perform_scroll_to_coords_ex<'s>(
         return (p, (0.0, 0.0), false);
     }
     let root = root_scroller(scope, global, this);
-    let is_vp = is_viewport_root(scope, root);
+    let is_vp = fast_non_vp_elem_nid(root).is_none() && is_viewport_root(scope, root);
     // Fast no-op exit for `scrollTo(0, 0)` on an already-unscrolled viewport or
     // element with no active smooth scroll (hot path in SPA routers such as
     // Next.js/Nuxt). Checked BEFORE `has_no_layout_box` /
@@ -801,7 +898,7 @@ pub(crate) fn perform_scroll_to_coords_ex<'s>(
         && !is_smooth_active(scope, root)
         && is_unscrolled_fast(scope, global, root, is_vp)
     {
-        let p = if group_entry.is_none() {
+        let p = if need_promise && group_entry.is_none() {
             promises::make_resolved_scroll_promise(scope, false)
         } else {
             None
@@ -812,7 +909,7 @@ pub(crate) fn perform_scroll_to_coords_ex<'s>(
         && (has_no_layout_box(scope, global, root)
             || is_explicitly_unscrollable_box(scope, global, root))
     {
-        let p = if group_entry.is_none() {
+        let p = if need_promise && group_entry.is_none() {
             promises::make_resolved_scroll_promise(scope, false)
         } else {
             None
@@ -835,7 +932,7 @@ pub(crate) fn perform_scroll_to_coords_ex<'s>(
         && top_num.is_none_or(|v| !v.is_finite() || v == 0.0)
         && !is_smooth_active(scope, root)
     {
-        let p = if group_entry.is_none() {
+        let p = if need_promise && group_entry.is_none() {
             promises::make_resolved_scroll_promise(scope, false)
         } else {
             None
@@ -869,7 +966,9 @@ pub(crate) fn perform_scroll_to_coords_ex<'s>(
                 promises::push_smooth_entry(scope, root, ge);
                 return (None, (tx - bl, ty - bt), true);
             }
-            if let Some((promise, res_fn)) = promises::new_deferred_promise(scope, global) {
+            if need_promise
+                && let Some((promise, res_fn)) = promises::new_deferred_promise(scope, global)
+            {
                 promises::push_smooth_entry(scope, root, res_fn.into());
                 return (Some(promise), (tx - bl, ty - bt), true);
             }
@@ -883,7 +982,7 @@ pub(crate) fn perform_scroll_to_coords_ex<'s>(
             set_bool(scope, root, "_scrollSuppress", false);
             dispatch_scroll_event_only(scope, global, root, "scrollend");
         }
-        let p = if group_entry.is_none() {
+        let p = if need_promise && group_entry.is_none() {
             promises::make_resolved_scroll_promise(scope, false)
         } else {
             None
@@ -914,12 +1013,108 @@ pub(crate) fn perform_scroll_to_coords_ex<'s>(
     } else if was_smooth {
         dispatch_scroll_event_only(scope, global, root, "scrollend");
     }
-    let p = if group_entry.is_none() {
+    let p = if need_promise && group_entry.is_none() {
         promises::make_resolved_scroll_promise(scope, false)
     } else {
         None
     };
     (p, (al - bl, at - bt), false)
+}
+
+pub(crate) fn perform_scroll_to_coords_ex<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'s, v8::Object>,
+    left_num: Option<f64>,
+    top_num: Option<f64>,
+    behavior: &str,
+    group_entry: Option<Local<'s, v8::Value>>,
+) -> (Option<Local<'s, v8::Promise>>, (f64, f64), bool) {
+    let need_promise = group_entry.is_none();
+    perform_scroll_to_coords_inner(
+        scope,
+        global,
+        this,
+        left_num,
+        top_num,
+        behavior,
+        group_entry,
+        need_promise,
+    )
+}
+
+pub(crate) fn el_scroll_to_f64(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+) {
+    let this = Local::new(scope, this);
+    if fast_non_vp_elem_nid(this).is_none() && !is_element_receiver(scope, this) {
+        crate::webidl::core::convert::illegal_invocation(scope);
+        return;
+    }
+    let left = if x.is_finite() { x } else { 0.0 };
+    let top = if y.is_finite() { y } else { 0.0 };
+    let global = scope.get_current_context().global(scope);
+    let _ = perform_scroll_to_coords_inner(
+        scope,
+        global,
+        this,
+        Some(left),
+        Some(top),
+        "auto",
+        None,
+        false,
+    );
+}
+
+pub(crate) fn el_scroll_by_f64(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    dx: f64,
+    dy: f64,
+) {
+    let this = Local::new(scope, this);
+    let fast_nid = fast_non_vp_elem_nid(this);
+    if fast_nid.is_none() && !is_element_receiver(scope, this) {
+        crate::webidl::core::convert::illegal_invocation(scope);
+        return;
+    }
+    let dl = if dx.is_finite() { dx } else { 0.0 };
+    let dt = if dy.is_finite() { dy } else { 0.0 };
+    let global = scope.get_current_context().global(scope);
+    let root = root_scroller(scope, global, this);
+    let (bl, bt) = if let Some(ni) = fast_nid
+        && root.strict_equals(this.into())
+        && is_unscrolled_fast(scope, global, root, false)
+    {
+        if dl == 0.0 && dt == 0.0 && !is_smooth_active(scope, root) {
+            return;
+        }
+        let _ = ni;
+        (0.0, 0.0)
+    } else {
+        let bl = get_prop(scope, root, "scrollLeft")
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0);
+        let bt = get_prop(scope, root, "scrollTop")
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0);
+        (bl, bt)
+    };
+    let _ = perform_scroll_to_coords_inner(
+        scope,
+        global,
+        this,
+        Some(bl + dl),
+        Some(bt + dt),
+        "auto",
+        None,
+        false,
+    );
 }
 
 pub(crate) fn perform_scroll_to_coords<'s>(

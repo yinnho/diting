@@ -851,8 +851,28 @@ fn compute_pseudo_overflow_extent(
     Some([(mr - bl - u.left).max(0.0), (mb - bt - u.top).max(0.0)])
 }
 
+#[inline]
+fn scrollbar_dedup_key(bar: Option<UsedScrollbar>) -> Option<([u32; 5], u8)> {
+    bar.map(|u| {
+        (
+            [
+                u.left.to_bits(),
+                u.right.to_bits(),
+                u.top.to_bits(),
+                u.bottom.to_bits(),
+                u.thickness.to_bits(),
+            ],
+            u8::from(u.vertical) | (u8::from(u.horizontal) << 1),
+        )
+    })
+}
+
+type OverrideDedupKey = (usize, Option<([u32; 5], u8)>, Option<[u32; 2]>);
+
 /// Compute a fresh sparse style-override map (`used_scrollbars` +
-/// `::before`/`::after` `overflow_extent`) without scanning `node_map`.
+/// `::before`/`::after` `overflow_extent`) without scanning `node_map`,
+/// deduplicating identical `(base_arc, used_scrollbar, overflow_extent)`
+/// outputs so hundreds of shared pseudo hosts reuse one `Arc<ComputedStyle>`.
 pub(crate) fn compute_style_overrides(
     solved: Option<&SolvedGeometry>,
     shared: &SharedStyleMap,
@@ -863,28 +883,59 @@ pub(crate) fn compute_style_overrides(
         return FxHashMap::default();
     };
     let mut out = FxHashMap::default();
-    for (&id, &u) in &solved.used_scrollbars {
-        if let Some(arc) = shared.get(&id) {
-            let mut c = (**arc).clone();
-            c.used_scrollbar = Some(u);
-            out.insert(id, Arc::new(c));
+    let mut dedup: FxHashMap<OverrideDedupKey, Arc<ComputedStyle>> = FxHashMap::default();
+    let mut insert_one = |dom_id: NodeId, bar: Option<UsedScrollbar>, ext: Option<[f32; 2]>| {
+        let Some(base) = shared.get(&dom_id) else {
+            return;
+        };
+        let ext_bits = ext.map(|[w, h]| [w.to_bits(), h.to_bits()]);
+        let key = (
+            Arc::as_ptr(base) as usize,
+            scrollbar_dedup_key(bar),
+            ext_bits,
+        );
+        if let Some(hit) = dedup.get(&key) {
+            out.insert(dom_id, Arc::clone(hit));
+            return;
         }
+        let mut c = (**base).clone();
+        if let Some(u) = bar {
+            c.used_scrollbar = Some(u);
+        }
+        if let Some(e) = ext
+            && let Some(pp) = c.pseudos.as_mut()
+        {
+            pp.overflow_extent = Some(e);
+        }
+        let arc = Arc::new(c);
+        dedup.insert(key, Arc::clone(&arc));
+        out.insert(dom_id, arc);
+    };
+    for (&id, &u) in &solved.used_scrollbars {
+        let ext = if pseudo_nodes.contains(&id)
+            && let Some(&tnid) = dom_to_taffy.get(&id)
+            && let Some(base) = shared.get(&id).filter(|s| s.pseudos.is_some())
+        {
+            compute_pseudo_overflow_extent(solved, base, tnid, Some(u))
+        } else {
+            None
+        };
+        insert_one(id, Some(u), ext);
     }
     for &dom_id in pseudo_nodes {
+        if solved.used_scrollbars.contains_key(&dom_id) {
+            continue;
+        }
         let Some(&tnid) = dom_to_taffy.get(&dom_id) else {
             continue;
         };
         let Some(base) = shared.get(&dom_id).filter(|s| s.pseudos.is_some()) else {
             continue;
         };
-        let bar = solved.used_scrollbars.get(&dom_id).copied();
-        let Some(ext) = compute_pseudo_overflow_extent(solved, base, tnid, bar) else {
+        let Some(ext) = compute_pseudo_overflow_extent(solved, base, tnid, None) else {
             continue;
         };
-        let s = Arc::make_mut(out.entry(dom_id).or_insert_with(|| Arc::clone(base)));
-        if let Some(pp) = s.pseudos.as_mut() {
-            pp.overflow_extent = Some(ext);
-        }
+        insert_one(dom_id, None, Some(ext));
     }
     out
 }
@@ -976,6 +1027,7 @@ impl IncrementalStyleOverrides {
         shared: &SharedStyleMap,
         dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
         dom_id: NodeId,
+        dedup: &mut FxHashMap<OverrideDedupKey, Arc<ComputedStyle>>,
     ) {
         let Some(base) = shared.get(&dom_id) else {
             self.map.remove(&dom_id);
@@ -1001,16 +1053,28 @@ impl IncrementalStyleOverrides {
         }) {
             return;
         }
-        let mut c = (**base).clone();
-        if let Some(u) = bar {
-            c.used_scrollbar = Some(u);
-        }
-        if let Some(ext) = pseudo_ext
-            && let Some(pp) = c.pseudos.as_mut()
-        {
-            pp.overflow_extent = Some(ext);
-        }
-        self.map.insert(dom_id, Arc::new(c));
+        let key = (
+            Arc::as_ptr(base) as usize,
+            scrollbar_dedup_key(bar),
+            ext_bits,
+        );
+        let arc = if let Some(hit) = dedup.get(&key) {
+            Arc::clone(hit)
+        } else {
+            let mut c = (**base).clone();
+            if let Some(u) = bar {
+                c.used_scrollbar = Some(u);
+            }
+            if let Some(ext) = pseudo_ext
+                && let Some(pp) = c.pseudos.as_mut()
+            {
+                pp.overflow_extent = Some(ext);
+            }
+            let a = Arc::new(c);
+            dedup.insert(key, Arc::clone(&a));
+            a
+        };
+        self.map.insert(dom_id, arc);
         self.stamps.insert(
             dom_id,
             OverrideStamp {
@@ -1042,17 +1106,18 @@ impl IncrementalStyleOverrides {
         {
             return;
         }
+        let mut dedup: FxHashMap<OverrideDedupKey, Arc<ComputedStyle>> = FxHashMap::default();
         if !self.initialized || self.pending_full_resync {
             // Cold rebuild (or first sync): still reuse unchanged `Arc` entries
             // via `stamps` when keys overlap, pruning anything no longer active.
             let mut live_keys: FxHashSet<NodeId> = FxHashSet::default();
             for &id in solved.used_scrollbars.keys() {
                 live_keys.insert(id);
-                self.refresh_one(solved, shared, dom_to_taffy, id);
+                self.refresh_one(solved, shared, dom_to_taffy, id, &mut dedup);
             }
             for &id in pseudo_nodes {
                 if live_keys.insert(id) {
-                    self.refresh_one(solved, shared, dom_to_taffy, id);
+                    self.refresh_one(solved, shared, dom_to_taffy, id, &mut dedup);
                 }
             }
             if self.map.len() > live_keys.len() {
@@ -1079,7 +1144,7 @@ impl IncrementalStyleOverrides {
 
         let mut dirty_buf = std::mem::take(&mut self.pending_dirty);
         for &dom_id in &dirty_buf {
-            self.refresh_one(solved, shared, dom_to_taffy, dom_id);
+            self.refresh_one(solved, shared, dom_to_taffy, dom_id, &mut dedup);
         }
         dirty_buf.clear();
         self.pending_dirty = dirty_buf;
@@ -1091,10 +1156,10 @@ impl IncrementalStyleOverrides {
             // pseudo/scrollbar host with zero `ComputedStyle::clone()` on
             // unchanged stamps.
             for &id in solved.used_scrollbars.keys() {
-                self.refresh_one(solved, shared, dom_to_taffy, id);
+                self.refresh_one(solved, shared, dom_to_taffy, id, &mut dedup);
             }
             for &id in pseudo_nodes {
-                self.refresh_one(solved, shared, dom_to_taffy, id);
+                self.refresh_one(solved, shared, dom_to_taffy, id, &mut dedup);
             }
         }
         self.last_sync_revs = Some(revs);
@@ -1247,5 +1312,52 @@ pub(crate) fn hydrate_subtree_imgs(
         } else {
             solved.images.remove(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diting_css::{CssMediaType, parse_stylesheet_full};
+    use diting_dom::tree_sink::parse_html;
+
+    #[test]
+    fn incremental_style_overrides_dedup_shares_arcs() {
+        let html = r#"<html><body>
+            <div class="box">a</div>
+            <div class="box">b</div>
+            <div class="box">c</div>
+            <div class="box">d</div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let vp = (800.0, 600.0);
+        let css = r#"
+            .box { width: 80px; height: 20px; position: relative; }
+            .box::after { content: "x"; position: absolute; right: -10px; top: 0; width: 10px; height: 10px; }
+        "#;
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let fonts = crate::diting_fonts::font_book();
+        let img_cache = crate::PersistentImageCache::new();
+        let mut session = crate::PersistentLayoutSession::new(None);
+        let _ = session.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(77));
+        let _ = session.sync_layout_incremental(
+            &tree,
+            &fonts,
+            vp,
+            &img_cache,
+            crate::ImageDecodeMode::DimensionsOnly,
+        );
+        let overrides = session.sync_style_overrides();
+        assert_eq!(
+            overrides.len(),
+            4,
+            "all 4 pseudo-overflow boxes need overrides"
+        );
+        let first = overrides.values().next().unwrap();
+        assert!(
+            overrides.values().all(|arc| Arc::ptr_eq(arc, first)),
+            "identical base Arc + pseudo overflow extent must deduplicate to a single Arc<ComputedStyle>"
+        );
     }
 }

@@ -3125,24 +3125,47 @@ async fn wave_e_fast_api_deopt_oom_and_speech_regressions() {
     let res = rt
         .call_function_on_remote(
             r#"() => {
-                // E1: TurboFan hot loop on Element.prototype.hasAttribute with
-                // PropertyCell invalidation inside slow-path getAttribute (must
-                // not trigger V8 Builtin::kAbort(kUnsupportedDeopt)).
+                // E1: TurboFan hot loop on Element.prototype.hasAttribute must
+                // strictly brand-check non-Element receivers (throwing TypeError
+                // without invoking spoofed getAttribute) and stay deopt-safe under
+                // PropertyCell invalidation via ToString coercion (must not trigger
+                // V8 Builtin::kAbort(kUnsupportedDeopt)).
                 let flag = 1;
                 let trip = false;
+                let fakeGetterCalled = false;
                 const fake = {
                     hasAttribute: Element.prototype.hasAttribute,
                     getAttribute() {
-                        if (trip) flag = 2;
+                        fakeGetterCalled = true;
                         return '1';
                     },
                 };
-                function hot(o) {
-                    return o.hasAttribute('x') ? flag : 0;
+                function hotFake(o) {
+                    try {
+                        o.hasAttribute('x');
+                        return false;
+                    } catch (e) {
+                        return e instanceof TypeError;
+                    }
                 }
-                for (let i = 0; i < 15000; i++) hot(fake);
+                let fakeRejected = true;
+                for (let i = 0; i < 15000; i++) {
+                    if (!hotFake(fake)) fakeRejected = false;
+                }
+                const elA = document.getElementById('a');
+                elA.setAttribute('x', '1');
+                const keyObj = {
+                    toString() {
+                        if (trip) flag = 2;
+                        return 'x';
+                    },
+                };
+                function hotEl(o, k) {
+                    return o.hasAttribute(k) ? flag : 0;
+                }
+                for (let i = 0; i < 15000; i++) hotEl(elA, i < 14000 ? 'x' : keyObj);
                 trip = true;
-                const deoptRes = hot(fake);
+                const deoptRes = fakeRejected && !fakeGetterCalled ? hotEl(elA, keyObj) : -1;
 
                 // E2: Tampered speechSynthesis._q must not panic.
                 speechSynthesis._q = {};

@@ -300,6 +300,24 @@ impl<C> FlowTree<C> {
         Ok(id)
     }
 
+    /// Like [`Self::new_with_children`], taking ownership of `children` directly
+    /// to avoid cloning the caller's child `Vec`.
+    pub fn new_with_owned_children(&mut self, style: Style, children: Vec<NodeId>) -> Res<NodeId> {
+        for &c in &children {
+            if !self.exists(c) {
+                return Err(TaffyError::InvalidChildNode(c));
+            }
+        }
+        let next_slot = self.free_nodes.last().copied().unwrap_or(self.nodes.len);
+        let expected_id = NodeId::from(next_slot);
+        for &c in &children {
+            self.set_parent(c, Some(expected_id))?;
+        }
+        let id = self.push(style, None, children);
+        debug_assert_eq!(id, expected_id);
+        Ok(id)
+    }
+
     pub fn new_with_children_with_context(
         &mut self,
         style: Style,

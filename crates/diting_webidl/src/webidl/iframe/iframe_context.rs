@@ -277,8 +277,10 @@ impl IframeContextRegistry {
             };
             let mem_critical = live_bytes > HIGH_MEM && cd_ok(1500);
             let node_crit = !mem_critical && unreclaimed >= NODE_CRIT;
+            let detached_churn = !mem_critical && growth >= NODE_CRIT && cd_ok(500);
             let node_mod = !mem_critical
                 && (node_crit
+                    || detached_churn
                     || (!is_tiny
                         && ((unreclaimed >= NODE_MOD && g.disposed_since_gc >= 4)
                             || (unreclaimed >= NODE_MOD_BIG && g.disposed_since_gc >= 2))));

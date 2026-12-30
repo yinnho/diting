@@ -5,27 +5,22 @@
 //! - `list_reflect.js` (`HTMLOListElement`, `HTMLLIElement`, `HTMLUListElement`, `_cssFontFamilyCanon`)
 
 use crate::webidl::core::convert::throw_type_error as fail;
-use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
+use crate::webidl::core::v8_helpers::set_istr;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_set, istr, priv_get, priv_key_bytes, priv_set, webidl_cb,
+    as_fn, as_obj, istr, priv_get, priv_key_bytes, priv_set, webidl_cb,
 };
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
-use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
-use crate::webidl::html::htmlelement_api::get_own_desc;
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{
     alloc_patch_slot, define_accessor, proto_of, read_patch_slot,
 };
 use regex::Regex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use v8::{Local, Name};
 
-static ANY_PAGE_RULE: AtomicBool = AtomicBool::new(false);
-
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_dom_string_map_ctor, cb_sp_get, cb_sp_set, cb_sp_has, cb_sp_own_keys, cb_sp_gopd,
+    cb_dom_string_map_ctor,
     cb_list_long_get, cb_list_long_set, cb_list_str_get, cb_list_str_set, cb_list_bool_get,
     cb_list_bool_set, cb_page_desc_get, cb_page_desc_set,
 );
@@ -35,7 +30,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
 // ---------------------------------------------------------------------------
 
 #[rustfmt::skip]
-const CSS_PROPERTY_NAMES: &[&str] = &[
+pub(crate) const CSS_PROPERTY_NAMES: &[&str] = &[
     "accentColor","alignContent","alignItems","alignSelf","all","animation","animationDelay",
     "animationDirection","animationDuration","animationFillMode","animationIterationCount",
     "animationName","animationPlayState","animationTimingFunction","appearance","aspectRatio",
@@ -101,23 +96,6 @@ pub(crate) fn camel_to_kebab(s: &str) -> String {
         } else {
             out.push(c);
         }
-    }
-    out
-}
-
-fn kebab_to_camel(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '-'
-            && let Some(&next) = chars.peek()
-            && next.is_ascii_lowercase()
-        {
-            chars.next();
-            out.push(next.to_ascii_uppercase());
-            continue;
-        }
-        out.push(c);
     }
     out
 }
@@ -422,75 +400,10 @@ webidl_cb!(fn cb_dom_string_map_ctor(scope, global, args) {
     }
 });
 
-fn is_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn sp_pull<'s>(scope: &mut v8::PinScope<'s, '_>, t: Local<'s, v8::Object>) {
-    super::css_decl::css_decl_pull(scope, t);
-    let pk = istr(scope, b"_pull");
-    if let Some(pf) = t.get(scope, pk.into()).and_then(as_fn) {
-        let _ = pf.call(scope, t.into(), &[]);
-    }
-}
-
-fn sp_in_proto(
-    scope: &mut v8::PinScope<'_, '_>,
-    t: Local<v8::Object>,
-    p: Local<v8::Value>,
-) -> bool {
-    t.get_prototype(scope)
-        .and_then(as_obj)
-        .and_then(|pr| pr.has(scope, p))
-        .unwrap_or(false)
-}
-
-fn sp_is_css_idl_attr(
+pub(crate) fn is_csp_cssom_wrapped(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
-    t: Local<v8::Object>,
-    p: Local<v8::Value>,
-    ps: &str,
-) -> Option<String> {
-    if ps == "cssFloat" {
-        return Some("float".to_string());
-    }
-    if CSS_PROPERTY_NAMES.binary_search(&ps).is_ok() {
-        return Some(ps.to_string());
-    }
-    let psk = istr(scope, b"_CSS_PROP_SET");
-    if let Some(pset) = global.get(scope, psk.into()).and_then(as_set)
-        && pset.has(scope, p) == Some(true)
-    {
-        return Some(ps.to_string());
-    }
-    // CSSOM dashed attributes (e.g. `style['font-size']`) and `-webkit-*` camelCase.
-    if ps.contains('-')
-        && !ps.starts_with("--")
-        && ps == ps.to_ascii_lowercase()
-        && super::css_decl::helpers::is_known_css_property(ps, None)
-    {
-        return Some(ps.to_string());
-    }
-    let starts_lower = ps.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
-    if starts_lower || ps.starts_with("Webkit") {
-        let rk = get_prop_str(scope, t, "_ruleKind");
-        let kebab = if ps.starts_with("Webkit") {
-            format!(
-                "-{}",
-                camel_to_kebab(&ps[..1].to_ascii_lowercase()).trim_start_matches('-')
-            ) + &camel_to_kebab(&ps[1..])
-        } else {
-            camel_to_kebab(ps)
-        };
-        if super::css_decl::helpers::is_known_css_property(&kebab, rk.as_deref()) {
-            return Some(kebab);
-        }
-    }
-    None
-}
-
-fn is_csp_cssom_wrapped(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> bool {
+) -> bool {
     let Some(proto) = super::css_decl::css_decl_proto(scope, global) else {
         return false;
     };
@@ -516,370 +429,16 @@ fn get_prop_str(
         .filter(|s| !s.is_empty())
 }
 
-webidl_cb!(fn cb_sp_get(scope, args, mut rv) -> Option<()> {
-    let t = as_obj(args.get(0))?;
-    let p = args.get(1);
-    if p.is_symbol() {
-        rv_opt(&mut rv, t.get(scope, p));
-        return None;
-    }
-    let is_page = ANY_PAGE_RULE.load(Ordering::Relaxed)
-        && t.has_own_property(scope, istr(scope, b"_ruleKind").into()) == Some(true)
-        && get_prop_str(scope, t, "_ruleKind").as_deref() == Some("page");
-    if let Ok(p_str) = Local::<v8::String>::try_from(p) {
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 128];
-        let ps = p_str.to_rust_cow_lossy(scope, &mut buf);
-        if is_page && ps.as_ref() == "cssFloat" {
-            rv.set_undefined();
-            return None;
-        }
-        if CSS_PROPERTY_NAMES.binary_search(&ps.as_ref()).is_ok()
-            && super::css_decl::has_decl_state(scope, t)
-        {
-            if is_page
-                && !super::css_decl::helpers::prop_allowed_in_rule_kind(
-                    Some("page"),
-                    &camel_to_kebab(ps.as_ref()),
-                )
-            {
-                rv.set_undefined();
-                return None;
-            }
-            let global = scope.get_current_context().global(scope);
-            let out = super::css_decl::get_property_value_direct(scope, global, t, &ps);
-            rv.set(out.into());
-            return None;
-        }
-    }
-    if t.has(scope, p) == Some(true) {
-        rv_opt(&mut rv, t.get(scope, p));
-        return None;
-    }
-    let ps = p.to_rust_string_lossy(scope);
-    if is_digits(&ps) {
-        let lk = istr(scope, b"length");
-        let len = t
-            .get(scope, lk.into())
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        let idx = ps.parse::<u32>().unwrap_or(u32::MAX);
-        if idx >= len {
-            rv.set_undefined();
-            return None;
-        }
-        let ik = istr(scope, b"item");
-        if let Some(itf) = t.get(scope, ik.into()).and_then(as_fn) {
-            let iv = v8::Integer::new_from_unsigned(scope, idx);
-            rv_opt(&mut rv, itf.call(scope, t.into(), &[iv.into()]));
-        }
-        return None;
-    }
-    let global = scope.get_current_context().global(scope);
-    let Some(css_key) = sp_is_css_idl_attr(scope, global, t, p, &ps) else {
-        rv.set_undefined();
-        return None;
-    };
-    if is_page && !super::css_decl::helpers::prop_allowed_in_rule_kind(Some("page"), &css_key) {
-        rv.set_undefined();
-        return None;
-    }
-    if super::css_decl::has_decl_state(scope, t) {
-        let out = super::css_decl::get_property_value_direct(scope, global, t, &css_key);
-        rv.set(out.into());
-        return None;
-    }
-    let gk = istr(scope, b"getPropertyValue");
-    if let Some(gf) = t.get(scope, gk.into()).and_then(as_fn) {
-        let ckv = v8::String::new(scope, &css_key).unwrap();
-        rv_opt(&mut rv, gf.call(scope, t.into(), &[ckv.into()]));
-    }
-});
-
-webidl_cb!(fn cb_sp_set(scope, args, mut rv) -> Option<()> {
-    let t = as_obj(args.get(0))?;
-    let p = args.get(1);
-    let v = args.get(2);
-    if p.is_symbol() {
-        t.set(scope, p, v);
-        rv.set_bool(true);
-        return None;
-    }
-    if let Ok(p_str) = Local::<v8::String>::try_from(p) {
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 128];
-        let ps = p_str.to_rust_cow_lossy(scope, &mut buf);
-        if ps.as_ref() == "cssText" {
-            t.set(scope, p, v);
-            rv.set_bool(true);
-            return None;
-        }
-        if CSS_PROPERTY_NAMES.binary_search(&ps.as_ref()).is_ok()
-            && super::css_decl::has_decl_state(scope, t)
-        {
-            let global = scope.get_current_context().global(scope);
-            if !super::css_decl::decl_has_owner(scope, t)
-                || !is_csp_cssom_wrapped(scope, global)
-            {
-                super::css_decl::set_property_direct(scope, global, t, &ps, v);
-            } else {
-                let spk = istr(scope, b"setProperty");
-                if let Some(sf) = t.get(scope, spk.into()).and_then(as_fn) {
-                    let _ = sf.call(scope, t.into(), &[p, v]);
-                }
-            }
-            rv.set_bool(true);
-            return None;
-        }
-    }
-    let ps = p.to_rust_string_lossy(scope);
-    if ps == "cssText" {
-        t.set(scope, p, v);
-        rv.set_bool(true);
-        return None;
-    }
-    if is_digits(&ps) {
-        rv.set_bool(true);
-        return None;
-    }
-    if sp_in_proto(scope, t, p) {
-        let global = scope.get_current_context().global(scope);
-        if let Some(helpers) = obj_helpers(scope, global) {
-            let sk = istr(scope, b"set");
-            let mut cur = t.get_prototype(scope);
-            while let Some(pv) = cur {
-                let Some(po) = as_obj(pv) else {
-                    break;
-                };
-                if let Some(desc) = get_own_desc(scope, &helpers, po, &ps) {
-                    if let Some(sf) = desc.get(scope, sk.into()).and_then(as_fn) {
-                        let _ = sf.call(scope, t.into(), &[v]);
-                    }
-                    break;
-                }
-                cur = po.get_prototype(scope);
-            }
-        }
-        rv.set_bool(true);
-        return None;
-    }
-    let global = scope.get_current_context().global(scope);
-    let Some(css_key) = sp_is_css_idl_attr(scope, global, t, p, &ps) else {
-        let _ = t.set(scope, p, v);
-        rv.set_bool(true);
-        return None;
-    };
-    if super::css_decl::has_decl_state(scope, t)
-        && (!super::css_decl::decl_has_owner(scope, t)
-            || !is_csp_cssom_wrapped(scope, global))
-    {
-        super::css_decl::set_property_direct(scope, global, t, &css_key, v);
-        rv.set_bool(true);
-        return None;
-    }
-    let spk = istr(scope, b"setProperty");
-    if let Some(sf) = t.get(scope, spk.into()).and_then(as_fn) {
-        let ckv = v8::String::new(scope, &css_key).unwrap();
-        let _ = sf.call(scope, t.into(), &[ckv.into(), v]);
-    }
-    rv.set_bool(true);
-});
-
-webidl_cb!(fn cb_sp_has(scope, args, mut rv) -> Option<()> {
-    let t = as_obj(args.get(0))?;
-    let p = args.get(1);
-if !p.is_string() {
-        let hit = t.has(scope, p).unwrap_or(false);
-        rv.set_bool(hit);
-        return None;
-    }
-    if sp_in_proto(scope, t, p) {
-        rv.set_bool(true);
-        return None;
-    }
-    sp_pull(scope, t);
-    let ps = p.to_rust_string_lossy(scope);
-    let kebab = camel_to_kebab(&ps);
-    if super::css_decl::with_decl_state(scope, t, |st| st.contains_key(&kebab))
-        .unwrap_or(false)
-    {
-        rv.set_bool(true);
-        return None;
-    }
-    let global = scope.get_current_context().global(scope);
-    let psk = istr(scope, b"_CSS_PROP_SET");
-    if let Some(pset) = global.get(scope, psk.into()).and_then(as_set) {
-        let camel = kebab_to_camel(&ps);
-        let in_camel = v8::String::new(scope, &camel)
-            .is_some_and(|cs| pset.has(scope, cs.into()) == Some(true));
-        if pset.has(scope, p) == Some(true) || in_camel {
-            rv.set_bool(true);
-            return None;
-        }
-    }
-    let hit = if is_digits(&ps) {
-        let lk = istr(scope, b"length");
-        let len = t
-            .get(scope, lk.into())
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        ps.parse::<u32>().map(|n| n < len).unwrap_or(false)
-    } else {
-        false
-    };
-    rv.set_bool(hit);
-});
-
-webidl_cb!(fn cb_sp_own_keys(scope, args, mut rv) -> Option<()> {
-    let t = as_obj(args.get(0))?;
-    sp_pull(scope, t);
-    const MAX_CSS_OWN_KEYS: u32 = 65_536;
-    let lk = istr(scope, b"length");
-    let n = t
-        .get(scope, lk.into())
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0)
-        .min(MAX_CSS_OWN_KEYS);
-    let mut seen = std::collections::HashSet::with_capacity(CSS_PROPERTY_NAMES.len() + 16);
-    let mut names: Vec<String> =
-        Vec::with_capacity((n as usize).min(4_096) + CSS_PROPERTY_NAMES.len() + 16);
-    for i in 0..n {
-        if (i & 1023) == 1023 && scope.is_execution_terminating() {
-            return None;
-        }
-        names.push(i.to_string());
-    }
-    let global = scope.get_current_context().global(scope);
-    let pnk = istr(scope, b"_CSS_PROPERTY_NAMES");
-    if let Some(arr) = global.get(scope, pnk.into()).and_then(as_arr) {
-        let arr_len = arr.length().min(MAX_CSS_OWN_KEYS);
-        for i in 0..arr_len {
-            if (i & 1023) == 1023 && scope.is_execution_terminating() {
-                return None;
-            }
-            if let Some(v) = arr.get_index(scope, i) {
-                let s = v.to_rust_string_lossy(scope);
-                if seen.insert(s.clone()) {
-                    names.push(s);
-                }
-            }
-        }
-    }
-    let extra_keys: Vec<String> = super::css_decl::with_decl_state(scope, t, |st| {
-        st.entries
-            .iter()
-            .take(MAX_CSS_OWN_KEYS as usize)
-            .map(|(k, _, _)| kebab_to_camel(k))
-            .collect()
-    })
-    .unwrap_or_default();
-    for camel in extra_keys {
-        if seen.insert(camel.clone()) {
-            names.push(camel);
-        }
-    }
-    let out = v8::Array::new(scope, names.len() as i32);
-    let mut out_idx = 0u32;
-    for nm in &names {
-        if let Some(s) = v8::String::new(scope, nm) {
-            out.set_index(scope, out_idx, s.into());
-            out_idx += 1;
-        }
-    }
-    rv.set(out.into());
-});
-
-webidl_cb!(fn cb_sp_gopd(scope, args, mut rv) -> Option<()> {
-    let t = as_obj(args.get(0))?;
-    let p = args.get(1);
-    let global = scope.get_current_context().global(scope);
-if !p.is_string() {
-        let rk = istr(scope, b"Reflect");
-        let gk = istr(scope, b"getOwnPropertyDescriptor");
-        if let Some(res) = global.get(scope, rk.into()).and_then(as_obj).and_then(|r| {
-            let f = as_fn(r.get(scope, gk.into())?)?;
-            f.call(scope, r.into(), &[t.into(), p])
-        }) {
-            rv.set(res);
-        }
-        return None;
-    }
-    sp_pull(scope, t);
-    let ps = p.to_rust_string_lossy(scope);
-    let vk = istr(scope, b"value");
-    let wk = istr(scope, b"writable");
-    let ek = istr(scope, b"enumerable");
-    let ck = istr(scope, b"configurable");
-    if is_digits(&ps) {
-        let lk = istr(scope, b"length");
-        let len = t
-            .get(scope, lk.into())
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        if let Ok(idx) = ps.parse::<u32>()
-            && idx < len {
-                let ik = istr(scope, b"item");
-                let val = t
-                    .get(scope, ik.into())
-                    .and_then(as_fn)
-                    .and_then(|f| {
-                        let iv = v8::Integer::new_from_unsigned(scope, idx);
-                        f.call(scope, t.into(), &[iv.into()])
-                    })
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                let desc = v8::Object::new(scope);
-                let fv = v8::Boolean::new(scope, false);
-                let tv = v8::Boolean::new(scope, true);
-                desc.set(scope, vk.into(), val);
-                desc.set(scope, wk.into(), fv.into());
-                desc.set(scope, ek.into(), tv.into());
-                desc.set(scope, ck.into(), tv.into());
-                rv.set(desc.into());
-                return None;
-            }
-    }
-    let kebab = camel_to_kebab(&ps);
-    let in_props = super::css_decl::with_decl_state(scope, t, |st| st.contains_key(&kebab))
-        .unwrap_or(false);
-    let psk = istr(scope, b"_CSS_PROP_SET");
-    let in_set = global
-        .get(scope, psk.into())
-        .and_then(as_set)
-        .map(|pset| {
-            let camel = kebab_to_camel(&ps);
-            let in_camel = v8::String::new(scope, &camel)
-                .is_some_and(|cs| pset.has(scope, cs.into()) == Some(true));
-            pset.has(scope, p) == Some(true) || in_camel
-        })
-        .unwrap_or(false);
-    if in_props || in_set {
-        let gk = istr(scope, b"getPropertyValue");
-        let val = t
-            .get(scope, gk.into())
-            .and_then(as_fn)
-            .and_then(|f| f.call(scope, t.into(), &[p]))
-            .unwrap_or_else(|| v8::String::empty(scope).into());
-        let desc = v8::Object::new(scope);
-        let tv = v8::Boolean::new(scope, true);
-        let en = v8::Boolean::new(scope, !ps.starts_with("epub"));
-        desc.set(scope, vk.into(), val);
-        desc.set(scope, wk.into(), tv.into());
-        desc.set(scope, ek.into(), en.into());
-        desc.set(scope, ck.into(), tv.into());
-        rv.set(desc.into());
-    } else {
-        rv.set_undefined();
-    }
-});
-
-const PRIV_STYLE_PROXY_HANDLER: &str = "diting:style_proxy_handler";
-
+/// Zero-cost pass-through retained for callers (e.g. `domcore_elem.rs`) after
+/// Wave 12A replaced the 5-trap JS `_styleProxy` with native V8 `ObjectTemplate`
+/// `CSSStyleDeclaration` instances in `css_decl::props_fast`.
+#[inline]
 pub(crate) fn wrap_style_proxy_direct<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _scope: &mut v8::PinScope<'s, '_>,
+    _global: Local<'_, v8::Object>,
     decl: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let pk = priv_key_bytes(scope, PRIV_STYLE_PROXY_HANDLER.as_bytes());
-    let handler = global.get_private(scope, pk).and_then(as_obj)?;
-    crate::webidl::core::dispatch::new_platform_proxy(scope, decl, handler).map(Into::into)
+    Some(decl)
 }
 
 pub(crate) const PRIV_DSM_CTOR: &[u8] = b"diting#g:dsmCtor";
@@ -916,22 +475,6 @@ pub fn install_dataset_style(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     }
     install_hidden_val(scope, global, "_domStringMapKey", key_obj.into());
     priv_set(scope, global, PRIV_DSM_KEY, key_obj.into());
-
-    let handler = v8::Object::new(scope);
-    for (name, cb, len) in [
-        ("get", cb_sp_get as RawCb, 2),
-        ("set", cb_sp_set as RawCb, 3),
-        ("has", cb_sp_has as RawCb, 2),
-        ("ownKeys", cb_sp_own_keys as RawCb, 1),
-        ("getOwnPropertyDescriptor", cb_sp_gopd as RawCb, 2),
-    ] {
-        if let Some(f) = make_native_fn(scope, cb, name, len, None) {
-            let k = v8::String::new(scope, name).unwrap();
-            handler.set(scope, k.into(), f.into());
-        }
-    }
-    let pk_h = priv_key_bytes(scope, PRIV_STYLE_PROXY_HANDLER.as_bytes());
-    let _ = global.set_private(scope, pk_h, handler.into());
 }
 
 const PRIV_PAGE_DESC_PROTO: &str = "diting:css_page_desc_proto";
@@ -960,7 +503,6 @@ pub(crate) fn apply_page_descriptors_proto(
     global: Local<'_, v8::Object>,
     raw: Local<'_, v8::Object>,
 ) {
-    ANY_PAGE_RULE.store(true, Ordering::Relaxed);
     let pk = priv_key_bytes(scope, PRIV_PAGE_DESC_PROTO.as_bytes());
     let proto = if let Some(existing) = global.get_private(scope, pk).and_then(as_obj) {
         existing

@@ -829,12 +829,20 @@ webidl_cb!(fn cb_sr_from_point(scope, args, mut rv) {
 // ---------- Top-level `install_domcore` -------------------------------------
 
 pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    super::domcore_elem_fast_api::install_dom_exc_alloc(scope, global);
+    super::domcore_elem_fast_api::install_domrect_fast_getters(scope, global);
     let Some(node_ctor) = install_node_and_chardata(scope, global) else {
         return;
     };
+    if let Some(np) = get_prop(scope, node_ctor.into(), "prototype")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        super::domcore_elem_fast_api::install_node_contains_fast(scope, np);
+    }
     let Some((el_ctor, ep)) = install_element(scope, global, node_ctor) else {
         return;
     };
+    super::domcore_elem_fast_api::install_el_has_attr_fast(scope, ep);
     let Some((doc_ctor, dp)) = install_document(scope, global, node_ctor) else {
         return;
     };

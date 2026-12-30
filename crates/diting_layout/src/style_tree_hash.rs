@@ -575,6 +575,7 @@ pub(crate) struct StyleShareCache {
     rule_inherit_flags: Vec<u8>,
     pseudo_cache: FxHashMap<u64, PseudoShareEntry>,
     with_pseudos_cache: FxHashMap<(u64, usize, usize), Arc<ComputedStyle>>,
+    sheet_no_explicit_inherit: bool,
     next_unique_id: u64,
 }
 
@@ -606,10 +607,42 @@ impl StyleShareCache {
             rule_inherit_flags: Vec::new(),
             pseudo_cache: FxHashMap::default(),
             with_pseudos_cache: FxHashMap::default(),
+            sheet_no_explicit_inherit: false,
             // Canonical shared IDs occupy `1..=STYLE_SHARE_CAP` (`0` = root);
             // unshared parents allocate distinct IDs in `1<<32 .. 1<<62`.
             next_unique_id: 1u64 << 32,
         }
+    }
+
+    #[inline]
+    pub(crate) fn set_sheet_no_explicit_inherit(&mut self, no_explicit_inherit: bool) {
+        self.sheet_no_explicit_inherit = no_explicit_inherit;
+    }
+
+    #[inline]
+    pub(crate) fn canonical_len(&self) -> usize {
+        self.canonical_styles.len()
+    }
+
+    /// Shrink internal tables before parking in `IFRAME_SHARE_CACHE_LRU` so
+    /// cached entries hold zero excess vector/hashmap growth slack.
+    pub(crate) fn shrink_for_lru(&mut self) {
+        self.index.shrink_to_fit();
+        self.key_entries.shrink_to_fit();
+        self.canonical_styles.shrink_to_fit();
+        self.canonical_faces.shrink_to_fit();
+        for b in self.style_dedup.values_mut() {
+            b.shrink_to_fit();
+        }
+        self.style_dedup.shrink_to_fit();
+        self.inherit_faces.shrink_to_fit();
+        for b in self.inherit_dedup.values_mut() {
+            b.shrink_to_fit();
+        }
+        self.inherit_dedup.shrink_to_fit();
+        self.rule_inherit_flags.shrink_to_fit();
+        self.pseudo_cache.shrink_to_fit();
+        self.with_pseudos_cache.shrink_to_fit();
     }
 
     #[inline]
@@ -695,11 +728,17 @@ impl StyleShareCache {
         inline_style: Option<&str>,
         parent_has_var_inherit: bool,
     ) -> bool {
+        if self.sheet_no_explicit_inherit && !parent_has_var_inherit && inline_style.is_none() {
+            return true;
+        }
         if let Some(s) = inline_style
             && (contains_inherit_ascii_ci(s)
                 || (parent_has_var_inherit && contains_var_ascii_ci(s)))
         {
             return false;
+        }
+        if self.sheet_no_explicit_inherit && !parent_has_var_inherit {
+            return true;
         }
         for &(ri, _) in matched {
             let f = self.rule_inherit_flag(rules, ri);

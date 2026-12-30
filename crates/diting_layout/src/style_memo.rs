@@ -29,6 +29,10 @@ use diting_css::{ComputedStyle, ParsedRule};
 use diting_dom::tree::{Attribute, DomTree, NodeId};
 use rustc_hash::{FxHashMap, FxHasher};
 
+#[path = "style_memo_buckets.rs"]
+mod buckets;
+pub(crate) use buckets::CachedNodeBuckets;
+
 /// Maximum number of iframe subtree roots retained in `StyleMemo`'s LRU caches
 /// (prevents single-slot thrashing on multi-iframe pages like `Perf-Dashboard`).
 const IFRAME_LRU_CAP: usize = 4;
@@ -39,552 +43,6 @@ pub(crate) const ROOT_PARENT: u64 = 0;
 /// Recorded for elements whose parent face is not memo-tracked: no live
 /// version ever equals it.
 const UNTRACKED_PARENT: u64 = u64::MAX;
-
-/// Slot-shifted flat CSR (with lazy copy-on-write overrides for mutated slots)
-/// or sparse per-node normal rule bucket storage so cold builds allocate 2 flat
-/// vectors instead of O(nodes) heap `Vec`s while incremental patches mutate
-/// only touched slots in O(dirty).
-pub(crate) enum NodeRuleStore {
-    Empty,
-    ShiftedCsr {
-        base: usize,
-        offsets: Vec<u32>,
-        entries: Vec<(usize, u32)>,
-        overrides: FxHashMap<u32, Vec<(usize, u32)>>,
-    },
-    Sparse(FxHashMap<u32, Vec<(usize, u32)>>),
-}
-
-impl NodeRuleStore {
-    fn from_sets(
-        rules_len: usize,
-        sets: &diting_dom::selector::RuleMatchSets,
-        rule_to_compact: Option<&[u32]>,
-    ) -> Self {
-        let mut min_slot = usize::MAX;
-        let mut max_slot = 0usize;
-        let mut total_normal = 0usize;
-        let mult_vec: Vec<u32> = if let Some(r2c) = rule_to_compact {
-            let max_ci = r2c
-                .iter()
-                .copied()
-                .filter(|&c| c != u32::MAX)
-                .max()
-                .map_or(0, |m| m as usize + 1);
-            let mut m = vec![0u32; max_ci];
-            for &ci in r2c {
-                if ci != u32::MAX {
-                    m[ci as usize] += 1;
-                }
-            }
-            m
-        } else {
-            Vec::new()
-        };
-        for (&ci, hits) in &sets.hits {
-            let mult = if rule_to_compact.is_some() {
-                mult_vec.get(ci).copied().unwrap_or(0) as usize
-            } else {
-                1
-            };
-            if mult == 0 || hits.is_empty() {
-                continue;
-            }
-            total_normal += hits.len() * mult;
-            for &(slot, _) in hits {
-                min_slot = min_slot.min(slot);
-                max_slot = max_slot.max(slot);
-            }
-        }
-        if total_normal == 0 {
-            return Self::Empty;
-        }
-        let lookup_key = |ri: usize| -> Option<usize> {
-            match rule_to_compact {
-                Some(r2c) => (r2c[ri] != u32::MAX).then_some(r2c[ri] as usize),
-                None => Some(ri),
-            }
-        };
-        let span = max_slot - min_slot + 1;
-        if span <= total_normal.saturating_mul(8).max(1024) {
-            let mut offsets = vec![0u32; span + 1];
-            for (&ci, hits) in &sets.hits {
-                let c = if rule_to_compact.is_some() {
-                    mult_vec.get(ci).copied().unwrap_or(0)
-                } else {
-                    1
-                };
-                if c == 0 {
-                    continue;
-                }
-                for &(slot, _) in hits {
-                    offsets[slot - min_slot + 1] += c;
-                }
-            }
-            for i in 0..span {
-                offsets[i + 1] += offsets[i];
-            }
-            let mut cursor = offsets[..span].to_vec();
-            let mut entries = vec![(0usize, 0u32); total_normal];
-            for ri in 0..rules_len {
-                if let Some(key) = lookup_key(ri)
-                    && let Some(hits) = sets.hits.get(&key)
-                {
-                    for &(slot, spec) in hits {
-                        let rel = slot - min_slot;
-                        let at = cursor[rel] as usize;
-                        entries[at] = (ri, spec);
-                        cursor[rel] = (at + 1) as u32;
-                    }
-                }
-            }
-            Self::ShiftedCsr {
-                base: min_slot,
-                offsets,
-                entries,
-                overrides: FxHashMap::default(),
-            }
-        } else {
-            let mut map: FxHashMap<u32, Vec<(usize, u32)>> =
-                FxHashMap::with_capacity_and_hasher(total_normal.min(4096), Default::default());
-            for ri in 0..rules_len {
-                if let Some(key) = lookup_key(ri)
-                    && let Some(hits) = sets.hits.get(&key)
-                {
-                    for &(slot, spec) in hits {
-                        map.entry(slot as u32).or_default().push((ri, spec));
-                    }
-                }
-            }
-            Self::Sparse(map)
-        }
-    }
-
-    #[inline]
-    fn get(&self, slot: usize) -> &[(usize, u32)] {
-        match self {
-            Self::Empty => &[],
-            Self::ShiftedCsr {
-                base,
-                offsets,
-                entries,
-                overrides,
-            } => {
-                if !overrides.is_empty()
-                    && let Some(v) = overrides.get(&(slot as u32))
-                {
-                    return v.as_slice();
-                }
-                if slot < *base {
-                    return &[];
-                }
-                let rel = slot - *base;
-                if rel + 1 >= offsets.len() {
-                    return &[];
-                }
-                &entries[offsets[rel] as usize..offsets[rel + 1] as usize]
-            }
-            Self::Sparse(map) => map.get(&(slot as u32)).map_or(&[], Vec::as_slice),
-        }
-    }
-
-    #[inline]
-    fn get_mut(&mut self, slot: usize) -> Option<&mut Vec<(usize, u32)>> {
-        match self {
-            Self::Empty => None,
-            Self::ShiftedCsr {
-                base,
-                offsets,
-                entries,
-                overrides,
-            } => {
-                let k = slot as u32;
-                if overrides.contains_key(&k) {
-                    return overrides.get_mut(&k);
-                }
-                if slot < *base {
-                    return None;
-                }
-                let rel = slot - *base;
-                if rel + 1 >= offsets.len() {
-                    return None;
-                }
-                let s = offsets[rel] as usize;
-                let e = offsets[rel + 1] as usize;
-                if s == e {
-                    return None;
-                }
-                Some(overrides.entry(k).or_insert_with(|| entries[s..e].to_vec()))
-            }
-            Self::Sparse(map) => map.get_mut(&(slot as u32)),
-        }
-    }
-
-    #[inline]
-    fn clear_slot(&mut self, slot: usize) {
-        match self {
-            Self::Empty => {}
-            Self::ShiftedCsr {
-                base,
-                offsets,
-                overrides,
-                ..
-            } => {
-                let k = slot as u32;
-                if let Some(v) = overrides.get_mut(&k) {
-                    v.clear();
-                } else if slot >= *base {
-                    let rel = slot - *base;
-                    if rel + 1 < offsets.len() && offsets[rel] != offsets[rel + 1] {
-                        overrides.insert(k, Vec::new());
-                    }
-                }
-            }
-            Self::Sparse(map) => {
-                map.remove(&(slot as u32));
-            }
-        }
-    }
-
-    fn entry_mut(&mut self, slot: usize) -> &mut Vec<(usize, u32)> {
-        if matches!(self, Self::Empty) {
-            *self = Self::Sparse(FxHashMap::default());
-        }
-        match self {
-            Self::ShiftedCsr {
-                base,
-                offsets,
-                entries,
-                overrides,
-            } => overrides.entry(slot as u32).or_insert_with(|| {
-                if slot >= *base {
-                    let rel = slot - *base;
-                    if rel + 1 < offsets.len() {
-                        return entries[offsets[rel] as usize..offsets[rel + 1] as usize].to_vec();
-                    }
-                }
-                Vec::new()
-            }),
-            Self::Sparse(map) => map.entry(slot as u32).or_default(),
-            Self::Empty => unreachable!(),
-        }
-    }
-
-    pub(crate) fn total_entries(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::ShiftedCsr {
-                base,
-                offsets,
-                entries,
-                overrides,
-            } => {
-                let mut total = entries.len();
-                for (&k, v) in overrides {
-                    let slot = k as usize;
-                    let orig = if slot >= *base && slot - *base + 1 < offsets.len() {
-                        let rel = slot - *base;
-                        (offsets[rel + 1] - offsets[rel]) as usize
-                    } else {
-                        0
-                    };
-                    total = total + v.len() - orig;
-                }
-                total
-            }
-            Self::Sparse(map) => map.values().map(Vec::len).sum(),
-        }
-    }
-}
-
-/// Persistent per-node rule buckets cached on [`StyleMemo`] so incremental
-/// cascades patch only the mutated node slots instead of iterating all
-/// matched rules and rebuilding CSR buckets from scratch on every flush.
-pub(crate) struct CachedNodeBuckets {
-    pub(crate) css_key: u64,
-    pub(crate) rules_len: usize,
-    pub(crate) match_rev: u64,
-    pub(crate) node_rules: NodeRuleStore,
-    pub(crate) node_pseudo: [FxHashMap<u32, Vec<(usize, u32)>>; 2],
-    pseudo_bloom: [[u64; 32]; 2],
-    pub(crate) pseudo_content_rule: Vec<bool>,
-    pub(crate) has_pseudo: bool,
-    pub(crate) matched_rule_sets_len: usize,
-    touched_normal: Vec<usize>,
-    touched_pseudo: [Vec<u32>; 2],
-}
-
-fn rule_declares_content_or_counter_memo(rule: &ParsedRule) -> bool {
-    rule.parsed_decls().iter().any(|d| {
-        !d.is_custom
-            && matches!(
-                d.name.as_str(),
-                "content" | "counter-reset" | "counter-increment"
-            )
-    })
-}
-
-impl CachedNodeBuckets {
-    pub(crate) fn build_from_sets(
-        css_key: u64,
-        rules: &[ParsedRule],
-        match_rev: u64,
-        sets: &diting_dom::selector::RuleMatchSets,
-    ) -> Self {
-        Self::build_from_sets_mapped(css_key, rules, match_rev, sets, None)
-    }
-
-    pub(crate) fn build_from_sets_mapped(
-        css_key: u64,
-        rules: &[ParsedRule],
-        match_rev: u64,
-        sets: &diting_dom::selector::RuleMatchSets,
-        rule_to_compact: Option<&[u32]>,
-    ) -> Self {
-        let node_rules = NodeRuleStore::from_sets(rules.len(), sets, rule_to_compact);
-        let mut node_pseudo: [FxHashMap<u32, Vec<(usize, u32)>>; 2] =
-            [FxHashMap::default(), FxHashMap::default()];
-        let mut pseudo_bloom = [[0u64; 32]; 2];
-        let mut pseudo_content_rule = Vec::new();
-        let mut has_any_pseudo_hit = false;
-
-        // Iterate rules in strictly ascending index order so each slot's vec
-        // is already in exact cascade order with zero per-slot sorting.
-        for ri in 0..rules.len() {
-            let key = match rule_to_compact {
-                Some(r2c) => {
-                    let ci = r2c[ri];
-                    if ci == u32::MAX {
-                        continue;
-                    }
-                    ci as usize
-                }
-                None => ri,
-            };
-            if let Some(slots) = sets.pseudo_hits.get(&key) {
-                for (kind, hits) in slots.iter().enumerate() {
-                    if !hits.is_empty() {
-                        has_any_pseudo_hit = true;
-                        for &(slot, spec) in hits {
-                            pseudo_bloom[kind][(slot >> 6) & 31] |= 1u64 << (slot & 63);
-                            node_pseudo[kind]
-                                .entry(slot as u32)
-                                .or_default()
-                                .push((ri, spec));
-                        }
-                    }
-                }
-            }
-        }
-        let mut has_pseudo = false;
-        if has_any_pseudo_hit {
-            let mut checked = vec![0u8; rules.len()];
-            let mut any_content = false;
-            // Retain all matched pseudo-element rules (even those without
-            // `content`) so dynamic pseudo activation (e.g. `.box::before {
-            // color: red }` cold + `.box.active::before { content: "hi" }`
-            // incrementally patched later) keeps earlier non-content rules.
-            // Cascade time gates pseudo-element generation on `pseudo_content_rule`.
-            for map in &node_pseudo {
-                for vec in map.values() {
-                    for &(ri, _) in vec.iter() {
-                        let h = match checked[ri] {
-                            0 => {
-                                let v = rule_declares_content_or_counter_memo(&rules[ri]);
-                                checked[ri] = if v { 2 } else { 1 };
-                                v
-                            }
-                            s => s == 2,
-                        };
-                        if h {
-                            any_content = true;
-                        }
-                    }
-                }
-            }
-            if any_content {
-                has_pseudo = true;
-                pseudo_content_rule = checked.into_iter().map(|s| s == 2).collect();
-            }
-        }
-        Self {
-            css_key,
-            rules_len: rules.len(),
-            match_rev,
-            node_rules,
-            node_pseudo,
-            pseudo_bloom,
-            pseudo_content_rule,
-            has_pseudo,
-            matched_rule_sets_len: sets.hits.len(),
-            touched_normal: Vec::new(),
-            touched_pseudo: [Vec::new(), Vec::new()],
-        }
-    }
-
-    pub(crate) fn apply_patch_op_mapped(
-        &mut self,
-        opcode: u8,
-        arg1: &[usize],
-        arg2: &[usize],
-        triples: &[(usize, usize, u32)],
-        rules: &[ParsedRule],
-        compact: &crate::style_tree_full::CompactRuleMap,
-    ) {
-        if compact.is_identity || opcode == 0 {
-            self.apply_patch_op(opcode, arg1, arg2, triples, rules);
-            return;
-        }
-        match opcode {
-            1 => {
-                let mut expanded = Vec::with_capacity(arg1.len());
-                for &ci in arg1 {
-                    expanded.extend_from_slice(compact.group_for(ci));
-                }
-                expanded.sort_unstable();
-                self.apply_patch_op(1, &expanded, arg2, &[], rules);
-            }
-            2..=4 => {
-                let mut expanded = Vec::with_capacity(triples.len());
-                for &(slot, ci, spec) in triples {
-                    for &ri in compact.group_for(ci) {
-                        expanded.push((slot, ri, spec));
-                    }
-                }
-                self.apply_patch_op(opcode, &[], &[], &expanded, rules);
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn apply_patch_op(
-        &mut self,
-        opcode: u8,
-        arg1: &[usize],
-        arg2: &[usize],
-        triples: &[(usize, usize, u32)],
-        rules: &[ParsedRule],
-    ) {
-        match opcode {
-            // 0: PurgeAll(slots)
-            0 => {
-                for &slot in arg1 {
-                    self.node_rules.clear_slot(slot);
-                    let k = slot as u32;
-                    self.node_pseudo[0].remove(&k);
-                    self.node_pseudo[1].remove(&k);
-                }
-            }
-            // 1: PurgeRules(sorted_rules, slots)
-            1 => {
-                for &slot in arg2 {
-                    if let Some(v) = self.node_rules.get_mut(slot) {
-                        v.retain(|&(ri, _)| arg1.binary_search(&ri).is_err());
-                    }
-                    let k = slot as u32;
-                    for map in &mut self.node_pseudo {
-                        if let Some(v) = map.get_mut(&k) {
-                            v.retain(|&(ri, _)| arg1.binary_search(&ri).is_err());
-                            if v.is_empty() {
-                                map.remove(&k);
-                            }
-                        }
-                    }
-                }
-            }
-            // 2: AddNormal((slot, ri, spec))
-            2 => {
-                for &(slot, ri, spec) in triples {
-                    let v = self.node_rules.entry_mut(slot);
-                    if v.last().is_some_and(|&(prev, _)| prev >= ri) {
-                        self.touched_normal.push(slot);
-                    }
-                    v.push((ri, spec));
-                }
-            }
-            // 3 / 4: AddPseudoBefore / AddPseudoAfter
-            3 | 4 => {
-                let kind = usize::from(opcode == 4);
-                for &(slot, ri, spec) in triples {
-                    if self.pseudo_content_rule.is_empty() {
-                        self.pseudo_content_rule = vec![false; rules.len()];
-                    }
-                    if ri < rules.len() && !self.pseudo_content_rule[ri] {
-                        self.pseudo_content_rule[ri] =
-                            rule_declares_content_or_counter_memo(&rules[ri]);
-                    }
-                    let k = slot as u32;
-                    self.pseudo_bloom[kind][(slot >> 6) & 31] |= 1u64 << (slot & 63);
-                    let v = self.node_pseudo[kind].entry(k).or_default();
-                    if v.last().is_some_and(|&(prev, _)| prev >= ri) {
-                        self.touched_pseudo[kind].push(k);
-                    }
-                    v.push((ri, spec));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn finalize_patched(&mut self, new_rev: u64, matched_rule_sets_len: usize) {
-        self.match_rev = new_rev;
-        self.matched_rule_sets_len = matched_rule_sets_len;
-        if !self.touched_normal.is_empty() {
-            self.touched_normal.sort_unstable();
-            self.touched_normal.dedup();
-            for slot in self.touched_normal.drain(..) {
-                if let Some(v) = self.node_rules.get_mut(slot) {
-                    v.sort_unstable_by_key(|&(ri, _)| ri);
-                    v.dedup_by_key(|(ri, _)| *ri);
-                }
-            }
-        }
-        for kind in 0..2 {
-            if !self.touched_pseudo[kind].is_empty() {
-                self.touched_pseudo[kind].sort_unstable();
-                self.touched_pseudo[kind].dedup();
-                for k in self.touched_pseudo[kind].drain(..) {
-                    if let Some(v) = self.node_pseudo[kind].get_mut(&k) {
-                        v.sort_unstable_by_key(|&(ri, _)| ri);
-                        v.dedup_by_key(|(ri, _)| *ri);
-                    }
-                }
-            }
-        }
-        self.has_pseudo = !self.node_pseudo[0].is_empty() || !self.node_pseudo[1].is_empty();
-    }
-
-    #[inline]
-    pub(crate) fn get_normal(&self, slot: usize) -> &[(usize, u32)] {
-        self.node_rules.get(slot)
-    }
-
-    #[inline]
-    pub(crate) fn total_matched_entries(&self) -> usize {
-        self.node_rules.total_entries()
-    }
-
-    #[inline]
-    pub(crate) fn estimated_node_count(&self) -> usize {
-        match &self.node_rules {
-            NodeRuleStore::Empty => 64,
-            NodeRuleStore::ShiftedCsr { offsets, .. } => {
-                offsets.len().saturating_sub(1).clamp(64, 32_768)
-            }
-            NodeRuleStore::Sparse(map) => map.len().clamp(64, 32_768),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn get_pseudo(&self, kind: usize, slot: usize) -> &[(usize, u32)] {
-        if (self.pseudo_bloom[kind][(slot >> 6) & 31] & (1u64 << (slot & 63))) == 0 {
-            return &[];
-        }
-        self.node_pseudo[kind]
-            .get(&(slot as u32))
-            .map_or(&[], Vec::as_slice)
-    }
-}
 
 /// SplitMix64 finalizer for order-independent 128-bit layout digests.
 #[inline]
@@ -1440,6 +898,29 @@ pub(crate) fn clear_last_layout_summary_within(tree: &DomTree, root: NodeId) {
     }
 }
 
+/// Synchronously purge all `StyleMemo` entries (`iframe_face`,
+/// `iframe_cached_buckets`, `last_iframe_layout_identity`) belonging to an
+/// unloaded or navigated iframe rooted at `root`.
+pub fn purge_iframe_style_memo(tree: &DomTree, root: NodeId) {
+    if let Some(mut memo) = tree
+        .take_style_memo()
+        .and_then(|b| b.downcast::<StyleMemo>().ok())
+        .map(|b| *b)
+    {
+        if let Some(faces) = memo.iframe_face.as_deref_mut() {
+            faces.retain(|(r, _)| *r != root);
+            if faces.is_empty() {
+                memo.iframe_face = None;
+            }
+        }
+        if let Some(ex) = memo.extra.as_deref_mut() {
+            ex.iframe_cached_buckets.retain(|(r, _)| *r != root);
+            ex.last_iframe_layout_identity.retain(|(r, _)| *r != root);
+        }
+        tree.set_style_memo(Box::new(memo));
+    }
+}
+
 /// Return the O(1) incremental 128-bit layout digest recorded by the last
 /// main-document `compute_styles*` call, if valid.
 pub fn last_cascade_layout_identity(tree: &DomTree) -> Option<(usize, u64, u64)> {
@@ -2102,5 +1583,69 @@ mod tests {
         clear_style_memo(&tree);
         let cold = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, None);
         assert_eq!(s4[&b], cold[&b]);
+    }
+
+    #[test]
+    fn purge_iframe_style_memo_clears_only_target_root() {
+        let tree = parse_html("<html><body></body></html>");
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) = parse_stylesheet_full(
+            ".item { color: rgb(7, 8, 9); }",
+            vp,
+            CssMediaType::Screen,
+            &Default::default(),
+        );
+        let make_iframe_root = || {
+            let html = tree.new_plain_html_element(LocalName::from("html"), false);
+            let body = tree.new_plain_html_element(LocalName::from("body"), false);
+            let div = tree.new_plain_html_element(LocalName::from("div"), false);
+            tree.set_attribute_noted(div, "class", "item");
+            tree.append_child(body, div);
+            tree.append_child(html, body);
+            tree.set_subdoc_root(html, true);
+            html
+        };
+        let r1 = make_iframe_root();
+        let r2 = make_iframe_root();
+        let _ = crate::compute_styles_timed_within_cached(
+            &tree,
+            &rules,
+            &kf,
+            None,
+            r1,
+            &[],
+            vp,
+            Some(1001),
+        );
+        let _ = crate::compute_styles_timed_within_cached(
+            &tree,
+            &rules,
+            &kf,
+            None,
+            r2,
+            &[],
+            vp,
+            Some(1002),
+        );
+        assert!(last_cascade_layout_identity_within(&tree, r1).is_some());
+        assert!(last_cascade_layout_identity_within(&tree, r2).is_some());
+
+        purge_iframe_style_memo(&tree, r1);
+        assert!(last_cascade_layout_identity_within(&tree, r1).is_none());
+        assert!(last_cascade_layout_identity_within(&tree, r2).is_some());
+
+        // r2 must remain warm in StyleMemo while r1 was cleanly purged.
+        let _ = crate::compute_styles_timed_within_cached(
+            &tree,
+            &rules,
+            &kf,
+            None,
+            r2,
+            &[],
+            vp,
+            Some(1002),
+        );
+        let (hits, misses) = last_stats(&tree);
+        assert!(hits >= 2 && misses == 0);
     }
 }
