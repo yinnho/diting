@@ -797,36 +797,61 @@ fn build_flow_children_inner<S: StyleLookup>(
                         sub_children,
                         enclosing_nowrap,
                     );
-                    let inflow_flat: Vec<_> = sub_children
-                        .iter()
-                        .copied()
-                        .filter(|&n| {
+                    if sub_children.is_empty() {
+                        if owner_id.is_none() {
+                            run.push(RunSeg::Nodes(sub_children));
+                        } else if let Some(anchor) =
+                            empty_inline_anchor(tree, child, styles, fonts, taffy_tree)
+                        {
+                            run.push(RunSeg::Nodes(vec![anchor]));
+                            flattened.insert(child, vec![anchor]);
+                        }
+                    } else {
+                        let is_inflow = |n: diting_taffy::tree::NodeId| {
                             !taffy_tree.style(n).is_ok_and(|s| {
                                 s.position == diting_taffy::style::Position::Absolute
                                     || s.float != diting_taffy::style::Float::None
-                            }) && !node_map
-                                .get(&n)
-                                .and_then(|d| styles.get_style(d))
-                                .is_some_and(|cs| cs.float_side.is_some())
-                        })
-                        .collect();
-                    if let Some((tn, text, fs, bold, color, lh, deco, vs, mono, wsp, ws, sc, han)) =
-                        take_shy_run_leaf(taffy_tree, &sub_children, &inflow_flat)
-                    {
-                        text_src::note_seg(run_frame, tn);
-                        run.push(RunSeg::Text(
-                            text, fs, bold, color, lh, deco, vs, mono, wsp, ws, sc, han,
-                        ));
-                    } else if owner_id.is_none() || !sub_children.is_empty() {
-                        run.push(RunSeg::Nodes(sub_children));
-                        if !inflow_flat.is_empty() {
-                            flattened.insert(child, inflow_flat);
+                            }) && (!flags.page_has_floats
+                                || !node_map
+                                    .get(&n)
+                                    .and_then(|d| styles.get_style(d))
+                                    .is_some_and(|cs| cs.float_side.is_some()))
+                        };
+                        let inflow_flat: Vec<_> = if sub_children.iter().all(|&n| is_inflow(n)) {
+                            sub_children.clone()
+                        } else {
+                            sub_children
+                                .iter()
+                                .copied()
+                                .filter(|&n| is_inflow(n))
+                                .collect()
+                        };
+                        if let Some((
+                            tn,
+                            text,
+                            fs,
+                            bold,
+                            color,
+                            lh,
+                            deco,
+                            vs,
+                            mono,
+                            wsp,
+                            ws,
+                            sc,
+                            han,
+                        )) = take_shy_run_leaf(taffy_tree, &sub_children, &inflow_flat)
+                        {
+                            text_src::note_seg(run_frame, tn);
+                            run.push(RunSeg::Text(
+                                text, fs, bold, color, lh, deco, vs, mono, wsp, ws, sc, han,
+                            ));
+                        } else {
+                            run.push(RunSeg::Nodes(sub_children));
+                            if !inflow_flat.is_empty() {
+                                flattened.insert(child, inflow_flat);
+                            }
                         }
-                    } else if let Some(anchor) =
-                        empty_inline_anchor(tree, child, styles, fonts, taffy_tree)
-                    {
-                        run.push(RunSeg::Nodes(vec![anchor]));
-                        flattened.insert(child, vec![anchor]);
                     }
                 }
             }
@@ -1015,6 +1040,9 @@ fn build_element_inner<S: StyleLookup>(
         // item (CSS flex-item blockification); runs only form in block/inline
         // formatting contexts.
         let atomic_container = matches!(eff_display, CssDisplay::Flex | CssDisplay::Grid);
+        if atomic_container || child_ids.len() >= 8 {
+            direct.reserve(child_ids.len());
+        }
 
         let mut run: Vec<RunSeg> = Vec::new();
         let mut run_clip: Option<NodeId> = None;

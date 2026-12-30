@@ -2153,4 +2153,95 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn creation_realm_ctx_ptr_isolation_and_single_ctx_flag_soundness() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom));
+        vm.with_scope(|scope| {
+            sync_isolate_fast_ptrs(scope);
+            // Single-context flag starts true after sync_isolate_fast_ptrs and
+            // flips immediately to false once child iframes or membranes appear.
+            assert_eq!(
+                table::with_wrappers_ref(scope, |tbl| tbl.borrow().single_v8_ctx_fast()),
+                Some(true)
+            );
+            mark_child_iframes_present(scope);
+            assert_eq!(
+                table::with_wrappers_ref(scope, |tbl| tbl.borrow().single_v8_ctx_fast()),
+                Some(false)
+            );
+
+            let mut reg = creation_realm::CreationRealmRegistry::new();
+            let w1 = v8::Object::new(scope);
+            let m1 = v8::Map::new(scope);
+            let r1 = reg.register_realm(scope, w1, m1);
+
+            let proto1 = v8::Object::new(scope);
+            let (tmpl1, fn1) = build_dom_obj_template(scope, proto1).unwrap();
+            reg.store_html_tag_template_with_top(scope, r1, 5, tmpl1, fn1, true);
+
+            // Both single-ctx fast path and multi-ctx `ctx_ptr` path hit in ctx1.
+            let hit1_fast = reg.cached_html_tag_template_fast(scope, r1, 5, true);
+            let hit1_exact = reg.cached_html_tag_template_fast(scope, r1, 5, false);
+            assert!(hit1_fast.is_some());
+            assert!(hit1_exact.is_some());
+
+            // Enter a brand-new child `v8::Context`: multi-ctx lookup MUST miss
+            // ctx1's template and store/use ctx2's own template cleanly.
+            let ctx2 = v8::Context::new(scope, Default::default());
+            let proto2_g = {
+                let cscope = &mut v8::ContextScope::new(scope, ctx2);
+                assert!(
+                    reg.cached_html_tag_template_fast(cscope, r1, 5, false)
+                        .is_none(),
+                    "ctx1 template must never leak into ctx2"
+                );
+                let proto2 = v8::Object::new(cscope);
+                let (tmpl2, fn2) = build_dom_obj_template(cscope, proto2).unwrap();
+                reg.store_html_tag_template_with_top(cscope, r1, 5, tmpl2, fn2, false);
+                let (_, ptr2) = reg
+                    .cached_html_tag_entry(cscope, r1, 5, false)
+                    .expect("ctx2 template cached");
+                let el2 = unsafe {
+                    alloc_dom_node_from_template_ptr(
+                        cscope,
+                        ptr2,
+                        123,
+                        dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, 5),
+                    )
+                    .unwrap()
+                };
+                assert!(
+                    el2.get_prototype(cscope)
+                        .is_some_and(|p| p.strict_equals(proto2.into()))
+                );
+                assert_eq!(dom_node_nid_and_brand_fast(el2).map(|(n, _)| n), Some(123));
+                v8::Global::new(cscope, proto2)
+            };
+
+            // Back in ctx1: exact lookup still resolves ctx1's own template (`proto1`).
+            let (_, ptr1) = reg
+                .cached_html_tag_entry(scope, r1, 5, false)
+                .expect("ctx1 template still cached");
+            let el1 = unsafe {
+                alloc_dom_node_from_template_ptr(
+                    scope,
+                    ptr1,
+                    124,
+                    dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, 5),
+                )
+                .unwrap()
+            };
+            assert!(
+                el1.get_prototype(scope)
+                    .is_some_and(|p| p.strict_equals(proto1.into()))
+            );
+            assert!(
+                !el1.get_prototype(scope)
+                    .is_some_and(|p| p.strict_equals(Local::new(scope, &proto2_g).into()))
+            );
+        });
+    }
 }

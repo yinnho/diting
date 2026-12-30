@@ -65,6 +65,7 @@ pub(crate) mod serializer;
 pub(crate) mod treewalker_api;
 pub(crate) mod uievent_api;
 pub(crate) mod uievent_defs;
+pub(crate) mod uievent_scroll;
 pub(crate) mod webmcp_api;
 pub(crate) mod xpath_api;
 pub(crate) mod xpath_bridge;

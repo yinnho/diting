@@ -16,6 +16,9 @@
 //!   dirty): falls back cleanly to `solve_pass` while keeping `FlowTree::caches`
 //!   alive for subsequent incremental frames.
 
+#[path = "incremental_solve_ext.rs"]
+mod ext;
+
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,21 +32,19 @@ use crate::element_build::build_element_with_flags;
 use crate::image::PersistentImageCache;
 use crate::incremental_solve_helpers::{
     ImgHydrateCtx, IncrementalStyleOverrides, OofToggleOp, PreservedChildStyle, choose_splice_root,
-    collect_composed_subtree_elements, collect_dom_layout_dirty_nodes, composed_parent_of,
-    compute_style_overrides, detect_oof_child_toggles, exceeds_mass_active_dirty_budget,
-    find_icb_oof_insert_idx, find_oof_cb_dom, find_strict_ancestor_in, hydrate_subtree_imgs,
-    is_descendant_of_single, is_valid_splice_root, local_floats_overlap_later_bfc,
-    mark_paint_dirty_taffy, mark_taffy_ancestors, node_is_incremental_safe,
-    oof_slot_swaps_preserve_cb_order, partition_raw_dirty_nodes,
-    propagate_transformed_subtree_doms, prune_nested_splice_roots, purge_taffy_subtree_side_maps,
-    run_incremental_taffy_solve, snapshot_paint_dirty_xfs, splice_ancestry_isolated,
-    taffy_ancestor_matches, validate_and_collect_splice_doms,
+    collect_composed_subtree_elements, collect_dom_layout_dirty_nodes, compute_style_overrides,
+    detect_oof_child_toggles, exceeds_mass_active_dirty_budget, find_icb_oof_insert_idx,
+    find_oof_cb_dom, find_strict_ancestor_in, hydrate_subtree_imgs, is_descendant_of_single,
+    is_valid_splice_root, local_floats_overlap_later_bfc, mark_paint_dirty_taffy,
+    mark_taffy_ancestors, node_is_incremental_safe, oof_slot_swaps_preserve_cb_order,
+    partition_raw_dirty_nodes, propagate_transformed_subtree_doms, prune_nested_splice_roots,
+    purge_taffy_subtree_side_maps, run_incremental_taffy_solve, snapshot_paint_dirty_xfs,
+    splice_ancestry_isolated, taffy_ancestor_matches, validate_and_collect_splice_doms,
 };
 use crate::layout_collect::{SubtreeCollectCache, layout_collect_geometry_incremental_shared};
 use crate::layout_solve::{
     ImageDecodeMode, SolvedGeometry, compute_baseline_shifts, layout_solve_rooted_core,
 };
-use crate::solve_fixup::oof_parent_rel_rect;
 use crate::style_tree::{SharedStyleMap, StyleTree};
 use crate::table::TableBuildMeta;
 use crate::text::FontBook;
@@ -676,11 +677,15 @@ impl PersistentLayoutSession {
         }
 
         let mut verify_spliced_box_unchanged = false;
-        let mut external_oof_checks = Vec::new();
+        let mut external_oof_checks: Vec<ext::ExternalOofCheck> = Vec::new();
         let mut plans: Vec<SplicePlan> = Vec::new();
         let mut reparent_roots: Vec<NodeId> = Vec::new();
         let mut reparent_slot_swaps: Vec<(
             NodeId,
+            diting_taffy::tree::NodeId,
+            diting_taffy::tree::NodeId,
+        )> = Vec::new();
+        let mut removed_reparented_oofs: Vec<(
             diting_taffy::tree::NodeId,
             diting_taffy::tree::NodeId,
         )> = Vec::new();
@@ -841,73 +846,19 @@ impl PersistentLayoutSession {
                 }
             }
 
-            if !solved.static_pos.is_empty() {
-                let splice_set: FxHashSet<NodeId> = splice_roots.iter().copied().collect();
-                let mut pre_memo = FxHashMap::default();
-                for &oof_dom in solved.static_pos.keys() {
-                    if removed_set.contains(&oof_dom) {
-                        continue;
-                    }
-                    if splice_set.contains(&oof_dom) {
-                        return None;
-                    }
-                    let cb_dom = find_oof_cb_dom(tree, styles, oof_dom, root_id);
-                    if let Some(sr) = find_strict_ancestor_in(tree, oof_dom, &splice_set, root_id) {
-                        let cb = cb_dom?;
-                        if cb != sr && !is_descendant_of_single(tree, cb, sr, root_id) {
-                            let &old_oof_t = self.dom_to_taffy.get(&oof_dom)?;
-                            let &cb_t = self.dom_to_taffy.get(&cb)?;
-                            if splice_set.contains(&cb)
-                                || solved.taffy_tree.parent(old_oof_t) != Some(cb_t)
-                            {
-                                return None;
-                            }
-                        }
-                        continue;
-                    }
-                    let cb_encloses = match cb_dom {
-                        Some(cb) => {
-                            if splice_set.contains(&cb)
-                                || find_strict_ancestor_in(tree, cb, &splice_set, root_id).is_some()
-                            {
-                                return None;
-                            }
-                            splice_roots
-                                .iter()
-                                .any(|&sr| is_descendant_of_single(tree, sr, cb, root_id))
-                        }
-                        None => true,
-                    };
-                    if !cb_encloses {
-                        continue;
-                    }
-                    let oof_parent = composed_parent_of(tree, oof_dom);
-                    let sr_in_parent = oof_parent.is_some_and(|p| {
-                        splice_roots
-                            .iter()
-                            .any(|&sr| is_descendant_of_single(tree, sr, p, root_id))
-                    });
-                    let cb_tnid = cb_dom
-                        .and_then(|c| self.dom_to_taffy.get(&c).copied())
-                        .unwrap_or(icb_node);
-                    if !sr_in_parent
-                        && let Some(p_tnid) =
-                            oof_parent.and_then(|p| self.dom_to_taffy.get(&p).copied())
-                        && let Some(rel) = oof_parent_rel_rect(
-                            &solved.taffy_tree,
-                            styles,
-                            &solved.node_map,
-                            icb_node,
-                            p_tnid,
-                            cb_tnid,
-                            &mut pre_memo,
-                        )
-                    {
-                        external_oof_checks.push((p_tnid, cb_tnid, rel));
-                    } else {
-                        verify_spliced_box_unchanged = true;
-                    }
-                }
+            if !ext::check_and_prepare_static_pos_oofs(
+                tree,
+                styles,
+                solved,
+                &self.dom_to_taffy,
+                icb_node,
+                &splice_roots,
+                &removed_set,
+                root_id,
+                &mut external_oof_checks,
+                &mut verify_spliced_box_unchanged,
+            ) {
+                return None;
             }
 
             let mut old_plan_tnids: FxHashSet<diting_taffy::tree::NodeId> = FxHashSet::default();
@@ -964,10 +915,29 @@ impl PersistentLayoutSession {
             {
                 return None;
             }
-            for &dom_id in pending_removed.iter().chain(dirty_nodes.iter()) {
+            let (rm_oofs, rm_oof_tnids) = ext::collect_removed_reparented_oofs(
+                styles,
+                solved,
+                &self.dom_to_taffy,
+                &old_plan_tnids,
+                &pending_removed,
+                icb_node,
+                root_id,
+            )?;
+            removed_reparented_oofs = rm_oofs;
+            for &dom_id in &dirty_nodes {
                 if let Some(&tnid) = self.dom_to_taffy.get(&dom_id)
                     && !taffy_ancestor_matches(&solved.taffy_tree, Some(tnid), |id| {
                         old_plan_tnids.contains(&id)
+                    })
+                {
+                    return None;
+                }
+            }
+            for &dom_id in &pending_removed {
+                if let Some(&tnid) = self.dom_to_taffy.get(&dom_id)
+                    && !taffy_ancestor_matches(&solved.taffy_tree, Some(tnid), |id| {
+                        old_plan_tnids.contains(&id) || rm_oof_tnids.contains(&id)
                     })
                 {
                     return None;
@@ -978,6 +948,7 @@ impl PersistentLayoutSession {
 
         let all_oof_hide = !plans.is_empty()
             && reparent_slot_swaps.is_empty()
+            && removed_reparented_oofs.is_empty()
             && plans
                 .iter()
                 .all(|p| matches!(p, SplicePlan::OofHide { .. }));
@@ -1004,6 +975,19 @@ impl PersistentLayoutSession {
                 &mut stale_cands,
                 old_oof_tnid,
             );
+        }
+        // Purge and recycle any removed reparented OOF subtrees whose CB sat
+        // outside `splice_roots` (e.g. `.filters` inside removed `<footer>`).
+        for &(rm_oof_tnid, cb_tnid) in &removed_reparented_oofs {
+            purge_taffy_subtree_side_maps(
+                solved_mut,
+                &mut self.dom_to_taffy,
+                &mut self.collect_cache,
+                &mut stale_cands,
+                rm_oof_tnid,
+            );
+            solved_mut.taffy_tree.recycle_subtree(rm_oof_tnid);
+            mark_taffy_ancestors(&solved_mut.taffy_tree, cb_tnid, &mut dirty_taffy);
         }
 
         for plan in plans {
@@ -1329,24 +1313,19 @@ impl PersistentLayoutSession {
                 }
             }
         }
-        // Verify disjoint external `static_pos` OOF parents did not shift/resize
-        // relative to their containing block.
-        if !all_oof_hide && !external_oof_checks.is_empty() {
-            let mut post_memo = FxHashMap::default();
-            for &(p_tnid, cb_tnid, old_rel) in &external_oof_checks {
-                let rel = oof_parent_rel_rect(
-                    &solved_mut.taffy_tree,
-                    styles,
-                    &solved_mut.node_map,
-                    icb_node,
-                    p_tnid,
-                    cb_tnid,
-                    &mut post_memo,
-                )?;
-                if rel != old_rel {
-                    return None;
-                }
-            }
+        // Verify disjoint external `static_pos` OOF parents did not resize or
+        // drift subpixel-wise, applying exact rigid integer shifts in-place.
+        if !all_oof_hide
+            && !ext::verify_or_shift_external_oofs(
+                styles,
+                solved_mut,
+                icb_node,
+                &external_oof_checks,
+                &mut dirty_taffy,
+                &mut any_size_changed,
+            )
+        {
+            return None;
         }
 
         // Recompute baseline shifts strictly for affected inline run wrappers (O(dirty)).
@@ -2042,7 +2021,7 @@ mod tests {
     #[test]
     fn external_icb_oof_shift_and_reparented_remove_fall_back_cleanly() {
         let html = r#"<!DOCTYPE html><html><body style="margin:0">
-            <div id="top" class="box">Top</div>
+            <div id="top-wrap"><div id="top" class="box">Top</div></div>
             <div class="anchor"><div id="pop" class="pop">Popover</div></div>
             <div id="cb" class="cb">
                 <div id="inner"><div id="badge" class="badge">B</div></div>
@@ -2076,7 +2055,8 @@ mod tests {
             "oof-cold",
         );
 
-        // Growing #top shifts .anchor below it -> external ICB OOF #pop moves -> cold fallback!
+        // Growing #top by an exact integer (+80px) rigidly shifts .anchor and
+        // external ICB static_pos OOF #pop incrementally, bit-for-bit identical to cold.
         let top = tree.get_element_by_id("top").unwrap();
         tree.set_attribute_noted(top, "class", "box tall");
         assert_matches_cold(
@@ -2088,14 +2068,18 @@ mod tests {
             vp,
             &img_cache,
             Some(1),
-            "oof-shift",
+            "oof-shift-rigid",
         );
         assert!(
-            !session.last_used_incremental_solve(),
-            "shifting external ICB OOF must fall back"
+            session.last_used_incremental_solve(),
+            "rigid integer shift of external ICB OOF must stay incremental"
+        );
+        assert!(
+            session.last_skipped_harvest(),
+            "rigid integer shift of external ICB OOF must skip static_pos harvest"
         );
 
-        // Removing #badge (non-static_pos OOF reparented from #inner -> #cb) leaves zero zombie box!
+        // Removing #badge (reparented from #inner -> #cb) recycles it incrementally with zero zombie box.
         let badge = tree.get_element_by_id("badge").unwrap();
         tree.remove(badge);
         assert_matches_cold(
@@ -2109,7 +2093,218 @@ mod tests {
             Some(1),
             "oof-rm",
         );
+        assert!(
+            session.last_used_incremental_solve(),
+            "removing reparented OOF must stay incremental"
+        );
         assert!(!session.output().rects.contains_key(&badge));
+
+        // Fractional shift of #top (+0.4px) inside #top-wrap falls back cleanly
+        // to cold solve so subpixel rounding of disjoint #pop stays exact.
+        tree.set_attribute_noted(top, "style", "height: 120.4px");
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(1),
+            "oof-shift-fractional-fallback",
+        );
+        assert!(
+            !session.last_used_incremental_solve(),
+            "fractional shift of external ICB OOF must fall back"
+        );
+    }
+
+    #[test]
+    fn todomvc_angular_complex_dom_deleting_all_items_incremental_parity() {
+        // Mirrors Speedometer 3.1 `TodoMVC-Angular-Complex-DOM` DeletingAllItems:
+        // - 500 sidebar Complex-DOM rows + 12 external static_pos OOF badges BELOW .todoapp
+        // - <app-todo-list> (*ngIf removes <main> + 100 <app-todo-item>s)
+        // - <app-todo-footer> (*ngIf removes <footer> containing reparented static_pos <ul.filters>
+        //   whose CB is <section.todoapp>!)
+        let tree = parse_html("<!DOCTYPE html><html><body></body></html>");
+        let iframe_root = tree.new_plain_html_element(LocalName::from("html"), false);
+        let iframe_body = tree.new_plain_html_element(LocalName::from("body"), false);
+        tree.set_attribute_noted(iframe_body, "style", "margin:0");
+        tree.append_child(iframe_root, iframe_body);
+
+        let shell = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.set_attribute_noted(shell, "class", "shell");
+        tree.append_child(iframe_body, shell);
+
+        let aside = tree.new_plain_html_element(LocalName::from("aside"), false);
+        tree.set_attribute_noted(aside, "class", "tree-area");
+        tree.append_child(shell, aside);
+        for i in 0..300 {
+            let row = tree.new_plain_html_element(LocalName::from("div"), false);
+            tree.set_attribute_noted(row, "class", "tree-row");
+            let lbl = tree.new_plain_html_element(LocalName::from("span"), false);
+            tree.append_text(lbl, &format!("Folder {i}"));
+            tree.append_child(row, lbl);
+            tree.append_child(aside, row);
+        }
+
+        let main_col = tree.new_plain_html_element(LocalName::from("div"), false);
+        tree.set_attribute_noted(main_col, "class", "todo-area");
+        tree.append_child(shell, main_col);
+
+        let app_root = tree.new_plain_html_element(LocalName::from("app-root"), false);
+        tree.append_child(main_col, app_root);
+        let todo_app = tree.new_plain_html_element(LocalName::from("section"), false);
+        tree.set_attribute_noted(todo_app, "class", "todoapp");
+        tree.append_child(app_root, todo_app);
+
+        let app_hdr = tree.new_plain_html_element(LocalName::from("app-todo-header"), false);
+        let hdr = tree.new_plain_html_element(LocalName::from("header"), false);
+        let h1 = tree.new_plain_html_element(LocalName::from("h1"), false);
+        tree.append_text(h1, "todos");
+        let new_todo = tree.new_plain_html_element(LocalName::from("input"), false);
+        tree.set_attribute_noted(new_todo, "class", "new-todo");
+        tree.append_child(hdr, h1);
+        tree.append_child(hdr, new_todo);
+        tree.append_child(app_hdr, hdr);
+        tree.append_child(todo_app, app_hdr);
+
+        let app_list = tree.new_plain_html_element(LocalName::from("app-todo-list"), false);
+        tree.set_attribute_noted(app_list, "class", "ng-block");
+        let main_el = tree.new_plain_html_element(LocalName::from("main"), false);
+        tree.set_attribute_noted(main_el, "class", "main");
+        let toggle_all = tree.new_plain_html_element(LocalName::from("input"), false);
+        tree.set_attribute_noted(toggle_all, "class", "toggle-all");
+        tree.set_attribute_noted(toggle_all, "type", "checkbox");
+        let ul = tree.new_plain_html_element(LocalName::from("ul"), false);
+        tree.set_attribute_noted(ul, "class", "todo-list");
+        for i in 0..100 {
+            let item = tree.new_plain_html_element(LocalName::from("app-todo-item"), false);
+            let li = tree.new_plain_html_element(LocalName::from("li"), false);
+            tree.set_attribute_noted(li, "class", "todo-item completed");
+            let view = tree.new_plain_html_element(LocalName::from("div"), false);
+            let inp = tree.new_plain_html_element(LocalName::from("input"), false);
+            tree.set_attribute_noted(inp, "class", "toggle");
+            tree.set_attribute_noted(inp, "type", "checkbox");
+            let lbl = tree.new_plain_html_element(LocalName::from("label"), false);
+            tree.append_text(lbl, &format!("Something to do {i}"));
+            let btn = tree.new_plain_html_element(LocalName::from("button"), false);
+            tree.set_attribute_noted(btn, "class", "destroy");
+            tree.append_child(view, inp);
+            tree.append_child(view, lbl);
+            tree.append_child(view, btn);
+            tree.append_child(li, view);
+            tree.append_child(item, li);
+            tree.append_child(ul, item);
+        }
+        tree.append_child(main_el, toggle_all);
+        tree.append_child(main_el, ul);
+        tree.append_child(app_list, main_el);
+        tree.append_child(todo_app, app_list);
+
+        let app_ftr = tree.new_plain_html_element(LocalName::from("app-todo-footer"), false);
+        tree.set_attribute_noted(app_ftr, "class", "ng-block");
+        let footer = tree.new_plain_html_element(LocalName::from("footer"), false);
+        tree.set_attribute_noted(footer, "class", "footer");
+        let cnt = tree.new_plain_html_element(LocalName::from("span"), false);
+        tree.set_attribute_noted(cnt, "class", "todo-count");
+        tree.append_text(cnt, "0 items left");
+        let filters = tree.new_plain_html_element(LocalName::from("ul"), false);
+        tree.set_attribute_noted(filters, "class", "filters");
+        for f in ["All", "Active", "Completed"] {
+            let fli = tree.new_plain_html_element(LocalName::from("li"), false);
+            let fa = tree.new_plain_html_element(LocalName::from("a"), false);
+            tree.append_text(fa, f);
+            tree.append_child(fli, fa);
+            tree.append_child(filters, fli);
+        }
+        let clr = tree.new_plain_html_element(LocalName::from("button"), false);
+        tree.set_attribute_noted(clr, "class", "clear-completed");
+        tree.append_text(clr, "Clear completed");
+        tree.append_child(footer, cnt);
+        tree.append_child(footer, filters);
+        tree.append_child(footer, clr);
+        tree.append_child(app_ftr, footer);
+        tree.append_child(todo_app, app_ftr);
+
+        // 12 external static_pos OOF badges BELOW .todoapp (shift up by ~4,000px on delete!).
+        for i in 0..12 {
+            let pop_host = tree.new_plain_html_element(LocalName::from("div"), false);
+            tree.set_attribute_noted(pop_host, "class", "badge-host");
+            let pop = tree.new_plain_html_element(LocalName::from("span"), false);
+            tree.set_attribute_noted(pop, "class", "badge-oof");
+            tree.append_text(pop, &format!("B{i}"));
+            tree.append_child(pop_host, pop);
+            tree.append_child(main_col, pop_host);
+        }
+
+        let vp = (1000.0, 600.0);
+        let css = r#"
+            .shell { display: grid; grid-template-columns: 240px 1fr; }
+            .tree-area { overflow: hidden; height: 500px; }
+            .tree-row { display: block; height: 20px; }
+            .todo-area { display: block; padding: 8px; }
+            .ng-block { display: block; }
+            .todoapp { position: relative; width: 550px; }
+            .todoapp h1 { position: absolute; top: -40px; width: 100%; }
+            .new-todo { box-sizing: border-box; width: 100%; height: 65px; padding: 16px; }
+            .main { position: relative; }
+            .toggle-all { position: absolute; top: 0; left: 0; width: 1px; height: 1px; }
+            .todo-list { margin: 0; padding: 0; }
+            .todo-item { position: relative; height: 40px; }
+            .toggle { position: absolute; top: 0; bottom: 0; width: 32px; height: 32px; }
+            .destroy { display: none; position: absolute; top: 0; right: 10px; width: 30px; height: 30px; }
+            .footer { height: 20px; padding: 10px 15px; }
+            .footer::before { content: ""; position: absolute; right: 0; bottom: 0; left: 0; height: 50px; }
+            .todo-count { float: left; }
+            .filters { position: absolute; right: 0; left: 0; margin: 0; padding: 0; }
+            .clear-completed { float: right; }
+            .badge-host { height: 18px; }
+            .badge-oof { position: absolute; width: 30px; height: 14px; }
+        "#;
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        let mut session = PersistentLayoutSession::new(Some(iframe_root));
+
+        crate::with_scrollbars_hidden(true, || {
+            assert_matches_cold(
+                &mut session,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(200),
+                "angular-cmpx-cold",
+            );
+
+            // DeletingAllItems: Angular *ngIf removes <main> (with 100 items) AND
+            // <footer> (with reparented static_pos <ul.filters>) while keeping
+            // <app-todo-list> and <app-todo-footer> mounted.
+            tree.remove(main_el);
+            tree.remove(footer);
+
+            assert_matches_cold(
+                &mut session,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(200),
+                "angular-cmpx-delete-all",
+            );
+            assert!(
+                session.last_used_incremental_solve(),
+                "Angular Complex-DOM DeletingAllItems must stay incremental (no inc=false bailout)"
+            );
+            assert!(!session.output().rects.contains_key(&filters));
+            assert!(!session.output().rects.contains_key(&main_el));
+        });
     }
 
     #[test]

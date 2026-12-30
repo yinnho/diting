@@ -422,6 +422,200 @@ webidl_cb!(pub(crate) fn cb_radio_val_set(scope, args) {
     }
 });
 
+struct CtrlNidEntry {
+    key: (u64, i32, u64, u64, i32, u32),
+    nids: Vec<i32>,
+}
+
+#[derive(Default)]
+struct CtrlNidCache {
+    next: usize,
+    entries: [Option<CtrlNidEntry>; 4],
+}
+
+thread_local! {
+    static CTRL_NID_CACHE: std::cell::RefCell<CtrlNidCache> =
+        std::cell::RefCell::new(CtrlNidCache::default());
+}
+
+enum FastHit {
+    Zero,
+    One(u32),
+    Many(Vec<u32>),
+}
+
+#[inline]
+fn scan_ctrl_nids(scope: &v8::PinScope<'_, '_>, nids: &[i32], name: &str) -> Option<FastHit> {
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let mut first: Option<u32> = None;
+        let mut many: Vec<u32> = Vec::new();
+        for (i, &nid) in nids.iter().enumerate() {
+            if nid < 0 {
+                continue;
+            }
+            let Some(node) = rv.get(diting_dom::NodeId::new(nid as u32)) else {
+                continue;
+            };
+            let diting_dom::NodeData::Element {
+                name: el_qn, attrs, ..
+            } = &node.data
+            else {
+                continue;
+            };
+            let is_html = el_qn.ns == diting_dom::diting_html5ever::ns!(html);
+            let matched = attrs.iter().any(|a| {
+                a.name.ns.is_empty()
+                    && a.value == name
+                    && (a.name.local.as_str() == "id"
+                        || (is_html && a.name.local.as_str() == "name"))
+            });
+            if matched {
+                let idx = i as u32;
+                if let Some(f) = first {
+                    if many.is_empty() {
+                        many.push(f);
+                    }
+                    many.push(idx);
+                } else {
+                    first = Some(idx);
+                }
+            }
+        }
+        if !many.is_empty() {
+            FastHit::Many(many)
+        } else if let Some(f) = first {
+            FastHit::One(f)
+        } else {
+            FastHit::Zero
+        }
+    })
+}
+
+#[inline]
+fn finish_fast_hit<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctx: Local<'_, v8::Array>,
+    st: Local<'_, v8::Object>,
+    arr: Local<'_, v8::Array>,
+    name: &str,
+    hit: FastHit,
+) -> Option<Local<'s, v8::Value>> {
+    match hit {
+        FastHit::Zero => None,
+        FastHit::One(idx) => arr.get_index(scope, idx),
+        FastHit::Many(idxs) => {
+            let ok = istr(scope, b"owner");
+            let owner = st.get(scope, ok.into());
+            let sub = v8::Array::new(scope, idxs.len() as i32);
+            for (pos, idx) in idxs.into_iter().enumerate() {
+                if let Some(v) = arr.get_index(scope, idx) {
+                    sub.set_index(scope, pos as u32, v);
+                }
+            }
+            lookup_controls(scope, ctx, owner, sub, name)
+        }
+    }
+}
+
+/// Pure-Rust `DomTree` fast scan for `HTMLFormControlsCollection.prototype.namedItem`
+/// avoiding per-element V8 `id` / `namespaceURI` / `getAttribute("name")` re-entrances
+/// and heap `String` allocations. Caches the control NID list per
+/// `(tree_id, owner_nid, dom_epoch, js_epoch, coll_ver, len)` so repeat lookups
+/// skip `arr.get_index` loops too. Falls back cleanly to `lookup_controls` when
+/// surrogate attributes exist or any element lacks a backing `DomTree` node ID.
+fn lookup_controls_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctx: Local<'_, v8::Array>,
+    st: Local<'_, v8::Object>,
+    arr: Local<'_, v8::Array>,
+    name: &str,
+    stamp: Option<(u64, u64, i32)>,
+) -> Option<Local<'s, v8::Value>> {
+    let len = arr.length();
+    if name.is_empty() || len == 0 {
+        return None;
+    }
+    if !crate::dom_wrapper::has_surrogate_attrs(scope) {
+        let cache_key = stamp.and_then(|(d, j, c)| {
+            let tid = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.0.tree_id())?;
+            let ok = istr(scope, b"owner");
+            let owner = st.get(scope, ok.into()).and_then(as_obj)?;
+            let owner_nid = crate::dom_wrapper::dom_node_nid_and_brand_fast(owner)
+                .map(|(n, _)| n)
+                .or_else(|| crate::dom_wrapper::dom_node_nid(scope, owner))
+                .filter(|&n| n >= 0)?;
+            Some((tid, owner_nid, d, j, c, len))
+        });
+        if let Some(key) = cache_key {
+            let cached_hit = CTRL_NID_CACHE.with(|c| {
+                let cache = c.borrow();
+                cache
+                    .entries
+                    .iter()
+                    .flatten()
+                    .find(|e| e.key == key)
+                    .and_then(|e| scan_ctrl_nids(scope, &e.nids, name))
+            });
+            if let Some(hit) = cached_hit {
+                return finish_fast_hit(scope, ctx, st, arr, name, hit);
+            }
+        }
+        let len_u = len as usize;
+        let mut stack_nids = [0i32; 64];
+        let mut heap_nids: Vec<i32> = Vec::new();
+        let nids: &mut [i32] = if len_u <= stack_nids.len() {
+            &mut stack_nids[..len_u]
+        } else {
+            heap_nids.resize(len_u, 0);
+            &mut heap_nids
+        };
+        let mut all_native = true;
+        for (i, slot) in nids.iter_mut().enumerate() {
+            let Some(el_v) = arr.get_index(scope, i as u32) else {
+                *slot = -1;
+                continue;
+            };
+            let Some(el) = as_obj(el_v) else {
+                *slot = -1;
+                continue;
+            };
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+                .map(|(n, _)| n)
+                .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+                .filter(|&n| n >= 0)
+            {
+                *slot = nid;
+            } else {
+                all_native = false;
+                break;
+            }
+        }
+        if all_native {
+            let hit = scan_ctrl_nids(scope, nids, name);
+            if let Some(key) = cache_key {
+                let stored = if len_u <= stack_nids.len() {
+                    stack_nids[..len_u].to_vec()
+                } else {
+                    heap_nids
+                };
+                CTRL_NID_CACHE.with(|c| {
+                    let mut cache = c.borrow_mut();
+                    let slot = cache.next & 3;
+                    cache.next = cache.next.wrapping_add(1);
+                    cache.entries[slot] = Some(CtrlNidEntry { key, nids: stored });
+                });
+            }
+            if let Some(hit) = hit {
+                return finish_fast_hit(scope, ctx, st, arr, name, hit);
+            }
+        }
+    }
+    let ok = istr(scope, b"owner");
+    let owner = st.get(scope, ok.into());
+    lookup_controls(scope, ctx, owner, arr, name)
+}
+
 webidl_cb!(pub(crate) fn cb_ctrl_named_item(scope, args, mut rv) {
     let Some(ctx) = super::collections_api::get_coll_ctx(scope) else {
         illegal_invocation(scope);
@@ -435,11 +629,246 @@ webidl_cb!(pub(crate) fn cb_ctrl_named_item(scope, args, mut rv) {
     if !require_args(scope, args.length(), 1, PRE) {
         return;
     }
-    let Some(name) = dom_string(scope, args.get(0), PRE) else {
-        return;
+    let arg0 = args.get(0);
+    let mut name_buf = [0u8; 64];
+    let owned_name: String;
+    let name: &str = if let Ok(s) = Local::<v8::String>::try_from(arg0) {
+        if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut name_buf) {
+            ascii
+        } else {
+            owned_name = s.to_rust_string_lossy(scope);
+            &owned_name
+        }
+    } else {
+        let Some(s) = dom_string(scope, arg0, PRE) else {
+            return;
+        };
+        owned_name = s;
+        &owned_name
     };
-    let ok = istr(scope, b"owner");
-    let owner = st.get(scope, ok.into());
-    let hit = slot_arr(scope, st).and_then(|a| lookup_controls(scope, ctx, owner, a, &name));
+    if name.is_empty() {
+        rv.set_null();
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let stamp = super::live_collections::live_cache_stamp_raw(scope, global);
+    let arr = stamp
+        .and_then(|(d, j, c)| {
+            super::live_collections::read_cached_array(scope, st, (d as f64, j as f64, c))
+        })
+        .or_else(|| slot_arr(scope, st));
+    let hit = arr.and_then(|a| lookup_controls_fast(scope, ctx, st, a, name, stamp));
     rv.set(hit.unwrap_or_else(|| v8::null(scope).into()));
 });
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use diting_dom::DomTree;
+    use diting_runtime::vm::Vm;
+
+    use crate::layout_host::{
+        DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle, DomIoStyleProps, DomSyncedFontFace,
+        LayoutStyleHost, RegisteredPropReply, WritePlacement,
+    };
+
+    struct NoopLayoutHost;
+    impl LayoutStyleHost for NoopLayoutHost {
+        fn scroll_pos(&self, _: i32, _: bool) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+        fn set_scroll_axis(&self, _: i32, _: bool, _: bool, _: f64) -> bool {
+            false
+        }
+        fn has_layout_observers(&self) -> bool {
+            false
+        }
+        fn invalidate_layout(&self, _: bool) {}
+        fn invalidate_attr_layout(&self, _: i32, _: &str, _: Option<&str>, _: Option<&str>) {}
+        fn csp_meta(&self, _: Option<&str>) -> bool {
+            false
+        }
+        fn set_viewport(&self, _: f32, _: f32) {}
+        fn set_media_env(&self, _: Vec<(String, String)>, _: bool) {}
+        fn document_base_url(&self) -> String {
+            "https://example.test/".to_string()
+        }
+        fn document_write(&self, _: Option<&str>) -> Vec<WritePlacement> {
+            Vec::new()
+        }
+        fn computed_style_prop(&self, _: i32, _: &str) -> String {
+            String::new()
+        }
+        fn computed_style_entries(&self, _: i32, _: &str) -> Option<Vec<(String, String)>> {
+            None
+        }
+        fn io_style_props(&self, _: i32) -> Option<DomIoStyleProps> {
+            None
+        }
+        fn dom_custom_prop_for(&self, _: i32, _: &str, _: &str) -> String {
+            String::new()
+        }
+        fn dom_custom_props_all_for(&self, _: i32, _: &str) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn registered_prop_query(&self, _: Option<&str>) -> RegisteredPropReply {
+            RegisteredPropReply::Entries(Vec::new())
+        }
+        fn css_zoom(&self, _: i32) -> f64 {
+            1.0
+        }
+        fn anim_candidate_selectors(&self) -> Option<(String, String)> {
+            None
+        }
+        fn add_css_transition(&self, _: i32, _: &str, _: &str, _: &str, _: f64, _: f64, _: &str) {}
+        fn layout_rect(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 4]> {
+            None
+        }
+        fn local_geom(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 10]> {
+            None
+        }
+        fn iframe_host_geom(&self, _: i32, _: &str) -> Option<[f64; 15]> {
+            None
+        }
+        fn client_offset_geom(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn viewport_bars(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn scroll_extent(&self, _: i32, _: &str) -> Option<[f64; 2]> {
+            None
+        }
+        fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
+            Some((1280.0, 720.0))
+        }
+        fn fallback_box_geom(&self, _: i32, _: bool) -> DomFallbackBoxGeom {
+            DomFallbackBoxGeom::default()
+        }
+        fn is_viewport_fixed(&self, _: i32) -> bool {
+            false
+        }
+        fn is_scroll_container(&self, _: i32, _: &str) -> bool {
+            false
+        }
+        fn scrollbar_hit(&self, _: i32, _: f32, _: f32, _: &str) -> Option<(u8, f64)> {
+            None
+        }
+        fn text_elem_rects(&self, _: bool, _: i32, _: u32, _: u32) -> Option<Vec<[f64; 4]>> {
+            None
+        }
+        fn paint_order(&self) -> Vec<i32> {
+            Vec::new()
+        }
+        fn event_offset(&self, _: i32, _: f32, _: f32) -> Option<[f64; 2]> {
+            None
+        }
+        fn observer_geom_stamp(&self) -> String {
+            "0".to_string()
+        }
+        fn inner_text(&self, _: i32) -> Option<String> {
+            None
+        }
+        fn inner_text_style(&self, _: i32) -> Option<DomInnerTextStyle> {
+            None
+        }
+        fn font_validate(&self, _: u64, _: &str) -> bool {
+            false
+        }
+        fn font_sync(&self, _: u32, _: Vec<DomSyncedFontFace>) {}
+        fn font_css_rules(&self, _: u32, _: &str) -> Vec<DomFontCssRule> {
+            Vec::new()
+        }
+    }
+
+    fn boot_vm() -> Vm {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let html = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("html"), false);
+        let head = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("head"), false);
+        let body = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("body"), false);
+        dom.append_child(dom.document(), html);
+        dom.append_child(html, head);
+        dom.append_child(html, body);
+        crate::set_dom_tree(&mut vm, Some(dom));
+        crate::set_dom_core(&mut vm, Rc::new(crate::DomCore::new()));
+        crate::set_layout_host(&mut vm, Rc::new(NoopLayoutHost));
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            crate::webidl::install_core_bootstrap(scope, g);
+            crate::webidl::install_dom_core(scope, g);
+            crate::webidl::install_html_core(scope, g);
+            crate::webidl::install_streams_and_async(scope, g);
+            crate::webidl::install_cssom_and_elements(scope, g);
+            crate::webidl::install_fetch_and_forms_early(scope, g);
+            crate::webidl::install_persona_and_timers(scope, g);
+            crate::webidl::install_canvas_and_media_early(scope, g);
+            crate::webidl::install_workers_iframes_storage(scope, g);
+            crate::webidl::install_dom_html_apis(scope, g);
+            crate::webidl::install_crypto_net_perf(scope, g);
+            crate::webidl::apply_surface_stage(scope, g);
+            crate::webidl::apply_interface_sweep_stage(scope, g);
+            crate::webidl::install_cssom_svg_gaps(scope, g);
+            crate::webidl::install_tail_and_security(scope, g);
+            crate::webidl::apply_prototype_ladders_and_mixins(scope, g);
+            crate::webidl::apply_final_chrome_shape(scope, g);
+            crate::webidl::run_diting_init(scope, g, true);
+        });
+        vm
+    }
+
+    #[test]
+    fn ctrl_named_item_fast_path_handles_miss_single_select_radio_and_invalidation() {
+        let mut vm = boot_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const form = document.createElement('form');
+                    const i1 = document.createElement('input');
+                    i1.id = 'userId';
+                    const i2 = document.createElement('input');
+                    i2.name = 'email';
+                    const sel = document.createElement('select');
+                    sel.name = 'region';
+                    const r1 = document.createElement('input');
+                    r1.type = 'radio'; r1.name = 'tier'; r1.value = 'a';
+                    const r2 = document.createElement('input');
+                    r2.type = 'radio'; r2.name = 'tier'; r2.value = 'b'; r2.checked = true;
+                    form.append(i1, i2, sel, r1, r2);
+                    document.body.appendChild(form);
+
+                    const els = form.elements;
+                    if (els.namedItem('') !== null) throw new Error('empty must be null');
+                    if (els.namedItem('missing') !== null) throw new Error('miss 1');
+                    // Second call exercises cached NID list.
+                    if (els.namedItem('missing') !== null) throw new Error('miss 2');
+                    if (els.namedItem('userId') !== i1) throw new Error('id hit');
+                    if (els.namedItem('email') !== i2) throw new Error('name hit');
+                    if (els.namedItem('region') !== sel) throw new Error('select proxy hit');
+                    const rl1 = els.namedItem('tier');
+                    const rl2 = els.namedItem('tier');
+                    if (!(rl1 instanceof RadioNodeList)) throw new Error('expected RadioNodeList');
+                    if (rl1 !== rl2) throw new Error('RadioNodeList cache identity');
+                    if (rl1.length !== 2 || rl1.value !== 'b') throw new Error('radio value');
+
+                    // Mutate form controls and confirm NID cache invalidates cleanly.
+                    const i3 = document.createElement('input');
+                    i3.name = 'added';
+                    form.appendChild(i3);
+                    if (els.namedItem('added') !== i3) throw new Error('post-append hit');
+                    i2.setAttribute('name', 'email2');
+                    if (els.namedItem('email') !== null) throw new Error('old name must miss');
+                    if (els.namedItem('email2') !== i2) throw new Error('renamed hit');
+                    return 'ok';
+                })()
+                "#,
+            )
+            .expect("eval succeeded");
+        assert_eq!(res, "ok");
+    }
+}

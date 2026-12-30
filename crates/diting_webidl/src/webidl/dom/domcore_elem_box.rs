@@ -6,6 +6,8 @@
 
 #[path = "domcore_elem_box_fast.rs"]
 mod fast;
+#[path = "domcore_elem_box_gbcr.rs"]
+mod gbcr_fast;
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::webidl_cb;
@@ -467,9 +469,14 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
     }
     let this = args.this();
     let mode = args.data().int32_value(scope).unwrap_or(0);
-    let Some(nid_opt) = fast::check_elem_brand_nid(scope, this, mode <= 4) else {
+    let Some(nid_opt) = gbcr_fast::check_elem_brand_nid_fast(scope, this, mode <= 4) else {
         return;
     };
+    if let Some(nid) = nid_opt
+        && gbcr_fast::try_fast_geom_get(scope, nid, mode, &mut rv)
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     match mode {
         0 | 1 => {
@@ -553,6 +560,7 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
     }
 });
 
+#[inline]
 fn new_dom_rect<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -561,13 +569,7 @@ fn new_dom_rect<'s>(
     w: f64,
     h: f64,
 ) -> Option<Local<'s, v8::Object>> {
-    let dr =
-        get_prop(scope, global, "DOMRect").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    let xv = v8::Number::new(scope, x);
-    let yv = v8::Number::new(scope, y);
-    let wv = v8::Number::new(scope, w);
-    let hv = v8::Number::new(scope, h);
-    dr.new_instance(scope, &[xv.into(), yv.into(), wv.into(), hv.into()])
+    gbcr_fast::new_dom_rect(scope, global, x, y, w, h)
 }
 
 /// Compute a synthetic row rect for an `<option>` inside a rendered listbox
@@ -659,24 +661,61 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
         return;
     }
     let this = args.this();
-    let Some((nid_raw, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this) else {
-        crate::webidl::core::convert::illegal_invocation(scope);
+    let Some(nid_opt) = gbcr_fast::check_elem_brand_nid_fast(scope, this, false) else {
         return;
     };
-    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
-        crate::webidl::core::convert::illegal_invocation(scope);
-        return;
-    }
-    let nid_opt = (nid_raw >= 0).then_some(nid_raw);
     let global = scope.get_current_context().global(scope);
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
-    if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(scope, global) {
-        crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
-            scope, global, this, true,
-        );
+
+    // Single-hop fast path for packed connected main-doc & cached-iframe elements:
+    // resolves iframe viewport + layout rect in ONE `with_layout_host_ref` borrow
+    // (zero `Rc` clone) and runs the transition snapshot probe AFTER layout is warm.
+    if let Some(nid) = nid_opt {
+        let tag_cls = gbcr_fast::classify_box_tag(scope, nid);
+        match gbcr_fast::query_fast_gbcr(scope, nid, tag_cls) {
+            gbcr_fast::FastGbcr::Rect((x, y, w, h), ivp) => {
+                gbcr_fast::maybe_snapshot_gbcr_transition(
+                    scope,
+                    global,
+                    this,
+                    Some(nid),
+                    ivp,
+                    true,
+                );
+                if ivp.is_none()
+                    && w == 0.0
+                    && h == 0.0
+                    && tag_cls == gbcr_fast::BoxTagClass::Option
+                    && let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this)
+                {
+                    rv_opt(&mut rv, new_dom_rect(scope, global, ox, oy, ow, oh));
+                    return;
+                }
+                rv_opt(&mut rv, new_dom_rect(scope, global, x, y, w, h));
+                return;
+            }
+            gbcr_fast::FastGbcr::IframeMiss((iw, ih, no_scroll)) => {
+                gbcr_fast::maybe_snapshot_gbcr_transition(
+                    scope,
+                    global,
+                    this,
+                    Some(nid),
+                    Some((iw, ih, no_scroll)),
+                    true,
+                );
+                if tag_cls == gbcr_fast::BoxTagClass::HtmlOrBody && is_viewport_root(scope, this) {
+                    rv_opt(
+                        &mut rv,
+                        new_dom_rect(scope, global, 0.0, 0.0, f64::from(iw), f64::from(ih)),
+                    );
+                    return;
+                }
+            }
+            gbcr_fast::FastGbcr::Fallback => {}
+        }
     }
 
-    // 1. Fabricated iframe documents measure in the iframe's own viewport (cached in Rust).
+    // 1. Fabricated iframe documents (uncached cold first call).
     if let Some(nid) = nid_opt
         && let Some((iw, ih, no_scroll)) = resolve_iframe_vp_cached(scope, global, this)
     {
@@ -685,6 +724,14 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
         })
         .flatten()
         .map(clean_rect4);
+        gbcr_fast::maybe_snapshot_gbcr_transition(
+            scope,
+            global,
+            this,
+            Some(nid),
+            Some((iw, ih, no_scroll)),
+            true,
+        );
         if let Some((x, y, w, h)) = rect_opt {
             rv_opt(&mut rv, new_dom_rect(scope, global, x, y, w, h));
             return;
@@ -704,6 +751,7 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     let reserved = is_vp_root
         && viewport_reserve(scope, global, this).is_some_and(|r| r[2..].iter().any(|v| *v > 0.0));
     if is_vp_root && !reserved {
+        gbcr_fast::maybe_snapshot_gbcr_transition(scope, global, this, nid_opt, None, false);
         let ww = win_dim(scope, global, true);
         let wh = win_dim(scope, global, false);
         let (sx, sy) = root_scroll_xy(scope, global);
@@ -716,7 +764,7 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     // 2. Real layout rect (document-space -> viewport-relative by subtracting root scroll,
     // except for viewport-fixed subtrees which remain anchored to the viewport).
     if let Some(nid) = nid_opt {
-        if let Some((x, y, w, h)) = crate::layout_host::with_layout_host(scope, |h| {
+        if let Some((x, y, w, h)) = crate::layout_host::with_layout_host_ref(scope, |h| {
             let (mut x, mut y, w, bh) = clean_rect4(h.layout_rect(nid, None)?);
             let (sx, sy) = h.scroll_pos(0, true);
             let (sx, sy) = (
@@ -731,19 +779,27 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
         })
         .flatten()
         {
-            if w == 0.0 && h == 0.0
-                && let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this) {
-                    rv_opt(&mut rv, new_dom_rect(scope, global, ox, oy, ow, oh));
-                    return;
-                }
+            gbcr_fast::maybe_snapshot_gbcr_transition(scope, global, this, Some(nid), None, false);
+            if w == 0.0
+                && h == 0.0
+                && gbcr_fast::classify_box_tag(scope, nid) == gbcr_fast::BoxTagClass::Option
+                && let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this)
+            {
+                rv_opt(&mut rv, new_dom_rect(scope, global, ox, oy, ow, oh));
+                return;
+            }
             rv_opt(&mut rv, new_dom_rect(scope, global, x, y, w, h));
             return;
         }
-        if let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this) {
+        if gbcr_fast::classify_box_tag(scope, nid) == gbcr_fast::BoxTagClass::Option
+            && let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this)
+        {
             rv_opt(&mut rv, new_dom_rect(scope, global, ox, oy, ow, oh));
             return;
         }
     }
+
+    gbcr_fast::maybe_snapshot_gbcr_transition(scope, global, this, nid_opt, None, false);
 
     // 3. Synthetic deterministic cell fallback when layout data is unavailable.
     // CSSOM View §5: disconnected or display:none elements yield an all-zero DOMRect.
@@ -1249,4 +1305,255 @@ pub(crate) fn install_element_box_and_mutators(
     svg_dmth(scope, ep, "scroll", 0, cb_el_scroll_to, None);
     svg_dmth(scope, ep, "scrollBy", 0, cb_el_scroll_by, None);
     install_element_anim_and_mutators(scope, global, ep);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use diting_dom::DomTree;
+    use diting_runtime::vm::Vm;
+
+    use crate::layout_host::{
+        DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle, DomIoStyleProps, DomSyncedFontFace,
+        IframeVpLookup, LayoutStyleHost, RegisteredPropReply, WritePlacement,
+    };
+
+    struct MockBoxHost;
+    impl LayoutStyleHost for MockBoxHost {
+        fn scroll_pos(&self, _: i32, _: bool) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+        fn set_scroll_axis(&self, _: i32, _: bool, _: bool, _: f64) -> bool {
+            false
+        }
+        fn has_layout_observers(&self) -> bool {
+            false
+        }
+        fn invalidate_layout(&self, _: bool) {}
+        fn invalidate_attr_layout(&self, _: i32, _: &str, _: Option<&str>, _: Option<&str>) {}
+        fn csp_meta(&self, _: Option<&str>) -> bool {
+            false
+        }
+        fn set_viewport(&self, _: f32, _: f32) {}
+        fn set_media_env(&self, _: Vec<(String, String)>, _: bool) {}
+        fn document_base_url(&self) -> String {
+            "https://example.test/".to_string()
+        }
+        fn document_write(&self, _: Option<&str>) -> Vec<WritePlacement> {
+            Vec::new()
+        }
+        fn computed_style_prop(&self, _: i32, prop: &str) -> String {
+            if prop.starts_with("transition-duration") {
+                "0s".to_string()
+            } else {
+                String::new()
+            }
+        }
+        fn computed_style_entries(&self, _: i32, _: &str) -> Option<Vec<(String, String)>> {
+            None
+        }
+        fn io_style_props(&self, _: i32) -> Option<DomIoStyleProps> {
+            None
+        }
+        fn dom_custom_prop_for(&self, _: i32, _: &str, _: &str) -> String {
+            String::new()
+        }
+        fn dom_custom_props_all_for(&self, _: i32, _: &str) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn registered_prop_query(&self, _: Option<&str>) -> RegisteredPropReply {
+            RegisteredPropReply::Entries(Vec::new())
+        }
+        fn css_zoom(&self, _: i32) -> f64 {
+            1.0
+        }
+        fn anim_candidate_selectors(&self) -> Option<(String, String)> {
+            None
+        }
+        fn add_css_transition(&self, _: i32, _: &str, _: &str, _: &str, _: f64, _: f64, _: &str) {}
+        fn layout_rect(&self, nid: i32, ivp: Option<(f32, f32, bool)>) -> Option<[f64; 4]> {
+            if nid > 0 {
+                if let Some((w, h, _)) = ivp {
+                    Some([5.0, 6.0, f64::from(w) / 4.0, f64::from(h) / 4.0])
+                } else {
+                    Some([10.0, 20.0, 120.0, 40.0])
+                }
+            } else {
+                None
+            }
+        }
+        fn cached_iframe_viewport(&self, _nid: i32) -> Option<IframeVpLookup> {
+            Some(IframeVpLookup::MainDoc)
+        }
+        fn fast_elem_box_size(&self, nid: i32, mode: u8) -> Option<f64> {
+            if nid <= 0 {
+                return None;
+            }
+            match mode {
+                0 => Some(120.0),
+                1 => Some(40.0),
+                5 => Some(116.0),
+                6 => Some(36.0),
+                _ => None,
+            }
+        }
+        fn local_geom(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 10]> {
+            None
+        }
+        fn iframe_host_geom(&self, _: i32, _: &str) -> Option<[f64; 15]> {
+            None
+        }
+        fn client_offset_geom(&self, _nid: i32, _arg: &str) -> Option<[f64; 6]> {
+            Some([2.0, 2.0, 116.0, 36.0, 20.0, 10.0])
+        }
+        fn offset_parent_nid(&self, _nid: i32, _: Option<(f32, f32, bool)>) -> Option<Option<i32>> {
+            Some(None)
+        }
+        fn viewport_bars(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn scroll_extent(&self, _: i32, _: &str) -> Option<[f64; 2]> {
+            Some([240.0, 80.0])
+        }
+        fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
+            Some((1280.0, 720.0))
+        }
+        fn fallback_box_geom(&self, _: i32, _: bool) -> DomFallbackBoxGeom {
+            DomFallbackBoxGeom::default()
+        }
+        fn is_viewport_fixed(&self, _: i32) -> bool {
+            false
+        }
+        fn is_scroll_container(&self, _: i32, _: &str) -> bool {
+            false
+        }
+        fn scrollbar_hit(&self, _: i32, _: f32, _: f32, _: &str) -> Option<(u8, f64)> {
+            None
+        }
+        fn text_elem_rects(&self, _: bool, _: i32, _: u32, _: u32) -> Option<Vec<[f64; 4]>> {
+            None
+        }
+        fn paint_order(&self) -> Vec<i32> {
+            Vec::new()
+        }
+        fn event_offset(&self, _: i32, _: f32, _: f32) -> Option<[f64; 2]> {
+            None
+        }
+        fn observer_geom_stamp(&self) -> String {
+            "0".to_string()
+        }
+        fn inner_text(&self, _: i32) -> Option<String> {
+            None
+        }
+        fn inner_text_style(&self, _: i32) -> Option<DomInnerTextStyle> {
+            None
+        }
+        fn font_validate(&self, _: u64, _: &str) -> bool {
+            false
+        }
+        fn font_sync(&self, _: u32, _: Vec<DomSyncedFontFace>) {}
+        fn font_css_rules(&self, _: u32, _: &str) -> Vec<DomFontCssRule> {
+            Vec::new()
+        }
+    }
+
+    fn boot_box_vm() -> Vm {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let html = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("html"), false);
+        let head = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("head"), false);
+        let body = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("body"), false);
+        dom.append_child(dom.document(), html);
+        dom.append_child(html, head);
+        dom.append_child(html, body);
+        crate::set_dom_tree(&mut vm, Some(dom));
+        crate::set_dom_core(&mut vm, Rc::new(crate::DomCore::new()));
+        crate::set_layout_host(&mut vm, Rc::new(MockBoxHost));
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            crate::native::install(scope, g);
+            crate::webidl::install_core_bootstrap(scope, g);
+            crate::webidl::install_dom_core(scope, g);
+            crate::webidl::install_html_core(scope, g);
+            crate::webidl::install_streams_and_async(scope, g);
+            crate::webidl::install_cssom_and_elements(scope, g);
+            crate::webidl::install_fetch_and_forms_early(scope, g);
+            crate::webidl::install_persona_and_timers(scope, g);
+            crate::webidl::install_canvas_and_media_early(scope, g);
+            crate::webidl::install_workers_iframes_storage(scope, g);
+            crate::webidl::install_dom_html_apis(scope, g);
+            crate::webidl::install_crypto_net_perf(scope, g);
+            crate::webidl::apply_surface_stage(scope, g);
+            crate::webidl::apply_interface_sweep_stage(scope, g);
+            crate::webidl::install_cssom_svg_gaps(scope, g);
+            crate::webidl::install_tail_and_security(scope, g);
+            crate::webidl::apply_prototype_ladders_and_mixins(scope, g);
+            crate::webidl::apply_final_chrome_shape(scope, g);
+            crate::webidl::run_diting_init(scope, g, true);
+        });
+        vm
+    }
+
+    #[test]
+    fn fast_dom_rect_and_elem_box_geom_gbcr_paths() {
+        let mut vm = boot_box_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const st = document.createElement('style');
+                    st.textContent = '.btn { transition: opacity 0.2s; }';
+                    document.head.appendChild(st);
+                    const div = document.createElement('div');
+                    document.body.appendChild(div);
+
+                    // Fast zero-global geometry getters (modes 0..=8).
+                    if (div.offsetWidth !== 120 || div.offsetHeight !== 40) throw new Error('offsetWH');
+                    if (div.offsetTop !== 20 || div.offsetLeft !== 10) throw new Error('offsetTL');
+                    if (div.offsetParent !== null) throw new Error('offsetParent');
+                    if (div.clientWidth !== 116 || div.clientHeight !== 36) throw new Error('clientWH');
+                    if (div.scrollWidth !== 240 || div.scrollHeight !== 80) throw new Error('scrollWH');
+
+                    // Fast 5-field DOMRect allocator (1st populates cache, 2nd+ hits cache).
+                    const r1 = div.getBoundingClientRect();
+                    const r2 = div.getBoundingClientRect();
+                    for (const r of [r1, r2]) {
+                        if (!(r instanceof DOMRect) || !(r instanceof DOMRectReadOnly)) {
+                            throw new Error('instanceof DOMRect');
+                        }
+                        if (Object.getPrototypeOf(r) !== DOMRect.prototype) {
+                            throw new Error('proto');
+                        }
+                        if (r.x !== 10 || r.y !== 20 || r.width !== 120 || r.height !== 40) {
+                            throw new Error('xywh');
+                        }
+                        if (r.top !== 20 || r.right !== 130 || r.bottom !== 60 || r.left !== 10) {
+                            throw new Error('trbl');
+                        }
+                        const j = r.toJSON();
+                        if (j.right !== 130 || j.bottom !== 60) throw new Error('toJSON');
+                    }
+                    r2.x = 99;
+                    if (r2.x !== 99 || r2.left !== 99 || r2.right !== 219) {
+                        throw new Error('mutable DOMRect');
+                    }
+                    return 'ok';
+                })()
+                "#,
+            )
+            .expect("eval succeeded");
+        assert_eq!(res, "ok");
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            assert!(
+                crate::webidl::core::v8_util::priv_get_fn(scope, g, b"diting#g:rectAlloc")
+                    .is_some(),
+                "fast 5-field DOMRect allocator must be cached on global"
+            );
+        });
+    }
 }

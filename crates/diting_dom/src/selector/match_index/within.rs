@@ -1031,14 +1031,24 @@ impl DomTree {
         // neither attached under `root` nor previously in `cached_nodes` are
         // skipped in O(1).
         let mut purge_seen: FxHashSet<usize> = FxHashSet::default();
-        let mut probe_seen: FxHashSet<usize> = FxHashSet::default();
+        let mut probe_seen: FxHashSet<NodeId> = FxHashSet::default();
         let mut attached: Vec<NodeId> = Vec::new();
         let mut need_rebuild = false;
 
         if stamp_count > 0 {
             let inner = self.borrow_inner();
-            let desc_cap = budget.saturating_mul(4);
+            // NewsSite-style `<main>` navigation replaces ~50–65% of the iframe
+            // subtree while keeping `<header>`, `<nav>`, sidebar, and `<footer>`
+            // intact. Counting only elements in `attached`/`purge_seen` (and
+            // skipping `purge_seen` for brand-new nodes never in `cached_nodes`)
+            // lets incremental Pass 1 handle up to ~75% element churn cleanly
+            // without falling back to `WITHIN-REBUILD(pass1-gate)`.
+            let pass1_elem_budget = cached.subtree_count.max(64).saturating_mul(3) / 4;
+            let desc_cap = cached.subtree_count.max(64).saturating_mul(2);
             for &nid in dirty.roots.iter().chain(dirty.purge_roots.iter()) {
+                if probe_seen.contains(&nid) {
+                    continue;
+                }
                 let live = is_live_inner(&inner, nid);
                 let was_cached = cached.cached_nodes.contains(&nid);
                 if !live && !was_cached {
@@ -1054,25 +1064,40 @@ impl DomTree {
                     continue;
                 }
 
-                purge_seen.insert(nid.index());
-                if purge_seen.len() > budget {
-                    need_rebuild = true;
-                    break;
-                }
+                let is_elem = !live
+                    || inner
+                        .nodes
+                        .get(nid.index())
+                        .and_then(Option::as_ref)
+                        .is_none_or(|n| n.is_element());
 
                 if is_attached {
-                    cached.cached_nodes.insert(nid);
+                    let newly_cached = cached.cached_nodes.insert(nid);
+                    if !newly_cached && is_elem {
+                        purge_seen.insert(nid.index());
+                    }
                 } else {
                     cached.cached_nodes.remove(&nid);
+                    if is_elem {
+                        purge_seen.insert(nid.index());
+                    }
                 }
 
                 if !live {
+                    if purge_seen.len() > pass1_elem_budget {
+                        need_rebuild = true;
+                        break;
+                    }
                     continue;
                 }
 
-                if probe_seen.insert(nid.index()) {
-                    if is_attached {
+                if probe_seen.insert(nid) {
+                    if is_attached && is_elem {
                         attached.push(nid);
+                    }
+                    if purge_seen.len() > pass1_elem_budget || attached.len() > pass1_elem_budget {
+                        need_rebuild = true;
+                        break;
                     }
                     let mut sub_nodes = Vec::new();
                     collect_descendants_inclusive_inner(&inner, nid, desc_cap, &mut sub_nodes);
@@ -1081,16 +1106,29 @@ impl DomTree {
                         break;
                     }
                     for d in sub_nodes {
-                        purge_seen.insert(d.index());
+                        let d_elem = inner
+                            .nodes
+                            .get(d.index())
+                            .and_then(Option::as_ref)
+                            .is_none_or(|n| n.is_element());
                         if is_attached {
-                            cached.cached_nodes.insert(d);
-                            if probe_seen.insert(d.index()) {
+                            let newly_cached = cached.cached_nodes.insert(d);
+                            if !newly_cached && d_elem {
+                                purge_seen.insert(d.index());
+                            }
+                            if probe_seen.insert(d) && d_elem {
                                 attached.push(d);
                             }
                         } else {
-                            cached.cached_nodes.remove(&d);
+                            let was_in = cached.cached_nodes.remove(&d);
+                            probe_seen.insert(d);
+                            if was_in && d_elem {
+                                purge_seen.insert(d.index());
+                            }
                         }
-                        if purge_seen.len() > budget {
+                        if purge_seen.len() > pass1_elem_budget
+                            || attached.len() > pass1_elem_budget
+                        {
                             need_rebuild = true;
                             break;
                         }
@@ -1248,7 +1286,7 @@ impl DomTree {
             && subtree_ids.is_empty()
             && parent_ids.is_empty()
             && parent_sub_ids.is_empty();
-        if purge_seen.is_empty() && no_pass2_work {
+        if purge_seen.is_empty() && attached.is_empty() && no_pass2_work {
             cached.subtree_count = cached.cached_nodes.len();
             let out = Arc::clone(&cached.cache.sets);
             self.set_within_match_cache(cached);
@@ -3062,5 +3100,88 @@ mod tests {
         let s5 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 777);
         assert_eq!(*s5, tree.rule_match_sets_within(&sels, &[iframe_root]));
         assert_eq!(s5.hits.get(&2).map(Vec::len), Some(2));
+    }
+
+    /// NewsSite-style `<main>` navigation swaps ~60% of the iframe DOM while
+    /// keeping `<header>`, `<nav>`, sidebar, and `<footer>` intact. Pass 1 must
+    /// stay on `WithinSyncPath::Incremental` and match cold sets identically.
+    #[test]
+    fn newssite_sixty_percent_main_swap_stays_incremental_and_exact() {
+        let tree = DomTree::new();
+        let iframe_root = tree.new_node(mk_el("html", &[]));
+        let body = tree.new_node(mk_el("body", &[]));
+        let header = tree.new_node(mk_el("header", &[("class", "hdr")]));
+        let main = tree.new_node(mk_el("main", &[("class", "content")]));
+        let footer = tree.new_node(mk_el("footer", &[("class", "ftr")]));
+        tree.append_child(iframe_root, body);
+        tree.append_child(body, header);
+        tree.append_child(body, main);
+        tree.append_child(body, footer);
+
+        // ~40% chrome (header + footer): 80 items * 2 elements + 2 text = 320 nodes.
+        for i in 0..40 {
+            for host in [header, footer] {
+                let nav = tree.new_node(mk_el("div", &[("class", "chrome-item")]));
+                let a = tree.new_node(mk_el("a", &[("class", "nav-link")]));
+                let t = tree.new_node(NodeData::Text {
+                    contents: format!("nav {i}"),
+                });
+                tree.append_child(a, t);
+                tree.append_child(nav, a);
+                tree.append_child(host, nav);
+            }
+        }
+        // ~60% `<main>`: 120 articles * 2 elements + 1 text = 360 nodes.
+        let mut old_articles = Vec::new();
+        for i in 0..120 {
+            let art = tree.new_node(mk_el("article", &[("class", "card")]));
+            let h = tree.new_node(mk_el("h2", &[("class", "headline")]));
+            let t = tree.new_node(NodeData::Text {
+                contents: format!("old {i}"),
+            });
+            tree.append_child(h, t);
+            tree.append_child(art, h);
+            tree.append_child(main, art);
+            old_articles.push(art);
+        }
+
+        let sels = [
+            ".hdr .nav-link",
+            ".ftr .nav-link",
+            ".chrome-item",
+            "main.content .card",
+            ".headline",
+            ".fresh-card .headline",
+        ];
+
+        let s0 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 909);
+        assert_eq!(*s0, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        // Swap out all 120 old articles and mount 120 fresh ones.
+        for art in old_articles {
+            tree.remove(art);
+        }
+        for i in 0..120 {
+            let art = tree.new_node(mk_el("article", &[("class", "card fresh-card")]));
+            let h = tree.new_node(mk_el("h2", &[("class", "headline")]));
+            let t = tree.new_node(NodeData::Text {
+                contents: format!("new {i}"),
+            });
+            tree.append_child(h, t);
+            tree.append_child(art, h);
+            tree.append_child(main, art);
+        }
+
+        let s1 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 909);
+        assert!(
+            matches!(
+                LAST_WITHIN_PATH.with(|c| c.get()),
+                Some(WithinSyncPath::Incremental(_))
+            ),
+            "60% <main> swap should stay incremental, got {:?}",
+            LAST_WITHIN_PATH.with(|c| c.get())
+        );
+        assert_eq!(*s1, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert_eq!(s1.hits.get(&5).map(Vec::len), Some(120));
     }
 }

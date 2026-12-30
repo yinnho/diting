@@ -391,11 +391,18 @@ pub(crate) fn compute_baseline_shifts<S: StyleLookup>(
     let mut first_baselines: rustc_hash::FxHashMap<diting_taffy::tree::NodeId, f32> =
         rustc_hash::FxHashMap::default();
     // Inner wrappers first: outer runs read their shifts and first baselines.
-    // Precompute depth once per wrapper instead of recomputing ancestor chains
-    // on every comparison inside `sort_by_key`.
+    // Skip lone-child wrappers whose parent isn't a run wrapper — nothing can
+    // shift inside them or read their `first_baselines` entry.
     let mut ordered: Vec<(usize, u64, diting_taffy::tree::NodeId)> = run_wrappers
         .iter()
-        .map(|&w| {
+        .copied()
+        .filter(|&w| {
+            taffy_tree.children_slice(w).len() >= 2
+                || taffy_tree
+                    .parent(w)
+                    .is_some_and(|p| run_wrappers.contains(&p))
+        })
+        .map(|w| {
             let mut d = 0usize;
             let mut cur = w;
             while let Some(p) = taffy_tree.parent(cur) {
@@ -405,6 +412,9 @@ pub(crate) fn compute_baseline_shifts<S: StyleLookup>(
             (d, u64::from(w), w)
         })
         .collect();
+    if ordered.is_empty() {
+        return shifts;
+    }
     ordered.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     for (_, _, wrapper) in ordered {
@@ -1174,13 +1184,10 @@ pub(crate) fn solve_pass<S: StyleLookup>(
 
     // Flattened inline wrappers (see build_element) recorded as
     // dom id → hoisted taffy children, for the union pass after the walk.
-    let mut flattened: HashMap<NodeId, Vec<diting_taffy::tree::NodeId>> = HashMap::new();
-    // Run wrappers (the IFC stand-in flex rows) recorded at assembly for the
-    // post-layout baseline-alignment pass (blitz#750 family) — they can't be
-    // re-identified structurally (inline-block boxes share the same taffy
-    // style), so the builders log them as they create them.
+    let mut flattened: HashMap<NodeId, Vec<diting_taffy::tree::NodeId>> =
+        HashMap::with_capacity(styles.style_len() / 4);
     let mut run_wrappers: std::collections::HashSet<diting_taffy::tree::NodeId> =
-        std::collections::HashSet::new();
+        std::collections::HashSet::with_capacity(styles.style_len() / 4);
     // Table span bookkeeping (rowspan/colspan): build_table logs each spanned
     // table here; the post-layout fixup reads the placeholder geometry and
     // places the lifted absolute cells over their spanned band.

@@ -10,7 +10,8 @@ mod fast;
 use super::{get_proto_obj, wrap_accessor_getter, wrap_accessor_setter, wrap_method};
 use fast::{
     is_clean_tt_insert_arg, is_clean_tt_insert_parent, is_non_script_zero_tid_elem,
-    scan_iframe_head_meta_csp, try_fast_tt_el_append_prepend,
+    scan_iframe_head_meta_csp, try_append_child_detached_svg_packed, try_fast_tt_el_append_prepend,
+    try_fast_tt_node_insert_before,
 };
 pub(super) use fast::{
     is_tt_el_inner_html_unrestricted, scan_head_meta_csp, tt_zero_tid_pair_clean,
@@ -39,8 +40,9 @@ fn with_script_tt_rewrite<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 use crate::dom_wrapper::{
-    DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_TEXT, HTML_TAG_HEAD,
-    HTML_TAG_IFRAME, HTML_TAG_LINK, HTML_TAG_SCRIPT, dom_brand_tag_id,
+    DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
+    DOM_BRAND_TEXT, HTML_TAG_HEAD, HTML_TAG_IFRAME, HTML_TAG_LINK, HTML_TAG_SCRIPT,
+    dom_brand_tag_id,
 };
 use crate::webidl::core::convert::{illegal_invocation, new_dom_exception};
 use crate::webidl::core::v8_util::{
@@ -963,6 +965,7 @@ webidl_cb!(
         let nargs = args.length();
         if nargs == 1 || (nargs == 2 && !args.get(1).is_object()) {
             let arg0 = args.get(0);
+            // fast-path: non-packed / proxy / script / head / iframe / link falls through to tt_head_insert_slow.
             if let Ok(child_obj) = Local::<v8::Object>::try_from(arg0)
                 && let (Some((pnid, pbrand)), Some((cnid, cbrand))) = (
                     crate::dom_wrapper::dom_node_nid_and_brand_fast(this),
@@ -989,7 +992,9 @@ webidl_cb!(
                             true
                         }
                     } else {
-                        (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT | DOM_BRAND_FRAGMENT)) != 0
+                        (cbrand & DOM_BRAND_SHADOW_ROOT) == 0
+                            && (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT | DOM_BRAND_FRAGMENT))
+                                != 0
                     };
                     if clean_parent
                         && clean_child
@@ -999,6 +1004,14 @@ webidl_cb!(
                         if crate::webidl::dom::dom_tokens_life::try_append_child_detached_packed(
                             scope, this, pnid, pbrand, child_obj, cnid, cbrand,
                         ) {
+                            rv.set(arg0);
+                            return;
+                        }
+                        if (p_zero_nid.is_some() || c_zero_nid.is_some())
+                            && try_append_child_detached_svg_packed(
+                                scope, pnid, pbrand, cnid, cbrand,
+                            )
+                        {
                             rv.set(arg0);
                             return;
                         }
@@ -1029,13 +1042,7 @@ webidl_cb!(
             crate::webidl::dom::domcore_node_tree::node_append_child_direct(scope, &args, &mut rv);
             return;
         }
-        if tag == 2
-            && (nargs == 2 || (nargs == 3 && !args.get(2).is_object()))
-            && is_clean_tt_insert_parent(scope, this)
-            && is_clean_tt_insert_arg(scope, args.get(0))
-            && (args.get(1).is_null_or_undefined() || is_clean_tt_insert_arg(scope, args.get(1)))
-        {
-            crate::webidl::dom::domcore_node_tree::node_insert_before_direct(scope, &args, &mut rv);
+        if tag == 2 && try_fast_tt_node_insert_before(scope, &args, &mut rv) {
             return;
         }
         if (tag == 3 || tag == 4)

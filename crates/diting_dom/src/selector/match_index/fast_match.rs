@@ -81,6 +81,7 @@ pub(super) enum FastRuleAttr {
 /// zero `AncestorBloom`, and zero `MatchingContext`.
 pub(super) enum FastCompoundRule {
     Always,
+    NotRoot,
     Class(Box<str>),
     ClassNotRoot(Box<str>),
     Class2(Box<str>, Box<str>),
@@ -284,6 +285,18 @@ impl FastListPlan {
                 common_state_mask, ..
             } => *common_state_mask,
             _ => 0,
+        }
+    }
+
+    pub(super) fn reduce_by_single_bucket_key(
+        &mut self,
+        key_class: Option<&str>,
+        key_id: Option<&str>,
+    ) {
+        match self {
+            Self::SingleSimple(comp, _) => comp.reduce_by_single_bucket_key(key_class, key_id),
+            Self::SingleChain(ch) => ch.subject.reduce_by_single_bucket_key(key_class, key_id),
+            _ => {}
         }
     }
 
@@ -584,32 +597,33 @@ fn class_val_contains(class_val: &str, want: &str, quirks: bool) -> bool {
         return false;
     }
     if vlen == wlen {
-        return if quirks {
+        let eq = if quirks {
             vb.eq_ignore_ascii_case(wb)
         } else {
             vb == wb
         };
+        return eq && !wb.iter().any(|&b| is_html_ascii_ws(b));
     }
-    let mut i = 0usize;
     if !quirks {
-        let w0 = wb[0];
-        while i < vlen {
-            while i < vlen && is_html_ascii_ws(vb[i]) {
-                i += 1;
+        // Boundary-checked substring search: skips non-matching bytes without
+        // per-byte whitespace branching on unrelated class tokens.
+        // Because any valid HTML class token contains no HTML ASCII whitespace,
+        // no whole-token match can overlap a failed `[start..end)` span, so
+        // jumping to `end` (always a UTF-8 char boundary) is exact.
+        let mut off = 0usize;
+        while let Some(rel) = class_val[off..].find(want) {
+            let start = off + rel;
+            let end = start + wlen;
+            let left_ok = start == 0 || is_html_ascii_ws(vb[start - 1]);
+            let right_ok = end == vlen || is_html_ascii_ws(vb[end]);
+            if left_ok && right_ok {
+                return !wb.iter().any(|&b| is_html_ascii_ws(b));
             }
-            let start = i;
-            if start + wlen > vlen {
-                return false;
-            }
-            while i < vlen && !is_html_ascii_ws(vb[i]) {
-                i += 1;
-            }
-            if i - start == wlen && vb[start] == w0 && &vb[start..i] == wb {
-                return true;
-            }
+            off = end;
         }
         false
     } else {
+        let mut i = 0usize;
         let w0 = wb[0].to_ascii_lowercase();
         while i < vlen {
             while i < vlen && is_html_ascii_ws(vb[i]) {
@@ -999,6 +1013,72 @@ impl RuleBuckets {
 }
 
 impl FastCompoundRule {
+    /// Strip a class or id predicate already proven by exact single-bucket
+    /// lookup in non-quirks mode (eliminating redundant `class_val_contains`
+    /// rescans on `.cls`, `tag.cls`, `#id`, `.a .b`, `.a > .b`).
+    pub(super) fn reduce_by_single_bucket_key(
+        &mut self,
+        key_class: Option<&str>,
+        key_id: Option<&str>,
+    ) {
+        if let Some(kcls) = key_class.filter(|s| !s.is_empty()) {
+            let cur = std::mem::replace(self, Self::Always);
+            *self = match cur {
+                Self::Class(c) if &*c == kcls => Self::Always,
+                Self::ClassNotRoot(c) if &*c == kcls => Self::NotRoot,
+                Self::Class2(c1, c2) if &*c1 == kcls => Self::Class(c2),
+                Self::Class2(c1, c2) if &*c2 == kcls => Self::Class(c1),
+                Self::TagClass {
+                    lower,
+                    exact,
+                    class,
+                } if &*class == kcls => Self::Tag { lower, exact },
+                Self::Multi {
+                    tag,
+                    id,
+                    classes,
+                    attr,
+                    not_root,
+                } => {
+                    let rem: Box<[Box<str>]> = classes
+                        .into_vec()
+                        .into_iter()
+                        .filter(|c| &**c != kcls)
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice();
+                    Self::Multi {
+                        tag,
+                        id,
+                        classes: rem,
+                        attr,
+                        not_root,
+                    }
+                }
+                other => other,
+            };
+        }
+        if let Some(kid) = key_id.filter(|s| !s.is_empty()) {
+            let cur = std::mem::replace(self, Self::Always);
+            *self = match cur {
+                Self::Id(i) if &*i == kid => Self::Always,
+                Self::Multi {
+                    tag,
+                    id,
+                    classes,
+                    attr,
+                    not_root,
+                } if id.as_deref() == Some(kid) => Self::Multi {
+                    tag,
+                    id: None,
+                    classes,
+                    attr,
+                    not_root,
+                },
+                other => other,
+            };
+        }
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn matches(
@@ -1013,6 +1093,7 @@ impl FastCompoundRule {
     ) -> bool {
         match self {
             Self::Always => true,
+            Self::NotRoot => !is_root,
             Self::Class(cls) => class_val.is_some_and(|v| class_val_contains(v, cls, quirks)),
             Self::ClassNotRoot(cls) => {
                 !is_root && class_val.is_some_and(|v| class_val_contains(v, cls, quirks))
@@ -1101,7 +1182,7 @@ impl FastCompoundRule {
         quirks: bool,
     ) -> bool {
         match self {
-            Self::Always => true,
+            Self::Always | Self::NotRoot => true,
             Self::Tag { lower, exact } => {
                 let want = if is_html_in_html { lower } else { exact };
                 name.local == *want

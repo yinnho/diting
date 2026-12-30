@@ -279,6 +279,11 @@ fn ascii_bounded_str(html: &str, start: usize, end: usize) -> &str {
 #[inline(always)]
 fn parse_quoted_attr_val(html: &str, bytes: &[u8], start: usize, q: u8) -> Option<(String, usize)> {
     let len = bytes.len();
+    // Ultra-fast 0-byte empty quoted value shortcut (e.g. `class=""`, `value=""`),
+    // bypassing SIMD setup and lane-mask transfer completely.
+    if start < len && bytes[start] == q {
+        return Some((String::new(), start + 1));
+    }
     let hit = find_text_or_attr_special(bytes, start, q);
     if hit >= len {
         return None;
@@ -295,9 +300,7 @@ fn parse_quoted_attr_val(html: &str, bytes: &[u8], start: usize, q: u8) -> Optio
         }
         (end, true)
     };
-    let val = if start == v_end {
-        String::new()
-    } else if v_special {
+    let val = if v_special {
         decode_html_text_known_special(ascii_bounded_str(html, start, v_end))?
     } else {
         ascii_bounded_str(html, start, v_end).to_string()
@@ -412,6 +415,7 @@ const NONE_IDX: u32 = BATCH_NONE;
 struct FastParseScratch {
     nodes: Vec<BatchNode>,
     open_stack: Vec<OpenEntry>,
+    attrs_buf: Vec<Attribute>,
     ids: Vec<NodeId>,
     top_roots: Vec<NodeId>,
     last_top_root: u32,
@@ -424,6 +428,7 @@ impl FastParseScratch {
         Self {
             nodes: Vec::new(),
             open_stack: Vec::with_capacity(16),
+            attrs_buf: Vec::with_capacity(16),
             ids: Vec::new(),
             top_roots: Vec::new(),
             last_top_root: NONE_IDX,
@@ -435,11 +440,15 @@ impl FastParseScratch {
     fn reset(&mut self) {
         self.nodes.clear();
         self.open_stack.clear();
+        self.attrs_buf.clear();
         self.ids.clear();
         self.top_roots.clear();
         self.last_top_root = NONE_IDX;
         if self.nodes.capacity() > 8192 {
             self.nodes.shrink_to(2048);
+        }
+        if self.attrs_buf.capacity() > 64 {
+            self.attrs_buf.shrink_to(16);
         }
         if self.ids.capacity() > 8192 {
             self.ids.shrink_to(2048);
@@ -509,6 +518,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
     }
     scratch.nodes.clear();
     scratch.open_stack.clear();
+    scratch.attrs_buf.clear();
     scratch.last_top_root = NONE_IDX;
     let est = (len / 12).clamp(8, 4096);
     if scratch.nodes.capacity() < est {
@@ -800,7 +810,9 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                 let (attr_local, attr_flags) =
                     lookup_attr_name(aname, &scratch.atom_data_id, &scratch.atom_data_priority);
                 // Duplicate attribute check (HTML5 discards duplicates; defer to html5ever).
-                if !attrs.is_empty() && attrs.iter().any(|a| a.name.local == attr_local) {
+                if !scratch.attrs_buf.is_empty()
+                    && scratch.attrs_buf.iter().any(|a| a.name.local == attr_local)
+                {
                     return None;
                 }
                 if (attr_flags & (ATTR_FLAG_NAMED | ATTR_FLAG_STYLE | ATTR_FLAG_IS)) != 0 {
@@ -876,23 +888,35 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
                         stats.html_flags |= HTML_HAS_RADIO_INPUT;
                     }
                 }
-                let next_is_gt = i < len && bytes[i] == b'>';
-                if attrs.is_empty() {
-                    let cap = if next_is_gt || (i < len && bytes[i] == b'/') {
-                        1
-                    } else {
-                        3
-                    };
-                    attrs.reserve_exact(cap);
-                }
-                attrs.push(Attribute {
+                let attr = Attribute {
                     name: QualName::new(None, ns!(), attr_local),
                     value: val,
-                });
+                };
+                let next_is_gt = i < len && bytes[i] == b'>';
+                if next_is_gt && scratch.attrs_buf.is_empty() {
+                    // Single-attribute tag (`<div class="view">`): allocate exact
+                    // 1-slot Vec directly with zero scratch traffic or `reserve_exact`.
+                    attrs = vec![attr];
+                    i += 1;
+                    break;
+                }
+                scratch.attrs_buf.push(attr);
                 if next_is_gt {
                     i += 1;
                     break;
                 }
+            }
+            if !scratch.attrs_buf.is_empty() {
+                attrs = if scratch.attrs_buf.len() == 1 {
+                    vec![scratch.attrs_buf.pop().unwrap()]
+                } else {
+                    // Exact-sized single allocation while retaining `scratch.attrs_buf`
+                    // capacity across elements (avoids 33% over-alloc on 2-attr tags
+                    // and 2nd realloc on 4+ attrs).
+                    let mut v = Vec::with_capacity(scratch.attrs_buf.len());
+                    v.append(&mut scratch.attrs_buf);
+                    v
+                };
             }
         }
 
@@ -1488,5 +1512,24 @@ mod tests {
         assert!(rich.has_is_attr);
         assert!(rich.has_id_attr);
         assert_eq!(rich.inline_style_count, 1);
+    }
+
+    #[test]
+    fn fast_parse_attrs_buf_0_1_2_3_5_attrs_empty_vals_and_dup_rollback() {
+        for html in [
+            r#"<div></div>"#,
+            r#"<div class="view"></div>"#,
+            r#"<li class=""></li>"#,
+            r#"<img src="a.png"/>"#,
+            r#"<input class="edit" value="">"#,
+            r#"<input class="edit" value="hello">"#,
+            r#"<li class="" data-id="1" data-priority="2"></li>"#,
+            r#"<input type="text" class="a" id="b" name="c" value="d" disabled>"#,
+        ] {
+            assert_fragment_parity(html, true);
+        }
+        // Duplicate attribute on 2nd or 5th attr must bail without poisoning scratch.
+        assert_fragment_parity(r#"<div a="1" b="2" c="3" d="4" b="5"></div>"#, false);
+        assert_fragment_parity(r#"<div class="after-rollback">ok</div>"#, true);
     }
 }

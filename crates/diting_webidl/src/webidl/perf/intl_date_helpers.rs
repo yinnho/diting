@@ -3,6 +3,10 @@
 //! timezone-adjusted `Date.parse` / single-arg `new Date(value)`.
 
 use crate::webidl::core::v8_helpers::rv_opt;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::ThreadId;
 use v8::{self, Local};
 
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
@@ -108,9 +112,406 @@ fn strip_date_comments(s: &str) -> String {
 }
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_obj, is_ascii_digits, prop_fn, prop_obj,
-    prop_str, prop_str_lossy, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, bump_intl_persona_gen, idx_arr, idx_bool, idx_obj, intl_persona_gen,
+    is_ascii_digits, priv_get, priv_key_bytes, prop_fn, prop_obj, prop_str, prop_str_lossy,
+    set_prop_str, webidl_cb,
 };
+
+#[rustfmt::skip]
+const LANG_TZ_MAP: &[(&str, &str)] = &[
+    ("zh", "Asia/Shanghai"), ("ja", "Asia/Tokyo"), ("ko", "Asia/Seoul"),
+    ("en", "America/New_York"), ("de", "Europe/Berlin"), ("fr", "Europe/Paris"),
+    ("es", "Europe/Madrid"), ("it", "Europe/Rome"), ("ru", "Europe/Moscow"),
+    ("pt", "Europe/Lisbon"), ("nl", "Europe/Amsterdam"), ("tr", "Europe/Istanbul"),
+];
+
+pub(crate) fn persona_priv_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    key: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    if let Some(v) = priv_get(scope, global, key) {
+        return Some(v);
+    }
+    if let Some(top) =
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+    {
+        return priv_get(scope, top, key);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread generation-gated Intl/Date persona cache
+// ---------------------------------------------------------------------------
+
+const INTL_CACHE_SLOTS: usize = 4;
+
+static NEXT_INTL_CTX_TAG: AtomicU64 = AtomicU64::new(1);
+
+/// Pure-Rust Isolate drop guard (zero `v8::Global` handles, snapshot-safe).
+/// Tracks whether more than one realm installed `intl_date_persona` in this
+/// Isolate and evicts this Isolate's TLS entries on teardown (falling back to
+/// `bump_intl_persona_gen()` if dropped on a different thread) so address reuse
+/// never observes stale cache entries and sibling threads are never thrashed.
+struct IntlIsoGuard {
+    multi_realm: Cell<bool>,
+    owner_thread: ThreadId,
+    iso_addr: usize,
+}
+
+impl Drop for IntlIsoGuard {
+    fn drop(&mut self) {
+        if std::thread::current().id() == self.owner_thread {
+            evict_iso_from_tls(self.iso_addr);
+        } else {
+            bump_intl_persona_gen();
+        }
+    }
+}
+
+/// Pure-Rust per-Context tag (installed only on runtime realms where
+/// `realm_from_scope` is active, never during snapshot bake). Guarantees
+/// cross-realm isolation in `SharedIsolate` and iframe trees and evicts cached
+/// entries when a context is cleared/dropped.
+struct IntlCtxTag {
+    tag: u64,
+    owner_thread: ThreadId,
+    iso_addr: usize,
+}
+
+impl Drop for IntlCtxTag {
+    fn drop(&mut self) {
+        if std::thread::current().id() == self.owner_thread {
+            evict_iso_from_tls(self.iso_addr);
+        } else {
+            bump_intl_persona_gen();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct IntlPersonaEntry {
+    iso_addr: usize,
+    realm_ptr: usize,
+    ctx_tag: u64,
+    epoch: u64,
+    pub(crate) host_matches_tz: Option<bool>,
+    pub(crate) tz: String,
+    pub(crate) default_locale: String,
+    pub(crate) ui_lang: String,
+}
+
+#[derive(Default)]
+struct IntlPersonaCache {
+    slots: [IntlPersonaEntry; INTL_CACHE_SLOTS],
+    next_evict: usize,
+}
+
+thread_local! {
+    static INTL_PERSONA_CACHE: RefCell<IntlPersonaCache> = RefCell::new(IntlPersonaCache::default());
+}
+
+fn evict_iso_from_tls(iso_addr: usize) {
+    let _ = INTL_PERSONA_CACHE.try_with(|cell| {
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            for e in &mut c.slots {
+                if e.iso_addr == iso_addr {
+                    e.epoch = 0;
+                    e.host_matches_tz = None;
+                }
+            }
+        }
+    });
+}
+
+pub(crate) fn note_intl_persona_installed(scope: &mut v8::PinScope<'_, '_>, is_child_realm: bool) {
+    let iso_addr = diting_runtime::isolate_identity(scope);
+    if let Some(guard) = scope.get_slot::<IntlIsoGuard>() {
+        guard.multi_realm.set(true);
+    } else {
+        scope.set_slot(IntlIsoGuard {
+            multi_realm: Cell::new(is_child_realm),
+            owner_thread: std::thread::current().id(),
+            iso_addr,
+        });
+    }
+    evict_iso_from_tls(iso_addr);
+}
+
+#[inline(always)]
+fn fast_single_realm_key(scope: &v8::PinScope<'_, '_>) -> Option<(usize, usize)> {
+    let fp = crate::dom_wrapper::fast_ptrs_from_iso(scope)?;
+    if crate::dom_wrapper::has_child_iframes(scope) {
+        return None;
+    }
+    let st_ptr = fp.realm_state.get() as usize;
+    if st_ptr == 0 {
+        return None;
+    }
+    Some((diting_runtime::isolate_identity(scope), st_ptr))
+}
+
+#[inline]
+fn ensure_iso_guard_is_multi(scope: &mut v8::PinScope<'_, '_>) -> bool {
+    if let Some(g) = scope.get_slot::<IntlIsoGuard>() {
+        return g.multi_realm.get();
+    }
+    let iso_addr = diting_runtime::isolate_identity(scope);
+    scope.set_slot(IntlIsoGuard {
+        multi_realm: Cell::new(false),
+        owner_thread: std::thread::current().id(),
+        iso_addr,
+    });
+    false
+}
+
+/// Resolve the cache key `(iso_addr, realm_ptr, ctx_tag)` for `scope`/`global`.
+/// `ctx_tag == 0` is used exclusively when the Isolate has a single active
+/// runtime realm with no child iframes so the hot path skips `get_current_context`.
+fn resolve_cache_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> (usize, usize, u64) {
+    let iso_addr = diting_runtime::isolate_identity(scope);
+    let multi = ensure_iso_guard_is_multi(scope);
+    let ctx = scope.get_current_context();
+    let has_runtime_realm = crate::realm_state::realm_from_scope(scope).is_some();
+    if has_runtime_realm && ctx.get_slot::<IntlCtxTag>().is_none() {
+        let tag = NEXT_INTL_CTX_TAG.fetch_add(1, Ordering::Relaxed) & !(1u64 << 63);
+        let tag = if tag == 0 { 1 } else { tag };
+        ctx.set_slot(Rc::new(IntlCtxTag {
+            tag,
+            owner_thread: std::thread::current().id(),
+            iso_addr,
+        }));
+    }
+    if !multi
+        && let Some((fa, rp)) = fast_single_realm_key(scope)
+        && fa == iso_addr
+    {
+        return (iso_addr, rp, 0);
+    }
+    let ctx_tag = if let Some(t) = ctx.get_slot::<IntlCtxTag>() {
+        t.tag
+    } else {
+        (global.get_identity_hash().get() as u32 as u64) | (1u64 << 63)
+    };
+    (iso_addr, 0, ctx_tag)
+}
+
+/// Zero-alloc fast lookup of cached `host_matches_tz` BEFORE `get_current_context`
+/// / `global` / `get_state_arr` in `cb_proxy_trap`.
+#[inline]
+pub(crate) fn fast_cached_host_matches_tz(scope: &mut v8::PinScope<'_, '_>) -> Option<bool> {
+    let epoch = intl_persona_gen();
+    if let Some((iso_addr, realm_ptr)) = fast_single_realm_key(scope) {
+        let hit = INTL_PERSONA_CACHE.with(|cell| {
+            let c = cell.borrow();
+            for e in &c.slots {
+                if e.epoch == epoch
+                    && e.ctx_tag == 0
+                    && e.iso_addr == iso_addr
+                    && e.realm_ptr == realm_ptr
+                {
+                    return e.host_matches_tz;
+                }
+            }
+            None
+        });
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    let iso_addr = diting_runtime::isolate_identity(scope);
+    let ctx = scope.get_current_context();
+    let ctx_tag = if let Some(t) = ctx.get_slot::<IntlCtxTag>() {
+        t.tag
+    } else {
+        let global = ctx.global(scope);
+        (global.get_identity_hash().get() as u32 as u64) | (1u64 << 63)
+    };
+    INTL_PERSONA_CACHE.with(|cell| {
+        let c = cell.borrow();
+        for e in &c.slots {
+            if e.epoch == epoch && e.ctx_tag == ctx_tag && e.iso_addr == iso_addr {
+                return e.host_matches_tz;
+            }
+        }
+        None
+    })
+}
+
+fn first_lang_tag(raw: &str) -> &str {
+    raw.split(',')
+        .map(|s| s.split(';').next().unwrap_or("").trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("zh-CN")
+}
+
+fn tz_for_lang_tag(first_lang: &str) -> &'static str {
+    for &(k, v) in LANG_TZ_MAP {
+        if first_lang.len() >= k.len()
+            && first_lang.as_bytes()[..k.len()].eq_ignore_ascii_case(k.as_bytes())
+        {
+            return v;
+        }
+    }
+    "Asia/Shanghai"
+}
+
+fn compute_persona_strings(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> (String, String, String) {
+    let raw_lang = match persona_priv_get(scope, global, b"diting#g:lang") {
+        Some(v) if v.boolean_value(scope) => Some(v.to_rust_string_lossy(scope)),
+        _ => None,
+    };
+    let ui_lang = match raw_lang.as_deref() {
+        Some(r) => first_lang_tag(r).to_string(),
+        None => "zh-CN".to_string(),
+    };
+    let tz = match persona_priv_get(scope, global, b"diting#g:tz") {
+        Some(pin) if pin.is_string() => {
+            let s = pin.to_rust_string_lossy(scope);
+            if !s.is_empty() {
+                s
+            } else {
+                tz_for_lang_tag(&ui_lang).to_string()
+            }
+        }
+        _ => tz_for_lang_tag(&ui_lang).to_string(),
+    };
+    let default_locale = match persona_priv_get(scope, global, b"diting#g:locale") {
+        Some(pin) if pin.is_string() => {
+            let s = pin.to_rust_string_lossy(scope);
+            if !s.is_empty() {
+                icu_locale_to_bcp47(&s)
+            } else {
+                ui_lang.clone()
+            }
+        }
+        _ => ui_lang.clone(),
+    };
+    (tz, default_locale, ui_lang)
+}
+
+pub(crate) fn with_cached_persona<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    f: impl FnOnce(&IntlPersonaEntry) -> R,
+) -> R {
+    let epoch = intl_persona_gen();
+    let (iso_addr, realm_ptr, ctx_tag) = resolve_cache_key(scope, global);
+    let mut f_opt = Some(f);
+    let hit = INTL_PERSONA_CACHE.with(|cell| {
+        let c = cell.borrow();
+        for e in &c.slots {
+            if e.epoch == epoch
+                && e.iso_addr == iso_addr
+                && e.ctx_tag == ctx_tag
+                && (ctx_tag != 0 || e.realm_ptr == realm_ptr)
+            {
+                return f_opt.take().map(|cb| cb(e));
+            }
+        }
+        None
+    });
+    if let Some(res) = hit {
+        return res;
+    }
+    let (tz, default_locale, ui_lang) = compute_persona_strings(scope, global);
+    let entry = IntlPersonaEntry {
+        iso_addr,
+        realm_ptr,
+        ctx_tag,
+        epoch,
+        host_matches_tz: None,
+        tz,
+        default_locale,
+        ui_lang,
+    };
+    let res = f_opt.take().unwrap()(&entry);
+    if intl_persona_gen() == epoch {
+        INTL_PERSONA_CACHE.with(|cell| {
+            let mut c = cell.borrow_mut();
+            let slot_idx = c
+                .slots
+                .iter()
+                .position(|e| {
+                    e.iso_addr == iso_addr
+                        && e.ctx_tag == ctx_tag
+                        && (ctx_tag != 0 || e.realm_ptr == realm_ptr)
+                })
+                .unwrap_or_else(|| {
+                    let i = c.next_evict;
+                    c.next_evict = (i + 1) % INTL_CACHE_SLOTS;
+                    i
+                });
+            c.slots[slot_idx] = entry;
+        });
+    }
+    res
+}
+
+pub(crate) fn cache_store_host_matches_tz(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    epoch: u64,
+    ok: bool,
+) {
+    if intl_persona_gen() != epoch {
+        return;
+    }
+    let (iso_addr, realm_ptr, ctx_tag) = resolve_cache_key(scope, global);
+    let updated = INTL_PERSONA_CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        for e in &mut c.slots {
+            if e.epoch == epoch
+                && e.iso_addr == iso_addr
+                && e.ctx_tag == ctx_tag
+                && (ctx_tag != 0 || e.realm_ptr == realm_ptr)
+            {
+                e.host_matches_tz = Some(ok);
+                return true;
+            }
+        }
+        false
+    });
+    if !updated {
+        let (tz, default_locale, ui_lang) = compute_persona_strings(scope, global);
+        if intl_persona_gen() != epoch {
+            return;
+        }
+        INTL_PERSONA_CACHE.with(|cell| {
+            let mut c = cell.borrow_mut();
+            let slot_idx = c
+                .slots
+                .iter()
+                .position(|e| {
+                    e.iso_addr == iso_addr
+                        && e.ctx_tag == ctx_tag
+                        && (ctx_tag != 0 || e.realm_ptr == realm_ptr)
+                })
+                .unwrap_or_else(|| {
+                    let i = c.next_evict;
+                    c.next_evict = (i + 1) % INTL_CACHE_SLOTS;
+                    i
+                });
+            c.slots[slot_idx] = IntlPersonaEntry {
+                iso_addr,
+                realm_ptr,
+                ctx_tag,
+                epoch,
+                host_matches_tz: Some(ok),
+                tz,
+                default_locale,
+                ui_lang,
+            };
+        });
+    }
+}
 
 /// True iff `s` is an exact ISO-8601 date-only form (`YYYY`, `YYYY-MM`,
 /// `YYYY-MM-DD`, or `±YYYYYY`, `±YYYYYY-MM`, `±YYYYYY-MM-DD`) with NO
@@ -586,8 +987,7 @@ pub(crate) fn format_zoned_with(
 }
 
 fn intl_def_locale_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    let k = v8_str(scope, "diting:intl_def_locale");
-    v8::Private::for_api(scope, Some(k))
+    priv_key_bytes(scope, b"diting:intl_def_locale")
 }
 
 /// Record the default BCP-47 base tag (without `-u-...` extensions) on an
@@ -658,6 +1058,28 @@ pub(crate) fn reflect_construct<'s>(
     args_arr: Local<'s, v8::Value>,
     new_target: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
+    let same_nt = new_target.strict_equals(target)
+        || Local::<v8::Proxy>::try_from(new_target)
+            .ok()
+            .is_some_and(|p| p.get_target(scope).strict_equals(target));
+    if same_nt
+        && let (Ok(target_fn), Ok(arr)) = (
+            Local::<v8::Function>::try_from(target),
+            Local::<v8::Array>::try_from(args_arr),
+        )
+    {
+        let len = arr.length();
+        if len <= 8 {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let mut stack = [undef; 8];
+            for (i, slot) in stack.iter_mut().take(len as usize).enumerate() {
+                *slot = arr.get_index(scope, i as u32)?;
+            }
+            return target_fn
+                .new_instance(scope, &stack[..len as usize])
+                .map(Into::into);
+        }
+    }
     let refl = prop_obj(scope, global, "Reflect")?;
     let f = prop_fn(scope, refl, "construct")?;
     f.call(scope, refl.into(), &[target, args_arr, new_target])
@@ -670,6 +1092,20 @@ pub(crate) fn reflect_apply<'s>(
     this_arg: Local<'s, v8::Value>,
     args_arr: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
+    if let (Ok(target_fn), Ok(arr)) = (
+        Local::<v8::Function>::try_from(target),
+        Local::<v8::Array>::try_from(args_arr),
+    ) {
+        let len = arr.length();
+        if len <= 8 {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let mut stack = [undef; 8];
+            for (i, slot) in stack.iter_mut().take(len as usize).enumerate() {
+                *slot = arr.get_index(scope, i as u32)?;
+            }
+            return target_fn.call(scope, this_arg, &stack[..len as usize]);
+        }
+    }
     let refl = prop_obj(scope, global, "Reflect")?;
     let f = prop_fn(scope, refl, "apply")?;
     f.call(scope, refl.into(), &[target, this_arg, args_arr])

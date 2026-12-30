@@ -5,16 +5,20 @@
 //! and 64-pass `stamp_seg` loops on `beginPath(); arc(x, y, r, 0, 2π);
 //! closePath(); fill(); stroke();` workloads (e.g. Chart.js scatter plots).
 
-use std::cell::{Cell, RefCell};
+#[path = "canvas2d_blend.rs"]
+pub(super) mod blend;
 
+use std::cell::Cell;
+
+use self::blend::{ColorStr, FastBlend255, blend_cells32_blend_lut, blend_cells32_fast255};
 use super::canvas2d_clip::{
     C2dClip, clear_polys_clipped, clear_rect_device_clipped, fill_polys_clipped,
     fill_rect_device_clipped, fill_subs_clipped_ref,
 };
 use super::canvas2d_gpu::materialize_deferred_p2d_native;
 use super::canvas2d_raster::{
-    BlendStyle, BlendStyleRef, NativeC2dState, SubPath, js_round, resolve_cached_blend, tp_pt,
-    with_c2d_native_mut,
+    BlendLut, BlendStyle, BlendStyleRef, NativeC2dState, SubPath, js_round, resolve_cached_blend,
+    resolve_cached_blend_entry, tp_pt, with_c2d_native_mut,
 };
 
 /// Analytic representation of a standalone full-circle `arc(cx, cy, r, s, e, ccw)`
@@ -44,112 +48,6 @@ pub(crate) fn is_full_circle_arc(r: f64, start: f64, end: f64, ccw: bool) -> boo
 #[inline]
 pub(crate) fn is_uniform_axis_aligned(m: [f64; 6]) -> bool {
     m[1] == 0.0 && m[2] == 0.0 && (m[0].abs() - m[3].abs()).abs() <= 1e-6
-}
-
-/// Packed 4-channel `u32` alpha-blending LUT for aligned 32-bit `Cell<u32>`
-/// pixel writes, bit-exact with [`BlendStyle`] (`canvas2d_raster::compute_blend_lut`).
-struct Lut32 {
-    r: [u32; 256],
-    g: [u32; 256],
-    b: [u32; 256],
-    a: [u32; 256],
-}
-
-impl Lut32 {
-    fn compute(rgba: [u8; 4], global_alpha: f64) -> Self {
-        let alpha = if rgba[3] == 255 {
-            global_alpha
-        } else {
-            (f64::from(rgba[3]) / 255.0) * global_alpha
-        };
-        let inv = 1.0 - alpha;
-        let sr = f64::from(rgba[0]) * alpha;
-        let sg = f64::from(rgba[1]) * alpha;
-        let sb = f64::from(rgba[2]) * alpha;
-        let sa = f64::from(rgba[3]) * alpha;
-        let mut r = [0u32; 256];
-        let mut g = [0u32; 256];
-        let mut b = [0u32; 256];
-        let mut a = [0u32; 256];
-        for d in 0..256usize {
-            let df = (d as f64) * inv;
-            r[d] = u32::from_ne_bytes([js_round(sr + df) as u8, 0, 0, 0]);
-            g[d] = u32::from_ne_bytes([0, js_round(sg + df) as u8, 0, 0]);
-            b[d] = u32::from_ne_bytes([0, 0, js_round(sb + df) as u8, 0]);
-            a[d] = u32::from_ne_bytes([0, 0, 0, js_round(sa + df).min(255.0) as u8]);
-        }
-        Self { r, g, b, a }
-    }
-
-    #[inline(always)]
-    fn blend_u32(&self, p: u32) -> u32 {
-        let [pr, pg, pb, pa] = p.to_ne_bytes();
-        self.r[pr as usize] | self.g[pg as usize] | self.b[pb as usize] | self.a[pa as usize]
-    }
-}
-
-struct Lut32Entry {
-    rgba: [u8; 4],
-    ga_bits: u64,
-    lut: Lut32,
-}
-
-#[derive(Default)]
-struct Lut32Cache {
-    slots: [Option<Box<Lut32Entry>>; 4],
-}
-
-impl Lut32Cache {
-    #[inline]
-    fn get_or_build(&mut self, rgba: [u8; 4], ga: f64) -> &Lut32 {
-        let ga_bits = ga.to_bits();
-        if let Some(e) = &self.slots[0]
-            && e.rgba == rgba
-            && e.ga_bits == ga_bits
-        {
-            return &self.slots[0].as_ref().unwrap().lut;
-        }
-        for i in 1..4 {
-            if let Some(e) = &self.slots[i]
-                && e.rgba == rgba
-                && e.ga_bits == ga_bits
-            {
-                self.slots.swap(0, i);
-                return &self.slots[0].as_ref().unwrap().lut;
-            }
-        }
-        let lut = Lut32::compute(rgba, ga);
-        let reused = self.slots[3].take();
-        self.slots[3] = self.slots[2].take();
-        self.slots[2] = self.slots[1].take();
-        self.slots[1] = self.slots[0].take();
-        let mut entry = reused.unwrap_or_else(|| {
-            Box::new(Lut32Entry {
-                rgba,
-                ga_bits,
-                lut: Lut32 {
-                    r: [0; 256],
-                    g: [0; 256],
-                    b: [0; 256],
-                    a: [0; 256],
-                },
-            })
-        });
-        entry.rgba = rgba;
-        entry.ga_bits = ga_bits;
-        entry.lut = lut;
-        self.slots[0] = Some(entry);
-        &self.slots[0].as_ref().unwrap().lut
-    }
-}
-
-thread_local! {
-    static LUT32_CACHE: RefCell<Lut32Cache> = RefCell::new(Lut32Cache::default());
-}
-
-#[inline]
-fn with_lut32<R>(rgba: [u8; 4], ga: f64, f: impl FnOnce(&Lut32) -> R) -> R {
-    LUT32_CACHE.with(|c| f(c.borrow_mut().get_or_build(rgba, ga)))
 }
 
 #[inline(always)]
@@ -193,30 +91,6 @@ fn fill_cells32_opaque(store: &[Cell<u8>], row: usize, px0: i32, px1: i32, px32:
     }
     if (rem & 1) != 0 {
         unsafe { (*ptr).set(px32) };
-    }
-}
-
-#[inline(always)]
-fn blend_cells32_lut(store: &[Cell<u8>], row: usize, px0: i32, px1: i32, lut: &Lut32) {
-    let n = (px1 - px0) as usize;
-    if n == 0 {
-        return;
-    }
-    let s = row + (px0 as usize) * 4;
-    // SAFETY: Caller verified `store` is 4-byte aligned, `row` is a multiple of 4,
-    // and `s + n * 4 <= store.len()`. Single-threaded V8 isolate preserves `Cell` rules.
-    let cells32 =
-        unsafe { std::slice::from_raw_parts(store.as_ptr().add(s).cast::<Cell<u32>>(), n) };
-    let mut prev_p = cells32[0].get();
-    let mut prev_out = lut.blend_u32(prev_p);
-    cells32[0].set(prev_out);
-    for c in &cells32[1..] {
-        let p = c.get();
-        if p != prev_p {
-            prev_p = p;
-            prev_out = lut.blend_u32(p);
-        }
-        c.set(prev_out);
     }
 }
 
@@ -447,23 +321,52 @@ pub(crate) fn fill_fast_circle(
     touched
 }
 
-/// Aligned 32-bit translucent circle fill using [`Lut32`].
+/// Aligned 32-bit translucent circle fill using zero-TLS `FastBlend255` (NEON / SWAR).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn fill_fast_circle_lut32(
+fn fill_fast_circle_fast255(
     store: &[Cell<u8>],
     clip: &C2dClip,
     w: i32,
     h: i32,
     fc: FastCircle,
     m: [f64; 6],
-    lut: &Lut32,
+    fb: &FastBlend255,
 ) -> bool {
     let Some(g) = prep_circle_geom(clip, w, h, fc, m, 0.0) else {
         return false;
     };
     let r2 = g.tr * g.tr;
-    let span = |s: &[Cell<u8>], r: usize, x0: i32, x1: i32| blend_cells32_lut(s, r, x0, x1, lut);
+    let span = |s: &[Cell<u8>], r: usize, x0: i32, x1: i32| blend_cells32_fast255(s, r, x0, x1, fb);
+    if g.unclipped_x {
+        fill_circle_rows_32::<true>(
+            store, g.py0, g.py1, g.stride, r2, g.tcx_m, g.dy, g.bx0_f, g.bx1_f, span,
+        )
+    } else {
+        fill_circle_rows_32::<false>(
+            store, g.py0, g.py1, g.stride, r2, g.tcx_m, g.dy, g.bx0_f, g.bx1_f, span,
+        )
+    }
+}
+
+/// Aligned 32-bit translucent circle fill using the 1 KB `BlendLut` on `NativeC2dState`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fill_fast_circle_blend_lut(
+    store: &[Cell<u8>],
+    clip: &C2dClip,
+    w: i32,
+    h: i32,
+    fc: FastCircle,
+    m: [f64; 6],
+    lut: &BlendLut,
+) -> bool {
+    let Some(g) = prep_circle_geom(clip, w, h, fc, m, 0.0) else {
+        return false;
+    };
+    let r2 = g.tr * g.tr;
+    let span =
+        |s: &[Cell<u8>], r: usize, x0: i32, x1: i32| blend_cells32_blend_lut(s, r, x0, x1, lut);
     if g.unclipped_x {
         fill_circle_rows_32::<true>(
             store, g.py0, g.py1, g.stride, r2, g.tcx_m, g.dy, g.bx0_f, g.bx1_f, span,
@@ -564,10 +467,10 @@ pub(crate) fn stroke_fast_circle(
     touched
 }
 
-/// Aligned 32-bit translucent circular ring stroke using [`Lut32`].
+/// Aligned 32-bit translucent circular ring stroke using zero-TLS `FastBlend255` (NEON / SWAR).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn stroke_fast_circle_lut32(
+fn stroke_fast_circle_fast255(
     store: &[Cell<u8>],
     clip: &C2dClip,
     w: i32,
@@ -575,7 +478,7 @@ fn stroke_fast_circle_lut32(
     fc: FastCircle,
     m: [f64; 6],
     lw: f64,
-    lut: &Lut32,
+    fb: &FastBlend255,
 ) -> bool {
     let hw = lw.max(1.0) * 0.5;
     let Some(g) = prep_circle_geom(clip, w, h, fc, m, hw) else {
@@ -583,7 +486,41 @@ fn stroke_fast_circle_lut32(
     };
     let r_inner = (g.tr - hw).max(0.0);
     let (r_outer2, r_inner2) = (g.r_outer * g.r_outer, r_inner * r_inner);
-    let span = |s: &[Cell<u8>], r: usize, x0: i32, x1: i32| blend_cells32_lut(s, r, x0, x1, lut);
+    let span = |s: &[Cell<u8>], r: usize, x0: i32, x1: i32| blend_cells32_fast255(s, r, x0, x1, fb);
+    if g.unclipped_x {
+        stroke_circle_rows_32::<true>(
+            store, g.py0, g.py1, g.stride, r_outer2, r_inner2, g.tcx_m, g.dy, g.bx0_f, g.bx1_f,
+            span,
+        )
+    } else {
+        stroke_circle_rows_32::<false>(
+            store, g.py0, g.py1, g.stride, r_outer2, r_inner2, g.tcx_m, g.dy, g.bx0_f, g.bx1_f,
+            span,
+        )
+    }
+}
+
+/// Aligned 32-bit translucent circular ring stroke using the 1 KB `BlendLut` on `NativeC2dState`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn stroke_fast_circle_blend_lut(
+    store: &[Cell<u8>],
+    clip: &C2dClip,
+    w: i32,
+    h: i32,
+    fc: FastCircle,
+    m: [f64; 6],
+    lw: f64,
+    lut: &BlendLut,
+) -> bool {
+    let hw = lw.max(1.0) * 0.5;
+    let Some(g) = prep_circle_geom(clip, w, h, fc, m, hw) else {
+        return false;
+    };
+    let r_inner = (g.tr - hw).max(0.0);
+    let (r_outer2, r_inner2) = (g.r_outer * g.r_outer, r_inner * r_inner);
+    let span =
+        |s: &[Cell<u8>], r: usize, x0: i32, x1: i32| blend_cells32_blend_lut(s, r, x0, x1, lut);
     if g.unclipped_x {
         stroke_circle_rows_32::<true>(
             store, g.py0, g.py1, g.stride, r_outer2, r_inner2, g.tcx_m, g.dy, g.bx0_f, g.bx1_f,
@@ -985,9 +922,16 @@ pub(super) fn fill_native_path_into(
             return fill_fast_circle(store, &ns.clip, w, h, fc, m, BlendStyleRef::Opaque(rgba));
         }
         if is_aligned_full_buf(store, w, h) {
-            return with_lut32(rgba, ga, |lut| {
-                fill_fast_circle_lut32(store, &ns.clip, w, h, fc, m, lut)
-            });
+            if ga >= 1.0 {
+                let fb = FastBlend255::from_rgba_opaque_ga(rgba);
+                return fill_fast_circle_fast255(store, &ns.clip, w, h, fc, m, &fb);
+            }
+            let entry = resolve_cached_blend_entry(&mut ns.cached_fill_lut, rgba, ga);
+            return if let Some(fb) = &entry.fast255 {
+                fill_fast_circle_fast255(store, &ns.clip, w, h, fc, m, fb)
+            } else {
+                fill_fast_circle_blend_lut(store, &ns.clip, w, h, fc, m, &entry.lut)
+            };
         }
         let style = resolve_cached_blend(&mut ns.cached_fill_lut, rgba, ga);
         return fill_fast_circle(store, &ns.clip, w, h, fc, m, style);
@@ -1049,9 +993,16 @@ pub(super) fn stroke_native_path_into(
             );
         }
         if is_aligned_full_buf(store, w, h) {
-            return with_lut32(rgba, ga, |lut| {
-                stroke_fast_circle_lut32(store, &ns.clip, w, h, fc, m, lw, lut)
-            });
+            if ga >= 1.0 {
+                let fb = FastBlend255::from_rgba_opaque_ga(rgba);
+                return stroke_fast_circle_fast255(store, &ns.clip, w, h, fc, m, lw, &fb);
+            }
+            let entry = resolve_cached_blend_entry(&mut ns.cached_stroke_lut, rgba, ga);
+            return if let Some(fb) = &entry.fast255 {
+                stroke_fast_circle_fast255(store, &ns.clip, w, h, fc, m, lw, fb)
+            } else {
+                stroke_fast_circle_blend_lut(store, &ns.clip, w, h, fc, m, lw, &entry.lut)
+            };
         }
         let style = resolve_cached_blend(&mut ns.cached_stroke_lut, rgba, ga);
         return stroke_fast_circle(store, &ns.clip, w, h, fc, m, lw, style);
@@ -1062,11 +1013,23 @@ pub(super) fn stroke_native_path_into(
         && is_aligned_full_buf(store, w, h)
     {
         let stride = (w as usize).saturating_mul(4);
-        return with_lut32(rgba, ga, |lut| {
+        if ga >= 1.0 {
+            let fb = FastBlend255::from_rgba_opaque_ga(rgba);
+            return stroke_subs_with(&ns.clip, w, h, m, &ns.path.subs, rad, |py, sx0, sx1| {
+                blend_cells32_fast255(store, (py as usize) * stride, sx0, sx1 + 1, &fb);
+            });
+        }
+        let entry = resolve_cached_blend_entry(&mut ns.cached_stroke_lut, rgba, ga);
+        return if let Some(fb) = &entry.fast255 {
             stroke_subs_with(&ns.clip, w, h, m, &ns.path.subs, rad, |py, sx0, sx1| {
-                blend_cells32_lut(store, (py as usize) * stride, sx0, sx1 + 1, lut);
+                blend_cells32_fast255(store, (py as usize) * stride, sx0, sx1 + 1, fb);
             })
-        });
+        } else {
+            let lut = &entry.lut;
+            stroke_subs_with(&ns.clip, w, h, m, &ns.path.subs, rad, |py, sx0, sx1| {
+                blend_cells32_blend_lut(store, (py as usize) * stride, sx0, sx1 + 1, lut);
+            })
+        };
     }
     let style = resolve_cached_blend(&mut ns.cached_stroke_lut, rgba, ga);
     if style.is_transparent() {
@@ -1103,6 +1066,24 @@ pub(super) fn fill_rect_into(
         let px1 = w.min(rx.saturating_add(rwi));
         let py0 = ry.max(0);
         let py1 = h.min(ry.saturating_add(rhi));
+        if rgba[3] > 0
+            && rgba[3] < 255
+            && ga >= 1.0
+            && !matches!(clip, C2dClip::Mask(_))
+            && is_aligned_full_buf(store, w, h)
+        {
+            return clip.rect_bounds(w, h).is_some_and(|(cx0, cy0, cx1, cy1)| {
+                blend::fill_rect_aligned_fast255(
+                    store,
+                    w,
+                    px0.max(cx0),
+                    py0.max(cy0),
+                    px1.min(cx1),
+                    py1.min(cy1),
+                    rgba,
+                )
+            });
+        }
         fill_rect_device_clipped(store, clip, w, h, px0, py0, px1, py1, ga, rgba)
     } else {
         let poly = vec![
@@ -1270,10 +1251,11 @@ pub(super) fn try_fast_stroke_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, 
         if ns.gpu_active || !ns.global_composite_default {
             return false;
         }
-        let (Some(rgba), Some(store)) = (ns.stroke_rgba, ns.backing_store.as_deref()) else {
+        let (Some(rgba), Some(store)) = (ns.stroke_rgba, ns.backing_store.take()) else {
             return false;
         };
         let Some((cx0, cy0, cx1, cy1)) = ns.clip.rect_bounds(ns.w, ns.h) else {
+            ns.backing_store = Some(store);
             return true;
         };
         let (w, h, m, ga, lw) = (ns.w, ns.h, ns.mat, ns.global_alpha, ns.line_width);
@@ -1287,19 +1269,28 @@ pub(super) fn try_fast_stroke_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, 
             tp_pt(m, x, y + rh),
         ];
         let stride = (w as usize).saturating_mul(4);
-        if !matches!(ns.clip, C2dClip::Mask(_)) && is_aligned_full_buf(store, w, h) {
+        if !matches!(ns.clip, C2dClip::Mask(_)) && is_aligned_full_buf(&store, w, h) {
             if rgba[3] == 255 && ga >= 1.0 {
                 let px32 = u32::from_ne_bytes(rgba);
                 let mut emit = |py: i32, sx0: i32, sx1: i32| {
-                    fill_cells32_opaque(store, (py as usize) * stride, sx0, sx1 + 1, px32)
+                    fill_cells32_opaque(&store, (py as usize) * stride, sx0, sx1 + 1, px32)
+                };
+                for i in 0..4 {
+                    stamp_seg_spans(cx0, cy0, cx1, cy1, pts[i], pts[(i + 1) & 3], rad, &mut emit);
+                }
+            } else if ga >= 1.0 {
+                let fb = FastBlend255::from_rgba_opaque_ga(rgba);
+                let mut emit = |py: i32, sx0: i32, sx1: i32| {
+                    blend_cells32_fast255(&store, (py as usize) * stride, sx0, sx1 + 1, &fb)
                 };
                 for i in 0..4 {
                     stamp_seg_spans(cx0, cy0, cx1, cy1, pts[i], pts[(i + 1) & 3], rad, &mut emit);
                 }
             } else {
-                with_lut32(rgba, ga, |lut| {
+                let entry = resolve_cached_blend_entry(&mut ns.cached_stroke_lut, rgba, ga);
+                if let Some(fb) = &entry.fast255 {
                     let mut emit = |py: i32, sx0: i32, sx1: i32| {
-                        blend_cells32_lut(store, (py as usize) * stride, sx0, sx1 + 1, lut)
+                        blend_cells32_fast255(&store, (py as usize) * stride, sx0, sx1 + 1, fb)
                     };
                     for i in 0..4 {
                         stamp_seg_spans(
@@ -1313,7 +1304,24 @@ pub(super) fn try_fast_stroke_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, 
                             &mut emit,
                         );
                     }
-                });
+                } else {
+                    let lut = &entry.lut;
+                    let mut emit = |py: i32, sx0: i32, sx1: i32| {
+                        blend_cells32_blend_lut(&store, (py as usize) * stride, sx0, sx1 + 1, lut)
+                    };
+                    for i in 0..4 {
+                        stamp_seg_spans(
+                            cx0,
+                            cy0,
+                            cx1,
+                            cy1,
+                            pts[i],
+                            pts[(i + 1) & 3],
+                            rad,
+                            &mut emit,
+                        );
+                    }
+                }
             }
         } else {
             let full_buf = stride > 0 && store.len() >= (h as usize).saturating_mul(stride);
@@ -1321,7 +1329,7 @@ pub(super) fn try_fast_stroke_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, 
             let cm = ns.clip.mask_slice();
             for i in 0..4 {
                 stamp_seg_prepared(
-                    store,
+                    &store,
                     cm,
                     w,
                     h,
@@ -1338,6 +1346,7 @@ pub(super) fn try_fast_stroke_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, 
                 );
             }
         }
+        ns.backing_store = Some(store);
         ns.bump_dirty();
         true
     })
@@ -1373,11 +1382,11 @@ pub(super) fn try_fast_clear_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, r
 /// removal automatically reclaims every unpaired `save()` snapshot with zero leak.
 pub(crate) struct NativeStyleSnap {
     pub(super) depth: usize,
-    pub(super) fill_str: String,
+    pub(super) fill_str: ColorStr,
     pub(super) fill_rgba: Option<[u8; 4]>,
     pub(super) last_fill_rgba: [u8; 4],
     pub(super) fill_is_obj: bool,
-    pub(super) stroke_str: String,
+    pub(super) stroke_str: ColorStr,
     pub(super) stroke_rgba: Option<[u8; 4]>,
     pub(super) last_stroke_rgba: [u8; 4],
     pub(super) stroke_is_obj: bool,
@@ -1385,6 +1394,8 @@ pub(crate) struct NativeStyleSnap {
     pub(super) line_width: f64,
     pub(super) global_composite_op: &'static str,
     pub(super) global_composite_default: bool,
+    pub(super) text_align: &'static str,
+    pub(super) text_baseline: &'static str,
 }
 
 #[inline]
@@ -1392,7 +1403,7 @@ pub(super) fn push_native_style_snap(ns: &mut NativeC2dState, depth: usize) {
     let entry = NativeStyleSnap {
         depth,
         fill_str: if ns.fill_is_obj {
-            String::new()
+            ColorStr::from_str("")
         } else {
             ns.last_fill_str.clone()
         },
@@ -1400,7 +1411,7 @@ pub(super) fn push_native_style_snap(ns: &mut NativeC2dState, depth: usize) {
         last_fill_rgba: ns.last_fill_rgba,
         fill_is_obj: ns.fill_is_obj,
         stroke_str: if ns.stroke_is_obj {
-            String::new()
+            ColorStr::from_str("")
         } else {
             ns.last_stroke_str.clone()
         },
@@ -1411,6 +1422,8 @@ pub(super) fn push_native_style_snap(ns: &mut NativeC2dState, depth: usize) {
         line_width: ns.line_width,
         global_composite_op: ns.global_composite_op,
         global_composite_default: ns.global_composite_default,
+        text_align: ns.text_align,
+        text_baseline: ns.text_baseline,
     };
     let v = &mut ns.style_stack;
     if depth == 1 || v.last().is_some_and(|last| last.depth >= depth) {
@@ -1419,11 +1432,13 @@ pub(super) fn push_native_style_snap(ns: &mut NativeC2dState, depth: usize) {
     v.push(entry);
 }
 
+/// Restore the native style snapshot for `expected_depth`.
+/// Returns `Some((fill_was_obj, stroke_was_obj, fill_changed, stroke_changed))`.
 #[inline]
 pub(super) fn pop_restore_native_style_snap(
     ns: &mut NativeC2dState,
     expected_depth: usize,
-) -> Option<(bool, bool)> {
+) -> Option<(bool, bool, bool, bool)> {
     let ss = if ns
         .style_stack
         .last()
@@ -1437,19 +1452,34 @@ pub(super) fn pop_restore_native_style_snap(
     ns.line_width = ss.line_width;
     ns.global_composite_op = ss.global_composite_op;
     ns.global_composite_default = ss.global_composite_default;
-    if !ss.fill_is_obj {
+    ns.text_align = ss.text_align;
+    ns.text_baseline = ss.text_baseline;
+    let fill_changed = if !ss.fill_is_obj {
+        let changed = ns.fill_is_obj || ns.last_fill_str.as_str() != ss.fill_str.as_str();
         ns.fill_is_obj = false;
         ns.fill_rgba = ss.fill_rgba;
         ns.last_fill_rgba = ss.last_fill_rgba;
         ns.last_fill_str = ss.fill_str;
-    }
-    if !ss.stroke_is_obj {
+        changed
+    } else {
+        true
+    };
+    let stroke_changed = if !ss.stroke_is_obj {
+        let changed = ns.stroke_is_obj || ns.last_stroke_str.as_str() != ss.stroke_str.as_str();
         ns.stroke_is_obj = false;
         ns.stroke_rgba = ss.stroke_rgba;
         ns.last_stroke_rgba = ss.last_stroke_rgba;
         ns.last_stroke_str = ss.stroke_str;
-    }
-    Some((ss.fill_is_obj, ss.stroke_is_obj))
+        changed
+    } else {
+        true
+    };
+    Some((
+        ss.fill_is_obj,
+        ss.stroke_is_obj,
+        fill_changed,
+        stroke_changed,
+    ))
 }
 
 #[cfg(test)]
@@ -2094,26 +2124,48 @@ mod tests {
                 };
                 let style = BlendStyle::new(rgba, ga);
 
+                let mut fill_cache = None;
+                let mut stroke_cache = None;
                 let b_lut_fill = init_grad();
                 let b_ref_fill = init_grad();
-                let t1 = with_lut32(rgba, ga, |lut| {
-                    fill_fast_circle_lut32(&b_lut_fill, clip, w, h, fc, id, lut)
-                });
+                let t1 = if ga >= 1.0 {
+                    let fb = FastBlend255::from_rgba_opaque_ga(rgba);
+                    fill_fast_circle_fast255(&b_lut_fill, clip, w, h, fc, id, &fb)
+                } else {
+                    let e = resolve_cached_blend_entry(&mut fill_cache, rgba, ga);
+                    if let Some(fb) = &e.fast255 {
+                        fill_fast_circle_fast255(&b_lut_fill, clip, w, h, fc, id, fb)
+                    } else {
+                        fill_fast_circle_blend_lut(&b_lut_fill, clip, w, h, fc, id, &e.lut)
+                    }
+                };
                 let t2 = fill_fast_circle(&b_ref_fill, clip, w, h, fc, id, style.as_ref());
                 assert_eq!(t1, t2);
-                assert_eq!(snap(&b_lut_fill), snap(&b_ref_fill), "fill lut32 mismatch");
+                assert_eq!(
+                    snap(&b_lut_fill),
+                    snap(&b_ref_fill),
+                    "fill fast255/lut mismatch"
+                );
 
                 let b_lut_stroke = init_grad();
                 let b_ref_stroke = init_grad();
-                let s1 = with_lut32(rgba, ga, |lut| {
-                    stroke_fast_circle_lut32(&b_lut_stroke, clip, w, h, fc, id, lw, lut)
-                });
+                let s1 = if ga >= 1.0 {
+                    let fb = FastBlend255::from_rgba_opaque_ga(rgba);
+                    stroke_fast_circle_fast255(&b_lut_stroke, clip, w, h, fc, id, lw, &fb)
+                } else {
+                    let e = resolve_cached_blend_entry(&mut stroke_cache, rgba, ga);
+                    if let Some(fb) = &e.fast255 {
+                        stroke_fast_circle_fast255(&b_lut_stroke, clip, w, h, fc, id, lw, fb)
+                    } else {
+                        stroke_fast_circle_blend_lut(&b_lut_stroke, clip, w, h, fc, id, lw, &e.lut)
+                    }
+                };
                 let s2 = stroke_fast_circle(&b_ref_stroke, clip, w, h, fc, id, lw, style.as_ref());
                 assert_eq!(s1, s2);
                 assert_eq!(
                     snap(&b_lut_stroke),
                     snap(&b_ref_stroke),
-                    "stroke lut32 mismatch"
+                    "stroke fast255/lut mismatch"
                 );
             }
         }
@@ -2207,6 +2259,167 @@ mod tests {
             assert_eq!(with_c2d_native(id2, |ns| ns.style_stack.len()), Some(0));
             remove_c2d_native_batch(&[id2]);
             assert!(with_c2d_native(id2, |_| ()).is_none());
+        });
+    }
+
+    #[test]
+    fn fast_blend255_neon_and_swar_match_blend_style_all_span_lengths() {
+        let cases: [([u8; 4], f64); 7] = [
+            ([255, 99, 132, 128], 1.0),
+            ([54, 162, 235, 1], 1.0),
+            ([17, 240, 88, 254], 1.0),
+            ([200, 100, 50, 180], 0.5),
+            ([255, 99, 132, 255], 0.65),
+            ([12, 34, 56, 200], 0.35),
+            ([250, 125, 0, 170], 0.75),
+        ];
+        let mut cache = None;
+        for (rgba, ga) in cases {
+            let style = BlendStyle::new(rgba, ga);
+            let entry = resolve_cached_blend_entry(&mut cache, rgba, ga);
+            if ga >= 1.0 && (1..=254).contains(&rgba[3]) {
+                let fb = FastBlend255::from_rgba_opaque_ga(rgba);
+                for seed in 0..256u32 {
+                    let px = [
+                        seed as u8,
+                        seed.wrapping_mul(3) as u8,
+                        seed.wrapping_mul(7).wrapping_add(11) as u8,
+                        255u8.wrapping_sub(seed as u8),
+                    ];
+                    let got_swar = fb.blend_u32_swar(u32::from_ne_bytes(px)).to_ne_bytes();
+                    let ref_cell: Vec<Cell<u8>> = px.iter().map(|&b| Cell::new(b)).collect();
+                    style.as_ref().fill_slice_unchecked(&ref_cell);
+                    assert_eq!(got_swar, snap(&ref_cell).as_slice(), "swar rgba={rgba:?}");
+                }
+            }
+            for span_len in [0i32, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17] {
+                let w = 24;
+                let mk = || -> Vec<Cell<u8>> {
+                    (0..(w * 4) as usize)
+                        .map(|i| Cell::new(((i * 37 + 13) & 255) as u8))
+                        .collect()
+                };
+                let b_fast = mk();
+                let b_ref = mk();
+                let x0 = 3;
+                let x1 = x0 + span_len;
+                if ga >= 1.0 && (1..=254).contains(&rgba[3]) {
+                    let fb = FastBlend255::from_rgba_opaque_ga(rgba);
+                    blend_cells32_fast255(&b_fast, 0, x0, x1, &fb);
+                } else if let Some(fb) = &entry.fast255 {
+                    blend_cells32_fast255(&b_fast, 0, x0, x1, fb);
+                } else {
+                    blend_cells32_blend_lut(&b_fast, 0, x0, x1, &entry.lut);
+                }
+                style.fill_span_unclipped(&b_ref, w, 1, 0, x0, x1);
+                assert_eq!(
+                    snap(&b_fast),
+                    snap(&b_ref),
+                    "span_len={span_len} rgba={rgba:?} ga={ga}"
+                );
+            }
+            if ga >= 1.0 && (1..=254).contains(&rgba[3]) {
+                let (w, h) = (19, 7);
+                let mk = || -> Vec<Cell<u8>> {
+                    (0..(w * h * 4) as usize)
+                        .map(|i| Cell::new(((i * 29 + 5) & 255) as u8))
+                        .collect()
+                };
+                let b_rect = mk();
+                let b_ref = mk();
+                blend::fill_rect_aligned_fast255(&b_rect, w, 2, 1, 15, 6, rgba);
+                for py in 1..6 {
+                    style.fill_span_unclipped(&b_ref, w, h, py, 2, 15);
+                }
+                assert_eq!(
+                    snap(&b_rect),
+                    snap(&b_ref),
+                    "fillRect fast255 rgba={rgba:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v8_hot_style_cache_text_align_baseline_and_flat_stack() {
+        use crate::webidl::canvas::canvas_api::install_canvas_api;
+        use crate::webidl::canvas::canvas2d_elem::install_canvas2d;
+        use crate::webidl::core::v8_util::priv_get_fn;
+        use diting_runtime::vm::Vm;
+
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            install_canvas2d(scope, global);
+            install_canvas_api(scope, global);
+            let get_ctx = priv_get_fn(scope, global, b"diting#g:canvasGetContext")
+                .expect("canvasGetContext installed");
+            let canvas = v8::Object::new(scope);
+            let wk = v8::String::new(scope, "width").unwrap();
+            let hk = v8::String::new(scope, "height").unwrap();
+            let _ = canvas.set(scope, wk.into(), v8::Integer::new(scope, 32).into());
+            let _ = canvas.set(scope, hk.into(), v8::Integer::new(scope, 32).into());
+            let mode = v8::String::new(scope, "2d").unwrap();
+            let ctx = get_ctx.call(scope, canvas.into(), &[mode.into()]).unwrap();
+            let ck = v8::String::new(scope, "__ctx").unwrap();
+            let _ = global.set(scope, ck.into(), ctx);
+
+            let src = v8::String::new(
+                scope,
+                r#"
+                (() => {
+                    const c = __ctx;
+                    // Repeat identical string sets hit slot-3/4 zero-TLS cache.
+                    const col = 'rgba(255, 99, 132, 0.5)';
+                    for (let i = 0; i < 8; i++) {
+                        c.fillStyle = col;
+                        c.strokeStyle = '#112233';
+                    }
+                    if (c.fillStyle !== col || c.strokeStyle !== '#112233') throw new Error('repeat');
+                    if (c.textAlign !== 'start' || c.textBaseline !== 'alphabetic') throw new Error('defaults');
+                    c.textAlign = 'center';
+                    c.textBaseline = 'middle';
+                    c.textAlign = 'bogus';
+                    c.textBaseline = 'bogus';
+                    if (c.textAlign !== 'center' || c.textBaseline !== 'middle') throw new Error('invalid ignored');
+
+                    // Nested flat-stack save/restore across color, gradient, lineCap, and text alignment.
+                    c.save();
+                    c.fillStyle = '#00ff00';
+                    c.strokeStyle = '#ff0000';
+                    c.textAlign = 'right';
+                    c.textBaseline = 'top';
+                    c.lineCap = 'round';
+                    c.save();
+                    const g = c.createLinearGradient(0, 0, 10, 10);
+                    c.fillStyle = g;
+                    if (c.fillStyle !== g) throw new Error('grad get');
+                    c.restore();
+                    if (c.fillStyle !== '#00ff00') throw new Error('inner restore fill');
+                    if (c.strokeStyle !== '#ff0000') throw new Error('inner restore stroke');
+                    if (c.textAlign !== 'right' || c.textBaseline !== 'top') throw new Error('inner restore text');
+                    if (c.lineCap !== 'round') throw new Error('inner restore lineCap');
+                    c.restore();
+                    if (c.fillStyle !== col) throw new Error('outer restore fill: ' + c.fillStyle);
+                    if (c.strokeStyle !== '#112233') throw new Error('outer restore stroke');
+                    if (c.textAlign !== 'center' || c.textBaseline !== 'middle') throw new Error('outer restore text');
+                    if (c.lineCap !== 'butt') throw new Error('outer restore lineCap default: ' + c.lineCap);
+
+                    // Reset must clear slot-3/4 cache and restore defaults.
+                    c.reset();
+                    if (c.fillStyle !== '#000000' || c.strokeStyle !== '#000000') throw new Error('reset paint');
+                    if (c.textAlign !== 'start' || c.textBaseline !== 'alphabetic') throw new Error('reset text');
+                    return 'ok';
+                })()
+                "#,
+            )
+            .unwrap();
+            let out = v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .to_rust_string_lossy(scope);
+            assert_eq!(out, "ok");
         });
     }
 }

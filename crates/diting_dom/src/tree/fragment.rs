@@ -35,6 +35,23 @@ fn register_batch_ids_cold(inner: &mut DomTreeInner, ids: &[NodeId]) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn register_batch_named_doc_items_cold(inner: &mut DomTreeInner, ids: &[NodeId]) {
+    for &id in ids {
+        if let Some(Some(n)) = inner.nodes.get(id.index())
+            && let NodeData::Element {
+                ref name,
+                ref attrs,
+                ..
+            } = n.data
+            && super::id_index::is_named_doc_item_candidate(name, attrs)
+        {
+            inner.named_doc_item_nodes.insert(id);
+        }
+    }
+}
+
 /// Sentinel index for absent relative links in [`BatchNode`].
 pub const BATCH_NONE: u32 = u32::MAX;
 
@@ -996,6 +1013,10 @@ impl DomTree {
                 let dirty_len = dirty_bits.len();
                 let fast_aux = &mut d.fast_aux;
                 let detach_dirty = super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF;
+                if target_root_rid != 0 {
+                    fast_aux.reserve_root_realms((target_child_count as usize).min(cap));
+                }
+                let mut added_realms = 0u32;
                 let mut cur = target_first_child;
                 let mut steps = 0usize;
                 while let Some(oid) = cur {
@@ -1014,13 +1035,17 @@ impl DomTree {
                     if idx < dirty_len {
                         dirty_bits[idx] |= detach_dirty;
                     }
-                    if target_root_rid != 0 {
-                        fast_aux.set_root_realm(oid, target_root_rid);
+                    if target_root_rid != 0 && fast_aux.set_root_realm_no_ref(oid, target_root_rid)
+                    {
+                        added_realms = added_realms.saturating_add(1);
                     }
                     if need_old_vec {
                         old_children.push(oid);
                     }
                     cur = next;
+                }
+                if added_realms > 0 {
+                    fast_aux.finish_root_realm_adds(target_root_rid, added_realms);
                 }
                 s
             } else {
@@ -1216,9 +1241,7 @@ impl DomTree {
                 if d.dirty_bits.len() < end {
                     d.dirty_bits.resize(end, 0);
                 }
-                for idx in start..end {
-                    ids_out.push(NodeId::from_slot(idx as u32, 0));
-                }
+                ids_out.extend((start..end).map(|idx| NodeId::from_slot(idx as u32, 0)));
             }
             take
         };
@@ -1235,16 +1258,6 @@ impl DomTree {
                 let dirty_bits = d.dirty_bits.as_mut_slice();
                 for (&id, spec) in ids[..take].iter().zip(drain.by_ref()) {
                     let slot_idx = id.index();
-                    if new_has_named_doc_item
-                        && let NodeData::Element {
-                            ref name,
-                            ref attrs,
-                            ..
-                        } = spec.data
-                        && super::id_index::is_named_doc_item_candidate(name, attrs)
-                    {
-                        d.named_doc_item_nodes.insert(id);
-                    }
                     let parent = if spec.parent == BATCH_NONE {
                         top_roots_out.push(id);
                         dirty_bits[slot_idx] = root_dirty;
@@ -1252,48 +1265,68 @@ impl DomTree {
                     } else {
                         ids.get(spec.parent as usize).copied()
                     };
-                    arena_nodes[slot_idx] = Some(Node {
-                        parent,
-                        first_child: ids.get(spec.first_child as usize).copied(),
-                        last_child: ids.get(spec.last_child as usize).copied(),
-                        prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
-                        next_sibling: ids.get(spec.next_sibling as usize).copied(),
-                        child_count: spec.child_count,
-                        data: spec.data,
-                    });
+                    let (first_child, last_child) = if spec.first_child == BATCH_NONE {
+                        (None, None)
+                    } else {
+                        (
+                            ids.get(spec.first_child as usize).copied(),
+                            ids.get(spec.last_child as usize).copied(),
+                        )
+                    };
+                    let slot = &mut arena_nodes[slot_idx];
+                    debug_assert!(slot.is_none(), "free_list popped non-empty arena slot");
+                    // SAFETY: Every slot popped from `free_list` was cleared to `None` before
+                    // pushing (`mutate.rs` / `bulk_free.rs`), so overwriting skips ~160-byte
+                    // `Option<Node>` drop-discriminant checks on every reused slot.
+                    unsafe {
+                        std::ptr::write(
+                            slot,
+                            Some(Node {
+                                parent,
+                                first_child,
+                                last_child,
+                                prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
+                                next_sibling: ids.get(spec.next_sibling as usize).copied(),
+                                child_count: spec.child_count,
+                                data: spec.data,
+                            }),
+                        );
+                    }
                 }
             }
             if take < n {
                 let dirty_bits = d.dirty_bits.as_mut_slice();
-                for (&id, spec) in ids[take..].iter().zip(drain) {
-                    if new_has_named_doc_item
-                        && let NodeData::Element {
-                            ref name,
-                            ref attrs,
-                            ..
-                        } = spec.data
-                        && super::id_index::is_named_doc_item_candidate(name, attrs)
-                    {
-                        d.named_doc_item_nodes.insert(id);
-                    }
-                    let parent = if spec.parent == BATCH_NONE {
-                        top_roots_out.push(id);
-                        dirty_bits[id.index()] = root_dirty;
-                        Some(target)
-                    } else {
-                        ids.get(spec.parent as usize).copied()
-                    };
-                    d.nodes.push(Some(Node {
-                        parent,
-                        first_child: ids.get(spec.first_child as usize).copied(),
-                        last_child: ids.get(spec.last_child as usize).copied(),
-                        prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
-                        next_sibling: ids.get(spec.next_sibling as usize).copied(),
-                        child_count: spec.child_count,
-                        data: spec.data,
+                d.nodes
+                    .extend(ids[take..].iter().zip(drain).map(|(&id, spec)| {
+                        let parent = if spec.parent == BATCH_NONE {
+                            top_roots_out.push(id);
+                            dirty_bits[id.index()] = root_dirty;
+                            Some(target)
+                        } else {
+                            ids.get(spec.parent as usize).copied()
+                        };
+                        let (first_child, last_child) = if spec.first_child == BATCH_NONE {
+                            (None, None)
+                        } else {
+                            (
+                                ids.get(spec.first_child as usize).copied(),
+                                ids.get(spec.last_child as usize).copied(),
+                            )
+                        };
+                        Some(Node {
+                            parent,
+                            first_child,
+                            last_child,
+                            prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
+                            next_sibling: ids.get(spec.next_sibling as usize).copied(),
+                            child_count: spec.child_count,
+                            data: spec.data,
+                        })
                     }));
-                }
             }
+        }
+        if new_has_named_doc_item {
+            register_batch_named_doc_items_cold(&mut inner, ids_out);
         }
         if new_has_id {
             register_batch_ids_cold(&mut inner, ids_out);
@@ -2119,6 +2152,76 @@ mod tests {
             within_after.hits.get(&0).is_none_or(Vec::is_empty),
             "deleted children must be evicted from warm connected within_match_cache, got {:?}",
             within_after.hits.get(&0)
+        );
+    }
+
+    #[test]
+    fn bulk_free_plain_fast_path_handles_canvas_ids_focus_and_batched_realms() {
+        let tree = parse_html("<html><body><div id='keep'></div></body></html>");
+        let keep = tree.get_element_by_id("keep").unwrap();
+        let iframe_root = make_el(&tree, "html", &[]);
+        let ul = make_el(&tree, "ul", &[]);
+        tree.append_child(iframe_root, ul);
+        tree.set_subdoc_root(iframe_root, true);
+        tree.stamp_subtree_realm(iframe_root, 7, true);
+        assert_eq!(tree.read_view().realm_ref_count(7), 1);
+
+        // Build 3 detached roots: one with id + canvas, one with focused child, one leaf.
+        let r1 = make_el(&tree, "li", &[("id", "dead-id")]);
+        let cnv = make_el(&tree, "canvas", &[]);
+        tree.append_child(r1, cnv);
+        let r2 = make_el(&tree, "li", &[]);
+        let focused = make_el(&tree, "input", &[]);
+        tree.append_child(r2, focused);
+        let r3 = make_el(&tree, "span", &[]);
+        tree.append_child(ul, r1);
+        tree.append_child(ul, r2);
+        tree.append_child(ul, r3);
+        tree.inner.borrow_mut().focused_node = Some(focused);
+
+        // Detach all 3 via fused replace (stamps realm 7 on all 3 roots in batch).
+        let mut specs = vec![BatchNode {
+            parent: BATCH_NONE,
+            first_child: BATCH_NONE,
+            last_child: BATCH_NONE,
+            prev_sibling: BATCH_NONE,
+            next_sibling: BATCH_NONE,
+            child_count: 0,
+            data: NodeData::Text {
+                contents: "new".into(),
+            },
+        }];
+        let mut ids = Vec::new();
+        let mut roots = Vec::new();
+        assert!(tree.materialize_and_replace_children_fast(
+            ul,
+            &mut specs,
+            &mut ids,
+            &mut roots,
+            0,
+            false,
+            false,
+            true,
+            Some((0, 0, false)),
+        ));
+        assert_eq!(tree.read_view().realm_ref_count(7), 4);
+
+        let (freed, freed_canvas) = tree.free_detached_subtrees_bulk_stats(&[r1, r2, r3]);
+        assert!(freed);
+        assert!(freed_canvas);
+        assert!(tree.get_node(r1).is_none());
+        assert!(tree.get_node(cnv).is_none());
+        assert!(tree.get_node(r2).is_none());
+        assert!(tree.get_node(focused).is_none());
+        assert!(tree.get_node(r3).is_none());
+        assert_eq!(tree.get_element_by_id("keep"), Some(keep));
+        assert_eq!(tree.get_element_by_id("dead-id"), None);
+        assert!(tree.inner.borrow().focused_node.is_none());
+        // Batched removal drops all 3 detached root realm refs and restores single_root_realm.
+        assert_eq!(tree.read_view().realm_ref_count(7), 1);
+        assert_eq!(
+            tree.inner.borrow().fast_aux.single_root_realm,
+            Some((iframe_root, 7))
         );
     }
 }

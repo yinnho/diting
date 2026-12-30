@@ -116,6 +116,18 @@ pub(super) fn pack_hc_aligned(
         | nid_bits
 }
 
+/// Fast reader for interceptor callbacks (`args.holder()`) where V8 guarantees
+/// `holder` is an instance of `live_hc_template` (`HC_PACKED_FIELD_COUNT == 8`),
+/// saving `v8__Object__InternalFieldCount` FFI on every indexed/named read.
+#[inline(always)]
+fn read_hc_holder_packed_field(holder: Local<'_, v8::Object>) -> Option<usize> {
+    debug_assert_eq!(holder.internal_field_count(), HC_PACKED_FIELD_COUNT);
+    // SAFETY: `holder` is exclusively an instance created by `live_hc_template`
+    // (`HC_PACKED_FIELD_COUNT == 8`) whose slot 1 is initialized with `DOM_PTR_TAG`.
+    let packed = unsafe { holder.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
+    ((packed >> 45) == HC_PACKED_MAGIC).then_some(packed)
+}
+
 #[inline(always)]
 fn read_hc_packed_field(obj: Local<'_, v8::Object>) -> Option<usize> {
     if obj.internal_field_count() != HC_PACKED_FIELD_COUNT {
@@ -760,10 +772,11 @@ fn hc_idx_lookup_or_wrap_fast<'s>(
     {
         return None;
     }
-    let cached = tbl.borrow().last_hc_owner.get();
-    let (root_nid, root_rid) = if cached.0 == dom_ep && cached.1 == owner_nid {
-        (cached.2, cached.3)
-    } else {
+    let Some(nid) = nid_opt else {
+        let cached = tbl.borrow().last_hc_owner.get();
+        if cached.0 == dom_ep && cached.1 == owner_nid {
+            return Some(None);
+        }
         let rv = dom.read_view();
         let doc_nid = rv.document().raw() as i32;
         let root_nid = crate::dom_wrapper::dom_subtree_root_in_view(
@@ -779,13 +792,44 @@ fn hc_idx_lookup_or_wrap_fast<'s>(
         tbl.borrow()
             .last_hc_owner
             .set((dom_ep, owner_nid, root_nid, root_rid));
-        (root_nid, root_rid)
-    };
-    let Some(nid) = nid_opt else {
         return Some(None);
     };
-    if let Some(hit) = crate::dom_wrapper::wrapper_get_from_tbl(scope, tbl, nid) {
-        return Some(Some(hit.into()));
+    let (root_nid, root_rid, hit_res) = {
+        let t = tbl.borrow();
+        let cached = t.last_hc_owner.get();
+        if cached.0 == dom_ep && cached.1 == owner_nid {
+            (cached.2, cached.3, Some(t.get_ref(scope, nid)))
+        } else {
+            (-1, 0, None)
+        }
+    };
+    let (root_nid, root_rid, hit_res) = if let Some(hr) = hit_res {
+        (root_nid, root_rid, hr)
+    } else {
+        let rv = dom.read_view();
+        let doc_nid = rv.document().raw() as i32;
+        let root_nid = crate::dom_wrapper::dom_subtree_root_in_view(
+            &rv,
+            owner_nid,
+            rv.has_shadow_roots(),
+            rv.has_template_hosts(),
+        );
+        if root_nid == doc_nid {
+            return None;
+        }
+        let root_rid = rv.root_default_realm(diting_dom::NodeId::new(root_nid as u32));
+        let t = tbl.borrow();
+        t.last_hc_owner.set((dom_ep, owner_nid, root_nid, root_rid));
+        (root_nid, root_rid, t.get_ref(scope, nid))
+    };
+    match hit_res {
+        Ok(Some(hit)) => return Some(Some(hit.into())),
+        Ok(None) => {}
+        Err(()) => {
+            if let Some(hit) = tbl.borrow_mut().get(scope, nid) {
+                return Some(Some(hit.into()));
+            }
+        }
     }
     let rv = dom.read_view();
     let id = diting_dom::NodeId::new(nid as u32);
@@ -822,7 +866,32 @@ fn hc_idx_fast_single_hop<'s>(
     if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(slot4) {
         return hc_idx_lookup_or_wrap_fast(scope, fast_nid, lazy_ab_nid_at(ab, index), s_dom, s_js);
     }
-    try_hc_idx_fast(scope, holder, packed, index)
+    if let Ok(arr) = Local::<v8::Array>::try_from(slot4) {
+        let fp = crate::dom_wrapper::fast_ptrs_from_iso(scope)?;
+        if fp.has_membrane() {
+            return None;
+        }
+        let st_ptr = fp.realm_state.get();
+        if st_ptr.is_null() {
+            return None;
+        }
+        let st = unsafe { &*st_ptr };
+        let dom_g = st.dom_tree.borrow();
+        let dd = crate::dom_direct::DirectDom(dom_g.as_ref()?);
+        if pack_cache_ep(dd.dom_mutation_epoch()) != s_dom
+            || pack_cache_ep(st.dom_core.borrow().mutation_epoch()) != s_js
+            || dd.is_connected(fast_nid)
+        {
+            return None;
+        }
+        drop(dom_g);
+        return Some(
+            (index < arr.length())
+                .then(|| arr.get_index(scope, index))
+                .flatten(),
+        );
+    }
+    None
 }
 
 fn hc_idx_getter(
@@ -833,7 +902,7 @@ fn hc_idx_getter(
 ) -> v8::Intercepted {
     diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
         let holder = args.holder();
-        let Some(packed) = read_hc_packed_field(holder) else {
+        let Some(packed) = read_hc_holder_packed_field(holder) else {
             return v8::Intercepted::kNo;
         };
         let fast_res = if (packed & HC_SIMPLE_FAST_BIT) != 0 {
@@ -881,7 +950,7 @@ fn hc_idx_query(
 ) -> v8::Intercepted {
     diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
         let holder = args.holder();
-        let Some(packed) = read_hc_packed_field(holder) else {
+        let Some(packed) = read_hc_holder_packed_field(holder) else {
             return v8::Intercepted::kNo;
         };
         let len = if (packed & HC_SIMPLE_FAST_BIT) != 0

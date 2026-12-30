@@ -11,6 +11,11 @@ use super::canvas_font::PRIV_C2D_FONT;
 pub(crate) use super::canvas2d_blit::{
     c2d_blit_rgba_tile, c2d_blit_rgba_u8_tile, c2d_draw_image_blit, c2d_put_image_data,
 };
+pub(crate) use super::canvas2d_circle::blend::{
+    BlendLut, BlendStyle, BlendStyleRef, CachedBlendLut, resolve_cached_blend,
+    resolve_cached_blend_entry,
+};
+use super::canvas2d_circle::blend::{ColorParseCache, ColorStr, fill_opaque_slice};
 use super::canvas2d_circle::{FastCircle, NativeStyleSnap, is_full_circle_arc};
 use super::canvas2d_clip::C2dClip;
 use super::canvas2d_elem::parse_css_color;
@@ -72,11 +77,11 @@ pub(crate) struct NativeC2dState {
     pub(crate) p2d_deferred: bool,
     pub(crate) dirty_gen: u64,
     pub(crate) flushed_gen: u64,
-    pub(crate) last_fill_str: String,
+    pub(crate) last_fill_str: ColorStr,
     pub(crate) last_fill_rgba: [u8; 4],
     pub(crate) fill_rgba: Option<[u8; 4]>,
     pub(crate) fill_is_obj: bool,
-    pub(crate) last_stroke_str: String,
+    pub(crate) last_stroke_str: ColorStr,
     pub(crate) last_stroke_rgba: [u8; 4],
     pub(crate) stroke_rgba: Option<[u8; 4]>,
     pub(crate) stroke_is_obj: bool,
@@ -84,6 +89,8 @@ pub(crate) struct NativeC2dState {
     pub(crate) line_width: f64,
     pub(crate) global_composite_op: &'static str,
     pub(crate) global_composite_default: bool,
+    pub(crate) text_align: &'static str,
+    pub(crate) text_baseline: &'static str,
     pub(crate) has_line_dash: bool,
     pub(crate) has_line_dash_stack: Vec<bool>,
     pub(crate) style_stack: Vec<NativeStyleSnap>,
@@ -119,11 +126,11 @@ impl NativeC2dState {
             p2d_deferred: false,
             dirty_gen: 1,
             flushed_gen: 0,
-            last_fill_str: "#000000".to_string(),
+            last_fill_str: ColorStr::from_str("#000000"),
             last_fill_rgba: [0, 0, 0, 255],
             fill_rgba: Some([0, 0, 0, 255]),
             fill_is_obj: false,
-            last_stroke_str: "#000000".to_string(),
+            last_stroke_str: ColorStr::from_str("#000000"),
             last_stroke_rgba: [0, 0, 0, 255],
             stroke_rgba: Some([0, 0, 0, 255]),
             stroke_is_obj: false,
@@ -131,6 +138,8 @@ impl NativeC2dState {
             line_width: 1.0,
             global_composite_op: "source-over",
             global_composite_default: true,
+            text_align: "start",
+            text_baseline: "alphabetic",
             has_line_dash: false,
             has_line_dash_stack: Vec::new(),
             style_stack: Vec::new(),
@@ -211,6 +220,7 @@ struct C2dNativeTable {
     last_idx: Cell<usize>,
     entries: Vec<(u64, NativeC2dState)>,
     index: HashMap<u64, usize>,
+    color_cache: ColorParseCache,
 }
 
 impl C2dNativeTable {
@@ -474,13 +484,11 @@ pub(crate) fn reset_c2d_native(id: u64) {
         ns.path.clear();
         ns.fast_circle = None;
         ns.p2d_deferred = false;
-        ns.last_fill_str.clear();
-        ns.last_fill_str.push_str("#000000");
+        ns.last_fill_str.set_str("#000000");
         ns.last_fill_rgba = [0, 0, 0, 255];
         ns.fill_rgba = Some([0, 0, 0, 255]);
         ns.fill_is_obj = false;
-        ns.last_stroke_str.clear();
-        ns.last_stroke_str.push_str("#000000");
+        ns.last_stroke_str.set_str("#000000");
         ns.last_stroke_rgba = [0, 0, 0, 255];
         ns.stroke_rgba = Some([0, 0, 0, 255]);
         ns.stroke_is_obj = false;
@@ -488,6 +496,8 @@ pub(crate) fn reset_c2d_native(id: u64) {
         ns.line_width = 1.0;
         ns.global_composite_op = "source-over";
         ns.global_composite_default = true;
+        ns.text_align = "start";
+        ns.text_baseline = "alphabetic";
         ns.has_line_dash = false;
         ns.has_line_dash_stack.clear();
         ns.style_stack.clear();
@@ -504,20 +514,80 @@ pub(crate) fn bump_c2d_attr_ver(scope: &mut v8::PinScope<'_, '_>, ctx: Local<'_,
     }
 }
 
+/// Single-TLS paint style setter: checks unchanged `last_*_str`, parses via the
+/// table-embedded `ColorParseCache`, and returns `true` when the style changed.
 #[inline]
-pub(crate) fn parse_color_cached_fill(id: u64, raw: &str) -> [u8; 4] {
+pub(crate) fn set_c2d_paint_str_by_id(id: u64, is_fill: bool, raw: &str) -> bool {
+    C2D_NATIVE.with(|map| {
+        let mut tbl = map.borrow_mut();
+        let idx = if tbl.last_id.get() == id {
+            tbl.last_idx.get()
+        } else if let Some(&i) = tbl.index.get(&id) {
+            tbl.last_id.set(id);
+            tbl.last_idx.set(i);
+            i
+        } else {
+            return false;
+        };
+        let Some((_, ns)) = tbl.entries.get_mut(idx) else {
+            return false;
+        };
+        if is_fill {
+            if !ns.fill_is_obj && ns.fill_rgba.is_some() && ns.last_fill_str.as_str() == raw {
+                return false;
+            }
+        } else if !ns.stroke_is_obj
+            && ns.stroke_rgba.is_some()
+            && ns.last_stroke_str.as_str() == raw
+        {
+            return false;
+        }
+        let rgba = tbl.color_cache.parse(raw);
+        let ns = &mut tbl.entries[idx].1;
+        if is_fill {
+            ns.last_fill_str.set_str(raw);
+            ns.last_fill_rgba = rgba;
+            ns.fill_rgba = Some(rgba);
+            ns.fill_is_obj = false;
+        } else {
+            ns.last_stroke_str.set_str(raw);
+            ns.last_stroke_rgba = rgba;
+            ns.stroke_rgba = Some(rgba);
+            ns.stroke_is_obj = false;
+        }
+        true
+    })
+}
+
+#[inline]
+fn parse_color_cached_slot(id: u64, is_fill: bool, raw: &str) -> [u8; 4] {
     if raw.is_empty() {
         return [0, 0, 0, 255];
     }
     C2D_NATIVE.with(|map| {
-        if let Some(ns) = map.borrow_mut().get_mut(id) {
-            if ns.last_fill_str == raw {
+        let mut tbl = map.borrow_mut();
+        if let Some(&idx) = (tbl.last_id.get() == id)
+            .then_some(tbl.last_idx.get())
+            .as_ref()
+            .or_else(|| tbl.index.get(&id))
+            && idx < tbl.entries.len()
+        {
+            let ns = &tbl.entries[idx].1;
+            if is_fill && ns.last_fill_str.as_str() == raw {
                 return ns.last_fill_rgba;
             }
-            let rgba = parse_css_color(raw);
-            ns.last_fill_str.clear();
-            ns.last_fill_str.push_str(raw);
-            ns.last_fill_rgba = rgba;
+            if !is_fill && ns.last_stroke_str.as_str() == raw {
+                return ns.last_stroke_rgba;
+            }
+            let rgba = tbl.color_cache.parse(raw);
+            let ns = &mut tbl.entries[idx].1;
+            if is_fill {
+                ns.last_fill_str.set_str(raw);
+                ns.last_fill_rgba = rgba;
+            } else {
+                ns.last_stroke_str.set_str(raw);
+                ns.last_stroke_rgba = rgba;
+            }
             return rgba;
         }
         parse_css_color(raw)
@@ -525,23 +595,13 @@ pub(crate) fn parse_color_cached_fill(id: u64, raw: &str) -> [u8; 4] {
 }
 
 #[inline]
+pub(crate) fn parse_color_cached_fill(id: u64, raw: &str) -> [u8; 4] {
+    parse_color_cached_slot(id, true, raw)
+}
+
+#[inline]
 pub(crate) fn parse_color_cached_stroke(id: u64, raw: &str) -> [u8; 4] {
-    if raw.is_empty() {
-        return [0, 0, 0, 255];
-    }
-    C2D_NATIVE.with(|map| {
-        if let Some(ns) = map.borrow_mut().get_mut(id) {
-            if ns.last_stroke_str == raw {
-                return ns.last_stroke_rgba;
-            }
-            let rgba = parse_css_color(raw);
-            ns.last_stroke_str.clear();
-            ns.last_stroke_str.push_str(raw);
-            ns.last_stroke_rgba = rgba;
-            return rgba;
-        }
-        parse_css_color(raw)
-    })
+    parse_color_cached_slot(id, false, raw)
 }
 
 pub(crate) fn c2d_invalidate_font(scope: &mut v8::PinScope<'_, '_>, ctx: Local<'_, v8::Object>) {
@@ -663,9 +723,13 @@ pub(crate) fn init_c2d_state(
     super::canvas2d_gpu::init_gpu_canvas(scope, gpu_prev_st, st, c2d_id, w, h);
 
     if ctx.internal_field_count() == C2D_PACKED_FIELD_COUNT {
+        let undef = v8::undefined(scope);
         stamp_c2d_id_fast(ctx, c2d_id);
         ctx.set_internal_field(1, st.into());
         ctx.set_internal_field(2, ab.into());
+        ctx.set_internal_field(3, undef.into());
+        ctx.set_internal_field(4, undef.into());
+        ctx.set_internal_field(5, stack.into());
     }
     priv_set(scope, ctx, PRIV_C2D_ST, st.into());
     if let Some(attr_st) = priv_get_obj(scope, ctx, PRIV_C2D_ATTR) {
@@ -730,242 +794,6 @@ pub(crate) fn inv_pt(m: [f64; 6], x: f64, y: f64) -> [f64; 2] {
     ]
 }
 
-pub(crate) struct BlendLut {
-    r: [u8; 256],
-    g: [u8; 256],
-    b: [u8; 256],
-    a: [u8; 256],
-}
-
-pub(crate) struct CachedBlendLut {
-    rgba: [u8; 4],
-    ga_bits: u64,
-    lut: BlendLut,
-}
-
-/// Borrowed view of a precomputed source-over blend style (16 bytes, `Copy`).
-#[derive(Clone, Copy)]
-pub(crate) enum BlendStyleRef<'a> {
-    Transparent,
-    Opaque([u8; 4]),
-    Lut(&'a BlendLut),
-}
-
-#[allow(clippy::large_enum_variant)] // Stack-allocated once per draw call to avoid per-draw heap allocation.
-enum BlendMode {
-    Transparent,
-    Opaque([u8; 4]),
-    Lut(BlendLut),
-}
-
-/// Precomputed per-draw-call source-over blend style.
-///
-/// Built once per Canvas 2D draw call so spans and pixels skip per-pixel `f64`
-/// divisions and `js_round` calls while staying byte-for-byte identical to
-/// `c2d_set_pixel`.
-pub(crate) struct BlendStyle(BlendMode);
-
-fn compute_blend_lut(rgba: [u8; 4], global_alpha: f64) -> BlendLut {
-    let alpha = if rgba[3] == 255 {
-        global_alpha
-    } else {
-        (f64::from(rgba[3]) / 255.0) * global_alpha
-    };
-    let inv = 1.0 - alpha;
-    let sr = f64::from(rgba[0]) * alpha;
-    let sg = f64::from(rgba[1]) * alpha;
-    let sb = f64::from(rgba[2]) * alpha;
-    let sa = f64::from(rgba[3]) * alpha;
-    let mut r = [0u8; 256];
-    let mut g = [0u8; 256];
-    let mut b = [0u8; 256];
-    let mut a = [0u8; 256];
-    for d in 0..256usize {
-        let df = (d as f64) * inv;
-        r[d] = js_round(sr + df) as u8;
-        g[d] = js_round(sg + df) as u8;
-        b[d] = js_round(sb + df) as u8;
-        a[d] = js_round(sa + df).min(255.0) as u8;
-    }
-    BlendLut { r, g, b, a }
-}
-
-/// Resolve a cached [`BlendStyleRef`] for `(rgba, global_alpha)`, rebuilding the
-/// 1 KB alpha-blending LUT only when color or alpha actually changes.
-#[inline]
-pub(crate) fn resolve_cached_blend<'a>(
-    cache: &'a mut Option<Box<CachedBlendLut>>,
-    rgba: [u8; 4],
-    global_alpha: f64,
-) -> BlendStyleRef<'a> {
-    if rgba[3] == 0 || global_alpha <= 0.0 {
-        return BlendStyleRef::Transparent;
-    }
-    if rgba[3] == 255 && global_alpha >= 1.0 {
-        return BlendStyleRef::Opaque(rgba);
-    }
-    let ga_bits = global_alpha.to_bits();
-    let hit = cache
-        .as_ref()
-        .is_some_and(|c| c.rgba == rgba && c.ga_bits == ga_bits);
-    if !hit {
-        let lut = compute_blend_lut(rgba, global_alpha);
-        if let Some(slot) = cache.as_mut() {
-            slot.rgba = rgba;
-            slot.ga_bits = ga_bits;
-            slot.lut = lut;
-        } else {
-            *cache = Some(Box::new(CachedBlendLut { rgba, ga_bits, lut }));
-        }
-    }
-    BlendStyleRef::Lut(&cache.as_ref().unwrap().lut)
-}
-
-impl<'a> BlendStyleRef<'a> {
-    #[inline]
-    pub(crate) fn is_transparent(self) -> bool {
-        matches!(self, Self::Transparent)
-    }
-
-    #[inline]
-    pub(crate) fn fill_slice_unchecked(self, slice: &[Cell<u8>]) {
-        match self {
-            Self::Transparent => {}
-            Self::Opaque(rgba) => fill_opaque_slice(slice, rgba),
-            Self::Lut(BlendLut { r, g, b, a }) => {
-                for px in slice.as_chunks::<4>().0 {
-                    px[0].set(r[px[0].get() as usize]);
-                    px[1].set(g[px[1].get() as usize]);
-                    px[2].set(b[px[2].get() as usize]);
-                    px[3].set(a[px[3].get() as usize]);
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn fill_span_unclipped(
-        self,
-        buf: &[Cell<u8>],
-        w: i32,
-        h: i32,
-        py: i32,
-        px0: i32,
-        px1: i32,
-    ) -> bool {
-        if w <= 0 || h <= 0 || py < 0 || py >= h || self.is_transparent() {
-            return false;
-        }
-        let x0 = px0.max(0);
-        let x1 = px1.min(w);
-        if x0 >= x1 {
-            return false;
-        }
-        let row_off = (py as usize).saturating_mul((w as usize).saturating_mul(4));
-        let start = row_off.saturating_add((x0 as usize).saturating_mul(4));
-        let end = row_off
-            .saturating_add((x1 as usize).saturating_mul(4))
-            .min(buf.len());
-        let n_bytes = end.saturating_sub(start) & !3;
-        if n_bytes == 0 {
-            return false;
-        }
-        self.fill_slice_unchecked(&buf[start..start + n_bytes]);
-        true
-    }
-
-    #[inline]
-    pub(crate) fn set_pixel_mask(
-        self,
-        buf: &[Cell<u8>],
-        mask: &[u8],
-        w: i32,
-        h: i32,
-        x: i32,
-        y: i32,
-    ) {
-        if x < 0 || x >= w || y < 0 || y >= h {
-            return;
-        }
-        let pix = (y as usize) * (w as usize) + (x as usize);
-        if pix >= mask.len() || mask[pix] == 0 {
-            return;
-        }
-        let idx = pix * 4;
-        if idx + 3 >= buf.len() {
-            return;
-        }
-        match self {
-            Self::Transparent => {}
-            Self::Opaque([r, g, b, a]) => {
-                buf[idx].set(r);
-                buf[idx + 1].set(g);
-                buf[idx + 2].set(b);
-                buf[idx + 3].set(a);
-            }
-            Self::Lut(BlendLut { r, g, b, a }) => {
-                buf[idx].set(r[buf[idx].get() as usize]);
-                buf[idx + 1].set(g[buf[idx + 1].get() as usize]);
-                buf[idx + 2].set(b[buf[idx + 2].get() as usize]);
-                buf[idx + 3].set(a[buf[idx + 3].get() as usize]);
-            }
-        }
-    }
-}
-
-impl BlendStyle {
-    #[inline]
-    pub(crate) fn new(rgba: [u8; 4], global_alpha: f64) -> Self {
-        if rgba[3] == 0 || global_alpha <= 0.0 {
-            return Self(BlendMode::Transparent);
-        }
-        if rgba[3] == 255 && global_alpha >= 1.0 {
-            return Self(BlendMode::Opaque(rgba));
-        }
-        Self(BlendMode::Lut(compute_blend_lut(rgba, global_alpha)))
-    }
-
-    #[inline]
-    pub(crate) fn as_ref(&self) -> BlendStyleRef<'_> {
-        match &self.0 {
-            BlendMode::Transparent => BlendStyleRef::Transparent,
-            BlendMode::Opaque(rgba) => BlendStyleRef::Opaque(*rgba),
-            BlendMode::Lut(lut) => BlendStyleRef::Lut(lut),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_transparent(&self) -> bool {
-        matches!(self.0, BlendMode::Transparent)
-    }
-
-    #[inline]
-    pub(crate) fn fill_span_unclipped(
-        &self,
-        buf: &[Cell<u8>],
-        w: i32,
-        h: i32,
-        py: i32,
-        px0: i32,
-        px1: i32,
-    ) -> bool {
-        self.as_ref().fill_span_unclipped(buf, w, h, py, px0, px1)
-    }
-
-    #[inline]
-    pub(crate) fn set_pixel_mask(
-        &self,
-        buf: &[Cell<u8>],
-        mask: &[u8],
-        w: i32,
-        h: i32,
-        x: i32,
-        y: i32,
-    ) {
-        self.as_ref().set_pixel_mask(buf, mask, w, h, x, y);
-    }
-}
-
 #[inline]
 pub(crate) fn mark_c2d_dirty_native(id: u64) {
     let _ = with_c2d_native_mut(id, |ns| {
@@ -978,35 +806,6 @@ pub(crate) fn mark_c2d_dirty_native(id: u64) {
 pub(crate) fn mark_c2d_dirty(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) {
     if let Some(id) = c2d_id_of_st(scope, st) {
         mark_c2d_dirty_native(id);
-    }
-}
-
-#[inline]
-fn fill_opaque_slice(slice: &[Cell<u8>], rgba: [u8; 4]) {
-    let [r, g, b, a] = rgba;
-    if r == g && g == b && b == a {
-        // SAFETY: `slice` is a `&[Cell<u8>]` on the single-threaded V8 isolate;
-        // `Cell<u8>` has identical layout to `u8`.
-        unsafe {
-            std::ptr::write_bytes(slice.as_ptr() as *mut u8, r, slice.len());
-        }
-    } else if (slice.as_ptr() as usize) & 3 == 0 {
-        let px32 = u32::from_ne_bytes(rgba);
-        let n_pixels = slice.len() / 4;
-        // SAFETY: `slice` is 4-byte aligned with `n_pixels * 4 <= slice.len()`,
-        // and writing via `Cell<u32>` preserves interior-mutability aliasing rules.
-        let cells32 =
-            unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<Cell<u32>>(), n_pixels) };
-        for px in cells32 {
-            px.set(px32);
-        }
-    } else {
-        for px in slice.as_chunks::<4>().0 {
-            px[0].set(r);
-            px[1].set(g);
-            px[2].set(b);
-            px[3].set(a);
-        }
     }
 }
 

@@ -277,10 +277,13 @@ fn unwrap_braced_fallback(raw: &str) -> Result<(&str, bool), ()> {
 /// - Auto-closes missing `)` at EOF per CSS Syntax 3 §5.4.8.
 fn parse_var_call(rest: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
     let bytes = rest.as_bytes();
-    let mut stack: Vec<u8> = Vec::with_capacity(8);
-    stack.push(b'(');
+    let mut inline_stack = [0u8; 32];
+    inline_stack[0] = b'(';
+    let mut inline_len = 1usize;
+    let mut overflow: Vec<u8> = Vec::new();
     let mut quote: Option<u8> = None;
     let mut comma_idx: Option<usize> = None;
+    let mut saw_brace_in_name = false;
     let mut i = start + 4;
     let mut end: Option<usize> = None;
 
@@ -303,39 +306,83 @@ fn parse_var_call(rest: &str, start: usize) -> Option<(&str, Option<&str>, usize
         }
         match b {
             b'"' | b'\'' => quote = Some(b),
-            b'(' => stack.push(b'('),
-            b'[' => stack.push(b'['),
-            b'{' => stack.push(b'{'),
+            b'(' | b'[' | b'{' => {
+                if b == b'{' && comma_idx.is_none() {
+                    saw_brace_in_name = true;
+                }
+                if inline_len < inline_stack.len() && overflow.is_empty() {
+                    inline_stack[inline_len] = b;
+                    inline_len += 1;
+                } else {
+                    overflow.push(b);
+                }
+            }
             b')' => {
-                if stack.last() != Some(&b'(') {
+                let top = if !overflow.is_empty() {
+                    overflow.last().copied()
+                } else if inline_len > 0 {
+                    Some(inline_stack[inline_len - 1])
+                } else {
+                    None
+                };
+                if top != Some(b'(') {
                     return None;
                 }
-                stack.pop();
-                if stack.is_empty() {
+                if !overflow.is_empty() {
+                    overflow.pop();
+                } else {
+                    inline_len -= 1;
+                }
+                if inline_len == 0 && overflow.is_empty() {
                     end = Some(i);
                     break;
                 }
             }
             b']' => {
-                if stack.last() != Some(&b'[') {
+                let top = if !overflow.is_empty() {
+                    overflow.last().copied()
+                } else if inline_len > 0 {
+                    Some(inline_stack[inline_len - 1])
+                } else {
+                    None
+                };
+                if top != Some(b'[') {
                     return None;
                 }
-                stack.pop();
+                if !overflow.is_empty() {
+                    overflow.pop();
+                } else {
+                    inline_len -= 1;
+                }
             }
             b'}' => {
-                if stack.last() != Some(&b'{') {
+                if comma_idx.is_none() {
+                    saw_brace_in_name = true;
+                }
+                let top = if !overflow.is_empty() {
+                    overflow.last().copied()
+                } else if inline_len > 0 {
+                    Some(inline_stack[inline_len - 1])
+                } else {
+                    None
+                };
+                if top != Some(b'{') {
                     return None;
                 }
-                stack.pop();
+                if !overflow.is_empty() {
+                    overflow.pop();
+                } else {
+                    inline_len -= 1;
+                }
             }
-            b',' if stack.len() == 1 && comma_idx.is_none() => {
+            b',' if inline_len == 1 && overflow.is_empty() && comma_idx.is_none() => {
                 comma_idx = Some(i);
             }
-            b';' if stack.len() == 1 => {
+            b';' if inline_len == 1 && overflow.is_empty() => {
                 // Top-level semicolon inside var() is invalid.
                 return None;
             }
-            b'!' if stack.len() == 1 => {
+            b'!' if inline_len == 1 && overflow.is_empty() => {
                 // Top-level `!` (e.g. `!important` inside var()) is invalid.
                 return None;
             }
@@ -347,7 +394,11 @@ fn parse_var_call(rest: &str, start: usize) -> Option<(&str, Option<&str>, usize
     let (inner_end, next_offset) = match end {
         Some(pos) => (pos, pos + 1),
         None => {
-            if stack.iter().any(|&d| d == b'[' || d == b'{') {
+            if inline_stack[..inline_len]
+                .iter()
+                .chain(overflow.iter())
+                .any(|&d| d == b'[' || d == b'{')
+            {
                 return None;
             }
             (bytes.len(), bytes.len())
@@ -358,7 +409,11 @@ fn parse_var_call(rest: &str, start: usize) -> Option<(&str, Option<&str>, usize
         Some(ci) => (&rest[start + 4..ci], Some(&rest[ci + 1..inner_end])),
         None => (&rest[start + 4..inner_end], None),
     };
-    let (unwrapped_name, _) = unwrap_braced_arg(name_raw).ok()?;
+    let unwrapped_name = if saw_brace_in_name {
+        unwrap_braced_arg(name_raw).ok()?.0
+    } else {
+        name_raw
+    };
     let trimmed_name = unwrapped_name.trim();
     if trimmed_name.is_empty() {
         return None;
@@ -412,6 +467,14 @@ fn normalize_fallback(fb: &str) -> Option<&str> {
     } else {
         Some(trimmed)
     }
+}
+
+#[inline]
+fn substitute_ident_fns_owned(s: String, fonts: Option<&super::FontCtx>) -> Option<String> {
+    if !s.as_bytes().contains(&b'(') || find_ident_ci(&s).is_none() {
+        return Some(s);
+    }
+    substitute_ident_fns(&s, fonts)
 }
 
 /// Evaluate CSS Values 5 `ident(...)` functions in `s` (joining string,
@@ -627,13 +690,54 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
     if !value.as_bytes().contains(&b'(') {
         return Some(value.to_string());
     }
-    if find_var_ci(value).is_none() {
+    let Some(first_start) = find_var_ci(value) else {
         return substitute_ident_fns(value, None);
+    };
+    // Exact single-`var(...)` fast path (e.g. `color: var(--fg)`): avoid
+    // allocating an intermediate `out` buffer and redundant `ident()` copy.
+    if first_start == 0 {
+        let (name_arg, fallback, next_offset) = parse_var_call(value, 0)?;
+        if next_offset == value.len() {
+            let name_has_sub = name_arg.as_bytes().contains(&b'(')
+                && (find_var_ci(name_arg).is_some() || find_ident_ci(name_arg).is_some());
+            let resolved_name: Option<Cow<'_, str>> = if name_has_sub {
+                substitute_vars(name_arg, custom, depth + 1)
+                    .map(|s| Cow::Owned(s.trim().to_string()))
+                    .filter(|s| is_valid_custom_prop_name(s))
+            } else {
+                if !is_valid_custom_prop_name(name_arg) {
+                    return None;
+                }
+                Some(Cow::Borrowed(name_arg))
+            };
+            let resolved = match resolved_name
+                .as_deref()
+                .and_then(|n| super::props::lookup(custom, n))
+            {
+                Some(raw_val) => {
+                    if !raw_val.as_bytes().contains(&b'(') && !raw_val.contains("/*") {
+                        Some(raw_val)
+                    } else {
+                        substitute_vars(&raw_val, custom, depth + 1)
+                    }
+                }
+                None => {
+                    let f = fallback?;
+                    let norm = normalize_fallback(f)?;
+                    substitute_vars(norm, custom, depth + 1)
+                }
+            }?;
+            if resolved.len() > MAX_SUBSTITUTED_LEN {
+                return None;
+            }
+            return substitute_ident_fns_owned(resolved, None);
+        }
     }
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
+    let mut next_start = Some(first_start);
     loop {
-        let Some(start) = find_var_ci(rest) else {
+        let Some(start) = next_start else {
             push_separated(&mut out, rest);
             break;
         };
@@ -653,8 +757,13 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
         let replacement = match resolved_name
             .as_deref()
             .and_then(|n| super::props::lookup(custom, n))
-            .and_then(|v| substitute_vars(&v, custom, depth + 1))
-        {
+            .and_then(|v| {
+                if !v.as_bytes().contains(&b'(') && !v.contains("/*") {
+                    Some(v)
+                } else {
+                    substitute_vars(&v, custom, depth + 1)
+                }
+            }) {
             Some(resolved) => resolved,
             None => {
                 let f = fallback?;
@@ -668,11 +777,12 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
             return None;
         }
         rest = &rest[next_offset..];
+        next_start = find_var_ci(rest);
     }
     if out.len() > MAX_SUBSTITUTED_LEN {
         return None;
     }
-    substitute_ident_fns(&out, None)
+    substitute_ident_fns_owned(out, None)
 }
 
 enum RState {
@@ -858,7 +968,7 @@ fn substitute_vars_resolving<'a>(
     if failed || ctx.cycle_members.contains(owner) || out.len() > MAX_SUBSTITUTED_LEN {
         return None;
     }
-    substitute_ident_fns(&out, Some(ctx.prop_ctx.fonts))
+    substitute_ident_fns_owned(out, Some(ctx.prop_ctx.fonts))
 }
 
 fn resolve_one_custom<'a>(
@@ -1128,7 +1238,7 @@ fn resolve_one_custom<'a>(
 /// unit-cycle invalidation, per-sheet URL base resolution, and
 /// guaranteed-invalid semantics).
 pub(crate) fn resolve_custom_properties_layered(
-    style: &mut super::ComputedStyle,
+    custom: &mut CustomProps,
     raw_custom: &crate::unit_cycles::RawCustomMap,
     prop_ctx: &super::props_compute::PropComputeCtx<'_>,
     forced_cyclic: &HashSet<String>,
@@ -1137,7 +1247,7 @@ pub(crate) fn resolve_custom_properties_layered(
     if raw_custom.is_empty() {
         return;
     }
-    let base_custom = style.custom.clone();
+    let base_custom = custom.clone();
     let mut ctx = ResolveCtx {
         raw_custom,
         base_custom: &base_custom,
@@ -1173,7 +1283,7 @@ pub(crate) fn resolve_custom_properties_layered(
         }
     }
     if !local_updates.is_empty() {
-        style.custom = base_custom.with_overlay_fx(local_updates);
+        *custom = base_custom.with_overlay_fx(local_updates);
     }
 }
 
@@ -1192,7 +1302,13 @@ pub(crate) fn resolve_custom_properties(
         ..super::props_compute::PropComputeCtx::from_fonts(fonts)
     };
     let empty_cycles = HashSet::new();
-    resolve_custom_properties_layered(style, &layered, &prop_ctx, &empty_cycles, parent);
+    resolve_custom_properties_layered(
+        &mut style.custom,
+        &layered,
+        &prop_ctx,
+        &empty_cycles,
+        parent,
+    );
 }
 
 #[cfg(test)]

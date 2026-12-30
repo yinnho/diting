@@ -428,6 +428,12 @@ impl StyleTree {
             }
         }
 
+        // Snapshot total styled count BEFORE pruning detached nodes so a large
+        // `<main>` swap (e.g. removing 550 of 1,000 elements and inserting 550
+        // new ones) budgets against the full page size rather than the shrunk
+        // survivor count.
+        let pre_prune_len = self.styles.len();
+
         // Prune detached/removed nodes reported in Pass 1 `purged_slots`.
         if prune_purged_slots(
             tree,
@@ -557,7 +563,7 @@ impl StyleTree {
         let mut visited = 0usize;
         let mut saw_animation = self.last_has_animation;
         let mut saw_counter_or_quote = false;
-        let max_budget = self.styles.len().max(64) / 2 + 32;
+        let max_budget = pre_prune_len.max(64).saturating_mul(3) / 4 + 32;
 
         let walk_ok = self.walk_incremental_roots(
             tree,
@@ -571,6 +577,7 @@ impl StyleTree {
             &mut share_cache,
             &mut visited,
             max_budget,
+            pre_prune_len,
             &mut saw_animation,
             &mut saw_counter_or_quote,
         );
@@ -625,6 +632,7 @@ impl StyleTree {
         share_cache: &mut StyleShareCache,
         visited: &mut usize,
         max_budget: usize,
+        pre_prune_len: usize,
         saw_animation: &mut bool,
         saw_counter_or_quote: &mut bool,
     ) -> bool {
@@ -788,7 +796,7 @@ impl StyleTree {
                     )
                 };
                 *visited += 1;
-                if *visited > max_budget && self.styles.len() > 256 {
+                if *visited > max_budget && pre_prune_len > 256 {
                     return false;
                 }
                 let matched_idx = storage_for_pseudo.get_normal(frame.nid.index());
@@ -1255,7 +1263,7 @@ impl StyleTree {
     ) -> bool {
         let target_root = self.within_root.unwrap_or_else(|| tree.document());
         let check_pseudo = old_b.has_pseudo || new_b.has_pseudo;
-        let max_changes = self.styles.len() / 2 + 32;
+        let max_changes = self.styles.len().saturating_mul(3) / 4 + 32;
         let mut removed: Vec<NodeId> = Vec::new();
         let mut touched: Vec<usize> = Vec::new();
         {

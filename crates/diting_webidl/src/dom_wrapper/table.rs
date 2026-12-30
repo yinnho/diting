@@ -215,6 +215,12 @@ impl PendingGcQueue {
     }
 }
 
+pub(super) type CachedDomTmpl = (
+    v8::Global<v8::ObjectTemplate>,
+    v8::Global<v8::Function>,
+    *const v8::ObjectTemplate,
+);
+
 pub(crate) struct DomWrapperTable {
     pub(super) dense: Vec<Option<(i32, WrapperSlot)>>,
     pub(super) live_bits: Vec<u64>,
@@ -231,11 +237,9 @@ pub(crate) struct DomWrapperTable {
     pub(super) upper_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     pub(super) lower_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     pub(super) node_name_strings: [Option<v8::Global<v8::String>>; 5],
-    pub(super) html_tag_templates:
-        Vec<Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>>,
+    pub(super) html_tag_templates: Vec<Option<CachedDomTmpl>>,
     /// 0=Comment, 1=Text, 2=DocumentFragment, 3=HTMLDocument, 4=Document, 5=Node.
-    pub(super) leaf_dom_templates:
-        [Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>; 6],
+    pub(super) leaf_dom_templates: [Option<CachedDomTmpl>; 6],
     live_nl_template: Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>,
     live_hc_template: Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>,
     child_nodes_priv: Option<v8::Global<v8::Private>>,
@@ -252,8 +256,8 @@ pub(crate) struct DomWrapperTable {
     main_doc_nid: i32,
     main_doc_ct_kind: i8,
     pub(super) ce_binds_ever: bool,
-    has_membrane_objects: bool,
-    has_child_iframes: bool,
+    pub(super) has_membrane_objects: bool,
+    pub(super) has_child_iframes: bool,
     pub(super) has_surrogate_attrs: bool,
     has_win_self_override: bool,
     pub(super) has_capture_listeners: bool,
@@ -1005,7 +1009,7 @@ pub(crate) fn cached_html_tag_template<'s>(
             .html_tag_templates
             .get(idx)
             .and_then(|o| o.as_ref())
-            .map(|(g, _)| Local::new(scope, g))
+            .map(|(g, _, _)| Local::new(scope, g))
     })
     .flatten()
 }
@@ -1021,16 +1025,15 @@ pub(crate) fn store_html_tag_template(
         return;
     }
     let idx = (tag_id - 1) as usize;
-    let _ = with_wrappers_ref(scope, |tbl| {
+    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
         let mut t = tbl.borrow_mut();
         if t.html_tag_templates.len() <= idx {
             t.html_tag_templates
                 .resize_with(KNOWN_HTML_TAGS.len(), || None);
         }
-        t.html_tag_templates[idx] = Some((
-            v8::Global::new(scope, tmpl),
-            v8::Global::new(scope, alloc_fn),
-        ));
+        let g = v8::Global::new(scope, tmpl);
+        let ptr = unsafe { g.open(scope) as *const v8::ObjectTemplate };
+        t.html_tag_templates[idx] = Some((g, v8::Global::new(scope, alloc_fn), ptr));
     });
 }
 
@@ -1047,7 +1050,7 @@ pub(crate) fn cached_leaf_dom_template<'s>(
             .leaf_dom_templates
             .get(slot)
             .and_then(|o| o.as_ref())
-            .map(|(g, _)| Local::new(scope, g))
+            .map(|(g, _, _)| Local::new(scope, g))
     })
     .flatten()
 }
@@ -1059,16 +1062,15 @@ pub(crate) fn store_leaf_dom_template(
     tmpl: Local<'_, v8::ObjectTemplate>,
     alloc_fn: Local<'_, v8::Function>,
 ) {
-    let _ = with_wrappers_ref(scope, |tbl| {
+    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
         let mut t = tbl.borrow_mut();
         if slot == 4 {
             t.has_non_html_doc = true;
         }
         if let Some(entry) = t.leaf_dom_templates.get_mut(slot) {
-            *entry = Some((
-                v8::Global::new(scope, tmpl),
-                v8::Global::new(scope, alloc_fn),
-            ));
+            let g = v8::Global::new(scope, tmpl);
+            let ptr = unsafe { g.open(scope) as *const v8::ObjectTemplate };
+            *entry = Some((g, v8::Global::new(scope, alloc_fn), ptr));
         }
     });
 }
@@ -1275,7 +1277,7 @@ pub(crate) fn cached_main_doc_create_fast<'s>(
             t.html_tag_templates
                 .get((tag_id - 1) as usize)
                 .and_then(|o| o.as_ref())
-                .map(|(g, _)| Local::new(scope, g))
+                .map(|(g, _, _)| Local::new(scope, g))
         } else {
             None
         };

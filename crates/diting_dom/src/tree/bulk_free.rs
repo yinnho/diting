@@ -2,6 +2,9 @@
 //! root-inherited creation-realm tracking, orphan-attach epoch, and cached
 //! `within_match_cache` slot bitset (`DomFastAux`).
 
+#[path = "bulk_free_fast.rs"]
+mod fast;
+
 use rustc_hash::FxHashMap;
 
 use super::{DomReadView, DomTree, DomTreeInner, NodeData, NodeId};
@@ -31,23 +34,34 @@ pub(crate) struct DomFastAux {
 
 impl DomFastAux {
     #[inline]
-    fn inc_realm_ref(&mut self, rid: u32) {
-        if rid != 0 {
+    pub(self) fn inc_realm_ref_by(&mut self, rid: u32, delta: u32) {
+        if rid != 0 && delta != 0 {
             let c = self.realm_ref_counts.entry(rid).or_insert(0);
-            *c = c.saturating_add(1);
+            *c = c.saturating_add(delta);
+        }
+    }
+
+    #[inline]
+    fn inc_realm_ref(&mut self, rid: u32) {
+        self.inc_realm_ref_by(rid, 1);
+    }
+
+    #[inline]
+    pub(self) fn dec_realm_ref_by(&mut self, rid: u32, delta: u32) {
+        if rid != 0
+            && delta != 0
+            && let Some(c) = self.realm_ref_counts.get_mut(&rid)
+        {
+            *c = c.saturating_sub(delta);
+            if *c == 0 {
+                self.realm_ref_counts.remove(&rid);
+            }
         }
     }
 
     #[inline]
     fn dec_realm_ref(&mut self, rid: u32) {
-        if rid != 0
-            && let Some(c) = self.realm_ref_counts.get_mut(&rid)
-        {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                self.realm_ref_counts.remove(&rid);
-            }
-        }
+        self.dec_realm_ref_by(rid, 1);
     }
 
     #[inline]
@@ -1412,64 +1426,30 @@ impl DomTree {
         };
         let slot_cap = inner.nodes.len().min(inner.generations.len());
         inner.free_list.reserve_slots(slot_cap);
-        let mut stack: Vec<NodeId> = Vec::with_capacity(16);
-
-        for &root in roots {
-            if root == doc {
-                continue;
-            }
-            let r_idx = root.index();
-            if r_idx >= slot_cap || inner.generations[r_idx] != root.generation() {
-                continue;
-            }
-            if inner.nodes[r_idx]
-                .as_ref()
-                .is_none_or(|n| n.parent.is_some())
-            {
-                continue;
-            }
-            if (st.has_shadow && inner.shadow_roots.contains_key(&root))
-                || (st.has_tmpl && inner.template_hosts_by_contents.contains_key(&root))
-            {
-                continue;
-            }
-            if has_root_realms {
-                inner.fast_aux.remove_root_realm(root);
-            }
-            let (first_child, _) =
-                free_slot_in_place(&mut inner, &mut st, roots, root, r_idx, &mut stack);
-            let mut cur = match first_child {
-                Some(fc) => fc,
-                None => match stack.pop() {
-                    Some(extra) => extra,
-                    None => continue,
-                },
-            };
-            loop {
-                let c_idx = cur.index();
-                if c_idx < slot_cap
-                    && inner.generations[c_idx] == cur.generation()
-                    && inner.nodes[c_idx].is_some()
-                {
-                    let (first_ch, next_sib) =
-                        free_slot_in_place(&mut inner, &mut st, roots, cur, c_idx, &mut stack);
-                    if let Some(ch) = first_ch {
-                        if let Some(ns) = next_sib {
-                            stack.push(ns);
-                        }
-                        cur = ch;
-                        continue;
-                    }
-                    if let Some(ns) = next_sib {
-                        cur = ns;
-                        continue;
-                    }
-                }
-                let Some(next) = stack.pop() else {
-                    break;
-                };
-                cur = next;
-            }
+        if !st.has_shadow
+            && !st.has_tmpl
+            && !st.has_realm_overrides
+            && st.side_mask == 0
+            && !st.check_within_match_nodes
+            && inner.subdoc_roots.len() <= 1
+        {
+            fast::free_detached_subtrees_plain_fast(
+                &mut inner,
+                &mut st,
+                roots,
+                doc,
+                slot_cap,
+                has_root_realms,
+            );
+        } else {
+            fast::free_detached_subtrees_general(
+                &mut inner,
+                &mut st,
+                roots,
+                doc,
+                slot_cap,
+                has_root_realms,
+            );
         }
 
         if st.freed_count > 0 {

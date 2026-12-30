@@ -20,8 +20,9 @@ pub(crate) struct HcFastEntry {
     realm_gen: u64,
     root_nid: i32,
     root_rid: u32,
-    nids: Vec<i32>,
-    tag_ids: Vec<u8>,
+    /// Interleaved `(nid, tag_id)` pairs so indexed reads hit a single cache line
+    /// and populate performs a single `Vec::push` per element.
+    items: Vec<(i32, u8)>,
 }
 
 impl HcFastEntry {
@@ -35,8 +36,7 @@ impl HcFastEntry {
             realm_gen: 0,
             root_nid: -1,
             root_rid: 0,
-            nids: Vec::new(),
-            tag_ids: Vec::new(),
+            items: Vec::new(),
         }
     }
 
@@ -91,16 +91,15 @@ fn populate_hc_fast_entry(
     entry.realm_gen = realm_gen;
     entry.root_nid = root_nid;
     entry.root_rid = root_rid;
-    entry.nids.clear();
-    entry.tag_ids.clear();
+    entry.items.clear();
     if kind_tag != 0 {
         if let Some(mut cur) = owner_node.first_child.filter(|&c| c != owner_id) {
             while let Some(node) = rv.get(cur) {
                 if let diting_dom::NodeData::Element { name, .. } = &node.data {
-                    entry.nids.push(cur.raw() as i32);
-                    entry
-                        .tag_ids
-                        .push(crate::dom_wrapper::inspect_hc_tag_id_qn(name).unwrap_or(0));
+                    entry.items.push((
+                        cur.raw() as i32,
+                        crate::dom_wrapper::inspect_hc_tag_id_qn(name).unwrap_or(0),
+                    ));
                 }
                 if let Some(child) = node.first_child
                     && child != cur
@@ -144,17 +143,16 @@ fn populate_hc_fast_entry(
                 break;
             };
             if let diting_dom::NodeData::Element { name, .. } = &cn.data {
-                entry.nids.push(cid.raw() as i32);
-                entry
-                    .tag_ids
-                    .push(crate::dom_wrapper::inspect_hc_tag_id_qn(name).unwrap_or(0));
+                entry.items.push((
+                    cid.raw() as i32,
+                    crate::dom_wrapper::inspect_hc_tag_id_qn(name).unwrap_or(0),
+                ));
             }
             cur = cn.next_sibling;
         }
     }
-    if entry.nids.capacity() > 4096 && entry.nids.len() <= 1024 {
-        entry.nids.shrink_to(1024);
-        entry.tag_ids.shrink_to(1024);
+    if entry.items.capacity() > 4096 && entry.items.len() <= 1024 {
+        entry.items.shrink_to(1024);
     }
     Some(())
 }
@@ -184,9 +182,10 @@ pub(super) fn hc_idx_simple_fast<'s>(
     let slot_idx = hc_fast_cache_slot(owner_nid, kind_tag);
 
     let js_ep = st.dom_core.borrow().mutation_epoch();
-    let dom_g = st.dom_tree.borrow();
-    let dom = dom_g.as_ref()?;
-    let (dom_ep, realm_gen, has_overrides) = dom.hc_fast_stamp();
+    let (dom_ep, realm_gen, has_overrides) = {
+        let dom_g = st.dom_tree.borrow();
+        dom_g.as_ref()?.hc_fast_stamp()
+    };
 
     enum Step<'a> {
         OutOfBounds,
@@ -194,7 +193,7 @@ pub(super) fn hc_idx_simple_fast<'s>(
         AllocReady {
             nid: i32,
             tag_id: u8,
-            tmpl: Local<'a, v8::ObjectTemplate>,
+            tmpl_ptr: *const v8::ObjectTemplate,
             is_strong: bool,
         },
         ResolveOverrides {
@@ -214,28 +213,24 @@ pub(super) fn hc_idx_simple_fast<'s>(
         {
             let entry = &cache[slot_idx];
             let idx = index as usize;
-            if idx >= entry.nids.len() {
-                Step::OutOfBounds
-            } else {
-                let nid = entry.nids[idx];
+            if let Some(&(nid, tag_id)) = entry.items.get(idx) {
                 match t.get_ref(scope, nid) {
                     Ok(Some(obj)) => Step::Hit(obj),
                     Ok(None) => {
-                        let tag_id = entry.tag_ids[idx];
                         if tag_id == 0 {
                             Step::Fallback
                         } else if !has_overrides {
-                            match t.resolve_hc_elem_template(
+                            match t.resolve_hc_elem_template_ptr(
                                 scope,
                                 nid,
                                 tag_id,
                                 entry.root_nid,
                                 entry.root_rid,
                             ) {
-                                Some((tmpl, is_strong)) => Step::AllocReady {
+                                Some((tmpl_ptr, is_strong)) => Step::AllocReady {
                                     nid,
                                     tag_id,
-                                    tmpl,
+                                    tmpl_ptr,
                                     is_strong,
                                 },
                                 None => Step::Fallback,
@@ -250,7 +245,6 @@ pub(super) fn hc_idx_simple_fast<'s>(
                         }
                     }
                     Err(()) => {
-                        let tag_id = entry.tag_ids[idx];
                         if tag_id == 0 {
                             Step::Fallback
                         } else {
@@ -263,22 +257,24 @@ pub(super) fn hc_idx_simple_fast<'s>(
                         }
                     }
                 }
+            } else {
+                Step::OutOfBounds
             }
         } else {
             Step::Miss
         }
     };
 
-    let (nid, tag_id, tmpl, is_strong) = match step {
+    let (nid, tag_id, tmpl_ptr, is_strong) = match step {
         Step::OutOfBounds => return Some(None),
         Step::Hit(obj) => return Some(Some(obj.into())),
         Step::Fallback => return None,
         Step::AllocReady {
             nid,
             tag_id,
-            tmpl,
+            tmpl_ptr,
             is_strong,
-        } => (nid, tag_id, tmpl, is_strong),
+        } => (nid, tag_id, tmpl_ptr, is_strong),
         Step::ResolveOverrides {
             nid,
             tag_id,
@@ -289,18 +285,21 @@ pub(super) fn hc_idx_simple_fast<'s>(
                 let _ = tbl.borrow_mut().get(scope, nid);
             }
             let dom_rid = {
-                let rv = dom.read_view();
+                let dom_g = st.dom_tree.borrow();
+                let rv = dom_g.as_ref()?.read_view();
                 rv.effective_node_realm_with_root(
                     diting_dom::NodeId::new(nid as u32),
                     diting_dom::NodeId::new(root_nid as u32),
                 )
             };
-            let (tmpl, is_strong) = tbl
+            let (tmpl_ptr, is_strong) = tbl
                 .borrow()
-                .resolve_hc_elem_template(scope, nid, tag_id, root_nid, dom_rid)?;
-            (nid, tag_id, tmpl, is_strong)
+                .resolve_hc_elem_template_ptr(scope, nid, tag_id, root_nid, dom_rid)?;
+            (nid, tag_id, tmpl_ptr, is_strong)
         }
         Step::Miss => {
+            let dom_g = st.dom_tree.borrow();
+            let dom = dom_g.as_ref()?;
             let rv = dom.read_view();
             let mut t = tbl.borrow_mut();
             let cache = t
@@ -308,12 +307,9 @@ pub(super) fn hc_idx_simple_fast<'s>(
                 .get_or_insert_with(|| Box::new([const { HcFastEntry::empty() }; 16]));
             let entry = &mut cache[slot_idx];
             populate_hc_fast_entry(&rv, entry, owner_nid, kind_tag, dom_ep, js_ep, realm_gen)?;
-            let idx = index as usize;
-            if idx >= entry.nids.len() {
+            let Some(&(nid, tag_id)) = entry.items.get(index as usize) else {
                 return Some(None);
-            }
-            let nid = entry.nids[idx];
-            let tag_id = entry.tag_ids[idx];
+            };
             let root_nid = entry.root_nid;
             let root_rid = entry.root_rid;
             if let Some(obj) = t.get(scope, nid) {
@@ -330,18 +326,20 @@ pub(super) fn hc_idx_simple_fast<'s>(
                     diting_dom::NodeId::new(root_nid as u32),
                 )
             };
-            let (tmpl, is_strong) =
-                t.resolve_hc_elem_template(scope, nid, tag_id, root_nid, dom_rid)?;
-            (nid, tag_id, tmpl, is_strong)
+            let (tmpl_ptr, is_strong) =
+                t.resolve_hc_elem_template_ptr(scope, nid, tag_id, root_nid, dom_rid)?;
+            (nid, tag_id, tmpl_ptr, is_strong)
         }
     };
 
-    drop(dom_g);
     let brand = crate::dom_wrapper::dom_brand_with_tag(
         crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
         tag_id,
     );
-    let el = crate::dom_wrapper::alloc_dom_node_from_template(scope, tmpl, nid, brand)?;
+    // SAFETY: `tmpl_ptr` points to a live template slot in `tbl` built by `build_dom_obj_template`.
+    let el = unsafe {
+        crate::dom_wrapper::alloc_dom_node_from_template_ptr(scope, tmpl_ptr, nid, brand)?
+    };
     let mut t = tbl.borrow_mut();
     if is_strong {
         t.insert_strong(scope, nid, el);
@@ -370,27 +368,29 @@ pub(super) fn hc_simple_len_fast(scope: &v8::PinScope<'_, '_>, packed: usize) ->
     let slot_idx = hc_fast_cache_slot(owner_nid, kind_tag);
 
     let js_ep = st.dom_core.borrow().mutation_epoch();
-    let dom_g = st.dom_tree.borrow();
-    let dom = dom_g.as_ref()?;
-    let (dom_ep, realm_gen, _) = dom.hc_fast_stamp();
+    let (dom_ep, realm_gen, _) = {
+        let dom_g = st.dom_tree.borrow();
+        dom_g.as_ref()?.hc_fast_stamp()
+    };
     let hit = {
         let t = tbl.borrow();
         t.hc_fast_cache
             .as_deref()
             .filter(|c| c[slot_idx].matches(owner_nid, kind_tag, dom_ep, js_ep, realm_gen))
-            .map(|c| c[slot_idx].nids.len() as u32)
+            .map(|c| c[slot_idx].items.len() as u32)
     };
     if hit.is_some() {
         return hit;
     }
-    let rv = dom.read_view();
+    let dom_g = st.dom_tree.borrow();
+    let rv = dom_g.as_ref()?.read_view();
     let mut t = tbl.borrow_mut();
     let cache = t
         .hc_fast_cache
         .get_or_insert_with(|| Box::new([const { HcFastEntry::empty() }; 16]));
     let entry = &mut cache[slot_idx];
     populate_hc_fast_entry(&rv, entry, owner_nid, kind_tag, dom_ep, js_ep, realm_gen)?;
-    Some(entry.nids.len() as u32)
+    Some(entry.items.len() as u32)
 }
 
 #[cfg(test)]

@@ -49,52 +49,72 @@ pub(crate) struct CascadeCandidate<'a> {
     pub(crate) encap_rank: i8,
 }
 
-// Intentionally stack-inline for the 95%+ case (<=8 matched rules) to avoid
-// a per-element heap allocation; boxing the inline array would defeat it.
-#[allow(clippy::large_enum_variant)]
-enum CandidateBuf<'a> {
-    Empty,
-    Inline([CascadeCandidate<'a>; 8], usize),
-    Heap(Vec<CascadeCandidate<'a>>),
-}
-
-impl<'a> CandidateBuf<'a> {
-    fn from_iter<I>(iter: I) -> Self
-    where
-        I: ExactSizeIterator<Item = CascadeCandidate<'a>>,
-    {
-        let len = iter.len();
-        if len == 0 {
-            return Self::Empty;
+/// Run `f` with a stack-allocated candidate slice when `iter.len() <= 8`,
+/// avoiding copying a 392-byte `CandidateBuf` by value across the cascade call
+/// boundary and avoiding unnecessary array initialization for 0..=4 rules.
+#[inline]
+fn with_candidates_slice<'a, I, R>(
+    mut iter: I,
+    f: impl FnOnce(&mut [CascadeCandidate<'a>]) -> R,
+) -> R
+where
+    I: ExactSizeIterator<Item = CascadeCandidate<'a>>,
+{
+    match iter.len() {
+        0 => f(&mut []),
+        1 => {
+            let mut arr = [iter.next().expect("len == 1")];
+            f(&mut arr)
         }
-        if len <= 8 {
-            let mut it = iter;
-            let first = it.next().expect("non-empty iterator");
-            let mut arr = [first; 8];
-            for (slot, item) in arr[1..len].iter_mut().zip(it) {
+        len @ 2..=4 => {
+            let first = iter.next().expect("len >= 2");
+            let mut arr = [first; 4];
+            for (slot, item) in arr[1..len].iter_mut().zip(iter) {
                 *slot = item;
             }
-            Self::Inline(arr, len)
-        } else {
-            Self::Heap(iter.collect())
+            f(&mut arr[..len])
+        }
+        len @ 5..=8 => {
+            let first = iter.next().expect("len >= 5");
+            let mut arr = [first; 8];
+            for (slot, item) in arr[1..len].iter_mut().zip(iter) {
+                *slot = item;
+            }
+            f(&mut arr[..len])
+        }
+        _ => {
+            let mut v: Vec<CascadeCandidate<'a>> = iter.collect();
+            f(v.as_mut_slice())
         }
     }
+}
 
-    fn as_slice(&self) -> &[CascadeCandidate<'a>] {
-        match self {
-            Self::Empty => &[],
-            Self::Inline(arr, len) => &arr[..*len],
-            Self::Heap(v) => v.as_slice(),
-        }
-    }
+/// Only `background`, `background-image`, and `mask-image` read
+/// `unit_cycles::effective_base_url()`. Skipping `with_rule_base_url` on all
+/// other blocks avoids per-rule `Arc<str>` allocation + TLS swaps.
+#[inline]
+fn block_needs_rule_base_url(block: &ParsedDeclBlock) -> bool {
+    block.decls().iter().any(|d| {
+        matches!(
+            d.name.as_str(),
+            "background" | "background-image" | "mask-image"
+        )
+    })
+}
 
-    fn as_mut_slice(&mut self) -> &mut [CascadeCandidate<'a>] {
-        match self {
-            Self::Empty => &mut [],
-            Self::Inline(arr, len) => &mut arr[..*len],
-            Self::Heap(v) => v.as_mut_slice(),
-        }
+#[inline]
+fn font_family_primary_is_ahem(ff: &str) -> bool {
+    let trimmed = ff.trim_start();
+    let first = trimmed.as_bytes().first().copied();
+    if !matches!(first, Some(b'a' | b'A' | b'"' | b'\'')) {
+        return false;
     }
+    trimmed.split(',').next().is_some_and(|tok| {
+        tok.trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .eq_ignore_ascii_case("ahem")
+    })
 }
 
 /// Compute the style for one element: UA defaults ← author rules (specificity,
@@ -192,34 +212,40 @@ pub fn cascade_element(
     root_font_size: f32,
     viewport: (f32, f32),
 ) -> ComputedStyle {
-    let candidates = CandidateBuf::from_iter(matched_rules.iter().enumerate().map(
-        |(order, (rule, spec))| CascadeCandidate {
-            block: rule.decl_block(),
-            base_url: rule.base_url.as_deref(),
-            specificity: *spec & !SHADOW_ENCAPSULATED_SPEC_BIT,
-            source_order: order,
-            layer_rank: layers::baked_rank(rule.layer),
-            encap_rank: if (*spec & SHADOW_ENCAPSULATED_SPEC_BIT) != 0 {
-                -1
-            } else {
-                0
-            },
+    with_candidates_slice(
+        matched_rules
+            .iter()
+            .enumerate()
+            .map(|(order, (rule, spec))| CascadeCandidate {
+                block: rule.decl_block(),
+                base_url: rule.base_url.as_deref(),
+                specificity: *spec & !SHADOW_ENCAPSULATED_SPEC_BIT,
+                source_order: order,
+                layer_rank: layers::baked_rank(rule.layer),
+                encap_rank: if (*spec & SHADOW_ENCAPSULATED_SPEC_BIT) != 0 {
+                    -1
+                } else {
+                    0
+                },
+            }),
+        |candidates| {
+            cascade_element_with_candidates(
+                tag,
+                tree,
+                node_id,
+                candidates,
+                parent,
+                inline_css,
+                root_font_size,
+                viewport,
+            )
         },
-    ));
-    cascade_element_with_candidates(
-        tag,
-        tree,
-        node_id,
-        candidates,
-        parent,
-        inline_css,
-        root_font_size,
-        viewport,
     )
 }
 
 /// Zero-allocation-wrapper variant of [`cascade_element`] that indexes
 /// directly into `rules` via `(rule_index, specificity)` pairs.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn cascade_element_indexed(
     tag: &str,
@@ -232,8 +258,8 @@ pub fn cascade_element_indexed(
     root_font_size: f32,
     viewport: (f32, f32),
 ) -> ComputedStyle {
-    let candidates =
-        CandidateBuf::from_iter(matched_idx.iter().enumerate().map(|(order, &(ri, spec))| {
+    with_candidates_slice(
+        matched_idx.iter().enumerate().map(|(order, &(ri, spec))| {
             let rule = &rules[ri];
             CascadeCandidate {
                 block: rule.decl_block(),
@@ -247,16 +273,19 @@ pub fn cascade_element_indexed(
                     0
                 },
             }
-        }));
-    cascade_element_with_candidates(
-        tag,
-        tree,
-        node_id,
-        candidates,
-        parent,
-        inline_css,
-        root_font_size,
-        viewport,
+        }),
+        |candidates| {
+            cascade_element_with_candidates(
+                tag,
+                tree,
+                node_id,
+                candidates,
+                parent,
+                inline_css,
+                root_font_size,
+                viewport,
+            )
+        },
     )
 }
 
@@ -287,19 +316,20 @@ fn cascade_element_with_candidates(
     tag: &str,
     tree: &diting_dom::tree::DomTree,
     node_id: diting_dom::tree::NodeId,
-    mut candidate_buf: CandidateBuf<'_>,
+    candidates: &mut [CascadeCandidate<'_>],
     parent: Option<&ComputedStyle>,
     inline_css: Option<&str>,
     root_font_size: f32,
     viewport: (f32, f32),
 ) -> ComputedStyle {
-    let is_dialog = tag.eq_ignore_ascii_case("dialog");
-    let is_input = tag.eq_ignore_ascii_case("input");
-    let is_audio = tag.eq_ignore_ascii_case("audio");
+    let tlen = tag.len();
+    let is_dialog = tlen == 6 && tag.eq_ignore_ascii_case("dialog");
+    let is_input = tlen == 5 && tag.eq_ignore_ascii_case("input");
+    let is_audio = tlen == 5 && tag.eq_ignore_ascii_case("audio");
     let is_anchor = tag == "a";
-    let is_td_th = matches!(tag, "td" | "th");
+    let is_td_th = tlen == 2 && matches!(tag, "td" | "th");
     let is_td_th_tr = is_td_th || tag == "tr";
-    let is_iframe = tag.eq_ignore_ascii_case("iframe");
+    let is_iframe = tlen == 6 && tag.eq_ignore_ascii_case("iframe");
 
     // Single RefCell borrow + single attribute slice scan for all UA / HTML
     // presentational hints on this element (replaces 5–9 separate borrows).
@@ -406,13 +436,16 @@ fn cascade_element_with_candidates(
     } else {
         ua_display(tag)
     };
-    let mut style = ComputedStyle {
-        display: Some(init_disp),
-        display_from_ua: true,
-        font_weight: ua_font_weight(tag),
-        text_align: ua_text_align(tag),
-        list_style_type: ua_list_style(tag),
-        ..Default::default()
+    // Initialize `ComputedStyle` in place to avoid a 1.7 KiB struct-update copy.
+    #[allow(clippy::field_reassign_with_default)]
+    let mut style = {
+        let mut s = ComputedStyle::default();
+        s.display = Some(init_disp);
+        s.display_from_ua = true;
+        s.font_weight = ua_font_weight(tag);
+        s.text_align = ua_text_align(tag);
+        s.list_style_type = ua_list_style(tag);
+        s
     };
     let closed_dialog = is_dialog && !hints.has_open_attr;
     let closed_popover = hints.has_popover_attr
@@ -536,20 +569,19 @@ fn cascade_element_with_candidates(
 
     // Author rules: sort by (encap_rank, layer_rank, specificity, source order)
     // ascending, apply in order so later/higher-specificity wins per property.
-    if candidate_buf.as_slice().len() > 1 {
-        candidate_buf
-            .as_mut_slice()
-            .sort_by_key(|c| (c.encap_rank, c.layer_rank, c.specificity, c.source_order));
+    if candidates.len() > 1 {
+        candidates.sort_by_key(|c| (c.encap_rank, c.layer_rank, c.specificity, c.source_order));
     }
-    let candidates: &[CascadeCandidate<'_>] = candidate_buf.as_slice();
+    let candidates: &[CascadeCandidate<'_>] = candidates;
     // Parse inline style ONCE for the whole cascade (shared by font-size,
     // custom-property, normal, !important, and revert passes).
     let inline_block: Option<ParsedDeclBlock> = inline_css
         .filter(|s| !s.is_empty())
         .map(parse_declaration_block);
+    let has_author = !candidates.is_empty() || inline_block.is_some();
     // !important inverts encapsulation context and layer order. Skip building
     // the inverted order when no matched rule carries any `!important` decl.
-    let any_rule_important = candidates.iter().any(|c| c.block.has_any_important());
+    let any_rule_important = has_author && candidates.iter().any(|c| c.block.has_any_important());
     let important_order: Vec<&CascadeCandidate> = if any_rule_important {
         let mut v: Vec<&CascadeCandidate> = candidates
             .iter()
@@ -568,14 +600,17 @@ fn cascade_element_with_candidates(
         Vec::new()
     };
 
-    let any_fs = candidates.iter().any(|c| c.block.has_font_size())
-        || inline_block.as_ref().is_some_and(|b| b.has_font_size());
-    let any_lh = candidates.iter().any(|c| c.block.has_line_height())
-        || inline_block.as_ref().is_some_and(|b| b.has_line_height());
-    let any_custom = candidates.iter().any(|c| c.block.has_custom_prop_decl())
-        || inline_block
-            .as_ref()
-            .is_some_and(|b| b.has_custom_prop_decl());
+    let any_fs = has_author
+        && (candidates.iter().any(|c| c.block.has_font_size())
+            || inline_block.as_ref().is_some_and(|b| b.has_font_size()));
+    let any_lh = has_author
+        && (candidates.iter().any(|c| c.block.has_line_height())
+            || inline_block.as_ref().is_some_and(|b| b.has_line_height()));
+    let any_custom = has_author
+        && (candidates.iter().any(|c| c.block.has_custom_prop_decl())
+            || inline_block
+                .as_ref()
+                .is_some_and(|b| b.has_custom_prop_decl()));
     let doc_base = if any_custom {
         crate::unit_cycles::current_doc_base_url()
     } else {
@@ -639,17 +674,17 @@ fn cascade_element_with_candidates(
     };
     let mut fs_decl: Option<CssLength> = None;
     let mut fs_inherit = false;
-    let has_revert_any = candidates.iter().any(|c| c.block.has_revert())
-        || inline_block.as_ref().is_some_and(|b| b.has_revert());
-    if unit_cycles.font_size_cyclic {
+    let has_revert_any = has_author
+        && (candidates.iter().any(|c| c.block.has_revert())
+            || inline_block.as_ref().is_some_and(|b| b.has_revert()));
+    if !has_author {
+        // No matched rules or inline style: UA font-size only.
+    } else if unit_cycles.font_size_cyclic {
         // CSS Properties & Values 1 §4.3: font-size in a unit cycle is IACVT -> unset (inherit).
         fs_decl = None;
         fs_inherit = true;
     } else if fs_win.is_some_and(|d| d.has_var) {
-        let mut pre_style = ComputedStyle {
-            custom: style.custom.clone(),
-            ..ComputedStyle::default()
-        };
+        let mut pre_custom = style.custom.clone();
         if !raw_custom.is_empty() {
             let pre_ctx = crate::props_compute::PropComputeCtx {
                 fonts: &parent_fonts,
@@ -660,7 +695,7 @@ fn cascade_element_with_candidates(
                 base_url: doc_base.as_deref(),
             };
             super::vars::resolve_custom_properties_layered(
-                &mut pre_style,
+                &mut pre_custom,
                 &raw_custom,
                 &pre_ctx,
                 &unit_cycles.cyclic_custom_props,
@@ -668,7 +703,7 @@ fn cascade_element_with_candidates(
             );
         }
         let d = fs_win.unwrap();
-        match super::vars::substitute_vars(&d.value, &pre_style.custom, 0) {
+        match super::vars::substitute_vars(&d.value, &pre_custom, 0) {
             Some(sub) => {
                 let st = sub.trim();
                 if let Some(kw) = CssWideKeyword::from_trimmed(st) {
@@ -887,7 +922,7 @@ fn cascade_element_with_candidates(
             base_url: doc_base.as_deref(),
         };
         super::vars::resolve_custom_properties_layered(
-            &mut style,
+            &mut style.custom,
             &raw_custom,
             &prop_ctx,
             &unit_cycles.cyclic_custom_props,
@@ -899,165 +934,171 @@ fn cascade_element_with_candidates(
     // logical properties (`padding-inline`, `padding-block`, `margin-inline`,
     // `margin-block`) map onto the element's final physical axes even when
     // `writing-mode` is declared in a later/higher-specificity rule.
-    let any_wm_dir = !has_revert_any
-        && (candidates.iter().any(|c| c.block.has_wm_or_dir())
-            || inline_block.as_ref().is_some_and(|b| b.has_wm_or_dir()));
-    if any_wm_dir {
-        let scan_wm_dir = |st: &mut ComputedStyle, block: &ParsedDeclBlock, want_imp: bool| {
-            for d in block.decls() {
-                if d.important != want_imp {
-                    continue;
+    let pre_dialog_color = (style.color, style.color_modern);
+    let pre_dialog_bg = (style.background_color, style.background_color_modern);
+    if has_author {
+        let any_wm_dir = !has_revert_any
+            && (candidates.iter().any(|c| c.block.has_wm_or_dir())
+                || inline_block.as_ref().is_some_and(|b| b.has_wm_or_dir()));
+        if any_wm_dir {
+            let scan_wm_dir = |st: &mut ComputedStyle, block: &ParsedDeclBlock, want_imp: bool| {
+                for d in block.decls() {
+                    if d.important != want_imp {
+                        continue;
+                    }
+                    if d.name == "writing-mode" || d.name == "direction" {
+                        let resolved_v: Option<std::borrow::Cow<'_, str>> = if d.has_var {
+                            super::vars::substitute_vars(&d.value, &st.custom, 0)
+                                .map(std::borrow::Cow::Owned)
+                        } else {
+                            Some(std::borrow::Cow::Borrowed(d.value.as_str()))
+                        };
+                        if let Some(rv) = resolved_v {
+                            super::apply_decl::apply_resolved_normal_decl(
+                                st, &d.name, &rv, &fonts, parent,
+                            );
+                        }
+                    }
                 }
-                if d.name == "writing-mode" || d.name == "direction" {
-                    let resolved_v: Option<std::borrow::Cow<'_, str>> = if d.has_var {
-                        super::vars::substitute_vars(&d.value, &st.custom, 0)
-                            .map(std::borrow::Cow::Owned)
-                    } else {
-                        Some(std::borrow::Cow::Borrowed(d.value.as_str()))
-                    };
-                    if let Some(rv) = resolved_v {
-                        super::apply_decl::apply_resolved_normal_decl(
-                            st, &d.name, &rv, &fonts, parent,
-                        );
+            };
+            for c in candidates {
+                if c.block.has_wm_or_dir() && c.block.has_normal_decl() {
+                    scan_wm_dir(&mut style, c.block, false);
+                }
+            }
+            if let Some(ref inline) = inline_block
+                && inline.has_wm_or_dir()
+                && inline.has_normal_decl()
+            {
+                scan_wm_dir(&mut style, inline, false);
+            }
+            for c in &important_order {
+                if c.block.has_wm_or_dir() && c.block.has_important_decl() {
+                    scan_wm_dir(&mut style, c.block, true);
+                }
+            }
+            if let Some(ref inline) = inline_block
+                && inline.has_wm_or_dir()
+                && inline.has_important_decl()
+            {
+                scan_wm_dir(&mut style, inline, true);
+            }
+        }
+
+        // Author declarations in two passes (CSS 2.1 §6.4.1). Normal pass:
+        // stylesheet rules in (specificity, source order) sequence — inline
+        // style last, the top of normal. Important pass on top of everything:
+        // author !important beats every author-normal declaration INCLUDING
+        // inline style, and inline !important beats stylesheet !important
+        // (Chrome order). When any declaration uses `revert` or `revert-layer`
+        // (directly or via `var()`), resolve layer/origin rollbacks against the
+        // UA baseline before applying surviving declarations.
+        let needs_revert_pass = has_revert_any
+            || (style.custom.may_contain_revert()
+                && style.custom.values().any(|v| contains_revert_ci(v)));
+        // Pre-detect Ahem primary `font-family` (whose '0' advance is 1.0em per
+        // CSS/WPT spec) so `ch` units in the same rule resolve against 1.0em
+        // regardless of declaration order. Uses borrowed `Cow<&str>` so the 99%
+        // case (no `font-family`/`font` rule on this element) allocates nothing.
+        let mut pre_ff: Option<std::borrow::Cow<'_, str>> = parent
+            .and_then(|p| p.font_family.as_deref())
+            .map(std::borrow::Cow::Borrowed);
+        let any_ff = !needs_revert_pass
+            && (candidates.iter().any(|c| c.block.has_font_family_or_font())
+                || inline_block
+                    .as_ref()
+                    .is_some_and(|b| b.has_font_family_or_font()));
+        if any_ff {
+            fn scan_ff<'b>(
+                ff: &mut Option<std::borrow::Cow<'b, str>>,
+                block: &'b ParsedDeclBlock,
+                want_imp: bool,
+                fonts: &FontCtx,
+            ) {
+                for d in block.decls() {
+                    if d.important != want_imp {
+                        continue;
+                    }
+                    if d.name == "font-family" {
+                        *ff = Some(std::borrow::Cow::Borrowed(d.value.as_str()));
+                    } else if d.name == "font"
+                        && let Some(sh) =
+                            crate::font_shorthand::parse_font_shorthand(&d.value, fonts)
+                    {
+                        *ff = Some(std::borrow::Cow::Owned(sh.family));
                     }
                 }
             }
-        };
-        for c in candidates {
-            if c.block.has_wm_or_dir() && c.block.has_normal_decl() {
-                scan_wm_dir(&mut style, c.block, false);
-            }
-        }
-        if let Some(ref inline) = inline_block
-            && inline.has_wm_or_dir()
-            && inline.has_normal_decl()
-        {
-            scan_wm_dir(&mut style, inline, false);
-        }
-        for c in &important_order {
-            if c.block.has_wm_or_dir() && c.block.has_important_decl() {
-                scan_wm_dir(&mut style, c.block, true);
-            }
-        }
-        if let Some(ref inline) = inline_block
-            && inline.has_wm_or_dir()
-            && inline.has_important_decl()
-        {
-            scan_wm_dir(&mut style, inline, true);
-        }
-    }
-
-    // Author declarations in two passes (CSS 2.1 §6.4.1). Normal pass:
-    // stylesheet rules in (specificity, source order) sequence — inline
-    // style last, the top of normal. Important pass on top of everything:
-    // author !important beats every author-normal declaration INCLUDING
-    // inline style, and inline !important beats stylesheet !important
-    // (Chrome order). When any declaration uses `revert` or `revert-layer`
-    // (directly or via `var()`), resolve layer/origin rollbacks against the
-    // UA baseline before applying surviving declarations.
-    let pre_dialog_color = (style.color, style.color_modern);
-    let pre_dialog_bg = (style.background_color, style.background_color_modern);
-    let needs_revert_pass = has_revert_any
-        || (style.custom.may_contain_revert()
-            && style.custom.values().any(|v| contains_revert_ci(v)));
-    // Pre-detect Ahem primary `font-family` (whose '0' advance is 1.0em per
-    // CSS/WPT spec) so `ch` units in the same rule resolve against 1.0em
-    // regardless of declaration order. Uses borrowed `Cow<&str>` so the 99%
-    // case (no `font-family`/`font` rule on this element) allocates nothing.
-    let mut pre_ff: Option<std::borrow::Cow<'_, str>> = parent
-        .and_then(|p| p.font_family.as_deref())
-        .map(std::borrow::Cow::Borrowed);
-    let any_ff = !needs_revert_pass
-        && (candidates.iter().any(|c| c.block.has_font_family_or_font())
-            || inline_block
-                .as_ref()
-                .is_some_and(|b| b.has_font_family_or_font()));
-    if any_ff {
-        fn scan_ff<'b>(
-            ff: &mut Option<std::borrow::Cow<'b, str>>,
-            block: &'b ParsedDeclBlock,
-            want_imp: bool,
-            fonts: &FontCtx,
-        ) {
-            for d in block.decls() {
-                if d.important != want_imp {
-                    continue;
-                }
-                if d.name == "font-family" {
-                    *ff = Some(std::borrow::Cow::Borrowed(d.value.as_str()));
-                } else if d.name == "font"
-                    && let Some(sh) = crate::font_shorthand::parse_font_shorthand(&d.value, fonts)
-                {
-                    *ff = Some(std::borrow::Cow::Owned(sh.family));
+            for c in candidates {
+                if c.block.has_font_family_or_font() && c.block.has_normal_decl() {
+                    scan_ff(&mut pre_ff, c.block, false, &fonts);
                 }
             }
-        }
-        for c in candidates {
-            if c.block.has_font_family_or_font() && c.block.has_normal_decl() {
-                scan_ff(&mut pre_ff, c.block, false, &fonts);
-            }
-        }
-        if let Some(ref inline) = inline_block
-            && inline.has_font_family_or_font()
-            && inline.has_normal_decl()
-        {
-            scan_ff(&mut pre_ff, inline, false, &fonts);
-        }
-        for c in &important_order {
-            if c.block.has_font_family_or_font() && c.block.has_important_decl() {
-                scan_ff(&mut pre_ff, c.block, true, &fonts);
-            }
-        }
-        if let Some(ref inline) = inline_block
-            && inline.has_font_family_or_font()
-            && inline.has_important_decl()
-        {
-            scan_ff(&mut pre_ff, inline, true, &fonts);
-        }
-    }
-    let ch_ratio = if pre_ff.as_deref().is_some_and(|f| {
-        f.split(',').next().is_some_and(|first| {
-            first
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .eq_ignore_ascii_case("ahem")
-        })
-    }) {
-        1.0
-    } else {
-        0.5
-    };
-    crate::geom::with_ch_ratio(ch_ratio, || {
-        if needs_revert_pass {
-            apply_author_decls_with_revert(
-                &mut style,
-                candidates,
-                &important_order,
-                inline_block.as_ref(),
-                &fonts,
-                parent,
-            );
-        } else {
-            for candidate in candidates {
-                if candidate.block.has_normal_decl() {
-                    crate::unit_cycles::with_rule_base_url(candidate.base_url, || {
-                        super::apply_decl::apply_parsed_decls_no_custom(
-                            &mut style,
-                            candidate.block,
-                            &fonts,
-                            Importance::Normal,
-                            parent,
-                        );
-                    });
-                }
-            }
-            // Inline style (same font context: inline em resolves against the
-            // element's own font-size too).
             if let Some(ref inline) = inline_block
+                && inline.has_font_family_or_font()
                 && inline.has_normal_decl()
             {
-                crate::unit_cycles::with_rule_base_url(None, || {
+                scan_ff(&mut pre_ff, inline, false, &fonts);
+            }
+            for c in &important_order {
+                if c.block.has_font_family_or_font() && c.block.has_important_decl() {
+                    scan_ff(&mut pre_ff, c.block, true, &fonts);
+                }
+            }
+            if let Some(ref inline) = inline_block
+                && inline.has_font_family_or_font()
+                && inline.has_important_decl()
+            {
+                scan_ff(&mut pre_ff, inline, true, &fonts);
+            }
+        }
+        let ch_ratio = if pre_ff.as_deref().is_some_and(font_family_primary_is_ahem) {
+            1.0
+        } else {
+            0.5
+        };
+        let mut run_author_passes = || {
+            if needs_revert_pass {
+                apply_author_decls_with_revert(
+                    &mut style,
+                    candidates,
+                    &important_order,
+                    inline_block.as_ref(),
+                    &fonts,
+                    parent,
+                );
+            } else {
+                for candidate in candidates {
+                    if candidate.block.has_normal_decl() {
+                        if candidate.base_url.is_some()
+                            && block_needs_rule_base_url(candidate.block)
+                        {
+                            crate::unit_cycles::with_rule_base_url(candidate.base_url, || {
+                                super::apply_decl::apply_parsed_decls_no_custom(
+                                    &mut style,
+                                    candidate.block,
+                                    &fonts,
+                                    Importance::Normal,
+                                    parent,
+                                );
+                            });
+                        } else {
+                            super::apply_decl::apply_parsed_decls_no_custom(
+                                &mut style,
+                                candidate.block,
+                                &fonts,
+                                Importance::Normal,
+                                parent,
+                            );
+                        }
+                    }
+                }
+                // Inline style (same font context: inline em resolves against the
+                // element's own font-size too). `RULE_BASE_URL` is always `None`
+                // outside candidate blocks so `effective_base_url()` uses `DOC_BASE_URL`.
+                if let Some(ref inline) = inline_block
+                    && inline.has_normal_decl()
+                {
                     super::apply_decl::apply_parsed_decls_no_custom(
                         &mut style,
                         inline,
@@ -1065,25 +1106,35 @@ fn cascade_element_with_candidates(
                         Importance::Normal,
                         parent,
                     );
-                });
-            }
-            for candidate in &important_order {
-                if candidate.block.has_important_decl() {
-                    crate::unit_cycles::with_rule_base_url(candidate.base_url, || {
-                        super::apply_decl::apply_parsed_decls_no_custom(
-                            &mut style,
-                            candidate.block,
-                            &fonts,
-                            Importance::Important,
-                            parent,
-                        );
-                    });
                 }
-            }
-            if let Some(ref inline) = inline_block
-                && inline.has_important_decl()
-            {
-                crate::unit_cycles::with_rule_base_url(None, || {
+                for candidate in &important_order {
+                    if candidate.block.has_important_decl() {
+                        if candidate.base_url.is_some()
+                            && block_needs_rule_base_url(candidate.block)
+                        {
+                            crate::unit_cycles::with_rule_base_url(candidate.base_url, || {
+                                super::apply_decl::apply_parsed_decls_no_custom(
+                                    &mut style,
+                                    candidate.block,
+                                    &fonts,
+                                    Importance::Important,
+                                    parent,
+                                );
+                            });
+                        } else {
+                            super::apply_decl::apply_parsed_decls_no_custom(
+                                &mut style,
+                                candidate.block,
+                                &fonts,
+                                Importance::Important,
+                                parent,
+                            );
+                        }
+                    }
+                }
+                if let Some(ref inline) = inline_block
+                    && inline.has_important_decl()
+                {
                     super::apply_decl::apply_parsed_decls_no_custom(
                         &mut style,
                         inline,
@@ -1091,24 +1142,29 @@ fn cascade_element_with_candidates(
                         Importance::Important,
                         parent,
                     );
-                });
+                }
+            }
+        };
+        if ch_ratio != 0.5 {
+            crate::geom::with_ch_ratio(ch_ratio, run_author_passes);
+        } else {
+            run_author_passes();
+        }
+        if unit_cycles.font_size_cyclic {
+            style.font_size = Some(parent_fs);
+        } else if fs_win.is_some() && !needs_revert_pass {
+            // Keep the parent-resolved pre-pass `font-size` whenever no `font` or
+            // `all` shorthand participated in the author pass, so an earlier
+            // `font-size: 11px` never clobbers a later winning `10em`/`2lh`/`calc()`.
+            let has_fs_shorthand = candidates.iter().any(|c| c.block.has_font_or_all())
+                || inline_block.as_ref().is_some_and(|b| b.has_font_or_all());
+            if !has_fs_shorthand {
+                style.font_size = Some(own_fs);
             }
         }
-    });
-    if unit_cycles.font_size_cyclic {
-        style.font_size = Some(parent_fs);
-    } else if fs_win.is_some() && !needs_revert_pass {
-        // Keep the parent-resolved pre-pass `font-size` whenever no `font` or
-        // `all` shorthand participated in the author pass, so an earlier
-        // `font-size: 11px` never clobbers a later winning `10em`/`2lh`/`calc()`.
-        let has_fs_shorthand = candidates.iter().any(|c| c.block.has_font_or_all())
-            || inline_block.as_ref().is_some_and(|b| b.has_font_or_all());
-        if !has_fs_shorthand {
-            style.font_size = Some(own_fs);
+        if unit_cycles.line_height_cyclic {
+            style.line_height = parent.and_then(|p| p.line_height);
         }
-    }
-    if unit_cycles.line_height_cyclic {
-        style.line_height = parent.and_then(|p| p.line_height);
     }
     // CSS Position 4 §2.1 (Top Layer): `position: static` and `position: relative`
     // compute to `absolute` on top-layer elements (e.g. `dialog:modal`).

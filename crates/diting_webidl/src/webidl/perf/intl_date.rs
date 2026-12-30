@@ -10,30 +10,23 @@
 //! - Native-alias registration via `globalThis.__diting_markNative(wrapped, orig)`
 
 use super::intl_date_helpers::{
-    call_method, cb_loc_snoop_get, cb_loc_snoop_has, cb_tz_opts_get, fix_intl_resolved_locale,
-    format_zoned_with, icu_locale_to_bcp47, is_explicit_tz_date_str, locales_fell_back_to_default,
-    reflect_apply, reflect_construct, set_proto_ctor, stamp_intl_default_locale,
-    to_primitive_default, wrap_locale_snooper, wrap_tz_options_proxy,
+    cache_store_host_matches_tz, call_method, cb_loc_snoop_get, cb_loc_snoop_has, cb_tz_opts_get,
+    fast_cached_host_matches_tz, fix_intl_resolved_locale, format_zoned_with,
+    is_explicit_tz_date_str, locales_fell_back_to_default, note_intl_persona_installed,
+    persona_priv_get, reflect_apply, reflect_construct, set_proto_ctor, stamp_intl_default_locale,
+    to_primitive_default, with_cached_persona, wrap_locale_snooper, wrap_tz_options_proxy,
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    alloc_slot, as_arr, as_obj, get_slot, idx_bool, idx_fn, idx_obj, idx_str_lossy, pack_data,
-    priv_get, prop_f64, prop_fn, prop_obj, prop_str_lossy, set_prop_str, unpack_op, unpack_slot,
-    webidl_cb,
+    alloc_slot, as_arr, as_obj, get_slot, idx_bool, idx_fn, idx_obj, idx_str_lossy,
+    intl_persona_gen, pack_data, priv_key_bytes, prop_f64, prop_fn, prop_obj, prop_str_lossy,
+    set_prop_str, unpack_op, unpack_slot, webidl_cb,
 };
 use crate::webidl::dom::dom_shims_core::install_hidden_val as def_hidden_prop;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use v8::Local;
 
 use crate::webidl::core::v8_util::mk_i32_fn as mk_fn;
-
-#[rustfmt::skip]
-const LANG_TZ_MAP: &[(&str, &str)] = &[
-    ("zh", "Asia/Shanghai"), ("ja", "Asia/Tokyo"), ("ko", "Asia/Seoul"),
-    ("en", "America/New_York"), ("de", "Europe/Berlin"), ("fr", "Europe/Paris"),
-    ("es", "Europe/Madrid"), ("it", "Europe/Rome"), ("ru", "Europe/Moscow"),
-    ("pt", "Europe/Lisbon"), ("nl", "Europe/Amsterdam"), ("tr", "Europe/Istanbul"),
-];
 
 const LOCAL_GETTERS: &[(&str, &str)] = &[
     ("getFullYear", "getUTCFullYear"),
@@ -92,22 +85,6 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_loc_snoop_has,
 );
 
-fn persona_priv_get<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    key: &[u8],
-) -> Option<Local<'s, v8::Value>> {
-    if let Some(v) = priv_get(scope, global, key) {
-        return Some(v);
-    }
-    if let Some(top) =
-        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
-    {
-        return priv_get(scope, top, key);
-    }
-    None
-}
-
 fn lang_list_vec(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> Vec<String> {
     let raw = match persona_priv_get(scope, global, b"diting#g:lang") {
         Some(v) if v.boolean_value(scope) => v.to_rust_string_lossy(scope),
@@ -130,42 +107,16 @@ fn lang_list_vec(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) ->
     out
 }
 
-fn tz_from_lang(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> String {
-    let list = lang_list_vec(scope, global);
-    let lang = list[0].to_ascii_lowercase();
-    for &(k, v) in LANG_TZ_MAP {
-        if lang.starts_with(k) {
-            return v.to_string();
-        }
-    }
-    "Asia/Shanghai".to_string()
-}
-
 fn resolve_tz(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> String {
-    if let Some(pin) = persona_priv_get(scope, global, b"diting#g:tz")
-        && pin.is_string()
-    {
-        let s = pin.to_rust_string_lossy(scope);
-        if !s.is_empty() {
-            return s;
-        }
-    }
-    tz_from_lang(scope, global)
+    with_cached_persona(scope, global, |e| e.tz.clone())
 }
 
 fn default_locale_tag(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> String {
-    if let Some(pin) = persona_priv_get(scope, global, b"diting#g:locale")
-        && pin.is_string()
-    {
-        let s = pin.to_rust_string_lossy(scope);
-        if !s.is_empty() {
-            return icu_locale_to_bcp47(&s);
-        }
-    }
-    lang_list_vec(scope, global)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "zh-CN".to_string())
+    with_cached_persona(scope, global, |e| e.default_locale.clone())
+}
+
+fn ui_lang_tag(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> String {
+    with_cached_persona(scope, global, |e| e.ui_lang.clone())
 }
 
 fn resolve_locale_arg<'s>(
@@ -362,10 +313,7 @@ fn format_zoned(
 ) -> Option<String> {
     let tz = resolve_tz(scope, global);
     let orig_dtf = idx_fn(scope, st, ST_ORIG_DTF)?;
-    let ui_lang = lang_list_vec(scope, global)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "en-US".to_string());
+    let ui_lang = ui_lang_tag(scope, global);
     format_zoned_with(scope, orig_dtf, date, &tz, &ui_lang, kind)
 }
 
@@ -393,9 +341,13 @@ fn host_matches_tz(
     global: Local<v8::Object>,
     st: Local<v8::Array>,
 ) -> bool {
-    let tz = resolve_tz(scope, global);
+    let epoch = intl_persona_gen();
+    let (tz, cached_hm) = with_cached_persona(scope, global, |e| (e.tz.clone(), e.host_matches_tz));
+    if let Some(ok) = cached_hm {
+        return ok;
+    }
     let cached_tz = idx_str_lossy(scope, st, ST_HOST_OK_TZ).unwrap_or_default();
-    if cached_tz != tz {
+    let ok = if cached_tz != tz {
         let mut ok = true;
         if let (Some(orig_date), Some(host_off)) = (
             idx_fn(scope, st, ST_ORIG_DATE),
@@ -426,9 +378,12 @@ fn host_matches_tz(
         let tz_v = v8_str(scope, &tz);
         st.set_index(scope, ST_HOST_OK, ok_v.into());
         st.set_index(scope, ST_HOST_OK_TZ, tz_v.into());
-        return ok;
-    }
-    idx_bool(scope, st, ST_HOST_OK)
+        ok
+    } else {
+        idx_bool(scope, st, ST_HOST_OK)
+    };
+    cache_store_host_matches_tz(scope, global, epoch, ok);
+    ok
 }
 
 fn zoned_set<'s>(
@@ -486,8 +441,7 @@ fn zoned_set<'s>(
 }
 
 fn dtf_explicit_tz_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    let k = v8_str(scope, "diting:dtf_explicit_tz");
-    v8::Private::for_api(scope, Some(k))
+    priv_key_bytes(scope, b"diting:dtf_explicit_tz")
 }
 
 type LocaleSnoop<'s> = (Local<'s, v8::Array>, Local<'s, v8::Array>);
@@ -628,8 +582,85 @@ webidl_cb!(fn cb_locale_arg(scope, global, args, mut rv) {
 // 30: String.prototype.localeCompare
 webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let slot = unpack_slot(packed);
     let op = unpack_op(packed);
+
+    // Zero-alloc hot paths BEFORE `get_current_context` / `global` / `get_state_arr`:
+    // - `op 8..=16`: Date.prototype.getFullYear..getMilliseconds, getYear
+    // - `op 17..=24`: Date.prototype.setFullYear..setMilliseconds, setYear
+    // - `op 25`: `new Date(...)`
+    if (8..=16).contains(&op) {
+        let this_arg = args.get(1);
+        if this_arg.is_date()
+            && fast_cached_host_matches_tz(scope) == Some(true)
+            && let Ok(target_fn) = Local::<v8::Function>::try_from(args.get(0))
+        {
+            rv_opt(&mut rv, target_fn.call(scope, this_arg, &[]));
+            return None;
+        }
+    } else if (17..=24).contains(&op) {
+        let this_arg = args.get(1);
+        if this_arg.is_date()
+            && fast_cached_host_matches_tz(scope) == Some(true)
+            && let (Ok(target_fn), Ok(arr)) = (
+                Local::<v8::Function>::try_from(args.get(0)),
+                Local::<v8::Array>::try_from(args.get(2)),
+            )
+        {
+            let len = arr.length();
+            if len <= 4 {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                let mut stack = [undef; 4];
+                for (i, s) in stack.iter_mut().take(len as usize).enumerate() {
+                    *s = arr.get_index(scope, i as u32)?;
+                }
+                rv_opt(
+                    &mut rv,
+                    target_fn.call(scope, this_arg, &stack[..len as usize]),
+                );
+                return None;
+            }
+        }
+    } else if op == 25 {
+        let target = args.get(0);
+        let nt = args.get(2);
+        let same_nt = nt.strict_equals(target)
+            || Local::<v8::Proxy>::try_from(nt)
+                .ok()
+                .is_some_and(|p| p.get_target(scope).strict_equals(target));
+        if same_nt
+            && let (Ok(target_fn), Ok(arr)) = (
+                Local::<v8::Function>::try_from(target),
+                Local::<v8::Array>::try_from(args.get(1)),
+            )
+        {
+            let len = arr.length();
+            if len == 0 {
+                rv_opt(&mut rv, target_fn.new_instance(scope, &[]));
+                return None;
+            }
+            if len == 1 {
+                let v0 = arr.get_index(scope, 0)?;
+                if v0.is_number() || v0.is_date() || fast_cached_host_matches_tz(scope) == Some(true)
+                {
+                    rv_opt(&mut rv, target_fn.new_instance(scope, &[v0]));
+                    return None;
+                }
+            } else if len <= 7 && fast_cached_host_matches_tz(scope) == Some(true) {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                let mut stack = [undef; 7];
+                for (i, s) in stack.iter_mut().take(len as usize).enumerate() {
+                    *s = arr.get_index(scope, i as u32)?;
+                }
+                rv_opt(
+                    &mut rv,
+                    target_fn.new_instance(scope, &stack[..len as usize]),
+                );
+                return None;
+            }
+        }
+    }
+
+    let slot = unpack_slot(packed);
     let global = scope.get_current_context().global(scope);
     let st = get_state_arr(scope, global, slot)?;
 
@@ -764,8 +795,15 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                 }
                 8..=15 => {
                     if host_matches_tz(scope, global, st) {
-                        let empty = v8::Array::new(scope, 0);
-                        rv_opt(&mut rv, reflect_apply(scope, global, target, this_arg, empty.into()));
+                        if let Ok(target_fn) = Local::<v8::Function>::try_from(target) {
+                            rv_opt(&mut rv, target_fn.call(scope, this_arg, &[]));
+                        } else {
+                            let empty = v8::Array::new(scope, 0);
+                            rv_opt(
+                                &mut rv,
+                                reflect_apply(scope, global, target, this_arg, empty.into()),
+                            );
+                        }
                     } else if let Some(wall) = wall_ms(scope, global, st, date) {
                         let utc_name = LOCAL_GETTERS[(op - 8) as usize].1;
                         rv_opt(&mut rv, call_method(scope, wall, utc_name, &[]));
@@ -773,8 +811,15 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                 }
                 16 => {
                     if host_matches_tz(scope, global, st) {
-                        let empty = v8::Array::new(scope, 0);
-                        rv_opt(&mut rv, reflect_apply(scope, global, target, this_arg, empty.into()));
+                        if let Ok(target_fn) = Local::<v8::Function>::try_from(target) {
+                            rv_opt(&mut rv, target_fn.call(scope, this_arg, &[]));
+                        } else {
+                            let empty = v8::Array::new(scope, 0);
+                            rv_opt(
+                                &mut rv,
+                                reflect_apply(scope, global, target, this_arg, empty.into()),
+                            );
+                        }
                     } else if let Some(wall) = wall_ms(scope, global, st, date) {
                         let yr = call_method(scope, wall, "getUTCFullYear", &[])
                             .and_then(|v| v.number_value(scope))
@@ -973,10 +1018,17 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                 .get_index(scope, 1)
                 .unwrap_or_else(|| v8::undefined(scope).into());
             let loc = resolve_locale_arg(scope, global, a0);
-            let out_a = v8::Array::new(scope, 2);
-            out_a.set_index(scope, 0, loc);
-            out_a.set_index(scope, 1, a1);
-            rv_opt(&mut rv, reflect_apply(scope, global, target, this_arg, out_a.into()));
+            if let Ok(target_fn) = Local::<v8::Function>::try_from(target) {
+                rv_opt(&mut rv, target_fn.call(scope, this_arg, &[loc, a1]));
+            } else {
+                let out_a = v8::Array::new(scope, 2);
+                out_a.set_index(scope, 0, loc);
+                out_a.set_index(scope, 1, a1);
+                rv_opt(
+                    &mut rv,
+                    reflect_apply(scope, global, target, this_arg, out_a.into()),
+                );
+            }
         }
         30 => {
             let target = args.get(0);
@@ -993,11 +1045,18 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                 .get_index(scope, 2)
                 .unwrap_or_else(|| v8::undefined(scope).into());
             let loc = resolve_locale_arg(scope, global, a1);
-            let out_a = v8::Array::new(scope, 3);
-            out_a.set_index(scope, 0, a0);
-            out_a.set_index(scope, 1, loc);
-            out_a.set_index(scope, 2, a2);
-            rv_opt(&mut rv, reflect_apply(scope, global, target, this_arg, out_a.into()));
+            if let Ok(target_fn) = Local::<v8::Function>::try_from(target) {
+                rv_opt(&mut rv, target_fn.call(scope, this_arg, &[a0, loc, a2]));
+            } else {
+                let out_a = v8::Array::new(scope, 3);
+                out_a.set_index(scope, 0, a0);
+                out_a.set_index(scope, 1, loc);
+                out_a.set_index(scope, 2, a2);
+                rv_opt(
+                    &mut rv,
+                    reflect_apply(scope, global, target, this_arg, out_a.into()),
+                );
+            }
         }
         _ => {}
     }
@@ -1055,6 +1114,7 @@ fn wrap_method<'s>(
 pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let is_child_realm =
         crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global).is_some();
+    note_intl_persona_installed(scope, is_child_realm);
     if !is_child_realm {
         let ll_fn = mk_fn(scope, cb_lang_list, "__ditingLangList", 0, 0);
         let la_fn = mk_fn(scope, cb_locale_arg, "__ditingLocaleArg", 1, 0);
@@ -1187,5 +1247,185 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
         && let Some(proto) = prop_obj(scope, ctor, "prototype")
     {
         let _ = wrap_method(scope, global, proto, "localeCompare", slot, 30);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webidl::core::v8_util::{TEST_INTL_GEN_LOCK, priv_delete, priv_set};
+    use diting_runtime::vm::{SharedIsolate, Vm};
+
+    fn boot_intl_vm() -> Vm {
+        let mut vm = Vm::new();
+        let _realm = crate::attach_realm_state(&mut vm);
+        crate::set_dom_tree(&mut vm, Some(diting_dom::DomTree::new()));
+        vm.with_scope(|scope| {
+            crate::dom_wrapper::sync_isolate_fast_ptrs(scope);
+            let global = scope.get_current_context().global(scope);
+            install_intl_date_persona(scope, global);
+        });
+        vm
+    }
+
+    #[test]
+    fn intl_date_cache_hits_and_invalidates_on_tz_locale_lang_changes() {
+        let _guard = TEST_INTL_GEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut vm = boot_intl_vm();
+        // Pin UTC first: 2026-01-15T12:00:00Z -> getHours() === 12
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let v = v8_str(scope, "UTC");
+            priv_set(scope, g, b"diting#g:tz", v.into());
+        });
+        assert_eq!(
+            vm.eval_string("new Date(Date.UTC(2026, 0, 15, 12, 30, 0)).getHours()")
+                .unwrap(),
+            "12"
+        );
+        // Second call hits the per-thread persona cache cleanly.
+        vm.with_scope(|scope| {
+            assert!(
+                fast_cached_host_matches_tz(scope).is_some(),
+                "host_matches_tz must be cached after first Date getter call"
+            );
+        });
+        assert_eq!(
+            vm.eval_string("new Date(Date.UTC(2026, 0, 15, 12, 30, 0)).getMinutes()")
+                .unwrap(),
+            "30"
+        );
+
+        // Immediately switch tz to Asia/Tokyo (+9): cache MUST invalidate on the very next call.
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let v = v8_str(scope, "Asia/Tokyo");
+            priv_set(scope, g, b"diting#g:tz", v.into());
+            assert_eq!(
+                fast_cached_host_matches_tz(scope),
+                None,
+                "changing diting#g:tz must immediately invalidate cached host_matches_tz"
+            );
+        });
+        assert_eq!(
+            vm.eval_string("new Date(Date.UTC(2026, 0, 15, 12, 30, 0)).getHours()")
+                .unwrap(),
+            "21"
+        );
+        assert_eq!(
+            vm.eval_string("Intl.DateTimeFormat().resolvedOptions().timeZone")
+                .unwrap(),
+            "Asia/Tokyo"
+        );
+
+        // Switch tz to America/New_York (-5 in January): 12:00Z -> 07:00
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let v = v8_str(scope, "America/New_York");
+            priv_set(scope, g, b"diting#g:tz", v.into());
+        });
+        assert_eq!(
+            vm.eval_string("new Date(Date.UTC(2026, 0, 15, 12, 30, 0)).getHours()")
+                .unwrap(),
+            "7"
+        );
+
+        // Delete tz override and switch lang to ja-JP -> derives Asia/Tokyo (+9) and ja-JP locale.
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            priv_delete(scope, g, b"diting#g:tz");
+            let lv = v8_str(scope, "ja-JP");
+            priv_set(scope, g, b"diting#g:lang", lv.into());
+        });
+        assert_eq!(
+            vm.eval_string("new Date(Date.UTC(2026, 0, 15, 12, 30, 0)).getHours()")
+                .unwrap(),
+            "21"
+        );
+        assert_eq!(
+            vm.eval_string("new Intl.NumberFormat().resolvedOptions().locale")
+                .unwrap(),
+            "ja-JP"
+        );
+
+        // Pin locale override -> immediately visible in Intl.NumberFormat and toLocaleString.
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let loc = v8_str(scope, "de_DE");
+            priv_set(scope, g, b"diting#g:locale", loc.into());
+        });
+        assert_eq!(
+            vm.eval_string("new Intl.NumberFormat().resolvedOptions().locale")
+                .unwrap(),
+            "de-DE"
+        );
+        assert_eq!(
+            vm.eval_string("(1234.5).toLocaleString()").unwrap(),
+            "1.234,5"
+        );
+
+        // Delete locale override -> reverts immediately to ja-JP.
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            priv_delete(scope, g, b"diting#g:locale");
+        });
+        assert_eq!(
+            vm.eval_string("new Intl.NumberFormat().resolvedOptions().locale")
+                .unwrap(),
+            "ja-JP"
+        );
+
+        // Verify `Date` setters, `new Date(...)` (0, 1, multi-arg), and Date subclassing.
+        assert_eq!(
+            vm.eval_string(
+                "(() => { \
+                    const d = new Date(2026, 0, 15, 9, 5, 0); \
+                    d.setHours(14, 22); \
+                    class SubDate extends Date {} \
+                    const sd = new SubDate(Date.UTC(2026, 0, 15, 0, 0, 0)); \
+                    return [d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), sd instanceof SubDate].join(','); \
+                })()"
+            )
+            .unwrap(),
+            "2026,0,15,14,22,true"
+        );
+    }
+
+    #[test]
+    fn intl_date_cache_isolates_shared_isolate_realms() {
+        let _guard = TEST_INTL_GEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = SharedIsolate::new();
+        let mut vm1 = Vm::new_in_shared_isolate(shared.clone());
+        let mut vm2 = Vm::new_in_shared_isolate(shared);
+        let _r1 = crate::attach_realm_state(&mut vm1);
+        let _r2 = crate::attach_realm_state(&mut vm2);
+        crate::set_dom_tree(&mut vm1, Some(diting_dom::DomTree::new()));
+        crate::set_dom_tree(&mut vm2, Some(diting_dom::DomTree::new()));
+
+        vm1.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            install_intl_date_persona(scope, g);
+            let tz = v8_str(scope, "UTC");
+            priv_set(scope, g, b"diting#g:tz", tz.into());
+        });
+        vm2.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            install_intl_date_persona(scope, g);
+            let tz = v8_str(scope, "Asia/Tokyo");
+            priv_set(scope, g, b"diting#g:tz", tz.into());
+        });
+
+        for _ in 0..3 {
+            assert_eq!(
+                vm1.eval_string("new Date(Date.UTC(2026, 0, 15, 10, 0, 0)).getHours()")
+                    .unwrap(),
+                "10"
+            );
+            assert_eq!(
+                vm2.eval_string("new Date(Date.UTC(2026, 0, 15, 10, 0, 0)).getHours()")
+                    .unwrap(),
+                "19"
+            );
+        }
     }
 }

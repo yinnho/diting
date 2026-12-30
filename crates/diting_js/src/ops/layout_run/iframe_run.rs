@@ -203,7 +203,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static IFRAME_SHEET_FAST_CACHE: std::cell::RefCell<Vec<(IframeSheetFastKey, IframeSheetFastVal)>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    static IFRAME_CSS_PARSE_LRU: std::cell::RefCell<Vec<(u64, super::super::state::ParsedShadowSheet)>> =
+    static IFRAME_CSS_PARSE_LRU: std::cell::RefCell<Vec<(u64, super::super::state::ParsedShadowSheet, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -256,12 +256,36 @@ pub(crate) fn parse_iframe_viewport_opts(arg2: &str) -> (f32, f32, bool) {
 }
 
 #[cfg(feature = "screenshot")]
+fn has_scroll_snap_css_fast(css: &str) -> bool {
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    if len < 13 {
+        return false;
+    }
+    // Both "scroll-margin" (len 13) and "scroll-padding" (len 14) share ASCII
+    // '-' at offset 6; jump directly between '-' occurrences in one pass.
+    let mut off = 0usize;
+    while let Some(rel) = css[off..].find('-') {
+        let dash = off + rel;
+        if dash >= 6
+            && bytes[dash - 6..dash].eq_ignore_ascii_case(b"scroll")
+            && ((dash + 7 <= len && bytes[dash + 1..dash + 7].eq_ignore_ascii_case(b"margin"))
+                || (dash + 8 <= len && bytes[dash + 1..dash + 8].eq_ignore_ascii_case(b"padding")))
+        {
+            return true;
+        }
+        off = dash + 1;
+    }
+    false
+}
+
+#[cfg(feature = "screenshot")]
 fn iframe_parse_css(
     gs: &JsState,
     css: &str,
     vw: f32,
     vh: f32,
-) -> (u64, super::super::state::ParsedShadowSheet) {
+) -> (u64, super::super::state::ParsedShadowSheet, bool) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     css.hash(&mut h);
@@ -271,27 +295,44 @@ fn iframe_parse_css(
     matches!(gs.media_type, diting_css::CssMediaType::Print).hash(&mut h);
     gs.media_overrides.features.hash(&mut h);
     let key = h.finish();
+    if let Some((hit, has_snap)) = IFRAME_CSS_PARSE_LRU.with(|c| {
+        let mut v = c.borrow_mut();
+        v.iter().position(|(k, _, _)| *k == key).map(|pos| {
+            let entry = v.remove(pos);
+            let arc = std::sync::Arc::clone(&entry.1);
+            let snap = entry.2;
+            v.push(entry);
+            (arc, snap)
+        })
+    }) {
+        let already_cached = gs
+            .iframe_sheet_parse_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|(k, _)| *k == key);
+        if !already_cached {
+            *gs.iframe_sheet_parse_cache.borrow_mut() = Some((key, std::sync::Arc::clone(&hit)));
+        }
+        return (key, hit, has_snap);
+    }
     if let Some(hit) = gs
         .iframe_sheet_parse_cache
         .borrow()
         .as_ref()
         .and_then(|(k, a)| (*k == key).then(|| std::sync::Arc::clone(a)))
     {
-        return (key, hit);
-    }
-    if let Some(hit) = IFRAME_CSS_PARSE_LRU.with(|c| {
-        let mut v = c.borrow_mut();
-        v.iter().position(|(k, _)| *k == key).map(|pos| {
-            let entry = v.remove(pos);
-            let arc = std::sync::Arc::clone(&entry.1);
-            v.push(entry);
-            arc
-        })
-    }) {
-        *gs.iframe_sheet_parse_cache.borrow_mut() = Some((key, std::sync::Arc::clone(&hit)));
-        return (key, hit);
+        let has_snap = has_scroll_snap_css_fast(css);
+        IFRAME_CSS_PARSE_LRU.with(|c| {
+            let mut v = c.borrow_mut();
+            if v.len() >= 16 {
+                v.remove(0);
+            }
+            v.push((key, std::sync::Arc::clone(&hit), has_snap));
+        });
+        return (key, hit, has_snap);
     }
     *gs.iframe_sheet_parse_cache.borrow_mut() = None;
+    let has_snap = has_scroll_snap_css_fast(css);
     let parsed = diting_css::props::with_session_props(None, &[], || {
         let (rules, keyframes) = diting_css::parse_stylesheet_timed_with(
             css,
@@ -303,22 +344,26 @@ fn iframe_parse_css(
     });
     IFRAME_CSS_PARSE_LRU.with(|c| {
         let mut v = c.borrow_mut();
-        if v.len() >= 8 {
+        if v.len() >= 16 {
             v.remove(0);
         }
-        v.push((key, std::sync::Arc::clone(&parsed)));
+        v.push((key, std::sync::Arc::clone(&parsed), has_snap));
     });
     *gs.iframe_sheet_parse_cache.borrow_mut() = Some((key, std::sync::Arc::clone(&parsed)));
-    (key, parsed)
+    (key, parsed, has_snap)
 }
 
 #[cfg(feature = "screenshot")]
 fn iframe_media_hash(gs: &JsState) -> u64 {
+    if gs.media_overrides.features.is_empty() {
+        return u64::from(matches!(gs.media_type, diting_css::CssMediaType::Print));
+    }
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
     matches!(gs.media_type, diting_css::CssMediaType::Print).hash(&mut h);
     gs.media_overrides.features.hash(&mut h);
-    h.finish()
+    let out = h.finish();
+    if out <= 1 { out.wrapping_add(2) } else { out }
 }
 
 #[cfg(feature = "screenshot")]
@@ -406,9 +451,7 @@ fn iframe_resolve_sheet_fast(
         let ext = gs.ext_sheets.borrow();
         sheet_cache::collect_iframe_css(dom, root, &ext)
     };
-    let has_scroll_snap_box_css = super::incremental::contains_ascii_ci(&css, "scroll-margin")
-        || super::incremental::contains_ascii_ci(&css, "scroll-padding");
-    let (css_key, parsed) = iframe_parse_css(gs, &css, vw, vh);
+    let (css_key, parsed, has_scroll_snap_box_css) = iframe_parse_css(gs, &css, vw, vh);
     IFRAME_SHEET_FAST_CACHE.with(|c| {
         let mut v = c.borrow_mut();
         if let Some(pos) = v.iter().position(|(k, _)| k == &key) {
@@ -467,8 +510,7 @@ pub(crate) fn iframe_has_scroll_snap_box_css(gs: &JsState, dom: &DomTree, root: 
         let ext = gs.ext_sheets.borrow();
         sheet_cache::collect_iframe_css(dom, root, &ext)
     };
-    super::incremental::contains_ascii_ci(&css, "scroll-margin")
-        || super::incremental::contains_ascii_ci(&css, "scroll-padding")
+    has_scroll_snap_css_fast(&css)
 }
 
 #[cfg(feature = "screenshot")]

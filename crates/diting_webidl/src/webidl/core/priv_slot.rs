@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use v8::{self, Local};
 
@@ -52,10 +53,92 @@ impl Hasher for FxByteHasher {
     }
 }
 
+/// Global monotonic generation counter bumped whenever any realm writes or
+/// deletes `diting#g:tz`, `diting#g:lang`, or `diting#g:locale` (or tears down
+/// a cached Intl/Date realm/isolate). Lets `intl_date::cb_proxy_trap` validate
+/// its per-thread persona cache with a single atomic load on the hot path.
+static INTL_PERSONA_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline(always)]
+pub(crate) fn intl_persona_gen() -> u64 {
+    INTL_PERSONA_GEN.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub(crate) fn bump_intl_persona_gen() {
+    INTL_PERSONA_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+#[inline(always)]
+fn is_intl_persona_key(name: &[u8]) -> bool {
+    matches!(name, b"diting#g:tz" | b"diting#g:lang" | b"diting#g:locale")
+}
+
 const PRIV_KEY_CACHE_CAP: usize = 2048;
 const PRIV_CACHE_SETS: usize = 512;
 const PRIV_INLINE_CAP: usize = 32;
 const PRIV_EMPTY: u16 = u16::MAX;
+const HOT_PRIV_KEY_COUNT: usize = 48;
+
+/// Compile-time direct slot table for the hottest `v8::Private` keys across
+/// DOM, Events, Canvas 2D, Trusted Types, Iframes, and Intl/Date. Because
+/// `priv_key_bytes` and `priv_{get,set,has,delete}` are `#[inline]`, LLVM
+/// constant-folds literal keys directly to `Some(idx)` (zero hashing, zero
+/// slice compare) or `None` (no hot-table check at runtime).
+#[inline(always)]
+pub(crate) fn hot_priv_key_slot(name: &[u8]) -> Option<usize> {
+    match name {
+        b"diting#g:patchSlots" => Some(0),
+        b"diting#s:native_sr_slot" => Some(1),
+        b"diting#g:ops" => Some(2),
+        b"diting#owner_doc" => Some(3),
+        b"diting#g:markNative" => Some(4),
+        b"diting#g:focused" => Some(5),
+        b"diting#g:tiFocused" => Some(6),
+        b"diting#g:clickTarget" => Some(7),
+        b"diting#g:inMoveBefore" => Some(8),
+        b"diting#g:activeNodeIters" => Some(9),
+        b"diting#g:openCloseables" => Some(10),
+        b"diting#g:modalDialogs" => Some(11),
+        b"diting#d:fullscreenEl" => Some(12),
+        b"diting#g:hasForeignDoc" => Some(13),
+        b"diting#g:touchEnabled" => Some(14),
+        b"diting#g:tz" => Some(15),
+        b"diting#g:lang" => Some(16),
+        b"diting#g:locale" => Some(17),
+        b"diting#iframeEl" => Some(18),
+        b"diting#iframeWin" => Some(19),
+        b"diting#iframeDoc" => Some(20),
+        b"diting#iframeCsp" => Some(21),
+        b"diting#tt_cached_head" => Some(22),
+        b"diting#tt_script_tainted" => Some(23),
+        b"diting#tt_script_text" => Some(24),
+        b"diting#g:nextSpvTarget" => Some(25),
+        b"diting#evx" => Some(26),
+        b"diting#ev-dp" => Some(27),
+        b"diting#ev-itdesc" => Some(28),
+        b"diting#ev-ctx-itget" => Some(29),
+        b"diting#et-order" => Some(30),
+        b"diting#incumbent" => Some(31),
+        b"diting#frameOn" => Some(32),
+        b"diting#dom-exception" => Some(33),
+        b"diting#s:ptr_caps" => Some(34),
+        b"diting:from_el_click" => Some(35),
+        b"diting:ev_dispatch_stack" => Some(36),
+        b"diting#c2d_id" => Some(37),
+        b"diting#c2d_st" => Some(38),
+        b"diting#c2d_font" => Some(39),
+        b"diting#c2d_attr" => Some(40),
+        b"diting#c2d_style" => Some(41),
+        b"diting#img_state" => Some(42),
+        b"diting#ib_rgba" => Some(43),
+        b"diting#static-nl-len" => Some(44),
+        b"diting#static-nl-items" => Some(45),
+        b"diting#g:mkNodeList" => Some(46),
+        b"diting#s:raf_ctx" => Some(47),
+        _ => None,
+    }
+}
 
 enum PrivKeyBytes {
     Inline([u8; PRIV_INLINE_CAP], u8),
@@ -89,11 +172,12 @@ struct PrivKeyEntry {
     global: v8::Global<v8::Private>,
 }
 
-/// Fast 512-set × 2-way L1-hot direct cache (2 KB) with inline ≤32-byte keys
+/// Direct-indexed L1-hot slot array for the 48 hottest private keys (zero
+/// hashing) + 512-set × 2-way direct cache (2 KB) with inline ≤32-byte keys
 /// backed by `entries` + lazy overflow `HashMap` (only populated on 3-way set
-/// collision), avoiding heap pointer chases, per-call byte-loop hashing, and
-/// HashMap probing for hot `priv_key_bytes` lookups.
+/// collision).
 pub(crate) struct PrivKeyMap {
+    hot: [Option<v8::Global<v8::Private>>; HOT_PRIV_KEY_COUNT],
     sets: [(u16, u16); PRIV_CACHE_SETS],
     entries: Vec<PrivKeyEntry>,
     overflow: HashMap<Box<[u8]>, u16, BuildHasherDefault<FxByteHasher>>,
@@ -102,6 +186,7 @@ pub(crate) struct PrivKeyMap {
 impl Default for PrivKeyMap {
     fn default() -> Self {
         Self {
+            hot: [const { None }; HOT_PRIV_KEY_COUNT],
             sets: [(PRIV_EMPTY, PRIV_EMPTY); PRIV_CACHE_SETS],
             entries: Vec::new(),
             overflow: HashMap::default(),
@@ -236,6 +321,7 @@ impl Drop for PrivKeyCacheOwner {
 fn priv_key_bytes_cold<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &[u8],
+    hot_slot: Option<usize>,
 ) -> Local<'s, v8::Private> {
     let k = istr(scope, name);
     let pk = v8::Private::for_api(scope, Some(k));
@@ -297,15 +383,25 @@ fn priv_key_bytes_cold<'s>(
     // SAFETY: `map_ptr` points to the heap-boxed `RefCell<PrivKeyMap>` owned
     // by `PrivKeyCacheOwner` in `scope`'s live Isolate slot table.
     let map_cell = unsafe { &*map_ptr };
-    let need_insert = map_cell
-        .try_borrow()
-        .is_ok_and(|m| m.len() < PRIV_KEY_CACHE_CAP && !m.contains_key(name));
+    let need_insert = map_cell.try_borrow().is_ok_and(|m| match hot_slot {
+        Some(slot) => m.hot[slot].is_none(),
+        None => m.len() < PRIV_KEY_CACHE_CAP && !m.contains_key(name),
+    });
     if need_insert {
         let g = v8::Global::new(scope, pk);
-        if let Ok(mut m) = map_cell.try_borrow_mut()
-            && m.len() < PRIV_KEY_CACHE_CAP
-        {
-            m.insert(name, g);
+        if let Ok(mut m) = map_cell.try_borrow_mut() {
+            match hot_slot {
+                Some(slot) => {
+                    if m.hot[slot].is_none() {
+                        m.hot[slot] = Some(g);
+                    }
+                }
+                None => {
+                    if m.len() < PRIV_KEY_CACHE_CAP {
+                        m.insert(name, g);
+                    }
+                }
+            }
         }
     }
     pk
@@ -313,13 +409,14 @@ fn priv_key_bytes_cold<'s>(
 
 /// Internalized `v8::Private` key for hidden per-object slots (invisible to JS,
 /// zero ephemeron WeakMap overhead, zero `alloc_patch_slot`). Cached per-Isolate
-/// via `IsolateFastPtrs::priv_keys` to avoid repeated `StringTable` +
-/// `v8::Private::for_api` FFI crossings on hot DOM/WebIDL paths.
+/// via `IsolateFastPtrs::priv_keys` with an O(1) direct-indexed hot-key table
+/// (zero hashing) and 512-set 2-way cache fallback for cold keys.
 #[inline]
 pub(crate) fn priv_key_bytes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &[u8],
 ) -> Local<'s, v8::Private> {
+    let hot_slot = hot_priv_key_slot(name);
     if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
         let ptr = fp.priv_keys.get();
         if !ptr.is_null() {
@@ -327,14 +424,18 @@ pub(crate) fn priv_key_bytes<'s>(
             // `IsolateFastPtrs::invalidate`, so it always points to a live
             // heap-boxed `RefCell<PrivKeyMap>` belonging to this Isolate.
             let map_cell = unsafe { &*ptr };
-            if let Ok(map) = map_cell.try_borrow()
-                && let Some(g) = map.get(name)
-            {
-                return Local::new(scope, g);
+            if let Ok(map) = map_cell.try_borrow() {
+                let hit = match hot_slot {
+                    Some(slot) => map.hot[slot].as_ref(),
+                    None => map.get(name),
+                };
+                if let Some(g) = hit {
+                    return Local::new(scope, g);
+                }
             }
         }
     }
-    priv_key_bytes_cold(scope, name)
+    priv_key_bytes_cold(scope, name, hot_slot)
 }
 
 #[inline]
@@ -409,6 +510,9 @@ pub(crate) fn priv_set(
         let _ = t.set_private(scope, pk, val);
     } else {
         let _ = obj.set_private(scope, pk, val);
+    }
+    if is_intl_persona_key(name) {
+        bump_intl_persona_gen();
     }
 }
 
@@ -513,6 +617,9 @@ pub(crate) fn priv_delete(
         let _ = t.delete_private(scope, pk);
     } else {
         let _ = obj.delete_private(scope, pk);
+    }
+    if is_intl_persona_key(name) {
+        bump_intl_persona_gen();
     }
 }
 
@@ -1252,4 +1359,132 @@ pub(crate) fn snapshot_input_natives(
         diting_runtime::tc_reset_safe!(tc);
     }
     priv_set(tc, global, b"diting#g:inputNatives", nat.into());
+}
+
+#[cfg(test)]
+pub(crate) static TEST_INTL_GEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diting_runtime::vm::Vm;
+
+    #[test]
+    fn hot_priv_key_slots_unique_and_cold_keys_none() {
+        let hot_keys: [&[u8]; HOT_PRIV_KEY_COUNT] = [
+            b"diting#g:patchSlots",
+            b"diting#s:native_sr_slot",
+            b"diting#g:ops",
+            b"diting#owner_doc",
+            b"diting#g:markNative",
+            b"diting#g:focused",
+            b"diting#g:tiFocused",
+            b"diting#g:clickTarget",
+            b"diting#g:inMoveBefore",
+            b"diting#g:activeNodeIters",
+            b"diting#g:openCloseables",
+            b"diting#g:modalDialogs",
+            b"diting#d:fullscreenEl",
+            b"diting#g:hasForeignDoc",
+            b"diting#g:touchEnabled",
+            b"diting#g:tz",
+            b"diting#g:lang",
+            b"diting#g:locale",
+            b"diting#iframeEl",
+            b"diting#iframeWin",
+            b"diting#iframeDoc",
+            b"diting#iframeCsp",
+            b"diting#tt_cached_head",
+            b"diting#tt_script_tainted",
+            b"diting#tt_script_text",
+            b"diting#g:nextSpvTarget",
+            b"diting#evx",
+            b"diting#ev-dp",
+            b"diting#ev-itdesc",
+            b"diting#ev-ctx-itget",
+            b"diting#et-order",
+            b"diting#incumbent",
+            b"diting#frameOn",
+            b"diting#dom-exception",
+            b"diting#s:ptr_caps",
+            b"diting:from_el_click",
+            b"diting:ev_dispatch_stack",
+            b"diting#c2d_id",
+            b"diting#c2d_st",
+            b"diting#c2d_font",
+            b"diting#c2d_attr",
+            b"diting#c2d_style",
+            b"diting#img_state",
+            b"diting#ib_rgba",
+            b"diting#static-nl-len",
+            b"diting#static-nl-items",
+            b"diting#g:mkNodeList",
+            b"diting#s:raf_ctx",
+        ];
+        let mut seen = [false; HOT_PRIV_KEY_COUNT];
+        for (expected, &k) in hot_keys.iter().enumerate() {
+            let slot = hot_priv_key_slot(k).expect("expected hot slot");
+            assert_eq!(slot, expected);
+            assert!(!seen[slot]);
+            seen[slot] = true;
+        }
+        assert_eq!(hot_priv_key_slot(b"diting#g:someColdCustomKey"), None);
+    }
+
+    #[test]
+    fn hot_priv_key_cache_and_intl_persona_gen_invalidation() {
+        let _guard = TEST_INTL_GEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut vm = Vm::new();
+        let _realm = crate::attach_realm_state(&mut vm);
+        crate::set_dom_tree(&mut vm, Some(diting_dom::DomTree::new()));
+        vm.with_scope(|scope| {
+            crate::dom_wrapper::sync_isolate_fast_ptrs(scope);
+            let global = scope.get_current_context().global(scope);
+            // Hot key round-trip hits direct-indexed cache on second lookup.
+            let v1 = v8::Integer::new(scope, 42);
+            let g0 = intl_persona_gen();
+            priv_set(scope, global, b"diting#g:focused", v1.into());
+            assert_eq!(intl_persona_gen(), g0, "non-persona key must not bump gen");
+            assert_eq!(priv_get_i32(scope, global, b"diting#g:focused"), Some(42));
+            // Verify hot key did NOT consume an entry in the cold `entries` table.
+            let fp = crate::dom_wrapper::fast_ptrs_from_iso(scope).expect("fast ptrs active");
+            let map_ptr = fp.priv_keys.get();
+            assert!(!map_ptr.is_null());
+            let map_cell = unsafe { &*map_ptr };
+            {
+                let m = map_cell.borrow();
+                assert!(m.hot[hot_priv_key_slot(b"diting#g:focused").unwrap()].is_some());
+                assert_eq!(m.len(), 0);
+            }
+            // Cold key still works and populates `entries`.
+            let v2 = v8::Integer::new(scope, 99);
+            priv_set(scope, global, b"diting#g:cold_test_key", v2.into());
+            assert_eq!(
+                priv_get_i32(scope, global, b"diting#g:cold_test_key"),
+                Some(99)
+            );
+            {
+                let m = map_cell.borrow();
+                assert_eq!(m.len(), 1);
+            }
+            // Persona keys bump `INTL_PERSONA_GEN` on both set and delete.
+            for key in [
+                &b"diting#g:tz"[..],
+                &b"diting#g:lang"[..],
+                &b"diting#g:locale"[..],
+            ] {
+                let before = intl_persona_gen();
+                let sv = v8::String::new(scope, "UTC").unwrap();
+                priv_set(scope, global, key, sv.into());
+                let after_set = intl_persona_gen();
+                assert!(after_set > before, "priv_set must bump gen for {key:?}");
+                priv_delete(scope, global, key);
+                let after_del = intl_persona_gen();
+                assert!(
+                    after_del > after_set,
+                    "priv_delete must bump gen for {key:?}"
+                );
+            }
+        });
+    }
 }

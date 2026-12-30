@@ -678,9 +678,31 @@ impl DomTree {
                 let (before_common_mask, before_parent_mask, before_gp_mask) =
                     common_masks(&before);
                 let (after_common_mask, after_parent_mask, after_gp_mask) = common_masks(&after);
-                let plain_plan = FastListPlan::build(r.plain.as_ref(), &plain);
-                let before_plan = FastListPlan::build(before_list, &before);
-                let after_plan = FastListPlan::build(after_list, &after);
+                let mut plain_plan = FastListPlan::build(r.plain.as_ref(), &plain);
+                let mut before_plan = FastListPlan::build(before_list, &before);
+                let mut after_plan = FastListPlan::build(after_list, &after);
+                if !quirks {
+                    let (mut n_keys, mut kc, mut ki) = (0usize, None, None);
+                    r.for_each_rightmost_key(|k| {
+                        n_keys += 1;
+                        if n_keys == 1 {
+                            match k {
+                                Some(RuleKey::Class(c)) => kc = Some(c),
+                                Some(RuleKey::Id(i)) => ki = Some(i),
+                                _ => {}
+                            }
+                        }
+                    });
+                    if n_keys == 1 && (kc.is_some() || ki.is_some()) {
+                        if r.routing.is_none() {
+                            plain_plan.reduce_by_single_bucket_key(kc, ki);
+                        } else if r.plain.is_none() && before_list.is_some() != after_list.is_some()
+                        {
+                            before_plan.reduce_by_single_bucket_key(kc, ki);
+                            after_plan.reduce_by_single_bucket_key(kc, ki);
+                        }
+                    }
+                }
                 let mut rh = RuleAncestorHashes {
                     plain,
                     before,

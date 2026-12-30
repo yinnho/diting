@@ -12,30 +12,29 @@
 
 use v8::Local;
 
-use super::canvas_api::{PRIV_C2D_ATTR, set_hot_style_val, set_native_paint_str};
-use super::canvas_font::PRIV_C2D_FONT;
+use super::canvas_api::set_hot_style_val;
+pub(super) use super::canvas2d_circle::blend::{c2d_restore_impl, c2d_save_impl};
 use super::canvas2d_circle::{
-    fill_native_path_into, pop_restore_native_style_snap, push_native_style_snap,
-    stroke_native_path_into, stroke_subs_ref, try_fast_clear_rect_native, try_fast_fill_native,
-    try_fast_fill_native_rule, try_fast_fill_rect_native, try_fast_stroke_native,
+    fill_native_path_into, stroke_native_path_into, stroke_subs_ref, try_fast_clear_rect_native,
+    try_fast_fill_native, try_fast_fill_native_rule, try_fast_fill_rect_native,
+    try_fast_stroke_native,
 };
 use super::canvas2d_clip::{
     C2dClip, c2d_clip_native, clear_polys_clipped, clear_rect_device_clipped, fill_polys_clipped,
     fill_rect_device_clipped, fill_subs_clipped,
 };
-use super::canvas2d_draw::clone_line_dash_arr;
 use super::canvas2d_gpu::{
     ensure_cpu_synced, materialize_deferred_p2d_native, try_gpu_clear_rect, try_gpu_fill_fast_path,
     try_gpu_fill_rect,
 };
 use super::canvas2d_raster::{
-    BlendStyle, c2d_ab_of, c2d_id_fast, c2d_id_of, c2d_invalidate_font, c2d_state, extract_subs,
-    js_round, mark_c2d_dirty_native, mul_mat, parse_color_cached_fill, parse_color_cached_stroke,
-    tp_pt, with_c2d_native, with_c2d_native_mut,
+    BlendStyle, c2d_ab_of, c2d_id_fast, c2d_id_of, c2d_state, extract_subs, js_round,
+    mark_c2d_dirty_native, mul_mat, parse_color_cached_fill, parse_color_cached_stroke,
+    set_c2d_paint_str_by_id, tp_pt, with_c2d_native, with_c2d_native_mut,
 };
 use super::path2d::C2dPathCmd;
 use crate::webidl::core::convert::throw_dom_exception;
-use crate::webidl::core::v8_util::{as_arr, istr, priv_get, priv_get_obj, priv_set, prop_i32};
+use crate::webidl::core::v8_util::{istr, prop_i32};
 use crate::webidl::finalize::finalize_window::{
     RawCb, SyncCFunction, SyncCFunctionInfo, push_fast_cfunc_refs,
 };
@@ -738,231 +737,7 @@ pub(super) fn c2d_clip_impl(
     }
 }
 
-const SAVE_PROP_BYTES: [&[u8]; 7] = [
-    b"fillStyle",
-    b"strokeStyle",
-    b"globalAlpha",
-    b"globalCompositeOperation",
-    b"lineWidth",
-    b"textAlign",
-    b"textBaseline",
-];
-
-pub(super) fn c2d_save_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
-    c2d_id: u64,
-) {
-    let Some(stack) = get_istr(scope, st, b"stack").and_then(as_arr) else {
-        return;
-    };
-    let native_info = with_c2d_native_mut(c2d_id, |ns| {
-        ns.mat_stack.push(ns.mat);
-        ns.clip_stack.push(ns.clip.clone());
-        ns.attr_ver_stack.push(ns.attr_ver);
-        ns.has_line_dash_stack.push(ns.has_line_dash);
-        let depth = ns.mat_stack.len();
-        push_native_style_snap(ns, depth);
-        (
-            ns.attr_ver,
-            ns.cached_attr_snap_ver,
-            ns.fill_is_obj,
-            ns.stroke_is_obj,
-        )
-    });
-    let snap = v8::Array::new(scope, 9);
-    if let Some((_, _, fill_is_obj, stroke_is_obj)) = native_info {
-        if fill_is_obj && let Some(v) = get_istr(scope, this, b"fillStyle") {
-            snap.set_index(scope, 0, v);
-        }
-        if stroke_is_obj && let Some(v) = get_istr(scope, this, b"strokeStyle") {
-            snap.set_index(scope, 1, v);
-        }
-        for (i, prop) in SAVE_PROP_BYTES.iter().enumerate().skip(5) {
-            if let Some(v) = get_istr(scope, this, prop) {
-                snap.set_index(scope, i as u32, v);
-            }
-        }
-    } else {
-        for (i, prop) in SAVE_PROP_BYTES.iter().enumerate() {
-            if let Some(v) = get_istr(scope, this, prop) {
-                snap.set_index(scope, i as u32, v);
-            }
-        }
-    }
-    let fs = priv_get(scope, this, PRIV_C2D_FONT).unwrap_or_else(|| v8::null(scope).into());
-    snap.set_index(scope, 7, fs);
-    let attr_ver_info = native_info.map(|(a, b, _, _)| (a, b));
-    if let Some((attr_ver, cached_ver)) = attr_ver_info
-        && attr_ver == cached_ver
-        && let Some(cached) = get_istr(scope, st, b"attrSnap")
-    {
-        snap.set_index(scope, 8, cached);
-    } else if let Some(attr_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
-        let n_attrs = super::canvas_api::STATE_ATTRS.len();
-        let attr_arr = v8::Array::new(scope, (n_attrs + 1) as i32);
-        for (i, &attr) in super::canvas_api::STATE_ATTRS.iter().enumerate() {
-            if let Some(v) = get_istr(scope, attr_st, attr.as_bytes()) {
-                attr_arr.set_index(scope, i as u32, v);
-            }
-        }
-        if let Some(ld) = get_istr(scope, attr_st, b"lineDash").and_then(as_arr) {
-            let copy_ld = clone_line_dash_arr(scope, ld);
-            attr_arr.set_index(scope, n_attrs as u32, copy_ld.into());
-        }
-        let attr_v: Local<v8::Value> = attr_arr.into();
-        snap.set_index(scope, 8, attr_v);
-        if let Some((attr_ver, _)) = attr_ver_info {
-            set_istr(scope, st, b"attrSnap", attr_v);
-            let _ = with_c2d_native_mut(c2d_id, |ns| ns.cached_attr_snap_ver = attr_ver);
-        }
-    } else {
-        let null_v: Local<v8::Value> = v8::null(scope).into();
-        snap.set_index(scope, 8, null_v);
-        if let Some((attr_ver, _)) = attr_ver_info {
-            set_istr(scope, st, b"attrSnap", null_v);
-            let _ = with_c2d_native_mut(c2d_id, |ns| ns.cached_attr_snap_ver = attr_ver);
-        }
-    }
-    let l = stack.length();
-    stack.set_index(scope, l, snap.into());
-}
-
-pub(super) fn c2d_restore_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
-    c2d_id: u64,
-) {
-    let Some(stack) = get_istr(scope, st, b"stack").and_then(as_arr) else {
-        return;
-    };
-    let len = stack.length();
-    if len == 0 {
-        return;
-    }
-    let Some(snap) = stack
-        .get_index(scope, len - 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let new_len = v8::Integer::new_from_unsigned(scope, len - 1);
-    set_istr(scope, stack.into(), b"length", new_len.into());
-    let (attrs_unchanged, restored_native, fill_was_obj, stroke_was_obj) =
-        with_c2d_native_mut(c2d_id, |ns| {
-            let expected_depth = ns.mat_stack.len();
-            if let Some(saved_m) = ns.mat_stack.pop() {
-                ns.mat = saved_m;
-            }
-            if let Some(saved_clip) = ns.clip_stack.pop() {
-                ns.clip = saved_clip;
-            }
-            if let Some(saved_dash) = ns.has_line_dash_stack.pop() {
-                ns.has_line_dash = saved_dash;
-            }
-            let attrs_ok = ns
-                .attr_ver_stack
-                .pop()
-                .is_some_and(|saved_ver| saved_ver == ns.attr_ver);
-            match pop_restore_native_style_snap(ns, expected_depth) {
-                Some((fo, so)) => (attrs_ok, true, fo, so),
-                None => (attrs_ok, false, false, false),
-            }
-        })
-        .unwrap_or((false, false, false, false));
-    if restored_native {
-        if fill_was_obj
-            && let Some(v) = snap.get_index(scope, 0)
-            && !v.is_undefined()
-            && !get_istr(scope, this, b"fillStyle").is_some_and(|cur| cur.strict_equals(v))
-        {
-            set_istr(scope, this, b"fillStyle", v);
-        }
-        if stroke_was_obj
-            && let Some(v) = snap.get_index(scope, 1)
-            && !v.is_undefined()
-            && !get_istr(scope, this, b"strokeStyle").is_some_and(|cur| cur.strict_equals(v))
-        {
-            set_istr(scope, this, b"strokeStyle", v);
-        }
-        for (i, prop) in SAVE_PROP_BYTES.iter().enumerate().skip(5) {
-            if let Some(v) = snap.get_index(scope, i as u32)
-                && !v.is_undefined()
-                && !get_istr(scope, this, prop).is_some_and(|cur| cur.strict_equals(v))
-            {
-                set_istr(scope, this, prop, v);
-            }
-        }
-    } else {
-        for (i, prop) in SAVE_PROP_BYTES.iter().enumerate() {
-            if let Some(v) = snap.get_index(scope, i as u32)
-                && !v.is_undefined()
-                && !get_istr(scope, this, prop).is_some_and(|cur| cur.strict_equals(v))
-            {
-                set_istr(scope, this, prop, v);
-            }
-        }
-    }
-    if let Some(fs) = snap.get_index(scope, 7) {
-        let cur_fs = priv_get(scope, this, PRIV_C2D_FONT);
-        let unchanged = if fs.is_null_or_undefined() {
-            cur_fs.is_none_or(|c| c.is_null_or_undefined())
-        } else {
-            cur_fs.is_some_and(|c| c.strict_equals(fs))
-        };
-        if !unchanged {
-            if fs.is_null_or_undefined() {
-                let undef = v8::undefined(scope);
-                priv_set(scope, this, PRIV_C2D_FONT, undef.into());
-            } else {
-                priv_set(scope, this, PRIV_C2D_FONT, fs);
-            }
-            c2d_invalidate_font(scope, this);
-        }
-    }
-    if !attrs_unchanged && let Some(saved_attrs) = snap.get_index(scope, 8) {
-        if saved_attrs.is_null_or_undefined() {
-            if let Some(cur_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
-                super::canvas_api::fill_state_defaults(scope, cur_st);
-            }
-            let _ = with_c2d_native_mut(c2d_id, |ns| {
-                ns.attr_ver = ns.attr_ver.wrapping_add(1);
-                ns.cached_attr_snap_ver = u64::MAX;
-            });
-        } else if let Ok(attr_arr) = Local::<v8::Array>::try_from(saved_attrs) {
-            let target_st = match priv_get_obj(scope, this, PRIV_C2D_ATTR) {
-                Some(o) => o,
-                None => {
-                    let o = v8::Object::new(scope);
-                    priv_set(scope, this, PRIV_C2D_ATTR, o.into());
-                    o
-                }
-            };
-            let n_attrs = super::canvas_api::STATE_ATTRS.len();
-            for (i, &attr) in super::canvas_api::STATE_ATTRS.iter().enumerate() {
-                if let Some(v) = attr_arr.get_index(scope, i as u32)
-                    && !v.is_undefined()
-                {
-                    set_istr(scope, target_st, attr.as_bytes(), v);
-                }
-            }
-            if let Some(ld) = attr_arr
-                .get_index(scope, n_attrs as u32)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                let copy_ld = clone_line_dash_arr(scope, ld);
-                set_istr(scope, target_st, b"lineDash", copy_ld.into());
-            }
-            set_istr(scope, st, b"attrSnap", saved_attrs);
-            let _ = with_c2d_native_mut(c2d_id, |ns| {
-                ns.attr_ver = ns.attr_ver.wrapping_add(1);
-                ns.cached_attr_snap_ver = ns.attr_ver;
-            });
-        }
-    }
-}
+// `c2d_save_impl` / `c2d_restore_impl` live in `canvas2d_blend.rs` (re-exported above).
 
 // ---------------------------------------------------------------------------
 // Draw / State Fast API callbacks
@@ -1031,6 +806,19 @@ fn exec_c2d_noarg_draw_op(
     opts: &v8::fast_api::FastApiCallbackOptions,
 ) {
     v8::callback_scope!(unsafe scope, opts);
+    if (op == 19 || op == 20)
+        && let Some(c2d_id) = c2d_id_fast(recv)
+        && let Some(raw) = recv.get_internal_field(scope, 1)
+        && let Ok(val) = Local::<v8::Value>::try_from(raw)
+        && let Ok(st) = Local::<v8::Object>::try_from(val)
+    {
+        if op == 19 {
+            c2d_save_impl(scope, recv, st, c2d_id);
+        } else {
+            c2d_restore_impl(scope, recv, st, c2d_id);
+        }
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(st) = c2d_state(scope, global, recv) else {
         return;
@@ -1147,7 +935,9 @@ fn fast_c2d_paint_style_set(
         let isolate = unsafe { opts.isolate_unchecked() };
         let mut buf = [0u8; 64];
         if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf) {
-            let _ = with_c2d_native_mut(id, |ns| set_native_paint_str(ns, is_fill, ascii));
+            if set_c2d_paint_str_by_id(id, is_fill, ascii) {
+                recv.set_internal_field(if is_fill { 3 } else { 4 }, val.into());
+            }
             return;
         }
     }

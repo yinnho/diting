@@ -16,8 +16,8 @@ use std::rc::Rc;
 use v8::Local;
 
 use super::table::{
-    DENSE_SLOT_CAP, DomWrapperTable, with_fast_dom_tree, with_fast_realm, with_wrappers_ref,
-    with_wrappers_ref_mut, wrapper_get_fast,
+    DENSE_SLOT_CAP, with_fast_dom_tree, with_fast_realm, with_wrappers_ref, with_wrappers_ref_mut,
+    wrapper_get_fast,
 };
 use super::{HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS};
 
@@ -25,14 +25,111 @@ const SLOT_INDEX_MASK: usize = 0x00FF_FFFF;
 const REALM_DENSE_CAP: usize = 512;
 const MAX_CTX_TEMPLATES_PER_REALM: usize = 4;
 
+struct CachedTmpl {
+    tmpl: v8::Global<v8::ObjectTemplate>,
+    _alloc_fn: v8::Global<v8::Function>,
+    /// Fixed persistent-handle slot pointer of `tmpl` (never moves while `tmpl`
+    /// is alive), letting hot wrapper allocators skip per-call `Local::new`.
+    ptr: *const v8::ObjectTemplate,
+}
+
 struct RealmCtxTemplates {
-    ctx: v8::Global<v8::Context>,
+    _ctx: v8::Global<v8::Context>,
+    /// Fixed persistent-handle slot pointer of `_ctx`, letting hot lookups
+    /// compare `&*ctx_ptr == &*cur_ctx` directly (`v8__Data__EQ`) with ZERO
+    /// `Global::assert_access_allowed` / TLS / Mutex overhead.
+    ctx_ptr: *const v8::Context,
+    /// True iff stored while the isolate had no child `v8::Context`s.
+    is_top_ctx: bool,
     /// Per-realm cached C++ `ObjectTemplate` (+ paired ctor `Function` keeping
     /// its child `.prototype` rooted) for plain known HTML tags (`tag_id - 1`),
     /// cleared immediately on `mark_disposed`.
-    html_tag_templates: Vec<Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>>,
+    html_tag_templates: Vec<Option<CachedTmpl>>,
     /// Per-realm cached C++ `ObjectTemplate` for leaf nodes: 0=Comment, 1=Text.
-    leaf_templates: [Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>; 2],
+    leaf_templates: [Option<CachedTmpl>; 2],
+}
+
+#[inline(always)]
+fn find_ctx_templates<'a>(
+    entry: &'a RealmProtoEntry,
+    scope: &mut v8::PinScope<'_, '_>,
+    single_ctx_fast: bool,
+) -> Option<&'a RealmCtxTemplates> {
+    if entry.disposed || entry.ctx_templates.is_empty() {
+        return None;
+    }
+    if single_ctx_fast && entry.ctx_templates.len() == 1 && entry.ctx_templates[0].is_top_ctx {
+        return Some(&entry.ctx_templates[0]);
+    }
+    let cur_ctx = scope.get_current_context();
+    let cur_ref: &v8::Context = &cur_ctx;
+    let li = entry.last_ctx_idx.get() as usize;
+    if let Some(c) = entry.ctx_templates.get(li)
+        // SAFETY: `c._ctx` is a live `v8::Global<v8::Context>` owned by this
+        // isolate's `CreationRealmRegistry` and borrowed immutably for this call;
+        // `scope` proves the isolate is active on the current thread.
+        && unsafe { &*c.ctx_ptr } == cur_ref
+    {
+        return Some(c);
+    }
+    let (idx, c) = entry
+        .ctx_templates
+        .iter()
+        .enumerate()
+        // SAFETY: Same as above.
+        .find(|(_, c)| unsafe { &*c.ctx_ptr } == cur_ref)?;
+    entry.last_ctx_idx.set(idx as u8);
+    Some(c)
+}
+
+#[inline]
+fn ensure_ctx_templates_idx(
+    entry: &mut RealmProtoEntry,
+    scope: &mut v8::PinScope<'_, '_>,
+    is_top_ctx: bool,
+) -> Option<usize> {
+    let cur_ctx = scope.get_current_context();
+    let cur_ref: &v8::Context = &cur_ctx;
+    if let Some(i) = entry
+        .ctx_templates
+        .iter()
+        // SAFETY: `c._ctx` is live in `scope`'s isolate.
+        .position(|c| unsafe { &*c.ctx_ptr } == cur_ref)
+    {
+        return Some(i);
+    }
+    if entry.ctx_templates.len() >= MAX_CTX_TEMPLATES_PER_REALM {
+        return None;
+    }
+    let g_ctx = v8::Global::new(scope, cur_ctx);
+    // SAFETY: `g_ctx` was just created in `scope`; its GlobalHandles slot address
+    // stays fixed until `g_ctx` is dropped.
+    let ctx_ptr = unsafe { g_ctx.open(scope) as *const v8::Context };
+    entry.ctx_templates.push(RealmCtxTemplates {
+        _ctx: g_ctx,
+        ctx_ptr,
+        is_top_ctx,
+        html_tag_templates: Vec::new(),
+        leaf_templates: [const { None }; 2],
+    });
+    Some(entry.ctx_templates.len() - 1)
+}
+
+#[inline]
+fn make_cached_tmpl(
+    scope: &mut v8::PinScope<'_, '_>,
+    tmpl: Local<'_, v8::ObjectTemplate>,
+    alloc_fn: Local<'_, v8::Function>,
+) -> CachedTmpl {
+    let g_tmpl = v8::Global::new(scope, tmpl);
+    // SAFETY: `g_tmpl` was just created in `scope`; its GlobalHandles slot
+    // address stays fixed until `g_tmpl` is dropped.
+    let ptr = unsafe { g_tmpl.open(scope) as *const v8::ObjectTemplate };
+    CachedTmpl {
+        tmpl: g_tmpl,
+        _alloc_fn: v8::Global::new(scope, alloc_fn),
+        ptr,
+    }
 }
 
 pub(crate) struct RealmProtoEntry {
@@ -489,6 +586,53 @@ impl CreationRealmRegistry {
         self.mark_disposed_with_view(rid, None);
     }
 
+    #[inline(always)]
+    pub(super) fn cached_html_tag_entry(
+        &self,
+        scope: &mut v8::PinScope<'_, '_>,
+        rid: u32,
+        tag_id: u8,
+        single_ctx_fast: bool,
+    ) -> Option<(&v8::Global<v8::ObjectTemplate>, *const v8::ObjectTemplate)> {
+        if rid == 0 || tag_id == 0 || tag_id == HTML_TAG_FORM || tag_id == HTML_TAG_SELECT {
+            return None;
+        }
+        find_ctx_templates(self.proto_get(rid)?, scope, single_ctx_fast)?
+            .html_tag_templates
+            .get((tag_id - 1) as usize)
+            .and_then(Option::as_ref)
+            .map(|c| (&c.tmpl, c.ptr))
+    }
+
+    #[inline(always)]
+    pub(super) fn cached_leaf_entry(
+        &self,
+        scope: &mut v8::PinScope<'_, '_>,
+        rid: u32,
+        slot: usize,
+        single_ctx_fast: bool,
+    ) -> Option<(&v8::Global<v8::ObjectTemplate>, *const v8::ObjectTemplate)> {
+        if rid == 0 || slot >= 2 {
+            return None;
+        }
+        find_ctx_templates(self.proto_get(rid)?, scope, single_ctx_fast)?.leaf_templates[slot]
+            .as_ref()
+            .map(|c| (&c.tmpl, c.ptr))
+    }
+
+    #[inline]
+    pub(crate) fn cached_html_tag_template_fast<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        rid: u32,
+        tag_id: u8,
+        single_ctx_fast: bool,
+    ) -> Option<Local<'s, v8::ObjectTemplate>> {
+        let (g, _) = self.cached_html_tag_entry(scope, rid, tag_id, single_ctx_fast)?;
+        Some(Local::new(scope, g))
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(crate) fn cached_html_tag_template<'s>(
         &self,
@@ -496,34 +640,41 @@ impl CreationRealmRegistry {
         rid: u32,
         tag_id: u8,
     ) -> Option<Local<'s, v8::ObjectTemplate>> {
-        if rid == 0 || tag_id == 0 || tag_id == HTML_TAG_FORM || tag_id == HTML_TAG_SELECT {
-            return None;
-        }
-        let entry = self.proto_get(rid)?;
-        if entry.disposed || entry.ctx_templates.is_empty() {
-            return None;
-        }
-        let cur_ctx = scope.get_current_context();
-        let li = entry.last_ctx_idx.get() as usize;
-        let ct = if let Some(c) = entry.ctx_templates.get(li)
-            && c.ctx == cur_ctx
-        {
-            c
-        } else {
-            let (idx, c) = entry
-                .ctx_templates
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.ctx == cur_ctx)?;
-            entry.last_ctx_idx.set(idx as u8);
-            c
-        };
-        ct.html_tag_templates
-            .get((tag_id - 1) as usize)
-            .and_then(|o| o.as_ref())
-            .map(|(g, _)| Local::new(scope, g))
+        self.cached_html_tag_template_fast(scope, rid, tag_id, false)
     }
 
+    #[inline]
+    pub(crate) fn store_html_tag_template_with_top(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        rid: u32,
+        tag_id: u8,
+        tmpl: Local<'_, v8::ObjectTemplate>,
+        alloc_fn: Local<'_, v8::Function>,
+        is_top_ctx: bool,
+    ) {
+        if rid == 0 || tag_id == 0 || tag_id == HTML_TAG_FORM || tag_id == HTML_TAG_SELECT {
+            return;
+        }
+        let Some(entry) = self.proto_get_mut(rid) else {
+            return;
+        };
+        if entry.disposed {
+            return;
+        }
+        let Some(ct_idx) = ensure_ctx_templates_idx(entry, scope, is_top_ctx) else {
+            return;
+        };
+        let ct = &mut entry.ctx_templates[ct_idx];
+        let idx = (tag_id - 1) as usize;
+        if ct.html_tag_templates.len() <= idx {
+            ct.html_tag_templates
+                .resize_with(KNOWN_HTML_TAGS.len(), || None);
+        }
+        ct.html_tag_templates[idx] = Some(make_cached_tmpl(scope, tmpl, alloc_fn));
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(crate) fn store_html_tag_template(
         &mut self,
@@ -533,84 +684,30 @@ impl CreationRealmRegistry {
         tmpl: Local<'_, v8::ObjectTemplate>,
         alloc_fn: Local<'_, v8::Function>,
     ) {
-        if rid == 0 || tag_id == 0 || tag_id == HTML_TAG_FORM || tag_id == HTML_TAG_SELECT {
-            return;
-        }
-        let Some(entry) = self.proto_get_mut(rid) else {
-            return;
-        };
-        if entry.disposed {
-            return;
-        }
-        let cur_ctx = scope.get_current_context();
-        let ct_idx = match entry.ctx_templates.iter().position(|c| c.ctx == cur_ctx) {
-            Some(i) => i,
-            None => {
-                if entry.ctx_templates.len() >= MAX_CTX_TEMPLATES_PER_REALM {
-                    return;
-                }
-                entry.ctx_templates.push(RealmCtxTemplates {
-                    ctx: v8::Global::new(scope, cur_ctx),
-                    html_tag_templates: Vec::new(),
-                    leaf_templates: [const { None }; 2],
-                });
-                entry.ctx_templates.len() - 1
-            }
-        };
-        let ct = &mut entry.ctx_templates[ct_idx];
-        let idx = (tag_id - 1) as usize;
-        if ct.html_tag_templates.len() <= idx {
-            ct.html_tag_templates
-                .resize_with(KNOWN_HTML_TAGS.len(), || None);
-        }
-        ct.html_tag_templates[idx] = Some((
-            v8::Global::new(scope, tmpl),
-            v8::Global::new(scope, alloc_fn),
-        ));
+        self.store_html_tag_template_with_top(scope, rid, tag_id, tmpl, alloc_fn, false);
     }
 
     #[inline]
-    pub(crate) fn cached_leaf_template<'s>(
+    pub(crate) fn cached_leaf_template_fast<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
         rid: u32,
         slot: usize,
+        single_ctx_fast: bool,
     ) -> Option<Local<'s, v8::ObjectTemplate>> {
-        if rid == 0 || slot >= 2 {
-            return None;
-        }
-        let entry = self.proto_get(rid)?;
-        if entry.disposed || entry.ctx_templates.is_empty() {
-            return None;
-        }
-        let cur_ctx = scope.get_current_context();
-        let li = entry.last_ctx_idx.get() as usize;
-        let ct = if let Some(c) = entry.ctx_templates.get(li)
-            && c.ctx == cur_ctx
-        {
-            c
-        } else {
-            let (idx, c) = entry
-                .ctx_templates
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.ctx == cur_ctx)?;
-            entry.last_ctx_idx.set(idx as u8);
-            c
-        };
-        ct.leaf_templates[slot]
-            .as_ref()
-            .map(|(g, _)| Local::new(scope, g))
+        let (g, _) = self.cached_leaf_entry(scope, rid, slot, single_ctx_fast)?;
+        Some(Local::new(scope, g))
     }
 
     #[inline]
-    pub(crate) fn store_leaf_template(
+    pub(crate) fn store_leaf_template_with_top(
         &mut self,
         scope: &mut v8::PinScope<'_, '_>,
         rid: u32,
         slot: usize,
         tmpl: Local<'_, v8::ObjectTemplate>,
         alloc_fn: Local<'_, v8::Function>,
+        is_top_ctx: bool,
     ) {
         if rid == 0 || slot >= 2 {
             return;
@@ -621,25 +718,11 @@ impl CreationRealmRegistry {
         if entry.disposed {
             return;
         }
-        let cur_ctx = scope.get_current_context();
-        let ct_idx = match entry.ctx_templates.iter().position(|c| c.ctx == cur_ctx) {
-            Some(i) => i,
-            None => {
-                if entry.ctx_templates.len() >= MAX_CTX_TEMPLATES_PER_REALM {
-                    return;
-                }
-                entry.ctx_templates.push(RealmCtxTemplates {
-                    ctx: v8::Global::new(scope, cur_ctx),
-                    html_tag_templates: Vec::new(),
-                    leaf_templates: [const { None }; 2],
-                });
-                entry.ctx_templates.len() - 1
-            }
+        let Some(ct_idx) = ensure_ctx_templates_idx(entry, scope, is_top_ctx) else {
+            return;
         };
-        entry.ctx_templates[ct_idx].leaf_templates[slot] = Some((
-            v8::Global::new(scope, tmpl),
-            v8::Global::new(scope, alloc_fn),
-        ));
+        entry.ctx_templates[ct_idx].leaf_templates[slot] =
+            Some(make_cached_tmpl(scope, tmpl, alloc_fn));
     }
 
     #[inline]
@@ -1177,9 +1260,9 @@ pub(crate) fn cached_realm_html_tag_template<'s>(
         return None;
     }
     with_wrappers_ref_mut(scope, |scope, tbl| {
-        tbl.borrow()
-            .creation_realms
-            .cached_html_tag_template(scope, rid, tag_id)
+        let t = tbl.borrow();
+        t.creation_realms
+            .cached_html_tag_template_fast(scope, rid, tag_id, t.single_v8_ctx_fast())
     })
     .flatten()
 }
@@ -1196,9 +1279,10 @@ pub(crate) fn store_realm_html_tag_template(
         return;
     }
     let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
-        tbl.borrow_mut()
-            .creation_realms
-            .store_html_tag_template(scope, rid, tag_id, tmpl, alloc_fn);
+        let mut t = tbl.borrow_mut();
+        let top = t.single_v8_ctx_fast();
+        t.creation_realms
+            .store_html_tag_template_with_top(scope, rid, tag_id, tmpl, alloc_fn, top);
     });
 }
 
@@ -1212,9 +1296,9 @@ pub(crate) fn cached_realm_leaf_template<'s>(
         return None;
     }
     with_wrappers_ref_mut(scope, |scope, tbl| {
-        tbl.borrow()
-            .creation_realms
-            .cached_leaf_template(scope, rid, slot)
+        let t = tbl.borrow();
+        t.creation_realms
+            .cached_leaf_template_fast(scope, rid, slot, t.single_v8_ctx_fast())
     })
     .flatten()
 }
@@ -1231,9 +1315,10 @@ pub(crate) fn store_realm_leaf_template(
         return;
     }
     let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
-        tbl.borrow_mut()
-            .creation_realms
-            .store_leaf_template(scope, rid, slot, tmpl, alloc_fn);
+        let mut t = tbl.borrow_mut();
+        let top = t.single_v8_ctx_fast();
+        t.creation_realms
+            .store_leaf_template_with_top(scope, rid, slot, tmpl, alloc_fn, top);
     });
 }
 
@@ -1332,89 +1417,6 @@ pub(crate) fn needs_attr_realm_slow_path_by_addr(addr: usize, nid: i32) -> bool 
         rv.effective_node_realm(id) != 0 || !rv.is_connected(id)
     })
     .unwrap_or(false)
-}
-
-impl DomWrapperTable {
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn resolve_wrap_template_inner<'s>(
-        &self,
-        scope: &mut v8::PinScope<'s, '_>,
-        nid: i32,
-        tag_id: u8,
-        leaf_slot: Option<usize>,
-        in_main_doc: bool,
-        root_nid: i32,
-        dom_rid: u32,
-    ) -> Option<(Local<'s, v8::ObjectTemplate>, bool)> {
-        let tbl_rid = self.creation_realms.node_realm(nid);
-        let creation_rid = if tbl_rid != 0 { tbl_rid } else { dom_rid };
-        let in_iframe_root = !in_main_doc && root_nid >= 0 && self.is_iframe_root(root_nid);
-        let is_strong = in_main_doc || in_iframe_root;
-        let tmpl = if creation_rid != 0 {
-            if let Some(ls) = leaf_slot {
-                self.creation_realms
-                    .cached_leaf_template(scope, creation_rid, ls)
-            } else {
-                self.creation_realms
-                    .cached_html_tag_template(scope, creation_rid, tag_id)
-            }
-        } else if !in_iframe_root {
-            if let Some(ls) = leaf_slot {
-                self.leaf_dom_templates
-                    .get(ls)
-                    .and_then(|o| o.as_ref())
-                    .map(|(g, _)| Local::new(scope, g))
-            } else {
-                let idx = tag_id.checked_sub(1)? as usize;
-                self.html_tag_templates
-                    .get(idx)
-                    .and_then(|o| o.as_ref())
-                    .map(|(g, _)| Local::new(scope, g))
-            }
-        } else {
-            None
-        }?;
-        Some((tmpl, is_strong))
-    }
-}
-
-/// Single-borrow template + strength resolver for [`dom_wrap_sel::wrap_nid_fast`].
-#[inline]
-pub(crate) fn resolve_fast_wrap_template<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    nid: i32,
-    tag_id: u8,
-    leaf_slot: Option<usize>,
-    in_main_doc: bool,
-    root_nid: i32,
-) -> Option<(Local<'s, v8::ObjectTemplate>, bool)> {
-    super::table::iframe_fast::with_fast_realm_mut(scope, |scope, st| {
-        let cr_active = st.dom_wrappers.borrow().creation_realms.is_active();
-        let dom_rid = if cr_active {
-            st.dom_tree.borrow().as_ref().map_or(0, |d| {
-                let rv = d.read_view();
-                let id = diting_dom::NodeId::new(nid as u32);
-                if root_nid >= 0 {
-                    rv.effective_node_realm_with_root(id, diting_dom::NodeId::new(root_nid as u32))
-                } else {
-                    rv.effective_node_realm(id)
-                }
-            })
-        } else {
-            0
-        };
-        st.dom_wrappers.borrow().resolve_wrap_template_inner(
-            scope,
-            nid,
-            tag_id,
-            leaf_slot,
-            in_main_doc,
-            root_nid,
-            dom_rid,
-        )
-    })
-    .flatten()
 }
 
 #[inline]
